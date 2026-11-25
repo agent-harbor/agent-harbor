@@ -553,7 +553,7 @@ function ContextPie(props: { fraction: number }) {
       data-testid="context-pie"
       data-fraction={props.fraction.toFixed(2)}
     >
-      <circle cx="7" cy="7" r={r} fill="none" stroke="var(--border-interactive)" stroke-width="2" />
+      <circle cx="7" cy="7" r={r} fill="none" stroke="var(--ring-track)" stroke-width="2" />
       <circle
         cx="7"
         cy="7"
@@ -671,6 +671,11 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && (popupRef?.contains(target) || anchor()?.contains(target))) return;
+      // The Switch Account picker is a modal, drawn on the body (Modal's portal), so
+      // its backdrop is not inside the popup's element: a click in it is not outside.
+      if (props.account?.picker && target instanceof Element) {
+        if (target.closest('[data-testid="account-picker-backdrop"]')) return;
+      }
       close(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
@@ -684,11 +689,15 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown, true);
-    // The popup is in the document once this effect has run; focus its first control.
+    // The popup is in the document once this effect has run; focus its first
+    // control. The cost popup's first control is a setting (Show real cost),
+    // not its action: the popup itself takes the focus, so it does not open
+    // with a ring on the checkbox; Tab reaches the checkbox first.
+    const kind = open()?.kind;
     queueMicrotask(() => {
       // A popup closed (or re-rendered) meanwhile is not focused.
       if (!popupRef?.isConnected) return;
-      const first = popupRef.querySelector<HTMLElement>(FOCUSABLE);
+      const first = kind === 'cost' ? null : popupRef.querySelector<HTMLElement>(FOCUSABLE);
       (first ?? popupRef).focus();
     });
     onCleanup(() => {
@@ -815,10 +824,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
                     />
                   </Show>
                   <Show when={current.kind === 'cost' && props.costPopupExtra}>
-                    <div
-                      class={props.costPopup ? 'mt-3 border-t border-bdr-subtle pt-2' : ''}
-                      data-testid="cost-popup-extra"
-                    >
+                    <div class={props.costPopup ? 'mt-2' : ''} data-testid="cost-popup-extra">
                       {props.costPopupExtra}
                     </div>
                   </Show>

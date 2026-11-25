@@ -72,10 +72,10 @@ export interface BudgetPauseCardProps {
 }
 
 const actionClass =
-  'rounded border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-cyan-400';
-const approveClass = `${actionClass} border-emerald-400/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25`;
+  'rounded border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-brand';
+const approveClass = `${actionClass} border-status-success/50 bg-status-success-bg text-status-success-text hover:bg-status-success/25`;
 const secondaryClass = `${actionClass} border-bdr bg-surface-card text-secondary hover:bg-surface-hover/50 hover:text-heading`;
-const cancelClass = `${actionClass} border-red-400/40 bg-transparent text-red-300 hover:bg-red-500/10`;
+const cancelClass = `${actionClass} border-status-error/40 bg-transparent text-status-error-text hover:bg-status-error-bg`;
 
 export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
   const [pending, setPending] = createSignal(false);
@@ -158,14 +158,14 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
 
   return (
     <section
-      class="border-b border-amber-400/30 bg-amber-500/10 px-4 py-2 text-xs"
+      class="border-b border-status-waiting/30 bg-status-waiting-bg px-4 py-2 text-xs"
       role="region"
       aria-label="Paused by budget"
       data-testid="budget-pause-card"
       data-session-id={props.sessionId}
       data-compact={props.compact ? 'true' : 'false'}
     >
-      <p class="font-semibold text-amber-200" data-testid="budget-pause-banner">
+      <p class="font-semibold text-status-waiting-text" data-testid="budget-pause-banner">
         <span aria-hidden="true">⏸ </span>
         Paused by budget
         <Show when={pause()}>{current => <>: {budgetHeadline(current())}</>}</Show>
@@ -178,7 +178,7 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
       </Show>
       <Show when={cache()}>
         {line => (
-          <p class="text-orange-300" data-testid="budget-cache-countdown">
+          <p class="text-status-warning-text" data-testid="budget-cache-countdown">
             {line()}
           </p>
         )}
@@ -319,7 +319,11 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
           </p>
           <Show when={customError()}>
             {error => (
-              <p class="w-full text-red-300" role="alert" data-testid="budget-custom-error">
+              <p
+                class="w-full text-status-error-text"
+                role="alert"
+                data-testid="budget-custom-error"
+              >
                 {error()}
               </p>
             )}
@@ -329,14 +333,14 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
 
       <Show when={approved()}>
         {message => (
-          <p class="mt-2 text-emerald-300" role="status" data-testid="budget-approved">
+          <p class="mt-2 text-status-success-text" role="status" data-testid="budget-approved">
             {message()}
           </p>
         )}
       </Show>
       <Show when={refused()}>
         {message => (
-          <div class="mt-2 text-red-300" role="alert" data-testid="budget-refusal">
+          <div class="mt-2 text-status-error-text" role="alert" data-testid="budget-refusal">
             <p data-testid="budget-refusal-title">{message().title}</p>
             <Show when={message().command}>
               {command => (
@@ -390,7 +394,7 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
                   <Show when={ancestorError()}>
                     {error => (
                       <p
-                        class="w-full text-red-300"
+                        class="w-full text-status-error-text"
                         role="alert"
                         data-testid="budget-ancestor-error"
                       >

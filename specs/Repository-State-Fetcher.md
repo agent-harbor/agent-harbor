@@ -1,7 +1,7 @@
 ---
 title: Repository State Fetcher
 status: Draft
-last_updated: 2026-11-23
+last_updated: 2026-11-24
 ---
 
 # Repository State Fetcher
@@ -20,7 +20,8 @@ last_updated: 2026-11-23
 > target, session-less merge observations, the daemon's SSH agent and
 > background fetching by default, each recorded where it applies. RSF-AREQ1
 > and RSF-AREQ2 restate the operator's direction of 2026-11-19; RSF-AREQ3 to
-> RSF-AREQ8 stay `[status:proposed]` (see § "Open Questions").
+> RSF-AREQ8 were confirmed 2026-11-24 by operator (relayed by fm-mgr), under
+> the design approval of 2026-11-19.
 >
 > **Milestones:** [2026-11-19-Repository-State-Fetcher](../milestones/2026-11-19-Repository-State-Fetcher.milestones.org);
 > the badge consumer is [Public-Telemetry-Badges M6](../milestones/2026-10-22-Public-Telemetry-Badges.milestones.org).
@@ -82,7 +83,7 @@ model and run no `git fetch` or `git ls-remote` of their own
 that contain the same remote cause one fetch
 (`one_mirror_per_remote_across_workspaces_and_url_forms`).
 
-### RSF-AREQ3: The fetcher uses the git access the user already has, and never asks for more `[status:proposed]`
+### RSF-AREQ3: The fetcher uses the git access the user already has, and never asks for more
 
 On a user's machine it fetches with the user's own git configuration,
 credential helpers and SSH agent, and never prompts: no terminal prompt, no
@@ -96,7 +97,7 @@ deputy. _Observed by:_ a remote that requires a credential the environment
 lacks yields `auth_required` with no process waiting on input
 (`fetcher_never_prompts_and_reports_auth_required`).
 
-### RSF-AREQ4: The fetcher never changes the user's checkouts `[status:proposed]`
+### RSF-AREQ4: The fetcher never changes the user's checkouts
 
 No ref, index, configuration, object store, hook or lock of a user's checkout
 is written, and no maintenance (`gc`, `maintenance`) runs in it, because of the
@@ -106,7 +107,7 @@ their repository's auto-gc at unexpected times. _Observed by:_ a checkout's
 `.git` is byte-identical before and after fetch rounds that observed remote
 changes (`fetcher_never_writes_the_users_checkout`).
 
-### RSF-AREQ5: Repository state stays on the machine that fetched it `[status:proposed]`
+### RSF-AREQ5: Repository state stays on the machine that fetched it
 
 The model (URLs, branch names, tips) is local data of the daemon or server
 that produced it. Only what a consumer's own spec already allows to leave
@@ -116,7 +117,7 @@ as the code. _Observed by:_ the fetcher makes no request other than Git's own
 to the repositories' remotes (`periodic_detection_sends_only_blinded_fields`
 for the one consumer that sends anything).
 
-### RSF-AREQ6: One unreachable or slow repository never delays the others `[status:proposed]`
+### RSF-AREQ6: One unreachable or slow repository never delays the others
 
 Each repository fails, times out and backs off on its own; going offline
 pauses fetching without losing the last known state, which stays readable and
@@ -127,11 +128,11 @@ forges, VPN-only hosts and dead remotes. _Observed by:_
 
 ## Non-goals
 
-- **RSF-AREQ7 `[status:proposed]`:** the fetcher does not keep the user's
+- **RSF-AREQ7:** the fetcher does not keep the user's
   checkouts up to date. Fetching into, pulling or fast-forwarding a checkout
   stays the user's (or their IDE's) action; consumers compare a checkout with
   the model read-only.
-- **RSF-AREQ8 `[status:proposed]`:** the fetcher does not query forge APIs
+- **RSF-AREQ8:** the fetcher does not query forge APIs
   (pull-request lists, review state, CI). It models what Git itself can see.
   Forge state stays with the forge integrations (badges' webhooks,
   [Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) §2 item 3).
@@ -389,7 +390,36 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    configuration, which makes every later refresh of the pool blob-less
    (measured on git 2.54.0, as `Shared-Clone-Pool-Integrity.md` §3.7 measured
    for a leaf). Retained commits are pinned at
-   `<N>/keep/<consumer>/<commit>`.
+   `<N>/keep/<consumer>/<commit>`. **A blob-less pool is fetched blob-less**
+   (amendment 35; the direction approved 2026-11-24 by operator, relayed by
+   fm-mgr; this wording pending operator review): when the pool is
+   blob-less, the fetch above carries
+   `-c remote.origin.partialclonefilter=blob:none` before `fetch`, the
+   filter a lazy read declares (rule 7), and still no `--filter`. Declared
+   for the process, the filter is `origin`'s default filter for that fetch
+   alone: Git requests `filter blob:none` and records nothing (measured on
+   git 2.54.0; `--filter=blob:none` is not needed beside it, and alone it
+   writes the key). Without it, the server answers a blob-less pool with a
+   thin pack whose deltas may be based on blobs the pool lacks (an upstream
+   change to an existing file), and with `GIT_NO_LAZY_FETCH=1` (rule 5) the
+   fetch fails with "unresolved deltas left after unpacking". The fetch adds
+   only objects and the fetcher's refs; nothing else in the pool changes, its
+   configuration included. A full pool keeps the fetch above unchanged. A
+   pool is **blob-less** when its configuration file sets
+   `remote.origin.partialclonefilter`, or when `objects/pack` holds a
+   `*.promisor` file (Git writes one beside every pack received from a
+   promisor remote under a filter; it stays after the key is removed, and
+   Reprobuild reads the same file for the same question). The check reads
+   the pool's `config` with `git config --file … --get` and lists
+   `objects/pack`, and writes nothing; a pool it cannot read is fetched as a
+   full one. `extensions.partialClone` and `remote.origin.promisor` are no
+   signal: Reprobuild gives every pool both (§3.1), full or not, and rule 3
+   requires the first. Reprobuild creates every pool full; a pool turns
+   blob-less when Git's first lazy fetch in it records
+   `remote.origin.partialclonefilter=blob:none` (reprobuild-pm
+   `issues/2026-11-12-refilled-pool-objects-go-into-promisor-packs-…`,
+   finding B), which is how the blob-less pools observed on the fleet are
+   configured.
 3. **Only an existing, matching pool is used.** The fetcher never creates or
    clones a pool. For a remote with a canonical form, the candidate path is
    `<root>/<slug>`, where `<slug>` is Reprobuild's name for each of the
@@ -451,7 +481,12 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    leaving them for Reprobuild's next refresh. A round's fetch and a keep's
    copy run with `GIT_NO_LAZY_FETCH=1`: a lazy fetch would record a filter
    (rule 7), and a checkout that borrows from the pool would wait for the
-   lock the keep holds.
+   lock the keep holds. A round's fetch therefore needs no lazy fetch in a
+   blob-less pool: it is blob-less there (rule 2, amendment 35, pending
+   operator review). A keep's copy from a checkout is not a fetch of the
+   promisor remote and cannot be filtered without leaving the commit's own
+   blobs behind; in a blob-less pool it can still meet a delta against a
+   blob the pool lacks ([`issues/2026-11-24-a-keeps-copy-…`](../issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org)).
 6. **Probe and fetch go to the pool's `origin`.** In a pool the probe is
    `git -C <pool> ls-remote --symref origin HEAD 'refs/heads/*'` and the fetch
    uses `origin`, the pool's promisor remote, so the pool's own settings for
@@ -466,7 +501,10 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    filter in the pool's configuration when none is set (measured on git
    2.54.0; Reprobuild's §3.1 pool configuration sets none); declared for the
    invocation, it leaves Git nothing to record, so the read adds objects and
-   changes no ref and no configuration. These are objects Reprobuild's own
+   changes no ref and no configuration. A round's fetch of a blob-less pool
+   declares the same option (rule 2, amendment 35). A lazy fetch asks for the
+   missing objects by id and sends no "have" lines, so its pack has no delta
+   against an object the pool lacks. These are objects Reprobuild's own
    refill would add for a reader of the same commits. Such a read is bounded
    as every process under the lock is (rule 5; amended in RSF-M1 stage 3,
    pending operator review).
@@ -712,7 +750,10 @@ As implemented (amended in RSF-M1 stage 4, pending operator review):
   the directory it happened to be started from. Every key is also a
   `TrustedScopesOnly` security-critical key, so `ah config --explain-security`
   reports a repository's (or an un-enrolled workspace file's) value as
-  ignored.
+  ignored. This scope filter is to be replaced by the daemon-wide (`host`)
+  key scope, declared once for every reader and for `--explain-security`
+  ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys),
+  proposed; direction approved 2026-11-24 by operator, relayed by fm-mgr).
 - **Ranges.** Durations are strings in the configuration duration syntax
   (`45s`, `30m`, `2h`, `7d`, a bare number of seconds) and must be positive (a
   zero interval would fetch at every pass, a zero timeout kill every round, a
@@ -999,6 +1040,10 @@ pickers in the TUI and WebUI, and "your checkout is behind" indicators read
 the model instead of running `ls-remote`. Each moves when its own milestone
 touches it.
 
+☐ Planned: [VCS activity metrics](VCS-Activity-Metrics.md) (proposed, VAM-M1)
+count every author's commits and lines from the mirrors' branches, as a
+consumer started beside the badge detector.
+
 ## Privacy
 
 `Serves: RSF-AREQ5`
@@ -1018,11 +1063,6 @@ touches it.
 
 ## Open Questions
 
-> **Decision Needed:** RSF-AREQ3 to RSF-AREQ8 were proposed with the design.
-> The operator approved the design on 2026-11-19; whether that approval
-> confirms these six as authoritative requirements is not recorded, so they
-> stay `[status:proposed]` until the operator says so.
->
 > **To verify — Reprobuild's pool lock as an interface.** Rule 5 relies on
 > Reprobuild's per-entry cross-process lock. `reprobuild-pm`
 > `spec/Workspace-And-Develop-Mode.md` requires the lock ("serialized per cache
@@ -1043,7 +1083,7 @@ touches it.
 git runner, URL policies, egress vetting and pinning moved from
 `ah-rest-server/src/workspace_feed.rs`, with `HostResolver` and the outbound
 allow-list passed in; the mirror-location abstraction with the daemon-owned
-and Reprobuild-pool (`reprobuild.rs`, stage 3) implementations; `set.rs`,
+and Reprobuild-pool (`reprobuild.rs`, stage 3; `pool_is_blob_less` and the blob-less pool's fetch, amendment 35) implementations; `set.rs`,
 `scheduler.rs`, `reader.rs`, `keeps.rs` and `config.rs` of stage 2; the
 typed `mirror-location` choice in `FetcherConfig`), the store in `ah-local-db`
 (`repository_fetcher.rs`), wiring in `ah-rest-server`
@@ -1083,3 +1123,4 @@ configured as Reprobuild's spec describes, and need no Reprobuild install.
 - [Local-Mode.md](Local-Mode.md) — the daemon's subsystems.
 - [Auto-Daemonization.md](Auto-Daemonization.md) — the daemon's environment and idle shutdown.
 - [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md) — the multi-tenant mode's credential and network rules.
+- [VCS-Activity-Metrics.md](VCS-Activity-Metrics.md) — a planned consumer: per-author commit and line metrics.

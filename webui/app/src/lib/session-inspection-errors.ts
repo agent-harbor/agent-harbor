@@ -9,6 +9,8 @@ export type FileInspectionEmptyState = {
 };
 
 const DEFAULT_EMPTY_MESSAGE = 'No files match the current filters';
+/** Nothing changed at all (no filter hides anything): not a filter's result. */
+const NO_FILES_MESSAGE = 'No files changed yet';
 const LOADING_MESSAGE = 'Inspecting session files...';
 const REMOTE_WORKSPACE_PENDING_MESSAGE =
   'Workspace inspection will be available when the session workspace is ready.';
@@ -48,13 +50,15 @@ function isRemoteWorkspacePending(error: string): boolean {
 export function fileInspectionEmptyState(
   error: string | null,
   loading = false,
+  /** Whether there are changed files the filters hide; false: none changed at all. */
+  filtered = true,
 ): FileInspectionEmptyState {
   if (!error && loading) {
     return { message: LOADING_MESSAGE, tone: 'muted' };
   }
 
   if (!error) {
-    return { message: DEFAULT_EMPTY_MESSAGE, tone: 'muted' };
+    return { message: filtered ? DEFAULT_EMPTY_MESSAGE : NO_FILES_MESSAGE, tone: 'muted' };
   }
 
   if (error === FLEET_FILES_UNAVAILABLE_MESSAGE) {

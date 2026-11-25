@@ -17,7 +17,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
-import { InstructionsCard } from '../InstructionsCard';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 
 describe('M0.6: InstructionsCard Component Tests', () => {
   afterEach(() => {
@@ -74,6 +74,38 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(input.hasAttribute('disabled')).toBe(true);
     });
 
+    it('says why it is disabled, under the field', () => {
+      render(() => (
+        <InstructionsCard onSubmit={() => {}} disabled disabledReason="The session has ended." />
+      ));
+      const reason = screen.getByTestId('instructions-disabled-reason');
+      expect(reason.textContent).toBe('The session has ended.');
+      expect(screen.getByTestId('instructions-input').getAttribute('aria-describedby')).toBe(
+        reason.id,
+      );
+    });
+
+    it('attaches validation errors to the field', () => {
+      render(() => (
+        <InstructionsCard onSubmit={() => {}} validationErrors={['Select at least one model']} />
+      ));
+      const errors = screen.getByTestId('validation-errors');
+      expect(errors.textContent).toContain('Select at least one model');
+      const input = screen.getByTestId('instructions-input');
+      expect(input.getAttribute('aria-invalid')).toBe('true');
+      expect(input.getAttribute('aria-describedby')).toBe(errors.id);
+    });
+
+    it('shows the remove-draft button in the bottom row', () => {
+      let removed = 0;
+      render(() => <InstructionsCard onSubmit={() => {}} onRemove={() => removed++} />);
+      const row = screen.getByTestId('instructions-bottom-row');
+      const remove = screen.getByRole('button', { name: 'Remove draft' });
+      expect(row.contains(remove)).toBe(true);
+      fireEvent.click(remove);
+      expect(removed).toBe(1);
+    });
+
     it('disables input when submitting', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
@@ -125,11 +157,12 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(submitButton.classList.contains('btn-danger')).toBe(true);
     });
 
-    it('is the primary button with text and the faded secondary one without', async () => {
+    it('is the primary button, disabled without text', async () => {
       render(() => <InstructionsCard onSubmit={() => {}} />);
 
-      const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.classList.contains('btn-secondary')).toBe(true);
+      const submitButton = screen.getByTestId('submit-button') as HTMLButtonElement;
+      expect(submitButton.classList.contains('btn-primary')).toBe(true);
+      expect(submitButton.disabled).toBe(true);
       await fireEvent.input(screen.getByTestId('instructions-input'), {
         target: { value: 'Some text' },
       });
@@ -142,7 +175,8 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton.textContent).toContain('Go');
       expect(submitButton.getAttribute('aria-busy')).toBe('true');
-      expect(screen.getByTestId('submit-spinner')).toBeTruthy();
+      // The spinner is the shared busy primary's (.btn-primary[aria-busy]).
+      expect(submitButton.className).toContain('btn-primary');
     });
 
     it('keeps the Go label with a spinner when unconfirmed', () => {
@@ -151,7 +185,8 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       const submitButton = screen.getByTestId('submit-button');
       expect(submitButton.textContent).toContain('Go');
       expect(submitButton.getAttribute('aria-busy')).toBe('true');
-      expect(screen.getByTestId('submit-spinner')).toBeTruthy();
+      // The spinner is the shared busy primary's (.btn-primary[aria-busy]).
+      expect(submitButton.className).toContain('btn-primary');
     });
 
     it('disables submit button when text is empty', () => {
@@ -276,7 +311,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
 
       const card = screen.getByTestId('instructions-card');
-      expect(card.classList.contains('border-yellow-500/50')).toBe(true);
+      expect(card.classList.contains('border-status-waiting/50')).toBe(true);
     });
   });
 
@@ -328,16 +363,18 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(onSubmit).toHaveBeenCalledWith('Test text');
     });
 
-    it('does not submit on Enter without modifier', async () => {
+    it('submits on Enter and leaves Shift+Enter to the text area (CARD-31)', async () => {
       const onSubmit = vi.fn();
 
       render(() => <InstructionsCard onSubmit={onSubmit} />);
 
       const input = screen.getByTestId('instructions-input');
       await fireEvent.input(input, { target: { value: 'Test text' } });
+      await fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+      expect(onSubmit).not.toHaveBeenCalled();
       await fireEvent.keyDown(input, { key: 'Enter' });
 
-      expect(onSubmit).not.toHaveBeenCalled();
+      expect(onSubmit).toHaveBeenCalledWith('Test text');
     });
   });
 

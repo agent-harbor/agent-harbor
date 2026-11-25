@@ -14,7 +14,7 @@
  * **M14 Implementation**: Advanced tooltip system for output size details.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Accent: brand-primary
  * - Background: bg-surface-hover for tooltip background
  * - Border: border-bdr
  * - Text: text-primary

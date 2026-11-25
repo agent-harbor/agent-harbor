@@ -46,6 +46,10 @@ Options:
   --tls-mode MODE         auto (default), acme, internal-ca or custom
   --cert-file PATH        custom certificate chain path in the guest
   --key-file PATH         custom private key path in the guest
+  --database-backend DB   sqlite (default) or postgresql (AH_DATABASE_BACKEND).
+                          PostgreSQL needs an instance with at least 8 GiB of RAM
+                          (the default settings); on a smaller instance
+                          PostgreSQL and the hub fail to start.
   --user-data-out FILE    write the rendered cloud-init there
   --dry-run               validate and render only; run no hcloud command
   -h, --help              this text
@@ -78,6 +82,7 @@ domain=
 acme_email=
 cert_file=
 key_file=
+database_backend=sqlite
 key_path=
 user_data_out=
 dry_run=0
@@ -116,6 +121,7 @@ while [ "$#" -gt 0 ]; do
   --tls-mode) tls_mode=$2 ;;
   --cert-file) cert_file=$2 ;;
   --key-file) key_file=$2 ;;
+  --database-backend) database_backend=$2 ;;
   --user-data-out) user_data_out=$2 ;;
   *) die "unknown argument $1" ;;
   esac
@@ -141,6 +147,10 @@ check key-file "$key_file" '^(/[A-Za-z0-9._/-]+)?$'
 case "$tls_mode" in
 auto | acme | internal-ca | custom) ;;
 *) die "--tls-mode is auto, acme, internal-ca or custom" ;;
+esac
+case "$database_backend" in
+sqlite | postgresql) ;;
+*) die "--database-backend is sqlite or postgresql" ;;
 esac
 for cidr in "${ssh_cidrs[@]}"; do
   check ssh-cidr "$cidr" '^[0-9A-Fa-f.:]+/[0-9]{1,3}$'
@@ -204,6 +214,7 @@ render_user_data() {
   text=${text//__AH_ACME_EMAIL__/$acme_email}
   text=${text//__AH_CUSTOM_CERTIFICATE_FILE__/$cert_file}
   text=${text//__AH_CUSTOM_KEY_FILE__/$key_file}
+  text=${text//__AH_DATABASE_BACKEND__/$database_backend}
   if [[ $text =~ __AH_[A-Z_]+__ ]]; then
     die "cloud-init.yaml still has an unfilled __AH_*__ marker"
   fi

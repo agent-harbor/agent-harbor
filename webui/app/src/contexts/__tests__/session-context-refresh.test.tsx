@@ -24,7 +24,7 @@ vi.mock('~/state/live-store', () => ({
   getLiveStore: mocks.getLiveStore,
 }));
 
-vi.mock('~/services/clock', async () => {
+vi.mock('@agent-harbor/webui-shared/services/clock', async () => {
   const { Effect } = await import('effect');
   return {
     getLiveClock: () => ({

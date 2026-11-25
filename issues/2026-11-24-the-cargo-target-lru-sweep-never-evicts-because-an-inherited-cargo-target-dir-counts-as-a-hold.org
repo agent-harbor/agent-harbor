@@ -1,0 +1,156 @@
+#+TITLE: The cargo-target LRU sweep never evicts, because an inherited CARGO_TARGET_DIR counts as a hold
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: ah 0.6.17 dev shell on m3 (macOS 26 aarch64, 1.9 TB volume, five concurrent agent sessions)
+  :area: scripts/lib/cargo-target-holders.sh (the "held" test: :438 proc backend, :594 lsof backend), scripts/sweep-cargo-target-lru.sh (:716 checkout-in-use), nix/devshell.nix:903 (the launch)
+  :upstream: n/a
+  :END:
+
+* Observed
+
+  The LRU sweep ran *65 times* on 2026-11-24, launched at every dev-shell
+  entry (=nix/devshell.nix:903=, =--background --max-idle-days=3
+  --keep="$CARGO_TARGET_DIR"=). It judged the volume *below its floor on 60
+  of those 65 runs*, and it evicted nothing on every single one:
+
+  #+begin_example
+    == sweep-cargo-target-lru 2026-11-24 18:14:09 +0200 pid 10277
+    root=/Users/zahary/.cache/ah/cargo-target free=71.7GiB floor=93.0GiB (default:
+      5% of the volume up to 100 GiB, at least the disk guard's + 10) cap=743.3GiB
+      max idle 3d, holders via lsof BELOW FLOOR: idle gate 1h
+    root holds 79.0GiB in 6 dir(s) (2 measured, 4 from cache)
+    keep   16c2108c3e28289c  0.0MiB  last write 15h ago  -- held: checkout
+      /Users/zahary/ah/acq-browser/agent-harbor in use: pid 440 (zsh) cwd
+    keep   4dd2165f09dcd98e  1.2GiB  last write 3h ago  -- held: checkout
+      /Users/zahary/ah/session-migration/agent-harbor-docs-push in use: pid 44118 (-zsh) cwd
+    keep   35074382290185b5  4.3GiB  last write 1h ago  -- held: pid 4393 (ah) env
+    keep   aq7-wt  15.7GiB  last write 0h ago  -- written within 1h
+    keep   52ed573aa3e65add  30.9GiB  last write 0h ago  -- current (dev shell checkout)
+    keep   f29b3676d3d00311  26.8GiB  last write 0h ago  -- held: pid 6535 (rm) fd
+    sweep-cargo-target-lru: evicted 0 dir(s), 0.0MiB (0 idle 3d or more);
+      kept 6 (held 4, current 1, written within 1h 1, not needed 0)
+  #+end_example
+
+  Every one of the 65 runs ends in =evicted 0 dir(s), 0.0MiB=. Counting the
+  reason on every kept-directory line across the day:
+
+  | keep reason                               | lines |
+  |-------------------------------------------+-------|
+  | =env= (an inherited CARGO_TARGET_DIR)     |   117 |
+  | =cwd= (a process's cwd in the *checkout*) |   114 |
+  | =current= (this dev shell, or =--keep=)   |    60 |
+  | =fd= (an open descriptor in the dir)      |    17 |
+  | written within the idle gate              |    15 |
+
+  And the processes doing the holding, by command name: =bash= 58, =ah= 33,
+  =sleep= 21, =cargo= 15, =rustc= 5, =rm= 2. A *=sleep=* holds a 4 GiB target
+  directory, for no reason but the environment it inherited.
+
+* Why
+
+  =ah_holder_scan= treats =CARGO_TARGET_DIR= or =CARGO_BUILD_TARGET_DIR= in
+  *any* live process's environment as that process holding the directory the
+  variable names — =cargo-target-holders.sh:438= on Linux (from
+  =/proc/*/environ=) and =:594= on macOS (from =ps -axEww=, =:575=). The dev
+  shell exports =CARGO_TARGET_DIR=, every process started under it inherits
+  it, and shells, =sleep=s and long-lived agent processes live for hours or
+  days. So on a host where each session has a dev shell, every target
+  directory is permanently held by something, and the sweep that
+  =nix/devshell.nix= starts 65 times a day can never evict anything.
+
+  The test is deliberate, and the reason is in the code: without it "every dev
+  shell's CARGO_TARGET_DIR [is] unseen, so it holds everything: an idle
+  shell's dir would otherwise look unheld" (=:571-574=). The intent —
+  protecting the dir a session is about to build in next — is right. Using
+  *any* inherited copy of the variable to express it is what makes the
+  mechanism inert.
+
+* What this cost, on 2026-11-24
+
+  The sanctioned reclaim being a guaranteed no-op is not a cosmetic problem:
+  it pushes the work onto unsanctioned deletes in a store five sessions share.
+
+  Free space on the volume swung between *41 GiB and 148 GiB* across six
+  hours, while the sweep reported =BELOW FLOOR= and evicted nothing. 41 GiB is
+  under the operator's 45 GiB build floor, and the clippy pre-push hook
+  refuses below 42 GiB. What actually reclaimed space was, in order: one
+  session deleting its own =debug/incremental= by hand (40 GiB, after its
+  =ah=/clippy builds ran without =CARGO_INCREMENTAL=0=); a size-mode
+  =sweep-cargo-deps --maxsize=40GB --apply= under an flock (40.08 GiB); and
+  then, at 18:14, an =rm= that removed =debug/deps= *whole* from a directory
+  three sessions build into, taking it 48.0 -> 26.8 -> 2.4 GiB in 25 minutes.
+  The sweep's own log is what caught it: =held: pid 6535 (rm) fd=.
+
+* Proposed fix
+
+  A directory is held by evidence that something is *using* it, not by a
+  string in an environment block:
+
+  1. An open fd, a mapped file, an exe or a cwd *under the directory itself*.
+  2. A live =cargo=, =rustc= or test process of that checkout.
+  3. The current dev shell's directory, which is already named explicitly by
+     =--keep= and =AH_DEV_SHELL_ROOT= and needs no environment scan.
+  4. The existing recent-write idle gate, which is what should protect a
+     session between builds — that is a *time* question, and it already has a
+     time answer.
+
+  An inherited =CARGO_TARGET_DIR= in an unrelated process then stops being a
+  hold. =AH_CARGO_TARGET_HOLDERS= already selects the backend, so the change
+  is testable on Linux against the lsof path.
+
+** One correction to that fix, before anyone implements it
+
+  Removing the =env= hold *alone* would not have changed a single eviction
+  today, and the issue should not promise that it would. The =env= and =cwd=
+  keeps are nearly equal in frequency (117 vs 114), and =cwd= is a *separate*
+  and broader test: =sweep-cargo-target-lru.sh:716= walks every live process's
+  cwd up its parents, and an idle =zsh= sitting anywhere in a checkout holds
+  *every* target dir of that workspace id. On this host each session has such
+  a shell. Of the six directories above, two were kept by =cwd= alone, two by
+  =env=, one by =current= and one by a real =fd=; strip =env= and the two it
+  protected are still protected if their checkouts hold an idle shell. The
+  0-evictions result is overdetermined, so the fix has to narrow both tests —
+  checkout-in-use should mean a *build* in that checkout (a live cargo/rustc,
+  or a write inside the idle gate), not a shell parked in it.
+
+* Verification
+
+  Per AGENTS.md this becomes a test before it becomes a fix, and the test is
+  proven by reverting the fix and watching it fail. =tests/sweep-cargo-target-lru-test=
+  is the home for it (=just test-sweep-cargo-target=). The minimum shape:
+
+  - a root below its floor, holding one idle directory whose *only* claim is a
+    live process carrying =CARGO_TARGET_DIR= for it, and an idle =zsh= in its
+    checkout: the directory is evicted;
+  - the same root where the directory has an open fd, or a live =cargo= of
+    that checkout, or a write inside the idle gate: it is kept;
+  - the current dev shell's directory (=--keep=): kept, with no environment
+    scan involved.
+
+  The first case is the regression: on today's code it is kept, which is the
+  bug.
+
+* Proposed change: CARGO_INCREMENTAL=0 in the dev shell
+
+  /A proposal for the owner of =nix/devshell.nix=, not a defect./ Nothing in
+  the repository sets =CARGO_INCREMENTAL=; the dev shell exports
+  =CARGO_TARGET_DIR= (=:865=) and leaves incremental compilation on. On
+  2026-11-24 two sessions independently filled =debug/incremental= in the
+  same shared root — 40 GiB in one target dir in about two hours, single
+  rustc sessions of 0.5-1 GiB each (=ah_cli= =dep-graph.bin= 763M and 774M,
+  =ah_rest_server= 978M and 967M), several kept per crate — while a third
+  session, which passes =CARGO_INCREMENTAL=0= on every build, held 0 bytes
+  there across a full day of clippy and test runs. The policy already
+  measures incremental at 16% of a checkout's hash
+  (=docs/contributors/Cargo-Target-Disk-Policy.md= § "Measured") and says
+  turning it off trades a cold incremental start for that space.
+
+  Exporting =CARGO_TARGET_DIR= is *not* the thing to change: relocating the
+  target out of the worktree is what it is for, and the defect above is that
+  an *inherited copy* of it counts as a hold, not that it is exported. The
+  decision here is only whether the fleet's default should be
+  =CARGO_INCREMENTAL=0=, with sessions opting back in when they want warm
+  rebuilds.

@@ -2345,12 +2345,21 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         // Account Limits AL17, sink (c): the limit windows of every response
         // this proxy serves go to the same server, with the same service
         // token, which needs the `account-limits:write` scope for them.
-        let reporter: Arc<dyn llm_api_proxy::account_limits::AccountLimitSink> = Arc::new(
-            llm_api_proxy::account_limits::IngestBufferSink::with_poster(
-                client.clone(),
-                llm_api_proxy::account_limits::INGEST_BUFFER_CAPACITY,
-            ),
+        // Milestone EWS10: the same batches carry the latest binding per
+        // account that this host records in its store (`account-bindings.json`)
+        // and the server has not acknowledged.
+        let mut sink = llm_api_proxy::account_limits::IngestBufferSink::with_poster(
+            client.clone(),
+            llm_api_proxy::account_limits::INGEST_BUFFER_CAPACITY,
         );
+        match credentials_config.storage_dir() {
+            Ok(dir) => sink = sink.with_binding_store(dir),
+            Err(error) => tracing::warn!(
+                %error,
+                "serve-remote has no credentials store; its bindings are not reported"
+            ),
+        }
+        let reporter: Arc<dyn llm_api_proxy::account_limits::AccountLimitSink> = Arc::new(sink);
         server.set_limit_reporter(reporter);
         // LOSS-AREQ1: the unspent-limits-loss counters are computed from the
         // hub's stored limit history, read with the same service token.
@@ -4358,6 +4367,10 @@ async fn run_raw_tls_mitm_launch(
         // Account Limits AL22: so is the breakage outbox token.
         .env_remove(llm_api_proxy::breakage_outbox::BREAKAGE_OUTBOX_URL_ENV)
         .env_remove(llm_api_proxy::breakage_outbox::BREAKAGE_OUTBOX_TOKEN_ENV);
+    // The telemetry vendors' credentials are this wrapper's, whose exporter has
+    // read them, and the agent exports nothing: it inherits none of them
+    // (specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle").
+    llm_api_proxy::otel::withhold_telemetry_credentials_from_the_agent(child.as_std_mut());
     // An Agent Harbor launcher started this process to run the agent (it
     // marked it, `ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`): the agent
     // this starts is marked as started by this process, the agent's actual
@@ -5828,6 +5841,12 @@ async fn run_proxy_server(
         guard.set_exchange_monitors(monitors);
     }
 
+    // `llm_proxy_request_completed` / `llm_proxy_upstream_failed`: each
+    // request is logged once its handler has chosen the client's status.
+    let app = app.layer(axum::middleware::from_fn(
+        llm_api_proxy::request_log::log_request_outcomes,
+    ));
+
     // HD-AREQ5 and HD-AREQ2: observe every exchange — capture it, redacted,
     // for the session's AHR file, and watch for the session going silent.
     let monitors = proxy.read().await.exchange_monitors().clone();
@@ -6184,6 +6203,9 @@ async fn run_test_server(
         request_log_path.as_deref(),
         &notification_event_tx,
     );
+    let app = app.layer(axum::middleware::from_fn(
+        llm_api_proxy::request_log::log_request_outcomes,
+    ));
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
@@ -12989,6 +13011,7 @@ timeline:
                 response_body_bytes: 34,
                 timing: llm_api_proxy::mitm::RequestTiming::default(),
                 usage_headers: Default::default(),
+                local_answer: false,
             })
             .expect("capture receiver must be live");
 

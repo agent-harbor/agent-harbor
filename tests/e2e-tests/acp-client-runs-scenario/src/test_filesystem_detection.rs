@@ -1238,6 +1238,8 @@ impl TestFilesystemCapabilities {
             // No cached probe field for Cursor; check the binary directly.
             AgentType::Cursor => self.llm_proxy_available && which::which("cursor-agent").is_ok(),
             AgentType::AntiGravity => self.llm_proxy_available && self.antigravity_available,
+            // No cached probe field for MiniMax Code; check the binary directly.
+            AgentType::MinimaxCode => self.llm_proxy_available && which::which("mcode").is_ok(),
         }
     }
 

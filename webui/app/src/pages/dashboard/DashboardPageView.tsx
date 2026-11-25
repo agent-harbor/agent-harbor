@@ -37,6 +37,7 @@ export function DashboardPageView(props: { vm: DashboardPageVM }) {
           inboxUrl={vm.pluginInbox!.inboxUrl()}
           eventsUrl={vm.pluginInbox!.eventsUrl()}
           tenant={vm.pluginInbox!.tenant()}
+          {...(vm.pluginInbox!.transport ? { transport: vm.pluginInbox!.transport } : {})}
         />
       </Show>
       {/* Org-Team OT4: the team switcher, rendered only when the user belongs to

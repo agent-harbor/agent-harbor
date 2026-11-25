@@ -138,6 +138,29 @@ const ONE_SHOT_ARGS: &[OneShotArgs] = &[
         subcommands: &["exec"],
         options: &[],
     },
+    // `mcode exec [prompt]` runs one headless turn
+    // (specs/3rd-Party-Agents/MiniMax-Code.md § Task start-up commands).
+    OneShotArgs {
+        agent: AgentSoftware::MinimaxCode,
+        subcommands: &["exec"],
+        options: &[],
+    },
+    // `zcode --prompt` runs one headless turn; `--target` without a prompt
+    // runs the goal headlessly too (`run.ts`).
+    OneShotArgs {
+        agent: AgentSoftware::Zcode,
+        subcommands: &[],
+        options: &[
+            OptionSpelling {
+                long: "prompt",
+                short: Some('p'),
+            },
+            OptionSpelling {
+                long: "target",
+                short: None,
+            },
+        ],
+    },
     OneShotArgs {
         agent: AgentSoftware::Amp,
         subcommands: &[],
@@ -362,6 +385,17 @@ mod tests {
                 AgentSoftware::Muse,
                 &["--trust-workspace", "exec", "hi"][..],
             ),
+            (AgentSoftware::Zcode, &["-p", "hi"][..]),
+            (AgentSoftware::MinimaxCode, &["exec", "hi"][..]),
+            (
+                AgentSoftware::MinimaxCode,
+                &["--model", "minimax/MiniMax-M3", "exec", "hi"][..],
+            ),
+            (
+                AgentSoftware::Zcode,
+                &["--mode", "yolo", "--prompt", "hi"][..],
+            ),
+            (AgentSoftware::Zcode, &["--target=ship it"][..]),
         ];
         for (agent, list) in one_shot {
             assert!(
@@ -374,6 +408,10 @@ mod tests {
             (AgentSoftware::Codex, &["--", "exec"][..]),
             (AgentSoftware::Muse, &["--", "exec"][..]),
             (AgentSoftware::Muse, &["resume", "a-session"][..]),
+            (AgentSoftware::Zcode, &["--resume", "sess_1"][..]),
+            (AgentSoftware::Zcode, &["--", "--prompt"][..]),
+            (AgentSoftware::MinimaxCode, &["--session", "mvs_1"][..]),
+            (AgentSoftware::MinimaxCode, &["--", "exec"][..]),
             (AgentSoftware::Opencode, &["--model", "x/y"][..]),
             (
                 AgentSoftware::Claude,

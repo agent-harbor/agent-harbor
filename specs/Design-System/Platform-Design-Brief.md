@@ -9,7 +9,7 @@ The Agent Harbor Platform layer — commercial features including authentication
 ## Product-Specific Patterns
 
 - Auth pages: centered card on dark page background, logo above
-- Portal sidebar: teal accent, section dividers, active-link highlight
+- Portal and admin navigation: the app's frame and underline section tabs, no area accent colour ([WebUI/portal-and-admin.md §2.1](WebUI/portal-and-admin.md#21-portal-and-admin-shell), the operator's decision of 2026-11-24)
 - Data tables: gray-800 borders, hover states, sortable headers
 - Plan cards: 3-column grid, highlighted "recommended" card with brand border
 - Billing: currency in green, status badges (green=paid, yellow=open, red=failed)

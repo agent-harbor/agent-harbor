@@ -3726,7 +3726,7 @@
     - =specs/Account-Limits-Dashboard.md=: AL-AREQ16; § "Dead accounts (AL55,
       planned)" in § Hub as the source of truth, with "Which list a surface
       shows" and "What AL55 can and cannot classify on the hub's view", and
-      § "AL55-hub: hub-side dead-account support (blocked)" after it;
+      § "AL55-hub: accounts without a usable credential" after it;
       Implementation Status (two ☐ rows); Open Questions 29 and 30
       (open) and 31 (open, with AL55-hub); Planned Changes 16
       and 17. Written before the code (2026-11-05).
@@ -3824,123 +3824,108 @@
     - =crates/ah-credentials/src/types.rs= (=AccountStatus::Retired=); =crates/ah-credentials/src/account_limits/facts.rs= (=signed_in_state=, the re-login expiry); =crates/ah-credentials/src/vault_account/view.rs= (=local_copy=).
     - =webui/shared/src/viewmodel/account-limits-vm.ts= (=AccountStateFilter=, =matchesStateFilter=, =filterAccounts=, =toDashboardModel=); =crates/ah-tui/src/account_limits/=; =crates/ah-cli/src/credentials/status.rs=, =dense_table.rs=, =hub_view.rs=.
 
-** AL55-hub: hub-side dead-account support
+** AL55-hub: accounts without a usable credential
    :PROPERTIES:
    :status: planned
-   :depends_on: AL39 AL40 AL55
-   :external_prereqs: approval of the AL55-hub spec (Account-Limits-Dashboard.md); Open Question 30 (holder-gone-after value) and Open Question 32 (the 403 reason code and `forgotten_by` value for the WebUI cookie) to confirm
+   :depends_on: AL39 AL40
+   :external_prereqs: approval of the AL55-hub spec (Account-Limits-Dashboard.md, Proposed); the operator's revision of AL-AREQ16 (conflict stated in the spec); Open Questions 33 to 37
    :complexity: large
    :owner: hub-auth
    :END:
 
 *** Goal
-    The hub side of AL-AREQ16, split from AL55 by the operator's scope
-    decision of 2026-11-05 (quoted in AL55's Goal). Accepted when:
-    - (a) each roster entry carries the registry =status=
-      (=DaemonMembers::roster= sends it; the hub stores it and keeps it
-      through the roster read);
-    - (b) the hub's list, one account and SSE =snapshot= serve =holders[]=
-      (=device_id=, =roster_received_at_ms=, =registry_status=) and =dead=
-      (=null= or =reasons= and =since_ms=), by =ah_account_limits::dead_reasons=
-      extended with =no_live_holder= (every holder's roster older than
-      =holder-gone-after=), judging =retired=, =expired= and =signed_out=
-      over the live holders only; surfaces use the served =dead=;
-    - (c) a reversible forget and undo:
-      =POST= and =DELETE /api/v1/account-limits/{account_id}/forget=,
-      =ah account-limits forget <ACCOUNT> [--undo]=, the WebUI's "Forget"
-      in a dead account's detail, the daemon's relay forwarding both
-      routes (AL40); a returning device's roster or =--undo= lists the
-      account again;
-    - (d) a tombstone table =account_limit_forgotten= on SQLite and
-      PostgreSQL; nothing is deleted;
-    - (e) any account a live device holds is refused
-      =409 has_live_holder= naming its devices;
-    - (f) an =accounts_forgotten= audit event (=forgotten_by=), also sent on
-      the stream;
-    - (g) the =holder-gone-after= setting (7 days proposed), with
-      =dead-after= as a setting of the server that classifies;
-    - (h) who may forget is decided (Open Question 31).
+    The hub side of AL-AREQ16, reworked on 2026-11-21 to the operator's
+    steer: the vault decides which accounts exist, and an account without a
+    usable credential is a level-triggered inbox alert, not a hidden "dead"
+    account. Accepted when:
+    - (a) the hub's account listing comes from the vault registry
+      (VAR-AREQ1), and leaves out roster entries the vault does not list
+      (Open Question 33);
+    - (b) the hub's list, one account and SSE =snapshot= serve
+      =credential_health= (=usable=, =renewable=, =no_usable_credential=,
+      or =null= for a retired account) and =credential_health_reasons=,
+      computed from the vault's account, credential and credential-status
+      entries (Open Questions 34, 35);
+    - (c) a =renewable= account triggers the unattended mint through its
+      hard factor (Passkey-Credential-Importer.md, Hard-Credential-
+      Enrollment-and-Transfer.md § 1.1), and a failed mint makes it
+      =no_usable_credential= (Open Question 36);
+    - (d) while an account is =no_usable_credential=, one level-triggered
+      inbox notification with =correlation_id= =account-credentials:<account_id>=
+      mirrors it, updated in place and retracted when it clears
+      (Notification-Routing.md; priority and routes: Open Question 37);
+    - (e) no account leaves the listing except by the vault's =remove=, and
+      none is hidden for its credentials or its holders.
 
 *** Spec Changes
-    - =specs/Account-Limits-Dashboard.md= § "AL55-hub: hub-side dead-account
-      support", Implementation Status (a ☐ row), Open Question 31
-      and Planned Changes 17 (2026-11-05). With the work: the REST API table
-      (the forget routes, =accounts_forgotten=) and § "Which accounts the hub
-      lists" (the tombstone rule); =specs/CLI/account-limits.md= (=forget=).
+    - =specs/Account-Limits-Dashboard.md= § "AL55-hub: accounts without a
+      usable credential" (reworked 2026-11-21), Implementation Status row,
+      Open Questions 31 (moot if approved), 32 (withdrawn) and 33 to 37, and
+      Planned Changes 17. The forget, tombstone and holder design of
+      2026-11-14 is withdrawn.
 
 *** Proposed code slices (for review; none starts before the spec is approved)
-    - =S1 registry status=: the daemon's roster sends an optional =status=;
-      =roster_union= keeps it; the hub stores it per device. Old daemons send
-      none. Tests: the union keeps status, and an old roster reads without it.
-    - =S2 holders and dead on reads=: keep each account's devices with their
-      =received_at_ms=; serve =holders= and =dead= on the list, the one-account
-      read and the SSE snapshot, via =dead_reasons= extended with
-      =no_live_holder=. Depends on S1. Tests: the shared vectors (extended for
-      =no_live_holder=) and a gone-device fixture.
-    - =S3 tombstone, forget and undo, audit=: migration =account_limit_forgotten=
-      on SQLite and PostgreSQL; =POST= and =DELETE= on =/forget=; the Option B
-      credential check (=403= for a device key, proxy token, executor and agent
-      token); =409 has_live_holder=; the =accounts_forgotten= event. Tests: every
-      refusal, the undo, a returning device relisting the account, and an audit
-      row per action. Depends on S2.
-    - =S4 surfaces=: =ah account-limits forget <ACCOUNT> [--undo]=, the WebUI
-      "Forget" with its named confirmation, and the daemon relay forwarding both
-      routes (AL40). Depends on S3.
-    - =S5 settings=: =credentials.account-limits.holder-gone-after= and
-      =dead-after= on the server. Their values are confirmed with OQ 30. Can
-      land with S2.
+    - =S1 vault-sourced listing=: the hub reads the vault registry and lists
+      its accounts; roster entries the vault does not list are left out.
+      Tests: a roster-only fixture entry is not listed; a vault account no
+      device reports is listed.
+    - =S2 credential health=: =credential_health= and its reasons on the
+      list, one account and the SSE snapshot, from the vault's credential
+      and credential-status entries. Depends on S1. Tests: one fixture per
+      state and per reason.
+    - =S3 the alert=: the level-triggered notification, its update in place
+      and its retraction on each way out of the state. Depends on S2.
+    - =S4 renewal=: a =renewable= account starts the unattended mint; a
+      failed mint moves it to =no_usable_credential=. Depends on S2 and on
+      the Passkey Credential Importer's virtual authenticator.
+    - =S5 surfaces=: the WebUI, TUI and CLI show the state in the main
+      table. Depends on S2.
 
 *** Status
-    Pending: the operator's assignment of ownership (escalated 2026-11-05;
-    the same question as the pending orphan test-account purge). Owner:
-    unassigned. Nothing is implemented, and nothing here may start until
-    the operator assigns it; Open Question 31 is decided with that
-    assignment. The coordination list that AL55 first addressed to a hub
-    owner is the content of this milestone: (1) store each roster entry's
-    =status=; (2) a roster read keeping each account's devices and times,
-    and =holders= / =dead= on the hub's list, one account and =snapshot=;
-    (3) the forget routes, the tombstone table (SQLite and PostgreSQL) and
-    the =409 has_live_holder= refusal; (4) the =accounts_forgotten= event
-    and its audit record; (5) the authorization of Open Question 31;
-    (6) =holder-gone-after= and =dead-after= as server settings.
+    Proposed spec, not approved; reworked 2026-11-21. Nothing is
+    implemented. AL-AREQ16 conflicts with the steer in its "no-holder" and
+    "expired/signed-out" kinds and needs the operator's revision; AL55's
+    device-side design (account-limits) conflicts the same way.
 
 *** Deliverables
-    - [X] Spec: § "AL55-hub" and Open Question 31 (2026-11-05).
-    - [ ] Device: the roster entry's =status= sent by =DaemonMembers::roster=.
-    - [ ] Hub: =status= kept by =roster_union=; =holders= and =dead= on the hub's reads; =holder-gone-after= and =dead-after= settings.
-    - [ ] Hub: the forget routes, the =account_limit_forgotten= migrations (SQLite, PostgreSQL), the listing rule, =409 has_live_holder=, =accounts_forgotten=; the relay of the two routes (AL40).
-    - [ ] CLI: =ah account-limits forget [--undo]=; WebUI: the "Forget" button with its confirmation.
+    - [X] Spec: § "AL55-hub" reworked, Proposed (2026-11-21).
+    - [ ] Hub: the vault-sourced listing (S1).
+    - [ ] Hub: =credential_health= on reads (S2).
+    - [ ] Hub: the level-triggered alert (S3).
+    - [ ] Hub: the unattended renewal of a =renewable= account (S4).
+    - [ ] Surfaces: the state in the WebUI, TUI and CLI (S5).
     - [ ] Tests below, each with its falsifying mutation run red and restored.
     - [ ] The NEEDS-LIVE step below.
 
 *** Verification
-    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=, the PostgreSQL legs with the snapshot daemon; WebUI runs with the app's vitest, tsc, eslint and prettier. Invented fixtures only (devices =dev-a=, =dev-gone=; accounts =claude:alpha-1=, =codex:lab-old=).
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=. Invented fixtures only (accounts =claude:alpha-1=, =codex:lab-old=, =codex:roster-only=).
 
-    - test_name: test_al55hub_the_hub_serves_holders_and_dead
+    - test_name: test_al55hub_listing_comes_from_the_vault
       file: crates/ah-rest-server/tests/account_limits_hub_view.rs
-      description: A real hub store with rosters from =dev-a= (now) and =dev-gone= (8 days ago, the fixture clock): =codex:lab-old=, named only by =dev-gone=, is served =dead= =no_live_holder= with both rosters' times; =claude:alpha-1=, named by both, is live; a roster entry's =status= =retired= reaches =holders[].registry_status=; the roster union still lists both (Open Question 19).
+      description: A vault listing =claude:alpha-1= and =codex:lab-old=, and a device roster naming =codex:roster-only=: the hub lists the two vault accounts, =codex:lab-old= although no device reports it, and not =codex:roster-only=.
       status: pending
-      falsifying_mutation: =roster_union= dropping old rosters (an age bound): red.
-    - test_name: test_al55hub_forget_is_reversible_and_refused_for_a_live_holder
+      falsifying_mutation: the listing taken from =roster_union=: red.
+    - test_name: test_al55hub_credential_health_states
       file: crates/ah-rest-server/tests/account_limits_hub_view.rs
-      description: On SQLite and PostgreSQL: forgetting =codex:lab-old= removes it from the list and records and sends =accounts_forgotten=, deleting no window or facts row; =dev-gone= pushing a roster naming it lists it again; =--undo= after a forget lists it again; forgetting =claude:alpha-1= answers =409 has_live_holder= naming =dev-a=; a proxy service token is refused =403=.
+      description: =claude:alpha-1= with a usable rotatable member is =usable=; =codex:lab-old= with every credential signed out and a hard factor allowed to mint is =renewable=; the same with no hard factor is =no_usable_credential=, with each credential's reason; a retired account is =null=.
       status: pending
-      falsifying_mutation: the forget deleting the account's rows: red; the forget accepted for a live holder: red.
-    - test_name: test_al55hub_cli_forget
-      file: crates/ah-cli/tests/account_limits_hub_view.rs
-      description: =ah account-limits forget= against the fixture hub exits 0 for an account no device holds and 1 for a live holder, naming the devices; =--undo= exits 0.
+      falsifying_mutation: a hard factor counted as a usable credential: red.
+    - test_name: test_al55hub_alert_is_level_triggered
+      file: crates/ah-rest-server/tests/account_limits_credential_alert.rs
+      description: An account entering =no_usable_credential= publishes one notification with =correlation_id= =account-credentials:<id>=; two more evaluation passes update it in place (one inbox item, no re-alert); a fresh sign-in retracts it; a retire retracts it.
       status: pending
+      falsifying_mutation: a new =correlation_id= per pass: red.
 
 *** Manual steps required
-    NEEDS-LIVE (the operator, after a re-pin that carries AL55-hub; reported by count and reason only, never an account name, id, device id or token):
+    NEEDS-LIVE (the operator, after a re-pin that carries AL55-hub; reported by count and state only, never an account name, id, device id or token):
 
-    1. Open =/portal/account-limits=. Success: entries no device holds are in the "Dead accounts (N)" group with their reasons.
-    2. Forget one of them, from the WebUI or =ah account-limits forget=. Success: it leaves the group; =--undo= brings it back.
-    3. Try to forget an account a live device holds. Success: refused, naming the device and the credential verb.
+    1. Open =/portal/account-limits=. Success: every vault account is listed, and each one without a usable credential shows that state.
+    2. Open the inbox. Success: one item per account without a usable credential, and none for a retired account.
+    3. Sign in again on one of them. Success: its inbox item disappears and its state reads =usable=.
 
 *** Modules to Study & Entry Points
-    - =crates/ah-local-db/src/account_limits.rs= (=roster_union=, =device_roster=, =DeviceRosterAccount=) and =migrations/20261031000100_account_limit_hub_view.up.sql=; =crates/ah-rest-server/src/handlers/account_limits.rs= (=read_accounts_from=, =add_device_status=).
-    - =crates/ah-rest-server/src/account_limits/sync.rs= (=DaemonMembers::roster=, =ROSTER_RESEND_PERIOD_MS=); =crates/ah-rest-server/src/account_limits/relay.rs=.
+    - =crates/ah-rest-server/src/handlers/account_limits.rs= (=read_accounts_from=) and =crates/ah-local-db/src/account_limits.rs= (=roster_union=).
+    - The vault registry and credential-status entries (Vault-Account-Credentials.md); the notification router's =retract_by_correlation= (Notification-Routing.md).
 
 * References
   - [[file:2026-10-21-Account-Limits-Dashboard.milestones.org][2026-10-21-Account-Limits-Dashboard.milestones.org]]: AL1-AL38, the original file this one was split from on 2026-11-04, with the plan's Introduction and the AL0 review responses.

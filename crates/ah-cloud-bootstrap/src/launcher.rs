@@ -41,6 +41,17 @@ pub const HUB_TLS_ENV_PATH: &str = "/etc/ah/hub-tls.env";
 /// certificate paths) for the image's first-boot unit.
 pub const HUB_LAUNCHER_ENV_PATH: &str = "/etc/ah/hub-launcher.env";
 
+/// Allowed values of the launcher's `database_backend` parameter, written as
+/// `AH_DATABASE_BACKEND` into [`HUB_LAUNCHER_ENV_PATH`]. They are the profiles
+/// the image's first-boot selector accepts
+/// (`crates/ah-cli/src/server/hub_selection.rs`; `specs/One-Click-Cloud-Launchers.md`
+/// § Runtime Selection of TLS Mode and Database, §1).
+pub const DATABASE_BACKENDS: [&str; 2] = ["sqlite", "postgresql"];
+
+/// The default database backend. A `hub-launcher.env` without the key means
+/// the same on the appliance side.
+pub const DATABASE_BACKEND_DEFAULT: &str = "sqlite";
+
 /// File-system label of the `/var/lib/ah` data volume
 /// (`dataVolume.device = "/dev/disk/by-label/ah-data"`).
 pub const DATA_VOLUME_LABEL: &str = "ah-data";
@@ -281,6 +292,12 @@ pub struct LauncherParams {
     pub ssh_from_cidrs: Vec<String>,
     /// Instance identifier.
     pub vm_id: String,
+    /// The hub's database (`database_backend` in Terraform, `DatabaseBackend`
+    /// in CloudFormation, `databaseBackend` in ARM/Bicep): one of
+    /// [`DATABASE_BACKENDS`], written as `AH_DATABASE_BACKEND`. It is a string
+    /// rather than an enum because it mirrors what a stack parameter carries,
+    /// and [`LauncherParams::validate`] is what refuses any other value.
+    pub database_backend: String,
 }
 
 /// Why launcher parameters were refused.
@@ -349,6 +366,7 @@ impl LauncherParams {
             ssh_public_key: ssh_public_key.into(),
             ssh_from_cidrs: Vec::new(),
             vm_id: vm_id.into(),
+            database_backend: DATABASE_BACKEND_DEFAULT.to_string(),
         }
     }
 
@@ -375,6 +393,19 @@ impl LauncherParams {
     /// before an instance exists.
     pub fn validate(&self) -> Result<(), LauncherError> {
         check_chars("vm_id", &self.vm_id, "-_.")?;
+        // Exact, case-sensitive match against the allowed list: the value is
+        // written into an environment file, and the image's selector refuses
+        // anything else.
+        if !DATABASE_BACKENDS.contains(&self.database_backend.as_str()) {
+            return Err(LauncherError::BadValue {
+                field: "database_backend",
+                reason: format!(
+                    "{:?} is not one of {}",
+                    self.database_backend,
+                    DATABASE_BACKENDS.join(", ")
+                ),
+            });
+        }
         if self.ssh_public_key.is_empty()
             || self.ssh_public_key.chars().any(|c| c.is_control())
             || !self.ssh_public_key.starts_with("ssh-")
@@ -525,12 +556,13 @@ impl LauncherParams {
     pub fn launcher_env(&self) -> String {
         let g = |o: &Option<String>| o.clone().unwrap_or_default();
         format!(
-            "AH_TLS_MODE={}\nAH_PUBLIC_DOMAIN={}\nAH_ACME_EMAIL={}\nAH_TLS_CUSTOM_CERT_FILE={}\nAH_TLS_CUSTOM_KEY_FILE={}\n",
+            "AH_TLS_MODE={}\nAH_PUBLIC_DOMAIN={}\nAH_ACME_EMAIL={}\nAH_TLS_CUSTOM_CERT_FILE={}\nAH_TLS_CUSTOM_KEY_FILE={}\nAH_DATABASE_BACKEND={}\n",
             self.tls_mode.as_str(),
             g(&self.public_domain),
             g(&self.acme_email),
             g(&self.custom_certificate_file),
             g(&self.custom_key_file),
+            self.database_backend,
         )
     }
 

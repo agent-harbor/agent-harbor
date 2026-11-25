@@ -37,6 +37,8 @@ const apiClientMock = vi.hoisted(() => ({
   exportConversationDocument: vi.fn(),
   subscribeToSessionEvents: vi.fn(),
   getSessionTerminalWsUrl: vi.fn(),
+  // The workspace switcher's counters: none here (WSIX-AREQ2 shows no counts).
+  getWorkspaceIndex: vi.fn(() => Promise.reject(new Error('no workspace index'))),
 }));
 
 // xterm.js is a browser/canvas library; mock it so the panel mounts under jsdom.
@@ -153,13 +155,13 @@ vi.mock('../../../hooks/useSudoApprovals', () => ({
 // NOTE: TaskDetailsShell is intentionally NOT mocked so the real three-column
 // layout (and its files-panel collapse) is exercised.
 
-vi.mock('../../../components/task-details/ModifiedFiles', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/ModifiedFiles', () => ({
   ModifiedFiles: () => <div data-testid="modified-files" />,
 }));
 
 // The card's bottom row as the page fills it (the view switch, the spend and the
 // context), and its text area unless collapsed (the Terminal view).
-vi.mock('../../../components/task-details/InstructionsCard', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/InstructionsCard', () => ({
   InstructionsCard: (props: {
     collapsed?: boolean;
     leading?: JSX.Element;
@@ -178,7 +180,7 @@ vi.mock('../../../components/task-details/InstructionsCard', () => ({
   ),
 }));
 
-vi.mock('../../../components/task-details/FileDiff', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/FileDiff', () => ({
   FileDiff: () => <div data-testid="file-diff" />,
 }));
 
@@ -186,23 +188,15 @@ vi.mock('../../../components/task-details/TaskDiffSummary', () => ({
   TaskDiffSummary: () => <div data-testid="task-diff-summary" />,
 }));
 
-vi.mock('../../../components/task-details/FeedbackBadge', () => ({
-  FeedbackBadge: () => <button data-testid="feedback-badge" />,
-}));
-
 vi.mock('../../../components/task-details/FeedbackResponse', () => ({
   FeedbackResponse: () => <div data-testid="feedback-response" />,
 }));
 
-vi.mock('../../../components/task-details/SemanticSearchPanel', () => ({
-  SemanticSearchPanel: () => <div data-testid="semantic-search-panel" />,
-}));
-
-vi.mock('../../../components/task-details/ContextFilesPanel', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/ContextFilesPanel', () => ({
   ContextFilesPanel: () => <div data-testid="context-files-panel" />,
 }));
 
-vi.mock('../../../components/task-details/SessionBreadcrumbs', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/SessionBreadcrumbs', () => ({
   SessionBreadcrumbs: (props: { currentSessionId: string; trailing?: unknown }) => (
     <div data-testid="session-breadcrumbs">
       current:{props.currentSessionId}
@@ -215,7 +209,7 @@ vi.mock('../../../components/task-details/ManagerPopupHeader', () => ({
   ManagerPopupHeader: () => <div data-testid="manager-popup-header" />,
 }));
 
-vi.mock('../../../components/task-details/SessionTimelineScrubber', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/SessionTimelineScrubber', () => ({
   SessionTimelineScrubber: () => <div data-testid="session-timeline-scrubber" />,
 }));
 
@@ -223,15 +217,15 @@ vi.mock('../../../components/task-details/OpenInIdeButton', () => ({
   OpenInIdeButton: () => <button data-testid="open-in-ide" />,
 }));
 
-vi.mock('../../../components/task-details/SnapshotBrowser', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/SnapshotBrowser', () => ({
   SnapshotBrowser: () => <div data-testid="snapshot-browser" />,
 }));
 
-vi.mock('../../../components/task-details/TaskHealthChips', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/TaskHealthChips', () => ({
   TaskHealthChips: () => <div data-testid="task-health-chips" />,
 }));
 
-vi.mock('../../../components/task-details/cards/SudoApprovalCard', () => ({
+vi.mock('@agent-harbor/webui-shared/components/task-details/cards/SudoApprovalCard', () => ({
   SudoApprovalCard: () => <div data-testid="sudo-approval-card" />,
 }));
 
@@ -414,22 +408,54 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
   // search / share / IDE icons before the files toggle, and the informational chips
   // in the page status bar at the bottom, never in the top bar.
   it('tdp_areq2_header_is_one_control_row_and_the_info_lives_in_the_status_bar', async () => {
+    // A plan, so the header shows its progress pie.
+    apiClientMock.getTaskMilestones.mockResolvedValue({
+      taskId: 'task-loop-1',
+      pendingFeedback: [],
+      files: [
+        {
+          path: 'specs/plan.milestones.org',
+          title: 'Plan',
+          status: 'in_progress',
+          milestones: [
+            {
+              id: 'm1',
+              title: 'First',
+              status: 'completed',
+              deliverables: { done: 1, total: 1 },
+              verifications: { passing: 0, failing: 0, pending: 0 },
+            },
+            {
+              id: 'm2',
+              title: 'Second',
+              status: 'in_progress',
+              deliverables: { done: 0, total: 1 },
+              verifications: { passing: 0, failing: 0, pending: 0 },
+            },
+          ],
+          summary: { totalMilestones: 2, completedMilestones: 1, progressPercent: 50 },
+        },
+      ],
+    });
     render(() => <TaskDetailsPage />);
     await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
 
     const header = screen.getByTestId('task-details-header');
     const main = within(header).getByTestId('task-details-header-main');
     const controls = within(header).getByTestId('task-details-header-controls');
+    await waitFor(() => expect(within(main).queryByTestId('breadcrumb-progress')).not.toBeNull());
 
-    // The row, in order: sidebar toggle, menu, the workspace switcher, the
-    // priority light in front of the one breadcrumb, the crumb icons ending in
-    // the IDE icon, the search, the files toggle.
+    // The row, in order: sidebar toggle, menu, the workspace switcher, then
+    // title › progress pie › priority (the operator, 2026-11-24: "We can also
+    // move the title before the progress bar circle and the priority setter."),
+    // the crumb icons ending in the IDE icon, the search, the files toggle.
     const order = [
       within(main).getByTestId('task-details-left-sidebar-toggle'),
       within(main).getByRole('button', { name: 'Menu' }),
       within(main).getByTestId('workspace-switcher'),
-      within(main).getByTestId('priority-light'),
       within(main).getByTestId('session-breadcrumbs'),
+      within(main).getByTestId('breadcrumb-progress'),
+      within(main).getByTestId('priority-light'),
       within(main).getByTestId('open-ide-desktop-actions'),
       within(controls).getByTestId('semantic-search-toggle'),
       within(main).getByTestId('task-details-right-sidebar-toggle'),
@@ -520,13 +546,13 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     await waitFor(() => expect(screen.queryByTestId('terminal-panel')).not.toBeNull());
     expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('false');
     const toggle = screen.getByTestId('terminal-watch-only-toggle');
-    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
 
     fireEvent.click(toggle);
     await waitFor(() =>
       expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('true'),
     );
-    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
     expect(screen.queryByTestId('terminal-readonly-reason')).not.toBeNull();
     expect(apiClientMock.getSessionTerminalWsUrl).toHaveBeenLastCalledWith(
       'implementation-session',

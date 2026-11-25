@@ -29,7 +29,7 @@ import type { Session, SessionPriority } from '@agent-harbor/rest-client';
 
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 
-import type { TaskListItemProps } from '../../components/task-details/TaskListItem';
+import type { TaskListItemProps } from '@agent-harbor/webui-shared/components/task-details/TaskListItem';
 
 import type {
   CampaignState,
@@ -60,8 +60,11 @@ export interface CampaignNode {
   title: string;
   planPath: string;
   state: CampaignState;
+  /** Milestones completed and in all. */
   completed: number;
   total: number;
+  /** Deliverables checked and in all, when the record has them. */
+  deliverables?: { done: number; total: number };
   currentMilestone?: string;
   sessions: SessionNode[];
 }
@@ -336,6 +339,14 @@ export function buildHomeTree(input: {
           state: c.state,
           completed: c.milestonesCompleted,
           total: c.milestonesTotal,
+          ...(c.deliverablesTotal !== undefined && c.deliverablesTotal > 0
+            ? {
+                deliverables: {
+                  done: c.deliverablesCompleted ?? 0,
+                  total: c.deliverablesTotal,
+                },
+              }
+            : {}),
           ...(c.currentMilestone ? { currentMilestone: c.currentMilestone } : {}),
           sessions,
         };

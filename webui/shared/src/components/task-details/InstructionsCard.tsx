@@ -8,8 +8,10 @@
  *
  * Features (all optional, controlled by props):
  * - Text area for user input with auto-save indicator
- * - TomSelect-based repository and branch selectors
- * - ModelMultiSelect with instance counters
+ * - Autocomplete (`autocomplete`: the shared `AutocompleteVM`, whose mode
+ *   decides the triggers; the one `AutocompleteMenu` and ghost text)
+ * - Enter sends; Ctrl+Enter / ⌘+Enter sends and stays (`onSubmitAndStay`)
+ * - ModelsDropdown (the one agent picker) with instance counters
  * - Arena mode toggle
  * - Validation error badges
  * - Spec suggestions panel
@@ -20,10 +22,11 @@
  * - Remove button (for draft cards)
  */
 
-import { children, createSignal, Show, For, type JSX } from 'solid-js';
+import { children, createSignal, createUniqueId, Show, For, type JSX } from 'solid-js';
 
+import type { AutocompleteVM } from '../../viewmodel/autocomplete-vm.js';
+import { COMPOSER_PROSE, ComposerField } from './ComposerField.js';
 import { ModelsDropdown, type ModelEntry } from '../common/ModelsDropdown.js';
-import { Icon } from '../common/Icon/index.js';
 import { barIconButtonClass } from './bar-icon-button.js';
 import { SaveStatus, type SaveStatusType } from '../task-feed/draft/SaveStatus.js';
 import {
@@ -39,8 +42,20 @@ import { LaunchOptionsModal } from '../task-feed/draft/LaunchOptionsModal.js';
 export type SubmissionState = 'idle' | 'submitting' | 'unconfirmed' | 'confirmed';
 
 export interface InstructionsCardProps {
-  /** Callback when instructions are submitted */
+  /** Enter (or Go): send the instructions. */
   onSubmit: (text: string) => void;
+  /**
+   * Ctrl+Enter (⌘+Enter on macOS): send and stay, the composer cleared for
+   * the next one (WHOME-AREQ10, the new-conversation page's rapid fire).
+   * Absent: Ctrl+Enter sends as Enter does.
+   */
+  onSubmitAndStay?: (text: string) => void;
+  /**
+   * The composer's autocomplete (WAC-AREQ1): the page's `AutocompleteVM`,
+   * whose mode (a new task or a running session) decides what it offers.
+   * Absent: no completion.
+   */
+  autocomplete?: AutocompleteVM;
   /** Callback when stop button is clicked */
   onStop?: () => void;
   /** Whether an agent is currently processing */
@@ -57,6 +72,8 @@ export interface InstructionsCardProps {
   initialText?: string;
   /** Whether the input is disabled */
   disabled?: boolean;
+  /** Why it is disabled, shown under the field with a lock (CARD-34). */
+  disabledReason?: string;
 
   // -- Model selection --
   /** Whether to show the model selector (default: true) */
@@ -203,7 +220,6 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   const collapsedControls = children(() => props.collapsedControls);
   const [text, setText] = createSignal(props.initialText ?? '');
   const [showOptions, setShowOptions] = createSignal(false);
-
   const isDisabled = () =>
     props.disabled ||
     props.submissionState === 'submitting' ||
@@ -211,74 +227,72 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
   const canSubmit = () => text().trim().length > 0 && !isDisabled();
 
-  const handleSubmit = () => {
+  const handleSubmit = (stay = false) => {
     if (!canSubmit()) return;
-    props.onSubmit(text().trim());
-    if (props.submissionState !== 'submitting') {
-      setText('');
-    }
-  };
-
-  const handleKeyDown = (e: KeyboardEvent) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault();
-      handleSubmit();
-    }
-    props.onPromptKeyDown?.(e);
-  };
-
-  const handleInput = (value: string) => {
-    setText(value);
-    props.onPromptInput?.(value);
+    const value = text().trim();
+    if (stay && props.onSubmitAndStay) props.onSubmitAndStay(value);
+    else props.onSubmit(value);
+    // Sending and staying clears at once, for the next one (WHOME-AREQ10).
+    if (props.submissionState !== 'submitting' || stay) setText('');
   };
 
   const isSending = () =>
     props.submissionState === 'submitting' || props.submissionState === 'unconfirmed';
 
   /**
-   * Go is the shared primary button (CARD-23); empty, it is the bordered
-   * button, faded (CARD-24: visibly disabled, label >= 3:1); while the agent
-   * works it is Stop in the danger style. One fixed width, so the swap and
-   * the sending spinner never move the row.
+   * Go is the shared primary button (CARD-23); empty, it is the one disabled
+   * primary (CARD-24: a neutral fill with the muted label, the look of every
+   * disabled dialog primary); sending, the brand fill faded with a spinner;
+   * while the agent works it is Stop in the danger style. One fixed width,
+   * so the swap and the sending spinner never move the row.
    */
-  const submitButtonClass = () => {
-    if (props.isProcessing) return 'btn-danger';
-    if (!canSubmit()) return 'btn-secondary';
-    return 'btn-primary';
-  };
+  const submitButtonClass = () => (props.isProcessing ? 'btn-danger' : 'btn-primary');
+
+  const hasValidationErrors = () => (props.validationErrors?.length ?? 0) > 0;
+  const validationId = `instructions-validation-${createUniqueId()}`;
+  const disabledId = `instructions-disabled-${createUniqueId()}`;
 
   const submitButtonTitle = () => {
     if (props.isProcessing) return 'Stop the agent';
     if (isSending()) return 'Sending…';
     if (!canSubmit()) return props.disabled ? 'The input is disabled' : 'Type an instruction first';
-    return 'Send (Ctrl+Enter)';
+    return props.onSubmitAndStay
+      ? 'Send and open (Enter) · Send and stay here (Ctrl+Enter / ⌘+Enter)'
+      : 'Send (Enter)';
   };
 
   return (
     <div
       class={`
         @container relative
-        ${props.flush ? 'bg-transparent' : 'bg-surface-overlay border rounded-lg'}
+        ${props.flush ? 'bg-transparent' : 'bg-surface-input border rounded-lg'}
         text-xs leading-relaxed
         transition-all duration-200
         ${
           props.isForkMode
             ? props.flush
-              ? 'ring-1 ring-inset ring-yellow-500/40'
-              : 'border-yellow-500/50 ring-1 ring-yellow-500/20'
+              ? 'ring-1 ring-inset ring-status-waiting/40'
+              : 'border-status-waiting/50 ring-1 ring-status-waiting/20'
             : props.flush
               ? ''
-              : 'border-bdr'
+              : // The card is the input (one frame, Design-System.md "Borders"):
+                // the >= 3:1 control edge, brand while typing, the error edge
+                // with a validation error; the field and the picker inside it
+                // draw no edge of their own.
+                hasValidationErrors()
+                ? 'border-status-error'
+                : 'border-bdr-interactive focus-within:border-brand focus-within:ring-1 focus-within:ring-brand'
         }
       `}
       data-testid="instructions-card"
+      data-popup-boundary
       data-submission-state={props.submissionState ?? 'idle'}
       data-fork-mode={props.isForkMode ?? false}
     >
       {/* Fork mode indicator */}
       <Show when={props.isForkMode}>
         <div
-          class="absolute -top-3 left-4 z-10 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-surface-overlay border border-yellow-500/50 text-xs font-medium text-yellow-400"
+          class="absolute -top-3 left-4 z-10 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-surface-overlay border border-status-waiting/50 text-xs font-medium text-status-waiting-text"
           data-testid="fork-indicator"
         >
           <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -293,66 +307,114 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </div>
       </Show>
 
-      {/* Remove button (draft mode) */}
-      <Show when={props.onRemove}>
-        <button
-          onClick={() => props.onRemove?.()}
-          class="absolute top-1 right-1 flex h-7 w-7 cursor-pointer items-center justify-center rounded text-muted text-[11px] transition-colors hover:bg-red-900/50 hover:text-red-400 focus-visible:ring-2 focus-visible:ring-cyan-400"
-          aria-label="Remove draft"
-          title="Remove draft task"
-        >
-          <Icon variant="close" size="xs" />
-        </button>
-      </Show>
-
       <Show when={!props.collapsed}>
         {/* The text area is visibly an input in both themes (CARD-2, HOME-37):
             the input fill, a >= 3:1 boundary and a focus ring; it grows with
             its content up to 40 % of the viewport, then scrolls (CARD-3). */}
         <div class="relative px-3 pt-2 pb-2">
           <div
-            class={`rounded-md border border-bdr-interactive bg-surface-input px-2.5 py-1.5 transition-colors focus-within:border-brand focus-within:ring-1 focus-within:ring-brand ${
-              isDisabled() ? 'cursor-not-allowed opacity-60' : ''
-            }`}
+            class={`rounded-md px-2.5 py-1.5 transition-colors ${
+              props.flush
+                ? `border bg-surface-input focus-within:border-brand focus-within:ring-1 focus-within:ring-brand ${
+                    hasValidationErrors() ? 'border-status-error' : 'border-bdr-interactive'
+                  }`
+                : ''
+            } ${isDisabled() ? 'cursor-not-allowed opacity-60' : ''}`}
             data-testid="instructions-field"
           >
-            <textarea
+            <ComposerField
               ref={props.registerPromptTextarea}
               value={text()}
-              onInput={e => handleInput(e.currentTarget.value)}
-              onFocus={() => props.onPromptFocus?.()}
-              onKeyDown={handleKeyDown}
+              onValue={value => {
+                setText(value);
+                props.onPromptInput?.(value);
+              }}
+              onSend={stay => handleSubmit(stay)}
+              autocomplete={props.autocomplete}
+              onKeyDown={props.onPromptKeyDown}
+              onFocus={props.onPromptFocus}
               placeholder={props.placeholder ?? 'Enter your instructions...'}
               disabled={isDisabled()}
               rows={2}
               class={`
-            block w-full bg-transparent text-primary font-manrope text-(length:--content-prose-size) leading-(--content-prose-line)
+            block w-full bg-transparent text-primary ${COMPOSER_PROSE}
             placeholder:text-muted resize-none outline-none [field-sizing:content] min-h-[2lh] max-h-[40vh] overflow-y-auto
             ${isDisabled() ? 'cursor-not-allowed' : ''}
-            ${props.onRemove ? 'pr-8' : ''}
           `}
-              data-testid="instructions-input"
-              aria-label="Instructions input"
+              ghostClass={COMPOSER_PROSE}
+              testId="instructions-input"
+              sendAndStay={Boolean(props.onSubmitAndStay)}
+              ariaLabel="Instructions input"
+              ariaInvalid={hasValidationErrors()}
+              ariaDescribedBy={
+                [
+                  hasValidationErrors() ? validationId : '',
+                  props.disabled && props.disabledReason ? disabledId : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ') || undefined
+              }
             />
           </div>
+          {/* Validation errors, attached to the field (CARD-37): 12 px
+              error text with an alert icon, the field's edge in the error
+              colour; no chip boxes. */}
+          <Show when={hasValidationErrors()}>
+            <ul
+              id={validationId}
+              class="mt-1 space-y-0.5 text-xs text-status-error-text"
+              data-testid="validation-errors"
+            >
+              <For each={props.validationErrors}>
+                {error => (
+                  <li class="flex items-center gap-1.5">
+                    <svg
+                      class="h-3.5 w-3.5 flex-none"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      viewBox="0 0 24 24"
+                      aria-hidden="true"
+                    >
+                      <circle cx="12" cy="12" r="9" />
+                      <path d="M12 8v4m0 4h.01" />
+                    </svg>
+                    <span>{error}</span>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </Show>
+          {/* Why the card is disabled (CARD-34): a lock and the reason. */}
+          <Show when={props.disabled && props.disabledReason}>
+            <p
+              id={disabledId}
+              class="mt-1 flex items-center gap-1.5 text-xs text-secondary"
+              data-testid="instructions-disabled-reason"
+            >
+              <svg
+                class="h-3.5 w-3.5 flex-none"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <rect x="5" y="11" width="14" height="9" rx="2" />
+                <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+              </svg>
+              <span>{props.disabledReason}</span>
+            </p>
+          </Show>
         </div>
 
         {/* Spec suggestions panel */}
         <Show when={props.specSuggestions?.isPanelVisible}>
           <SpecSuggestionsPanel {...props.specSuggestions!} />
-        </Show>
-
-        {/* Validation errors */}
-        <Show when={props.validationErrors && props.validationErrors.length > 0}>
-          <div class="mx-3 mb-2 flex flex-wrap gap-1.5 text-[10px]" data-testid="validation-errors">
-            <For each={props.validationErrors}>
-              {error => (
-                <span class="rounded border border-red-900/50 bg-red-900/10 px-1.5 py-0.5 text-red-400">
-                  {error}
-                </span>
-              )}
-            </For>
-          </div>
         </Show>
 
         <Show when={attachments()}>
@@ -425,7 +487,10 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </Show>
         {/* Model selector (ModelsDropdown with arena modes) */}
         <Show when={props.showModelSelector !== false}>
-          <div class="flex-1 min-w-0">
+          <div
+            class={`flex-1 min-w-0 ${props.disabled ? 'pointer-events-none opacity-50' : ''}`}
+            aria-disabled={props.disabled ? 'true' : undefined}
+          >
             <ModelsDropdown
               compact
               {...(props.availableModels ? { availableModels: props.availableModels } : {})}
@@ -488,6 +553,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                   }
                 }}
                 class={barIconButtonClass({ on: showOptions() })}
+                disabled={props.disabled}
                 title="Advanced launch options"
                 aria-label="Launch options"
                 data-testid="options-button"
@@ -515,7 +581,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                   if (props.isProcessing) {
                     props.onStop?.();
                   } else {
-                    handleSubmit();
+                    handleSubmit(false);
                   }
                 }}
                 disabled={!props.isProcessing && !canSubmit()}
@@ -535,15 +601,38 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                     <rect x="6" y="6" width="12" height="12" rx="1" />
                   </svg>
                 </Show>
-                <Show when={!props.isProcessing && isSending()}>
-                  <span
-                    class="h-3 w-3 flex-none animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
-                    aria-hidden="true"
-                    data-testid="submit-spinner"
-                  />
-                </Show>
+                {/* While sending, the shared busy primary (.btn-primary[aria-busy])
+                    draws its spinner before the label. */}
                 <span>{props.isProcessing ? 'Stop' : 'Go'}</span>
               </button>
+              {/* Remove this draft (draft cards): a 28 px icon button at the
+                  row's end, visible at rest (CARD-39). */}
+              <Show when={props.onRemove}>
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation();
+                    props.onRemove?.();
+                  }}
+                  class={barIconButtonClass()}
+                  aria-label="Remove draft"
+                  title="Remove draft task"
+                  data-testid="remove-draft-button"
+                >
+                  <svg
+                    class="h-4 w-4"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" />
+                  </svg>
+                </button>
+              </Show>
             </div>
             <Show when={props.collapsed && collapsedControls()}>
               <div

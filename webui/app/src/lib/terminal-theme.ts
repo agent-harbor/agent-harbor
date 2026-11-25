@@ -7,7 +7,7 @@
  * VIEW-58), never from a hard-coded hex. xterm.js paints on a canvas-like
  * DOM of its own and takes its colours as options, so the panel reads the
  * tokens from the document and applies them again when the theme changes
- * (the `.light` class on <html>).
+ * (the `data-theme` attribute and the `.light` class on <html>).
  *
  * Both themes draw a dark terminal: the agents' TUIs and their recordings
  * choose their colours for a dark background, so a light ANSI palette would
@@ -33,8 +33,13 @@ const FALLBACK: TerminalThemeColors = {
   selectionBackground: 'rgba(129, 144, 181, 0.45)',
 };
 
-/** The terminal's colours as the current theme's tokens define them. */
-export function terminalThemeColors(): TerminalThemeColors {
+/**
+ * The terminal's colours as the current theme's tokens define them. With
+ * `hideCursor` the cursor is drawn in the cell's own colours, so it is not
+ * seen even while the terminal has focus: nobody types into a read-only or
+ * ended terminal (VIEW-6).
+ */
+export function terminalThemeColors(options: { hideCursor?: boolean } = {}): TerminalThemeColors {
   if (typeof document === 'undefined' || typeof getComputedStyle === 'undefined') return FALLBACK;
   const style = getComputedStyle(document.documentElement);
   const read = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
@@ -43,8 +48,8 @@ export function terminalThemeColors(): TerminalThemeColors {
   return {
     background,
     foreground,
-    cursor: foreground,
-    cursorAccent: background,
+    cursor: options.hideCursor ? background : foreground,
+    cursorAccent: options.hideCursor ? foreground : background,
     selectionBackground: read('--terminal-selection', FALLBACK.selectionBackground),
   };
 }
@@ -53,15 +58,21 @@ export function terminalThemeColors(): TerminalThemeColors {
  * Keep a terminal's theme in step with the page's: applies the colours now
  * and on every theme switch. Returns the teardown.
  */
-export function followTerminalTheme(term: {
-  options?: { theme?: Partial<TerminalThemeColors> };
-}): () => void {
+export function followTerminalTheme(
+  term: {
+    options?: { theme?: Partial<TerminalThemeColors> };
+  },
+  hideCursor: () => boolean = () => false,
+): () => void {
   const apply = () => {
-    if (term.options) term.options.theme = terminalThemeColors();
+    if (term.options) term.options.theme = terminalThemeColors({ hideCursor: hideCursor() });
   };
   apply();
   if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return () => {};
   const observer = new MutationObserver(apply);
-  observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['class', 'data-theme'],
+  });
   return () => observer.disconnect();
 }

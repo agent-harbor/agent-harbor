@@ -345,6 +345,9 @@ impl World {
                                 approved_text: None,
                                 edited: false,
                                 reason: None,
+                                kind: Some(ah_rest_api_contract::DecisionKind::Person),
+                                subject: None,
+                                policy: None,
                             })
                             .expect("decision");
                         if let Some(audit) = document["audit"].as_array_mut() {

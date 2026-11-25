@@ -24,7 +24,7 @@ import { render, screen, cleanup, fireEvent, waitFor } from '@solidjs/testing-li
 import { createSignal, Show, type Accessor } from 'solid-js';
 
 import type { ResolveSudoApprovalRequest, SudoApproval } from '@agent-harbor/rest-client';
-import { SudoApprovalCard } from '../../components/task-details/cards/SudoApprovalCard';
+import { SudoApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/SudoApprovalCard';
 import { useSudoApprovals } from '../useSudoApprovals';
 
 function armedApproval(overrides: Partial<SudoApproval> = {}): SudoApproval {

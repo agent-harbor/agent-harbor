@@ -43,11 +43,15 @@ type Story = StoryObj<typeof TaskFeedHeader>;
 export const Default: Story = {};
 
 /**
- * Same as Default -- the status filter is interactive via the mock
- * context, so selecting a value in the dropdown will update the UI.
- *
- * Note: because the mock context starts with statusFilter = '', the
- * Status dropdown defaults to "All Sessions". Selecting a different
- * status in the Storybook canvas will update the control in real time.
+ * The status filter set to Running (DASH-5): the filter shows its active
+ * look (a brand edge and tint) and the Running dot.
  */
-export const WithStatusFilter: Story = {};
+export const WithStatusFilter: Story = {
+  decorators: [
+    (Story: () => any) => (
+      <StorybookProviders statusFilter="running">
+        <Story />
+      </StorybookProviders>
+    ),
+  ],
+};

@@ -19,7 +19,7 @@ import {
   type OpenIdeTaskLinkInput,
   type OpenIdePreference,
   type PlatformConnectionMode,
-} from '../../viewmodel/open-ide-vm';
+} from '@agent-harbor/webui-shared/viewmodel/open-ide-vm';
 
 export interface OpenInIdePreferencesClient {
   getUserPreferences(): Promise<UserPreferences>;
@@ -241,7 +241,8 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
           class={
             variant() === 'icon'
               ? barIconButtonClass({ size: props.small ? 'sm' : 'md' })
-              : 'inline-flex items-center gap-1 rounded border border-bdr px-2 py-1 text-xs text-secondary transition-colors duration-200 hover:border-cyan-500/50 hover:text-brand focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400'
+              : // The shared bordered button: one focus ring, no double ring in light.
+                'btn btn-secondary btn-sm'
           }
           title={variant() === 'icon' ? iconTitle() : undefined}
           aria-label={variant() === 'icon' ? iconTitle() : undefined}
@@ -361,12 +362,27 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
               <div class="text-[13px] font-semibold text-heading">Remote workspace</div>
               <div class="popup-item-meta">{remoteInstructions().host}</div>
             </div>
+            {/* The popups' and modals' close: a 28 px × icon button (POP-21). */}
             <button
               type="button"
-              class="btn btn-ghost btn-sm"
+              class={barIconButtonClass()}
+              aria-label="Close"
               onClick={() => setRemoteInstructionsOpen(false)}
             >
-              Close
+              <svg
+                class="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M6 18L18 6M6 6l12 12"
+                />
+              </svg>
             </button>
           </div>
 

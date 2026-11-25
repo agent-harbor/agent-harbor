@@ -19,12 +19,17 @@
 import { Show, For, type JSX } from 'solid-js';
 
 import {
-  SESSION_CARD_ACTION,
-  SESSION_CARD_STOP,
+  CARD_FOCUS,
+  CardActions,
+  CardActivityRow,
+  CardNeedsInput,
+  CardProgressRow,
+  CardStatusGlyph,
+  SESSION_CARD_FRAME,
   sessionCardSurface,
   statusPillClass,
 } from './SessionCardView.js';
-import { STATUS_DOT_CLASS, STATUS_ICON_CLASS, statusTone } from '../../common/status-tone.js';
+import { STATUS_DOT_CLASS, statusTone } from '../../common/status-tone.js';
 
 // =============================================================================
 // Types
@@ -89,20 +94,6 @@ export interface TaskCardProps {
 // Constants
 // =============================================================================
 
-const TYPE_ICON: Record<ActivityLine['type'], string> = {
-  thinking: '◐',
-  tool: '$',
-  file_edit: '±',
-  read: '◎',
-};
-
-const TYPE_COLOR: Record<ActivityLine['type'], string> = {
-  thinking: 'text-purple-400/80',
-  tool: 'text-cyan-400/80',
-  file_edit: 'text-green-400/80',
-  read: 'text-blue-400/80',
-};
-
 const PHASE_LABEL: Record<TaskPhase, string> = {
   research: 'Research',
   planning: 'Planning',
@@ -111,13 +102,47 @@ const PHASE_LABEL: Record<TaskPhase, string> = {
   completed: 'Complete',
 };
 
-const PHASE_COLOR: Record<TaskPhase, string> = {
-  research: 'text-violet-400 bg-violet-500/10 border-violet-500/20',
-  planning: 'text-amber-400 bg-amber-500/10 border-amber-500/20',
-  implementation: 'text-blue-400 bg-blue-500/10 border-blue-500/20',
-  review: 'text-cyan-400 bg-cyan-500/10 border-cyan-500/20',
-  completed: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20',
+/**
+ * A phase is not a status: its chip is neutral, told apart by its label and
+ * a 12 px icon, so Planning never reads as waiting (amber) or Review as
+ * feedback (cyan) (DASH-12/72).
+ */
+const PHASE_ICON: Record<TaskPhase, string> = {
+  // A magnifier.
+  research: 'M11 18a7 7 0 100-14 7 7 0 000 14zM20 20l-4-4',
+  // A list.
+  planning: 'M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01',
+  // Code brackets.
+  implementation: 'M8 7l-5 5 5 5M16 7l5 5-5 5',
+  // An eye.
+  review:
+    'M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12zM12 14.5a2.5 2.5 0 100-5 2.5 2.5 0 000 5z',
+  // A check.
+  completed: 'M5 12.5l4.5 4.5L19 7.5',
 };
+
+function PhaseChip(props: { phase: TaskPhase }): JSX.Element {
+  return (
+    <span
+      class="ml-auto inline-flex flex-shrink-0 items-center gap-1 rounded bg-surface-hover px-1.5 py-px text-xs font-medium text-secondary"
+      data-testid="task-card-phase"
+    >
+      <svg
+        class="h-3 w-3"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        viewBox="0 0 24 24"
+        aria-hidden="true"
+      >
+        <path d={PHASE_ICON[props.phase]} />
+      </svg>
+      {PHASE_LABEL[props.phase]}
+    </span>
+  );
+}
 
 const STATUS_LABEL: Record<TaskCardProps['status'], string> = {
   running: 'Running',
@@ -137,17 +162,17 @@ function ResearchPanel(props: { threads: ResearchThread[]; size: CardSize }): JS
   const maxThreads = () => (props.size === 'hero' ? 6 : props.size === 'expanded' ? 4 : 2);
 
   return (
-    <div class="mt-2 pl-4">
+    <div class="mt-2 pl-6">
       <div class="flex items-center gap-2 mb-1.5">
-        <span class="text-[11px] text-violet-400 font-medium">Research Threads</span>
-        <span class="text-[11px] text-muted font-mono">
+        <span class="text-xs font-medium text-secondary">Research Threads</span>
+        <span class="text-xs text-muted font-mono">
           {active()} active · {completed()} done
         </span>
       </div>
       <div class="space-y-1">
         <For each={props.threads.slice(0, maxThreads())}>
           {thread => (
-            <div class="flex items-center gap-1.5 text-[11px]">
+            <div class="flex items-center gap-1.5 text-xs">
               <span
                 class={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
                   thread.status === 'active'
@@ -164,9 +189,7 @@ function ResearchPanel(props: { threads: ResearchThread[]; size: CardSize }): JS
           )}
         </For>
         <Show when={props.threads.length > maxThreads()}>
-          <span class="text-[11px] text-muted pl-3">
-            +{props.threads.length - maxThreads()} more
-          </span>
+          <span class="text-xs text-muted pl-3">+{props.threads.length - maxThreads()} more</span>
         </Show>
       </div>
     </div>
@@ -181,35 +204,35 @@ function FeatureCatalogPanel(props: {
   const maxFeatures = () => (props.size === 'hero' ? 8 : props.size === 'expanded' ? 4 : 0);
 
   return (
-    <div class="mt-2 pl-4">
+    <div class="mt-2 pl-6">
       <div class="flex items-center gap-2 mb-1.5">
-        <span class="text-[11px] text-amber-400 font-medium">Feature Catalog</span>
-        <span class="text-[11px] text-muted font-mono">{fm().totalFeatures} features</span>
+        <span class="text-xs font-medium text-secondary">Feature Catalog</span>
+        <span class="text-xs text-muted font-mono">{fm().totalFeatures} features</span>
       </div>
 
       {/* Status breakdown bar */}
       <div class="flex items-center gap-1 mb-1.5">
         <Show when={fm().byStatus.completed > 0}>
           <div
-            class="h-1.5 rounded-full bg-emerald-400/60"
+            class="h-1.5 rounded-full bg-status-success"
             style={{ width: `${(fm().byStatus.completed / fm().totalFeatures) * 100}%` }}
           />
         </Show>
         <Show when={fm().byStatus.inProgress > 0}>
           <div
-            class="h-1.5 rounded-full bg-blue-400/60"
+            class="h-1.5 rounded-full bg-status-active"
             style={{ width: `${(fm().byStatus.inProgress / fm().totalFeatures) * 100}%` }}
           />
         </Show>
         <Show when={fm().byStatus.approved > 0}>
           <div
-            class="h-1.5 rounded-full bg-amber-400/60"
+            class="h-1.5 rounded-full bg-status-queued"
             style={{ width: `${(fm().byStatus.approved / fm().totalFeatures) * 100}%` }}
           />
         </Show>
         <Show when={fm().byStatus.proposed > 0}>
           <div
-            class="h-1.5 rounded-full bg-gray-600/60"
+            class="h-1.5 rounded-full bg-bdr-interactive"
             style={{ width: `${(fm().byStatus.proposed / fm().totalFeatures) * 100}%` }}
           />
         </Show>
@@ -220,14 +243,14 @@ function FeatureCatalogPanel(props: {
         <div class="space-y-0.5">
           <For each={fm().topFeatures.slice(0, maxFeatures())}>
             {f => (
-              <div class="flex items-center gap-1.5 text-[11px]">
+              <div class="flex items-center gap-1.5 text-xs">
                 <span class="text-muted font-mono w-5 text-right flex-shrink-0">{f.priority}</span>
                 <span class="text-secondary truncate">{f.name}</span>
               </div>
             )}
           </For>
           <Show when={fm().topFeatures.length > maxFeatures()}>
-            <span class="text-[11px] text-muted pl-6">
+            <span class="text-xs text-muted pl-6">
               +{fm().topFeatures.length - maxFeatures()} more
             </span>
           </Show>
@@ -241,12 +264,12 @@ function MilestoneTimeline(props: { milestones: MilestoneInfo[]; size: CardSize 
   const maxItems = () => (props.size === 'hero' ? 10 : 5);
 
   return (
-    <div class="mt-2 pl-4">
-      <div class="text-[11px] text-blue-400 font-medium mb-1.5">Milestones</div>
+    <div class="mt-2 pl-6">
+      <div class="text-xs font-medium text-secondary mb-1.5">Milestones</div>
       <div class="space-y-0.5">
         <For each={props.milestones.slice(0, maxItems())}>
           {m => (
-            <div class="flex items-center gap-1.5 text-[11px]">
+            <div class="flex items-center gap-1.5 text-xs">
               <span
                 class={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${STATUS_DOT_CLASS[statusTone(m.status)]} ${
                   m.status === 'in_progress' ? 'animate-pulse' : ''
@@ -261,9 +284,7 @@ function MilestoneTimeline(props: { milestones: MilestoneInfo[]; size: CardSize 
           )}
         </For>
         <Show when={props.milestones.length > maxItems()}>
-          <span class="text-[11px] text-muted pl-3">
-            +{props.milestones.length - maxItems()} more
-          </span>
+          <span class="text-xs text-muted pl-3">+{props.milestones.length - maxItems()} more</span>
         </Show>
       </div>
     </div>
@@ -311,13 +332,13 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
         ? 'text-[15px] font-semibold'
         : 'text-[13px] font-semibold';
 
-  const metaSize = () => (isHero() ? 'text-[12px]' : 'text-[11px]');
+  const metaSize = () => (isHero() ? 'text-[13px]' : 'text-xs');
 
   return (
     <article
-      class={`rounded-lg border transition-colors cursor-pointer ${borderClass()} ${
-        isHero() ? 'px-6 py-5' : isExpanded() ? 'px-5 py-4' : 'px-4 py-3'
-      } focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page focus-visible:outline-none`}
+      class={`${SESSION_CARD_FRAME} cursor-pointer ${CARD_FOCUS} ${borderClass()} ${
+        isHero() ? 'px-6! py-5!' : isExpanded() ? 'px-5! py-4!' : ''
+      }`}
       style={{ ...(isTerminal() ? {} : { 'min-height': isHero() ? '200px' : '120px' }) }}
       onClick={() => props.onClick?.()}
       onKeyDown={activateFromKeyboard}
@@ -328,46 +349,10 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
       aria-describedby={metaId()}
       data-testid={`task-card-${props.taskId}`}
     >
-      {/* Header: phase badge + elapsed (hero/expanded) */}
-      <Show when={!isCompact() && props.phase && !isTerminal()}>
-        <div class="flex items-center gap-2 mb-2">
-          <span
-            class={`text-[11px] font-medium px-2 py-0.5 rounded border ${PHASE_COLOR[phase()]}`}
-          >
-            {PHASE_LABEL[phase()]}
-          </span>
-          <Show when={props.elapsed}>
-            <span class={`${metaSize()} text-muted font-mono`}>{props.elapsed}</span>
-          </Show>
-        </div>
-      </Show>
-
       {/* Title row */}
       <div class={`flex items-start gap-2 ${isHero() ? 'mb-3' : 'mb-1.5'}`}>
-        <Show
-          when={props.status !== 'completed'}
-          fallback={
-            <svg
-              class={`${isHero() ? 'w-5 h-5' : 'w-4 h-4'} ${STATUS_ICON_CLASS.success} flex-shrink-0 mt-0.5`}
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2.5"
-                d="M5 13l4 4L19 7"
-              />
-            </svg>
-          }
-        >
-          <span
-            class={`${isHero() ? 'w-2.5 h-2.5 mt-2' : 'w-2 h-2 mt-1.5'} rounded-full flex-shrink-0 ${STATUS_DOT_CLASS[statusTone(props.status)]} ${
-              props.status === 'running' ? 'animate-pulse' : ''
-            }`}
-          />
-        </Show>
+        {/* The session card's status glyph (one card family, DASH-20). */}
+        <CardStatusGlyph status={props.status} running={props.status === 'running'} />
         <h3
           id={headingId()}
           class={`${titleSize()} text-primary/90 leading-snug flex-1 ${isCompact() ? 'line-clamp-2' : ''}`}
@@ -378,73 +363,42 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
 
       <div
         id={metaId()}
-        class={`flex min-w-0 flex-wrap items-center gap-1.5 ${isHero() ? 'mb-3 pl-5' : 'mb-1.5 pl-4'}`}
+        class={`flex min-w-0 flex-wrap items-center gap-1.5 pl-6 ${isHero() ? 'mb-3' : 'mb-1.5'}`}
       >
-        <span
-          aria-label={`Status: ${statusLabel()}`}
-          class={`${metaSize()} rounded border px-1.5 py-0.5 font-medium ${statusPillClass(props.status)}`}
-        >
+        <span aria-label={`Status: ${statusLabel()}`} class={statusPillClass(props.status)}>
           {statusLabel()}
         </span>
         <span class={`${metaSize()} min-w-0 truncate text-secondary`}>{props.agentName}</span>
+        <Show when={props.elapsed}>
+          <span class={`${metaSize()} font-mono text-muted`}>· {props.elapsed}</span>
+        </Show>
+        {/* The phase: one slot on every tier, the row's right end. */}
+        <Show when={props.phase && !isTerminal()}>
+          <PhaseChip phase={phase()} />
+        </Show>
       </div>
 
-      {/* Progress + milestone */}
-      <Show when={props.progress}>
-        <div class={`flex items-center gap-2 mb-1.5 ${isHero() ? 'pl-5' : 'pl-4'}`}>
-          <Show
-            when={props.onProgressClick}
-            fallback={
-              <div class="flex items-center gap-1.5">
-                <div
-                  class={`${isHero() ? 'w-24 h-2' : isExpanded() ? 'w-20 h-1.5' : 'w-16 h-1.5'} bg-surface-inset ring-1 ring-bdr-interactive ring-inset rounded-full overflow-hidden transition-colors`}
-                >
-                  <div class="h-full bg-blue-400 rounded-full" style={{ width: `${pct()}%` }} />
-                </div>
-                <span class={`${metaSize()} text-muted font-mono tabular-nums`}>
-                  {props.progress!.completed}/{props.progress!.total}
-                </span>
-              </div>
-            }
-          >
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                props.onProgressClick?.();
-              }}
-              class="flex items-center gap-1.5 cursor-pointer group"
-              title="View milestones & sessions"
-            >
-              <div
-                class={`${isHero() ? 'w-24 h-2' : isExpanded() ? 'w-20 h-1.5' : 'w-16 h-1.5'} bg-surface-inset ring-1 ring-bdr-interactive ring-inset rounded-full overflow-hidden transition-colors`}
-              >
-                <div class="h-full bg-blue-400 rounded-full" style={{ width: `${pct()}%` }} />
-              </div>
-              <span
-                class={`${metaSize()} text-muted group-hover:text-secondary font-mono tabular-nums`}
-              >
-                {props.progress!.completed}/{props.progress!.total}
-              </span>
-            </button>
-          </Show>
-          <Show when={props.currentMilestone}>
-            <span class={`${metaSize()} text-muted truncate`}>· {props.currentMilestone}</span>
-          </Show>
-          {/* Phase badge inline for compact */}
-          <Show when={isCompact() && props.phase && !isTerminal()}>
-            <span
-              class={`text-[11px] font-medium px-1.5 py-px rounded border ml-auto ${PHASE_COLOR[phase()]}`}
-            >
-              {PHASE_LABEL[phase()]}
-            </span>
-          </Show>
-        </div>
+      {/* Progress + milestone: the session card's progress row; none while
+          there are no milestones yet (a 0/0 bar reads as broken data). */}
+      <Show when={props.progress && props.progress.total > 0 ? props.progress : undefined}>
+        {progress => (
+          <div class="mb-1.5 pl-6">
+            <CardProgressRow
+              percent={pct()}
+              count={`${progress().completed}/${progress().total}`}
+              label={props.currentMilestone}
+              state={props.status === 'completed' ? 'done' : 'active'}
+              wide={isHero()}
+              onClick={props.onProgressClick}
+            />
+          </div>
+        )}
       </Show>
 
       {/* Executive summary */}
       <Show when={props.executiveSummary}>
         <p
-          class={`${isHero() ? 'text-[13px]' : 'text-[11px]'} text-secondary leading-relaxed mb-1.5 ${isHero() ? 'pl-5' : 'pl-4'} ${isCompact() ? 'truncate' : ''}`}
+          class={`${isHero() ? 'text-[13px]' : 'text-xs'} text-secondary leading-relaxed mb-1.5 pl-6 ${isCompact() ? 'truncate' : ''}`}
         >
           {props.executiveSummary}
         </p>
@@ -474,74 +428,43 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
         </Show>
       </Show>
 
-      {/* Input state banner */}
+      {/* Input state banner: the session card's */}
       <Show when={props.inputState === 'blocked'}>
-        <div
-          class={`flex items-center gap-1.5 mb-1.5 ${isHero() ? 'ml-5' : 'ml-4'} px-2 py-1 rounded bg-status-waiting-bg border border-status-waiting/25`}
-        >
-          <span class="w-1.5 h-1.5 rounded-full bg-status-waiting animate-pulse" />
-          <span class={`${metaSize()} text-status-waiting-text font-medium`}>Needs input</span>
-          <Show when={props.feedbackPreview}>
-            <span class={`${metaSize()} text-status-waiting-text truncate flex-1`}>
-              — {props.feedbackPreview}
-            </span>
-          </Show>
-        </div>
+        <CardNeedsInput preview={props.feedbackPreview} textClass={metaSize()} />
       </Show>
       <Show when={props.inputState === 'feedback'}>
         <div
-          class={`flex items-center gap-1.5 mb-1.5 ${isHero() ? 'ml-5' : 'ml-4'} px-2 py-1 rounded bg-cyan-500/8 border border-cyan-500/15`}
+          class={`flex items-center gap-1.5 mb-1.5 ml-6 px-2 py-1 rounded bg-brand-primary/8 border border-brand/15`}
         >
-          <span class="w-1.5 h-1.5 rounded-full bg-cyan-400" />
-          <span class={`${metaSize()} text-cyan-400 font-medium`}>Feedback</span>
+          <span class="w-1.5 h-1.5 rounded-full bg-brand-primary" />
+          <span class={`${metaSize()} text-brand font-medium`}>Feedback</span>
           <Show when={props.feedbackPreview}>
-            <span class={`${metaSize()} text-cyan-300/60 truncate flex-1`}>
+            <span class={`${metaSize()} text-secondary truncate flex-1`}>
               — {props.feedbackPreview}
             </span>
           </Show>
         </div>
       </Show>
 
-      {/* Activity */}
+      {/* Activity: the session card's rows (CardActivityRow). */}
       <Show when={props.activity.length > 0}>
-        <div
-          class={`${isHero() ? 'mt-3 pl-5' : 'mt-1.5 pl-4'} ${isHero() ? 'space-y-1' : 'space-y-0.5'}`}
-        >
+        <div class={`pl-6 ${isHero() ? 'mt-3' : 'mt-1.5'} space-y-0.5`}>
           <For each={props.activity.slice(0, activityLimit())}>
-            {line => (
-              <div class={`flex items-center gap-1.5 ${metaSize()} leading-snug`}>
-                <span class={`w-3.5 text-center flex-shrink-0 font-mono ${TYPE_COLOR[line.type]}`}>
-                  {TYPE_ICON[line.type]}
-                </span>
-                <span class="text-secondary truncate flex-1">{line.text}</span>
-                <span class="text-muted flex-shrink-0 font-mono tabular-nums w-8 text-right">
-                  {line.elapsed}
-                </span>
-              </div>
-            )}
+            {line => <CardActivityRow text={line.text} kind={line.type} elapsed={line.elapsed} />}
           </For>
           <Show when={props.activity.length > activityLimit()}>
-            <span class={`${metaSize()} text-muted pl-5`}>
+            <span class="pl-5 text-xs text-muted">
               +{props.activity.length - activityLimit()} more
             </span>
           </Show>
         </div>
       </Show>
 
-      {/* Stop action */}
-      <Show when={props.onStop && !isTerminal()}>
-        <div class={`flex justify-end ${isHero() ? 'mt-3' : 'mt-1.5'}`}>
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              props.onStop?.();
-            }}
-            class={`${SESSION_CARD_ACTION} ${SESSION_CARD_STOP}`}
-          >
-            Stop
-          </button>
-        </div>
-      </Show>
+      {/* Actions: the session card's row (a task offers Stop while it runs). */}
+      <CardActions
+        onStop={props.onStop && !isTerminal() ? () => props.onStop?.() : undefined}
+        class={isHero() ? 'mt-3' : 'mt-1.5'}
+      />
     </article>
   );
 }

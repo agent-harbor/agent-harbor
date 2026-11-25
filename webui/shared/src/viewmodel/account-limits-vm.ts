@@ -55,6 +55,7 @@ import type {
   AccountCredentialSummary,
   AccountCredentialsUpdated,
   AccountFiveHourLimit,
+  AccountLatestBinding,
   AccountLimitCollector,
   AccountLimitWindow,
   AccountLimitWindowUpdated,
@@ -1479,6 +1480,54 @@ export interface ExpiryModel {
   weeklyResetLabel: string;
   /** `70% unspent`, or `unspent share unknown`. */
   unspentLabel: string;
+  /**
+   * The account's latest binding (EWS10), shown beside the weekly reset and the
+   * unspent share; `null` when the answer carries no `latest_binding` (an
+   * account never bound through a proxy, or a hub that predates EWS10).
+   */
+  binding: BindingDecisionModel | null;
+}
+
+/**
+ * The words the card shows when the weekly-reset ordering decided an account's
+ * latest binding (EWS10, `specs/Account-Limits-Dashboard.md` § REST API,
+ * "`latest_binding`").
+ */
+export const ORDERING_DECIDED_LABEL = 'ordering decided this binding';
+
+/** What the card says of an account's latest binding (EWS10). */
+export interface BindingDecisionModel {
+  /** Whether the weekly-reset ordering decided the binding (MAS-AREQ7). */
+  orderingDecided: boolean;
+  /** {@link ORDERING_DECIDED_LABEL} when the ordering decided it, else `null`: the reason stands alone. */
+  orderingLabel: string | null;
+  /** The decision reason as the proxy host named it (`policy`, `load_fallback`, …). */
+  reason: string;
+  /** `reason: load fallback`, or `reason not stated` for an empty reason. */
+  reasonLabel: string;
+  /** When the binding was made, on the proxy host's clock (Unix ms). */
+  atMs: number;
+}
+
+/**
+ * The card's model of `binding`, or `null` for an absent one. Only the
+ * contract's three members are copied (the whitelist projection above). The
+ * ordering words need `reset_ordering_decided` to be exactly `true`, so a
+ * malformed value never claims a decision the proxy host did not report.
+ */
+export function toBindingDecisionModel(
+  binding: AccountLatestBinding | null | undefined,
+): BindingDecisionModel | null {
+  if (binding === null || binding === undefined) return null;
+  const orderingDecided = binding.reset_ordering_decided === true;
+  const reason = typeof binding.reason === 'string' ? binding.reason.trim() : '';
+  return {
+    orderingDecided,
+    orderingLabel: orderingDecided ? ORDERING_DECIDED_LABEL : null,
+    reason,
+    reasonLabel: reason === '' ? 'reason not stated' : `reason: ${reason.replaceAll('_', ' ')}`,
+    atMs: binding.at_ms,
+  };
 }
 
 /** `3d 12h`, `5h 30m` or `45m`: the span to a reset in the card's words. */
@@ -1514,6 +1563,7 @@ export function toExpiryModel(
     weekly,
     weeklyResetLabel,
     unspentLabel,
+    binding: toBindingDecisionModel(account.latest_binding),
   };
 }
 

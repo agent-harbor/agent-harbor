@@ -458,6 +458,10 @@ describe('the traffic filter spec', () => {
     expect(toggleTerm('#main !error', '!error')).toBe('#main');
     expect(hasTerm('#main !error', '!error')).toBe(true);
     expect(hasTerm('#main', '!error')).toBe(false);
+    // A list that names the chip's value holds it; off drops just that value.
+    expect(hasTerm('!error,partial', '!error')).toBe(true);
+    expect(toggleTerm('#main !error,partial', '!error')).toBe('#main !partial');
+    expect(hasTerm('!partial', '!error')).toBe(false);
     expect(cycleThread('', THREADS)).toBe('thread:main');
     expect(cycleThread('thread:main', THREADS)).toBe('thread:sub-agent-1');
     expect(cycleThread('!error thread:sub-agent-1', THREADS)).toBe('!error');

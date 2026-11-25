@@ -100,12 +100,11 @@ function mirrorSegments(text: string, terms: readonly MirrorTerm[]): MirrorSegme
 }
 
 /**
- * The one look of a sidebar's text input (the filter boxes, the changed-files
- * search): the input fill, the >= 3:1 interactive boundary and the brand edge
- * on focus, on the input itself or on a frame around it.
+ * A sidebar's text input (the filter boxes, the changed-files search): the
+ * app's one text field (`.input`), on the input itself or on a frame around
+ * it, sized by its contents.
  */
-export const SIDEBAR_INPUT_FRAME =
-  'rounded-lg border border-bdr-interactive bg-surface-input focus-within:border-brand';
+export const SIDEBAR_INPUT_FRAME = 'input h-auto rounded-lg p-0';
 
 export function HistorySearch(props: HistorySearchProps): JSX.Element {
   let inputRef: HTMLInputElement | undefined;
@@ -236,10 +235,14 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
                   }
                   if (term.type === 'filter') {
                     // A shortcut chip says its canonical form (`branch:…`) in its
-                    // tooltip; the box writes it out once it loses focus.
+                    // tooltip; the box writes it out once it loses focus. A neutral
+                    // fill without an edge (the `.chip-neutral` tint; a bordered chip
+                    // inside the bordered box drew two strong edges), not a brand fill
+                    // (which reads as a text selection). It must keep the text's width
+                    // under the caret, so its fill grows by a 2 px shadow, not padding.
                     return (
                       <span
-                        class="rounded-sm bg-brand/15 text-brand ring-1 ring-brand/30"
+                        class="rounded-[3px] bg-[color-mix(in_oklab,var(--text-secondary)_20%,transparent)] text-primary shadow-[0_0_0_2px_color-mix(in_oklab,var(--text-secondary)_20%,transparent)]"
                         data-history-chip
                         data-key={term.key}
                         data-negated={term.negated ? 'true' : 'false'}
@@ -341,7 +344,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
         </div>
         <Show when={popupOpen()}>
           <div
-            class="popup-surface absolute top-full left-0 z-50 mt-1 w-full max-w-[20rem] overflow-hidden"
+            class="popup-surface absolute top-full left-0 z-50 mt-1 w-full overflow-hidden"
             data-testid="history-completion-popup"
           >
             <Present when={shownError()}>

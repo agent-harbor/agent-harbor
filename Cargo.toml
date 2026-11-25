@@ -177,6 +177,7 @@ members = [
   # History adapters for communication tools (Sensitive Data Sources SDS9)
   "crates/ah-history-adapters",
   "crates/ah-hosted-catalog",
+  "crates/ah-hub-metrics",
   "crates/ah-identifiers",
   "crates/ah-identity-provider",
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
@@ -239,6 +240,7 @@ members = [
   # an egress sink, the task+workspace taint high-water mark, and the
   # irreversible relay-boundary shielding scan.
   "crates/ah-mcp-egress",
+  "crates/ah-memory-guard",
   # One-shot hosted database migrator and credential-file preflight. The
   # executable owns privileged credentials; serving binaries cannot link a
   # migration URL into their prepared-serving parameter type.
@@ -627,6 +629,7 @@ ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-history-adapters = { path = "./crates/ah-history-adapters" }
 ah-hosted-catalog = { path = "./crates/ah-hosted-catalog" }
+ah-hub-metrics = { path = "./crates/ah-hub-metrics" }
 ah-identifiers = { path = "./crates/ah-identifiers" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
@@ -648,6 +651,7 @@ ah-macos-keychain = { path = "./crates/ah-macos-keychain" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-manager-agent = { path = "./crates/ah-manager-agent" }
 ah-mcp-egress = { path = "./crates/ah-mcp-egress" }
+ah-memory-guard = { path = "./crates/ah-memory-guard" }
 ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }
 ah-mux = { path = "./crates/ah-mux" }
 ah-mux-ah = { path = "./crates/ah-mux-ah" }

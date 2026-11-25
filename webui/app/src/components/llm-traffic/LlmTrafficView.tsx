@@ -135,11 +135,11 @@ function Skeleton(): JSX.Element {
       <For each={[0, 1, 2, 3, 4, 5, 6, 7]}>
         {index => (
           <div class="flex h-6 items-center gap-2 px-2">
-            <span class="h-2 w-3 rounded bg-surface-hover" />
-            <span class="h-2 w-6 rounded bg-surface-hover" />
-            <span class="h-2 w-12 rounded bg-surface-hover" />
+            <span class="h-2 w-3 rounded bg-surface-skeleton" />
+            <span class="h-2 w-6 rounded bg-surface-skeleton" />
+            <span class="h-2 w-12 rounded bg-surface-skeleton" />
             <span
-              class="h-2 rounded bg-surface-hover"
+              class="h-2 rounded bg-surface-skeleton"
               style={{ width: `${30 + ((index * 37) % 50)}%` }}
             />
           </div>
@@ -588,14 +588,15 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
               aria-valuemin={20}
               aria-valuemax={80}
               tabindex="0"
-              class={`flex flex-none items-center justify-center bg-bdr-subtle hover:bg-brand/30 focus-visible:bg-brand/40 focus:outline-none ${stacked() ? 'h-1.5 cursor-row-resize' : 'w-1.5 cursor-col-resize'}`}
+              class={`relative flex flex-none items-center justify-center before:absolute before:bg-bdr-subtle hover:bg-brand/30 focus-visible:bg-brand/40 focus:outline-none ${stacked() ? 'h-1.5 cursor-row-resize before:inset-x-0 before:top-1/2 before:h-px' : 'w-1.5 cursor-col-resize before:inset-y-0 before:left-1/2 before:w-px'}`}
               data-testid="llm-traffic-splitter"
               onPointerDown={startDrag}
               onKeyDown={splitterKeys}
             >
-              {/* The grip (VIEW-20): >= 3:1, so the splitter reads as one. */}
+              {/* A 1 px line like the panel borders, in a 6 px hit area, and
+                  the grip (VIEW-20): >= 3:1, so the splitter reads as one. */}
               <span
-                class={`pointer-events-none rounded-full bg-bdr-interactive ${stacked() ? 'h-[3px] w-6' : 'h-6 w-[3px]'}`}
+                class={`pointer-events-none relative rounded-full bg-bdr-interactive ${stacked() ? 'h-[3px] w-6' : 'h-6 w-[3px]'}`}
                 aria-hidden="true"
               />
             </div>

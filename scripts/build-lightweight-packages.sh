@@ -338,6 +338,16 @@ build_package() {
     # Fallback (e.g. electron not built): point at the release root so nfpm emits
     # a clear missing-source error rather than silently expanding to an empty var.
     ELECTRON_DIR="${PROJECT_ROOT}/electron-app/release"
+  else
+    # nfpm packages a `tree` with the modes the source has, and the unpacked app
+    # arrives from the build with directories at 0711 and files such as
+    # resources/app.asar at 0600, which only root can read. electron-builder's
+    # own .deb went through fpm, which normalised them; the nFPM package did not,
+    # so an ordinary user could not open app.asar and the app exited with status 1
+    # (release dry run 45219458527, "Verify Linux packages in containers",
+    # FILE_ERROR_ACCESS_DENIED). a+rX gives everyone read, and execute where the
+    # file is already executable or is a directory, and removes nothing.
+    chmod -R a+rX "${ELECTRON_DIR}"
   fi
   local DESKTOP_DIR="${PROJECT_ROOT}/packaging/nfpm/desktop"
 

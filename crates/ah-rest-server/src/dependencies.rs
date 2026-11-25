@@ -231,7 +231,7 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 40] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 41] = [
     "agents",
     "runtimes",
     "operations",
@@ -253,6 +253,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 40] = [
     "account_limit_sync_devices",
     "account_limit_device_rosters",
     "account_limit_device_status",
+    "account_limit_latest_bindings",
     "account_standings",
     "cache_gap_samples",
     "direct_sessions",
@@ -675,6 +676,34 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
+    /// Hand the Manager's answer to the question `session_id`'s recorder
+    /// parked (a native TUI session), as `DeliverManagerQuestionAnswer`. The
+    /// recorder's question pipe drives it into the agent's question.
+    ///
+    /// Like [`Self::inject_message`], it is fire-and-forget: success means
+    /// the recorder was handed the answer. The default errors: a controller
+    /// with no recorder must not report a delivery it did not make.
+    async fn deliver_manager_question_answer(
+        &self,
+        session_id: &str,
+        _answer: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is reachable for session {session_id}")
+    }
+
+    /// Deliver a person's answer to the question `session_id`'s recorder has
+    /// parked (a native TUI's question, AQA-AREQ1): the recorder's question
+    /// pipe recognizes the question on screen, drives `answer` (an option's
+    /// label, or the text) into it, marks the session attended and resumes it
+    /// as `Human`. A successful return means the recorder received the frame,
+    /// not that the agent took the answer.
+    ///
+    /// The default errors: a controller with no recorder must not report a
+    /// delivery it did not make.
+    async fn deliver_question_answer(&self, session_id: &str, _answer: &str) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is available to take an answer for session {session_id}")
+    }
+
     /// Snapshot whether a dedicated structured-prompt consumer is registered.
     /// [`Self::send_prompt`] revalidates this at the write boundary.
     async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
@@ -944,6 +973,18 @@ impl TaskController for TaskExecutor {
 
     async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
         self.inject_message(session_id, message).await
+    }
+
+    async fn deliver_manager_question_answer(
+        &self,
+        session_id: &str,
+        answer: &str,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::deliver_manager_question_answer(self, session_id, answer).await
+    }
+
+    async fn deliver_question_answer(&self, session_id: &str, answer: &str) -> anyhow::Result<()> {
+        TaskExecutor::deliver_question_answer(self, session_id, answer).await
     }
 
     async fn structured_prompt_ready(&self, session_id: &str) -> bool {
@@ -6171,6 +6212,9 @@ impl DefaultServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
+            capability_registry: std::sync::Arc::new(
+                ah_rest_api_contract::CapabilityRegistry::default(),
+            ),
         };
 
         // Best-effort: pick up adapter manifests from

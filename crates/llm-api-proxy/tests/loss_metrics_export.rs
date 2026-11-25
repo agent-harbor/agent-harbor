@@ -258,6 +258,7 @@ fn exposition(loss: LossStatus, accounts: Vec<AccountStatus>, now_ms: i64) -> St
         // LSM4's cold-cache counters: not under test here, and empty counters
         // render nothing, so the ULL families are read unchanged.
         cold_cache_loss: Default::default(),
+        usage: Default::default(),
         loss,
         // EWS11's selection counters: not under test here.
         selection: Default::default(),

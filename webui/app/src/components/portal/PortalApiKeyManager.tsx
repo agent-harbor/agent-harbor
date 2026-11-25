@@ -18,7 +18,9 @@ import type {
   PortalApiKeyListResponse,
   PortalCreateApiKeyResponse,
 } from '~/services/portal/types';
-import { portalApiClient, PortalApiError } from '~/services/portal/api';
+import { PortalApiError } from '~/services/portal/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { usePortalApi } from '~/services/portal/context';
 
 export interface PortalApiKeyManagerProps {
   /** Initial API keys data (for SSR) */
@@ -26,6 +28,7 @@ export interface PortalApiKeyManagerProps {
 }
 
 export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
+  const api = usePortalApi();
   const [keys, setKeys] = createSignal<PortalApiKey[]>(props.initialData?.keys ?? []);
   const [loading, setLoading] = createSignal(!props.initialData);
   const [error, setError] = createSignal<string | null>(null);
@@ -52,7 +55,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
     setError(null);
 
     try {
-      const response = await portalApiClient.listApiKeys();
+      const response = await api.listApiKeys();
       setKeys(response.keys);
     } catch (err) {
       console.error('Failed to fetch API keys:', err);
@@ -80,7 +83,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
     try {
       // Build request object, only including defined values to satisfy exactOptionalPropertyTypes
-      const request: Parameters<typeof portalApiClient.createApiKey>[0] = {};
+      const request: Parameters<typeof api.createApiKey>[0] = {};
       const desc = description();
       const exp = expiresAt();
       if (desc) {
@@ -90,7 +93,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
         request.expires_at = exp;
       }
 
-      const response = await portalApiClient.createApiKey(request);
+      const response = await api.createApiKey(request);
 
       // Show the new key (only shown once!)
       setNewKey(response);
@@ -155,7 +158,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
     setError(null);
 
     try {
-      await portalApiClient.revokeApiKey(keyId);
+      await api.revokeApiKey(keyId);
 
       // Refresh the keys list
       void fetchKeys();
@@ -203,7 +206,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-medium text-heading">Your API Keys</h2>
+          <h2 class="text-xl font-semibold text-heading">Your API keys</h2>
           <p class="mt-1 text-sm text-secondary">
             Create and manage API keys for programmatic access. Store keys securely - they are only
             shown once.
@@ -273,7 +276,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 onInput={e => setDescription(e.currentTarget.value)}
                 placeholder="e.g., Production API"
                 maxLength={255}
-                class="mt-1 block w-full rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="input mt-1 block w-full px-3 text-sm"
               />
             </div>
 
@@ -286,7 +289,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 value={expiresAt()}
                 onInput={e => setExpiresAt(e.currentTarget.value)}
                 min={new Date().toISOString().slice(0, 16)}
-                class="mt-1 block w-full rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="input mt-1 block w-full px-3 text-sm"
               />
               <p class="mt-1 text-xs text-muted">Leave empty for a non-expiring key.</p>
             </div>
@@ -321,7 +324,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 type="text"
                 value={newKey()!.key}
                 readonly
-                class="block w-full rounded-l-md border border-bdr bg-surface-hover text-primary px-3 py-2 font-mono text-sm"
+                class="input block w-full rounded-r-none px-3 font-mono text-sm"
               />
               <button
                 onClick={() => void copyKeyToClipboard()}
@@ -427,7 +430,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
       {/* Keys List */}
       <Show when={!loading() && keys().length > 0}>
-        <div class="overflow-hidden rounded-xl border border-bdr-subtle bg-surface-overlay">
+        <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
           <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>
@@ -501,7 +504,8 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                       <Show when={key.is_active}>
                         <button
                           onClick={() => setKeyToRevoke(key.id)}
-                          class="text-status-error-text hover:underline"
+                          type="button"
+                          class="btn btn-danger btn-sm"
                         >
                           Revoke
                         </button>

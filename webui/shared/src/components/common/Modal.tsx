@@ -23,6 +23,7 @@
  */
 
 import { Show, children, createUniqueId, onCleanup, onMount, type JSX } from 'solid-js';
+import { Portal } from 'solid-js/web';
 
 import { barIconButtonClass } from '../task-details/bar-icon-button.js';
 
@@ -125,88 +126,93 @@ export function Modal(props: ModalProps): JSX.Element {
     }
   });
 
+  // On the body (a Portal): a modal opened from inside a container (the
+  // composer's `@container` card is a containing block for fixed boxes)
+  // still covers and dims the whole viewport (POP-20).
   return (
-    <div
-      class="fixed inset-0 bg-black/50 [:root.light_&]:bg-[rgb(15_23_42/0.3)] z-[60] flex items-center justify-center p-4"
-      data-testid={props.backdropTestId}
-      onClick={event => {
-        // A click inside a modal is not a click on what lies beneath it (the
-        // page, or the modal this one was opened from).
-        event.stopPropagation();
-        if (event.target !== event.currentTarget || props.closeOnBackdrop === false) return;
-        if (dismissible()) props.onClose();
-      }}
-    >
+    <Portal>
       <div
-        ref={el => {
-          panel = el;
-          props.panelRef?.(el);
+        class="modal-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4"
+        data-testid={props.backdropTestId}
+        onClick={event => {
+          // A click inside a modal is not a click on what lies beneath it (the
+          // page, or the modal this one was opened from).
+          event.stopPropagation();
+          if (event.target !== event.currentTarget || props.closeOnBackdrop === false) return;
+          if (dismissible()) props.onClose();
         }}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={props.ariaLabel ? undefined : titleId}
-        aria-label={props.ariaLabel}
-        tabindex="-1"
-        class={`popup-surface flex max-h-[85vh] w-full flex-col overflow-hidden rounded-xl text-left font-manrope text-sm font-normal text-primary outline-none ${WIDTH[props.size ?? 'md']} ${props.class ?? ''}`}
-        data-testid={props.testId}
-        onKeyDown={props.onKeyDown}
-        {...props.panelAttrs}
       >
-        <header class="flex min-h-[52px] flex-none items-center gap-3 border-b border-bdr px-5 py-2.5">
-          {headerStart()}
-          <div class="min-w-0 flex-1">
-            <h2
-              id={titleId}
-              class="truncate font-manrope text-base font-semibold leading-6 text-heading"
-            >
-              {props.title}
-            </h2>
-            <Show when={subtitle()}>
-              <p class="truncate text-xs text-secondary">{subtitle()}</p>
+        <div
+          ref={el => {
+            panel = el;
+            props.panelRef?.(el);
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={props.ariaLabel ? undefined : titleId}
+          aria-label={props.ariaLabel}
+          tabindex="-1"
+          class={`popup-surface flex max-h-[85vh] w-full flex-col overflow-hidden rounded-xl text-left font-manrope text-sm font-normal text-primary outline-none ${WIDTH[props.size ?? 'md']} ${props.class ?? ''}`}
+          data-testid={props.testId}
+          onKeyDown={props.onKeyDown}
+          {...props.panelAttrs}
+        >
+          <header class="flex min-h-[52px] flex-none items-center gap-3 border-b border-bdr px-5 py-2.5">
+            {headerStart()}
+            <div class="min-w-0 flex-1">
+              <h2
+                id={titleId}
+                class="truncate font-manrope text-base font-semibold leading-6 text-heading"
+              >
+                {props.title}
+              </h2>
+              <Show when={subtitle()}>
+                <p class="truncate text-xs text-secondary">{subtitle()}</p>
+              </Show>
+            </div>
+            <Show when={headerActions()}>
+              <div class="flex flex-none items-center gap-2">{headerActions()}</div>
             </Show>
+            <button
+              type="button"
+              class={`${barIconButtonClass()} -mr-1.5`}
+              aria-label={props.closeLabel ?? 'Close'}
+              title="Close (Esc)"
+              data-testid={props.closeTestId}
+              disabled={!dismissible()}
+              onClick={() => props.onClose()}
+            >
+              <svg
+                class="h-4 w-4"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M6 18L18 6M6 6l12 12"
+                />
+              </svg>
+            </button>
+          </header>
+          <div class={`popup-scroll flex-1 ${props.bodyClass ?? 'px-5 py-4'}`}>
+            {props.children}
           </div>
-          <Show when={headerActions()}>
-            <div class="flex flex-none items-center gap-2">{headerActions()}</div>
+          <Show when={footer() || footerStart()}>
+            <footer class="flex flex-none items-center justify-end gap-2 border-t border-bdr px-5 py-3">
+              <Show when={footerStart()}>
+                <div class="mr-auto min-w-0 text-xs text-muted">{footerStart()}</div>
+              </Show>
+              {footer()}
+            </footer>
           </Show>
-          <button
-            type="button"
-            class={`${barIconButtonClass()} -mr-1.5`}
-            aria-label={props.closeLabel ?? 'Close'}
-            title="Close (Esc)"
-            data-testid={props.closeTestId}
-            disabled={!dismissible()}
-            onClick={() => props.onClose()}
-          >
-            <svg
-              class="h-4 w-4"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-              aria-hidden="true"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M6 18L18 6M6 6l12 12"
-              />
-            </svg>
-          </button>
-        </header>
-        <div class={`min-h-0 flex-1 overflow-y-auto ${props.bodyClass ?? 'px-5 py-4'}`}>
-          {props.children}
         </div>
-        <Show when={footer() || footerStart()}>
-          <footer class="flex flex-none items-center justify-end gap-2 border-t border-bdr px-5 py-3">
-            <Show when={footerStart()}>
-              <div class="mr-auto min-w-0 text-xs text-muted">{footerStart()}</div>
-            </Show>
-            {footer()}
-          </footer>
-        </Show>
+        {props.after}
       </div>
-      {props.after}
-    </div>
+    </Portal>
   );
 }
 

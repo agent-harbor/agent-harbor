@@ -17,7 +17,7 @@
  * colors to Tailwind classes.
  *
  * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
+ * - Accent: brand-primary
  * - Dark surface backgrounds
  * - Status colors: green (connected), amber (starting), gray (inactive)
  */
@@ -60,9 +60,9 @@ export interface RemoteViewPanelProps {
 function statusTextClass(color: RemoteViewStatusColor): string {
   switch (color) {
     case 'success':
-      return 'text-emerald-400';
+      return 'text-status-success-text';
     case 'warning':
-      return 'text-amber-400';
+      return 'text-status-warning-text';
     case 'muted':
       return 'text-muted';
   }
@@ -71,11 +71,11 @@ function statusTextClass(color: RemoteViewStatusColor): string {
 function statusDotClass(color: RemoteViewStatusColor): string {
   switch (color) {
     case 'success':
-      return 'bg-emerald-400';
+      return 'bg-status-success';
     case 'warning':
-      return 'bg-amber-400';
+      return 'bg-status-warning';
     case 'muted':
-      return 'bg-gray-500';
+      return 'bg-status-neutral';
   }
 }
 
