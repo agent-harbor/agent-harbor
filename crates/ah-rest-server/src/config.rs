@@ -2129,10 +2129,23 @@ pub async fn resolve_session_org_context(
     org_id: &str,
     workspace_root: Option<&std::path::Path>,
 ) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
+    resolve_org_context_in_workspace(db, org_id, workspace_root, None).await
+}
+
+/// [`resolve_session_org_context`] with the DB workspace layer of catalog
+/// workspace `workspace_uid` (`ws_<ULID>`) merged too: the org configuration
+/// of that workspace, which decides who holds `org.change` for its capability
+/// policy (APR-AREQ11). `None` resolves the tenant's own configuration.
+pub async fn resolve_org_context_in_workspace(
+    db: &Database,
+    org_id: &str,
+    workspace_root: Option<&std::path::Path>,
+    workspace_uid: Option<&str>,
+) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
     let selectors = DbLayerSelectors {
         org_id,
         team_key: None,
-        workspace_key: None,
+        workspace_key: workspace_uid,
         repo_key: None,
     };
     let paths = config_core::paths::discover_paths(workspace_root);

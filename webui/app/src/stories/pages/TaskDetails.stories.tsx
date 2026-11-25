@@ -416,6 +416,54 @@ export const Narrow: Story = {
   globals: { viewport: { value: 'mobile1' } },
 };
 
+/** A custom Storybook viewport `w<width>` (the canvas's size in the manager). */
+const viewportAt = (width: number) => ({
+  parameters: {
+    viewport: {
+      options: {
+        [`w${width}`]: { name: `${width} px`, styles: { width: `${width}px`, height: '900px' } },
+      },
+    },
+  },
+  globals: { viewport: { value: `w${width}` } },
+});
+
+/**
+ * A play function that shows a sidebar with its top-bar toggle, unless it is
+ * already shown (a capture at a desktop width keeps the page as it is).
+ */
+const showSidebar =
+  (side: 'left' | 'right') =>
+  async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const toggle = await canvas.findByTestId(`task-details-${side}-sidebar-toggle`);
+    if (toggle.getAttribute('aria-pressed') !== 'true') await userEvent.click(toggle);
+    const panel = side === 'left' ? 'task-details-task-list-panel' : 'task-details-files-panel';
+    await waitFor(() => expect(canvas.getByTestId(panel)).toBeVisible());
+  };
+
+/**
+ * 700 px (WUI-SH-12: below 808 px one sidebar at a time): the page opens
+ * alone, and the right toggle shows the changes beside the centre; opening the
+ * left sidebar then would hide them.
+ */
+export const MediumOneSidebar: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  ...viewportAt(700),
+  play: showSidebar('right'),
+};
+
+/**
+ * 480 px (WUI-SH-12: below 584 px no sidebar fits beside the centre): the
+ * right toggle opens the changes as a full-screen overlay with its own close
+ * button; Escape closes it.
+ */
+export const NarrowChangesOverlay: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  ...viewportAt(480),
+  play: showSidebar('right'),
+};
+
 // -----------------------------------------------------------------------------
 // The breadcrumb's workspace item: its issue and AREQ counters (TOP-60..TOP-63)
 // -----------------------------------------------------------------------------
@@ -531,7 +579,54 @@ export const CodeWideDiffOnly: Story = {
  */
 export const ReviewAreqs: Story = {
   render: () => page(defaultTaskDetailsFixture(), { reviewTab: 'areqs' }),
+  // `yarn test:storybook --includeTags header-alignment` runs this check alone.
+  tags: ['header-alignment'],
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await expectFilterBoxesAligned(canvasElement);
+  },
 };
+
+/** The widths the header alignment is checked at: both sidebars beside the centre at each. */
+const HEADER_ALIGNMENT_WIDTHS = [1600, 1280, 1000, 900];
+
+/**
+ * The header invariant (RSB-1, LSB-52, LSB-53): the left sidebar's filter box
+ * and the right sidebar's start at the same y, within 0.5 px, at every width
+ * where both sidebars sit beside the centre. The page is narrowed by its
+ * root's width (the shell follows it), so one run checks every width; the
+ * Storybook test runner runs it (`yarn test:storybook`; alone with
+ * `--includeTags header-alignment`).
+ */
+async function expectFilterBoxesAligned(canvasElement: HTMLElement): Promise<void> {
+  const leftFilter = () =>
+    canvasElement.querySelector<HTMLElement>(
+      '[data-testid="left-sidebar"] [data-testid="history-search"]',
+    );
+  const rightFilter = () =>
+    canvasElement.querySelector<HTMLElement>('[data-testid="changes-filter"]');
+  await waitFor(() => {
+    expect(leftFilter()).not.toBeNull();
+    expect(rightFilter()).not.toBeNull();
+  });
+  const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined)));
+  const width = canvasElement.style.width;
+  try {
+    for (const w of HEADER_ALIGNMENT_WIDTHS) {
+      canvasElement.style.width = `${w}px`;
+      // The shell's resize observer re-fits the columns before the next paint.
+      await frame();
+      await frame();
+      const left = leftFilter()!.getBoundingClientRect().top;
+      const right = rightFilter()!.getBoundingClientRect().top;
+      expect(
+        Math.abs(left - right),
+        `filter boxes at ${w} px: left ${left}, right ${right}`,
+      ).toBeLessThanOrEqual(0.5);
+    }
+  } finally {
+    canvasElement.style.width = width;
+  }
+}
 
 /** Spec Changes: each spec file's summary and AREQs, the wide-blast-radius file, the diffs. */
 export const ReviewSpecChanges: Story = {
