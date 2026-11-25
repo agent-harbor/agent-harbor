@@ -402,8 +402,8 @@ Requirements per kind (all styles):
 
 - **FEED-50** Streaming text grows in place without reflowing earlier
   rows; the row's height grows only downward. A running tool shows a
-  running state (pulsing bullet or spinner) that stops under
-  `prefers-reduced-motion` (a static "running" glyph remains).
+  running state (pulsing bullet or spinner) that stops with
+  motion off (Design-System.md § Motion) (a static "running" glyph remains).
 - **FEED-51** Follow mode (TDP-AREQ25): while following, new rows keep the
   bottom in view; after the user scrolls up, nothing moves. The only sign
   of paused follow is **Jump to latest**: a 32 px round icon button (a

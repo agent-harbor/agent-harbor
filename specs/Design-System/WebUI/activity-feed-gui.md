@@ -1141,8 +1141,8 @@ _Check:_ line says.
   focus (`:focus-within`; every entry is reachable with Tab or the feed's
   arrow keys, FEED-48). The time sits in a fixed slot that exists at rest
   (it changes opacity only), so revealing it moves nothing: 0 px layout
-  shift. The reveal fades in ≤ 120 ms, instantly under
-  `prefers-reduced-motion`.
+  shift. The reveal fades in ≤ 120 ms, instantly with
+  motion off (Design-System.md § Motion).
   _Check:_ the bounding boxes of the entry's text are identical before
   and during hover; Tab onto an earlier entry shows its time; the `hover`
   capture shows an earlier entry's time.

@@ -95,8 +95,8 @@ Top workflows the surfaces must make fast:
   this today: the hint is under 2:1).
 - **SET-7 Loading.** Skeleton rows of the final layout's height (no layout
   shift > 8 px when data arrives) or one inline "Loading …" line in
-  `--text-secondary`; a spinner only for actions. Skeleton pulse stops under
-  `prefers-reduced-motion`.
+  `--text-secondary`; a spinner only for actions. Skeleton pulse stops with
+  motion off (Design-System.md § Motion).
 - **SET-8 Banners.** Error, warning, info and success banners share one
   shape: 8 px radius, 1 px border in the tone at ≥ 3:1 against the page,
   tinted background (tone at 8–12 %), a 16 px tone icon (triangle for error/
@@ -570,8 +570,8 @@ Limits`, in the portal frame over the stand-in daemon
 - **SET-134 Live regions.** Saved, Copied, refresh outcomes and the view line
   are polite live regions; errors are alerts.
 - **SET-135 Motion.** Tab switch is instant (no slide); switch knob moves in
-  ≤ 150 ms; skeleton pulse and "Refreshing…" pulse stop under
-  `prefers-reduced-motion`; no infinite animation except an in-flight spinner.
+  ≤ 150 ms; skeleton pulse and "Refreshing…" pulse stop with
+  motion off (Design-System.md § Motion); no infinite animation except an in-flight spinner.
 
 ## 7. Themes
 
