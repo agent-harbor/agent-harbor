@@ -1,0 +1,41 @@
+#+TITLE: ah-cli fails clippy on macOS: the snapshot-daemon health check declares Linux-only items for every target
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-25
+  :observed_in: the pre-commit =clippy= hook (=prek run --files=) on macOS, on the AQ6 fix tree merged with origin/agents db3469c42d; =crates/ah-cli= is identical to origin/agents 6fa645fa1a there; the crate was linted because it depends on =ah-ipc= / =ah-server=, which the AQ6 change touched
+  :area: =crates/ah-cli/src/health/snapshot_daemon_check.rs= (added by 7dd4e02471)
+  :END:
+
+* Observed
+
+  #+begin_example
+  error: unused import: `Severity`
+    --> crates/ah-cli/src/health/snapshot_daemon_check.rs:22:84
+  error: constant `FORCE_STEP` is never used
+    --> crates/ah-cli/src/health/snapshot_daemon_check.rs:28:7
+  error: could not compile `ah-cli` (lib) due to 2 previous errors
+  #+end_example
+
+* Cause
+
+  The import of =Severity= and the constant =FORCE_STEP= are used only by the
+  =#[cfg(target_os = "linux")]= findings (the system snapshot daemon runs
+  only on Linux), but were declared for every target. On macOS both are
+  unused, and =-D warnings= refuses the crate: every macOS commit whose
+  clippy scope reaches =ah-cli= (anything under =ah-ipc=, =ah-server= and
+  their other dependencies), and the whole-workspace pre-push lint on
+  macOS, fail on it. The same class as
+  =issues/2026-11-25-ah-hub-loadgen-fails-clippy-on-macos-with-an-unused-import-in-its-linux-only-test-module.org=.
+
+* Fix
+
+  Both are now =#[cfg(target_os = "linux")]=, like the findings that use
+  them; nothing changes on Linux.
+
+* Verification
+
+  =cargo clippy -p ah-cli --all-targets -- -D warnings= on macOS: clean (it
+  stopped on these two items before); the pre-commit =clippy= hook passes
+  on the commit that fixes it.

@@ -19,12 +19,17 @@ use std::path::Path;
 
 use async_trait::async_trait;
 
-use super::checks::{CheckReport, CheckStatus, Finding, HealthCheck, HealthContext, Severity};
+use super::checks::{CheckReport, CheckStatus, Finding, HealthCheck, HealthContext};
+// Only the Linux findings (the system daemon runs only there) name a severity.
+#[cfg(target_os = "linux")]
+use super::checks::Severity;
 
 /// The directory of the system snapshot daemon's socket under the services.
 pub(crate) const SOCKET_DIR: &str = "/run/agentharborfsd";
 
-/// The command that forces a replacement, stopping the live work.
+/// The command that forces a replacement, stopping the live work (named
+/// only by the Linux findings).
+#[cfg(target_os = "linux")]
 const FORCE_STEP: &str = "sudo rc-service ah-fs-snapshots-daemon restart";
 
 /// The snapshot-daemon check (`--checks snapshot-daemon`).
