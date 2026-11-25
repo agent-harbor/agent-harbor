@@ -1152,8 +1152,13 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
 A single-user server keeps one `session_wait_state` row per session: the
 fold over the session's events (`WaitFold`), its projection (`state`,
 `state_source`, `state_since`, `needs_input`, and for a wait its `kind`,
-`entered_at`, `question`, `request_id` and budget pause), and the session
-status it was projected with. A multi-tenant server keeps no rows yet: its
+`entered_at`, `question`, `request_id`, `wait_source` and budget pause), and
+the session status it was projected with. `wait_source` is the request of
+the latest park of the wait that names one (a stop hook's, a question's, a
+login's or an approval's), shown as `awaiting_input_source`, as the session
+detail showed it before the rows; `request_id` is the request an
+answer to the inbox item resolves, which a login or an approval does not
+name. A multi-tenant server keeps no rows yet: its
 request and delivery logins hold no authority on the table until its hosted
 grants are designed, and its reads stay as they were.
 
@@ -1173,7 +1178,12 @@ grants are designed, and its reads stay as they were.
       restart), so its place in the file is not its place in the session's
       order. The row is marked in the transaction that commits the delivery,
       and again when the maintainer meets the projected record, whose event
-      it does not apply;
+      it does not apply. Once that fold is written the maintainer rebuilds
+      the row from the merged history itself, as one backfill step, so a
+      delivered answer leaves the inbox when its record is folded; a rebuild
+      that fails or is overtaken leaves the row to the backfill. A record is
+      a delivery's when the journal's two reserved fields are top-level keys
+      of its payload, not when its text names them;
     - a store event whose mirror into the file fails (its lock, its writer
       or its flush): the row is marked right after. A crash between the SQL
       commit and the mirror leaves the event in SQL only, unmarked, until
@@ -1230,10 +1240,18 @@ grants are designed, and its reads stay as they were.
   holds when the row is written (read in the writing transaction). So a
   row is not read with a status the session had changed before the read
   began; only the server's readers do this, and only where rows are kept.
+  The drifted rows are re-projected 256 to a transaction, so a restart that
+  interrupted thousands of sessions costs a few commits, not one each. The
+  inbox does not wait for those writes: it reads each drifted row as its
+  catch-up will write it (the same projection, with the status the
+  `sessions` table holds when the read begins) and starts the writes in the
+  background once it has answered, so they do not compete with the read.
 - **Reads.** The inbox, the session list and the session detail copy the
   row's columns and never fold or re-apply a status, so they agree by
-  construction. The list and the detail copy `awaiting_input`, `state`,
-  `state_source`, `state_since` and the counts; the session's own status
+  construction. The list and the detail copy `awaiting_input`,
+  `awaiting_input_source` (the row's `wait_source`, or its `request_id` for
+  a row written before that column), `state`, `state_source`, `state_since`
+  and the counts; the session's own status
   is still reconciled with its recording as before, but the wait is the
   row's, projected with the `sessions` status. A server whose session store
   keeps no rows (a multi-tenant one, or one over the in-memory test store)
@@ -1291,6 +1309,11 @@ note and plan this section was written from:
 11. The file is not the one stream for deliveries and failed mirrors: the
     row is marked `partial` and rebuilt from the merged history (review of
     commit `a57b201648`, findings 1, 2, 4, 5, 6).
+12. The row keeps the wait's source (`wait_source`, fold version 2); a
+    delivery is recognised by its payload's keys; the maintainer rebuilds a
+    delivered session's row at once; drifted statuses are caught up in
+    batches, and the inbox reads drifted rows re-projected in memory while
+    they are written in the background (third review of M16, 2026-11-24).
 
 ### Recording summaries are kept as recordings are written
 

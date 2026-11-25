@@ -27,6 +27,7 @@ pub mod port;
 pub mod primary_state_guard;
 pub mod queue_forwarder;
 pub mod recorder;
+mod recording_tail;
 pub mod rpc;
 pub mod server_pool;
 pub mod session_adoption;
