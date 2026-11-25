@@ -126,3 +126,12 @@ Entry format:
 - Category: environment
 - Project-agnostic? yes: free-space warnings that fire only at commit time come too late; the sawtooth (42 to 63 and back to 23 GiB in about two hours) points to a producer outside the campaign
 - Follow-up: reported to the operator. Nothing was deleted
+
+## 2026-11-26 The landing queue holds a docs-only push to agents for about 22 minutes
+
+- Where: agent-harbor pre-push hook `remote-tip-current` / `clippy-push-gate`
+- What happened: a fast-forward push of two `issues/*.org` files was refused with "the landing queue is landing on agents; retry in 22 min ... Nothing was linted", because a landing from another host held the queue. The branch is not behind (`git merge-base --is-ancestor origin/agents HEAD` holds)
+- Expected: Recording-Issues says an issue is recorded when it is on the mainline of the owning repository and to push it immediately; a push that changes only issue files builds nothing, as the pre-commit disk floor already recognises
+- Category: tool-defect (hook policy)
+- Project-agnostic? yes: a queue meant to serialise builds should not hold pushes that touch only documentation
+- Follow-up: retry scheduled; no bypass
