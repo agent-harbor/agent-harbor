@@ -993,6 +993,11 @@ fn handle_branch_create(core: &FsCore, req: agentharborfs_proto::BranchCreateReq
                         id: info.id.to_string().into_bytes(),
                         name: info.name.clone().map(|s| s.into_bytes()),
                         parent: info.parent.map(|p| p.to_string()).unwrap_or_default().into_bytes(),
+                        parent_branch: info
+                            .parent_branch
+                            .map(|b| b.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
                     })
                 }
                 None => {
@@ -1041,6 +1046,7 @@ fn handle_branch_list(core: &FsCore) -> Response {
             id: b.id.to_string().into_bytes(),
             name: b.name.clone().map(|s| s.into_bytes()),
             parent: b.parent.map(|p| p.to_string()).unwrap_or_default().into_bytes(),
+            parent_branch: b.parent_branch.map(|b| b.to_string()).unwrap_or_default().into_bytes(),
         })
         .collect();
     Response::branch_list(infos)

@@ -3668,6 +3668,7 @@ impl AgentHarborFsDaemon {
                 id: branch_id_to_vec(branch_id),
                 name: name_bytes,
                 parent: Vec::new(),
+                parent_branch: Vec::new(),
             },
         ))
     }
@@ -3722,12 +3723,20 @@ impl AgentHarborFsDaemon {
             "branch created"
         );
 
+        let parent_branch = self
+            .core
+            .lock()
+            .unwrap()
+            .branch_parent(branch_id)
+            .map(branch_id_to_vec)
+            .unwrap_or_default();
         Ok(self.branch_create_outcome(
             branch_id,
             ProtoBranchInfo {
                 id: branch_id_to_vec(branch_id),
                 name: name_bytes,
                 parent: snapshot_id_to_vec(snapshot_id),
+                parent_branch,
             },
         ))
     }
@@ -3757,6 +3766,7 @@ impl AgentHarborFsDaemon {
                 id: branch_id_to_vec(b.id),
                 name: b.name.map(|s| s.into_bytes()),
                 parent: b.parent.map(snapshot_id_to_vec).unwrap_or_else(|| vec![0u8; 16]),
+                parent_branch: b.parent_branch.map(branch_id_to_vec).unwrap_or_default(),
             })
             .collect()
     }
