@@ -128,7 +128,9 @@ pub const AHRC_MAGIC: &[u8; 4] = b"AHRC";
 #[derive(Debug, thiserror::Error)]
 pub enum ChatHistoryError {
     #[error("Database error: {0}")]
-    Database(#[from] sqlx::Error),
+    /// Built through `From`, which reports a pool acquire timeout
+    /// (`crate::note_sqlx_error`).
+    Database(sqlx::Error),
 
     #[error("Cryptographic error: {0}")]
     Crypto(#[from] CryptoError),
@@ -161,6 +163,13 @@ pub enum ChatHistoryError {
     /// `specs/Encrypted-Chat-History-Database.md` "Sync state").
     #[error("History scope refused: {0}")]
     ScopeRefused(String),
+}
+
+impl From<sqlx::Error> for ChatHistoryError {
+    fn from(error: sqlx::Error) -> Self {
+        crate::note_sqlx_error(&error);
+        ChatHistoryError::Database(error)
+    }
 }
 
 /// Result alias for encrypted chat history operations.

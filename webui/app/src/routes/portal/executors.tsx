@@ -7,8 +7,9 @@
  * Gates on the `managedExecutors` platform capability (UpgradeCTA in
  * local/non-platform mode) and, in commercial mode, renders the real
  * `ExecutorsPage` from the platform submodule via the
- * `@agent-harbor/platform-contract/executors` seam. The shell injects the
- * `apiClient` and the org id resolved from the platform context; all executor
+ * `@agent-harbor/platform-contract/executors` seam (pages/portal/ExecutorsPageView).
+ * The shell supplies the executor calls (`usePortalPlatformServices`) and the
+ * org id and executor capabilities from the platform context; all executor
  * logic (parallel load, active/history partitioning, provision/start/stop/
  * terminate, live uptime + per-second cost) lives in the commercial component +
  * its viewmodel.
@@ -17,48 +18,24 @@
  * the gated capability (`managedExecutors`) and the absence of a Stripe loader.
  */
 
-import { Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { ExecutorsPage } from '@agent-harbor/platform-contract/executors';
-import { apiClient } from '~/lib/api';
-import { UpgradeCTA } from '~/components/platform/UpgradeCTA';
+
 import { usePlatform } from '~/contexts/PlatformContext';
-
-function ExecutorsContent() {
-  const { user, capabilities } = usePlatform();
-  const orgId = () => user()?.orgId ?? '';
-
-  return (
-    <Show
-      when={orgId()}
-      fallback={
-        <div class="max-w-2xl">
-          <h2 class="text-xl font-semibold text-heading">Managed Executors</h2>
-          <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
-        </div>
-      }
-    >
-      <ExecutorsPage
-        api={apiClient}
-        orgId={orgId()}
-        managedExecutorsEnabled={capabilities().managedExecutors}
-        byoExecutorsEnabled={capabilities().byoExecutors === true}
-      />
-    </Show>
-  );
-}
+import { ExecutorsPageView } from '~/pages/portal/ExecutorsPageView';
+import { createExecutorsPageVM } from '~/pages/portal/executors-page-vm';
+import { usePortalPlatformServices } from '~/pages/portal/platform-services-context';
 
 export default function ExecutorsRoute() {
-  const { capabilities } = usePlatform();
+  const { user, capabilities } = usePlatform();
+  const vm = createExecutorsPageVM(usePortalPlatformServices(), {
+    orgId: () => user()?.orgId ?? '',
+    managedExecutors: () => capabilities().managedExecutors === true,
+    byoExecutors: () => capabilities().byoExecutors === true,
+  });
   return (
     <>
       <Title>Executors - Agent Harbor</Title>
-      <Show
-        when={capabilities().byoExecutors === true || capabilities().managedExecutors === true}
-        fallback={<UpgradeCTA featureLabel="Executors" />}
-      >
-        <ExecutorsContent />
-      </Show>
+      <ExecutorsPageView vm={vm} />
     </>
   );
 }

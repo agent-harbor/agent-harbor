@@ -4,39 +4,32 @@
  *
  * The top bar's leading controls (top-bar.md TOP-68): the left sidebar
  * toggle, the hamburger and the workspace crumb are one gap apart, so the
- * menu sits evenly between its neighbors (the operator, 2026-11-24). The
- * production `PageTopBar` with the production toggle, menu and crumbs, at a
- * narrow and a wide width and under each OS's window controls (macOS,
- * Windows, Linux at the right and at the left). Each window-controls bar gets
+ * menu sits evenly between its neighbors (the operator, 2026-11-24). Each bar
+ * is the app's own: the shell's top bar (`AppShellView`'s `Navbar` on
+ * `PageTopBar`, with its toggle, menu and crumbs) in the story frame
+ * (`stories/app-page-frame.tsx`), at a narrow and a wide width and under each
+ * OS's window controls (macOS, Windows, Linux at the right and at the left). Each window-controls bar gets
  * its safe area from the production function (`windowControlsGeometry` and
  * `setWindowControlsGeometry`, src/lib/window-controls.ts) fed the simulated
  * overlay's rect for a window as wide as the bar, so the bar is laid out as
  * the app lays it out, with stand-in controls drawn over it. The play
  * function measures the two VISIBLE gaps (the toggle's fill or glyph to the
  * menu's glyph, the menu's glyph to the ▾) and fails when they differ by more
- * than a pixel, and checks no control of a bar sits under the window controls.
+ * than a pixel or either leaves 17–20 px, and checks no control of a bar sits under the window controls.
  */
 
 import { For } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, within } from 'storybook/test';
 
-import {
-  PageTopBar,
-  TopBarIconButton,
-} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
-import { TaskDetailsSidebarToggleButton } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
-
 import { setWindowControlsGeometry, windowControlsGeometry } from '../../lib/window-controls';
+import { AppPageFrame } from '../../stories/app-page-frame';
 import { StorybookProviders } from '../../stories/MockProviders';
 import {
   SimulatedWindowControls,
   simulatedTitlebarAreaRect,
   type WindowControlsVariant,
 } from '../../stories/window-controls-simulation';
-import { createFakeWorkspaceSwitcher } from '../../stand-ins/workspaces';
-import { HamburgerMenu } from './HamburgerMenu';
-import { PageTitleCrumbs } from './PageWorkspaceSwitcher';
 
 const meta = {
   title: 'Components/Layout/TopBarSpacing',
@@ -72,7 +65,7 @@ function leadingGaps(
   root: ParentNode,
 ): Array<{ bar: string; toggleToMenu: number; menuToChevron: number }> {
   return [...root.querySelectorAll<HTMLElement>('[data-spacing-bar]')].map(bar => {
-    const toggle = bar.querySelector<HTMLElement>('button')!;
+    const toggle = bar.querySelector<HTMLElement>('[data-testid="navbar"] button')!;
     const menu = bar.querySelector<HTMLElement>('button[aria-label="Menu"]')!;
     const chevron = bar.querySelector<HTMLElement>('[data-testid="workspace-switcher-chevron"]')!;
     const toggleRight = filled(toggle)
@@ -112,7 +105,9 @@ function controlsUnderWindowControls(root: ParentNode): string[] {
     const controls = box.querySelector<HTMLElement>('[data-testid="simulated-window-controls"]');
     if (!controls) continue;
     const c = controls.getBoundingClientRect();
-    for (const el of box.querySelectorAll<HTMLElement>('header button, header a')) {
+    for (const el of box.querySelectorAll<HTMLElement>(
+      '[data-testid="navbar"] button, [data-testid="navbar"] a',
+    )) {
       const r = el.getBoundingClientRect();
       if (r.width === 0) continue;
       if (r.left < c.right && r.right > c.left && r.top < c.bottom && r.bottom > c.top) {
@@ -138,34 +133,15 @@ export const LeadingGaps: Story = {
               {...(variant ? { 'data-spacing-variant': variant } : {})}
             >
               <div class="mb-1 text-[11px] text-secondary">{label}</div>
-              <div class="relative" ref={el => applyControls(el, width, variant)}>
-                <PageTopBar
-                  testId={`spacing-${label.replace(/\W+/g, '-')}`}
-                  left={
-                    <>
-                      <TaskDetailsSidebarToggleButton
-                        side="left"
-                        label="Toggle the conversations and branches sidebar"
-                        active
-                        onClick={() => {}}
-                      />
-                      <HamburgerMenu sections={[]} isActive={() => false} />
-                    </>
-                  }
-                  crumbs={
-                    <PageTitleCrumbs
-                      services={createFakeWorkspaceSwitcher()}
-                      title="New conversation"
-                    />
-                  }
-                  actions={
-                    <TopBarIconButton label="Panels" onClick={() => {}}>
-                      <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
-                        <rect x="2" y="3" width="12" height="10" rx="1" />
-                      </svg>
-                    </TopBarIconButton>
-                  }
-                />
+              {/* The bar only: the frame below it is clipped. */}
+              <div
+                class="relative overflow-hidden"
+                style={{ height: '96px' }}
+                ref={el => applyControls(el, width, variant)}
+              >
+                <AppPageFrame title="New conversation">
+                  <div />
+                </AppPageFrame>
                 {variant ? <SimulatedWindowControls variant={variant} position="absolute" /> : null}
               </div>
             </div>
@@ -182,6 +158,11 @@ export const LeadingGaps: Story = {
         Math.abs(g.toggleToMenu - g.menuToChevron),
         `${g.bar}: ${JSON.stringify(g)}`,
       ).toBeLessThanOrEqual(1);
+      // TOP-68: both about 18 px (17–20 px), wider than the first fix's 14 px.
+      for (const gap of [g.toggleToMenu, g.menuToChevron]) {
+        await expect(gap, `${g.bar}: ${JSON.stringify(g)}`).toBeGreaterThanOrEqual(17);
+        await expect(gap, `${g.bar}: ${JSON.stringify(g)}`).toBeLessThanOrEqual(20);
+      }
     }
     await expect(controlsUnderWindowControls(canvasElement)).toEqual([]);
   },

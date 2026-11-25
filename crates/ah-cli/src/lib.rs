@@ -30,6 +30,7 @@ pub mod attach_screen;
 pub mod auto_answer;
 pub mod auto_answer_timing;
 pub mod autocomplete;
+pub mod badges_config;
 pub mod branch;
 pub mod branch_context;
 pub mod breakage_reports_cmd;
@@ -47,6 +48,7 @@ pub mod browser_session;
 pub(crate) mod browser_site_pack;
 pub mod bundle;
 pub mod bundled_oq;
+pub mod capabilities_cmd;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_staleness;
@@ -86,6 +88,7 @@ pub mod grants;
 pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
+pub mod host_section_config;
 pub mod implement;
 pub mod inbox_cmd;
 pub mod layered_setting;
@@ -675,6 +678,12 @@ pub enum Commands {
     /// consented to them; `ah grants revoke` closes the site's relay sockets,
     /// terminates its in-flight tool calls, and stops it reconnecting.
     Grants(grants::GrantsArgs),
+    /// The capability registry, the capability policy and who settled each
+    /// approval request (`specs/Interactive-Login-Requests.md` APR-AREQ7 to
+    /// APR-AREQ11). Read only: `ah capabilities list`, `ah capabilities policy
+    /// show` and `ah capabilities requests`; a policy is changed in the WebUI
+    /// (Settings → Capability policy), which asks for the person credential.
+    Capabilities(capabilities_cmd::CapabilitiesArgs),
     /// Your public profile: `ah profile badge` configures your public
     /// telemetry badge, prints its README embed snippet and exports a static
     /// copy (`specs/Public-Telemetry-Badges.md`, `specs/CLI/profile.md`).
@@ -1140,6 +1149,7 @@ impl Cli {
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
             Some(Commands::Grants(_)) => {}
+            Some(Commands::Capabilities(_)) => {}
             Some(Commands::Profile(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}

@@ -44,6 +44,10 @@ function renderStory(story: StoryLike) {
   ));
 }
 
+/** The contract's notice, which a platform page shows without the platform submodule. */
+const CLOUD = /available on Agent Harbor Cloud/;
+const platform = (data: RegExp) => new RegExp(`${data.source}|${CLOUD.source}`);
+
 const expected: Record<string, RegExp> = {
   'admin Dashboard': /Globex Industries/,
   'admin Tenants': /Initech/,
@@ -52,6 +56,29 @@ const expected: Record<string, RegExp> = {
   'portal ApiKeys': /CI\/CD Pipeline/,
   'portal Documentation': /API/,
   'portal Support': /Subject/i,
+  // The platform's pages: their stand-in data with the platform submodule,
+  // the contract's notice without it (CLOUD).
+  'admin Customers': platform(/Beta Industries/),
+  'admin CustomerDetail': platform(/Ada Lovelace/),
+  'admin ExecutorFleet': platform(/xlarge \(16 vCPU\)/),
+  'admin Revenue': platform(/\$910\.00/),
+  'admin TenantDetail': /acme-corp/,
+  'admin TenantApiKeys': /No API keys/,
+  'admin TenantQuotas': /Max Requests Per Day/,
+  'admin TenantUsage': /1,247/,
+  'admin CreateTenant': /Create New Tenant/,
+  'admin CreateTenantSlugTaken': /Create New Tenant/,
+  'portal Billing': platform(/Current Period/),
+  'portal BillingNoOrganization': /not part of an organization/,
+  'portal Subscription': platform(/Current Plan/),
+  'portal Executors': platform(/Connect your executor/),
+  'portal OrgSettings': platform(/Organization Info/),
+  'portal Team': platform(/Ada Lovelace/),
+  'portal TeamManagement': platform(/Mobile/),
+  'portal OrgConfig': platform(/Define the roles, people, and grants/),
+  'portal Usage': platform(/Billing-relevant usage/),
+  'portal UsageCore': /Monitor your resource usage/,
+  'portal Marketplace': /Browse the offered catalog/,
 };
 
 describe('the admin and portal stories run over the stand-ins', () => {

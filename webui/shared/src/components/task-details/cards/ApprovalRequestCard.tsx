@@ -29,6 +29,8 @@ import {
   formatTimeLeft,
   isEditableStep,
   isGrantedStep,
+  settledByLabel,
+  settledRunsAt,
 } from '../../../viewmodel/approval-request-vm.js';
 
 export interface ApprovalRequestCardProps {
@@ -262,8 +264,22 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                       class="flex flex-wrap items-center gap-2"
                       data-testid="approval-request-actions"
                     >
+                      <span
+                        class="rounded-full border border-bdr bg-surface-hover px-2 py-0.5 text-xs text-secondary"
+                        data-testid="approval-request-settled-by"
+                      >
+                        {settledByLabel(request)}
+                      </span>
                       <span class="text-xs text-secondary" data-testid="approval-request-runs-at">
-                        Runs at {request.pendingGrant?.runsAt} unless cancelled.
+                        Runs at {settledRunsAt(request)} unless cancelled
+                        <Show when={formatTimeLeft(settledRunsAt(request), (gate(), now()))}>
+                          {value => (
+                            <span data-testid="approval-request-countdown">
+                              {value() === 'expired' ? ' (running now)' : ` (in ${value()})`}
+                            </span>
+                          )}
+                        </Show>
+                        .
                       </span>
                       <button
                         type="button"

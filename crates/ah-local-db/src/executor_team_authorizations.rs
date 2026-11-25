@@ -200,7 +200,7 @@ impl<'a> ExecutorTeamAuthorizationStore<'a> {
         .await?;
         let rows = sqlx::query(&sql).bind(executor_id).bind(org_id).fetch_all(self.pool).await?;
         rows.iter()
-            .map(|r| r.try_get::<String, _>("team_id").map_err(Error::Database))
+            .map(|r| r.try_get::<String, _>("team_id").map_err(Error::from))
             .collect()
     }
 }
