@@ -709,9 +709,8 @@ impl AgentType {
             AgentType::ClaudeCode => true,
             AgentType::Goose => true,
             AgentType::Grok => true,
-            // The native TUI path arrives with the output matcher (M9) and the
-            // session watcher (M8).
-            AgentType::MinimaxCode => false,
+            // `mcode` TUI with the M8 session watcher and the M9 output matcher.
+            AgentType::MinimaxCode => true,
             AgentType::Gemini => true,
             AgentType::Qwen => true,
             AgentType::Copilot => true,

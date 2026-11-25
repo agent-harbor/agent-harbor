@@ -2180,10 +2180,8 @@ fn native_tui_question_verdict(
         // StructuredChoice exercised by `e2e_native_tui_question_real_agent_grok`.
         AgentType::Grok => Some((StructuredChoice, QuestionAgent::Grok)),
         // MiniMax Code renders `ask_user` as a structured `Ask` card
-        // (`recognize_minimax_code`), but the native-TUI harness cannot launch
-        // `mcode` yet (`AgentType::supports_native_tui` is false), so it has no
-        // row in this matrix until that harness support lands (campaign M12).
-        AgentType::MinimaxCode => None,
+        // (`recognize_minimax_code`, 0.7.6 golden screens).
+        AgentType::MinimaxCode => Some((StructuredChoice, QuestionAgent::MinimaxCode)),
         // Goose via a schema-form elicitation.
         AgentType::Goose => Some((NoNativeTuiSurface, QuestionAgent::Goose)),
         // Gemini CLI renders a genuine structured `ask_user` choice list (Ink).
@@ -2242,6 +2240,11 @@ fn native_tui_question_scenario(agent: AgentType) -> Option<PathBuf> {
         // proxy shapes the `agentQuestion` into grok's genuine `ask_user_question`
         // tool call (Supported in grok 0.2.82).
         AgentType::Grok => {
+            Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
+        }
+        // MiniMax Code: the proxy shapes the `agentQuestion` into its genuine
+        // `ask_user` questionnaire (`build_tool_call`).
+        AgentType::MinimaxCode => {
             Some(scenarios_dir().join("e2e").join("native_tui_ask_user_question.yaml"))
         }
         _ => None,
@@ -2758,6 +2761,46 @@ human_question_agent_test!(
 human_question_agent_test!(e2e_native_tui_question_human_path_grok, AgentType::Grok);
 human_question_agent_test!(e2e_native_tui_question_human_path_gemini, AgentType::Gemini);
 human_question_agent_test!(e2e_native_tui_question_human_path_qwen, AgentType::Qwen);
+human_question_agent_test!(
+    e2e_native_tui_question_human_path_minimax_code,
+    AgentType::MinimaxCode
+);
+
+/// MiniMax Code campaign M12, Manager path: the real `mcode` TUI, under the
+/// production recorder pipe against the scenario LLM mock, renders the
+/// scenario's `ask_user` card, the pipe recognizes it
+/// (`recognize_minimax_code`) and answers it, and `mcode` continues past the
+/// answer. A host without `mcode` records a tracked skip. MiniMax Code
+/// 0.7.6's teardown abort
+/// (`issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`)
+/// strikes at exit, after the round trip this checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_question_real_agent_minimax_code() -> Result<()> {
+    init_logging();
+    if which::which("mcode").is_err() {
+        skip!("mcode (MiniMax Code) is not on PATH");
+    }
+    which::which("llm-api-proxy")
+        .map_err(|error| anyhow::anyhow!("llm-api-proxy is unavailable: {error}"))?;
+    let scenario_path = native_tui_question_scenario(AgentType::MinimaxCode)
+        .expect("MiniMax Code has a native-TUI question scenario");
+    let (recognized_prompt, continued) = drive_native_tui_question_roundtrip(
+        AgentType::MinimaxCode,
+        scenario_path,
+        ah_scenario_format::agent_question::QuestionAgent::MinimaxCode,
+        true,
+        None,
+    )
+    .await
+    .map_err(|error| error.context("real MiniMax Code native-TUI round trip did not complete"))?;
+    let prompt = recognized_prompt.unwrap_or_default().to_lowercase();
+    anyhow::ensure!(
+        prompt.contains("auth"),
+        "the recognized question is the scenario's auth question: {prompt:?}"
+    );
+    anyhow::ensure!(continued, "mcode continued past the answer");
+    Ok(())
+}
 
 /// M14 human-path: for each supported native-TUI agent, an explicit verdict; and
 /// where a genuine structured native-TUI question surface + binary + scenario
