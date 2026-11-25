@@ -405,6 +405,22 @@ pub mod target {
     pub const LIST_PAGE: &str = "list_page_50";
     pub const INBOX: &str = "inbox";
     pub const WATCH_FIRST_FRAME: &str = "watch_first_frame";
+    /// Watch streams the hub refused with 429 (its stream limits).
+    pub const WATCH_REFUSED: &str = "watch_refused";
+
+    /// Every timed target, so a report lists a path that got no samples.
+    pub const ALL: &[&str] = &[
+        APPEND,
+        FANOUT,
+        FOLLOW_FIRST_EVENT,
+        LOAD_GET_SESSION,
+        LOAD_RECENT,
+        LIST_RUNNING,
+        LIST_SIDEBAR,
+        LIST_PAGE,
+        INBOX,
+        WATCH_FIRST_FRAME,
+    ];
 }
 
 /// Run the workload: warm up, then measure for the configured duration.
@@ -603,7 +619,8 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
             &stop,
             target::LIST_RUNNING,
             "/sessions?status=running&perPage=50",
-            30,
+            // `ah session list` is one-shot; 10 s keeps samples in a short run.
+            10,
             jitter,
         );
     }
@@ -798,13 +815,25 @@ async fn follow(
 async fn watch(hub: &Hub, recorder: &Recorder, stop: &AtomicBool, session: &str) {
     let started = Instant::now();
     let response = match hub
-        .request(Method::GET, &format!("/sessions/{session}/watch"))
+        // The WebUI's dashboard cards open the card level (`useSessionCardWatch`).
+        .request(
+            Method::GET,
+            &format!("/sessions/{session}/watch?level=card"),
+        )
         .header(reqwest::header::ACCEPT, "text/event-stream")
         .timeout(Duration::from_secs(24 * 3600))
         .send()
         .await
     {
         Ok(response) if response.status().is_success() => response,
+        Ok(response) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+            // The hub's per-credential and per-session stream limits
+            // (`ah_rest_server::watch`): a refusal by design, counted apart
+            // from failures and not timed. Back off as its Retry-After asks.
+            recorder.error(target::WATCH_REFUSED);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            return;
+        }
         _ => {
             recorder.record(target::WATCH_FIRST_FRAME, started.elapsed());
             recorder.error(target::WATCH_FIRST_FRAME);

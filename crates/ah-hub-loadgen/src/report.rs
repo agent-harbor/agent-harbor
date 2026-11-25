@@ -72,8 +72,13 @@ fn quantile(v: &[u64], q: f64) -> u64 {
 
 impl Report {
     pub fn build(args: &Args, outcome: Outcome) -> Self {
-        let mut names: Vec<&'static str> =
-            outcome.samples.keys().chain(outcome.errors.keys()).copied().collect();
+        let mut names: Vec<&'static str> = outcome
+            .samples
+            .keys()
+            .chain(outcome.errors.keys())
+            .copied()
+            .chain(target::ALL.iter().copied())
+            .collect();
         names.sort_unstable();
         names.dedup();
         let paths = names
