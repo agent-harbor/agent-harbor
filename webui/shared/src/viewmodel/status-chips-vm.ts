@@ -37,7 +37,10 @@ import type {
 import { modelLabel, modelTooltip } from '../lib/model-display-name.js';
 
 import {
+  API_EQUIVALENT_LABEL,
+  API_EQUIVALENT_TOOLTIP,
   APPROXIMATE_MARK,
+  REAL_COST_TOOLTIP,
   formatMicroUsd,
   formatTokenCount,
   formatWindow,
@@ -66,7 +69,16 @@ export interface StatusChip {
   fraction?: number;
 }
 
-export { APPROXIMATE_MARK, formatMicroUsd, formatTokenCount, formatWindow, selectedFigure };
+export {
+  API_EQUIVALENT_LABEL,
+  API_EQUIVALENT_TOOLTIP,
+  APPROXIMATE_MARK,
+  REAL_COST_TOOLTIP,
+  formatMicroUsd,
+  formatTokenCount,
+  formatWindow,
+  selectedFigure,
+};
 export type { CostFigure };
 
 /**
@@ -140,23 +152,6 @@ export function statusChips(
 // =============================================================================
 // The cost popup (SVSB-AREQ6, SVSB-AREQ10, § Cost popup)
 // =============================================================================
-
-/**
- * What the real figure is (WUI-AREQ1): subscription-equivalent dollars, the
- * name's tooltip wherever a real figure is shown.
- */
-export const REAL_COST_TOOLTIP =
-  "Subscription-equivalent: a subscription request costs its share of the plan's price for the quota it used; an API-key request costs what it was charged at API rates.";
-
-/**
- * What an API-equivalent figure is (WUI-AREQ1): the tooltip of every figure,
- * row or heading labelled `API-equivalent`.
- */
-export const API_EQUIVALENT_TOOLTIP =
-  "API-rate equivalent: what the same tokens would cost at the provider's API list prices. Not what a subscription pays.";
-
-/** The label a section or figure in the API-equivalent figure carries. */
-export const API_EQUIVALENT_LABEL = 'API-equivalent';
 
 /** A figure of the popup with the lines that state its basis. */
 export interface CostPopupFigure {
