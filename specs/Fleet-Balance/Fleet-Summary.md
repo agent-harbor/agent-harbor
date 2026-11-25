@@ -863,10 +863,9 @@ window):
   it opens the app on the WebUI fleet dialog's drill-down for that factor
   (`agent-harbor://fleet/<factor>`), because the drill-down's plots need more
   room than the window.
-- **Fleet rows**: Machines ("N/M executors", `▲n` overloaded, and the
-  [fleet CPU profile](#fleet-cpu-profile) at 120 × 16 px, the same line as
-  the WebUI's: one algorithm, so the tray and the strip draw the same shape;
-  120 machines one a pixel before columns aggregate), Accounts, Work.
+- **Fleet rows**: Machines ("N/M executors" and `▲n` overloaded; no CPU
+  profile in this row since 2026-11-25, see the status table above; the
+  profile is drawn only in the WebUI dialog's compute view), Accounts, Work.
 - **Remedies** (two) and the footer.
 
 ## WebUI presentation
@@ -954,7 +953,7 @@ The operator, 2026-11-24 (verbatim):
     durations as "4m", "19m", "1h12"; the rate as "3.3k" with "/s"; the
     CPU load as "62%" or "118%"; the executors as "6" or "◌46". "tok/s" in
     full appears from a row width of 420 px.
-  - The graphics (sparklines, the CPU profile) fill their tile without
+  - The graphics (the sparklines, the CPU load chart) fill their tile without
     adding to its width.
   - Where a state needs a shorter wording at a narrow width, it has one ("Fleet
     activity unavailable" becomes "Unavailable" below a row width of 250 px).
@@ -969,7 +968,9 @@ The operator, 2026-11-24 (verbatim):
   (`--spacing-sidebar-header`, 42 px, exactly the right sidebar's tab bar)
   less the band's 8 px top inset, so both sidebars' filter boxes align
   (LSB-45, LSB-52; the operator, 2026-11-24). The tiles and + New fill it
-  (`TOP_ROW_HEIGHT`, derived from that token). The header block still ends
+  (`TOP_ROW_HEIGHT`, derived from that token): the tiles are the row's full
+  height, not padded inside it (the operator, 2026-11-25: "Full height
+  (Recommended)"). The header block still ends
   on the right sidebar's line (LSB-52). The extra room the operator mentions is
   horizontal: the strip spends the width the old full-width button wasted.
 - **The strip's accessible name** (the group's) carries every glance value in words, the
@@ -1179,7 +1180,7 @@ One lightweight SVG approach for every plot of the summary (no chart
 library), in `webui/shared/src/components/charts/`:
 
 - **Sparkline**: a word-sized series that stretches to its box; a 1.5 px line
-  (step line for counts), an optional faint area, a dashed reference line, a
+  (step line for counts), an optional faint area, a thin solid reference line, a
   dot on the latest sample; an `img` with a text alternative. Never the only
   carrier of its number: the value is printed beside it.
 - **TimeSeriesChart**: one value axis (never two), one or two series of one
@@ -1197,8 +1198,8 @@ library), in `webui/shared/src/components/charts/`:
   `--status-error` gradient (clipped at the ideal); an `img` named with the
   three loads now.
 - **CpuProfile**: the [fleet CPU profile](#fleet-cpu-profile) as a line at
-  any size (10 px tall in the strip, 16 px in a tile, 96 px in the compute
-  drill-down), measured to whole pixels so its columns map to machines
+  any size (16 px in a dialog tile, 96 px in the compute drill-down; not in
+  the strip since 2026-11-25), measured to whole pixels so its columns map to machines
   exactly; the line in `--brand-primary` (1.5 px) over a faint area of it,
   the ideal a thin `--text-secondary` reference line, the excess area's
   gradient from `--status-warning` to `--status-error`, the offline end a
@@ -1210,6 +1211,20 @@ library), in `webui/shared/src/components/charts/`:
   `--brand-primary` dot, the other corners a small `--text-secondary` dot,
   the initials outside the corners; each corner a focusable control in the
   dialog; an `img` whose name is the four values and the binding factor.
+- **Anti-aliasing.** The operator, 2026-11-24: "It's quite important for
+  both the lines and this filled areas to be properly anti-aliased in order
+  to look their best". Every line and area is an SVG path drawn with the
+  browser's anti-aliasing; no chart sets `shape-rendering="crispEdges"`
+  (CpuLoadChart sets `geometricPrecision` explicitly, the others use the
+  default `auto`, which anti-aliases too). Strokes are
+  `vector-effect="non-scaling-stroke"` with round joins and caps, so a plot
+  stretched to its tile (`preserveAspectRatio="none"`) keeps its 1.5 px line,
+  and the latest-sample dot is a zero-length round-capped line so it stays
+  round. Series are straight segments between samples (step lines for
+  counts). CpuProfile measures its box in CSS pixels and centres each
+  machine column on a half pixel. ☐ Not built: monotone curves between
+  samples, half-pixel alignment of the horizontal reference lines, and
+  sizing to the device pixel ratio (fleet-pulse agent).
 - **Small multiples** for many entities (executors, accounts): one row each,
   name, a sparkline on a shared scale, the latest value. No categorical
   palette is needed, and a ninth entity is one more row.
@@ -1268,7 +1283,7 @@ library), in `webui/shared/src/components/charts/`:
   unavailable panels naming their gap.
 - **Stories**: `components-fleetpulse--*`: each strip state (on, above and
   below target, loading, today's server, no stream, narrow, wide, the longest
-  wait instead of the median), the CPU profile (healthy with one offline,
+  wait instead of the median), the CPU tile (healthy with one offline,
   under-used, overloaded, 500 machines with a tenth offline, 3 machines none
   offline, all offline, unavailable), the dialog in each scenario and each
   drill-down (compute also on 500 and on a healthy fleet; the operator's), the
