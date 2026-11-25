@@ -4,7 +4,8 @@
 
 # Regression test for scripts/collect-windows-artifacts.ps1, the release step
 # that copies the electron-builder installers into dist/: only the top-level
-# installers (*.msi and "* Setup *.exe"), never a file of the unpacked apps.
+# installers (*.msi, the only Windows installer), never a file of the unpacked
+# apps.
 #
 # The v0.6.10 release built and verified its Windows installers, then failed
 # here: the script read the version with `node -p`, and the Windows release VM
@@ -47,7 +48,8 @@ rel="${tree}/electron-app/release/9.8.7"
 mkdir -p "${rel}/win-unpacked/resources/voice-models/piper/runtime/windows-x86_64" \
   "${rel}/win-arm64-unpacked" "${tree}/scripts"
 printf '{ "name": "agent-harbor-gui", "version": "9.8.7" }\n' >"${tree}/electron-app/package.json"
-# The top-level installers electron-builder writes for both architectures.
+# The top-level installers electron-builder writes for both architectures,
+# and an NSIS installer of an older build, which is no longer collected.
 : >"${rel}/Agent Harbor Setup 9.8.7.exe"
 : >"${rel}/Agent Harbor 9.8.7.msi"
 : >"${rel}/Agent Harbor 9.8.7 arm64.msi"
@@ -75,7 +77,7 @@ if ! run_collector >"$log_file" 2>&1; then
   fail "the script failed with only pwsh on PATH"
 fi
 collected="$(cd "${tree}/dist" && ls -1 | sort | tr '\n' '|')"
-[ "$collected" = "Agent Harbor 9.8.7 arm64.msi|Agent Harbor 9.8.7.msi|Agent Harbor Setup 9.8.7.exe|" ] ||
+[ "$collected" = "Agent Harbor 9.8.7 arm64.msi|Agent Harbor 9.8.7.msi|" ] ||
   fail "collected the wrong files: ${collected}"
 
 # dist/ holding anything but installers fails the step, so a release cannot
@@ -90,11 +92,11 @@ grep -q "ah.exe" "$log_file" || fail "the refusal does not name the stray file"
 
 # A release directory without an installer fails rather than upload nothing.
 rm -rf "${tree:?}/dist"
-rm -f "${rel}/Agent Harbor Setup 9.8.7.exe" "${rel}/Agent Harbor 9.8.7.msi" "${rel}/Agent Harbor 9.8.7 arm64.msi"
+rm -f "${rel}/Agent Harbor 9.8.7.msi" "${rel}/Agent Harbor 9.8.7 arm64.msi"
 if run_collector >>"$log_file" 2>&1; then
-  fail "accepted a release directory with no installer"
+  fail "accepted a release directory with no installer (only an NSIS .exe)"
 fi
-: >"${rel}/Agent Harbor Setup 9.8.7.exe"
+: >"${rel}/Agent Harbor 9.8.7.msi"
 
 # A package.json without a version must fail rather than look in release/.
 printf '{ "name": "agent-harbor-gui" }\n' >"${tree}/electron-app/package.json"

@@ -126,7 +126,8 @@ pub fn validate_request(request: &Request) -> Result<(), ValidationError> {
         | Request::ReleaseSharedOpen((version, _))
         | Request::SetSharedDelete((version, _))
         | Request::ShareOpen((version, _))
-        | Request::StatByName((version, _)) => {
+        | Request::StatByName((version, _))
+        | Request::BranchEndpoint((version, _)) => {
             if version != b"1" {
                 return Err(ValidationError::Schema("version must be '1'".to_string()));
             }
@@ -265,6 +266,7 @@ pub fn validate_response(response: &Response) -> Result<(), ValidationError> {
         | Response::SetSharedDelete(_)
         | Response::ShareOpen(_)
         | Response::StatByName(_)
+        | Response::BranchEndpoint(_)
         | Response::Error(_) => Ok(()),
         Response::HostIdentity(identity) => {
             if identity.instance_nonce.len() > crate::host_identity::MAX_INSTANCE_NONCE_LEN {

@@ -85,6 +85,8 @@ members = [
   # The cache algebra backend contract, reference backends, artifact records
   # and conformance suite (Named Starting Points, NSP2)
   "crates/ah-cache-algebra",
+  # Claude Code for web cloud-session API client and state mapping (CLD-M2)
+  "crates/ah-claude-cloud",
   "crates/ah-cli",
   "crates/ah-client-api",
   "crates/ah-cloud-adapter-noop",
@@ -185,6 +187,9 @@ members = [
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-image-credential-guard",
   "crates/ah-inbox",
+  # The intents resolver (specs/Intents.md): agent-harbor:// intents parsed
+  # and decided by origin, for the URL handler, ah open, the TUI and the server.
+  "crates/ah-intents",
   "crates/ah-ipc",
   # TPWI M24: `browser_iwa_operator_private` — the Signed Web Bundle format, the
   # `isolated-app://` origin derived from the signing key, content-addressed
@@ -573,6 +578,7 @@ ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-breakage-report = { path = "./crates/ah-breakage-report" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }
 ah-cache-algebra = { path = "./crates/ah-cache-algebra" }
+ah-claude-cloud = { path = "./crates/ah-claude-cloud" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-cloud-adapter-noop = { path = "./crates/ah-cloud-adapter-noop" }
@@ -636,6 +642,7 @@ ah-identifiers = { path = "./crates/ah-identifiers" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-inbox = { path = "./crates/ah-inbox" }
+ah-intents = { path = "./crates/ah-intents" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
 ah-key-custody = { path = "./crates/ah-key-custody" }

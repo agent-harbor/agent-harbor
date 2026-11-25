@@ -2753,6 +2753,9 @@ impl AccessPointArgs {
             return crate::daemon::runtime::run_unified_server(config).await;
         }
 
+        // SDS3 item 11: key `daemon.sqlite` before the fleet service below
+        // opens it (`run_daemon_mode_with_fleet` says why).
+        crate::daemon::runtime::key_daemon_database_before_opening().await?;
         let uds = self.acp_uds.clone().unwrap_or_else(default_uds_path);
         ensure_uds_parent(&uds)?;
         #[cfg(unix)]
@@ -3286,6 +3289,11 @@ impl AccessPointArgs {
     /// executor-presence registry, and executor router between REST and
     /// fleet.
     async fn run_daemon_mode_with_fleet(&self, fleet_listen_addr: String) -> Result<()> {
+        // SDS3 item 11: key `daemon.sqlite` before anything here opens it —
+        // the fleet service's database below is `--db-path`'s file on a SQLite
+        // hub — so the unified server's start-time conversion does not find it
+        // held by this very process.
+        crate::daemon::runtime::key_daemon_database_before_opening().await?;
         info!(
             fleet_listen = %fleet_listen_addr,
             fleet_name = ?self.fleet_name,

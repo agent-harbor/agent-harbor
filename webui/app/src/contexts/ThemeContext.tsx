@@ -15,8 +15,14 @@
  * The document's head applies the saved choice before the first paint
  * (`themeBootScript`, entry-server.tsx), so there is no flash of the default;
  * this module keeps the choice in one signal for the hamburger menu's theme
- * list and the settings page, and `ThemeProvider` follows the OS while the
- * choice is `system`.
+ * list, the settings page and the onboarding theme step, and `ThemeProvider`
+ * follows the OS while the choice is `system`.
+ *
+ * The choice is also an account preference (Themes.md THM-8): given a
+ * `ThemePreferenceService`, `ThemeProvider` starts the account sync
+ * (lib/theme-account-sync): the account's value is taken on at start and when
+ * the page is shown again, and every choice is written to the account.
+ * Without one (Storybook, tests) the theme is local only.
  */
 
 import { createSignal, onCleanup, onMount, type JSX } from 'solid-js';
@@ -29,7 +35,21 @@ import {
   type ThemeId,
   type ThemeSetting,
 } from '@agent-harbor/webui-shared/lib/themes';
-import { readThemeSetting, saveThemeSetting } from '@agent-harbor/webui-shared/lib/ui-settings';
+import {
+  hasThemeUrlOverride,
+  readSavedThemeSetting,
+  readThemeSetting,
+  readThemeSyncPending,
+  saveThemeSetting,
+  saveThemeSyncPending,
+} from '@agent-harbor/webui-shared/lib/ui-settings';
+
+import {
+  createThemeAccountSync,
+  type AccountThemeState,
+  type ThemeAccountSync,
+  type ThemePreferenceService,
+} from '../lib/theme-account-sync';
 
 const [setting, setSettingSignal] = createSignal<ThemeSetting>(readThemeSetting());
 /** The theme the root element names, if any (the boot script, a test, Storybook's toolbar). */
@@ -56,11 +76,56 @@ function show(next: ThemeSetting) {
   applyTheme(id);
 }
 
-/** Saves and shows the user's theme choice. */
+const [accountState, setAccountState] = createSignal<AccountThemeState>('unavailable');
+let accountSync: ThemeAccountSync | undefined;
+
+/** Saves and shows the user's theme choice, and writes it to the account. */
 function setThemeSetting(next: ThemeSetting) {
   setSettingSignal(next);
   saveThemeSetting(next);
   show(next);
+  void accountSync?.choose(next);
+}
+
+/** Shows a choice the account gave (the device's copy is already saved). */
+function adoptThemeSetting(next: ThemeSetting) {
+  setSettingSignal(next);
+  show(next);
+}
+
+/**
+ * Starts keeping the theme in step with the account (THM-8) and reads it
+ * once. A page pinned by `?theme=` does not sync (THM-8b, 1). Calling it again
+ * replaces the service (a test, a story) and reads again.
+ */
+export function startThemeAccountSync(
+  service: ThemePreferenceService,
+): ThemeAccountSync | undefined {
+  if (hasThemeUrlOverride()) return undefined;
+  setAccountState('unknown');
+  accountSync = createThemeAccountSync({
+    service,
+    device: {
+      saved: readSavedThemeSetting,
+      save: saveThemeSetting,
+      pending: readThemeSyncPending,
+      setPending: saveThemeSyncPending,
+    },
+    adopt: adoptThemeSetting,
+    onAccountState: setAccountState,
+  });
+  void accountSync.sync();
+  return accountSync;
+}
+
+/** Reads the account's theme again now (after a sign-in, THM-8b, 3). */
+export function resyncAccountTheme(): Promise<AccountThemeState> {
+  return accountSync ? accountSync.sync() : Promise.resolve(accountState());
+}
+
+/** Writes the current choice to the account (the onboarding step's Continue, THM-9c). */
+function commitThemeSetting(): Promise<void> {
+  return accountSync ? accountSync.choose(setting()) : Promise.resolve();
 }
 
 interface ThemeState {
@@ -75,6 +140,13 @@ interface ThemeState {
   /** The theme on screen. */
   theme: () => ThemeId;
   setSetting: (setting: ThemeSetting) => void;
+  /**
+   * What the app knows of the account's theme (THM-8): `unavailable` when it
+   * keeps none here (or there is no sync), `unknown` until the first answer.
+   */
+  account: () => AccountThemeState;
+  /** Writes the current choice to the account, even the default (THM-9c). */
+  commit: () => Promise<void>;
 }
 
 function selection(): ThemeSetting {
@@ -82,12 +154,34 @@ function selection(): ThemeSetting {
   return resolveTheme(current) === shown() ? current : shown();
 }
 
-const STATE: ThemeState = { setting, selection, theme: shown, setSetting: setThemeSetting };
+const STATE: ThemeState = {
+  setting,
+  selection,
+  theme: shown,
+  setSetting: setThemeSetting,
+  account: accountState,
+  commit: commitThemeSetting,
+};
 
-/** Follows the OS's dark/light preference while the choice is `system`. */
-export function ThemeProvider(props: { children: JSX.Element }) {
+/**
+ * Follows the OS's dark/light preference while the choice is `system`, and,
+ * given `preferences`, keeps the choice in step with the account (THM-8c: at
+ * start and when the page is shown again).
+ */
+export function ThemeProvider(props: {
+  children: JSX.Element;
+  preferences?: () => ThemePreferenceService | undefined;
+}) {
   onMount(() => {
     show(setting());
+    const service = props.preferences?.();
+    if (service && startThemeAccountSync(service)) {
+      const onVisible = () => {
+        if (document.visibilityState === 'visible') void accountSync?.refreshIfStale();
+      };
+      document.addEventListener('visibilitychange', onVisible);
+      onCleanup(() => document.removeEventListener('visibilitychange', onVisible));
+    }
     const query = globalThis.matchMedia?.('(prefers-color-scheme: light)');
     if (!query) return;
     const onChange = () => {

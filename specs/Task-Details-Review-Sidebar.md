@@ -261,6 +261,11 @@ Zahary Karadjov.) Approve records the approval at once,
 puts the AREQ in the undelivered inventory and writes its spec edit as edited;
 the effects, and how the edit lands, are specified in
 [Manager-Agent.md → Approving, rewording and rejecting](Manager-Agent.md#approving-rewording-and-rejecting).
+Approve, Reject and the inline edit are UI actions
+([UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md), 2026-11-25):
+applied by the executor of the session that holds the card, with the card as the
+operator read it as the expected value; a conflict or an unreachable session is
+shown on the card, and nothing is queued.
 A card already approved keeps RS-AREQ4's **Undo / Revert** and **Request
 Changes**; an agent-added card also offers Approve, which confirms it
 (FM-AREQ50). The card shows the conversation the AREQ came from and links to

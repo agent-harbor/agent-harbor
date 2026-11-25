@@ -17,11 +17,24 @@
  * Comment button (the operator's, in place of the "conversation" link) does
  * the same for whatever text is selected, `Regarding "<quote>": <comment>`,
  * and with nothing selected comments on the whole AREQ.
+ *
+ * Approve, Reject and the inline edit are UI actions
+ * (specs/UI-Actions-On-Session-Files.md UIA-AREQ12) when the client has the
+ * action service: the card as the operator read it is the expected value, a
+ * card changed since is a conflict the card explains (and the ledger is read
+ * again to show it as it is), and an unreachable session changes nothing.
+ * Comments are operator messages, never actions.
  */
 
 import { For, Show, createSignal, type JSX } from 'solid-js';
 
 import type { Areq, ChangesApi } from './changes-api';
+import {
+  areqExpectation,
+  newIdempotencyKey,
+  type UiAction,
+  type UiActionOutcome,
+} from './ui-actions';
 import {
   ageInStage,
   areqCommentText,
@@ -106,7 +119,12 @@ function selecting(): boolean {
 }
 
 export function AreqCard(props: AreqCardProps): JSX.Element {
-  const a = () => props.areq;
+  // After a conflict, the card as the holder has it now (until the ledger's next read).
+  const [current, setCurrent] = createSignal<Areq | undefined>();
+  const a = () => {
+    const now = current();
+    return now && now.key === props.areq.key ? now : props.areq;
+  };
   const key = () => a().key;
   const proposed = () => a().stage === 'proposed' && !!props.api;
   const [expanded, setExpanded] = createSignal(props.initialExpanded ?? false);
@@ -152,6 +170,59 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
   /** Whether three lines may clamp it (a heuristic: the card's width is not known here). */
   const long = () => paragraphs().length > 1 || excerpt().length > 150;
 
+  // A retry of the same intent after an unknown or unreachable outcome keeps its key (UIA-AREQ11).
+  let lastIntent: { signature: string; key: string } | undefined;
+
+  /**
+   * Runs an AREQ action through the action service, or the AREQ method when
+   * the client has none; true when it was applied.
+   */
+  async function perform(
+    action: UiAction,
+    fallback: (api: ChangesApi) => Promise<unknown>,
+  ): Promise<boolean> {
+    const api = props.api;
+    if (!api) return false;
+    const service = api.actions;
+    if (!service) return run(() => fallback(api));
+    const signature = JSON.stringify(action);
+    const key = lastIntent?.signature === signature ? lastIntent.key : newIdempotencyKey();
+    lastIntent = { signature, key };
+    setBusy(true);
+    setFailure(undefined);
+    let outcome: UiActionOutcome;
+    try {
+      outcome = await service.apply({ action, idempotencyKey: key });
+    } catch (e) {
+      outcome = { state: 'unknown', message: e instanceof Error ? e.message : String(e) };
+    }
+    try {
+      if (outcome.state === 'applied') {
+        lastIntent = undefined;
+        await props.onChanged?.();
+        return true;
+      }
+      if (outcome.state === 'conflict') {
+        lastIntent = undefined;
+        setFailure(
+          `${outcome.message} The card now shows it as it is; act again if you still agree.`,
+        );
+        // Shown in place, so the explanation stays with it; without it, read the ledger again.
+        if (outcome.current.areq) setCurrent(outcome.current.areq);
+        else await props.onChanged?.();
+        return false;
+      }
+      if (outcome.state === 'refused') lastIntent = undefined;
+      setFailure(outcome.message);
+      return false;
+    } catch (e) {
+      setFailure(e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
   /** Runs an action, then re-reads the ledger; true when both succeeded. */
   async function run(action: () => Promise<unknown>): Promise<boolean> {
     setBusy(true);
@@ -186,9 +257,12 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       setEditing(undefined);
       return;
     }
-    const api = props.api;
-    if (!api) return;
-    const ok = await run(() => api.rewordAreq(key(), { [field]: next }));
+    if (!props.api) return;
+    const patch = { [field]: next };
+    const ok = await perform(
+      { kind: 'areq.reword', key: key(), expect: areqExpectation(a()), patch },
+      api => api.rewordAreq(key(), patch),
+    );
     if (ok) setEditing(undefined);
     else settled = false;
   }
@@ -211,11 +285,16 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
     };
 
   /** Approve or reject; an edit in progress is dropped, as Escape would. */
-  function act(action: (api: ChangesApi) => Promise<unknown>): void {
-    const api = props.api;
-    if (!api) return;
+  function act(kind: 'approve' | 'reject'): void {
+    if (!props.api) return;
     if (editing()) cancel();
-    void run(() => action(api));
+    const expect = areqExpectation(a());
+    void perform(
+      kind === 'approve'
+        ? { kind: 'areq.approve', key: key(), expect }
+        : { kind: 'areq.reject', key: key(), expect },
+      api => (kind === 'approve' ? api.approveAreq(key()) : api.rejectAreq(key())),
+    );
   }
 
   const editKeys = (field: AreqField) => (e: KeyboardEvent & { currentTarget: HTMLElement }) => {
@@ -303,7 +382,9 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             when={expanded()}
             fallback={
               <p
-                class="line-clamp-3 cursor-pointer text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary"
+                // A long excerpt in a group's one wide card flows into two
+                // columns (`.prose-columns`, RSB-15).
+                class={`line-clamp-3 cursor-pointer text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary ${long() ? 'prose-columns' : ''}`}
                 data-areq-field="text"
                 data-testid={`areq-excerpt-${key()}`}
                 title="Click to expand"
@@ -316,7 +397,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             }
           >
             <div
-              class={`space-y-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary outline-offset-2 ${editable()}`}
+              class={`prose-columns space-y-1.5 text-(length:--content-prose-size) leading-(--content-prose-line) text-secondary outline-offset-2 ${editable()}`}
               data-areq-field="text"
               data-testid={`areq-text-${key()}`}
               title={proposed() ? 'Click to edit' : undefined}
@@ -457,7 +538,15 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
       </Show>
 
       <Show when={failure()}>
-        {message => <p class="text-[11px] text-status-error-text">{message()}</p>}
+        {message => (
+          <p
+            class="text-[11px] text-status-error-text"
+            role="status"
+            data-testid={`areq-failure-${key()}`}
+          >
+            {message()}
+          </p>
+        )}
       </Show>
 
       <footer
@@ -475,7 +564,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             class={BTN_PRIMARY}
             disabled={busy()}
             data-testid={`areq-approve-${key()}`}
-            onClick={() => act(api => api.approveAreq(key()))}
+            onClick={() => act('approve')}
           >
             Approve
           </button>
@@ -484,7 +573,7 @@ export function AreqCard(props: AreqCardProps): JSX.Element {
             class={BTN}
             disabled={busy()}
             data-testid={`areq-reject-${key()}`}
-            onClick={() => act(api => api.rejectAreq(key()))}
+            onClick={() => act('reject')}
           >
             Reject
           </button>

@@ -83,6 +83,11 @@ impl ConversationSettings {
 #[serde(rename_all = "camelCase")]
 struct Stored {
     id: String,
+    /// The tenant (organization) the conversation belongs to. Files written
+    /// before conversations were tenant-scoped have none, and belong to the
+    /// default tenant, which is every conversation of a single-user server.
+    #[serde(default = "default_tenant")]
+    tenant: String,
     title: String,
     origin: ConversationOrigin,
     origin_reason: Option<String>,
@@ -99,7 +104,24 @@ struct Stored {
     turns: Vec<ConversationTurn>,
 }
 
+fn default_tenant() -> String {
+    ah_local_db::TenantId::default().into_string()
+}
+
+/// Whose conversations a call may touch: one tenant's (`Some`), or (`None`)
+/// every tenant's. `None` is NOT the default tenant: it is for the server's
+/// own background work on a conversation id it was handed by a request that
+/// already passed the tenant check (the Manager's reply task, until it
+/// carries its tenant), and for single-tenant unit tests. No HTTP handler
+/// passes `None`: each resolves the caller's tenant (the default tenant when
+/// none is attached, which is every request of a single-user server).
+pub type Scope<'a> = Option<&'a str>;
+
 impl Stored {
+    fn visible_to(&self, scope: Scope<'_>) -> bool {
+        scope.is_none_or(|tenant| self.tenant == tenant)
+    }
+
     fn last_activity(&self) -> DateTime<Utc> {
         self.turns.last().map_or(self.created_at, |t| t.at)
     }
@@ -262,6 +284,7 @@ impl ConversationStore {
     /// then settled ones by latest settle, then hidden ones.
     pub fn list(
         &self,
+        scope: Scope<'_>,
         filter: ListFilter,
         waiting: &dyn Fn(&str) -> u64,
         now: DateTime<Utc>,
@@ -269,6 +292,7 @@ impl ConversationStore {
         let conversations = self.lock();
         let mut items: Vec<ConversationSummary> = conversations
             .values()
+            .filter(|stored| stored.visible_to(scope))
             .map(|stored| self.summary(stored, waiting, now))
             .filter(|s| match filter {
                 ListFilter::Visible => s.state != ConversationState::Hidden,
@@ -293,12 +317,16 @@ impl ConversationStore {
     /// One conversation with all its turns.
     pub fn get(
         &self,
+        scope: Scope<'_>,
         id: &str,
         waiting: &dyn Fn(&str) -> u64,
         now: DateTime<Utc>,
     ) -> ServerResult<Conversation> {
         let conversations = self.lock();
-        let stored = conversations.get(id).ok_or_else(|| not_found(id))?;
+        let stored = conversations
+            .get(id)
+            .filter(|stored| stored.visible_to(scope))
+            .ok_or_else(|| not_found(id))?;
         Ok(Conversation {
             summary: self.summary(stored, waiting, now),
             turns: stored.turns.clone(),
@@ -306,13 +334,14 @@ impl ConversationStore {
     }
 
     /// Whether the conversation exists.
-    pub fn exists(&self, id: &str) -> bool {
-        self.lock().contains_key(id)
+    pub fn exists(&self, scope: Scope<'_>, id: &str) -> bool {
+        self.lock().get(id).is_some_and(|stored| stored.visible_to(scope))
     }
 
     /// Start a conversation whose first turn is `request.message` by `author`.
     pub fn create(
         &self,
+        tenant: &str,
         request: CreateConversationRequest,
         author: TurnAuthor,
         now: DateTime<Utc>,
@@ -330,7 +359,7 @@ impl ConversationStore {
                     "a split conversation names `splitFrom`".into(),
                 ));
             }
-            (ConversationOrigin::Split, Some(from)) if !self.exists(from) => {
+            (ConversationOrigin::Split, Some(from)) if !self.exists(Some(tenant), from) => {
                 return Err(ServerError::BadRequest(format!(
                     "`splitFrom` names no conversation: `{from}`"
                 )));
@@ -374,6 +403,7 @@ impl ConversationStore {
             });
         let stored = Stored {
             id: format!("conv_{}", uuid::Uuid::now_v7().simple()),
+            tenant: tenant.to_string(),
             title,
             origin,
             origin_reason: request.origin_reason.filter(|r| !r.trim().is_empty()),
@@ -404,11 +434,15 @@ impl ConversationStore {
 
     fn update<T>(
         &self,
+        scope: Scope<'_>,
         id: &str,
         change: impl FnOnce(&mut Stored) -> ServerResult<T>,
     ) -> ServerResult<T> {
         let mut conversations = self.lock();
-        let stored = conversations.get_mut(id).ok_or_else(|| not_found(id))?;
+        let stored = conversations
+            .get_mut(id)
+            .filter(|stored| stored.visible_to(scope))
+            .ok_or_else(|| not_found(id))?;
         let mut updated = stored.clone();
         let result = change(&mut updated)?;
         self.save(&updated)?;
@@ -421,6 +455,7 @@ impl ConversationStore {
     /// before it read.
     pub fn post_turn(
         &self,
+        scope: Scope<'_>,
         id: &str,
         author: TurnAuthor,
         text: &str,
@@ -431,7 +466,7 @@ impl ConversationStore {
         if text.is_empty() {
             return Err(ServerError::BadRequest("a turn has text".into()));
         }
-        self.update(id, |stored| {
+        self.update(scope, id, |stored| {
             let turn = ConversationTurn {
                 seq: stored.turns.len() as u64 + 1,
                 author,
@@ -453,13 +488,14 @@ impl ConversationStore {
     /// operator (`waiting_on_operator`, by key), which is a `409` naming it.
     pub fn settle(
         &self,
+        scope: Scope<'_>,
         id: &str,
         note: Option<String>,
         waiting_on_operator: &[String],
         now: DateTime<Utc>,
     ) -> ServerResult<()> {
         if !waiting_on_operator.is_empty() {
-            if !self.exists(id) {
+            if !self.exists(scope, id) {
                 return Err(not_found(id));
             }
             return Err(ServerError::Conflict(format!(
@@ -467,7 +503,7 @@ impl ConversationStore {
                 waiting_on_operator.join(", ")
             )));
         }
-        self.update(id, |stored| {
+        self.update(scope, id, |stored| {
             if stored.settled_at.is_none() {
                 stored.settled_at = Some(now);
             }
@@ -476,8 +512,8 @@ impl ConversationStore {
         })
     }
 
-    pub fn reopen(&self, id: &str) -> ServerResult<()> {
-        self.update(id, |stored| {
+    pub fn reopen(&self, scope: Scope<'_>, id: &str) -> ServerResult<()> {
+        self.update(scope, id, |stored| {
             stored.settled_at = None;
             stored.settle_note = None;
             Ok(())
@@ -485,8 +521,8 @@ impl ConversationStore {
     }
 
     /// Mark the turns up to `seq` (default: the last) read.
-    pub fn mark_read(&self, id: &str, seq: Option<u64>) -> ServerResult<()> {
-        self.update(id, |stored| {
+    pub fn mark_read(&self, scope: Scope<'_>, id: &str, seq: Option<u64>) -> ServerResult<()> {
+        self.update(scope, id, |stored| {
             let last = stored.turns.len() as u64;
             let seq = seq.unwrap_or(last);
             if seq > last {
@@ -499,12 +535,12 @@ impl ConversationStore {
         })
     }
 
-    pub fn rename(&self, id: &str, title: &str) -> ServerResult<()> {
+    pub fn rename(&self, scope: Scope<'_>, id: &str, title: &str) -> ServerResult<()> {
         let title = title.trim();
         if title.is_empty() {
             return Err(ServerError::BadRequest("a title cannot be empty".into()));
         }
-        self.update(id, |stored| {
+        self.update(scope, id, |stored| {
             stored.title = title.to_string();
             Ok(())
         })
@@ -514,13 +550,17 @@ impl ConversationStore {
     /// only the last `last` of those.
     pub fn turns(
         &self,
+        scope: Scope<'_>,
         id: &str,
         last: Option<usize>,
         since: Option<DateTime<Utc>>,
         after_seq: Option<u64>,
     ) -> ServerResult<Vec<ConversationTurn>> {
         let conversations = self.lock();
-        let stored = conversations.get(id).ok_or_else(|| not_found(id))?;
+        let stored = conversations
+            .get(id)
+            .filter(|stored| stored.visible_to(scope))
+            .ok_or_else(|| not_found(id))?;
         let selected: Vec<ConversationTurn> = stored
             .turns
             .iter()
@@ -545,6 +585,8 @@ fn write_atomically(dir: &Path, name: &str, value: &impl Serialize) -> std::io::
 mod tests {
     use super::*;
 
+    const DEFAULT_TENANT: &str = "00000000-0000-0000-0000-000000000000";
+
     fn at(minutes: i64) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-11-18T09:00:00Z")
             .unwrap()
@@ -555,6 +597,7 @@ mod tests {
     fn create(store: &ConversationStore, message: &str, now: DateTime<Utc>) -> String {
         store
             .create(
+                DEFAULT_TENANT,
                 CreateConversationRequest {
                     message: message.into(),
                     title: None,
@@ -583,9 +626,9 @@ mod tests {
         let store = store(None);
         let a = create(&store, "First\nsecond line", at(0));
         let b = create(&store, "Other topic", at(1));
-        store.post_turn(&a, TurnAuthor::Manager, "reply", None, at(2)).unwrap();
+        store.post_turn(None, &a, TurnAuthor::Manager, "reply", None, at(2)).unwrap();
 
-        let visible = store.list(ListFilter::Visible, &|_| 0, at(3));
+        let visible = store.list(None, ListFilter::Visible, &|_| 0, at(3));
         assert_eq!(
             visible.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             vec![&a, &b]
@@ -595,24 +638,39 @@ mod tests {
         assert!(!visible[1].unread, "the operator's own turn is read");
 
         // Settling sinks it below the active ones.
-        store.settle(&a, Some("done".into()), &[], at(4)).unwrap();
-        let visible = store.list(ListFilter::Visible, &|_| 0, at(5));
+        store.settle(None, &a, Some("done".into()), &[], at(4)).unwrap();
+        let visible = store.list(None, ListFilter::Visible, &|_| 0, at(5));
         assert_eq!(visible[0].id, b);
         assert_eq!(visible[1].state, ConversationState::Settled);
         assert_eq!(visible[1].hides_at, Some(at(4) + chrono::Duration::days(3)));
 
         // After the hide delay it leaves the tree but not the history.
         let later = at(4) + chrono::Duration::days(3);
-        assert_eq!(store.list(ListFilter::Visible, &|_| 0, later).len(), 1);
-        let hidden = store.list(ListFilter::Only(ConversationState::Hidden), &|_| 0, later);
+        assert_eq!(
+            store.list(None, ListFilter::Visible, &|_| 0, later).len(),
+            1
+        );
+        let hidden = store.list(
+            None,
+            ListFilter::Only(ConversationState::Hidden),
+            &|_| 0,
+            later,
+        );
         assert_eq!(hidden[0].id, a);
-        assert_eq!(store.get(&a, &|_| 0, later).unwrap().turns.len(), 2);
+        assert_eq!(store.get(None, &a, &|_| 0, later).unwrap().turns.len(), 2);
 
         // A new message reopens it.
         store
-            .post_turn(&a, TurnAuthor::Operator, "one more thing", None, later)
+            .post_turn(
+                None,
+                &a,
+                TurnAuthor::Operator,
+                "one more thing",
+                None,
+                later,
+            )
             .unwrap();
-        let reopened = store.get(&a, &|_| 0, later).unwrap();
+        let reopened = store.get(None, &a, &|_| 0, later).unwrap();
         assert_eq!(reopened.summary.state, ConversationState::Active);
         assert!(reopened.summary.settle_note.is_none());
     }
@@ -637,6 +695,7 @@ mod tests {
         };
         let created = store
             .create(
+                DEFAULT_TENANT,
                 request(ConversationOrigin::Event, Some(event.clone())),
                 TurnAuthor::Manager,
                 at(0),
@@ -650,7 +709,7 @@ mod tests {
             dir: Some(dir.path().to_path_buf()),
             ..ConversationSettings::default()
         });
-        let read = reopened.get(&created.summary.id, &|_| 0, at(2)).unwrap();
+        let read = reopened.get(None, &created.summary.id, &|_| 0, at(2)).unwrap();
         assert_eq!(read.summary.origin_event, Some(kept));
         let json = serde_json::to_value(&read).unwrap();
         assert_eq!(
@@ -660,6 +719,7 @@ mod tests {
 
         assert!(matches!(
             store.create(
+                DEFAULT_TENANT,
                 request(ConversationOrigin::Schedule, Some(event.clone())),
                 TurnAuthor::Manager,
                 at(0)
@@ -672,6 +732,7 @@ mod tests {
         };
         assert!(matches!(
             store.create(
+                DEFAULT_TENANT,
                 request(ConversationOrigin::Event, Some(untitled)),
                 TurnAuthor::Manager,
                 at(0)
@@ -684,14 +745,14 @@ mod tests {
     fn settle_is_refused_while_a_proposed_areq_waits() {
         let store = store(None);
         let a = create(&store, "x", at(0));
-        let error = store.settle(&a, None, &["proposal:p".to_string()], at(1)).unwrap_err();
+        let error = store.settle(None, &a, None, &["proposal:p".to_string()], at(1)).unwrap_err();
         assert!(matches!(error, ServerError::Conflict(message) if message.contains("proposal:p")));
         assert_eq!(
-            store.get(&a, &|_| 1, at(1)).unwrap().summary.waiting.proposed_areqs,
+            store.get(None, &a, &|_| 1, at(1)).unwrap().summary.waiting.proposed_areqs,
             1
         );
         assert!(matches!(
-            store.settle("conv_missing", None, &["k".into()], at(1)),
+            store.settle(None, "conv_missing", None, &["k".into()], at(1)),
             Err(ServerError::NotFound(_))
         ));
     }
@@ -708,18 +769,25 @@ mod tests {
             origin_reason: None,
             origin_event: None,
         };
-        assert!(store.create(request(None), TurnAuthor::Manager, at(1)).is_err());
+        assert!(store.create(DEFAULT_TENANT, request(None), TurnAuthor::Manager, at(1)).is_err());
         assert!(
             store
                 .create(
+                    DEFAULT_TENANT,
                     request(Some("conv_nope".into())),
                     TurnAuthor::Manager,
                     at(1)
                 )
                 .is_err()
         );
-        let child =
-            store.create(request(Some(parent.clone())), TurnAuthor::Manager, at(1)).unwrap();
+        let child = store
+            .create(
+                DEFAULT_TENANT,
+                request(Some(parent.clone())),
+                TurnAuthor::Manager,
+                at(1),
+            )
+            .unwrap();
         assert_eq!(child.summary.split_from.as_deref(), Some(parent.as_str()));
         assert!(
             child.summary.unread,
@@ -734,6 +802,7 @@ mod tests {
         for n in 2..=5 {
             store
                 .post_turn(
+                    None,
                     &a,
                     TurnAuthor::Manager,
                     &n.to_string(),
@@ -745,20 +814,20 @@ mod tests {
         let seqs =
             |turns: Vec<ConversationTurn>| turns.into_iter().map(|t| t.seq).collect::<Vec<_>>();
         assert_eq!(
-            seqs(store.turns(&a, Some(2), None, None).unwrap()),
+            seqs(store.turns(None, &a, Some(2), None, None).unwrap()),
             vec![4, 5]
         );
         assert_eq!(
-            seqs(store.turns(&a, None, Some(at(4)), None).unwrap()),
+            seqs(store.turns(None, &a, None, Some(at(4)), None).unwrap()),
             vec![4, 5]
         );
         assert_eq!(
-            seqs(store.turns(&a, None, None, Some(3)).unwrap()),
+            seqs(store.turns(None, &a, None, None, Some(3)).unwrap()),
             vec![4, 5]
         );
-        assert!(store.mark_read(&a, Some(9)).is_err());
-        store.mark_read(&a, None).unwrap();
-        assert!(!store.get(&a, &|_| 0, at(6)).unwrap().summary.unread);
+        assert!(store.mark_read(None, &a, Some(9)).is_err());
+        store.mark_read(None, &a, None).unwrap();
+        assert!(!store.get(None, &a, &|_| 0, at(6)).unwrap().summary.unread);
     }
 
     #[test]
@@ -766,12 +835,83 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = store(Some(dir.path().to_path_buf()));
         let a = create(&first, "persist me", at(0));
-        first.settle(&a, None, &[], at(1)).unwrap();
+        first.settle(None, &a, None, &[], at(1)).unwrap();
         std::fs::write(dir.path().join("junk.json"), "{").unwrap();
         let second = store(Some(dir.path().to_path_buf()));
-        let restored = second.get(&a, &|_| 0, at(2)).unwrap();
+        let restored = second.get(None, &a, &|_| 0, at(2)).unwrap();
         assert_eq!(restored.summary.state, ConversationState::Settled);
         assert_eq!(restored.turns[0].text, "persist me");
-        assert_eq!(second.list(ListFilter::All, &|_| 0, at(2)).len(), 1);
+        assert_eq!(second.list(None, ListFilter::All, &|_| 0, at(2)).len(), 1);
+    }
+
+    /// A conversation belongs to the tenant that created it: another tenant
+    /// cannot list, read, change or split it, and a file stored before the
+    /// registry was tenant-scoped belongs to the default tenant.
+    #[test]
+    fn a_conversation_belongs_to_its_tenant() {
+        let store = ConversationStore::open(ConversationSettings::default());
+        let request = |message: &str| CreateConversationRequest {
+            message: message.into(),
+            title: None,
+            origin: None,
+            split_from: None,
+            origin_reason: None,
+            origin_event: None,
+        };
+        let a = "11111111-1111-1111-1111-111111111111";
+        let b = "22222222-2222-2222-2222-222222222222";
+        let id = store
+            .create(a, request("mine"), TurnAuthor::Operator, at(0))
+            .unwrap()
+            .summary
+            .id;
+        assert!(store.get(Some(a), &id, &|_| 0, at(1)).is_ok());
+        assert!(store.get(None, &id, &|_| 0, at(1)).is_ok());
+        assert!(store.get(Some(b), &id, &|_| 0, at(1)).is_err());
+        assert!(store.list(Some(b), ListFilter::All, &|_| 0, at(1)).is_empty());
+        assert_eq!(store.list(Some(a), ListFilter::All, &|_| 0, at(1)).len(), 1);
+        assert!(store.turns(Some(b), &id, None, None, None).is_err());
+        assert!(store.post_turn(Some(b), &id, TurnAuthor::Operator, "x", None, at(2)).is_err());
+        assert!(store.settle(Some(b), &id, None, &[], at(2)).is_err());
+        assert!(store.settle(Some(b), &id, None, &["k".into()], at(2)).is_err());
+        assert!(store.reopen(Some(b), &id).is_err());
+        assert!(store.mark_read(Some(b), &id, None).is_err());
+        assert!(store.rename(Some(b), &id, "t").is_err());
+        let mut split = request("split");
+        split.origin = Some(ConversationOrigin::Split);
+        split.split_from = Some(id.clone());
+        assert!(store.create(b, split, TurnAuthor::Operator, at(3)).is_err());
+        assert_eq!(
+            store.get(Some(a), &id, &|_| 0, at(4)).unwrap().turns.len(),
+            1
+        );
+
+        // A file from before tenant scoping has no tenant: the default one.
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = format!("conv_{}", "0".repeat(32));
+        let mut json = serde_json::to_value(Stored {
+            id: legacy.clone(),
+            tenant: String::new(),
+            title: "old".into(),
+            origin: ConversationOrigin::Operator,
+            origin_reason: None,
+            origin_event: None,
+            split_from: None,
+            created_at: at(0),
+            settled_at: None,
+            settle_note: None,
+            summary: None,
+            last_read_seq: 0,
+            turns: vec![],
+        })
+        .unwrap();
+        json.as_object_mut().unwrap().remove("tenant");
+        std::fs::write(dir.path().join(format!("{legacy}.json")), json.to_string()).unwrap();
+        let store = ConversationStore::open(ConversationSettings {
+            dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        });
+        assert!(store.get(Some(DEFAULT_TENANT), &legacy, &|_| 0, at(1)).is_ok());
+        assert!(store.get(Some(a), &legacy, &|_| 0, at(1)).is_err());
     }
 }
