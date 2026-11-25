@@ -2,11 +2,11 @@
   "items": [
     {
       "id": "rem_away",
-      "kind": "away-activities",
-      "action": "away.ask_manager",
+      "kind": "operator",
+      "action": "operator.away_work",
       "pool": "any",
-      "summary": "Ask the manager to use the hours you're away: 1729 session-hours of capacity went unused while you were away this week (22:00–07:00 UTC)",
-      "runs_inline": false,
+      "summary": "Use the hours you're away by asking the manager to plan for them: 1731 session-hours unused last week",
+      "runs_inline": true,
       "href": "/"
     },
     {

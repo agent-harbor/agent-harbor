@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-25
 ---
 
 <!-- cspell:ignore shuold -- verbatim operator quotes keep their typos -->
@@ -205,7 +205,7 @@ as time series beside a + New button; it opens a dialog with the balance and
 remedies; each factor opens its plots over time; the tray popup and the
 dialog read the same sources ([Fleet-Summary.md](Fleet-Summary.md)).
 
-<!-- cspell:disable -- FBAL-AREQ12 to FBAL-AREQ14 quote the operator verbatim, typos included -->
+<!-- cspell:disable -- FBAL-AREQ12 to FBAL-AREQ15 quote the operator verbatim, typos included -->
 
 ### FBAL-AREQ12: Operator capacity is the fourth capacity
 
@@ -306,6 +306,39 @@ capacities and the operator's response latency with the documented queries;
 attention metrics appear only on the operator's own daemon unless they share
 them.
 
+### FBAL-AREQ15: Capacity unused while the operator is away is remedied by a policy the manager sets up
+
+<!-- provenance: developer -->
+
+Stated by the operator on 2026-11-25: "One of the possible remedies could be
+"set up activities while you are away". This is applicable if any of the
+other factors have been underutilized during the hours the operator is not
+active. The simplest activity that can be ramped up during such hours are
+fixing already filed issues and hunting for more issues", and, the same day:
+"Perhaps the remedy should be proposed when there is evidence of
+inefficiency and the manager agent should be given a guide how to set up
+this sort of policies in agent harbor while taking into account the
+specifics of the user fleet/projects/history/etc. The idea here is that the
+manager may come up with some kind of custom solution potentially and as
+long as this works, the remedy won't be suggested again (because it
+measures only the evidence of underutilization)."
+
+When compute or inference goes unused during the hours the operator is away,
+Agent Harbor offers a remedy whose action is to ask the fleet manager to set
+up away-hours work, with the evidence and a guide to the building blocks
+Agent Harbor offers (an alert raised while the operator is away and capacity
+is spare, scheduled tasks, issue fixing and issue-hunting campaigns, budget
+guards). The remedy is offered on measured evidence only, never on whether a
+policy exists, so any policy that uses the capacity, the manager's own
+included, ends it ([Away-Hours.md](Away-Hours.md)). Rationale: the operator
+reads "the operator is detected inactive and we have space capacity" as an
+alert, and the best use of the hours depends on the fleet, its projects and
+its history, which the manager can weigh and a fixed policy cannot.
+Observed: on a fleet whose machines and quota idle overnight, the remedy is
+offered; after the manager sets up work that uses them, the evidence clears
+within a week and the remedy is not offered again; a policy that runs but
+leaves the capacity idle does not clear it.
+
 <!-- cspell:enable -->
 
 ## Non-Goals
@@ -316,9 +349,11 @@ them.
   ([Interactive-Login-Requests.md APR-AREQ4, APR-AREQ5](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)).
   Otherwise it prepares each of these up to that step, and a person takes it.
   See [Remedies.md → Spend authority](Remedies.md#spend-authority).
-- **API-price dollar figures.** [WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)
-  still holds. The balance is shown in sessions and time. Money appears only as
-  what the operator actually pays: offer list prices where the operator decides
+- **API-price dollar figures as spend.** The balance is shown in sessions and
+  time. Token costs follow [WUI-AREQ1](../WebUI-PRD.md#wui-areq1):
+  subscription-equivalent dollars, savings against API rates, and API-rate
+  equivalents only labelled as such. Other money appears only as what the
+  operator actually pays: offer list prices where the operator decides
   on an offer ([Remedies.md → Prices](Remedies.md#prices)), and costs from
   prices and inputs the operator has recorded, on the
   [fleet economics](Fleet-Economics.md) page.
@@ -339,6 +374,7 @@ them.
 | [Backlog-Remedies.md](Backlog-Remedies.md)               | Growing ready work: unblocking, planning, issue intake, and when hunting is chosen                                                       |
 | [Operator-Capacity.md](Operator-Capacity.md)             | The operator signals (response latency, waiting, handling, surfaces, input, reading), presence, verdict, privacy                         |
 | [Operator-Remedies.md](Operator-Remedies.md)             | Needing less of the operator: delegation, dreaming, the operator interview, codification, the knowledge base                             |
+| [Away-Hours.md](Away-Hours.md)                           | Capacity unused while the operator is away: the evidence, the `operator.away_work` remedy, the `fleet.away_spare` condition              |
 | [Fleet-Economics.md](Fleet-Economics.md)                 | Cost inputs and measurements, and acquisition reviews that follow the workspace's compute acquisition document                           |
 | [Issue-Hunting-Campaigns.md](Issue-Hunting-Campaigns.md) | Campaigns that find issues: spec review, conformance audits, code review sweeps, QA sessions                                             |
 | [CLI/fleet.md](../CLI/fleet.md)                          | `ah fleet balance`, `ah fleet remedy`, `ah fleet hunt` and `ah fleet economics`                                                          |
@@ -348,7 +384,7 @@ Pool**, **Sustainable Sessions**, **Binding Resource**, **Deficit**,
 **Perishable Surplus**, **Remedy**, **Purchase Request**, **Managed Executor**,
 **Issue-Hunting Campaign**, **Cost per Session-Hour**, **Compute Acquisition
 Document**, **Operator Capacity**, **Attention Signals**, **Balance Square**,
-**Operator Interview**; and, under
+**Operator Interview**, **Away Window**, **Away-Hours Policy**; and, under
 [Memory & Knowledge](../Glossary.md#memory--knowledge), **Dreaming Session**
 and **Workspace Knowledge Base**.
 

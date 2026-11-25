@@ -847,7 +847,16 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     rangeSpan,
     runRemedy(remedy) {
       setOpen(false);
-      services.navigate(remedy.href);
+      // An inline remedy is accepted first; the server answers where to go
+      // (the away-hours remedy: its Manager conversation).
+      if (!remedy.runs_inline) {
+        services.navigate(remedy.href);
+        return;
+      }
+      void services
+        .acceptRemedy(remedy)
+        .catch(e => ({ state: 'error' as const, message: String(e) }))
+        .then(r => services.navigate(r.state === 'ready' ? r.value.href : remedy.href));
     },
     navigate(path) {
       setOpen(false);

@@ -3,7 +3,7 @@ status: Draft
 last_updated: 2026-11-25
 ---
 
-<!-- cspell:words AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi Recalc Fritsch -->
+<!-- cspell:words underutilization AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi Recalc Fritsch -->
 
 # Fleet Summary
 
@@ -73,10 +73,10 @@ touches the part named here.
 | The detail reads G10 to G13 (tokens per model with the API-rate equivalent, sessions per project and agent, the answer-time histogram, git activity)                                                                                                                                                                      | **Settled** as payloads, **proposed** as metric names (to reconcile with the metrics session)    | [§ Data sources and gaps](#data-sources-and-gaps), [fixtures](fixtures/README.md)                                                                                                                                         | Nothing in the popup: they are the app's details.                                                                                                                                                     |
 | Money: "Your subscriptions saved $X vs API rates" (API-rate equivalent of subscription-served tokens less the subscriptions' prorated cost), both figures under it, each model's API-rate equivalent                                                                                                                      | **Settled** (the operator, 2026-11-25)                                                           | [§ The tree of details](#the-tree-of-details) (Money)                                                                                                                                                                     | Show the saving as one line under the header ("Subscriptions saved $15.7k this week") when G10 and a recorded price are served; nothing else in money.                                                |
 | The root's layout: the three indicators side by side (32 px charts, the CPU pager), You (four numbers), the verdict above the fold at 600 px tall and down to 400 px wide, a tile click highlighting without opening                                                                                                      | **Settled** (the operator, 2026-11-25)                                                           | [§ The tree of details](#the-tree-of-details) (The root, The fold)                                                                                                                                                        | Keep the verdict in the first screen of the popup; the popup's own order stays its tray presentation's.                                                                                               |
-| The away-hours remedy: evidence of accounts and machines unused while you are away; "Ask the manager to use the hours you're away"                                                                                                                                                                                        | **Moving**: defined on the branch `ux-away-policy` (TODO)                                        | [Remedies.md → Away hours](Remedies.md#away-hours)                                                                                                                                                                        | List it like any remedy, by its summary line, when the server offers it; compute nothing of it in the popup.                                                                                          |
 | The per-machine CPU profile (one point per executor, sorted)                                                                                                                                                                                                                                                              | **Settled**, the app's compute drill-down only                                                   | [§ Fleet CPU profile](#fleet-cpu-profile)                                                                                                                                                                                 | Do not build in the popup.                                                                                                                                                                            |
 | The balance square, its factor rows, the three factor bars of 2026-11-18, the header's burn sparkline, the fleet rows as a section                                                                                                                                                                                        | **Superseded** (2026-11-25); the square is removed from the code                                 | [§ The balance square](#the-balance-square), [§ The dialog](#the-dialog) (Dropped)                                                                                                                                        | Do not build.                                                                                                                                                                                         |
 | The WebUI strip's tiles and + New                                                                                                                                                                                                                                                                                         | **Settled**, WebUI only                                                                          | [§ The top row](#the-top-row)                                                                                                                                                                                             | Not part of the popup.                                                                                                                                                                                |
+| Away hours: the `operator.away_work` remedy, offered on the `away-capacity-unused` evidence only (unused compute or inference during away windows over 7 days); its line "Use the hours you're away by …"; accepting opens a Manager conversation and goes to `/c/<id>`                                                   | **Settled** for the presentations (2026-11-25; Away-Hours.md proposed, awaiting the operator)    | [§ Remedies](#remedies), [Away-Hours.md](Away-Hours.md#the-remedy-operatoraway_work)                                                                                                                                      | Show the server's `summary`; on activation accept it and open the app on the conversation (`agent-harbor://` link to `/c/<id>`, ☐ not yet handled by the app).                                        |
 
 **Log.**
 
@@ -109,12 +109,16 @@ touches the part named here.
   them sitting side by side. We really need to make sure that the verdict
   is above the fold"), with a fold check; money settled as the
   subscriptions' saving vs API rates.
-- 2026-11-25: the away-hours remedy's evidence and row ("Ask the manager
-  to use the hours you're away"); its definition is the branch
-  `ux-away-policy`'s.
+- 2026-11-25: the away-hours remedy follows [Away-Hours.md](Away-Hours.md)
+  (`operator.away_work`, the evidence `away-capacity-unused`).
 - 2026-11-25: near the practical limit, the verdict reassures and no remedy
   asks for answers (the operator: "we can say something reassuring that the
   fleet is already operating near what's practically possible").
+- 2026-11-25: the away-hours remedy, `operator.away_work`: offered when
+  compute or inference went unused while the operator was away, whatever
+  policies exist; it asks the fleet manager to set up away-hours work (the
+  operator: "as long as this works, the remedy won't be suggested again
+  (because it measures only the evidence of underutilization)").
 
 ## Summary
 
@@ -293,9 +297,10 @@ that own them; the summary answers the six and links there.
    ([§ Data sources and gaps](#data-sources-and-gaps)). A presentation that
    lacks a source shows the designed unavailable state naming what is
    missing, never an estimate or a zero.
-5. **Never colour alone, never dollars.** State is carried by words and
-   glyphs as well as colour; no API-price dollar figure appears
-   ([WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)); offer
+5. **Never colour alone, never API prices as spend.** State is carried by
+   words and glyphs as well as colour; money is subscription-equivalent, and
+   an API-rate figure is labelled as an equivalent
+   ([WUI-AREQ1](../WebUI-PRD.md#wui-areq1)); offer
    prices stay on the remedy's own page
    ([Remedies.md → Prices](Remedies.md#prices)).
 
@@ -609,6 +614,17 @@ presentation says the same words; the action is the remedy's **`href`**
 (its page) unless `runs_inline` (no money, no decision) lets it run from the
 summary. A remedy without a summary is not listed. With no offered remedy the
 section says so (the popup omits it, per Fleet-Popup.md).
+
+_Proposed 2026-11-25:_ **`operator.away_work`**
+([Away-Hours.md → The remedy](Away-Hours.md#the-remedy-operatoraway_work))
+is listed like the others, with its own outcome ("Use the hours you're away
+by asking the manager to plan for them: 41 session-hours unused last week").
+It is `runs_inline`: activating its line accepts it
+(`POST /api/v1/fleet/remedies/{id}/accept`), which opens a Manager
+conversation, and the presentation then goes to the `href` of the accepted
+remedy, `/c/<conversation id>` (the tray opens the app there). It is offered
+only on the away evidence, so a presentation never decides on its own
+whether to show it.
 
 ### Drill-downs
 
@@ -1300,7 +1316,7 @@ over the same days"), because a user whose subscriptions Agent Harbor
 acquires automatically may not know what they pay. Each model's row shows
 its API-rate equivalent, labelled "At API rates". Without a recorded price
 the area says the saving is unknown and shows the equivalent alone. Money in
-the UI follows [WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)
+the UI follows [WUI-AREQ1](../WebUI-PRD.md#wui-areq1)
 as the operator revised it (2026-11-25: subscription-equivalent dollars,
 API-rate equivalents in detail views, savings).
 

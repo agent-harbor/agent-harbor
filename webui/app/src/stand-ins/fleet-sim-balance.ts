@@ -37,8 +37,6 @@ import {
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
-import { fmtWindow } from '@agent-harbor/webui-shared/lib/fleet-summary/away-activities';
-
 import type { SimScenario, SimState } from './fleet-sim';
 
 const SESSIONS_PER_ACCOUNT = 6;
@@ -311,25 +309,20 @@ export function simHistory(
 export function simRemedies(
   b: BalanceSnapshot,
   s: SimState,
-  away?: {
-    sessionHours: number;
-    window: { from: number; to: number } | null;
-    openIssues: number;
-  } | null,
+  away?: { summary: string } | null,
 ): RemedySummary[] {
   const pool = b.pools[0]!;
   const out: RemedySummary[] = [];
-  // The away-hours remedy: evidence of capacity unused while the operator
-  // was away, and asking the manager to use those hours. TODO(ux-away-policy):
-  // its definition, action and names come from that branch's spec.
+  // The away-hours remedy (Away-Hours.md): offered while the evidence
+  // away-capacity-unused holds; accepting it opens a Manager conversation.
   const awayRemedy: RemedySummary | null = away
     ? {
         id: 'rem_away',
-        kind: 'away-activities',
-        action: 'away.ask_manager',
+        kind: 'operator',
+        action: 'operator.away_work',
         pool: 'any',
-        summary: `Ask the manager to use the hours you're away: ${Math.round(away.sessionHours)} session-hours of capacity went unused while you were away this week${away.window ? ` (${fmtWindow(away.window)} UTC)` : ''}`,
-        runs_inline: false,
+        summary: away.summary,
+        runs_inline: true,
         href: '/',
       }
     : null;

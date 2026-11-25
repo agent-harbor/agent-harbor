@@ -143,6 +143,8 @@ pub fn render_kickoff(
 /// Post a `system` turn, logging (not failing) when even that cannot be stored.
 fn post_system(state: &AppState, conversation_id: &str, text: &str) {
     if let Err(error) = state.config.manager_conversations.post_turn(
+        // Step (c): the reply runs for the tenant that posted the turn.
+        None,
         conversation_id,
         TurnAuthor::System,
         text,
@@ -180,6 +182,7 @@ async fn reply(state: &AppState, conversation_id: &str) {
         return;
     };
     let conversation = match state.config.manager_conversations.get(
+        None,
         conversation_id,
         &|_| 0,
         Utc::now(),
@@ -218,6 +221,7 @@ async fn reply(state: &AppState, conversation_id: &str) {
     match setup.llm.converse(conversation_id, &prompt, &follow_up(&conversation)).await {
         Ok(reply) if !reply.text.trim().is_empty() => {
             if let Err(error) = state.config.manager_conversations.post_turn(
+                None,
                 conversation_id,
                 TurnAuthor::Manager,
                 &reply.text,

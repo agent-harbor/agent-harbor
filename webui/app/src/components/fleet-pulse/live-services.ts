@@ -627,6 +627,27 @@ export function createLiveFleetPulseServices(
         'attention',
         acceptAttention,
       ),
+    acceptRemedy: async remedy => {
+      if (!hasWindow()) return { state: 'loading' };
+      const path = `/api/v1/fleet/remedies/${encodeURIComponent(remedy.id)}/accept`;
+      try {
+        const response = await fetchImpl(path, {
+          method: 'POST',
+          headers: { accept: 'application/json', 'content-type': 'application/json' },
+          body: JSON.stringify({ option: 0 }),
+        });
+        if (notServed(response.status) || response.status === 401 || response.status === 403)
+          return { state: 'unavailable', gap: 'remedies' };
+        if (!response.ok)
+          return { state: 'error', message: `POST ${path} failed with ${response.status}` };
+        const body: unknown = await response.json();
+        const href =
+          isObject(body) && typeof body['href'] === 'string' ? body['href'] : remedy.href;
+        return { state: 'ready', value: { href }, asOf: Date.now() };
+      } catch (error) {
+        return { state: 'error', message: error instanceof Error ? error.message : String(error) };
+      }
+    },
     tokensByModel: (from, to) =>
       readJson(
         fetchImpl,

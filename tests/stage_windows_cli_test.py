@@ -174,8 +174,8 @@ class WindowsCliStaging(unittest.TestCase):
         staging would still succeed and the installer would silently lack it.
         """
         lines = [line.strip() for line in BUILDER_CONFIG.read_text(encoding="utf-8").splitlines()]
-        # The top-level `win:` mapping ends where the `nsis:` one begins.
-        section = lines[lines.index("win:"):lines.index("nsis:")]
+        # The top-level `win:` mapping ends where the `msi:` one begins.
+        section = lines[lines.index("win:"):lines.index("msi:")]
         for target in TARGETS.values():
             for name in PAYLOAD:
                 with self.subTest(target=target, name=name):

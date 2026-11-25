@@ -1,0 +1,99 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The evidence `away-capacity-unused` (Away-Hours.md § The evidence).
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import {
+  awayCapacityUnused,
+  awayEvidenceHolds,
+  awayHours,
+  awaySummary,
+  fmtWindow,
+  typicalAwayWindow,
+} from '../lib/fleet-summary/away-capacity';
+import type { BalanceSample, OperatorAttention } from '../lib/fleet-summary/model';
+
+const HOUR = 3_600_000;
+const WEEK = 7 * 86_400_000;
+const DAY0 = Date.UTC(2026, 10, 17);
+
+/** A week of hours, active from 07:00 to 22:00 UTC. */
+const week: OperatorAttention = {
+  step_seconds: 3600,
+  steps: Array.from({ length: 168 }, (_, i) => {
+    const t = DAY0 + i * HOUR;
+    const h = new Date(t).getUTCHours();
+    const active = h >= 7 && h < 22;
+    return {
+      t,
+      surfaces: active
+        ? [
+            {
+              surface: 'inbox',
+              front_end: 'webui',
+              active_seconds: 900,
+              input_characters: { typed: 0, dictated: 0, pasted: 0 },
+              words_spoken: 0,
+              input_events: {},
+              read_words_estimated: { viewport: 0, gaze: null },
+            },
+          ]
+        : [],
+    };
+  }),
+};
+
+const sample = (t: number, compute: number, inference: number, running: number, waiting: number) =>
+  ({
+    t,
+    compute,
+    inference,
+    running,
+    waiting_on_operator: waiting,
+    backlog: 30,
+    throughput: 3,
+    state: 'operator',
+    ready: 10,
+  }) as BalanceSample;
+
+describe('away-capacity-unused', () => {
+  it('finds the hours away and the typical window around midnight', () => {
+    expect(awayHours(week).size).toBe(7 * 9);
+    const w = typicalAwayWindow(week)!;
+    expect(w).toEqual({ from: 22, to: 7 });
+    expect(fmtWindow(w)).toBe('22:00–07:00');
+  });
+
+  it('counts compute against every session and inference against working ones', () => {
+    // 02:00, away: C 12, I 20, 5 sessions of which 2 wait: U_C = 7, U_I = 17, U = 7.
+    const away = awayCapacityUnused(
+      [sample(DAY0 + 2 * HOUR, 12, 20, 5, 2), sample(DAY0 + 12 * HOUR, 12, 20, 10, 0)],
+      awayHours(week),
+      3600,
+      105,
+    );
+    expect(away.away_hours).toBe(1);
+    expect(away.unused).toEqual({ compute: 7, inference: 17, combined: 7 });
+    expect(away.capacity).toEqual({ compute: 12, inference: 20, combined: 12 });
+    expect(away.share.compute).toBeCloseTo(7 / 12);
+  });
+
+  it('holds with presence known and compute or inference mostly unused, and words the remedy', () => {
+    const nights = Array.from({ length: 63 }, (_, i) => sample(DAY0 + i * HOUR, 12, 20, 2, 1));
+    const away = new Set(nights.map(s => s.t));
+    const e = awayCapacityUnused(nights, away, 3600, 105);
+    expect(awayEvidenceHolds(e, WEEK)).toBe(true);
+    expect(awaySummary(e, WEEK)).toBe(
+      `Use the hours you're away by asking the manager to plan for them: ${Math.round(e.unused.combined)} session-hours unused last week`,
+    );
+    // Presence unknown: too few present hours.
+    expect(awayEvidenceHolds({ ...e, present_hours: 4 }, WEEK)).toBe(false);
+    // A policy that uses the nights: the shares fall and it no longer holds.
+    const used = nights.map(s => ({ ...s, running: 19, waiting_on_operator: 0 }));
+    expect(awayEvidenceHolds(awayCapacityUnused(used, away, 3600, 105), WEEK)).toBe(false);
+  });
+});

@@ -126,17 +126,20 @@ describe('near the practical limit', () => {
   });
 });
 
-describe('away activities', () => {
-  it('are offered first where the operator binds and capacity idles while they are away', async () => {
+describe('the away-hours remedy', () => {
+  it('is offered first where the operator binds and capacity idles while they are away', async () => {
     for (const scenario of ['away', 'limit'] as const) {
       const services = createSimFleetPulseServices({ scenario, seed: 11 });
       const r = await services.remedies();
       if (r.state !== 'ready') throw new Error('remedies not ready');
-      expect(r.value[0]?.kind, scenario).toBe('away-activities');
+      expect(r.value[0]?.action, scenario).toBe('operator.away_work');
       expect(r.value[0]!.summary).toMatch(
-        /^Ask the manager to use the hours you're away: \d+ session-hours of capacity went unused/,
+        /^Use the hours you're away by asking the manager to plan for them: \d+ session-hours (of compute )?unused last week$/,
       );
-      expect(r.value[0]!.action).toBe('away.ask_manager');
+      expect(r.value[0]!.runs_inline).toBe(true);
+      // Accepting it opens a Manager conversation.
+      const accepted = await services.acceptRemedy(r.value[0]!);
+      expect(accepted.state === 'ready' && accepted.value.href).toBe('/c/conv-away-hours');
     }
   });
 });

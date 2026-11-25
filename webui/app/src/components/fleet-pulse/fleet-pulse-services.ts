@@ -84,6 +84,12 @@ export interface FleetPulseServices {
   responseHistogram(range: SummaryRange): Promise<Feed<ResponseHistogram>>;
   /** Commits and changed lines per repository and language over `from`..`to` (`GET /api/v1/operator/git-activity`, gap G13). */
   gitActivity(from: number, to: number): Promise<Feed<GitActivity>>;
+  /**
+   * Accepts a remedy that runs inline (`POST /api/v1/fleet/remedies/{id}/accept`):
+   * the server carries it out and answers with where to go next, e.g. the
+   * Manager conversation `operator.away_work` opens (`/c/<id>`, Away-Hours.md).
+   */
+  acceptRemedy(remedy: RemedySummary): Promise<Feed<{ href: string }>>;
   /** The Accounts row (`GET /api/v1/account-limits`). */
   accounts(): Promise<Feed<AccountsSummary>>;
   /** Each account's binding window over the range (`GET /api/v1/account-limits/{id}/history`). */

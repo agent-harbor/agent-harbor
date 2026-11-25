@@ -1,7 +1,7 @@
 ---
 title: Manager Agent
 status: Draft
-last_updated: 2026-11-18
+last_updated: 2026-11-25
 ---
 
 <!-- cspell:ignore jornal makese overriden principes reivewed shoudl -->
@@ -734,19 +734,19 @@ renumbered at its merge, as any colliding AREQ number is.
 
 An AREQ is in exactly one stage at a time:
 
-| Stage                | Means                                                                               | Computed from                                                                                     |
-| -------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card (see below)                                                       |
-| `approved`           | Approved (as worded, or after rewording), by the operator or by the approval policy | `[status:approved]` (the operator) or `[status:approved by policy:<value>]` (FM-AREQ50)           |
-| `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                             |
-| `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                            |
-| `reviewed`           | Their review passed                                                                 | the milestones' review records ([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)) |
-| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's `unstable` role branch                                               |
-| `landed on mainline` | They reached the mainline (`dev`)                                                   | reachability from the `mainline` role branch                                                      |
-| `shipped`            | They are in a release                                                               | reachability from a release tag                                                                   |
-| `rejected`           | The operator rejected it                                                            | `[status:rejected]`                                                                               |
-| `superseded`         | Another AREQ replaced it                                                            | `[status:superseded by <ID>]`                                                                     |
-| `withdrawn`          | Its proposer retracted it before approval                                           | `[status:withdrawn]`                                                                              |
+| Stage                | Means                                                                               | Computed from                                                                           |
+| -------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card (see below)                                             |
+| `approved`           | Approved (as worded, or after rewording), by the operator or by the approval policy | `[status:approved]` (the operator) or `[status:approved by policy:<value>]` (FM-AREQ50) |
+| `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                   |
+| `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                  |
+| `reviewed`           | Their review passed                                                                 | those milestones' `:review: passed <date> by <who>` property (see below)                |
+| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's `unstable` role branch                                     |
+| `landed on mainline` | They reached the mainline (`dev`)                                                   | reachability from the `mainline` role branch                                            |
+| `shipped`            | They are in a release                                                               | reachability from a release tag                                                         |
+| `rejected`           | The operator rejected it                                                            | `[status:rejected]`                                                                     |
+| `superseded`         | Another AREQ replaced it                                                            | `[status:superseded by <ID>]`                                                           |
+| `withdrawn`          | Its proposer retracted it before approval                                           | `[status:withdrawn]`                                                                    |
 
 The stages from `proposed` to `shipped` are the operator's ("These AREQs go from
 proposed to approved to planned to implemented, reivewed, merged into agents,
@@ -754,6 +754,16 @@ shipped into a release, etc."); `landed on mainline`, `rejected`, `superseded`
 and `withdrawn` are the "etc." (all kept, operator, 2026-11-19). A repository
 with no `unstable` branch skips `merged into agents`; one with no releases ends
 at `landed on mainline`.
+
+`implemented` and `reviewed` are told apart by two properties of the citing
+milestones (operator decision, 2026-11-24): `:status: completed`, which the
+completion gate sets (`ah milestone complete`, and `ah review milestone` through
+it), and `:review: passed <YYYY-MM-DD> by <who>`, which only a passing
+`ah review milestone` writes
+([Milestones-Files.md → Review Record](../ah-lib/specs/Milestones-Files.md#review-record);
+[CLI/review.md → ah review milestone](CLI/review.md#ah-review-milestone)). An
+AREQ is `reviewed` when every milestone citing it carries that line; a
+milestone completed without it leaves the AREQ `implemented`.
 
 The stage tags are read from the card's heading only, with or without code-span
 backticks around them. A `☐ Proposed` marker is the documentation conventions'
@@ -1294,7 +1304,13 @@ responsibilities, in priority order:
    short side ([Backlog-Remedies.md](Fleet-Balance/Backlog-Remedies.md)), and
    offers the operator the rest, such as adding accounts, renting executors and,
    when the fleet economics favour it, buying a machine
-   ([Remedies.md](Fleet-Balance/Remedies.md)).
+   ([Remedies.md](Fleet-Balance/Remedies.md)). _Proposed 2026-11-25:_ when
+   compute or inference went unused while the operator was away, the
+   `operator.away_work` remedy asks it to set up away-hours work; it follows
+   [`ah-lib/guides/Away-Hours-Work.md`](../ah-lib/guides/Away-Hours-Work.md),
+   keeps the policy in `.ah/manager/away-hours.md`, acts on the
+   `fleet.away_spare` condition and reports to the operator when they return
+   ([Away-Hours.md](Fleet-Balance/Away-Hours.md)).
 6. **Reorganizing management.** It may assign a campaign manager to several sibling
    plans, merge or split campaigns between managers, retire a manager whose campaign
    ended, and start **ad-hoc oracles**: persistent agents that build expertise in
@@ -2907,18 +2923,19 @@ fallback. In field use, a manager woken every thirty minutes produced a stream o
 cheap "no change" turns, and still lacked the one prompt that mattered: what should
 this campaign do next.
 
-| Trigger                 | Source                                                                                                                                                                      | Woken                                                               | Default                       |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------- |
-| Question asked          | `session.awaiting_input`, a new feedback request                                                                                                                            | Campaign manager of the session                                     | Immediate                     |
-| Session finished        | `session.finished` / `session.ended` of a session it launched                                                                                                               | Its launcher                                                        | Immediate                     |
-| Feedback received       | The operator responds to a feedback request                                                                                                                                 | The requester's manager                                             | Immediate                     |
-| Halt concluded          | `stall.concluded`, `loop.detected`, `thinking.stall`, `safety.prompt.parked` ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#1-halting-and-stall-detection)) | Campaign manager; fleet manager when several campaigns are affected | Immediate                     |
-| Account limit hit       | A limit window reaching its cap, a credential expiring ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                         | Fleet manager                                                       | Immediate                     |
-| Capacity signal changed | A [capacity signal](Fleet-Capacity.md) starting or clearing                                                                                                                 | Fleet manager                                                       | Immediate                     |
-| Error threshold         | A task accumulates N consecutive failures                                                                                                                                   | Campaign manager                                                    | Immediate                     |
-| Feed events             | Unread [workspace feed](Workspace-Feed.md) events (commits, plan and issue changes)                                                                                         | Fleet manager                                                       | Batched to the cache lifetime |
-| Operator message        | The operator types to the manager, or appends to its instructions inbox                                                                                                     | That manager                                                        | Immediate                     |
-| Fallback timer          | No other wake for the interval                                                                                                                                              | Both roles                                                          | Every 4 hours                 |
+| Trigger                       | Source                                                                                                                                                                      | Woken                                                               | Default                       |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------- |
+| Question asked                | `session.awaiting_input`, a new feedback request                                                                                                                            | Campaign manager of the session                                     | Immediate                     |
+| Session finished              | `session.finished` / `session.ended` of a session it launched                                                                                                               | Its launcher                                                        | Immediate                     |
+| Feedback received             | The operator responds to a feedback request                                                                                                                                 | The requester's manager                                             | Immediate                     |
+| Halt concluded                | `stall.concluded`, `loop.detected`, `thinking.stall`, `safety.prompt.parked` ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#1-halting-and-stall-detection)) | Campaign manager; fleet manager when several campaigns are affected | Immediate                     |
+| Account limit hit             | A limit window reaching its cap, a credential expiring ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                         | Fleet manager                                                       | Immediate                     |
+| Capacity signal changed       | A [capacity signal](Fleet-Capacity.md) starting or clearing                                                                                                                 | Fleet manager                                                       | Immediate                     |
+| Operator away, capacity spare | The [`fleet.away_spare` condition](Fleet-Balance/Away-Hours.md#the-away-condition-fleetaway_spare) starting or clearing (☐ proposed 2026-11-25); its updates are routine    | Fleet manager                                                       | Immediate                     |
+| Error threshold               | A task accumulates N consecutive failures                                                                                                                                   | Campaign manager                                                    | Immediate                     |
+| Feed events                   | Unread [workspace feed](Workspace-Feed.md) events (commits, plan and issue changes)                                                                                         | Fleet manager                                                       | Batched to the cache lifetime |
+| Operator message              | The operator types to the manager, or appends to its instructions inbox                                                                                                     | That manager                                                        | Immediate                     |
+| Fallback timer                | No other wake for the interval                                                                                                                                              | Both roles                                                          | Every 4 hours                 |
 
 The needs of launched sessions arrive on the [fleet stream](Fleet-Monitoring.md) (draft, awaiting operator approval); the fallback timer is only a fallback to it, not the way to find out.
 

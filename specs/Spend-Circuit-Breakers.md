@@ -900,16 +900,17 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    A sibling session's task-details page finds the campaign's item through
    `pausedSessions`.
 
-   The card follows
-   [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)
-   and shows no dollar value derived from API prices. A USD ceiling is shown
+   The card shows no dollar value derived from API prices. A USD ceiling is shown
    as the percentage used, and a token ceiling as its token figures. The
    breakdown is in tokens, and the top sessions and models are shares of the
    window in the tripped unit. The cache line is time left ("Cache warm for
    3m 40s"), with no "$ saved". The card contents listed above quote a spent
-   amount and a saving in dollars, and they await the reconciliation that
-   WUI-AREQ1 requires, which is an operator decision. Dollars appear only as
-   the top-up the operator authorizes. A USD ceiling offers **Approve +$10 &
+   amount and a saving in dollars. Since the operator amended
+   [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1) on 2026-11-25, a spent
+   amount may be shown as subscription-equivalent dollars, or as an API-rate
+   equivalent labelled as one, and a saving against API rates is a legitimate
+   figure. Which of them the card adds is the operator's decision; until then
+   dollars appear only as the top-up the operator authorizes. A USD ceiling offers **Approve +$10 &
    Resume** and **Approve +$50 & Resume**. A dollar top-up cannot raise a
    token ceiling, so a token ceiling offers its suggested top-up instead
    (for example **Approve +600k tokens & Resume**). A subscription-window
@@ -949,7 +950,7 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    addition, held to the level's minimum on the card, or a new USD ceiling
    (`$30`), sent as `{ "mode": "set" }` and checked by the server, because
    the card shows no ceiling in force or spend to check it against
-   (WUI-AREQ1). The fields include `This session` (the `branch` level) and
+   (above). The fields include `This session` (the `branch` level) and
    the tripped level when its other windows would re-trip, and the refusal's
    line says other budgets of the session are at their limit, not higher
    ones. The command shown to a solo operator writes a new ceiling without

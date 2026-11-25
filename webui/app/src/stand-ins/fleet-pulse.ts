@@ -922,6 +922,7 @@ export function createStandInFleetPulseServices(
       }
       return ready({ step_seconds: 3600, steps });
     },
+    acceptRemedy: remedy => ready({ href: remedy.href }),
     tokensByModel: (from, to) => {
       if (scenario === 'loading') return pending();
       if (!synthetic) return gap('by-model');

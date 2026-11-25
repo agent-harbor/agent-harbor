@@ -142,13 +142,14 @@ validated.
 
 ## 6. Electron E2E on Windows
 
-`electron-builder.yml` is configured for NSIS + MSI output, and code
+`electron-builder.yml` is configured for MSI output (the only Windows
+installer), and code
 signing is partially wired. No Electron E2E tests run on Windows yet.
 
 ### What to do
 
 1. Port the Electron E2E test suite to run on Windows.
-2. Validate installer/uninstaller flows (NSIS and MSI).
+2. Validate the MSI install and uninstall flows, per user and per machine.
 3. Verify AgentHarborFS WinFsp host is bundled and launched correctly by the
    Electron app on Windows.
 

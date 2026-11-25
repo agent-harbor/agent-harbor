@@ -1393,7 +1393,7 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
                     <button
                       type="button"
                       class={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active disabled:cursor-default ${
-                        i() === 0 && (!near() || r.kind === 'away-activities')
+                        i() === 0 && (!near() || r.action === 'operator.away_work')
                           ? 'bg-brand-primary/15 font-medium text-heading hover:bg-brand-primary/25'
                           : 'text-primary hover:bg-surface-hover'
                       }`}

@@ -1,0 +1,147 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The evidence `away-capacity-unused` (specs/Fleet-Balance/Away-Hours.md §
+ * The evidence): over the span, in the operator's away hours, the compute
+ * and inference the fleet could have used but did not. The hub computes it;
+ * the presentations and the stand-ins use this to render and simulate it.
+ *
+ * Per balance sample in an away hour: `U_C = max(0, C − R)` (compute no
+ * session held: `R` counts working and waiting sessions), `U_I = max(0, I −
+ * W)` (quota no working session burned: `W` counts working sessions only),
+ * `U = min(U_C, U_I)`, each times the sample's step, summed in
+ * session-hours. The hub's `I_away` reserves the quota the operator's own
+ * hours will need; a balance sample carries `I`, which stands in for it here.
+ *
+ * Pure.
+ */
+
+import type { BalanceSample, OperatorAttention } from './model.js';
+
+/** `fleet.balance.away.min-unused`: session-hours per 7 days, scaled to the span. */
+export const AWAY_MIN_UNUSED_PER_WEEK = 10;
+/** `fleet.balance.away.raise-share`: the unused share that raises the evidence. */
+export const AWAY_RAISE_SHARE = 0.5;
+/** `fleet.balance.operator.min-observed-hours`: present hours that make presence known. */
+export const AWAY_MIN_PRESENT_HOURS = 10;
+/** `fleet.balance.away.min-away-hours`: away hours per 7 days, scaled to the span. */
+export const AWAY_MIN_AWAY_HOURS_PER_WEEK = 14;
+
+/** The step starts (ms) of the hours with no active second in any surface: the operator away. */
+export function awayHours(att: OperatorAttention): Set<number> {
+  const out = new Set<number>();
+  for (const s of att.steps)
+    if (s.surfaces.reduce((n, x) => n + x.active_seconds, 0) === 0) out.add(s.t);
+  return out;
+}
+
+type Triple = { compute: number; inference: number; combined: number };
+
+/** The evidence's quantities over the span (Away-Hours.md § Over the span). */
+export interface AwayEvidence {
+  away_hours: number;
+  present_hours: number;
+  capacity: Triple;
+  unused: Triple;
+  share: Triple;
+}
+
+export function awayCapacityUnused(
+  samples: readonly BalanceSample[],
+  away: ReadonlySet<number>,
+  stepSeconds: number,
+  presentHours: number,
+): AwayEvidence {
+  const hour = 3_600_000;
+  const h = stepSeconds / 3600;
+  const capacity: Triple = { compute: 0, inference: 0, combined: 0 };
+  const unused: Triple = { compute: 0, inference: 0, combined: 0 };
+  let awayH = 0;
+  for (const s of samples) {
+    if (!away.has(Math.floor(s.t / hour) * hour)) continue;
+    awayH += h;
+    const r = s.running;
+    const w = Math.max(0, s.running - s.waiting_on_operator);
+    const uc = Math.max(0, s.compute - r);
+    const ui = Math.max(0, s.inference - w);
+    capacity.compute += s.compute * h;
+    capacity.inference += s.inference * h;
+    capacity.combined += Math.min(s.compute, s.inference) * h;
+    unused.compute += uc * h;
+    unused.inference += ui * h;
+    unused.combined += Math.min(uc, ui) * h;
+  }
+  const share = (k: keyof Triple) => (capacity[k] > 0 ? unused[k] / capacity[k] : 0);
+  return {
+    away_hours: awayH,
+    present_hours: presentHours,
+    capacity,
+    unused,
+    share: {
+      compute: share('compute'),
+      inference: share('inference'),
+      combined: share('combined'),
+    },
+  };
+}
+
+/** Whether the evidence holds (Away-Hours.md § Raised and cleared): presence known, and compute or inference mostly unused. */
+export function awayEvidenceHolds(e: AwayEvidence, spanMs: number): boolean {
+  const weeks = spanMs / (7 * 86_400_000);
+  if (e.present_hours < AWAY_MIN_PRESENT_HOURS) return false;
+  if (e.away_hours < AWAY_MIN_AWAY_HOURS_PER_WEEK * weeks) return false;
+  return (['compute', 'inference'] as const).some(
+    r => e.unused[r] >= AWAY_MIN_UNUSED_PER_WEEK * weeks && e.share[r] >= AWAY_RAISE_SHARE,
+  );
+}
+
+/**
+ * The remedy's summary line (Away-Hours.md § The remedy): the combined
+ * unused session-hours, or the compute alone when the combined figure is
+ * under the minimum.
+ */
+export function awaySummary(e: AwayEvidence, spanMs: number): string {
+  const min = AWAY_MIN_UNUSED_PER_WEEK * (spanMs / (7 * 86_400_000));
+  const what =
+    e.unused.combined >= min
+      ? `${Math.round(e.unused.combined)} session-hours unused`
+      : `${Math.round(e.unused.compute)} session-hours of compute unused`;
+  return `Use the hours you're away by asking the manager to plan for them: ${what} last week`;
+}
+
+/**
+ * The operator's typical away window: the hours of the day (UTC) away on
+ * most days, as the longest run around the clock; `null` with no such hour
+ * or when away all day.
+ */
+export function typicalAwayWindow(att: OperatorAttention): { from: number; to: number } | null {
+  const away = awayHours(att);
+  const days = new Map<number, { away: number; all: number }>();
+  for (const s of att.steps) {
+    const h = new Date(s.t).getUTCHours();
+    const d = days.get(h) ?? { away: 0, all: 0 };
+    d.all++;
+    if (away.has(s.t)) d.away++;
+    days.set(h, d);
+  }
+  const usually = Array.from({ length: 24 }, (_, h) => {
+    const d = days.get(h);
+    return !!d && d.away / d.all > 0.5;
+  });
+  if (usually.every(Boolean) || !usually.some(Boolean)) return null;
+  let best = { from: 0, len: 0 };
+  for (let start = 0; start < 24; start++) {
+    if (!usually[start] || usually[(start + 23) % 24]) continue;
+    let len = 0;
+    while (len < 24 && usually[(start + len) % 24]) len++;
+    if (len > best.len) best = { from: start, len };
+  }
+  return { from: best.from, to: (best.from + best.len) % 24 };
+}
+
+/** "22:00–07:00". */
+export function fmtWindow(w: { from: number; to: number }): string {
+  const hh = (h: number) => `${String(h).padStart(2, '0')}:00`;
+  return `${hh(w.from)}–${hh(w.to)}`;
+}

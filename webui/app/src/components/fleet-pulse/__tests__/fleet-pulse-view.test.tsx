@@ -362,7 +362,7 @@ describe('the dialog', () => {
     fireEvent.click(strip());
     const [first] = await screen.findAllByTestId('fleet-remedy');
     fireEvent.click(first!);
-    expect(navigate).toHaveBeenCalledWith('/portal/account-limits');
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/portal/account-limits'));
     expect(screen.queryByTestId('fleet-dialog')).toBeNull();
   });
 });

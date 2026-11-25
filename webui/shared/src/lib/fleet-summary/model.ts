@@ -314,7 +314,7 @@ export interface BalanceSnapshot {
  */
 export interface RemedySummary {
   id: string;
-  kind: Factor | 'release' | 'away-activities';
+  kind: Factor | 'release';
   action: string;
   pool: string;
   /** One line, e.g. "Review 2 plans waiting on you" (the server renders it). */

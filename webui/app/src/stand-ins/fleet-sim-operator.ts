@@ -19,46 +19,28 @@ import type {
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
 import {
-  AWAY_MIN_SESSION_HOURS_PER_WEEK,
+  awayCapacityUnused,
+  awayEvidenceHolds,
   awayHours,
-  awayWaste,
-  typicalAwayWindow,
-} from '@agent-harbor/webui-shared/lib/fleet-summary/away-activities';
+  awaySummary,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/away-capacity';
 
 import type { FleetSim, SimScenario } from './fleet-sim';
 import { simHistory } from './fleet-sim-balance';
 
-/** Open filed issues in the simulated workspace (the workspace index's count). */
-const OPEN_ISSUES: Record<SimScenario, number> = {
-  calm: 9,
-  busy: 23,
-  overloaded: 31,
-  away: 17,
-  limit: 26,
-};
-
 /**
- * The away-hours evidence from the simulated week: the session-hours the
- * accounts and machines left unused while the operator was away, and their
- * typical away window (TODO(ux-away-policy): the remedy's definition).
+ * The evidence `away-capacity-unused` of the simulated week
+ * (Away-Hours.md), and the remedy line it yields; `null` while it does not
+ * hold.
  */
-export function awayInputs(
-  sim: FleetSim,
-  scenario: SimScenario,
-): {
-  sessionHours: number;
-  window: { from: number; to: number } | null;
-  openIssues: number;
-} | null {
+export function awayInputs(sim: FleetSim, scenario: SimScenario): { summary: string } | null {
   const att = { step_seconds: 3600, steps: attentionSteps(sim, scenario, 168) };
+  const away = awayHours(att);
+  const present = att.steps.filter(x => !away.has(x.t)).length;
   const history = simHistory(scenario, '7d', sim.now(), sim.balanceSamples());
-  const waste = awayWaste(history.samples, awayHours(att), history.step_seconds);
-  if (waste.sessionHours < AWAY_MIN_SESSION_HOURS_PER_WEEK) return null;
-  return {
-    sessionHours: waste.sessionHours,
-    window: typicalAwayWindow(att),
-    openIssues: OPEN_ISSUES[scenario],
-  };
+  const evidence = awayCapacityUnused(history.samples, away, history.step_seconds, present);
+  const span = 7 * 86_400_000;
+  return awayEvidenceHolds(evidence, span) ? { summary: awaySummary(evidence, span) } : null;
 }
 
 const HOUR = 3_600_000;
