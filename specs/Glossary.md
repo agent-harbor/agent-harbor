@@ -1060,7 +1060,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   Built only from prices and charges the operator pays.
 - **Code**: Planned. No code yet.
 - **Notes**: See [Fleet-Economics.md → Measures](Fleet-Balance/Fleet-Economics.md#measures).
-  Not an API-price estimate, which WUI-AREQ1 keeps off every surface.
+  Not an API-rate equivalent, which WUI-AREQ1 allows only labelled as one.
 
 **Issue-Hunting Campaign**
 

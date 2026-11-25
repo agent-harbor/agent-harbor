@@ -137,10 +137,11 @@ offered as a remedy ([Remedies.md](Remedies.md)).
   people who hold `spend.approve`
   ([Organizational-Context.md → Request categories](../Organizational-Context.md#request-categories)).
   Others see utilization and session-hours. The popup, notifications and session
-  views never show money.
-- **WUI-AREQ1.** Every amount on these surfaces comes from prices and charges the
-  operator actually pays, never from token prices
-  ([WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)).
+  views never show these amounts; their own money is the subscription-equivalent
+  and saving figures of
+  [WUI-AREQ1](../WebUI-PRD.md#wui-areq1).
+- **Prices paid.** Every amount on these surfaces comes from prices and charges
+  the operator actually pays, never from token prices.
 
 ## Testing Strategy
 

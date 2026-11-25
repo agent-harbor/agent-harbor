@@ -71,7 +71,7 @@ touches the part named here.
 | Near the practical limit: the operator binds, resolved without you ≥ 80 % over ≥ 20 answers, active time ≥ 25 h a week; then the verdict reassures and no remedy asks for answers                                                                                                                                         | **Settled** (the operator, 2026-11-25)                                                           | [Remedies.md → Near the practical limit](Remedies.md#near-the-practical-limit)                                                                                                                                            | Show the reassuring sentence instead of the bottleneck sentence, drop `backlog.unblock`, title the remedies "If you have time"; compute it from G7 and G8 like the app until the snapshot carries it. |
 | The dialog as a tree of details: the root (indicators, bottleneck and remedies, the six "You" numbers, Capacity and waste, What changed), one open node per level, areas below their rows, an indicator's area in place of "You", the trail and Collapse all, Escape, three levels at most, `agent-harbor://fleet/<path>` | **Settled** (the operator, 2026-11-25)                                                           | [§ The tree of details](#the-tree-of-details)                                                                                                                                                                             | Show the root only (its tray presentation); a node opens the app's dialog at its path through `agent-harbor://fleet/<path>` (☐ the app's handling is built with the tray).                            |
 | The detail reads G10 to G13 (tokens per model with the API-rate equivalent, sessions per project and agent, the answer-time histogram, git activity)                                                                                                                                                                      | **Settled** as payloads, **proposed** as metric names (to reconcile with the metrics session)    | [§ Data sources and gaps](#data-sources-and-gaps), [fixtures](fixtures/README.md)                                                                                                                                         | Nothing in the popup: they are the app's details.                                                                                                                                                     |
-| API-rate equivalent dollars in the Token burn area                                                                                                                                                                                                                                                                        | **Moving**: a proposed exception to WUI-AREQ1, awaiting the operator                             | [§ The tree of details](#the-tree-of-details), [WebUI-PRD.md → WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)                                                                                            | Show no dollars.                                                                                                                                                                                      |
+| API-rate equivalent dollars and subscription savings in the Token burn area                                                                                                                                                                                                                                               | **Settled**: WUI-AREQ1 amended (the operator, 2026-11-25)                                        | [§ The tree of details](#the-tree-of-details), [WebUI-PRD.md → WUI-AREQ1](../WebUI-PRD.md#wui-areq1)                                                                                                                      | Nothing in the popup: it is the app's detail.                                                                                                                                                         |
 | The away-hours remedy: evidence of accounts and machines unused while you are away; "Ask the manager to use the hours you're away"                                                                                                                                                                                        | **Moving**: defined on the branch `ux-away-policy` (TODO)                                        | [Remedies.md → Away hours](Remedies.md#away-hours)                                                                                                                                                                        | List it like any remedy, by its summary line, when the server offers it; compute nothing of it in the popup.                                                                                          |
 | The per-machine CPU profile (one point per executor, sorted)                                                                                                                                                                                                                                                              | **Settled**, the app's compute drill-down only                                                   | [§ Fleet CPU profile](#fleet-cpu-profile)                                                                                                                                                                                 | Do not build in the popup.                                                                                                                                                                            |
 | The balance square, its factor rows, the three factor bars of 2026-11-18, the header's burn sparkline, the fleet rows as a section                                                                                                                                                                                        | **Superseded** (2026-11-25); the square is removed from the code                                 | [§ The balance square](#the-balance-square), [§ The dialog](#the-dialog) (Dropped)                                                                                                                                        | Do not build.                                                                                                                                                                                         |
@@ -294,9 +294,10 @@ that own them; the summary answers the six and links there.
    ([§ Data sources and gaps](#data-sources-and-gaps)). A presentation that
    lacks a source shows the designed unavailable state naming what is
    missing, never an estimate or a zero.
-5. **Never colour alone, never dollars.** State is carried by words and
-   glyphs as well as colour; no API-price dollar figure appears
-   ([WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)); offer
+5. **Never colour alone, never API prices as spend.** State is carried by
+   words and glyphs as well as colour; money is subscription-equivalent, and
+   an API-rate figure is labelled as an equivalent
+   ([WUI-AREQ1](../WebUI-PRD.md#wui-areq1)); offer
    prices stay on the remedy's own page
    ([Remedies.md → Prices](Remedies.md#prices)).
 
@@ -1324,13 +1325,15 @@ Every area shows its read's unavailable state while the read is a gap;
 today all of G10 to G13 are, so on a server of today the areas name what
 each needs.
 
-**API-rate equivalent money.** The Token burn area prints dollars:
-☐ a proposed exception to
-[WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui) (no dollar
-costs in the UI), from the operator's words above; its approved exceptions
-(the task page's cost features) show API-equivalent figures the same way.
-Until the operator confirms it, the figure is labelled as an equivalent and
-never as spend.
+**API-rate equivalent money.** The Token burn area prints dollars, as
+[WUI-AREQ1](../WebUI-PRD.md#wui-areq1) allows since the operator amended it
+on 2026-11-25. The API-rate equivalent is labelled as an equivalent and never
+as spend. Beside it the area states what the subscriptions saved over the
+span ("Your subscriptions saved $X vs API rates": the API-rate equivalent of
+what they served minus their price for the span), the figure many users care
+about most. Where there is room, it also shows the subscriptions' price for
+the span, which a user whose subscriptions Agent Harbor buys automatically may
+not know.
 
 #### The operator's numbers
 

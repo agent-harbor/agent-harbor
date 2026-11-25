@@ -242,10 +242,10 @@ when all of these hold:
 
 ## Prices
 
-The ban on API-price dollar figures
-([WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)) concerns
-estimates derived from token prices, which are not what a subscriber pays. A
-remedy's `price` is something else: the list price of what the operator would
+[WUI-AREQ1](../WebUI-PRD.md#wui-areq1) governs what tokens cost: in
+subscription-equivalent dollars, with API-rate equivalents only labelled as
+such, because API list prices are not what a subscriber pays. A remedy's
+`price` is something else: the list price of what the operator would
 buy, from the seller. The costs on the [fleet economics](Fleet-Economics.md)
 page are likewise built only from prices and charges the operator pays, and
 follow that page's visibility rule.

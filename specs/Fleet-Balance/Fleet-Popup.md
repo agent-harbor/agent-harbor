@@ -82,9 +82,12 @@ differ, Fleet-Summary.md's content and this document's presentation hold.
   ([Slint-Tier1-Launcher-PRD.md → Visual Requirements](../Slint-Tier1-Launcher-PRD.md#visual-requirements)):
   neutral surfaces, one accent, amber for warnings and red for errors, macOS
   translucency, system light and dark themes, no nested cards.
-- No dollar figure appears anywhere in the popup
-  ([WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)). Offers that
-  cost money show their price on the offer page they open
+- Money follows
+  [WUI-AREQ1](../WebUI-PRD.md#wui-areq1) (amended 2026-11-25): what the
+  subscriptions saved against API rates, the subscription spend where there is
+  room, and API-rate equivalents labelled as such, in the Token burn details
+  ([Fleet-Summary.md → The tree of details](Fleet-Summary.md#the-tree-of-details)).
+  Offers that cost money show their price on the offer page they open
   ([Remedies.md → Prices](Remedies.md#prices)).
 
 ## Layout

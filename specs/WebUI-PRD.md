@@ -22,46 +22,100 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 
 - Full web IDE. The WebUI integrates with external IDEs.
 - Replacing VCS flows. It assists delivery (PR/branch/patch) but does not host repos.
-- Showing money for sessions, other than the cost features of [WPAR-AREQ1](#wpar-areq1): the task details page's cost chips and popup, and the compact cost chip of a task card or list row (WUI-AREQ1).
+- Showing API list prices as what a session costs. Money is shown in subscription-equivalent dollars, with API-rate equivalents only as labelled detail ([WUI-AREQ1](#wui-areq1)).
 
-### WUI-AREQ1: No dollar costs in the UI
+<a id="wui-areq1"></a>
+<a id="wui-areq1-no-dollar-costs-in-the-ui"></a>
 
-Operator's decision of 2026-10-13, given while specifying
-[Inbox-Prioritization.md](Inbox-Prioritization.md). No WebUI or TUI surface
-shows a dollar value derived from API prices for a session, a task or an inbox
-item: no per-session cost, no "$ saved", no cache stake in money. The server's
-cost figures are API-price computations, which are not what a subscriber pays
-and are hard to get right; a separate future plan will estimate the value each
-subscription delivers. Until then the UI shows time-based signals instead
-("cache warm, 3:12 left"), and cost-like quantities stay internal, expressed in
-price-free units such as base-input-token equivalents and used only for ranking
-and thresholds. Budget administration specs that quote dollars on user-facing
-cards ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md), draft) are to be
-reconciled with this requirement before they are implemented.
+### WUI-AREQ1: Money in subscription-equivalent dollars
 
-☐ **Proposed exception (2026-11-25, awaiting the operator):** the fleet
-dialog's Token burn details show the API-rate equivalent of the tokens a
-subscription served, per model and in total, labelled as an equivalent and
-not as spend; the operator asked for it ("It can show API rate equivalent
-money spent when the user is using subscriptions",
-[Fleet-Summary.md → The tree of details](Fleet-Balance/Fleet-Summary.md#the-tree-of-details)).
+**Amended (operator, 2026-11-25).** The requirement was "No dollar costs in
+the UI" until 2026-11-25. The operator corrected it as a misunderstanding of
+their words.
 
-**Exception, approved by the operator on 2026-11-12 (the status-row cost
-features) and on 2026-11-14 (the compact cost chip).** The session viewer
-status row's cost features, which the WebUI offers as the TUI does
-([WPAR-AREQ1](#wpar-areq1), [SVSB-AREQ6 and SVSB-AREQ10](Session-Viewer-Status-Bar.md#svsb-areq6)):
-the session cost chip, the spending-rate chip and the cost popup (with its
-API-equivalent and real figures) in the task details page's Instructions Card
-(its info row until 2026-11-18, TDP-AREQ24); the
-API-equivalent cost if cold that the account switch confirmation states
-([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)); and, on each task card
-and session list row, the compact cost chip alone: one cost figure, with no
-rate chip, no popup and nothing else that shows money. Every other surface
-shows no dollar value: an inbox item and every other surface.
-_Rationale:_ the operator's decision above.
-_Observed by:_ the inbox line format in
-[Inbox-Prioritization.md § Explanation](Inbox-Prioritization.md#explanation),
-which carries no currency, price or cost.
+_Original decision_ (operator, 2026-10-13, given while specifying
+[Inbox-Prioritization.md](Inbox-Prioritization.md)). The operator's own words
+were not kept. The spec recorded them as this non-goal (commit `adfe8e81c5`,
+2026-10-14):
+
+> Showing money. Provider prices are API prices, and what a subscriber pays is
+> not their sum; a separate plan will estimate the value a subscription
+> delivers. Until then the UI shows time left, never a cost, and the stake
+> below is an internal ranking weight only.
+
+On 2026-11-06 it was recorded product-wide as "No dollar costs in the UI": no
+WebUI or TUI surface showed a dollar value derived from API prices for a
+session, a task or an inbox item, with time-based signals instead.
+
+_The amendment_ (operator, 2026-11-25, verbatim, about the fleet dialog's
+Token burn details):
+
+<!-- cspell:disable -->
+
+> The WUI-AREQ1 seems to be a misunderstanding of my words. I've requested
+> money figures to be converted to subscription-equivalent dollars in various
+> places (this is relevant for example where you want to know how much a
+> particular sessions costs - but even these indicators in the session viewer
+> UIs have popups where API rate equivalents are displayed). In the particular
+> popup here, I think the user alreayd knows how much they are paying for
+> subscriptions. We can show this if there is room (the user may actually not
+> know it if they have set up agent harbor to acquire new subscriptions
+> automatically), but many users do care just exactly how much their
+> subscription is saving them.
+
+<!-- cspell:enable -->
+
+The requirement:
+
+1. **Where a cost matters, money is subscription-equivalent dollars.** A
+   request served by a subscription costs its share of the plan's price for
+   the quota it used: its API-equivalent cost divided by the dollar capacity
+   of the plan's window, times the plan's price per window
+   ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+   A request served by an API key costs what it was charged at API rates. A
+   session's cost is the sum over its requests
+   ([LLM-Request-Capture.md § LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)).
+   This is the **real cost** that the session cost chips show by default
+   ([SVSB-AREQ6](Session-Viewer-Status-Bar.md#svsb-areq6)). It is an
+   estimate, marked `~` and shown with its basis wherever it is broken down.
+   An account with no estimate (no prior and no measurement, or no plan
+   price) has no subscription-equivalent cost, and the surface says so
+   instead of guessing.
+2. **API-rate equivalents appear in detail popups, labelled.** What the same
+   tokens would cost at the provider's API list prices may be shown in a
+   detail popup or area, always labelled as an API-rate equivalent and never
+   as spend. The session viewer's
+   [cost popup](Session-Viewer-Status-Bar.md#cost-popup) already does this:
+   it shows the real and the API-equivalent figure side by side.
+3. **Savings are a legitimate figure.** "Your subscriptions saved $X vs API
+   rates" over a span is the API-rate equivalent of the tokens the
+   subscriptions served, minus the subscriptions' price for that span (each
+   plan's `plan_price_usd_month` prorated to the span). A negative result
+   says the subscriptions cost more than API rates would have, in those
+   words.
+4. **The subscription price may be shown where there is room.** The user
+   usually knows it. They may not when Agent Harbor buys subscriptions
+   automatically ([Remedies.md → Spend authority](Fleet-Balance/Remedies.md#spend-authority)).
+
+Price-free quantities used only for ranking and thresholds stay internal,
+such as the inbox's cache stake in base-input-token equivalents
+([Inbox-Prioritization.md § Stake](Inbox-Prioritization.md#stake)). A surface
+whose signal is time, such as the inbox's "cache warm, 3:12 left", keeps it.
+_Rationale:_ the operator wants to know what a session and the fleet's
+subscriptions cost them, and how much the subscriptions save, in the dollars
+they actually pay. API list prices are not what a subscriber pays, so a bare
+API-price figure would mislead.
+_Observed by:_ the task details page's cost chips and popup, and each task
+card's and session list row's compact cost chip
+([WPAR-AREQ1](#wpar-areq1)); the API-equivalent cost-if-cold that the account
+switch confirmation states, labelled as such
+([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)); and the fleet
+summary's Token burn details: the API-rate equivalent per model and in total,
+the savings, and the subscription spend where there is room
+([Fleet-Summary.md → The tree of details](Fleet-Balance/Fleet-Summary.md#the-tree-of-details)).
+The operator approved the status-row cost features in the WebUI on 2026-11-12
+and the compact cost chip on 2026-11-14, as exceptions to the earlier wording;
+under the amended requirement they are its applications.
 
 - **Design system**: [Design-System.md](Design-System/Design-System.md) — semantic tokens, typography, spacing, component patterns
 - **Design brief**: [WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md) — visual review criteria for this product
@@ -1797,7 +1851,8 @@ wants the same view of cost in the browser as in the terminal, and to see which
 sessions are costly without opening them. _Observed_: toggling the checkbox
 changes both chips and survives a reload, the popup shows both figures, and the
 cards show the compact chip in the same figure and nothing else about money.
-This is the exception to [WUI-AREQ1](#wui-areq1-no-dollar-costs-in-the-ui).
+The chips apply [WUI-AREQ1](#wui-areq1): the real cost is the subscription-equivalent
+figure, and the popup labels the API-equivalent one.
 
 <a id="wpar-areq2"></a>
 
@@ -1923,9 +1978,10 @@ chip of item 3.
    `apiEquivalentMicroUsd`), with the `~` mark when the real figure is shown and
    `realApproximate` is true, and no chip when the item has no `cost` (no usage
    source, or the caller may not read the usage records). A task card shows the
-   chip of the session whose status it shows. No other surface shows a dollar
-   value ([WUI-AREQ1](#wui-areq1-no-dollar-costs-in-the-ui)): not an inbox item,
-   not a card's other lines.
+   chip of the session whose status it shows. The card's other lines and an
+   inbox item show no money: the chip is the card's one cost figure (operator,
+   2026-11-14), in the subscription-equivalent dollars of
+   [WUI-AREQ1](#wui-areq1).
 
    The card chip's data source and freshness: the figure is
    the `cost` field of each item of

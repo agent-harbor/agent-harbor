@@ -349,9 +349,11 @@ leaves the capacity idle does not clear it.
   ([Interactive-Login-Requests.md APR-AREQ4, APR-AREQ5](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)).
   Otherwise it prepares each of these up to that step, and a person takes it.
   See [Remedies.md → Spend authority](Remedies.md#spend-authority).
-- **API-price dollar figures.** [WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)
-  still holds. The balance is shown in sessions and time. Money appears only as
-  what the operator actually pays: offer list prices where the operator decides
+- **API-price dollar figures as spend.** The balance is shown in sessions and
+  time. Token costs follow [WUI-AREQ1](../WebUI-PRD.md#wui-areq1):
+  subscription-equivalent dollars, savings against API rates, and API-rate
+  equivalents only labelled as such. Other money appears only as what the
+  operator actually pays: offer list prices where the operator decides
   on an offer ([Remedies.md → Prices](Remedies.md#prices)), and costs from
   prices and inputs the operator has recorded, on the
   [fleet economics](Fleet-Economics.md) page.
