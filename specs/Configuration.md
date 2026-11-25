@@ -1729,6 +1729,23 @@ New keys:
   it enables status-check, browser-survey, and best-effort import recovery, but
   interactive login still fails closed until M9.
 
+### `[cloud]` Section
+
+`ah cloud`, the Claude Code for web integration
+([3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md#registry-cld-areq1)):
+
+```toml
+[cloud]
+registry-server = ""   # the [servers.<name>] holding the hub's cloud-session registry; empty = local only
+```
+
+- `cloud.registry-server`: the `[servers.<name>]` catalog entry whose
+  `/api/v1/cloud-sessions` registry this device shares its session records
+  with, and that `ah cloud list --registry` reads. Empty (the default) keeps
+  the registry local only (the `cloud_sessions` table of the CLI's own
+  database). A catalog name, never a URL; read from the user configuration
+  only, like `credentials.account-limits.sync-server`.
+
 ### `[bundles.<name>]` Sections
 
 Named **context bundles**: reusable, config-declared sets of repository files
