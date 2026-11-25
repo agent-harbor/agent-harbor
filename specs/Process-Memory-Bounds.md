@@ -159,6 +159,18 @@ block (at most 256 KiB decoded, as `ah_recorder::writer` cuts them) and one
 batch (`DirectUpstreamConfig::batch_records`, 256 records), whatever the
 recording's length; nothing is dropped.
 
+**The session's description.** Each pass also describes the session for its
+registration with the server. The description takes the session's record only
+(`SessionDetail::Registration` of `ah_rest_server::handlers::sessions::session_view`),
+never its history. It used to take the API's full view, whose prompt-cache
+warmth estimate reads the whole history the first time the tracker sees a
+session: on bare-001 (2026-11-25) every pass that found a 913 MB recording's
+estimate not yet installed decoded all of it, about 2 GB per decode, several at
+once on different threads. RSS rose in 2–3 GB steps to 10.2 GB in 30 min. The
+estimate itself reads one history per session at a time
+(`CacheWarmthTracker::session_warmth`): a caller that finds a read under way
+answers without an estimate rather than starting another.
+
 ### Other structures
 
 The live terminal model keeps at most `LIVE_SCROLLBACK_LINES` (10 000) lines

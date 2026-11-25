@@ -6048,12 +6048,44 @@ pub async fn resolve_session_reference(
     Ok(Json(ResolvedSession { view, superseded }).into_response())
 }
 
+/// What a [`session_view`] computes besides the session's record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDetail {
+    /// Everything `GET /api/v1/sessions/{id}` answers, including the
+    /// prompt-cache warmth estimate, which reads the session's history the
+    /// first time the tracker sees the session.
+    Full,
+    /// The view without the estimate, so without reading the history: for a
+    /// caller that uses only the record's fields, such as the daemon's
+    /// upstream registering the session with a server on every upload pass
+    /// (`ah_server::direct_upstream`). Reading a recording of hundreds of
+    /// megabytes there decoded all of it, gigabytes in memory, each time
+    /// (AH-MEM-CAP, bare-001 2026-11-25, `specs/Process-Memory-Bounds.md`
+    /// PMB-AREQ1).
+    Registration,
+}
+
 /// Get a specific session
 pub async fn get_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionView>> {
+    session_view(&state, &tenant_ctx, &session_id, SessionDetail::Full)
+        .await
+        .map(Json)
+}
+
+/// The session `session_id` as [`get_session`] answers it, with `detail`.
+pub async fn session_view(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    detail: SessionDetail,
+) -> ServerResult<SessionView> {
+    let state = state.clone();
+    let tenant_ctx = tenant_ctx.clone();
+    let session_id = session_id.to_string();
     let mut internal_session = match require_tenant_session(&state, &tenant_ctx, &session_id).await
     {
         Ok(session) => session,
@@ -6064,7 +6096,7 @@ pub async fn get_session(
                 let session =
                     crate::handlers::fleet_sessions::fleet_session_view(upstream.as_ref(), &entry)
                         .await;
-                return Ok(Json(SessionView::new(session)));
+                return Ok(SessionView::new(session));
             }
             return Err(ServerError::SessionNotFound(missing));
         }
@@ -6096,13 +6128,16 @@ pub async fn get_session(
         .await;
     }
     // The session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
-    // § "Where it lives").
-    internal_session.session.activity.cache_warmth = state
-        .cache_warmth
-        .session_warmth(&internal_session.session, || async {
-            load_session_events_with_ahr(&state, &session_id).await.events
-        })
-        .await;
+    // § "Where it lives"); a registration view leaves it out rather than read
+    // the history for it.
+    if detail == SessionDetail::Full {
+        internal_session.session.activity.cache_warmth = state
+            .cache_warmth
+            .session_warmth(&internal_session.session, || async {
+                load_session_events_with_ahr(&state, &session_id).await.events
+            })
+            .await;
+    }
     // Whether its recorder has not reconnected since this daemon started
     // (`specs/Live-Upgrades.md` OD-5).
     state
@@ -6161,10 +6196,10 @@ pub async fn get_session(
         stored.as_ref().map(|stored| &stored.session.status),
     );
     let view = SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
-    Ok(Json(match origin {
+    Ok(match origin {
         Some(origin) => view.with_origin(origin),
         None => view,
-    }))
+    })
 }
 
 /// Whether the store (`stored`, the status its row holds) already holds the
