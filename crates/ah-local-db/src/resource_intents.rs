@@ -243,6 +243,36 @@ impl ResourceIntentStore {
         Ok(())
     }
 
+    /// Record `parent` as the genesis parent of the ledger branch `branch_id`
+    /// (WA3b D1), once: a parent already recorded is never replaced, because
+    /// parentage is genesis. Returns whether the branch row exists. There is
+    /// no foreign key: the parent may be deleted later without touching this
+    /// row.
+    pub async fn record_branch_parent(&self, branch_id: &str, parent: &str) -> Result<bool> {
+        let sql = portable(
+            &self.pool,
+            "UPDATE resource_branches SET parent_branch_id = ? \
+             WHERE id = ? AND parent_branch_id IS NULL",
+        )
+        .await?;
+        sqlx::query(&sql).bind(parent).bind(branch_id).execute(&self.pool).await?;
+        self.branch_exists(branch_id).await
+    }
+
+    /// The genesis parent recorded for the ledger branch `branch_id`.
+    pub async fn branch_parent(&self, branch_id: &str) -> Result<Option<String>> {
+        let sql = portable(
+            &self.pool,
+            "SELECT parent_branch_id FROM resource_branches WHERE id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(branch_id).fetch_optional(&self.pool).await?;
+        Ok(match row {
+            Some(row) => row.try_get::<Option<String>, _>("parent_branch_id")?,
+            None => None,
+        })
+    }
+
     /// Refresh an owning branch only while one exact intent remains active.
     ///
     /// This and [`mark_terminating_if_owner_unchanged`](Self::mark_terminating_if_owner_unchanged)

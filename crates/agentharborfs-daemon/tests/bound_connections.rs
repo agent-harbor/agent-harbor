@@ -490,6 +490,9 @@ fn a2_a_parent_may_delete_its_child_but_not_the_reverse() {
         "C's child D stays after C is deleted: {listed:?}"
     );
     assert!(!listed.contains(c), "C is deleted: {listed:?}");
+    // D1: D keeps C as its recorded parent after C is gone.
+    let d_record = launcher.branch_list().unwrap().into_iter().find(|x| &x.id == d).unwrap();
+    assert_eq!(d_record.parent_branch.as_deref(), Some(c.as_str()));
 }
 
 /// The uid and gid that decide permissions and ownership come from the
