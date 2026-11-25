@@ -23,7 +23,7 @@
       "kind": "release",
       "action": "release.stop_rented",
       "pool": "any",
-      "summary": "Stop paying for idle capacity by stopping rent-01, idle 1.4 h",
+      "summary": "Stop paying for idle capacity by stopping rent-01, idle 1h24m",
       "runs_inline": false,
       "href": "/portal/executors"
     }

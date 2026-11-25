@@ -298,9 +298,17 @@ export interface SimState {
 }
 
 export function createFleetSim(
-  options: { scenario?: SimScenario; seed?: number; start?: number } = {},
+  options: {
+    scenario?: SimScenario;
+    seed?: number;
+    start?: number;
+    /** The rented machine idles, billing (a `release.*` remedy), whatever the scenario. */
+    idleRented?: boolean;
+  } = {},
 ): FleetSim {
-  const p = PARAMS[options.scenario ?? 'busy'];
+  const base = PARAMS[options.scenario ?? 'busy'];
+  const p: Params =
+    options.idleRented === undefined ? base : { ...base, idleRented: options.idleRented };
   const rnd = prng(options.seed ?? 7);
   const gauss = () => {
     const u = Math.max(1e-9, rnd());
@@ -552,6 +560,8 @@ export function createSimFleetPulseServices(
     seed?: number;
     speed?: number;
     navigate?: (path: string) => void;
+    /** The rented machine idles (a `release.*` remedy), whatever the scenario. */
+    idleRented?: boolean;
     /**
      * A server of today: the activity stream, the inbox, the executor count
      * and the account limits are served; the balance, its history, the
@@ -563,6 +573,7 @@ export function createSimFleetPulseServices(
   const sim = createFleetSim({
     ...(options.scenario ? { scenario: options.scenario } : {}),
     ...(options.seed !== undefined ? { seed: options.seed } : {}),
+    ...(options.idleRented !== undefined ? { idleRented: options.idleRented } : {}),
   });
   const speed = options.speed ?? 1;
   const sinks = new Set<ActivitySink>();

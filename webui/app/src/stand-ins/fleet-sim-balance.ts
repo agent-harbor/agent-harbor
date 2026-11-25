@@ -140,13 +140,35 @@ function drift(t: number, seed: number): number {
   );
 }
 
+/**
+ * The hour (UTC) each scenario's operator starts the day: their own
+ * schedule, so each fleet's bottleneck changes at its own time. `limit` and
+ * `remedies-left` are the same fleet and share it. Everyone stops at 22:00.
+ */
+export const DAY_START_HOUR: Record<SimScenario, number> = {
+  calm: 8,
+  busy: 7,
+  overloaded: 6,
+  away: 7,
+  limit: 8,
+  'remedies-left': 8,
+  capped: 9,
+};
+
+/** Whether the scenario's operator is away (asleep) in the hour holding `t`. */
+export function simNight(scenario: SimScenario, t: number): boolean {
+  const hour = new Date(t).getUTCHours();
+  return hour < DAY_START_HOUR[scenario] || hour >= 22;
+}
+
 /** A past sample of the scenario: its typical supplies with a daily rhythm (the operator away at night). */
 export function syntheticSample(scenario: SimScenario, t: number): BalanceSample {
   const base = typical(scenario);
-  const hour = new Date(t).getUTCHours();
-  const night = hour < 7 || hour >= 22;
+  const night = simNight(scenario, t);
   // At its end state (`limit`) the manager runs away-hours work: the nights
-  // need no operator, so the fleet runs and seldom waits on them.
+  // seldom wait on the operator, so the fleet runs nearly as far as its
+  // machines and inference allow; the operator (the manager on their
+  // behalf) is still the bottleneck, as in `remedies-left`.
   const awayWork = night && scenario === 'limit';
   const compute = round1(base.compute * (1 + 0.12 * drift(t, 1)));
   const inference = Math.max(0, Math.round(base.inference * (1 + 0.22 * drift(t, 2))));
@@ -155,7 +177,11 @@ export function syntheticSample(scenario: SimScenario, t: number): BalanceSample
     inference,
     backlog: Math.max(0, Math.round(base.backlog * (1 + 0.25 * drift(t, 3)))),
     operator: round1(
-      awayWork ? Math.min(compute, inference) : night ? 3 : base.operator * (1 + 0.2 * drift(t, 4)),
+      awayWork
+        ? 0.7 * Math.min(compute, inference)
+        : night
+          ? 3
+          : base.operator * (1 + 0.2 * drift(t, 4)),
     ),
   };
   const st = stateOf(sup);

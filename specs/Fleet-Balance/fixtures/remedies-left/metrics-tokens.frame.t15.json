@@ -12,7 +12,7 @@
     },
     {
       "deviceName": "build-02",
-      "activeAgents": 2,
+      "activeAgents": 0,
       "tokensPerSec": 0,
       "online": true
     },
@@ -30,7 +30,7 @@
     },
     {
       "deviceName": "gpu-01",
-      "activeAgents": 0,
+      "activeAgents": 2,
       "tokensPerSec": 0,
       "online": true
     },

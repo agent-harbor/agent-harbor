@@ -103,14 +103,14 @@ all say the outcome the operator wants, a fleet that needs less of them,
 then the action (`operator.away_work`, whose outcome is the away hours, has
 its own):
 
-| Action                       | Summary                                                                                              |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `operator.delegate`          | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts           |
-| `operator.prefer_autonomous` | Make Agent Harbor more autonomous by starting the ready work that needs you least first              |
-| `operator.dream`             | Make Agent Harbor more autonomous by learning from last week's sessions overnight                    |
-| `operator.interview`         | Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week       |
-| `operator.autonomy`          | Make Agent Harbor more autonomous by letting the manager approve dependency bumps you always approve |
-| `operator.away_work`         | Use the hours you're away by asking the manager to plan for them: 41 session-hours unused last week  |
+| Action                       | Summary                                                                                                    |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `operator.delegate`          | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts                 |
+| `operator.prefer_autonomous` | Make Agent Harbor more autonomous by starting the ready work that needs you least first                    |
+| `operator.dream`             | Make Agent Harbor more autonomous by learning from last week's sessions overnight                          |
+| `operator.interview`         | Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week             |
+| `operator.autonomy`          | Make Agent Harbor more autonomous by letting the manager approve dependency bumps you always approve       |
+| `operator.away_work`         | Use the hours you're away by asking the manager to plan for them: about 60 session-hours a night go unused |
 
 When the operator binds, the manager already resolves most blocked
 sessions and the operator already puts in a full load, `backlog.unblock` is

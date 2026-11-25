@@ -6,13 +6,13 @@
     {
       "pool": "any",
       "label": "Any",
-      "compute": 20.2,
-      "inference": 24,
+      "compute": 13,
+      "inference": 15,
       "backlog": 11,
       "operator": 40,
       "throughput": 11,
       "state": "backlog",
-      "deficit_sessions": 9.2,
+      "deficit_sessions": 2,
       "waiting_on_operator": {
         "specs": 1,
         "plans": 0,
@@ -28,8 +28,8 @@
     }
   ],
   "total": {
-    "compute": 20.2,
-    "inference": 24,
+    "compute": 13,
+    "inference": 15,
     "backlog": 11,
     "operator": 40,
     "throughput": 11,
@@ -50,7 +50,7 @@
       "kind": "quota_resetting_unused",
       "account": "team-pool-b",
       "window": "weekly",
-      "session_hours": 59.3,
+      "session_hours": 19.8,
       "resets_at": "2026-11-25T07:00:00.000Z"
     }
   ],
