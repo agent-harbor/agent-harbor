@@ -2697,6 +2697,8 @@ export interface RepositoryAutocompleteResponse {
     description?: string | null;
     relevanceScore: number;
   }>;
+  /** The workspace terms' ghost text (present with `workspace-terms`). */
+  workspaceTermsGhost?: { shared: string; shortest: string } | null;
 }
 
 /** The composer's trigger (API.md "Composer Autocomplete"). */

@@ -2357,6 +2357,11 @@ impl AgentHarborFsFuse {
                                 .map(|p| p.to_string())
                                 .unwrap_or_default()
                                 .into_bytes(),
+                            parent_branch: info
+                                .parent_branch
+                                .map(|b| b.to_string())
+                                .unwrap_or_default()
+                                .into_bytes(),
                         });
                         Ok(Self::frame_response_bytes(
                             <Response as Encode>::as_ssz_bytes(&response),
@@ -2390,6 +2395,11 @@ impl AgentHarborFsFuse {
                         parent: branch
                             .parent
                             .map(|parent| parent.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
+                        parent_branch: branch
+                            .parent_branch
+                            .map(|b| b.to_string())
                             .unwrap_or_default()
                             .into_bytes(),
                     })

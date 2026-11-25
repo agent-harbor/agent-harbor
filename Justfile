@@ -4953,6 +4953,15 @@ test-install-script-windows-served *ARGS:
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
 
+# Windows binaries are signed inside electron-builder (MSI4 (a)): the hook and
+# its wiring in electron-builder.yml and release.yml, its argument handling,
+# and the check that the update metadata hashes the signed installers. No
+# Windows host: signing itself is proved by the release job's checks.
+test-windows-signing:
+    @python3 "{{root-dir}}/tests/windows_signing_contract_test.py"
+    @python3 "{{root-dir}}/tests/check_windows_update_metadata_test.py"
+    @node --test "{{root-dir}}/tests/custom_sign_hook_test.cjs"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
@@ -6217,8 +6226,8 @@ notarize-local *args:
     fi
     ./scripts/notarize-local.sh {{ args }}
 
-# Run the local Windows signing pipeline: build → sign → verify
-# Requires WIN_CSC_LINK (local dev) or AZURE_KEY_VAULT_URI (production).
+# Run the local Windows signing pipeline: build (signing inside electron-builder) → verify
+# Requires WIN_CSC_LINK (local dev) or AZURE_CODE_SIGNING_ENDPOINT (production).
 # Run `just user-setup` first to generate a self-signed certificate.
 sign-windows-local *args:
     #!/usr/bin/env bash

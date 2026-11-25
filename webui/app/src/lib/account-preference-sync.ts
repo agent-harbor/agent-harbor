@@ -255,14 +255,15 @@ export function createAccountPreferenceSync<T extends string>(
 
 /**
  * The `ui.*` settings that are account preferences, and the field of
- * `/api/v1/user/preferences` each is kept in (Themes.md THM-8l). `ui.motion`'s
- * field is planned on the server (specs/REST-Service/API.md § User
- * Preferences); until a hub keeps it, it reads as unset and the setting stays
- * local, as THM-8f prescribes.
+ * `/api/v1/user/preferences` each is kept in (Themes.md THM-8l). The fields
+ * of `ui.motion` and `ui.motionSpeed` are planned on the server
+ * (specs/REST-Service/API.md § User Preferences); until a hub keeps them, they
+ * read as unset and the settings stay local, as THM-8f prescribes.
  */
 export const ACCOUNT_UI_PREFERENCE_FIELDS = {
   'ui.theme': 'theme',
   'ui.motion': 'motion',
+  'ui.motionSpeed': 'motion_speed',
 } as const;
 
 export type AccountUiPreference = keyof typeof ACCOUNT_UI_PREFERENCE_FIELDS;

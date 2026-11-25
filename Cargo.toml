@@ -106,6 +106,7 @@ members = [
   "crates/ah-command-trace-server",
   "crates/ah-command-trace-shim",
   "crates/ah-command-trace-shim-static",
+  "crates/ah-composer-complete",
   # "crates/ah-agent-claude", # Temporarily disabled
   # "crates/ah-agent-codex", # Temporarily disabled
   "crates/ah-config-types",
@@ -595,6 +596,7 @@ ah-command-trace-shim = { path = "./crates/ah-command-trace-shim" }
 ah-command-trace-shim-static = { path = "./crates/ah-command-trace-shim-static" }
 # ah-agent-claude = { path = "./ crates/ah-agent-claude" } # Temporarily disable
 # ah-agent-codex = { path = "./ crates/ah-agent-codex" } # Temporarily disable
+ah-composer-complete = { path = "./crates/ah-composer-complete" }
 ah-config-types = { path = "./crates/ah-config-types" }
 ah-connectivity = { path = "./crates/ah-connectivity" }
 ah-container-runtime = { path = "./crates/ah-container-runtime" }

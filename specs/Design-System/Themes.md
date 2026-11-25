@@ -393,18 +393,28 @@ and the Desktop App's onboarding wizard
 - **THM-8l Every `ui.*` account preference syncs the same way.** The
   operator, 2026-11-25: "The use of animations should be controlled by a
   configuraton value everywhere", which the design campaign makes the
-  personal setting `ui.motion` (System/On/Off). `ui.motion` is an account
-  preference by the same rules, THM-8a to THM-8i word for word with
-  "motion" for "theme": its account field is `motion` (`system`, `on`,
-  `off`; ☐ planned on the server, [API.md § User Preferences](../REST-Service/API.md#user-preferences)),
-  its device copy `ah.ui.motion`, its pending mark `ah.ui.motion.pending`,
-  `?motion=` (if the setting defines one) pins a page, and `system` follows
-  each device's `prefers-reduced-motion`. The list of such settings and
-  their fields is one table, `ACCOUNT_UI_PREFERENCE_FIELDS` (`ui.theme` →
-  `theme`, `ui.motion` → `motion`); the setting's provider starts its sync
-  with `createLiveAccountPreferenceService(client, 'ui.motion')` as
-  `ThemeProvider` does for the theme. Until a hub keeps `motion`, it reads
-  as unset and the write is dropped by the server, so the setting is local
+  personal setting `ui.motion` (System/On/Off), with its speed knob
+  `ui.motionSpeed` (Slow/Normal/Fast; operator, 2026-11-25: "We can also
+  have a knob for animation speed I guess"). Both are account preferences
+  by the same rules, THM-8a to THM-8i word for word with "motion" (or
+  "motion speed") for "theme": their account fields are `motion` (`system`,
+  `on`, `off`) and `motion_speed` (`slow`, `normal`, `fast`), both ☐
+  planned on the server ([API.md § User Preferences](../REST-Service/API.md#user-preferences));
+  their device copies are `ah.ui.motion` and `ah.ui.motionSpeed`, their
+  pending marks `ah.ui.motion.pending` and `ah.ui.motionSpeed.pending`;
+  `?motion=` / `?motionSpeed=` pins that setting on a page; and `system`
+  follows each device's `prefers-reduced-motion`. The list of such
+  settings and their fields is one table, `ACCOUNT_UI_PREFERENCE_FIELDS`
+  (`ui.theme` → `theme`, `ui.motion` → `motion`, `ui.motionSpeed` →
+  `motion_speed`). `ThemeProvider` starts their sync
+  (`webui/app/src/lib/motion-account-sync.ts`) as it does the theme's, with
+  `createLiveAccountPreferenceService(client, 'ui.motion')` and
+  `createLiveAccountPreferenceService(client, 'ui.motionSpeed')`; the
+  account's value is shown through the motion helper's `setMotionSetting`
+  / `setMotionSpeed` (`{ fromAccount: true }`: saved on the device, not
+  written back), and each choice the user makes (`onMotionChoice`) is
+  written to the account. Until a hub keeps these fields, they read as
+  unset and the write is dropped by the server, so the settings are local
   only there (THM-8f), with no error. Another `ui.*` setting becomes an
   account preference by a row in that table, a field on the server and the
   same wiring; the per-device settings (`ui.sidebar.*`,

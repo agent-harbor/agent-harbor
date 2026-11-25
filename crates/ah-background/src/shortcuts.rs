@@ -118,6 +118,48 @@ impl HotKeyRegistrar for UnavailableRegistrar {
     fn unregister(&self, _hotkey: HotKey) {}
 }
 
+/// The configuration key that switches the global shortcuts as a whole
+/// (`ah_core::resident::ResidentMode::QuickLaunchShortcuts`).
+pub const QUICK_LAUNCH_SHORTCUTS_KEY: &str = "background.quick-launch-shortcuts";
+
+/// Whether the merged configuration leaves quick-launch shortcuts on. An unset
+/// key means on: the mode is on by default
+/// ([`ah_core::resident::ResidentMode::default_enabled`]).
+pub fn quick_launch_from(json: &serde_json::Value) -> bool {
+    let pointer = format!("/{}", QUICK_LAUNCH_SHORTCUTS_KEY.replace('.', "/"));
+    json.pointer(&pointer).and_then(serde_json::Value::as_bool).unwrap_or(true)
+}
+
+/// Read the quick-launch setting from the user's configuration. A
+/// configuration that cannot be read leaves the default (on) and says so.
+pub fn read_quick_launch() -> bool {
+    let paths = config_core::paths::discover_paths(None);
+    match config_core::load_all(&paths, None) {
+        Ok(resolved) => quick_launch_from(&resolved.json),
+        Err(err) => {
+            let mut stderr = std::io::stderr();
+            let _ = std::io::Write::write_fmt(
+                &mut stderr,
+                format_args!(
+                    "ah-background could not read {QUICK_LAUNCH_SHORTCUTS_KEY}: {err:#}; \
+                     leaving the shortcuts on\n"
+                ),
+            );
+            true
+        }
+    }
+}
+
+/// The shortcuts to register at startup: all of `all` when quick-launch is
+/// on, none when it is off. Off is a supported configuration: the launcher
+/// stays reachable from the tray menu and `ah server show-launcher`.
+pub fn requested_shortcuts(
+    quick_launch: bool,
+    all: Vec<(ShortcutKind, HotKey)>,
+) -> Vec<(ShortcutKind, HotKey)> {
+    if quick_launch { all } else { Vec::new() }
+}
+
 /// One shortcut that is not registered, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcutFailure {

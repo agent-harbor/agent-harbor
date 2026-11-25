@@ -1,0 +1,45 @@
+{
+  "activeAgents": 0,
+  "tokensPerSec": 0,
+  "targetTokensPerSec": 3900,
+  "scope": "fleet",
+  "executors": [
+    {
+      "deviceName": "build-01",
+      "activeAgents": 0,
+      "tokensPerSec": 0,
+      "online": true
+    },
+    {
+      "deviceName": "build-02",
+      "activeAgents": 0,
+      "tokensPerSec": 0,
+      "online": true
+    },
+    {
+      "deviceName": "build-03",
+      "activeAgents": 0,
+      "tokensPerSec": 0,
+      "online": true
+    },
+    {
+      "deviceName": "mac-01",
+      "activeAgents": 0,
+      "tokensPerSec": 0,
+      "online": true
+    },
+    {
+      "deviceName": "gpu-01",
+      "activeAgents": 0,
+      "tokensPerSec": 0,
+      "online": true
+    },
+    {
+      "deviceName": "rent-01",
+      "activeAgents": 0,
+      "tokensPerSec": 0,
+      "online": true
+    }
+  ],
+  "idleSinceMs": 1795518840000
+}
