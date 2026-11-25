@@ -5,7 +5,8 @@ last_updated: 2026-11-24
 
 # Operator Remedies
 
-> **Status:** ☐ Proposed, 2026-11-24, awaiting the operator. Nothing here is
+> **Status:** ☐ Proposed 2026-11-24; operator answers of 2026-11-25 recorded
+> in [Operator-Capacity.md](Operator-Capacity.md). Nothing here is
 > implemented. Serves
 > [FBAL-AREQ13](Fleet-Balance.md#fbal-areq13-an-operator-deficit-is-remedied-by-dreaming-and-an-interview-that-codifies-policy).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. Record, lifecycle,

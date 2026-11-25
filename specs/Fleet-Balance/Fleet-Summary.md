@@ -13,7 +13,8 @@ last_updated: 2026-11-25
 > [FBAL-AREQ11](Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui),
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown)
 > and [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup);
-> ☐ amended (proposed 2026-11-24, awaiting the operator) for
+> ☐ amended (proposed 2026-11-24; operator answers of 2026-11-25 recorded in
+> [Operator-Capacity.md](Operator-Capacity.md); dialog under redesign) for
 > [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity):
 > four capacities and the [balance square](#the-balance-square). The WebUI
 > dialog implements them (2026-11-24): the square
@@ -529,8 +530,8 @@ presentation draws it:
 > chooses one, the implemented dialog described here stays as it is, and the
 > [purpose](#what-the-summary-is-for) is the brief every concept answers.
 
-_Proposed 2026-11-24, awaiting the operator; implemented in the WebUI dialog
-(152 px) the same day, the tray's 96 px one planned._ The operator asked:
+_Implemented in the WebUI dialog (152 px) on 2026-11-24; under redesign
+(2026-11-25); the tray's 96 px one planned._ The operator asked:
 
 <!-- cspell:disable -->
 
