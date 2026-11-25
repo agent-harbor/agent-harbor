@@ -800,14 +800,19 @@
     - [ ] Supervisor FUSE probe; =execveat= on the core's descriptor (D5 item 2); static exec refused unless hybrid interception is armed; the remaining issues (=ld.so=/=dlopen=, =io_uring=, =/proc/self/fd= names, fortified =readlink=).
     - [ ] Verified on a macOS host and a Windows host.
     - [ ] CI runs the AgentHarborFS interpose suites on macOS and Windows: =agentharborfs-e2e-tests= and the =agentharborfs= =shared_fs_tests= are excluded from the PR unit shards (=RUST_TEST_UNIT_FILTER= in the Justfile excludes =package(agentharborfs-e2e-tests)=; =test-rust-unit-shard= runs =--lib= only, so =shared_fs_tests= under =tests/= never runs there). Windows CI's =test-rust-shard= runs both, but the mutation suite is Linux-only. Add a job on the =aarch64-darwin= runner pool that runs both, and macOS and Windows variants of the mutation suite (BSD =stat= and =touch= on macOS).
-    - [ ] The HostFs backstore keeps its content blobs apart from the path-mirrored upper, so a branch never lists =blobs= (issue above).
-    - [ ] A write through a new hard link to a baseline file is seen through its other name over the FUSE branch view too (issue above); then the mutation suite checks it through both names.
+    - [X] The HostFs backstore keeps its content blobs apart from the path-mirrored upper, so a branch never lists =blobs= (issue above): a core's root holds =upper/=, =blobs/= and =snapshots/= side by side (=storage::path_mirrored_upper=, =HostFsBackstore::in_store=), and every process that names the upper names =<root>/upper= (=AgentHarborFS-Backing-Storage-Lifecycle.md= § 7 "Layout", amended 2026-11-25).
+    - [X] A write through a new hard link to a baseline file is seen through its other name over the FUSE branch view too (issue above): the adapter never lets the kernel cache a hard-linked file's attributes, and invalidates a link source's entry; the mutation suite checks it through both names. The names still report different =st_ino= (=issues/2026-11-25-over-the-fuse-branch-view-the-names-of-a-hard-link-report-different-inode-numbers.org=).
 
 *** Verification
     - test_name: branch_mutations_never_reach_the_baseline
-      description: Edits, create (and a create under a missing directory, which fails), rm, mv, mkdir, rmdir, rm -r, links (a write through a new hard link to a baseline file in a subdirectory), chmod, utimes and exec in a branch, over interpose with no view and no sandbox (InMemory, HostFs, Persistent) and over the FUSE branch view; the baseline is unchanged byte for byte (kind, mode, content, modification time) and the branch shows every change.
+      description: Edits, create (and a create under a missing directory, which fails), rm, mv, mkdir, rmdir, rm -r, links (a write through a new hard link to a baseline file in a subdirectory, read back through both names after both were stat-ed, before the root is listed), chmod, utimes and exec in a branch, over interpose with no view and no sandbox (InMemory, HostFs, Persistent) and over the FUSE branch view; the baseline is unchanged byte for byte (kind, mode, content, modification time) and the branch shows every change and nothing else.
       file: crates/agentharborfs-e2e-tests/src/lib.rs
-      status: passing (Linux, 2026-11-21)
+      status: passing (Linux, 2026-11-25)
+      falsifying_mutation: Keeping the HostFs upper at the backstore root lists =blobs= (HostFs case); dropping the zero attribute TTL for hard-linked files prints the old line of =.git/description= (Persistent case).
+    - test_name: hostfs_core_backstore_keeps_the_upper_apart_from_blobs_and_snapshots
+      description: A HostFs core's backstore has its upper at =<root>/upper=, beside =blobs/= and =snapshots/=; a reflink snapshot of a blob materializes under =snapshots/=; nothing lands in the upper.
+      file: crates/agentharborfs-core/src/storage.rs
+      status: passing (Linux, 2026-11-25)
     - test_name: interpose_end_to_end_file_operations
       description: The interpose matrix (=interpose_end_to_end_*= in InMemory, HostFs and Persistent, and =remote_fs_*=) in its original backstore modes; formerly vacuous cases such as this one assert success.
       file: crates/agentharborfs-e2e-tests/src/lib.rs
