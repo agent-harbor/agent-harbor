@@ -25,7 +25,9 @@
  * Without one (Storybook, tests) the theme is local only.
  *
  * It also starts the motion setting (`ui.motion`, `ui.motionSpeed`;
- * @agent-harbor/webui-shared/lib/motion), which marks the same root.
+ * @agent-harbor/webui-shared/lib/motion), which marks the same root, and,
+ * given `motionPreferences`, its account sync (lib/motion-account-sync,
+ * THM-8l) on the same terms as the theme's.
  */
 
 import { createSignal, onCleanup, onMount, type JSX } from 'solid-js';
@@ -48,6 +50,7 @@ import {
   saveThemeSyncPending,
 } from '@agent-harbor/webui-shared/lib/ui-settings';
 
+import { startMotionAccountSync, type MotionPreferenceServices } from '../lib/motion-account-sync';
 import {
   createThemeAccountSync,
   type AccountThemeState,
@@ -176,9 +179,23 @@ const STATE: ThemeState = {
 export function ThemeProvider(props: {
   children: JSX.Element;
   preferences?: () => ThemePreferenceService | undefined;
+  /** The account services of `ui.motion` and `ui.motionSpeed` (THM-8l); none: local only. */
+  motionPreferences?: () => MotionPreferenceServices | undefined;
 }) {
   onMount(() => {
     onCleanup(startMotion());
+    const motionServices = props.motionPreferences?.();
+    if (motionServices) {
+      const motionSync = startMotionAccountSync(motionServices);
+      const onVisible = () => {
+        if (document.visibilityState === 'visible') void motionSync.refreshIfStale();
+      };
+      document.addEventListener('visibilitychange', onVisible);
+      onCleanup(() => {
+        document.removeEventListener('visibilitychange', onVisible);
+        motionSync.stop();
+      });
+    }
     show(setting());
     const service = props.preferences?.();
     if (service && startThemeAccountSync(service)) {

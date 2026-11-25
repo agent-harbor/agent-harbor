@@ -310,7 +310,9 @@ speed I guess".
   `ui.motionSpeed` (`slow` ×1.5, `normal` ×1, the default, `fast` ×0.6) live
   with `ui.theme` in the browser's `ui.*` store (`?motion=off` /
   `?motionSpeed=fast` override them for one page) and are chosen in Settings →
-  General ([WebUI/settings.md](WebUI/settings.md) SET-51). The root element
+  General ([WebUI/settings.md](WebUI/settings.md) SET-51). Like `ui.theme`
+  they are account preferences, synced to every device of the account
+  ([Themes.md THM-8l](Themes.md#thm-8-the-theme-is-an-account-preference)). The root element
   carries the resolved choice, `data-motion="on|off"`, and the speed's
   factor, `--motion-scale`, applied where the theme is applied (the document
   head's boot script before the first paint, the app's `ThemeProvider`,
