@@ -563,7 +563,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'compute',
       action: 'compute.rent_managed',
       pool: 'any',
-      summary: 'Get more throughput by renting a managed 16-core executor (about 4 more sessions)',
+      summary: 'Get more throughput by renting a managed 16-core machine (about 4 more sessions)',
       runs_inline: false,
       href: '/',
     },
