@@ -296,7 +296,9 @@ pub async fn index_store(state: &AppState) -> IndexResult<IndexStore> {
     // migration to wait for. On a SQLite file they live in `history.sqlite`
     // (SDS3 cutover step 3).
     if state.db.backend() == DatabaseBackend::Postgres {
-        let store: IndexStore = Arc::new(ah_local_db::history::PgSessionIndex::new());
+        let store: IndexStore = Arc::new(ah_local_db::history::PgSessionIndex::with_features(
+            state.config.history_index_features.unwrap_or_default(),
+        ));
         *state.session_index.store.lock().await = Some(Arc::clone(&store));
         return Ok(store);
     }
@@ -463,8 +465,10 @@ async fn open_index_store(state: &AppState) -> Result<IndexStore, ChatHistoryErr
     .await?;
     // On a SQLite file the entries live in `history.sqlite` (SDS3 cutover
     // step 3); on PostgreSQL in its `chat_sessions`, as before.
-    let backend = ah_local_db::history::open_history_backend(store).await?;
-    Ok(backend.into_index())
+    let backend =
+        ah_local_db::history::open_history_backend_with(store, state.config.history_index_features)
+            .await?;
+    Ok(backend.into_index_with(state.config.history_index_features))
 }
 
 /// The store for eager indexing, or `None` when eager indexing is off or the

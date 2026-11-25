@@ -612,6 +612,14 @@ pub struct ServerConfig {
     /// production dependencies build the history key source from it.
     pub chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage,
 
+    /// `[history] index-features`: the indexing and search features the
+    /// history store builds (`specs/Encrypted-Chat-History-Database.md`,
+    /// "Index features are configurable"). `None` keeps what the store was
+    /// built with; a different set rebuilds the affected index tables when
+    /// the server opens the store.
+    pub history_index_features:
+        Option<ah_domain_types::history_index_features::HistoryIndexFeatures>,
+
     /// SDS6: the human data-access policy: `[data-sources.<kind>]`
     /// `human-access`, `masking`, `read-budget`, and `[step-up]`, resolved by
     /// the embedding daemon with untrusted layers only narrowing
@@ -1590,6 +1598,7 @@ impl Default for ServerConfig {
             platform: PlatformConfig::default(),
             sharing: SharingConfig::default(),
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
+            history_index_features: None,
             data_access_policy: Default::default(),
             endpoint_credentials: None,
             session_credentials: None,

@@ -66,7 +66,16 @@ pub fn hosted_history_owner_predicate(security_schema: &str) -> String {
 /// `owner_user_id`, the forced tenant floor and
 /// [`HOSTED_HISTORY_OWNER_POLICY`]; unlike them they exist on PostgreSQL
 /// only (on SQLite the content store is SDS3's `history.sqlite`).
-pub const HISTORY_CONTENT_TABLES: [&str; 2] = ["conversations", "history_sync_cursors"];
+///
+/// `history_index_words` (migration `20261125001000_history_index_features`)
+/// is the vocabulary of a tenant's coding sessions (`vocabulary-trigrams`):
+/// its rows are the tenant's (owner `''`), as a coding session's
+/// conversation is.
+pub const HISTORY_CONTENT_TABLES: [&str; 3] = [
+    "conversations",
+    "history_index_words",
+    "history_sync_cursors",
+];
 
 /// The owner of a row of the tenant as a whole: a coding session's
 /// conversation, which the team filter scopes (Encrypted-Chat-History-Database.md,
@@ -76,7 +85,7 @@ pub const TENANT_WIDE_OWNER: &str = "";
 /// Whether `relation` holds tenant-wide rows (owned by [`TENANT_WIDE_OWNER`])
 /// beside its members' rows, so that its owner policy admits `''` too.
 pub fn history_relation_holds_tenant_rows(relation: &str) -> bool {
-    relation == "conversations"
+    relation == "conversations" || relation == "history_index_words"
 }
 
 /// Whether `relation` carries [`HOSTED_HISTORY_OWNER_POLICY`] on a hosted

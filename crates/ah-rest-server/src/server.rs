@@ -301,6 +301,16 @@ fn spawn_scheduled_tasks_runner(
     )
 }
 
+/// Run `build` in a stack frame of its own and return its value: a
+/// large builder expression's temporaries are then released before the
+/// caller goes on (see `Server::build_app`). Not inlined, so this holds in
+/// unoptimized builds, where every temporary of a function has its own stack
+/// slot for the function's whole life.
+#[inline(never)]
+fn in_own_frame<T>(build: impl FnOnce() -> T) -> T {
+    build()
+}
+
 impl Server {
     /// Create a new server instance
     pub fn new(config: ServerConfig) -> ServerFuture<Self> {
@@ -1129,2226 +1139,2239 @@ impl Server {
             ));
 
         // API routes
-        let api_routes = Router::new()
-            // Health and status endpoints
-            .route("/healthz", get(handlers::health::health_check))
-            .route("/readyz", get(handlers::health::readiness_check))
-            .route("/version", get(handlers::health::version))
-            // Authenticated deployment facts (not a probe: no auth exemption).
-            .route("/server/status", get(handlers::health::server_status))
-            .route("/openapi.json", get(handlers::openapi::openapi_spec))
-            // Voice transcription for editor integrations
-            .route(
-                "/voice/transcriptions",
-                post(handlers::voice::transcribe_wav)
-                    .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
-            )
-            .route(
-                "/voice/transcriptions/json",
-                post(handlers::voice::transcribe_json)
-                    .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
-            )
-            .route(
-                "/voice/tts/backends",
-                get(handlers::voice::get_tts_backends),
-            )
-            .route(
-                "/voice/tts/preview",
-                post(handlers::voice::preview_tts).layer(DefaultBodyLimit::max(16 * 1024)),
-            )
-            .route("/voice/always-on", post(handlers::voice::start_always_on))
-            .route(
-                "/voice/always-on/:stream_id/chunks",
-                post(handlers::voice::push_always_on_chunk)
-                    .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
-            )
-            .route(
-                "/voice/always-on/:stream_id",
-                delete(handlers::voice::finalize_always_on),
-            )
-            .route("/voice/calls", post(handlers::voice::start_voice_call))
-            .route(
-                "/voice/calls/:call_id/context",
-                get(handlers::voice::get_voice_call_context),
-            )
-            .route(
-                "/voice/calls/:call_id/reconnect",
-                post(handlers::voice::reconnect_voice_call),
-            )
-            .route(
-                "/voice/calls/:call_id/chunks",
-                post(handlers::voice::push_voice_call_chunk)
-                    .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
-            )
-            .route(
-                "/voice/calls/:call_id",
-                delete(handlers::voice::finalize_voice_call),
-            )
-            .route(
-                "/manager/context-snapshot",
-                get(handlers::voice::get_manager_context_snapshot),
-            )
-            .route(
-                "/manager/voice-descriptors",
-                get(handlers::manager_thinking::get_voice_descriptors),
-            )
-            .route(
-                "/manager/thinking-assistants",
-                post(handlers::manager_thinking::spawn_thinking_assistant),
-            )
-            .route(
-                "/manager/thinking-assistants/:assistant_id",
-                get(handlers::manager_thinking::get_thinking_assistant),
-            )
-            .route(
-                "/manager/thinking-assistants/:assistant_id/reports",
-                post(handlers::manager_thinking::post_thinking_report),
-            )
-            .route(
-                "/manager/thinking-assistants/:assistant_id/interventions",
-                post(handlers::manager_thinking::post_thinking_intervention),
-            )
-            // Manager-facing TaskOrchestrationSDK discovery
-            .route("/sdk", get(handlers::sdk::discover_sdk))
-            // The `ah ask` provider fan-out. Unscoped by design: an ask belongs
-            // to no task's workspace, so it sits here beside `/sdk` rather than
-            // under `/tasks/:id`. See `handlers::sdk::ask`.
-            .route("/ask", post(handlers::sdk::ask))
-            // Task management
-            // Workspace Template catalog (Workspace-Templates M6): the one
-            // category of `GET /extensions` that exists today.
-            .route(
-                "/extensions",
-                get(handlers::workspace_templates::list_extensions),
-            )
-            // Department SaaS Connectors M6, operator decision R: each declared
-            // credential's state in the device vault, never a secret.
-            .route(
-                "/extensions/:name/credential-status",
-                get(handlers::connector_credentials::extension_credential_status),
-            )
-            // Extras management (EX5) — list/info/add/remove/install/publish
-            .route(
-                "/extras",
-                get(handlers::extras::list_extras).post(handlers::extras::add_extra),
-            )
-            .route(
-                "/extras/:name",
-                get(handlers::extras::get_extra).delete(handlers::extras::remove_extra),
-            )
-            .route("/extras/install", post(handlers::extras::install_extra))
-            .route("/extras/publish", post(handlers::extras::publish_extra))
-            // Per-scope Extras-default editors (EX17) — read/write a scope's
-            // enabled Extra set + option overrides in the EX11 `extras` config
-            // fragment. Backs the WebUI defaults editors + the launch dialog's
-            // offered-extras fetch. GET is read-open; PUT is admin-gated.
-            .route(
-                "/extras/defaults",
-                get(handlers::extras_defaults::get_extra_defaults)
-                    .put(handlers::extras_defaults::set_extra_defaults),
-            )
-            // Plugin Framework (EXPERIMENTAL): the signature-verified inbound
-            // webhook route for the `webhook` capability. Inert unless
-            // `experimental.plugins` is enabled; delegates HMAC verification to
-            // the fast ah-plugin-protocol crate (see plugin_webhook.rs).
-            .route(
-                "/extras/:plugin/webhook",
-                post(crate::plugin_webhook::handle_plugin_webhook),
-            )
-            // Plugin Framework (EXPERIMENTAL): the browser-facing panel frame
-            // transport — `GET /plugin/frames` (the multiplexed panel/web/frame
-            // SSE stream the mini-LiveView runtime subscribes to, mounting the
-            // frozen plugin_frame_relay seam) and `POST /plugin/events` (the
-            // contribution/event round-trip). Both 404 unless
-            // `experimental.plugins` is enabled. See plugin_frames.rs.
-            .merge(crate::plugin_frames::routes())
-            // Plugin Framework (EXPERIMENTAL) X8d: the flag-gated production install
-            // activation endpoints — `POST /plugin/extras/install` (resolve an extra
-            // bundle, stage + activate its plugin in the RUNNING supervised host, land
-            // its agent skills) and `POST /plugin/extras/disable` (reverse it). Both
-            // 404 unless `experimental.plugins` is enabled. This is DISTINCT from the
-            // legacy env-setup `/extras/install` installer above, which is untouched.
-            // See plugin_install.rs.
-            .merge(crate::plugin_install::routes())
-            // Plugin Framework (EXPERIMENTAL) X9b-2: per-tenant enablement control
-            // plane — `POST /plugin/{enable,disable}` scope a plugin to a tenant on
-            // the running host (rewrite the enablement file + reload), so a plugin
-            // enabled for tenant A streams for A only. Both 404 unless
-            // `experimental.plugins` is enabled. See plugin_tenancy.rs.
-            .merge(crate::plugin_tenancy::routes())
-            // Marketplace catalog browse (D10) — enumerate a registry's
-            // published Extras + their declared-capability audit surface.
-            .route(
-                "/marketplace/extras",
-                get(handlers::extras::browse_marketplace),
-            )
-            // Local credentials REST API (Credential-Automation M12) — the
-            // vault-holding daemon surfaces per-executor credential
-            // health/expiry/urgency (NEVER plaintext) and drives Refresh-now
-            // (re-run the M2 login flow via the M5 orchestrator) / Verify /
-            // 2FA / browser-session / reset. All endpoints reuse the tenant
-            // middleware and are scoped to the caller's (tenant, user) owner.
-            // Account onboarding (specs/Account-Onboarding.md OB5): a pasted
-            // coding-plan key, checked with its provider, then stored. Same
-            // tenant middleware and owner scoping as the credentials routes.
-            .route("/accounts", post(handlers::credentials::create_account))
-            .route("/credentials", get(handlers::credentials::list_credentials))
-            .route(
-                "/credentials/:id",
-                get(handlers::credentials::get_credential)
-                    .delete(handlers::credentials::delete_credential),
-            )
-            .route(
-                "/credentials/:id/verify",
-                post(handlers::credentials::verify_credential),
-            )
-            .route(
-                "/credentials/:id/refresh",
-                post(handlers::credentials::refresh_credential),
-            )
-            .route(
-                "/credentials/:id/2fa",
-                get(handlers::credentials::list_factors).post(handlers::credentials::add_factor),
-            )
-            .route(
-                "/credentials/:id/2fa/:factor_id",
-                axum::routing::delete(handlers::credentials::delete_factor),
-            )
-            .route(
-                "/credentials/:id/browser-session",
-                get(handlers::credentials::get_browser_session)
-                    .post(handlers::credentials::set_browser_session),
-            )
-            .route(
-                "/credentials/:id/reset",
-                post(handlers::credentials::reset_credential),
-            )
-            // Production login-mailbox entry point (Inbound Email M3B, the
-            // CM5 broker wiring): owner-scoped login mailboxes — set up,
-            // rotate, revoke, open/take/close a pending login. Every route
-            // answers 404 inbound-mailboxes-not-configured on a server
-            // without [inbound-email]. See handlers/login_mailboxes.rs.
-            .merge(handlers::login_mailboxes::routes())
-            // General admin-gated config reload (EX15) — reload server
-            // configuration without a restart, reporting per-subsystem effects.
-            // The `marketplace` subsystem re-scans the signed registry + offered
-            // set and returns the catalog diff (added/removed), driving each
-            // removal into the EX16 disabled transition.
-            .route(
-                "/config/reload",
-                post(handlers::config_reload::config_reload),
-            )
-            // Hierarchical spend policy: the effective ceilings and the layer
-            // that pins each one (GET), and an admin-only validation of an org or
-            // team policy (PUT, not persisted until M2). See `budget.rs`.
-            .route(
-                "/spend/policies",
-                get(crate::budget::get_spend_policies).put(crate::budget::put_spend_policies),
-            )
-            // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
-            .route("/tasks", post(handlers::tasks::create_task))
-            // GET /tasks - list tasks with optional filtering
-            .route("/tasks", get(handlers::tasks::list_tasks))
-            // GET /tasks/{id} - get task details
-            .route("/tasks/:id", get(handlers::tasks::get_task))
-            // GET /tasks/{id}/sessions - list sessions for a task
-            .route(
-                "/tasks/:id/sessions",
-                get(handlers::tasks::get_task_sessions),
-            )
-            // GET /tasks/{id}/events - merged SSE stream for all task sessions
-            .route(
-                "/tasks/:id/events",
-                get(handlers::tasks::stream_task_events),
-            )
-            // Mint a task-scoped SDK token. Guarded by NORMAL REST auth and
-            // deliberately absent from the SDK allowlist in `sdk_auth.rs`: a
-            // token scoped to task A must never mint one for task B, and a
-            // minted credential outlives the request that produced it. See
-            // `handlers::sdk::mint_task_sdk_token`.
-            .route(
-                "/tasks/:id/sdk-token",
-                post(handlers::sdk::mint_task_sdk_token),
-            )
-            // Manager-facing TaskOrchestrationSDK task subset
-            .route(
-                "/tasks/:id/sub-sessions",
-                post(handlers::sdk::spawn_sub_session),
-            )
-            // A session declares what it produced, validated synchronously
-            // against the `outputSchema` it was spawned with. See
-            // `handlers::sdk::submit_result`.
-            .route("/sessions/:id/result", post(handlers::sdk::submit_result))
-            .route("/tasks/:id/loop-state", get(handlers::sdk::read_loop_state))
-            .route(
-                "/tasks/:id/loop-state",
-                put(handlers::sdk::write_loop_state),
-            )
-            // The plan as a durable document the server schedules, rather than
-            // a call stack in a Manager process a restart loses.
-            // `Task-Orchestration-SDK.md` §"Task graphs" (M16).
-            .route("/tasks/:id/graph", get(handlers::sdk::read_graph))
-            .route("/tasks/:id/graph", put(handlers::sdk::put_graph))
-            // The spend ceiling a loop can see before it hits it.
-            // `Task-Orchestration-SDK.md` §"Spend budget" (M17).
-            //
-            // GET only, and there is no writing counterpart anywhere in the
-            // tree: the ceiling is set at task creation, and a Manager that
-            // wants more asks the user via `feedback.ask`. See
-            // `handlers::sdk::read_budget`.
-            .route("/tasks/:id/budget", get(handlers::sdk::read_budget))
-            // Durable operations keyed by stable caller keys, shared by program
-            // and graph execution (`Graph-Workflows.md` §"Shared operation
-            // API", GW1). SDK routes: see `handlers::operations` for the role
-            // gate and `sdk_auth::authorize_operation_tail` for the allowlist.
-            .route(
-                "/tasks/:id/operations",
-                get(handlers::operations::list_operations)
-                    .post(handlers::operations::create_operation),
-            )
-            .route(
-                "/tasks/:id/operations/:operation_id",
-                get(handlers::operations::read_operation),
-            )
-            .route(
-                "/tasks/:id/operations/:operation_id/wait",
-                get(handlers::operations::wait_operation),
-            )
-            .route(
-                "/tasks/:id/operations/:operation_id/events",
-                get(handlers::operations::operation_events),
-            )
-            .route(
-                "/tasks/:id/operations/:operation_id/cancel",
-                post(handlers::operations::cancel_operation),
-            )
-            .route(
-                "/tasks/:id/operations/:operation_id/resume",
-                post(handlers::operations::resume_operation),
-            )
-            // GW2: resolving an operation blocked on an ambiguous external
-            // effect, and the wait-event buffer `wait` operations consume.
-            .route(
-                "/tasks/:id/operations/:operation_id/reconcile",
-                post(handlers::operations::reconcile_operation),
-            )
-            .route(
-                "/tasks/:id/wait-events",
-                get(handlers::operations::list_wait_events)
-                    .post(handlers::operations::deliver_wait_event),
-            )
-            // GW4: durable workflow-graph runs — a pinned definition lowered
-            // into rounds of node instances, each operation node an operation
-            // of the task. SDK routes: see `handlers::workflow_runs` for the
-            // role gate and `sdk_auth::authorize_workflow_run_tail` for the
-            // allowlist.
-            .route(
-                "/tasks/:id/workflow-runs",
-                get(handlers::workflow_runs::list_workflow_runs)
-                    .post(handlers::workflow_runs::start_workflow_run),
-            )
-            .route(
-                "/tasks/:id/workflow-runs/:run_id",
-                get(handlers::workflow_runs::read_workflow_run),
-            )
-            .route(
-                "/tasks/:id/workflow-runs/:run_id/wait",
-                get(handlers::workflow_runs::wait_workflow_run),
-            )
-            .route(
-                "/tasks/:id/workflow-runs/:run_id/cancel",
-                post(handlers::workflow_runs::cancel_workflow_run),
-            )
-            // Where this task's work actually ran (M19). Guarded by NORMAL
-            // REST auth and deliberately ABSENT from the SDK allowlist in
-            // `sdk_auth.rs`: `requires` and `tier` are write-only inputs to
-            // placement, and this is the read side the Manager may not have.
-            // See `handlers::tasks::get_task_placements`.
-            .route(
-                "/tasks/:id/placements",
-                get(handlers::tasks::get_task_placements),
-            )
-            // POST /tasks/{id}/pause - pause a task
-            .route("/tasks/:id/pause", post(handlers::tasks::pause_task))
-            // POST /tasks/{id}/resume - resume a paused task
-            .route("/tasks/:id/resume", post(handlers::tasks::resume_task))
-            // POST /tasks/{id}/stop - gracefully stop a task
-            .route("/tasks/:id/stop", post(handlers::tasks::stop_task))
-            // DELETE /tasks/{id} - cancel a task
-            .route("/tasks/:id", delete(handlers::tasks::cancel_task))
-            // POST /tasks/{id}/close - record the terminal status a task
-            // reached. Unlike stop/cancel (which fan out over sessions and
-            // never write `tasks.status`), this ends the task row itself — the
-            // only way a task with no sessions, such as one `ah exec` opens for
-            // a workflow run, can ever become terminal. Ending it is what
-            // revokes the task-scoped SDK token; see `handlers::tasks::close_task`.
-            .route("/tasks/:id/close", post(handlers::tasks::close_task))
-            // Feedback management (M11: Human Feedback Database & API)
-            // POST /tasks/{id}/feedback - create feedback request
-            .route(
-                "/tasks/:id/feedback",
-                post(handlers::feedback::create_feedback_for_task),
-            )
-            // GET /tasks/{id}/feedback - list feedback requests
-            .route(
-                "/tasks/:id/feedback",
-                get(handlers::feedback::list_feedback_for_task),
-            )
-            // GET /tasks/{id}/feedback/{fid} - get feedback request details
-            .route(
-                "/tasks/:id/feedback/:fid",
-                get(handlers::feedback::get_feedback),
-            )
-            // POST /tasks/{id}/feedback/{fid}/respond - submit response
-            .route(
-                "/tasks/:id/feedback/:fid/respond",
-                post(handlers::feedback::respond_to_feedback),
-            )
-            // DELETE /tasks/{id}/feedback/{fid} - withdraw request
-            .route(
-                "/tasks/:id/feedback/:fid",
-                delete(handlers::feedback::withdraw_feedback),
-            )
-            // PUT /tasks/{id}/feedback/{fid}/exploration - record the
-            // speculative exploration of the request's candidate answers
-            .route(
-                "/tasks/:id/feedback/:fid/exploration",
-                put(handlers::feedback::put_feedback_exploration),
-            )
-            // GET /tasks/{id}/feedback/{fid}/content - list feedback content
-            .route(
-                "/tasks/:id/feedback/:fid/content",
-                get(handlers::feedback::list_feedback_content),
-            )
-            // GET /tasks/{id}/feedback/{fid}/content/ - serve custom form index
-            .route(
-                "/tasks/:id/feedback/:fid/content/",
-                get(handlers::feedback::serve_feedback_content_index),
-            )
-            // GET /tasks/{id}/feedback/{fid}/content/* - serve feedback content
-            .route(
-                "/tasks/:id/feedback/:fid/content/*path",
-                get(handlers::feedback::serve_feedback_content),
-            )
-            // PUT /tasks/{id}/feedback/{fid}/content/* - upload feedback content
-            .route(
-                "/tasks/:id/feedback/:fid/content/*path",
-                put(handlers::feedback::put_feedback_content)
-                    .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-            )
-            // DELETE /tasks/{id}/feedback/{fid}/content/* - delete feedback content
-            .route(
-                "/tasks/:id/feedback/:fid/content/*path",
-                delete(handlers::feedback::delete_feedback_content),
-            )
-            // GET /feedback-client.js - custom-form iframe helper
-            .route(
-                "/feedback-client.js",
-                get(handlers::feedback::serve_feedback_client_js),
-            )
-            // GET /feedback-kit.css, /feedback-kit.md - the feedback kit's
-            // stylesheet and its reference (Agent-Feedback.md § The feedback kit)
-            .route(
-                "/feedback-kit.css",
-                get(handlers::feedback::serve_feedback_kit_css),
-            )
-            .route(
-                "/feedback-kit.md",
-                get(handlers::feedback::serve_feedback_kit_md),
-            )
-            // GET /feedback-deliveries?channel= - the feedback feed of one of
-            // Agent Harbor's own surfaces (launcher, tray, WebUI, CLI)
-            .route(
-                "/feedback-deliveries",
-                get(handlers::feedback::list_feedback_deliveries),
-            )
-            // Interactive login requests (Interactive-Login-Requests M0):
-            // a top-level durable resource mirroring the feedback resource.
-            // POST /login-requests - create a top-level login request
-            .route(
-                "/login-requests",
-                post(handlers::login::create_login_request),
-            )
-            // GET /login-requests - list login requests
-            .route("/login-requests", get(handlers::login::list_login_requests))
-            // GET /login-requests/{id} - get login request details
-            .route(
-                "/login-requests/:id",
-                get(handlers::login::get_login_request),
-            )
-            // GET /login-requests/{id}/enrollment - hard-credential enrollment step
-            // status (metadata only; the ceremonies run on the profile's host).
-            .route(
-                "/login-requests/:id/enrollment",
-                get(handlers::login::get_login_enrollment),
-            )
-            // GET /login-requests/{id}/surface - viewer-centric surface selection
-            .route(
-                "/login-requests/:id/surface",
-                get(handlers::login::get_login_surface),
-            )
-            // GET /login-capabilities - every provider an account can be added
-            // for (Account-Onboarding OB6), so the picker is data.
-            .route(
-                "/login-capabilities",
-                get(handlers::login::get_login_providers),
-            )
-            // GET /login-capabilities/{provider} - per-provider Add-account consent
-            // descriptor (benefit headline + hard-credential grant options).
-            .route(
-                "/login-capabilities/:provider",
-                get(handlers::login::get_login_capabilities),
-            )
-            // POST /login-requests/{id}/surface/heartbeat - viewer liveness ping
-            // that keeps the surface warm and respawns it on view (idle reaper).
-            .route(
-                "/login-requests/:id/surface/heartbeat",
-                post(handlers::login::post_login_surface_heartbeat),
-            )
-            // POST /login-requests/{id}/transition - complete/withdraw/expire
-            .route(
-                "/login-requests/:id/transition",
-                post(handlers::login::transition_login_request),
-            )
-            // A session's browser, run by the daemon outside the session's
-            // sandbox, and the measurements of its handoffs (BRW-AREQ2).
-            // Session capability token only (`crate::data_auth`); a session
-            // cannot raise a handoff (`crate::browser_handoffs`).
-            .route("/browser-handoffs", get(crate::browser_handoffs::list))
-            // A sandboxed session's own rows of the daemon database, which its
-            // sandbox never opens (SDS3 items 8 and 9): its notification queue
-            // (`crate::session_queue`) and its retained snapshots' resource
-            // intents (`crate::session_snapshot_intents`). Session capability
-            // token only (`crate::data_auth::is_session_ledger_route`).
-            .route(
-                "/session-queue/:reader",
-                post(crate::session_queue::answer).layer(DefaultBodyLimit::max(
-                    crate::session_queue::MAX_REQUEST_BYTES,
-                )),
-            )
-            .route(
-                "/session-snapshot-intents",
-                post(crate::session_snapshot_intents::commit)
-                    .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
-            )
-            .route(
-                "/session-snapshot-intents/:token",
-                get(crate::session_snapshot_intents::get),
-            )
-            .route(
-                "/session-snapshot-intents/:token/:transition",
-                post(crate::session_snapshot_intents::transition)
-                    .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
-            )
-            .route(
-                "/browser-runs",
-                post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
-                    crate::browser_hosts::MAX_RUN_REQUEST_BYTES,
-                )),
-            )
-            .route(
-                "/browser-instances",
-                post(crate::browser_hosts::create_instance)
-                    .get(crate::browser_hosts::list_instances),
-            )
-            .route(
-                "/browser-instances/:profile",
-                delete(crate::browser_hosts::kill_instance),
-            )
-            // A launch narrows its session's browser network below the
-            // stored request (`crate::browser_network`); never widens it.
-            .route("/browser-network", post(crate::browser_network::narrow))
-            // The person opens a handoff's live page through the daemon,
-            // behind their UI credential, from wherever they reach it
-            // (`crate::handoff_view_proxy`).
-            .route(
-                "/notifications/:id/remote-view",
-                get(crate::handoff_view_proxy::page),
-            )
-            .route(
-                "/notifications/:id/remote-view/ws",
-                get(crate::handoff_view_proxy::socket),
-            )
-            // A person's terminal command (`ah browser real-sites sign-in`)
-            // registers so its handoffs' views can be served the same way
-            // (`crate::handoff_hosts`, "A person's terminal command").
-            .merge(terminal_handoff_host_routes())
-            // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
-            // step an agent prepared waits on a person holding the grant.
-            .route(
-                "/approval-requests",
-                post(handlers::approvals::create_approval_request)
-                    .get(handlers::approvals::list_approval_requests),
-            )
-            .route(
-                "/approval-requests/:id",
-                get(handlers::approvals::get_approval_request),
-            )
-            .route(
-                "/approval-requests/:id/decision",
-                post(handlers::approvals::decide_approval_request),
-            )
-            .route(
-                "/approval-requests/:id/withdraw",
-                post(handlers::approvals::withdraw_approval_request),
-            )
-            // The hosted person credential (APR-AREQ6): a passkey assertion
-            // with user verification confirms the person on a multi-tenant
-            // deployment (`crate::person_passkey`).
-            .route(
-                "/person-passkeys/registration/options",
-                post(crate::person_passkey::registration_options),
-            )
-            .route(
-                "/person-passkeys/registration",
-                post(crate::person_passkey::registration),
-            )
-            .route(
-                "/person-passkeys/assertion/options",
-                post(crate::person_passkey::assertion_options),
-            )
-            .route(
-                "/person-passkeys/assertion",
-                post(crate::person_passkey::assertion),
-            )
-            // A prepared compute order (FBAL-AREQ9): an acquisition review's
-            // recommendation as an approval request needing spend.approve.
-            .route(
-                "/compute-orders",
-                post(handlers::compute_orders::create_compute_order),
-            )
-            .route(
-                "/compute-orders/:id",
-                get(handlers::compute_orders::get_compute_order),
-            )
-            // The first message an agent sends from an agent mailbox to a new
-            // address (EML-AREQ2): waits on an approval request, sent once it
-            // is approved; and the addresses a bounce or complaint suppressed.
-            .route(
-                "/email/outbound",
-                post(handlers::email_outbound::send_first_email),
-            )
-            .route(
-                "/email/outbound/:id",
-                get(handlers::email_outbound::get_first_email),
-            )
-            .route(
-                "/email/outbound/:id/deliver",
-                post(handlers::email_outbound::deliver_first_email),
-            )
-            // The record of each thread an agent conducts: whose turn, the
-            // replies (new until recorded) and the follow-up (EML-AREQ3).
-            .route(
-                "/email/threads",
-                get(handlers::email_threads::list_email_threads),
-            )
-            .route(
-                "/email/threads/:id",
-                get(handlers::email_threads::get_email_thread)
-                    .patch(handlers::email_threads::update_email_thread),
-            )
-            .route(
-                "/email/threads/:id/follow-up",
-                put(handlers::email_threads::put_email_thread_follow_up)
-                    .delete(handlers::email_threads::delete_email_thread_follow_up),
-            )
-            .route(
-                "/email/threads/:id/replies/:message_id/record",
-                post(handlers::email_threads::record_email_thread_reply),
-            )
-            .route(
-                "/email/threads/:id/close",
-                post(handlers::email_threads::close_email_thread),
-            )
-            .route(
-                "/email/suppressions",
-                get(handlers::email_outbound::list_email_suppressions),
-            )
-            .route(
-                "/email/suppressions/:address",
-                delete(handlers::email_outbound::lift_email_suppression),
-            )
-            // The prepared surface of an approval request (APR-AREQ3,
-            // APR-AREQ5): a person's handle and heartbeat, the agent's guarded
-            // actions, and verified completion.
-            .route(
-                "/approval-requests/:id/surface",
-                get(handlers::approval_surfaces::get_approval_surface),
-            )
-            .route(
-                "/approval-requests/:id/surface/heartbeat",
-                post(handlers::approval_surfaces::post_approval_surface_heartbeat),
-            )
-            .route(
-                "/approval-requests/:id/surface/actions",
-                post(handlers::approval_surfaces::post_surface_action),
-            )
-            .route(
-                "/approval-requests/:id/surface/verify",
-                post(handlers::approval_surfaces::verify_surface_completion),
-            )
-            // Session capabilities (APR-AREQ4) and the capability policy
-            // (APR-AREQ7 to APR-AREQ11), built in their own function.
-            .merge(capability_policy_routes())
-            .route(
-                "/capability-grants",
-                post(handlers::session_capabilities::create_capability_grants)
-                    .get(handlers::session_capabilities::list_capability_grants),
-            )
-            .route(
-                "/capability-grants/:id/revoke",
-                post(handlers::session_capabilities::revoke_capability_grant),
-            )
-            // POST /tasks/{id}/login-requests - create a task-linked login request
-            .route(
-                "/tasks/:id/login-requests",
-                post(handlers::login::create_login_request_for_task),
-            )
-            // Research threads (sessions as research threads)
-            .route(
-                "/tasks/:id/research-threads",
-                get(handlers::tasks::get_research_threads),
-            )
-            // Feature map
-            .route("/tasks/:id/features", get(handlers::tasks::get_features))
-            // Task diff (accumulated workspace changes)
-            .route("/tasks/:id/diff", get(handlers::tasks::get_task_diff))
-            // AgentHarborFS task-management snapshots
-            .route("/snapshots", get(handlers::snapshots::list_snapshots))
-            .route("/snapshots", post(handlers::snapshots::create_snapshot))
-            .route(
-                "/snapshots/:id/diff",
-                get(handlers::snapshots::diff_snapshots),
-            )
-            .route("/snapshots/:id", get(handlers::snapshots::get_snapshot))
-            .route(
-                "/snapshots/:id",
-                delete(handlers::snapshots::delete_snapshot),
-            )
-            .route(
-                "/snapshots/:id/files/*path",
-                put(handlers::snapshots::reject_snapshot_mutation)
-                    .delete(handlers::snapshots::reject_snapshot_mutation),
-            )
-            .route(
-                "/snapshots/:id/directories/*path",
-                post(handlers::snapshots::reject_snapshot_mutation),
-            )
-            // AgentHarborFS task-management branches
-            .route("/branches", get(handlers::branches::list_branches))
-            .route("/branches", post(handlers::branches::create_branch))
-            .route("/branches/:id/diff", get(handlers::branches::diff_branch))
-            // Changes sidebar scopes (RS-AREQ10, RS-AREQ12, RS-AREQ14)
-            .route("/manager/changes", get(handlers::changes::manager_changes))
-            .route(
-                "/sessions/:id/changes",
-                get(handlers::changes::session_changes),
-            )
-            .route("/changes/needs-you", get(handlers::changes::needs_you))
-            .route(
-                "/branches/:id/files/*path",
-                get(handlers::branches::read_branch_file)
-                    .put(handlers::branches::write_branch_file)
-                    .delete(handlers::branches::delete_branch_path)
-                    .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-            )
-            .route(
-                "/branches/:id/directories/*path",
-                post(handlers::branches::create_branch_directory),
-            )
-            .route(
-                "/branches/:id/moves",
-                post(handlers::branches::move_branch_path),
-            )
-            .route("/branches/:id", get(handlers::branches::get_branch))
-            .route("/branches/:id", delete(handlers::branches::delete_branch))
-            // AgentHarborFS cross-machine sync: manifests and CAS blobs
-            .route(
-                "/agentharborfs/blobs/:algorithm/:hash",
-                get(handlers::agentharborfs::read_blob),
-            )
-            .route(
-                "/agentharborfs/branches/:id/manifest",
-                get(handlers::agentharborfs::branch_manifest),
-            )
-            .route(
-                "/agentharborfs/branches/:id/ahr",
-                get(handlers::agentharborfs::branch_ahr),
-            )
-            .route(
-                "/agentharborfs/snapshots/:id/manifest",
-                get(handlers::agentharborfs::snapshot_manifest),
-            )
-            .route(
-                "/agentharborfs/snapshots/:id/ahr",
-                get(handlers::agentharborfs::snapshot_ahr),
-            )
-            .route(
-                "/agentharborfs/branches/:id/status",
-                get(handlers::agentharborfs::branch_status),
-            )
-            .route(
-                "/agentharborfs/imports",
-                post(handlers::agentharborfs::create_import),
-            )
-            .route(
-                "/agentharborfs/imports/ahr",
-                post(handlers::agentharborfs::create_ahr_import)
-                    .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
-            )
-            .route(
-                "/agentharborfs/imports/:id",
-                delete(handlers::agentharborfs::delete_import),
-            )
-            .route(
-                "/agentharborfs/branches/:id/prefetch",
-                post(handlers::agentharborfs::prefetch_branch),
-            )
-            .route(
-                "/agentharborfs/share",
-                post(handlers::agentharborfs::create_share),
-            )
-            .route(
-                "/agentharborfs/share/:id",
-                delete(handlers::agentharborfs::delete_share),
-            )
-            // Editor window focus broker
-            .route(
-                "/editor/windows",
-                get(handlers::editor_support::list_editor_windows),
-            )
-            .route(
-                "/editor/windows/:id",
-                put(handlers::editor_support::register_editor_window),
-            )
-            .route(
-                "/editor/windows/:id/events",
-                get(handlers::editor_support::stream_editor_window_events),
-            )
-            .route(
-                "/editor/windows/:id/focus",
-                post(handlers::editor_support::focus_editor_window),
-            )
-            // Milestone progress (M13)
-            .route(
-                "/tasks/:id/milestones",
-                get(handlers::milestones::get_task_milestones),
-            )
-            .route(
-                "/tasks/:id/milestones/append",
-                post(handlers::sdk::append_milestone_entry),
-            )
-            .route(
-                "/tasks/:id/memory/search",
-                post(handlers::sdk::search_memory),
-            )
-            .route(
-                "/tasks/:id/memory/:filename",
-                get(handlers::sdk::read_memory),
-            )
-            .route(
-                "/tasks/:id/memory/:filename",
-                put(handlers::sdk::write_memory),
-            )
-            .route(
-                "/tasks/:id/memory/:filename/append",
-                post(handlers::sdk::append_memory),
-            )
-            // Task-associated context files (loop-driver-managed workspace files)
-            .route(
-                "/tasks/:id/context-files",
-                get(handlers::context_files::list_context_files),
-            )
-            .route(
-                "/tasks/:id/context-files/:name",
-                get(handlers::context_files::get_context_file),
-            )
-            .route(
-                "/tasks/:id/context-files/:name",
-                put(handlers::context_files::put_context_file),
-            )
-            .route(
-                "/tasks/:id/context-files/:name/append",
-                post(handlers::context_files::append_context_file),
-            )
-            // Session management
-            // POST /sessions - create a new session within a task
-            .route("/sessions", post(handlers::sessions::create_session))
-            // GET /sessions - list sessions
-            .route("/sessions", get(handlers::sessions::list_sessions))
-            // GET /inbox - the waiting items in the next-item selector's order
-            // (specs/Inbox-Prioritization.md § "Next-Item Selector")
-            .route("/inbox", get(handlers::inbox::get_inbox))
-            // The AREQ ledger and the operator's decisions on proposals
-            // (specs/REST-Service/API.md § AREQ Ledger; Manager-Agent.md
-            // FM-AREQ39..44).
-            .route("/areqs", get(handlers::areqs::list_areqs))
-            .route(
-                "/areqs/:key",
-                get(handlers::areqs::get_areq).patch(handlers::areqs::reword_areq),
-            )
-            .route("/areqs/:key/approve", post(handlers::areqs::approve_areq))
-            .route("/areqs/:key/reject", post(handlers::areqs::reject_areq))
-            // Active branches with per-campaign progress, from the
-            // workspace's milestones files (API.md § Active branches);
-            // `/initiatives` is its deprecated alias until the WebUI moves.
-            .route(
-                "/active-branches",
-                get(handlers::areqs::list_active_branches),
-            )
-            .route("/initiatives", get(handlers::areqs::list_active_branches))
-            // Manager conversations (specs/REST-Service/API.md § Manager
-            // Conversations; Manager-Agent.md FM-AREQ45..48).
-            .route(
-                "/manager/conversations",
-                get(handlers::manager_conversations::list_conversations)
-                    .post(handlers::manager_conversations::create_conversation),
-            )
-            .route(
-                "/manager/conversations/:id",
-                get(handlers::manager_conversations::get_conversation)
-                    .patch(handlers::manager_conversations::rename_conversation),
-            )
-            .route(
-                "/manager/conversations/:id/turns",
-                get(handlers::manager_conversations::list_turns)
-                    .post(handlers::manager_conversations::post_turn),
-            )
-            .route(
-                "/manager/conversations/:id/settle",
-                post(handlers::manager_conversations::settle_conversation),
-            )
-            .route(
-                "/manager/conversations/:id/reopen",
-                post(handlers::manager_conversations::reopen_conversation),
-            )
-            .route(
-                "/manager/conversations/:id/read",
-                post(handlers::manager_conversations::mark_read),
-            )
-            // FB-8: the conversation's questions (its forks' feedback requests).
-            .route(
-                "/manager/conversations/:id/feedback",
-                get(handlers::manager_conversations::list_conversation_feedback),
-            )
-            // Department SaaS Connectors M3: write-gated tool proposals — the
-            // Connector Tool Gateway's hold endpoint, the proposal reads, and the
-            // approve/reject decisions that run the held call once.
-            .route(
-                "/proposals",
-                post(handlers::proposals::create_proposal).get(handlers::proposals::list_proposals),
-            )
-            .route("/proposals/:id", get(handlers::proposals::get_proposal))
-            .route(
-                "/proposals/:id/approve",
-                post(handlers::proposals::approve_proposal),
-            )
-            .route(
-                "/proposals/:id/reject",
-                post(handlers::proposals::reject_proposal),
-            )
-            // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
-            // a waiting item (specs/REST-Service/API.md § Claim an inbox item)
-            .route(
-                "/inbox/items/:item_id/claim",
-                post(handlers::inbox::claim_inbox_item)
-                    .delete(handlers::inbox::release_inbox_item_claim),
-            )
-            // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
-            // daemon follows for its index of this server's sessions.
-            .route(
-                "/session-lifecycle/events",
-                get(handlers::session_lifecycle::stream_session_lifecycle),
-            )
-            .route(
-                "/sessions/:id/files",
-                get(handlers::sessions::list_session_files),
-            )
-            // POST /sessions/:id/resolve-path - M4 on-demand path resolution
-            .route(
-                "/sessions/:id/resolve-path",
-                post(handlers::sessions::resolve_session_path),
-            )
-            .route(
-                "/sessions/:id/files/content/*path",
-                get(handlers::sessions::read_session_file_content),
-            )
-            .route(
-                "/sessions/:id/files/*path",
-                get(handlers::sessions::get_session_file_metadata),
-            )
-            .route(
-                "/sessions/:id/diff/*path",
-                get(handlers::sessions::get_session_file_diff),
-            )
-            .route(
-                "/sessions/:id/diff",
-                get(handlers::sessions::get_session_diff),
-            )
-            .route(
-                "/sessions/:id/sandbox-retarget",
-                post(handlers::editor_support::sandbox_retarget),
-            )
-            .route(
-                "/sessions/:id/sandbox-diff",
-                post(handlers::editor_support::sandbox_diff),
-            )
-            .route(
-                "/sessions/:id/stash",
-                get(handlers::editor_support::get_stash_buffer),
-            )
-            .route(
-                "/sessions/:id/stash",
-                post(handlers::editor_support::stash_buffer)
-                    .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-            )
-            .route(
-                "/sessions/:id/timeline",
-                get(handlers::sessions::get_session_timeline),
-            )
-            .route(
-                "/sessions/:id/fs-snapshots",
-                get(handlers::sessions::list_session_fs_snapshots),
-            )
-            .route(
-                "/sessions/:id/fs-snapshots",
-                post(handlers::sessions::create_session_fs_snapshot),
-            )
-            .route(
-                "/sessions/:id/fs-snapshots/reclaim",
-                post(handlers::sessions::reclaim_session_fs_snapshots),
-            )
-            // Session-Analytics M5 — Analytics screen rollups
-            .route("/analytics", get(handlers::analytics::get_analytics))
-            // OpenTelemetry export health (OpenTelemetry-Observability-Export
-            // M5): the host's exporter status and the canary self-test, both
-            // host-administrator only. See handlers/telemetry_otel.rs.
-            .route(
-                "/telemetry/otel/status",
-                get(handlers::telemetry_otel::get_otel_status),
-            )
-            .route(
-                "/telemetry/otel/test-export",
-                post(handlers::telemetry_otel::post_otel_test_export),
-            )
-            .route(
-                "/sessions/:id/moments",
-                post(handlers::sessions::create_session_moment),
-            )
-            .route(
-                "/sessions/:id/checkpoint",
-                post(handlers::sessions::create_session_checkpoint),
-            )
-            .route("/sessions/:id/seek", post(handlers::sessions::seek_session))
-            .route(
-                "/sessions/:id/branch",
-                post(handlers::sessions::branch_session),
-            )
-            .route(
-                "/sessions/:id/session-branch",
-                post(handlers::sessions::branch_session_from_moment),
-            )
-            .route(
-                "/sessions/:id/branches",
-                get(handlers::sessions::list_session_branches),
-            )
-            .route(
-                "/sessions/:id/summarize",
-                post(handlers::sessions::summarize_session),
-            )
-            .route(
-                "/sessions/:id/recording",
-                get(handlers::sessions::download_session_recording),
-            )
-            // Session-Handles.md SH-AREQ7: a handle, id or id prefix read
-            // into one session, or every candidate.
-            .route(
-                "/sessions/resolve",
-                get(handlers::sessions::resolve_session_reference),
-            )
-            .route("/sessions/:id", get(handlers::sessions::get_session))
-            .route(
-                "/sessions/:id/configuration",
-                get(handlers::workspaces::get_session_configuration),
-            )
-            // `PATCH` is the contract (`specs/REST-Service/API.md`); `PUT` stays an
-            // alias of the same partial update for clients that sent it before.
-            .route(
-                "/sessions/:id",
-                patch(handlers::sessions::update_session).put(handlers::sessions::update_session),
-            )
-            .route("/sessions/:id", delete(handlers::sessions::delete_session))
-            // Configurable Sudo Broker (M6): list a session's pending sudo
-            // approvals and resolve one with a Decision (+ optional transient
-            // credential) via the broker's PendingRegistry seam.
-            .route(
-                "/sessions/:id/sudo-approvals",
-                get(handlers::sudo_approvals::list_sudo_approvals),
-            )
-            .route(
-                "/sessions/:id/sudo-approvals/:rid/decision",
-                post(handlers::sudo_approvals::resolve_sudo_approval),
-            )
-            // Configurable Egress (Domain) Broker (EG1): list a session's pending
-            // domain approvals and resolve one with a DomainDecision (no
-            // credential) via the broker's PendingRegistry seam.
-            .route(
-                "/sessions/:id/domain-approvals",
-                get(handlers::domain_approvals::list_domain_approvals),
-            )
-            .route(
-                "/sessions/:id/domain-approvals/:rid/decision",
-                post(handlers::domain_approvals::resolve_domain_approval),
-            )
-            // Session control
-            .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
-            // The operator is looking at the session: hold its waiting item.
-            .route(
-                "/sessions/:id/viewing",
-                put(handlers::inbox::put_session_viewing),
-            )
-            .route(
-                "/sessions/:id/pause",
-                post(handlers::sessions::pause_session),
-            )
-            .route(
-                "/sessions/:id/resume",
-                post(handlers::sessions::resume_session),
-            )
-            // Spend Circuit-Breakers M5: raise a tripped ceiling and resume
-            // the sessions it paused. See `budget_approval.rs`.
-            .merge(budget_approval_routes())
-            .route(
-                "/sessions/:id/prompt",
-                post(handlers::sessions::prompt_session),
-            )
-            .route(
-                "/sessions/:id/delivery-operations/:operation_id",
-                get(handlers::sessions::get_session_delivery),
-            )
-            .route(
-                "/sessions/:id/delivery-operations/:operation_id/reconcile",
-                post(handlers::sessions::reconcile_session_delivery),
-            )
-            // Session-leadership migration (`ah agent command switch-os`)
-            .route(
-                "/sessions/:id/switch-os",
-                post(handlers::switch_os::switch_os_session),
-            )
-            .route(
-                "/sessions/:id/participants",
-                get(handlers::sessions::session_participants),
-            )
-            // Session-Sharing M7 — Manage panel roster control: remove a
-            // participant (DELETE) or downgrade their authority (PATCH).
-            .route(
-                "/sessions/:id/participants/:participant_id",
-                delete(handlers::sessions::remove_session_participant)
-                    .patch(handlers::sessions::downgrade_session_participant),
-            )
-            // SC32 RunningAgent — typed input, model selection, permission responses
-            .route(
-                "/sessions/:id/input",
-                post(handlers::running_agent::post_input),
-            )
-            .route(
-                "/sessions/:id/model",
-                post(handlers::running_agent::post_set_model),
-            )
-            .route(
-                "/sessions/:id/permissions/:req_id",
-                post(handlers::running_agent::post_respond_permission),
-            )
-            // AQA-AREQ1: a person's answer to a question the session is held
-            // on, a feedback request or a question its recorder parked.
-            .route(
-                "/sessions/:id/feedback/:request/respond",
-                post(handlers::session_question_answer::respond_to_session_question),
-            )
-            // Logs and events
-            .route(
-                "/sessions/:id/logs",
-                get(handlers::sessions::get_session_logs),
-            )
-            .route(
-                "/sessions/:id/events",
-                get(handlers::sessions::stream_session_events),
-            )
-            // The session's usage summary and its own stream, never part of
-            // the event stream (`usage_summary_routes`).
-            .merge(usage_summary_routes())
-            .route(
-                "/sessions/:id/events/history",
-                get(handlers::sessions::get_session_events_history),
-            )
-            // LRC-AREQ4: the context breakdown of the session's last main
-            // request, computed on demand where its plaintext is.
-            .route(
-                "/sessions/:id/context-breakdown",
-                get(handlers::context_breakdown::get_context_breakdown),
-            )
-            // M7: the operator's account switch (`account_switch_routes`).
-            .merge(account_switch_routes())
-            // Session-Sharing M6 — capability-grant mint/list/revoke + resolve.
-            .route(
-                "/sessions/:id/shares",
-                post(handlers::sharing::mint_share).get(handlers::sharing::list_shares),
-            )
-            .route(
-                "/sessions/:id/shares/:grant_id",
-                delete(handlers::sharing::revoke_share),
-            )
-            .route(
-                "/shared/:session_id",
-                get(handlers::sharing::resolve_shared),
-            )
-            // Session-Sharing M8 — Collaborative Driving: a drive-link grantee
-            // joins the roster (`/join`) and steers the agent (`/drive`) through
-            // the M0 attributed-delivery path.
-            .route(
-                "/shared/:session_id/join",
-                post(handlers::sharing::join_shared_drive),
-            )
-            .route(
-                "/shared/:session_id/drive",
-                post(handlers::sharing::drive_shared),
-            )
-            // Session-Sharing M9 — Moderated Driving (Suggest-and-Approve): the
-            // proposal queue (submit / list / approve / edit-and-approve /
-            // dismiss + batch) and the M3 cross-agent inbound advisor seam.
-            .route(
-                "/sessions/:id/suggestions",
-                post(handlers::suggestions::submit_suggestion)
-                    .get(handlers::suggestions::list_suggestions),
-            )
-            .route(
-                "/sessions/:id/suggestions/approve-batch",
-                post(handlers::suggestions::approve_suggestions_batch),
-            )
-            .route(
-                "/sessions/:id/suggestions/dismiss-batch",
-                post(handlers::suggestions::dismiss_suggestions_batch),
-            )
-            .route(
-                "/sessions/:id/suggestions/:sid/approve",
-                post(handlers::suggestions::approve_suggestion),
-            )
-            .route(
-                "/sessions/:id/suggestions/:sid/dismiss",
-                post(handlers::suggestions::dismiss_suggestion),
-            )
-            .route(
-                "/sessions/:id/messages",
-                post(handlers::suggestions::post_session_message),
-            )
-            .route(
-                "/sessions/:id/pty",
-                get(handlers::sessions::stream_session_pty),
-            )
-            // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
-            // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
-            .route(
-                "/sessions/:id/terminal",
-                get(handlers::sessions::stream_session_terminal),
-            )
-            .route(
-                "/sessions/:id/info",
-                get(handlers::sessions::get_session_info),
-            )
-            .route(
-                "/sessions/:id/conversation",
-                get(handlers::sessions::export_conversation),
-            )
-            // The LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md).
-            .route(
-                "/sessions/:id/llm-traffic",
-                get(handlers::session_llm_traffic::get_llm_traffic),
-            )
-            .route(
-                "/sessions/:id/llm-traffic/exchanges/:exchange_id",
-                get(handlers::session_llm_traffic::get_llm_traffic_exchange),
-            )
-            .route(
-                "/sessions/:id/llm-traffic/stream",
-                get(handlers::session_llm_traffic::stream_llm_traffic),
-            )
-            .route(
-                "/sessions/:id/llm-traffic/export",
-                get(handlers::session_llm_traffic::export_llm_traffic),
-            )
-            // What every traffic source held (specs/LLM-Traffic-Sources.md).
-            .route(
-                "/sessions/:id/llm-traffic/availability",
-                get(handlers::session_llm_traffic::get_llm_traffic_availability),
-            )
-            // Fleet-Session-Archive FSA5 — search the session index of the
-            // caller's tenant, and excerpt one session around a match.
-            .route(
-                "/search/sessions",
-                get(handlers::session_search::search_sessions),
-            )
-            .route(
-                "/sessions/:id/excerpt",
-                get(handlers::session_search::session_excerpt),
-            )
-            // Fleet-Session-Archive FSA4 — register an imported session; its
-            // recording uploads through the two routes below.
-            .route(
-                "/sessions/import",
-                post(handlers::session_import::import_session),
-            )
-            // Fleet-Session-Archive FSA7 — register the continuation of a
-            // session resumed from its archived recording; the recording
-            // uploads through the two routes below.
-            .route(
-                "/sessions/:id/continuations",
-                post(handlers::session_continuation::register_continuation),
-            )
-            // Fleet-Session-Archive FSA7 — resume a session's archived recording
-            // on one of the caller's enrolled executors.
-            .route(
-                "/sessions/:id/continuations/launch",
-                post(handlers::session_continuation::launch_continuation),
-            )
-            // Fleet-Session-Archive FSA7b — resume a native session in place on
-            // the enrolled executor whose store holds it.
-            .route(
-                "/native-sessions/resume",
-                post(handlers::session_continuation::resume_native_session),
-            )
-            // Self-Hosted-Fleet M20 — a local daemon registers a session that
-            // runs on its machine, and serves attach and diff of such sessions
-            // over its reverse stream (Auto-Daemonization.md § Daemon as local
-            // proxy, items 5 and 6).
-            .route(
-                "/sessions/:id/direct",
-                put(handlers::direct_sessions::register_direct_session),
-            )
-            .route(
-                "/daemon-channel",
-                get(handlers::direct_sessions::daemon_channel_stream),
-            )
-            .route(
-                "/daemon-channel/:request_id",
-                post(handlers::direct_sessions::daemon_channel_answer),
-            )
-            // M10 — AHR upstream streaming
-            // The default 2 MiB body limit would refuse a single large frame
-            // (an imported tool output of several MiB); the route's own bound
-            // is `RECORDING_APPEND_MAX_BODY_BYTES` (Fleet-Session-Archive.md
-            // §3 "Upload format").
-            .route(
-                "/sessions/:id/recording/append",
-                post(handlers::recording::append_recording).layer(DefaultBodyLimit::max(
-                    ah_rest_api_contract::RECORDING_APPEND_MAX_BODY_BYTES,
-                )),
-            )
-            .route(
-                "/sessions/:id/recording/finalize",
-                post(handlers::recording::finalize_recording),
-            )
-            // Session-Sharing M13 — follower recording RPCs (moment index,
-            // seek-at-moment, history range) answered from the locally-held
-            // `recording.ahr`. Executor delegation for not-locally-held
-            // recordings is M15.
-            .route(
-                "/sessions/:id/recording/moments",
-                get(handlers::recording_rpc::recording_moments),
-            )
-            .route(
-                "/sessions/:id/recording/seek",
-                post(handlers::recording_rpc::recording_seek),
-            )
-            .route(
-                "/sessions/:id/recording/history",
-                get(handlers::recording_rpc::recording_history),
-            )
-            // TDP-AREQ7: the terminal at a moment, from the nearest keyframe.
-            .route(
-                "/sessions/:id/recording/keyframes",
-                get(handlers::recording_rpc::recording_keyframes),
-            )
-            // Capability discovery
-            .route("/agents", get(handlers::capabilities::list_agents))
-            .route("/runtimes", get(handlers::capabilities::list_runtimes))
-            .route("/executors", get(handlers::capabilities::list_executors))
-            // Fleet availability (M12.3)
-            .route(
-                "/executors/fleet-availability",
-                get(handlers::executors::get_fleet_availability),
-            )
-            .route(
-                "/executors/fleet-availability/check",
-                post(handlers::executors::check_fleet_availability),
-            )
-            // Executor summary (M12: Dashboard Badge API)
-            .route(
-                "/executors/summary",
-                get(handlers::executors::get_executor_summary),
-            )
-            // Self-Hosted-Fleet M14: the daemon's connected servers and their
-            // executors, for launching on the fleet from the local WebUI.
-            .route(
-                "/fleet/servers",
-                get(handlers::fleet_servers::list_fleet_servers),
-            )
-            .route(
-                "/fleet/servers/:name/executors",
-                get(handlers::fleet_servers::list_fleet_server_executors),
-            )
-            // Cloud-VM enrollment (M13).  Token-or-IID → SVID and the
-            // second-stage bootstrap-payload pickup.  See
-            // `handlers::executor_enrollment` and `crate::enrollment`.
-            .route(
-                "/executors/bootstrap-token",
-                post(handlers::executor_enrollment::mint_bootstrap_token),
-            )
-            // Fleet Connect M1 — the caller's OWN machine.  Same capability
-            // shape as the operator mint above, but gated on
-            // `executor.self_enroll` rather than `ManageExecutors`, keyed by
-            // `(tenant, device_id)`, and owner-scoped.  See
-            // `specs/Public/Executor-Enrollment.md §2.4` and API.md
-            // §Executor Fleet.
-            .route(
-                "/executors/self-enroll",
-                post(handlers::executor_enrollment::self_enroll),
-            )
-            // Fleet Connect M1 — widen an owner-scoped enrollment to a team
-            // the caller is a live member of (`ah login share --team <id>`).
-            .route(
-                "/executors/:id/share",
-                post(handlers::executor_enrollment::share_executor),
-            )
-            .route(
-                "/executors/:id/revoke",
-                post(handlers::executor_enrollment::revoke_executor),
-            )
-            .route(
-                "/executors/enroll",
-                post(handlers::executor_enrollment::enroll),
-            )
-            .route(
-                "/executors/bootstrap-pickup/:vm_id",
-                post(handlers::executor_enrollment::bootstrap_pickup),
-            )
-            // Executor-Enrollment M15 — heartbeat ingest. The body of
-            // this request is intentionally small (just `vm_id?`); the
-            // executor's identity is bound by the bearer token / SVID at
-            // the auth layer, not by the body.
-            .route(
-                "/executors/:id/heartbeat",
-                post(handlers::executor_enrollment::heartbeat),
-            )
-            // LR3: co-located VM-session launch endpoint. Mints the
-            // bootstrap JWT, calls into the pluggable VmSessionLauncher
-            // to stage the share and boot the VM, then awaits the in-
-            // VM daemon's enrollment via the live presence registry.
-            // See `milestones/Legacy-Retirement-Integration.plan.org
-            // §LR3`.
-            .route("/vm-sessions/launch", post(handlers::vm_sessions::launch))
-            // AH2: direct (no-agent) sandbox jobs. See
-            // `specs/REST-Service/Direct-Sandbox-Launch.md`.
-            .route(
-                "/sandbox/capabilities",
-                get(handlers::sandbox_jobs::capabilities),
-            )
-            .route(
-                "/sandbox-jobs",
-                post(handlers::sandbox_jobs::create).get(handlers::sandbox_jobs::list),
-            )
-            .route(
-                "/sandbox-jobs/cleanup",
-                post(handlers::sandbox_jobs::cleanup),
-            )
-            .route(
-                "/sandbox-jobs/:job",
-                get(handlers::sandbox_jobs::get).delete(handlers::sandbox_jobs::destroy),
-            )
-            .route("/sandbox-jobs/:job/logs", get(handlers::sandbox_jobs::logs))
-            // Capability-aware placement dry-run (M8.f).  Runs the
-            // ExecutorPlacementMatcher against the current
-            // `executor_features` table without launching a session.
-            .route(
-                "/executor-features/placement-dryrun",
-                post(handlers::executor_features::placement_dryrun),
-            )
-            // AMPA v1.1 E.2: per-install placement-info.  Resolves
-            // the bound adapter manifest's required_executor_features
-            // and answers "can this install actually be placed?".
-            .route(
-                "/chat-installs/:install_id/placement-info",
-                get(handlers::chat_install_placement::get_install_placement_info),
-            )
-            // Capability inventory endpoints (M8.g).  Each reads in the
-            // caller's signed org transaction; see the
-            // `handlers::executor_features` module docs for the tenant
-            // scoping and the reannounce dispatch gap.
-            //
-            // Note: `GET /executors` (with optional `?features=`)
-            // is served by `capabilities::list_executors` above,
-            // which delegates to `executor_features::list_executors_by_features`
-            // when the `features` query param is present.
-            .route(
-                "/executors/:id",
-                get(handlers::executor_features::get_executor_detail),
-            )
-            .route(
-                "/executors/:id/features",
-                get(handlers::executor_features::get_executor_features),
-            )
-            .route(
-                "/executors/:id/features/reannounce",
-                post(handlers::executor_features::trigger_features_reannounce),
-            )
-            .route(
-                "/executor-features/catalog",
-                get(handlers::executor_features::get_catalog),
-            )
-            .route(
-                "/executor-features/by-name/:name",
-                get(handlers::executor_features::list_executors_by_feature_name),
-            )
-            // Projects and repositories
-            .route("/projects", get(handlers::projects::list_projects))
-            .route("/repos", get(handlers::projects::list_repositories))
-            .route(
-                "/repositories/:id/branches",
-                get(handlers::repositories::get_repository_branches),
-            )
-            .route(
-                "/repositories/:id/files",
-                get(handlers::repositories::get_repository_files),
-            )
-            .route(
-                "/repositories/:id/autocomplete",
-                get(handlers::repositories::autocomplete),
-            )
-            // The composers' completion and prompt history (API.md § Composer
-            // Autocomplete, § Prompt History).
-            .route(
-                "/autocomplete",
-                get(handlers::composer::composer_autocomplete),
-            )
-            .route("/prompt-history", get(handlers::composer::prompt_history))
-            // Workspaces
-            .route(
-                "/workspaces",
-                get(handlers::workspaces::list_workspaces)
-                    .post(handlers::workspaces::create_workspace),
-            )
-            .route(
-                "/workspaces/prepare",
-                post(handlers::workspaces::prepare_workspace),
-            )
-            .route(
-                "/workspaces/cleanup",
-                post(handlers::workspaces::cleanup_workspace),
-            )
-            .route(
-                "/workspaces/:id",
-                get(handlers::workspaces::get_workspace)
-                    .delete(handlers::workspaces::delete_workspace),
-            )
-            .route(
-                "/workspaces/:id/configuration",
-                get(handlers::workspaces::get_workspace_configuration),
-            )
-            // Named starting-point definitions (NSP1): team-scoped reads
-            .merge(named_starting_point_routes())
-            .route(
-                "/workspaces/:id/org-chart",
-                get(handlers::workspaces::get_workspace_org_chart),
-            )
-            .route(
-                "/workspaces/:id/template",
-                post(handlers::workspaces::apply_workspace_template),
-            )
-            .route(
-                "/workspaces/:id/enrollment",
-                put(handlers::workspaces::enroll_workspace)
-                    .delete(handlers::workspaces::unenroll_workspace),
-            )
-            // Execution profiles (WA4): pure preview, publication, revisions
-            .route(
-                "/execution-profiles/preview",
-                post(handlers::execution_profiles::preview_execution_profile),
-            )
-            .route(
-                "/execution-profiles/:name/publish",
-                post(handlers::execution_profiles::publish_execution_profile),
-            )
-            .route(
-                "/execution-profile-revisions/:revision",
-                get(handlers::execution_profiles::get_execution_profile_revision),
-            )
-            // Admission (WA5): the execution contract a task or session was
-            // admitted and launches under
-            .route(
-                "/tasks/:id/execution-contract",
-                get(handlers::execution_profiles::get_task_execution_contract),
-            )
-            .route(
-                "/sessions/:id/execution-contract",
-                get(handlers::execution_profiles::get_session_execution_contract),
-            )
-            // Binding budgets and conversation dispatch (WA5)
-            .route(
-                "/binding-budgets/:binding",
-                get(handlers::bindings::get_binding_budget)
-                    .put(handlers::bindings::put_binding_budget)
-                    .delete(handlers::bindings::delete_binding_budget),
-            )
-            .route(
-                "/conversation-dispatches",
-                get(handlers::bindings::list_conversation_dispatches),
-            )
-            .route(
-                "/conversation-dispatches/:id/approve",
-                post(handlers::bindings::approve_conversation_dispatch),
-            )
-            .route(
-                "/conversation-dispatches/:id/reject",
-                post(handlers::bindings::reject_conversation_dispatch),
-            )
-            // Drafts
-            .route("/drafts", get(handlers::drafts::list_drafts))
-            .route("/drafts", post(handlers::drafts::create_draft))
-            .route("/drafts/:id", get(handlers::drafts::get_draft))
-            .route("/drafts/:id", put(handlers::drafts::update_draft))
-            .route("/drafts/:id", delete(handlers::drafts::delete_draft))
-            // Delegated Agent Layer (Phase F.2): workspace-templates
-            // sub-resource must be registered BEFORE the
-            // /delegated-agents/:id catch-all so axum's matcher picks
-            // the literal prefix when the URL has the
-            // /workspace-templates suffix.
-            .route(
-                "/delegated-agents/workspace-templates",
-                post(handlers::delegated_agents::create_workspace_template),
-            )
-            .route(
-                "/delegated-agents/workspace-templates",
-                get(handlers::delegated_agents::list_workspace_templates),
-            )
-            .route(
-                "/delegated-agents/workspace-templates/:id",
-                get(handlers::delegated_agents::get_workspace_template),
-            )
-            .route(
-                "/delegated-agents/workspace-templates/:id",
-                axum::routing::patch(handlers::delegated_agents::update_workspace_template),
-            )
-            .route(
-                "/delegated-agents/workspace-templates/:id",
-                delete(handlers::delegated_agents::delete_workspace_template),
-            )
-            // Delegated agents themselves.
-            .route(
-                "/delegated-agents",
-                post(handlers::delegated_agents::create_delegated_agent),
-            )
-            .route(
-                "/delegated-agents",
-                get(handlers::delegated_agents::list_delegated_agents),
-            )
-            // Phase F.4 sessions + audit log sub-resources.  These
-            // must be registered BEFORE the `/delegated-agents/:id`
-            // CRUD verbs so axum's matcher picks the longer literal
-            // suffix when the URL has `/sessions` or `/audit-log`.
-            .route(
-                "/delegated-agents/:agent_id/sessions",
-                get(handlers::delegated_agent_sessions::list_sessions),
-            )
-            .route(
-                "/delegated-agents/:agent_id/sessions/:session_id",
-                get(handlers::delegated_agent_sessions::get_session),
-            )
-            .route(
-                "/delegated-agents/:agent_id/sessions/:session_id/terminate",
-                post(handlers::delegated_agent_sessions::terminate_session),
-            )
-            .route(
-                "/delegated-agents/:agent_id/sessions/:session_id/audit-log",
-                get(handlers::delegated_agent_sessions::list_session_audit_log),
-            )
-            .route(
-                "/delegated-agents/:agent_id/audit-log",
-                get(handlers::delegated_agent_sessions::list_agent_audit_log),
-            )
-            // Phase F.9 pending-draft approval workflow.  These must
-            // be registered BEFORE the `/delegated-agents/:id` CRUD
-            // verbs so axum's matcher picks the longer literal
-            // suffix when the URL has `/drafts`.
-            .route(
-                "/delegated-agents/:agent_id/drafts",
-                get(handlers::delegated_agent_drafts::list_drafts),
-            )
-            .route(
-                "/delegated-agents/:agent_id/drafts/:draft_id",
-                get(handlers::delegated_agent_drafts::get_draft),
-            )
-            .route(
-                "/delegated-agents/:agent_id/drafts/:draft_id/approve",
-                post(handlers::delegated_agent_drafts::approve_draft),
-            )
-            .route(
-                "/delegated-agents/:agent_id/drafts/:draft_id/reject",
-                post(handlers::delegated_agent_drafts::reject_draft),
-            )
-            .route(
-                "/delegated-agents/:agent_id/drafts/:draft_id/edit-then-send",
-                post(handlers::delegated_agent_drafts::edit_then_send_draft),
-            )
-            // Phase S.4 follow-on: synthetic inbound endpoint.  The
-            // scheduled-tasks Runner targets this when
-            // `ScheduledTaskSpec::DelegatedAgentInbound` fires.  Must
-            // be registered BEFORE `/delegated-agents/:id` so axum's
-            // matcher picks the longer literal suffix.
-            .route(
-                "/delegated-agents/:agent_id/inbound",
-                post(handlers::delegated_agent_inbound::synthesize_inbound),
-            )
-            // Phase F.13 rate-quota + cost-budget sub-resources.
-            // Registered BEFORE the `/delegated-agents/:id` CRUD
-            // verbs so axum's matcher picks the longer literal suffix.
-            .route(
-                "/delegated-agents/:id/rate-quotas",
-                axum::routing::put(handlers::delegated_agent_quotas::update_rate_quotas),
-            )
-            .route(
-                "/delegated-agents/:id/cost-budget",
-                axum::routing::put(handlers::delegated_agent_quotas::update_cost_budget),
-            )
-            .route(
-                "/delegated-agents/:id/quota-status",
-                get(handlers::delegated_agent_quotas::quota_status),
-            )
-            .route(
-                "/delegated-agents/:id/cost-status",
-                get(handlers::delegated_agent_quotas::cost_status),
-            )
-            .route(
-                "/delegated-agents/:id/health",
-                get(handlers::delegated_agent_quotas::health),
-            )
-            .route(
-                "/delegated-agents/:id",
-                get(handlers::delegated_agents::get_delegated_agent),
-            )
-            .route(
-                "/delegated-agents/:id",
-                axum::routing::patch(handlers::delegated_agents::update_delegated_agent),
-            )
-            .route(
-                "/delegated-agents/:id",
-                delete(handlers::delegated_agents::delete_delegated_agent),
-            )
-            // Phase S.2: Scheduled Tasks CRUD.
-            // Phase S.3: Schedule parser endpoints (validate-schedule
-            // and next-fires).  The /validate-schedule literal must
-            // be registered before /:id so axum's matcher routes the
-            // longer literal correctly.
-            //
-            // Lifecycle controls (`pause` / `resume` / `trigger`),
-            // and runs sub-resource land in later milestones (S.5 /
-            // S.6).
-            .route(
-                "/scheduled-tasks/validate-schedule",
-                post(handlers::scheduled_tasks::validate_schedule),
-            )
-            .route(
-                "/scheduled-tasks/:id/next-fires",
-                get(handlers::scheduled_tasks::next_fires),
-            )
-            // S.5: read-only run-history endpoints.  Register before
-            // /:id so axum's matcher routes the longer literal first.
-            .route(
-                "/scheduled-tasks/:id/runs",
-                get(handlers::scheduled_tasks::list_scheduled_task_runs),
-            )
-            .route(
-                "/scheduled-tasks/:id/runs/:run_id",
-                get(handlers::scheduled_tasks::get_scheduled_task_run),
-            )
-            // S.6: lifecycle controls (pause / resume / trigger) +
-            // run cancel.  Register the longer literals BEFORE
-            // `/scheduled-tasks/:id` so axum's matcher routes them
-            // correctly.
-            .route(
-                "/scheduled-tasks/:id/pause",
-                post(handlers::scheduled_tasks::pause_scheduled_task),
-            )
-            .route(
-                "/scheduled-tasks/:id/resume",
-                post(handlers::scheduled_tasks::resume_scheduled_task),
-            )
-            .route(
-                "/scheduled-tasks/:id/trigger",
-                post(handlers::scheduled_tasks::trigger_scheduled_task),
-            )
-            .route(
-                "/scheduled-tasks/:id/runs/:run_id/cancel",
-                post(handlers::scheduled_tasks::cancel_scheduled_task_run),
-            )
-            .route(
-                "/scheduled-tasks",
-                post(handlers::scheduled_tasks::create_scheduled_task),
-            )
-            .route(
-                "/scheduled-tasks",
-                get(handlers::scheduled_tasks::list_scheduled_tasks),
-            )
-            .route(
-                "/scheduled-tasks/:id",
-                get(handlers::scheduled_tasks::get_scheduled_task),
-            )
-            .route(
-                "/scheduled-tasks/:id",
-                axum::routing::patch(handlers::scheduled_tasks::patch_scheduled_task),
-            )
-            .route(
-                "/scheduled-tasks/:id",
-                delete(handlers::scheduled_tasks::delete_scheduled_task),
-            )
-            // Semantic search (workspace-local documentation index)
-            .route("/semantic-search", post(handlers::semantic_search::search))
-            .route(
-                "/semantic-search/status",
-                get(handlers::semantic_search::status),
-            )
-            // Unified encrypted session & chat history index
-            .route(
-                "/chat-history/status",
-                get(handlers::chat_history::get_status),
-            )
-            .route(
-                "/chat-history/sessions",
-                get(handlers::chat_history::list_or_search_sessions),
-            )
-            .route(
-                "/chat-history/sessions/:id",
-                get(handlers::chat_history::get_session_detail),
-            )
-            .route(
-                "/chat-history/facets",
-                get(handlers::chat_history::get_facets),
-            )
-            // SDS8: the history conversation model, per source
-            // (`ah history`, `ah mcp history`).
-            .route("/history/sources", get(handlers::history::get_sources))
-            // SDS9: run the history adapters of the configured accounts
-            // (human UIs only; `ah history sync`).
-            .route("/history/sync", post(handlers::history::post_sync))
-            .route(
-                "/history/conversations",
-                get(handlers::history::list_conversations),
-            )
-            .route("/history/search", get(handlers::history::search))
-            // SDS17: the screen-activity archive search (entries, not
-            // conversations; `ah history search --source screen-activity`).
-            .route(
-                "/history/screen-activity/search",
-                get(handlers::screen_activity::search),
-            )
-            .route(
-                "/history/conversations/:id",
-                get(handlers::history::get_conversation),
-            )
-            .route(
-                "/history/conversations/:id/thread",
-                get(handlers::history::get_thread),
-            )
-            // Delta application (M46: cross-environment delta transfer)
-            .route("/delta/apply", post(handlers::delta::apply_delta_handler))
-            // Starting points (M52: session starting point management)
-            .route(
-                "/starting-points",
-                post(handlers::starting_points::create_starting_point),
-            )
-            .route(
-                "/starting-points",
-                get(handlers::starting_points::list_starting_points),
-            )
-            .route(
-                "/starting-points/gc/status",
-                get(handlers::starting_points::image_gc_status),
-            )
-            .route(
-                "/starting-points/branch-maintenance/status",
-                get(handlers::starting_points::branch_maintenance_status),
-            )
-            .route(
-                "/starting-points/branch-maintenance/refresh",
-                post(handlers::starting_points::trigger_branch_maintenance_refresh),
-            )
-            .route(
-                "/starting-points/branch-maintenance/webhook",
-                post(handlers::starting_points::trigger_branch_maintenance_webhook),
-            )
-            .route(
-                "/starting-points/:id",
-                get(handlers::starting_points::get_starting_point),
-            )
-            .route(
-                "/starting-points/:id",
-                delete(handlers::starting_points::delete_starting_point),
-            )
-            // Platform capabilities (always available — returns local mode when disabled)
-            .route(
-                "/platform/capabilities",
-                get(handlers::platform::get_capabilities),
-            )
-            // Manager Agent communication channels
-            .route(
-                "/manager/status",
-                get(handlers::manager_channels::get_status),
-            )
-            .route(
-                "/manager/channels",
-                get(handlers::manager_channels::list_channels),
-            )
-            .route(
-                "/manager/channels",
-                post(handlers::manager_channels::create_channel),
-            )
-            .route(
-                "/manager/channels/:id",
-                get(handlers::manager_channels::get_channel),
-            )
-            .route(
-                "/manager/channels/:id",
-                patch(handlers::manager_channels::update_channel),
-            )
-            .route(
-                "/manager/channels/:id",
-                delete(handlers::manager_channels::delete_channel),
-            )
-            .route(
-                "/manager/channels/:id/test",
-                post(handlers::manager_channels::test_channel),
-            )
-            // Chat webhook transport (M6 unified, was M4): per-network
-            // + per-bot URL with an unguessable secret.  Returns 404
-            // for any secret that is not currently assigned to a
-            // channel (see the handler's module docs for why the
-            // response shape is uniform).  The `{network}` segment
-            // validates that the secret belongs to a row of the
-            // matching channel_type.
-            .route(
-                "/chat/:network/webhook/:secret",
-                post(handlers::chat_webhook::handle_webhook)
-                    // WhatsApp-Channel M1: Meta's webhook-verification
-                    // handshake delivers a GET with
-                    // `hub.mode=subscribe&hub.challenge=<token>&hub.verify_token=<configured>`
-                    // and expects the bare challenge string in the
-                    // response body.  All other networks 405 on GET.
-                    .get(handlers::chat_webhook::handle_webhook_verification)
-                    // The body cap every network's delivery is read under
-                    // (axum's default, stated so it is reviewed here): the
-                    // forge merge confirmation of the telemetry badges reads
-                    // GitHub and GitLab deliveries through this route.
-                    .layer(DefaultBodyLimit::max(
-                        handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
+        // API routes. Built in a frame of their own (`in_own_frame`): the
+        // route chain's temporaries take some 400 KiB of stack in an
+        // unoptimized build, and the frame must be gone before the
+        // middleware stack is layered onto every route below, which nests
+        // another megabyte of `tower` frames; together they overflowed a
+        // 2 MiB test thread that builds the server.
+        let api_routes = in_own_frame(|| {
+            Router::new()
+                // Health and status endpoints
+                .route("/healthz", get(handlers::health::health_check))
+                .route("/readyz", get(handlers::health::readiness_check))
+                .route("/version", get(handlers::health::version))
+                // Authenticated deployment facts (not a probe: no auth exemption).
+                .route("/server/status", get(handlers::health::server_status))
+                .route("/openapi.json", get(handlers::openapi::openapi_spec))
+                // Voice transcription for editor integrations
+                .route(
+                    "/voice/transcriptions",
+                    post(handlers::voice::transcribe_wav)
+                        .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+                )
+                .route(
+                    "/voice/transcriptions/json",
+                    post(handlers::voice::transcribe_json)
+                        .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+                )
+                .route(
+                    "/voice/tts/backends",
+                    get(handlers::voice::get_tts_backends),
+                )
+                .route(
+                    "/voice/tts/preview",
+                    post(handlers::voice::preview_tts).layer(DefaultBodyLimit::max(16 * 1024)),
+                )
+                .route("/voice/always-on", post(handlers::voice::start_always_on))
+                .route(
+                    "/voice/always-on/:stream_id/chunks",
+                    post(handlers::voice::push_always_on_chunk)
+                        .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+                )
+                .route(
+                    "/voice/always-on/:stream_id",
+                    delete(handlers::voice::finalize_always_on),
+                )
+                .route("/voice/calls", post(handlers::voice::start_voice_call))
+                .route(
+                    "/voice/calls/:call_id/context",
+                    get(handlers::voice::get_voice_call_context),
+                )
+                .route(
+                    "/voice/calls/:call_id/reconnect",
+                    post(handlers::voice::reconnect_voice_call),
+                )
+                .route(
+                    "/voice/calls/:call_id/chunks",
+                    post(handlers::voice::push_voice_call_chunk)
+                        .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+                )
+                .route(
+                    "/voice/calls/:call_id",
+                    delete(handlers::voice::finalize_voice_call),
+                )
+                .route(
+                    "/manager/context-snapshot",
+                    get(handlers::voice::get_manager_context_snapshot),
+                )
+                .route(
+                    "/manager/voice-descriptors",
+                    get(handlers::manager_thinking::get_voice_descriptors),
+                )
+                .route(
+                    "/manager/thinking-assistants",
+                    post(handlers::manager_thinking::spawn_thinking_assistant),
+                )
+                .route(
+                    "/manager/thinking-assistants/:assistant_id",
+                    get(handlers::manager_thinking::get_thinking_assistant),
+                )
+                .route(
+                    "/manager/thinking-assistants/:assistant_id/reports",
+                    post(handlers::manager_thinking::post_thinking_report),
+                )
+                .route(
+                    "/manager/thinking-assistants/:assistant_id/interventions",
+                    post(handlers::manager_thinking::post_thinking_intervention),
+                )
+                // Manager-facing TaskOrchestrationSDK discovery
+                .route("/sdk", get(handlers::sdk::discover_sdk))
+                // The `ah ask` provider fan-out. Unscoped by design: an ask belongs
+                // to no task's workspace, so it sits here beside `/sdk` rather than
+                // under `/tasks/:id`. See `handlers::sdk::ask`.
+                .route("/ask", post(handlers::sdk::ask))
+                // Task management
+                // Workspace Template catalog (Workspace-Templates M6): the one
+                // category of `GET /extensions` that exists today.
+                .route(
+                    "/extensions",
+                    get(handlers::workspace_templates::list_extensions),
+                )
+                // Department SaaS Connectors M6, operator decision R: each declared
+                // credential's state in the device vault, never a secret.
+                .route(
+                    "/extensions/:name/credential-status",
+                    get(handlers::connector_credentials::extension_credential_status),
+                )
+                // Extras management (EX5) — list/info/add/remove/install/publish
+                .route(
+                    "/extras",
+                    get(handlers::extras::list_extras).post(handlers::extras::add_extra),
+                )
+                .route(
+                    "/extras/:name",
+                    get(handlers::extras::get_extra).delete(handlers::extras::remove_extra),
+                )
+                .route("/extras/install", post(handlers::extras::install_extra))
+                .route("/extras/publish", post(handlers::extras::publish_extra))
+                // Per-scope Extras-default editors (EX17) — read/write a scope's
+                // enabled Extra set + option overrides in the EX11 `extras` config
+                // fragment. Backs the WebUI defaults editors + the launch dialog's
+                // offered-extras fetch. GET is read-open; PUT is admin-gated.
+                .route(
+                    "/extras/defaults",
+                    get(handlers::extras_defaults::get_extra_defaults)
+                        .put(handlers::extras_defaults::set_extra_defaults),
+                )
+                // Plugin Framework (EXPERIMENTAL): the signature-verified inbound
+                // webhook route for the `webhook` capability. Inert unless
+                // `experimental.plugins` is enabled; delegates HMAC verification to
+                // the fast ah-plugin-protocol crate (see plugin_webhook.rs).
+                .route(
+                    "/extras/:plugin/webhook",
+                    post(crate::plugin_webhook::handle_plugin_webhook),
+                )
+                // Plugin Framework (EXPERIMENTAL): the browser-facing panel frame
+                // transport — `GET /plugin/frames` (the multiplexed panel/web/frame
+                // SSE stream the mini-LiveView runtime subscribes to, mounting the
+                // frozen plugin_frame_relay seam) and `POST /plugin/events` (the
+                // contribution/event round-trip). Both 404 unless
+                // `experimental.plugins` is enabled. See plugin_frames.rs.
+                .merge(crate::plugin_frames::routes())
+                // Plugin Framework (EXPERIMENTAL) X8d: the flag-gated production install
+                // activation endpoints — `POST /plugin/extras/install` (resolve an extra
+                // bundle, stage + activate its plugin in the RUNNING supervised host, land
+                // its agent skills) and `POST /plugin/extras/disable` (reverse it). Both
+                // 404 unless `experimental.plugins` is enabled. This is DISTINCT from the
+                // legacy env-setup `/extras/install` installer above, which is untouched.
+                // See plugin_install.rs.
+                .merge(crate::plugin_install::routes())
+                // Plugin Framework (EXPERIMENTAL) X9b-2: per-tenant enablement control
+                // plane — `POST /plugin/{enable,disable}` scope a plugin to a tenant on
+                // the running host (rewrite the enablement file + reload), so a plugin
+                // enabled for tenant A streams for A only. Both 404 unless
+                // `experimental.plugins` is enabled. See plugin_tenancy.rs.
+                .merge(crate::plugin_tenancy::routes())
+                // Marketplace catalog browse (D10) — enumerate a registry's
+                // published Extras + their declared-capability audit surface.
+                .route(
+                    "/marketplace/extras",
+                    get(handlers::extras::browse_marketplace),
+                )
+                // Local credentials REST API (Credential-Automation M12) — the
+                // vault-holding daemon surfaces per-executor credential
+                // health/expiry/urgency (NEVER plaintext) and drives Refresh-now
+                // (re-run the M2 login flow via the M5 orchestrator) / Verify /
+                // 2FA / browser-session / reset. All endpoints reuse the tenant
+                // middleware and are scoped to the caller's (tenant, user) owner.
+                // Account onboarding (specs/Account-Onboarding.md OB5): a pasted
+                // coding-plan key, checked with its provider, then stored. Same
+                // tenant middleware and owner scoping as the credentials routes.
+                .route("/accounts", post(handlers::credentials::create_account))
+                .route("/credentials", get(handlers::credentials::list_credentials))
+                .route(
+                    "/credentials/:id",
+                    get(handlers::credentials::get_credential)
+                        .delete(handlers::credentials::delete_credential),
+                )
+                .route(
+                    "/credentials/:id/verify",
+                    post(handlers::credentials::verify_credential),
+                )
+                .route(
+                    "/credentials/:id/refresh",
+                    post(handlers::credentials::refresh_credential),
+                )
+                .route(
+                    "/credentials/:id/2fa",
+                    get(handlers::credentials::list_factors)
+                        .post(handlers::credentials::add_factor),
+                )
+                .route(
+                    "/credentials/:id/2fa/:factor_id",
+                    axum::routing::delete(handlers::credentials::delete_factor),
+                )
+                .route(
+                    "/credentials/:id/browser-session",
+                    get(handlers::credentials::get_browser_session)
+                        .post(handlers::credentials::set_browser_session),
+                )
+                .route(
+                    "/credentials/:id/reset",
+                    post(handlers::credentials::reset_credential),
+                )
+                // Production login-mailbox entry point (Inbound Email M3B, the
+                // CM5 broker wiring): owner-scoped login mailboxes — set up,
+                // rotate, revoke, open/take/close a pending login. Every route
+                // answers 404 inbound-mailboxes-not-configured on a server
+                // without [inbound-email]. See handlers/login_mailboxes.rs.
+                .merge(handlers::login_mailboxes::routes())
+                // General admin-gated config reload (EX15) — reload server
+                // configuration without a restart, reporting per-subsystem effects.
+                // The `marketplace` subsystem re-scans the signed registry + offered
+                // set and returns the catalog diff (added/removed), driving each
+                // removal into the EX16 disabled transition.
+                .route(
+                    "/config/reload",
+                    post(handlers::config_reload::config_reload),
+                )
+                // Hierarchical spend policy: the effective ceilings and the layer
+                // that pins each one (GET), and an admin-only validation of an org or
+                // team policy (PUT, not persisted until M2). See `budget.rs`.
+                .route(
+                    "/spend/policies",
+                    get(crate::budget::get_spend_policies).put(crate::budget::put_spend_policies),
+                )
+                // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
+                .route("/tasks", post(handlers::tasks::create_task))
+                // GET /tasks - list tasks with optional filtering
+                .route("/tasks", get(handlers::tasks::list_tasks))
+                // GET /tasks/{id} - get task details
+                .route("/tasks/:id", get(handlers::tasks::get_task))
+                // GET /tasks/{id}/sessions - list sessions for a task
+                .route(
+                    "/tasks/:id/sessions",
+                    get(handlers::tasks::get_task_sessions),
+                )
+                // GET /tasks/{id}/events - merged SSE stream for all task sessions
+                .route(
+                    "/tasks/:id/events",
+                    get(handlers::tasks::stream_task_events),
+                )
+                // Mint a task-scoped SDK token. Guarded by NORMAL REST auth and
+                // deliberately absent from the SDK allowlist in `sdk_auth.rs`: a
+                // token scoped to task A must never mint one for task B, and a
+                // minted credential outlives the request that produced it. See
+                // `handlers::sdk::mint_task_sdk_token`.
+                .route(
+                    "/tasks/:id/sdk-token",
+                    post(handlers::sdk::mint_task_sdk_token),
+                )
+                // Manager-facing TaskOrchestrationSDK task subset
+                .route(
+                    "/tasks/:id/sub-sessions",
+                    post(handlers::sdk::spawn_sub_session),
+                )
+                // A session declares what it produced, validated synchronously
+                // against the `outputSchema` it was spawned with. See
+                // `handlers::sdk::submit_result`.
+                .route("/sessions/:id/result", post(handlers::sdk::submit_result))
+                .route("/tasks/:id/loop-state", get(handlers::sdk::read_loop_state))
+                .route(
+                    "/tasks/:id/loop-state",
+                    put(handlers::sdk::write_loop_state),
+                )
+                // The plan as a durable document the server schedules, rather than
+                // a call stack in a Manager process a restart loses.
+                // `Task-Orchestration-SDK.md` §"Task graphs" (M16).
+                .route("/tasks/:id/graph", get(handlers::sdk::read_graph))
+                .route("/tasks/:id/graph", put(handlers::sdk::put_graph))
+                // The spend ceiling a loop can see before it hits it.
+                // `Task-Orchestration-SDK.md` §"Spend budget" (M17).
+                //
+                // GET only, and there is no writing counterpart anywhere in the
+                // tree: the ceiling is set at task creation, and a Manager that
+                // wants more asks the user via `feedback.ask`. See
+                // `handlers::sdk::read_budget`.
+                .route("/tasks/:id/budget", get(handlers::sdk::read_budget))
+                // Durable operations keyed by stable caller keys, shared by program
+                // and graph execution (`Graph-Workflows.md` §"Shared operation
+                // API", GW1). SDK routes: see `handlers::operations` for the role
+                // gate and `sdk_auth::authorize_operation_tail` for the allowlist.
+                .route(
+                    "/tasks/:id/operations",
+                    get(handlers::operations::list_operations)
+                        .post(handlers::operations::create_operation),
+                )
+                .route(
+                    "/tasks/:id/operations/:operation_id",
+                    get(handlers::operations::read_operation),
+                )
+                .route(
+                    "/tasks/:id/operations/:operation_id/wait",
+                    get(handlers::operations::wait_operation),
+                )
+                .route(
+                    "/tasks/:id/operations/:operation_id/events",
+                    get(handlers::operations::operation_events),
+                )
+                .route(
+                    "/tasks/:id/operations/:operation_id/cancel",
+                    post(handlers::operations::cancel_operation),
+                )
+                .route(
+                    "/tasks/:id/operations/:operation_id/resume",
+                    post(handlers::operations::resume_operation),
+                )
+                // GW2: resolving an operation blocked on an ambiguous external
+                // effect, and the wait-event buffer `wait` operations consume.
+                .route(
+                    "/tasks/:id/operations/:operation_id/reconcile",
+                    post(handlers::operations::reconcile_operation),
+                )
+                .route(
+                    "/tasks/:id/wait-events",
+                    get(handlers::operations::list_wait_events)
+                        .post(handlers::operations::deliver_wait_event),
+                )
+                // GW4: durable workflow-graph runs — a pinned definition lowered
+                // into rounds of node instances, each operation node an operation
+                // of the task. SDK routes: see `handlers::workflow_runs` for the
+                // role gate and `sdk_auth::authorize_workflow_run_tail` for the
+                // allowlist.
+                .route(
+                    "/tasks/:id/workflow-runs",
+                    get(handlers::workflow_runs::list_workflow_runs)
+                        .post(handlers::workflow_runs::start_workflow_run),
+                )
+                .route(
+                    "/tasks/:id/workflow-runs/:run_id",
+                    get(handlers::workflow_runs::read_workflow_run),
+                )
+                .route(
+                    "/tasks/:id/workflow-runs/:run_id/wait",
+                    get(handlers::workflow_runs::wait_workflow_run),
+                )
+                .route(
+                    "/tasks/:id/workflow-runs/:run_id/cancel",
+                    post(handlers::workflow_runs::cancel_workflow_run),
+                )
+                // Where this task's work actually ran (M19). Guarded by NORMAL
+                // REST auth and deliberately ABSENT from the SDK allowlist in
+                // `sdk_auth.rs`: `requires` and `tier` are write-only inputs to
+                // placement, and this is the read side the Manager may not have.
+                // See `handlers::tasks::get_task_placements`.
+                .route(
+                    "/tasks/:id/placements",
+                    get(handlers::tasks::get_task_placements),
+                )
+                // POST /tasks/{id}/pause - pause a task
+                .route("/tasks/:id/pause", post(handlers::tasks::pause_task))
+                // POST /tasks/{id}/resume - resume a paused task
+                .route("/tasks/:id/resume", post(handlers::tasks::resume_task))
+                // POST /tasks/{id}/stop - gracefully stop a task
+                .route("/tasks/:id/stop", post(handlers::tasks::stop_task))
+                // DELETE /tasks/{id} - cancel a task
+                .route("/tasks/:id", delete(handlers::tasks::cancel_task))
+                // POST /tasks/{id}/close - record the terminal status a task
+                // reached. Unlike stop/cancel (which fan out over sessions and
+                // never write `tasks.status`), this ends the task row itself — the
+                // only way a task with no sessions, such as one `ah exec` opens for
+                // a workflow run, can ever become terminal. Ending it is what
+                // revokes the task-scoped SDK token; see `handlers::tasks::close_task`.
+                .route("/tasks/:id/close", post(handlers::tasks::close_task))
+                // Feedback management (M11: Human Feedback Database & API)
+                // POST /tasks/{id}/feedback - create feedback request
+                .route(
+                    "/tasks/:id/feedback",
+                    post(handlers::feedback::create_feedback_for_task),
+                )
+                // GET /tasks/{id}/feedback - list feedback requests
+                .route(
+                    "/tasks/:id/feedback",
+                    get(handlers::feedback::list_feedback_for_task),
+                )
+                // GET /tasks/{id}/feedback/{fid} - get feedback request details
+                .route(
+                    "/tasks/:id/feedback/:fid",
+                    get(handlers::feedback::get_feedback),
+                )
+                // POST /tasks/{id}/feedback/{fid}/respond - submit response
+                .route(
+                    "/tasks/:id/feedback/:fid/respond",
+                    post(handlers::feedback::respond_to_feedback),
+                )
+                // DELETE /tasks/{id}/feedback/{fid} - withdraw request
+                .route(
+                    "/tasks/:id/feedback/:fid",
+                    delete(handlers::feedback::withdraw_feedback),
+                )
+                // PUT /tasks/{id}/feedback/{fid}/exploration - record the
+                // speculative exploration of the request's candidate answers
+                .route(
+                    "/tasks/:id/feedback/:fid/exploration",
+                    put(handlers::feedback::put_feedback_exploration),
+                )
+                // GET /tasks/{id}/feedback/{fid}/content - list feedback content
+                .route(
+                    "/tasks/:id/feedback/:fid/content",
+                    get(handlers::feedback::list_feedback_content),
+                )
+                // GET /tasks/{id}/feedback/{fid}/content/ - serve custom form index
+                .route(
+                    "/tasks/:id/feedback/:fid/content/",
+                    get(handlers::feedback::serve_feedback_content_index),
+                )
+                // GET /tasks/{id}/feedback/{fid}/content/* - serve feedback content
+                .route(
+                    "/tasks/:id/feedback/:fid/content/*path",
+                    get(handlers::feedback::serve_feedback_content),
+                )
+                // PUT /tasks/{id}/feedback/{fid}/content/* - upload feedback content
+                .route(
+                    "/tasks/:id/feedback/:fid/content/*path",
+                    put(handlers::feedback::put_feedback_content)
+                        .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+                )
+                // DELETE /tasks/{id}/feedback/{fid}/content/* - delete feedback content
+                .route(
+                    "/tasks/:id/feedback/:fid/content/*path",
+                    delete(handlers::feedback::delete_feedback_content),
+                )
+                // GET /feedback-client.js - custom-form iframe helper
+                .route(
+                    "/feedback-client.js",
+                    get(handlers::feedback::serve_feedback_client_js),
+                )
+                // GET /feedback-kit.css, /feedback-kit.md - the feedback kit's
+                // stylesheet and its reference (Agent-Feedback.md § The feedback kit)
+                .route(
+                    "/feedback-kit.css",
+                    get(handlers::feedback::serve_feedback_kit_css),
+                )
+                .route(
+                    "/feedback-kit.md",
+                    get(handlers::feedback::serve_feedback_kit_md),
+                )
+                // GET /feedback-deliveries?channel= - the feedback feed of one of
+                // Agent Harbor's own surfaces (launcher, tray, WebUI, CLI)
+                .route(
+                    "/feedback-deliveries",
+                    get(handlers::feedback::list_feedback_deliveries),
+                )
+                // Interactive login requests (Interactive-Login-Requests M0):
+                // a top-level durable resource mirroring the feedback resource.
+                // POST /login-requests - create a top-level login request
+                .route(
+                    "/login-requests",
+                    post(handlers::login::create_login_request),
+                )
+                // GET /login-requests - list login requests
+                .route("/login-requests", get(handlers::login::list_login_requests))
+                // GET /login-requests/{id} - get login request details
+                .route(
+                    "/login-requests/:id",
+                    get(handlers::login::get_login_request),
+                )
+                // GET /login-requests/{id}/enrollment - hard-credential enrollment step
+                // status (metadata only; the ceremonies run on the profile's host).
+                .route(
+                    "/login-requests/:id/enrollment",
+                    get(handlers::login::get_login_enrollment),
+                )
+                // GET /login-requests/{id}/surface - viewer-centric surface selection
+                .route(
+                    "/login-requests/:id/surface",
+                    get(handlers::login::get_login_surface),
+                )
+                // GET /login-capabilities - every provider an account can be added
+                // for (Account-Onboarding OB6), so the picker is data.
+                .route(
+                    "/login-capabilities",
+                    get(handlers::login::get_login_providers),
+                )
+                // GET /login-capabilities/{provider} - per-provider Add-account consent
+                // descriptor (benefit headline + hard-credential grant options).
+                .route(
+                    "/login-capabilities/:provider",
+                    get(handlers::login::get_login_capabilities),
+                )
+                // POST /login-requests/{id}/surface/heartbeat - viewer liveness ping
+                // that keeps the surface warm and respawns it on view (idle reaper).
+                .route(
+                    "/login-requests/:id/surface/heartbeat",
+                    post(handlers::login::post_login_surface_heartbeat),
+                )
+                // POST /login-requests/{id}/transition - complete/withdraw/expire
+                .route(
+                    "/login-requests/:id/transition",
+                    post(handlers::login::transition_login_request),
+                )
+                // A session's browser, run by the daemon outside the session's
+                // sandbox, and the measurements of its handoffs (BRW-AREQ2).
+                // Session capability token only (`crate::data_auth`); a session
+                // cannot raise a handoff (`crate::browser_handoffs`).
+                .route("/browser-handoffs", get(crate::browser_handoffs::list))
+                // A sandboxed session's own rows of the daemon database, which its
+                // sandbox never opens (SDS3 items 8 and 9): its notification queue
+                // (`crate::session_queue`) and its retained snapshots' resource
+                // intents (`crate::session_snapshot_intents`). Session capability
+                // token only (`crate::data_auth::is_session_ledger_route`).
+                .route(
+                    "/session-queue/:reader",
+                    post(crate::session_queue::answer).layer(DefaultBodyLimit::max(
+                        crate::session_queue::MAX_REQUEST_BYTES,
                     )),
-            )
-            // The per-install hook URL the server registers for a GitLab
-            // install (`{install_id}` and its routing secret); every other
-            // network 404s here. Same body cap as the one-segment route.
-            .route(
-                "/chat/:network/webhook/:install_id/:secret",
-                post(handlers::chat_webhook::handle_install_webhook).layer(DefaultBodyLimit::max(
-                    handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
-                )),
-            )
-            // M5: branded-bot admin endpoints — profile / commands /
-            // privacy.  Each wraps a Bot API admin call against the
-            // row's RealTelegramApiClient.  Tenant-scoped: the row
-            // must belong to the caller's tenant and have a non-
-            // platform purpose.
-            //
-            // M6 left these Telegram-specific routes unchanged —
-            // they wrap Bot API methods (`setMyName` / `setMyCommands`
-            // / `setMyDefaultAdministratorRights`) that have no
-            // cross-network analogue.
-            .route(
-                "/channels/:id/profile",
-                put(handlers::telegram_branded::put_channel_profile),
-            )
-            .route(
-                "/channels/:id/commands",
-                put(handlers::telegram_branded::put_channel_commands),
-            )
-            .route(
-                "/channels/:id/privacy",
-                put(handlers::telegram_branded::put_channel_privacy),
-            )
-            // Slack-Chat M2: OAuth install + Sign-in-with-Slack OIDC
-            // user-binding endpoints, plus the DM-button alternative
-            // onboarding entry point.  The `block_actions` callback
-            // that completes the DM-button flow is handled by the
-            // generic `/chat/slack/webhook/:secret` route above.
-            .route(
-                "/chat/slack/install",
-                get(handlers::slack_oauth::install_redirect),
-            )
-            .route(
-                "/chat/slack/oauth-callback",
-                get(handlers::slack_oauth::install_callback),
-            )
-            .route(
-                "/chat/slack/user-oauth-callback",
-                get(handlers::slack_oauth::user_oauth_callback),
-            )
-            .route(
-                "/chat/slack/invite-dm",
-                post(handlers::slack_oauth::invite_dm),
-            )
-            // GitHub-Channel M2: App install flow + Sign-in-with-GitHub
-            // OAuth user-binding endpoints.  Install-callback inserts a
-            // `chat_org_installs` row; user-oauth-callback inserts a
-            // `chat_user_bindings` row.
-            .route(
-                "/chat/github/install",
-                get(handlers::github_oauth::install_redirect),
-            )
-            .route(
-                "/chat/github/install-callback",
-                get(handlers::github_oauth::install_callback),
-            )
-            .route(
-                "/chat/github/user-oauth-callback",
-                get(handlers::github_oauth::user_oauth_callback),
-            )
-            // GitLab-Channel M2: OAuth install + GAT registration +
-            // Sign-in-with-GitLab user-binding endpoints.  Install
-            // captures per-tenant (client_id, client_secret, base_url)
-            // up-front via a POST body so the client secret never
-            // appears in URL logs; the callback exchanges the code,
-            // fetches the admin's user record, and inserts a
-            // `chat_org_installs` row.  The GAT POST validates the token
-            // against `/api/v4/user` and stores it.
-            .route(
-                "/chat/gitlab/install",
-                get(handlers::gitlab_oauth::install_redirect_get)
-                    .post(handlers::gitlab_oauth::install_redirect),
-            )
-            .route(
-                "/chat/gitlab/oauth-callback",
-                get(handlers::gitlab_oauth::install_callback),
-            )
-            .route(
-                "/chat/gitlab/install/gat",
-                post(handlers::gitlab_oauth::install_gat),
-            )
-            .route(
-                "/chat/gitlab/user-oauth-callback",
-                get(handlers::gitlab_oauth::user_oauth_callback),
-            )
-            // GitLab-Channel M3: operator-only webhook-rescue
-            // endpoint.  When GitLab permanently disabled the group
-            // webhook after 40 consecutive failures, the operator hits
-            // this to delete-then-recreate the hook with a rotated
-            // signing secret.
-            .route(
-                "/chat/gitlab/webhook-rescue/:install_id",
-                post(handlers::gitlab_oauth::webhook_rescue),
-            )
-            // Linear-Channel M2: OAuth install + Sign-in-with-Linear
-            // user-binding endpoints.  Install-callback inserts a
-            // `chat_org_installs` row carrying the OAuth tokens + per-
-            // install webhook secret + signing secret, then subscribes
-            // to AppUserNotification webhooks.  user-oauth-callback
-            // inserts a `chat_user_bindings` row.  Both endpoints
-            // CRITICALLY validate that `actor=app` is in the OAuth
-            // scope — Linear does not allow retro-applying this scope.
-            .route(
-                "/chat/linear/install",
-                get(handlers::linear_oauth::install_redirect),
-            )
-            .route(
-                "/chat/linear/oauth-callback",
-                get(handlers::linear_oauth::install_callback),
-            )
-            .route(
-                "/chat/linear/user-oauth-callback",
-                get(handlers::linear_oauth::user_oauth_callback),
-            )
-            // Slack-Chat M3: slash-command webhook endpoint.  Slack
-            // POSTs form-encoded payloads here when a user runs one
-            // of the app manifest's registered commands
-            // (`/agent-harbor`, `/ask`, `/work`, `/status`,
-            // `/connect`).  Signature-verified against the install
-            // matched by `team_id`.
-            .route(
-                "/chat/slack/slash-commands",
-                post(handlers::chat_webhook::handle_slack_slash_command),
-            )
-            // Email-Channel M2: per-tenant mailbox install + revoke.
-            // The install handler validates IMAP LOGIN + SMTP NOOP
-            // before inserting the `chat_org_installs` row with
-            // envelope-encrypted credentials.  The revoke handler is
-            // a thin wrapper over `chat_org_installs.revoke`; the
-            // running `MailboxPollLoop` is M3-supervisor scope.
-            .route("/chat/email/install", post(handlers::email_oauth::install))
-            .route(
-                "/chat/email/install/:id",
-                delete(handlers::email_oauth::revoke),
-            )
-            // IRC-Channel M2: per-server install (validates SASL via
-            // a real TCP handshake) + revoke.
-            .route("/chat/irc/install", post(handlers::irc_oauth::install))
-            .route("/chat/irc/install/:id", delete(handlers::irc_oauth::revoke))
-            // Matrix-Channel M2: per-homeserver install.  Admin POSTs
-            // the homeserver URL + bot localpart + password; AH calls
-            // `/login` to obtain the access token, envelope-encrypts
-            // it under the tenant's DEK, and persists the
-            // `chat_org_installs` row.  Revoke calls `/logout` to
-            // invalidate the access token + signals any running
-            // /sync worker to stop.
-            .route(
-                "/chat/matrix/install",
-                post(handlers::matrix_oauth::install),
-            )
-            .route(
-                "/chat/matrix/install/:id",
-                delete(handlers::matrix_oauth::revoke),
-            )
-            // Matrix-Channel M3 — appservice scaffolding.  Two
-            // endpoints: a tenant-facing install endpoint that
-            // persists the appservice token + namespace, and the
-            // homeserver-facing transactions endpoint that receives
-            // events sent by the homeserver as the appservice user.
-            // The latter is registered at the bare
-            // `/_matrix/app/v1/transactions/:txn_id` path so it lines
-            // up with the homeserver's outbound URL.
-            .route(
-                "/chat/matrix/install/appservice",
-                post(handlers::matrix_oauth::install_appservice),
-            )
-            // Zulip-Channel M2: per-realm install.  Admin POSTs the
-            // realm base URL + bot email + bot API key; the handler
-            // validates by calling the realm's `GET /api/v1/users/me`
-            // with HTTP Basic auth, envelope-encrypts the API key
-            // under the tenant's DEK, and persists the
-            // `chat_org_installs` row.
-            .route("/chat/zulip/install", post(handlers::zulip_oauth::install))
-            .route(
-                "/chat/zulip/install/:id",
-                delete(handlers::zulip_oauth::revoke),
-            )
-            // WhatsApp-Channel M2: per-tenant phone-number install.
-            // Admin POSTs the Cloud API credentials (phone_number_id,
-            // business_account_id, access_token, app_secret,
-            // verify_token); the handler validates the access token
-            // against the Cloud API's GET /<phone_number_id> edge,
-            // envelope-encrypts the secrets under the tenant's DEK,
-            // and persists the `chat_org_installs` row.
-            .route(
-                "/chat/whatsapp/install",
-                post(handlers::whatsapp_oauth::install),
-            )
-            // WhatsApp-Channel M3: per-install observability counters
-            // (session messages, template messages, rate-limit hits).
-            .route(
-                "/chat/whatsapp/metrics",
-                get(handlers::whatsapp_oauth::metrics),
-            )
-            // Email-Channel M3: relay-mode inbound webhook (SendGrid /
-            // Mailgun / Postmark).
-            .route(
-                "/chat/email/relay-webhook/:secret",
-                post(handlers::email_relay::relay_webhook),
-            )
-            // Inbound Email: the inbound message API and the relay webhooks
-            // ([`inbound_email_routes`]).
-            .merge(inbound_email_routes())
-            // Email-Channel M3: admin listing of quarantined messages.
-            .route(
-                "/chat/email/quarantine",
-                get(handlers::email_relay::list_quarantine),
-            )
-            // Network-agnostic chat deep-link onboarding (M6, renamed
-            // from M2's `/telegram/*` routes).
-            .route(
-                "/chat/start-tokens",
-                post(handlers::chat_onboarding::create_start_token),
-            )
-            .route(
-                "/chat/bindings",
-                get(handlers::chat_onboarding::list_bindings),
-            )
-            .route(
-                "/chat/bindings/:id",
-                get(handlers::chat_onboarding::get_binding),
-            )
-            .route(
-                "/chat/bindings/:id",
-                delete(handlers::chat_onboarding::delete_binding),
-            )
-            // M7 (Telegram-Chat initiative) Slice 1: group-room
-            // binding (Flow A) + listing / revocation REST surface.
-            .route(
-                "/chat/room-tokens",
-                post(handlers::chat_rooms::create_room_token),
-            )
-            // GitHub-Channel M2: per-workspace project (repo) binding
-            // Flow A.  Returns a JWT the WebUI hands to a workspace
-            // admin who runs `/connect <token>` on any issue in the
-            // target repo.
-            .route(
-                "/chat/project-tokens",
-                post(handlers::chat_projects::create_project_token),
-            )
-            .route("/chat/rooms", get(handlers::chat_rooms::list_rooms))
-            .route("/chat/rooms/:id", get(handlers::chat_rooms::get_room))
-            .route("/chat/rooms/:id", delete(handlers::chat_rooms::delete_room))
-            // M7 (Telegram-Chat initiative) Slice 3: RBAC role-mapping
-            // table.  Reads and writes are tenant-scoped via
-            // TenantContext; the policy object reads from the same
-            // store on every dispatcher call so mutations take effect
-            // on the next inbound (no bot restart required).
-            .route(
-                "/chat/rbac/mappings",
-                get(handlers::chat_rbac::list_mappings),
-            )
-            .route(
-                "/chat/rbac/mappings",
-                post(handlers::chat_rbac::create_mapping),
-            )
-            .route(
-                "/chat/rbac/mappings/:id",
-                delete(handlers::chat_rbac::delete_mapping),
-            )
-            // M7 (Telegram-Chat initiative) Slice 2: agent-facing
-            // tools the manager agent invokes when handling a group
-            // inbound (message search, user lookup, room-member
-            // listing, recent-history paging).
-            .route(
-                "/chat/tools/search-messages",
-                post(handlers::chat_tools::search_messages),
-            )
-            .route("/chat/tools/get-user", post(handlers::chat_tools::get_user))
-            .route(
-                "/chat/tools/list-room-members",
-                post(handlers::chat_tools::list_room_members),
-            )
-            .route(
-                "/chat/tools/recent-history",
-                post(handlers::chat_tools::recent_history),
-            )
-            // Channel message history (chat dispatcher backing)
-            .route("/messages", get(handlers::messages::list_messages))
-            .route(
-                "/manager/notifications",
-                post(handlers::sdk::send_notification),
-            )
-            // User preferences
-            .route("/user/preferences", get(handlers::user::get_preferences))
-            .route("/user/preferences", put(handlers::user::update_preferences))
-            // Public Telemetry Badges M4: the JSON badge (public) and the
-            // settings endpoints (`telemetry_badge_routes`).
-            .merge(telemetry_badge_routes())
-            // Tray-icon metrics SSE feed (M8)
-            .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
+                )
+                .route(
+                    "/session-snapshot-intents",
+                    post(crate::session_snapshot_intents::commit)
+                        .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
+                )
+                .route(
+                    "/session-snapshot-intents/:token",
+                    get(crate::session_snapshot_intents::get),
+                )
+                .route(
+                    "/session-snapshot-intents/:token/:transition",
+                    post(crate::session_snapshot_intents::transition)
+                        .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
+                )
+                .route(
+                    "/browser-runs",
+                    post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
+                        crate::browser_hosts::MAX_RUN_REQUEST_BYTES,
+                    )),
+                )
+                .route(
+                    "/browser-instances",
+                    post(crate::browser_hosts::create_instance)
+                        .get(crate::browser_hosts::list_instances),
+                )
+                .route(
+                    "/browser-instances/:profile",
+                    delete(crate::browser_hosts::kill_instance),
+                )
+                // A launch narrows its session's browser network below the
+                // stored request (`crate::browser_network`); never widens it.
+                .route("/browser-network", post(crate::browser_network::narrow))
+                // The person opens a handoff's live page through the daemon,
+                // behind their UI credential, from wherever they reach it
+                // (`crate::handoff_view_proxy`).
+                .route(
+                    "/notifications/:id/remote-view",
+                    get(crate::handoff_view_proxy::page),
+                )
+                .route(
+                    "/notifications/:id/remote-view/ws",
+                    get(crate::handoff_view_proxy::socket),
+                )
+                // A person's terminal command (`ah browser real-sites sign-in`)
+                // registers so its handoffs' views can be served the same way
+                // (`crate::handoff_hosts`, "A person's terminal command").
+                .merge(terminal_handoff_host_routes())
+                // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
+                // step an agent prepared waits on a person holding the grant.
+                .route(
+                    "/approval-requests",
+                    post(handlers::approvals::create_approval_request)
+                        .get(handlers::approvals::list_approval_requests),
+                )
+                .route(
+                    "/approval-requests/:id",
+                    get(handlers::approvals::get_approval_request),
+                )
+                .route(
+                    "/approval-requests/:id/decision",
+                    post(handlers::approvals::decide_approval_request),
+                )
+                .route(
+                    "/approval-requests/:id/withdraw",
+                    post(handlers::approvals::withdraw_approval_request),
+                )
+                // The hosted person credential (APR-AREQ6): a passkey assertion
+                // with user verification confirms the person on a multi-tenant
+                // deployment (`crate::person_passkey`).
+                .route(
+                    "/person-passkeys/registration/options",
+                    post(crate::person_passkey::registration_options),
+                )
+                .route(
+                    "/person-passkeys/registration",
+                    post(crate::person_passkey::registration),
+                )
+                .route(
+                    "/person-passkeys/assertion/options",
+                    post(crate::person_passkey::assertion_options),
+                )
+                .route(
+                    "/person-passkeys/assertion",
+                    post(crate::person_passkey::assertion),
+                )
+                // A prepared compute order (FBAL-AREQ9): an acquisition review's
+                // recommendation as an approval request needing spend.approve.
+                .route(
+                    "/compute-orders",
+                    post(handlers::compute_orders::create_compute_order),
+                )
+                .route(
+                    "/compute-orders/:id",
+                    get(handlers::compute_orders::get_compute_order),
+                )
+                // The first message an agent sends from an agent mailbox to a new
+                // address (EML-AREQ2): waits on an approval request, sent once it
+                // is approved; and the addresses a bounce or complaint suppressed.
+                .route(
+                    "/email/outbound",
+                    post(handlers::email_outbound::send_first_email),
+                )
+                .route(
+                    "/email/outbound/:id",
+                    get(handlers::email_outbound::get_first_email),
+                )
+                .route(
+                    "/email/outbound/:id/deliver",
+                    post(handlers::email_outbound::deliver_first_email),
+                )
+                // The record of each thread an agent conducts: whose turn, the
+                // replies (new until recorded) and the follow-up (EML-AREQ3).
+                .route(
+                    "/email/threads",
+                    get(handlers::email_threads::list_email_threads),
+                )
+                .route(
+                    "/email/threads/:id",
+                    get(handlers::email_threads::get_email_thread)
+                        .patch(handlers::email_threads::update_email_thread),
+                )
+                .route(
+                    "/email/threads/:id/follow-up",
+                    put(handlers::email_threads::put_email_thread_follow_up)
+                        .delete(handlers::email_threads::delete_email_thread_follow_up),
+                )
+                .route(
+                    "/email/threads/:id/replies/:message_id/record",
+                    post(handlers::email_threads::record_email_thread_reply),
+                )
+                .route(
+                    "/email/threads/:id/close",
+                    post(handlers::email_threads::close_email_thread),
+                )
+                .route(
+                    "/email/suppressions",
+                    get(handlers::email_outbound::list_email_suppressions),
+                )
+                .route(
+                    "/email/suppressions/:address",
+                    delete(handlers::email_outbound::lift_email_suppression),
+                )
+                // The prepared surface of an approval request (APR-AREQ3,
+                // APR-AREQ5): a person's handle and heartbeat, the agent's guarded
+                // actions, and verified completion.
+                .route(
+                    "/approval-requests/:id/surface",
+                    get(handlers::approval_surfaces::get_approval_surface),
+                )
+                .route(
+                    "/approval-requests/:id/surface/heartbeat",
+                    post(handlers::approval_surfaces::post_approval_surface_heartbeat),
+                )
+                .route(
+                    "/approval-requests/:id/surface/actions",
+                    post(handlers::approval_surfaces::post_surface_action),
+                )
+                .route(
+                    "/approval-requests/:id/surface/verify",
+                    post(handlers::approval_surfaces::verify_surface_completion),
+                )
+                // Session capabilities (APR-AREQ4) and the capability policy
+                // (APR-AREQ7 to APR-AREQ11), built in their own function.
+                .merge(capability_policy_routes())
+                .route(
+                    "/capability-grants",
+                    post(handlers::session_capabilities::create_capability_grants)
+                        .get(handlers::session_capabilities::list_capability_grants),
+                )
+                .route(
+                    "/capability-grants/:id/revoke",
+                    post(handlers::session_capabilities::revoke_capability_grant),
+                )
+                // POST /tasks/{id}/login-requests - create a task-linked login request
+                .route(
+                    "/tasks/:id/login-requests",
+                    post(handlers::login::create_login_request_for_task),
+                )
+                // Research threads (sessions as research threads)
+                .route(
+                    "/tasks/:id/research-threads",
+                    get(handlers::tasks::get_research_threads),
+                )
+                // Feature map
+                .route("/tasks/:id/features", get(handlers::tasks::get_features))
+                // Task diff (accumulated workspace changes)
+                .route("/tasks/:id/diff", get(handlers::tasks::get_task_diff))
+                // AgentHarborFS task-management snapshots
+                .route("/snapshots", get(handlers::snapshots::list_snapshots))
+                .route("/snapshots", post(handlers::snapshots::create_snapshot))
+                .route(
+                    "/snapshots/:id/diff",
+                    get(handlers::snapshots::diff_snapshots),
+                )
+                .route("/snapshots/:id", get(handlers::snapshots::get_snapshot))
+                .route(
+                    "/snapshots/:id",
+                    delete(handlers::snapshots::delete_snapshot),
+                )
+                .route(
+                    "/snapshots/:id/files/*path",
+                    put(handlers::snapshots::reject_snapshot_mutation)
+                        .delete(handlers::snapshots::reject_snapshot_mutation),
+                )
+                .route(
+                    "/snapshots/:id/directories/*path",
+                    post(handlers::snapshots::reject_snapshot_mutation),
+                )
+                // AgentHarborFS task-management branches
+                .route("/branches", get(handlers::branches::list_branches))
+                .route("/branches", post(handlers::branches::create_branch))
+                .route("/branches/:id/diff", get(handlers::branches::diff_branch))
+                // Changes sidebar scopes (RS-AREQ10, RS-AREQ12, RS-AREQ14)
+                .route("/manager/changes", get(handlers::changes::manager_changes))
+                .route(
+                    "/sessions/:id/changes",
+                    get(handlers::changes::session_changes),
+                )
+                .route("/changes/needs-you", get(handlers::changes::needs_you))
+                .route(
+                    "/branches/:id/files/*path",
+                    get(handlers::branches::read_branch_file)
+                        .put(handlers::branches::write_branch_file)
+                        .delete(handlers::branches::delete_branch_path)
+                        .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+                )
+                .route(
+                    "/branches/:id/directories/*path",
+                    post(handlers::branches::create_branch_directory),
+                )
+                .route(
+                    "/branches/:id/moves",
+                    post(handlers::branches::move_branch_path),
+                )
+                .route("/branches/:id", get(handlers::branches::get_branch))
+                .route("/branches/:id", delete(handlers::branches::delete_branch))
+                // AgentHarborFS cross-machine sync: manifests and CAS blobs
+                .route(
+                    "/agentharborfs/blobs/:algorithm/:hash",
+                    get(handlers::agentharborfs::read_blob),
+                )
+                .route(
+                    "/agentharborfs/branches/:id/manifest",
+                    get(handlers::agentharborfs::branch_manifest),
+                )
+                .route(
+                    "/agentharborfs/branches/:id/ahr",
+                    get(handlers::agentharborfs::branch_ahr),
+                )
+                .route(
+                    "/agentharborfs/snapshots/:id/manifest",
+                    get(handlers::agentharborfs::snapshot_manifest),
+                )
+                .route(
+                    "/agentharborfs/snapshots/:id/ahr",
+                    get(handlers::agentharborfs::snapshot_ahr),
+                )
+                .route(
+                    "/agentharborfs/branches/:id/status",
+                    get(handlers::agentharborfs::branch_status),
+                )
+                .route(
+                    "/agentharborfs/imports",
+                    post(handlers::agentharborfs::create_import),
+                )
+                .route(
+                    "/agentharborfs/imports/ahr",
+                    post(handlers::agentharborfs::create_ahr_import)
+                        .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+                )
+                .route(
+                    "/agentharborfs/imports/:id",
+                    delete(handlers::agentharborfs::delete_import),
+                )
+                .route(
+                    "/agentharborfs/branches/:id/prefetch",
+                    post(handlers::agentharborfs::prefetch_branch),
+                )
+                .route(
+                    "/agentharborfs/share",
+                    post(handlers::agentharborfs::create_share),
+                )
+                .route(
+                    "/agentharborfs/share/:id",
+                    delete(handlers::agentharborfs::delete_share),
+                )
+                // Editor window focus broker
+                .route(
+                    "/editor/windows",
+                    get(handlers::editor_support::list_editor_windows),
+                )
+                .route(
+                    "/editor/windows/:id",
+                    put(handlers::editor_support::register_editor_window),
+                )
+                .route(
+                    "/editor/windows/:id/events",
+                    get(handlers::editor_support::stream_editor_window_events),
+                )
+                .route(
+                    "/editor/windows/:id/focus",
+                    post(handlers::editor_support::focus_editor_window),
+                )
+                // Milestone progress (M13)
+                .route(
+                    "/tasks/:id/milestones",
+                    get(handlers::milestones::get_task_milestones),
+                )
+                .route(
+                    "/tasks/:id/milestones/append",
+                    post(handlers::sdk::append_milestone_entry),
+                )
+                .route(
+                    "/tasks/:id/memory/search",
+                    post(handlers::sdk::search_memory),
+                )
+                .route(
+                    "/tasks/:id/memory/:filename",
+                    get(handlers::sdk::read_memory),
+                )
+                .route(
+                    "/tasks/:id/memory/:filename",
+                    put(handlers::sdk::write_memory),
+                )
+                .route(
+                    "/tasks/:id/memory/:filename/append",
+                    post(handlers::sdk::append_memory),
+                )
+                // Task-associated context files (loop-driver-managed workspace files)
+                .route(
+                    "/tasks/:id/context-files",
+                    get(handlers::context_files::list_context_files),
+                )
+                .route(
+                    "/tasks/:id/context-files/:name",
+                    get(handlers::context_files::get_context_file),
+                )
+                .route(
+                    "/tasks/:id/context-files/:name",
+                    put(handlers::context_files::put_context_file),
+                )
+                .route(
+                    "/tasks/:id/context-files/:name/append",
+                    post(handlers::context_files::append_context_file),
+                )
+                // Session management
+                // POST /sessions - create a new session within a task
+                .route("/sessions", post(handlers::sessions::create_session))
+                // GET /sessions - list sessions
+                .route("/sessions", get(handlers::sessions::list_sessions))
+                // GET /inbox - the waiting items in the next-item selector's order
+                // (specs/Inbox-Prioritization.md § "Next-Item Selector")
+                .route("/inbox", get(handlers::inbox::get_inbox))
+                // The AREQ ledger and the operator's decisions on proposals
+                // (specs/REST-Service/API.md § AREQ Ledger; Manager-Agent.md
+                // FM-AREQ39..44).
+                .route("/areqs", get(handlers::areqs::list_areqs))
+                .route(
+                    "/areqs/:key",
+                    get(handlers::areqs::get_areq).patch(handlers::areqs::reword_areq),
+                )
+                .route("/areqs/:key/approve", post(handlers::areqs::approve_areq))
+                .route("/areqs/:key/reject", post(handlers::areqs::reject_areq))
+                // Active branches with per-campaign progress, from the
+                // workspace's milestones files (API.md § Active branches);
+                // `/initiatives` is its deprecated alias until the WebUI moves.
+                .route(
+                    "/active-branches",
+                    get(handlers::areqs::list_active_branches),
+                )
+                .route("/initiatives", get(handlers::areqs::list_active_branches))
+                // Manager conversations (specs/REST-Service/API.md § Manager
+                // Conversations; Manager-Agent.md FM-AREQ45..48).
+                .route(
+                    "/manager/conversations",
+                    get(handlers::manager_conversations::list_conversations)
+                        .post(handlers::manager_conversations::create_conversation),
+                )
+                .route(
+                    "/manager/conversations/:id",
+                    get(handlers::manager_conversations::get_conversation)
+                        .patch(handlers::manager_conversations::rename_conversation),
+                )
+                .route(
+                    "/manager/conversations/:id/turns",
+                    get(handlers::manager_conversations::list_turns)
+                        .post(handlers::manager_conversations::post_turn),
+                )
+                .route(
+                    "/manager/conversations/:id/settle",
+                    post(handlers::manager_conversations::settle_conversation),
+                )
+                .route(
+                    "/manager/conversations/:id/reopen",
+                    post(handlers::manager_conversations::reopen_conversation),
+                )
+                .route(
+                    "/manager/conversations/:id/read",
+                    post(handlers::manager_conversations::mark_read),
+                )
+                // FB-8: the conversation's questions (its forks' feedback requests).
+                .route(
+                    "/manager/conversations/:id/feedback",
+                    get(handlers::manager_conversations::list_conversation_feedback),
+                )
+                // Department SaaS Connectors M3: write-gated tool proposals — the
+                // Connector Tool Gateway's hold endpoint, the proposal reads, and the
+                // approve/reject decisions that run the held call once.
+                .route(
+                    "/proposals",
+                    post(handlers::proposals::create_proposal)
+                        .get(handlers::proposals::list_proposals),
+                )
+                .route("/proposals/:id", get(handlers::proposals::get_proposal))
+                .route(
+                    "/proposals/:id/approve",
+                    post(handlers::proposals::approve_proposal),
+                )
+                .route(
+                    "/proposals/:id/reject",
+                    post(handlers::proposals::reject_proposal),
+                )
+                // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
+                // a waiting item (specs/REST-Service/API.md § Claim an inbox item)
+                .route(
+                    "/inbox/items/:item_id/claim",
+                    post(handlers::inbox::claim_inbox_item)
+                        .delete(handlers::inbox::release_inbox_item_claim),
+                )
+                // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
+                // daemon follows for its index of this server's sessions.
+                .route(
+                    "/session-lifecycle/events",
+                    get(handlers::session_lifecycle::stream_session_lifecycle),
+                )
+                .route(
+                    "/sessions/:id/files",
+                    get(handlers::sessions::list_session_files),
+                )
+                // POST /sessions/:id/resolve-path - M4 on-demand path resolution
+                .route(
+                    "/sessions/:id/resolve-path",
+                    post(handlers::sessions::resolve_session_path),
+                )
+                .route(
+                    "/sessions/:id/files/content/*path",
+                    get(handlers::sessions::read_session_file_content),
+                )
+                .route(
+                    "/sessions/:id/files/*path",
+                    get(handlers::sessions::get_session_file_metadata),
+                )
+                .route(
+                    "/sessions/:id/diff/*path",
+                    get(handlers::sessions::get_session_file_diff),
+                )
+                .route(
+                    "/sessions/:id/diff",
+                    get(handlers::sessions::get_session_diff),
+                )
+                .route(
+                    "/sessions/:id/sandbox-retarget",
+                    post(handlers::editor_support::sandbox_retarget),
+                )
+                .route(
+                    "/sessions/:id/sandbox-diff",
+                    post(handlers::editor_support::sandbox_diff),
+                )
+                .route(
+                    "/sessions/:id/stash",
+                    get(handlers::editor_support::get_stash_buffer),
+                )
+                .route(
+                    "/sessions/:id/stash",
+                    post(handlers::editor_support::stash_buffer)
+                        .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+                )
+                .route(
+                    "/sessions/:id/timeline",
+                    get(handlers::sessions::get_session_timeline),
+                )
+                .route(
+                    "/sessions/:id/fs-snapshots",
+                    get(handlers::sessions::list_session_fs_snapshots),
+                )
+                .route(
+                    "/sessions/:id/fs-snapshots",
+                    post(handlers::sessions::create_session_fs_snapshot),
+                )
+                .route(
+                    "/sessions/:id/fs-snapshots/reclaim",
+                    post(handlers::sessions::reclaim_session_fs_snapshots),
+                )
+                // Session-Analytics M5 — Analytics screen rollups
+                .route("/analytics", get(handlers::analytics::get_analytics))
+                // OpenTelemetry export health (OpenTelemetry-Observability-Export
+                // M5): the host's exporter status and the canary self-test, both
+                // host-administrator only. See handlers/telemetry_otel.rs.
+                .route(
+                    "/telemetry/otel/status",
+                    get(handlers::telemetry_otel::get_otel_status),
+                )
+                .route(
+                    "/telemetry/otel/test-export",
+                    post(handlers::telemetry_otel::post_otel_test_export),
+                )
+                .route(
+                    "/sessions/:id/moments",
+                    post(handlers::sessions::create_session_moment),
+                )
+                .route(
+                    "/sessions/:id/checkpoint",
+                    post(handlers::sessions::create_session_checkpoint),
+                )
+                .route("/sessions/:id/seek", post(handlers::sessions::seek_session))
+                .route(
+                    "/sessions/:id/branch",
+                    post(handlers::sessions::branch_session),
+                )
+                .route(
+                    "/sessions/:id/session-branch",
+                    post(handlers::sessions::branch_session_from_moment),
+                )
+                .route(
+                    "/sessions/:id/branches",
+                    get(handlers::sessions::list_session_branches),
+                )
+                .route(
+                    "/sessions/:id/summarize",
+                    post(handlers::sessions::summarize_session),
+                )
+                .route(
+                    "/sessions/:id/recording",
+                    get(handlers::sessions::download_session_recording),
+                )
+                // Session-Handles.md SH-AREQ7: a handle, id or id prefix read
+                // into one session, or every candidate.
+                .route(
+                    "/sessions/resolve",
+                    get(handlers::sessions::resolve_session_reference),
+                )
+                .route("/sessions/:id", get(handlers::sessions::get_session))
+                .route(
+                    "/sessions/:id/configuration",
+                    get(handlers::workspaces::get_session_configuration),
+                )
+                // `PATCH` is the contract (`specs/REST-Service/API.md`); `PUT` stays an
+                // alias of the same partial update for clients that sent it before.
+                .route(
+                    "/sessions/:id",
+                    patch(handlers::sessions::update_session)
+                        .put(handlers::sessions::update_session),
+                )
+                .route("/sessions/:id", delete(handlers::sessions::delete_session))
+                // Configurable Sudo Broker (M6): list a session's pending sudo
+                // approvals and resolve one with a Decision (+ optional transient
+                // credential) via the broker's PendingRegistry seam.
+                .route(
+                    "/sessions/:id/sudo-approvals",
+                    get(handlers::sudo_approvals::list_sudo_approvals),
+                )
+                .route(
+                    "/sessions/:id/sudo-approvals/:rid/decision",
+                    post(handlers::sudo_approvals::resolve_sudo_approval),
+                )
+                // Configurable Egress (Domain) Broker (EG1): list a session's pending
+                // domain approvals and resolve one with a DomainDecision (no
+                // credential) via the broker's PendingRegistry seam.
+                .route(
+                    "/sessions/:id/domain-approvals",
+                    get(handlers::domain_approvals::list_domain_approvals),
+                )
+                .route(
+                    "/sessions/:id/domain-approvals/:rid/decision",
+                    post(handlers::domain_approvals::resolve_domain_approval),
+                )
+                // Session control
+                .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
+                // The operator is looking at the session: hold its waiting item.
+                .route(
+                    "/sessions/:id/viewing",
+                    put(handlers::inbox::put_session_viewing),
+                )
+                .route(
+                    "/sessions/:id/pause",
+                    post(handlers::sessions::pause_session),
+                )
+                .route(
+                    "/sessions/:id/resume",
+                    post(handlers::sessions::resume_session),
+                )
+                // Spend Circuit-Breakers M5: raise a tripped ceiling and resume
+                // the sessions it paused. See `budget_approval.rs`.
+                .merge(budget_approval_routes())
+                .route(
+                    "/sessions/:id/prompt",
+                    post(handlers::sessions::prompt_session),
+                )
+                .route(
+                    "/sessions/:id/delivery-operations/:operation_id",
+                    get(handlers::sessions::get_session_delivery),
+                )
+                .route(
+                    "/sessions/:id/delivery-operations/:operation_id/reconcile",
+                    post(handlers::sessions::reconcile_session_delivery),
+                )
+                // Session-leadership migration (`ah agent command switch-os`)
+                .route(
+                    "/sessions/:id/switch-os",
+                    post(handlers::switch_os::switch_os_session),
+                )
+                .route(
+                    "/sessions/:id/participants",
+                    get(handlers::sessions::session_participants),
+                )
+                // Session-Sharing M7 — Manage panel roster control: remove a
+                // participant (DELETE) or downgrade their authority (PATCH).
+                .route(
+                    "/sessions/:id/participants/:participant_id",
+                    delete(handlers::sessions::remove_session_participant)
+                        .patch(handlers::sessions::downgrade_session_participant),
+                )
+                // SC32 RunningAgent — typed input, model selection, permission responses
+                .route(
+                    "/sessions/:id/input",
+                    post(handlers::running_agent::post_input),
+                )
+                .route(
+                    "/sessions/:id/model",
+                    post(handlers::running_agent::post_set_model),
+                )
+                .route(
+                    "/sessions/:id/permissions/:req_id",
+                    post(handlers::running_agent::post_respond_permission),
+                )
+                // AQA-AREQ1: a person's answer to a question the session is held
+                // on, a feedback request or a question its recorder parked.
+                .route(
+                    "/sessions/:id/feedback/:request/respond",
+                    post(handlers::session_question_answer::respond_to_session_question),
+                )
+                // Logs and events
+                .route(
+                    "/sessions/:id/logs",
+                    get(handlers::sessions::get_session_logs),
+                )
+                .route(
+                    "/sessions/:id/events",
+                    get(handlers::sessions::stream_session_events),
+                )
+                // The session's usage summary and its own stream, never part of
+                // the event stream (`usage_summary_routes`).
+                .merge(usage_summary_routes())
+                .route(
+                    "/sessions/:id/events/history",
+                    get(handlers::sessions::get_session_events_history),
+                )
+                // LRC-AREQ4: the context breakdown of the session's last main
+                // request, computed on demand where its plaintext is.
+                .route(
+                    "/sessions/:id/context-breakdown",
+                    get(handlers::context_breakdown::get_context_breakdown),
+                )
+                // M7: the operator's account switch (`account_switch_routes`).
+                .merge(account_switch_routes())
+                // Session-Sharing M6 — capability-grant mint/list/revoke + resolve.
+                .route(
+                    "/sessions/:id/shares",
+                    post(handlers::sharing::mint_share).get(handlers::sharing::list_shares),
+                )
+                .route(
+                    "/sessions/:id/shares/:grant_id",
+                    delete(handlers::sharing::revoke_share),
+                )
+                .route(
+                    "/shared/:session_id",
+                    get(handlers::sharing::resolve_shared),
+                )
+                // Session-Sharing M8 — Collaborative Driving: a drive-link grantee
+                // joins the roster (`/join`) and steers the agent (`/drive`) through
+                // the M0 attributed-delivery path.
+                .route(
+                    "/shared/:session_id/join",
+                    post(handlers::sharing::join_shared_drive),
+                )
+                .route(
+                    "/shared/:session_id/drive",
+                    post(handlers::sharing::drive_shared),
+                )
+                // Session-Sharing M9 — Moderated Driving (Suggest-and-Approve): the
+                // proposal queue (submit / list / approve / edit-and-approve /
+                // dismiss + batch) and the M3 cross-agent inbound advisor seam.
+                .route(
+                    "/sessions/:id/suggestions",
+                    post(handlers::suggestions::submit_suggestion)
+                        .get(handlers::suggestions::list_suggestions),
+                )
+                .route(
+                    "/sessions/:id/suggestions/approve-batch",
+                    post(handlers::suggestions::approve_suggestions_batch),
+                )
+                .route(
+                    "/sessions/:id/suggestions/dismiss-batch",
+                    post(handlers::suggestions::dismiss_suggestions_batch),
+                )
+                .route(
+                    "/sessions/:id/suggestions/:sid/approve",
+                    post(handlers::suggestions::approve_suggestion),
+                )
+                .route(
+                    "/sessions/:id/suggestions/:sid/dismiss",
+                    post(handlers::suggestions::dismiss_suggestion),
+                )
+                .route(
+                    "/sessions/:id/messages",
+                    post(handlers::suggestions::post_session_message),
+                )
+                .route(
+                    "/sessions/:id/pty",
+                    get(handlers::sessions::stream_session_pty),
+                )
+                // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
+                // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
+                .route(
+                    "/sessions/:id/terminal",
+                    get(handlers::sessions::stream_session_terminal),
+                )
+                .route(
+                    "/sessions/:id/info",
+                    get(handlers::sessions::get_session_info),
+                )
+                .route(
+                    "/sessions/:id/conversation",
+                    get(handlers::sessions::export_conversation),
+                )
+                // The LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md).
+                .route(
+                    "/sessions/:id/llm-traffic",
+                    get(handlers::session_llm_traffic::get_llm_traffic),
+                )
+                .route(
+                    "/sessions/:id/llm-traffic/exchanges/:exchange_id",
+                    get(handlers::session_llm_traffic::get_llm_traffic_exchange),
+                )
+                .route(
+                    "/sessions/:id/llm-traffic/stream",
+                    get(handlers::session_llm_traffic::stream_llm_traffic),
+                )
+                .route(
+                    "/sessions/:id/llm-traffic/export",
+                    get(handlers::session_llm_traffic::export_llm_traffic),
+                )
+                // What every traffic source held (specs/LLM-Traffic-Sources.md).
+                .route(
+                    "/sessions/:id/llm-traffic/availability",
+                    get(handlers::session_llm_traffic::get_llm_traffic_availability),
+                )
+                // Fleet-Session-Archive FSA5 — search the session index of the
+                // caller's tenant, and excerpt one session around a match.
+                .route(
+                    "/search/sessions",
+                    get(handlers::session_search::search_sessions),
+                )
+                .route(
+                    "/sessions/:id/excerpt",
+                    get(handlers::session_search::session_excerpt),
+                )
+                // Fleet-Session-Archive FSA4 — register an imported session; its
+                // recording uploads through the two routes below.
+                .route(
+                    "/sessions/import",
+                    post(handlers::session_import::import_session),
+                )
+                // Fleet-Session-Archive FSA7 — register the continuation of a
+                // session resumed from its archived recording; the recording
+                // uploads through the two routes below.
+                .route(
+                    "/sessions/:id/continuations",
+                    post(handlers::session_continuation::register_continuation),
+                )
+                // Fleet-Session-Archive FSA7 — resume a session's archived recording
+                // on one of the caller's enrolled executors.
+                .route(
+                    "/sessions/:id/continuations/launch",
+                    post(handlers::session_continuation::launch_continuation),
+                )
+                // Fleet-Session-Archive FSA7b — resume a native session in place on
+                // the enrolled executor whose store holds it.
+                .route(
+                    "/native-sessions/resume",
+                    post(handlers::session_continuation::resume_native_session),
+                )
+                // Self-Hosted-Fleet M20 — a local daemon registers a session that
+                // runs on its machine, and serves attach and diff of such sessions
+                // over its reverse stream (Auto-Daemonization.md § Daemon as local
+                // proxy, items 5 and 6).
+                .route(
+                    "/sessions/:id/direct",
+                    put(handlers::direct_sessions::register_direct_session),
+                )
+                .route(
+                    "/daemon-channel",
+                    get(handlers::direct_sessions::daemon_channel_stream),
+                )
+                .route(
+                    "/daemon-channel/:request_id",
+                    post(handlers::direct_sessions::daemon_channel_answer),
+                )
+                // M10 — AHR upstream streaming
+                // The default 2 MiB body limit would refuse a single large frame
+                // (an imported tool output of several MiB); the route's own bound
+                // is `RECORDING_APPEND_MAX_BODY_BYTES` (Fleet-Session-Archive.md
+                // §3 "Upload format").
+                .route(
+                    "/sessions/:id/recording/append",
+                    post(handlers::recording::append_recording).layer(DefaultBodyLimit::max(
+                        ah_rest_api_contract::RECORDING_APPEND_MAX_BODY_BYTES,
+                    )),
+                )
+                .route(
+                    "/sessions/:id/recording/finalize",
+                    post(handlers::recording::finalize_recording),
+                )
+                // Session-Sharing M13 — follower recording RPCs (moment index,
+                // seek-at-moment, history range) answered from the locally-held
+                // `recording.ahr`. Executor delegation for not-locally-held
+                // recordings is M15.
+                .route(
+                    "/sessions/:id/recording/moments",
+                    get(handlers::recording_rpc::recording_moments),
+                )
+                .route(
+                    "/sessions/:id/recording/seek",
+                    post(handlers::recording_rpc::recording_seek),
+                )
+                .route(
+                    "/sessions/:id/recording/history",
+                    get(handlers::recording_rpc::recording_history),
+                )
+                // TDP-AREQ7: the terminal at a moment, from the nearest keyframe.
+                .route(
+                    "/sessions/:id/recording/keyframes",
+                    get(handlers::recording_rpc::recording_keyframes),
+                )
+                // Capability discovery
+                .route("/agents", get(handlers::capabilities::list_agents))
+                .route("/runtimes", get(handlers::capabilities::list_runtimes))
+                .route("/executors", get(handlers::capabilities::list_executors))
+                // Fleet availability (M12.3)
+                .route(
+                    "/executors/fleet-availability",
+                    get(handlers::executors::get_fleet_availability),
+                )
+                .route(
+                    "/executors/fleet-availability/check",
+                    post(handlers::executors::check_fleet_availability),
+                )
+                // Executor summary (M12: Dashboard Badge API)
+                .route(
+                    "/executors/summary",
+                    get(handlers::executors::get_executor_summary),
+                )
+                // Self-Hosted-Fleet M14: the daemon's connected servers and their
+                // executors, for launching on the fleet from the local WebUI.
+                .route(
+                    "/fleet/servers",
+                    get(handlers::fleet_servers::list_fleet_servers),
+                )
+                .route(
+                    "/fleet/servers/:name/executors",
+                    get(handlers::fleet_servers::list_fleet_server_executors),
+                )
+                // Cloud-VM enrollment (M13).  Token-or-IID → SVID and the
+                // second-stage bootstrap-payload pickup.  See
+                // `handlers::executor_enrollment` and `crate::enrollment`.
+                .route(
+                    "/executors/bootstrap-token",
+                    post(handlers::executor_enrollment::mint_bootstrap_token),
+                )
+                // Fleet Connect M1 — the caller's OWN machine.  Same capability
+                // shape as the operator mint above, but gated on
+                // `executor.self_enroll` rather than `ManageExecutors`, keyed by
+                // `(tenant, device_id)`, and owner-scoped.  See
+                // `specs/Public/Executor-Enrollment.md §2.4` and API.md
+                // §Executor Fleet.
+                .route(
+                    "/executors/self-enroll",
+                    post(handlers::executor_enrollment::self_enroll),
+                )
+                // Fleet Connect M1 — widen an owner-scoped enrollment to a team
+                // the caller is a live member of (`ah login share --team <id>`).
+                .route(
+                    "/executors/:id/share",
+                    post(handlers::executor_enrollment::share_executor),
+                )
+                .route(
+                    "/executors/:id/revoke",
+                    post(handlers::executor_enrollment::revoke_executor),
+                )
+                .route(
+                    "/executors/enroll",
+                    post(handlers::executor_enrollment::enroll),
+                )
+                .route(
+                    "/executors/bootstrap-pickup/:vm_id",
+                    post(handlers::executor_enrollment::bootstrap_pickup),
+                )
+                // Executor-Enrollment M15 — heartbeat ingest. The body of
+                // this request is intentionally small (just `vm_id?`); the
+                // executor's identity is bound by the bearer token / SVID at
+                // the auth layer, not by the body.
+                .route(
+                    "/executors/:id/heartbeat",
+                    post(handlers::executor_enrollment::heartbeat),
+                )
+                // LR3: co-located VM-session launch endpoint. Mints the
+                // bootstrap JWT, calls into the pluggable VmSessionLauncher
+                // to stage the share and boot the VM, then awaits the in-
+                // VM daemon's enrollment via the live presence registry.
+                // See `milestones/Legacy-Retirement-Integration.plan.org
+                // §LR3`.
+                .route("/vm-sessions/launch", post(handlers::vm_sessions::launch))
+                // AH2: direct (no-agent) sandbox jobs. See
+                // `specs/REST-Service/Direct-Sandbox-Launch.md`.
+                .route(
+                    "/sandbox/capabilities",
+                    get(handlers::sandbox_jobs::capabilities),
+                )
+                .route(
+                    "/sandbox-jobs",
+                    post(handlers::sandbox_jobs::create).get(handlers::sandbox_jobs::list),
+                )
+                .route(
+                    "/sandbox-jobs/cleanup",
+                    post(handlers::sandbox_jobs::cleanup),
+                )
+                .route(
+                    "/sandbox-jobs/:job",
+                    get(handlers::sandbox_jobs::get).delete(handlers::sandbox_jobs::destroy),
+                )
+                .route("/sandbox-jobs/:job/logs", get(handlers::sandbox_jobs::logs))
+                // Capability-aware placement dry-run (M8.f).  Runs the
+                // ExecutorPlacementMatcher against the current
+                // `executor_features` table without launching a session.
+                .route(
+                    "/executor-features/placement-dryrun",
+                    post(handlers::executor_features::placement_dryrun),
+                )
+                // AMPA v1.1 E.2: per-install placement-info.  Resolves
+                // the bound adapter manifest's required_executor_features
+                // and answers "can this install actually be placed?".
+                .route(
+                    "/chat-installs/:install_id/placement-info",
+                    get(handlers::chat_install_placement::get_install_placement_info),
+                )
+                // Capability inventory endpoints (M8.g).  Each reads in the
+                // caller's signed org transaction; see the
+                // `handlers::executor_features` module docs for the tenant
+                // scoping and the reannounce dispatch gap.
+                //
+                // Note: `GET /executors` (with optional `?features=`)
+                // is served by `capabilities::list_executors` above,
+                // which delegates to `executor_features::list_executors_by_features`
+                // when the `features` query param is present.
+                .route(
+                    "/executors/:id",
+                    get(handlers::executor_features::get_executor_detail),
+                )
+                .route(
+                    "/executors/:id/features",
+                    get(handlers::executor_features::get_executor_features),
+                )
+                .route(
+                    "/executors/:id/features/reannounce",
+                    post(handlers::executor_features::trigger_features_reannounce),
+                )
+                .route(
+                    "/executor-features/catalog",
+                    get(handlers::executor_features::get_catalog),
+                )
+                .route(
+                    "/executor-features/by-name/:name",
+                    get(handlers::executor_features::list_executors_by_feature_name),
+                )
+                // Projects and repositories
+                .route("/projects", get(handlers::projects::list_projects))
+                .route("/repos", get(handlers::projects::list_repositories))
+                .route(
+                    "/repositories/:id/branches",
+                    get(handlers::repositories::get_repository_branches),
+                )
+                .route(
+                    "/repositories/:id/files",
+                    get(handlers::repositories::get_repository_files),
+                )
+                .route(
+                    "/repositories/:id/autocomplete",
+                    get(handlers::repositories::autocomplete),
+                )
+                // The composers' completion and prompt history (API.md § Composer
+                // Autocomplete, § Prompt History).
+                .route(
+                    "/autocomplete",
+                    get(handlers::composer::composer_autocomplete),
+                )
+                .route("/prompt-history", get(handlers::composer::prompt_history))
+                // Workspaces
+                .route(
+                    "/workspaces",
+                    get(handlers::workspaces::list_workspaces)
+                        .post(handlers::workspaces::create_workspace),
+                )
+                .route(
+                    "/workspaces/prepare",
+                    post(handlers::workspaces::prepare_workspace),
+                )
+                .route(
+                    "/workspaces/cleanup",
+                    post(handlers::workspaces::cleanup_workspace),
+                )
+                .route(
+                    "/workspaces/:id",
+                    get(handlers::workspaces::get_workspace)
+                        .delete(handlers::workspaces::delete_workspace),
+                )
+                .route(
+                    "/workspaces/:id/configuration",
+                    get(handlers::workspaces::get_workspace_configuration),
+                )
+                // Named starting-point definitions (NSP1): team-scoped reads
+                .merge(named_starting_point_routes())
+                .route(
+                    "/workspaces/:id/org-chart",
+                    get(handlers::workspaces::get_workspace_org_chart),
+                )
+                .route(
+                    "/workspaces/:id/template",
+                    post(handlers::workspaces::apply_workspace_template),
+                )
+                .route(
+                    "/workspaces/:id/enrollment",
+                    put(handlers::workspaces::enroll_workspace)
+                        .delete(handlers::workspaces::unenroll_workspace),
+                )
+                // Execution profiles (WA4): pure preview, publication, revisions
+                .route(
+                    "/execution-profiles/preview",
+                    post(handlers::execution_profiles::preview_execution_profile),
+                )
+                .route(
+                    "/execution-profiles/:name/publish",
+                    post(handlers::execution_profiles::publish_execution_profile),
+                )
+                .route(
+                    "/execution-profile-revisions/:revision",
+                    get(handlers::execution_profiles::get_execution_profile_revision),
+                )
+                // Admission (WA5): the execution contract a task or session was
+                // admitted and launches under
+                .route(
+                    "/tasks/:id/execution-contract",
+                    get(handlers::execution_profiles::get_task_execution_contract),
+                )
+                .route(
+                    "/sessions/:id/execution-contract",
+                    get(handlers::execution_profiles::get_session_execution_contract),
+                )
+                // Binding budgets and conversation dispatch (WA5)
+                .route(
+                    "/binding-budgets/:binding",
+                    get(handlers::bindings::get_binding_budget)
+                        .put(handlers::bindings::put_binding_budget)
+                        .delete(handlers::bindings::delete_binding_budget),
+                )
+                .route(
+                    "/conversation-dispatches",
+                    get(handlers::bindings::list_conversation_dispatches),
+                )
+                .route(
+                    "/conversation-dispatches/:id/approve",
+                    post(handlers::bindings::approve_conversation_dispatch),
+                )
+                .route(
+                    "/conversation-dispatches/:id/reject",
+                    post(handlers::bindings::reject_conversation_dispatch),
+                )
+                // Drafts
+                .route("/drafts", get(handlers::drafts::list_drafts))
+                .route("/drafts", post(handlers::drafts::create_draft))
+                .route("/drafts/:id", get(handlers::drafts::get_draft))
+                .route("/drafts/:id", put(handlers::drafts::update_draft))
+                .route("/drafts/:id", delete(handlers::drafts::delete_draft))
+                // Delegated Agent Layer (Phase F.2): workspace-templates
+                // sub-resource must be registered BEFORE the
+                // /delegated-agents/:id catch-all so axum's matcher picks
+                // the literal prefix when the URL has the
+                // /workspace-templates suffix.
+                .route(
+                    "/delegated-agents/workspace-templates",
+                    post(handlers::delegated_agents::create_workspace_template),
+                )
+                .route(
+                    "/delegated-agents/workspace-templates",
+                    get(handlers::delegated_agents::list_workspace_templates),
+                )
+                .route(
+                    "/delegated-agents/workspace-templates/:id",
+                    get(handlers::delegated_agents::get_workspace_template),
+                )
+                .route(
+                    "/delegated-agents/workspace-templates/:id",
+                    axum::routing::patch(handlers::delegated_agents::update_workspace_template),
+                )
+                .route(
+                    "/delegated-agents/workspace-templates/:id",
+                    delete(handlers::delegated_agents::delete_workspace_template),
+                )
+                // Delegated agents themselves.
+                .route(
+                    "/delegated-agents",
+                    post(handlers::delegated_agents::create_delegated_agent),
+                )
+                .route(
+                    "/delegated-agents",
+                    get(handlers::delegated_agents::list_delegated_agents),
+                )
+                // Phase F.4 sessions + audit log sub-resources.  These
+                // must be registered BEFORE the `/delegated-agents/:id`
+                // CRUD verbs so axum's matcher picks the longer literal
+                // suffix when the URL has `/sessions` or `/audit-log`.
+                .route(
+                    "/delegated-agents/:agent_id/sessions",
+                    get(handlers::delegated_agent_sessions::list_sessions),
+                )
+                .route(
+                    "/delegated-agents/:agent_id/sessions/:session_id",
+                    get(handlers::delegated_agent_sessions::get_session),
+                )
+                .route(
+                    "/delegated-agents/:agent_id/sessions/:session_id/terminate",
+                    post(handlers::delegated_agent_sessions::terminate_session),
+                )
+                .route(
+                    "/delegated-agents/:agent_id/sessions/:session_id/audit-log",
+                    get(handlers::delegated_agent_sessions::list_session_audit_log),
+                )
+                .route(
+                    "/delegated-agents/:agent_id/audit-log",
+                    get(handlers::delegated_agent_sessions::list_agent_audit_log),
+                )
+                // Phase F.9 pending-draft approval workflow.  These must
+                // be registered BEFORE the `/delegated-agents/:id` CRUD
+                // verbs so axum's matcher picks the longer literal
+                // suffix when the URL has `/drafts`.
+                .route(
+                    "/delegated-agents/:agent_id/drafts",
+                    get(handlers::delegated_agent_drafts::list_drafts),
+                )
+                .route(
+                    "/delegated-agents/:agent_id/drafts/:draft_id",
+                    get(handlers::delegated_agent_drafts::get_draft),
+                )
+                .route(
+                    "/delegated-agents/:agent_id/drafts/:draft_id/approve",
+                    post(handlers::delegated_agent_drafts::approve_draft),
+                )
+                .route(
+                    "/delegated-agents/:agent_id/drafts/:draft_id/reject",
+                    post(handlers::delegated_agent_drafts::reject_draft),
+                )
+                .route(
+                    "/delegated-agents/:agent_id/drafts/:draft_id/edit-then-send",
+                    post(handlers::delegated_agent_drafts::edit_then_send_draft),
+                )
+                // Phase S.4 follow-on: synthetic inbound endpoint.  The
+                // scheduled-tasks Runner targets this when
+                // `ScheduledTaskSpec::DelegatedAgentInbound` fires.  Must
+                // be registered BEFORE `/delegated-agents/:id` so axum's
+                // matcher picks the longer literal suffix.
+                .route(
+                    "/delegated-agents/:agent_id/inbound",
+                    post(handlers::delegated_agent_inbound::synthesize_inbound),
+                )
+                // Phase F.13 rate-quota + cost-budget sub-resources.
+                // Registered BEFORE the `/delegated-agents/:id` CRUD
+                // verbs so axum's matcher picks the longer literal suffix.
+                .route(
+                    "/delegated-agents/:id/rate-quotas",
+                    axum::routing::put(handlers::delegated_agent_quotas::update_rate_quotas),
+                )
+                .route(
+                    "/delegated-agents/:id/cost-budget",
+                    axum::routing::put(handlers::delegated_agent_quotas::update_cost_budget),
+                )
+                .route(
+                    "/delegated-agents/:id/quota-status",
+                    get(handlers::delegated_agent_quotas::quota_status),
+                )
+                .route(
+                    "/delegated-agents/:id/cost-status",
+                    get(handlers::delegated_agent_quotas::cost_status),
+                )
+                .route(
+                    "/delegated-agents/:id/health",
+                    get(handlers::delegated_agent_quotas::health),
+                )
+                .route(
+                    "/delegated-agents/:id",
+                    get(handlers::delegated_agents::get_delegated_agent),
+                )
+                .route(
+                    "/delegated-agents/:id",
+                    axum::routing::patch(handlers::delegated_agents::update_delegated_agent),
+                )
+                .route(
+                    "/delegated-agents/:id",
+                    delete(handlers::delegated_agents::delete_delegated_agent),
+                )
+                // Phase S.2: Scheduled Tasks CRUD.
+                // Phase S.3: Schedule parser endpoints (validate-schedule
+                // and next-fires).  The /validate-schedule literal must
+                // be registered before /:id so axum's matcher routes the
+                // longer literal correctly.
+                //
+                // Lifecycle controls (`pause` / `resume` / `trigger`),
+                // and runs sub-resource land in later milestones (S.5 /
+                // S.6).
+                .route(
+                    "/scheduled-tasks/validate-schedule",
+                    post(handlers::scheduled_tasks::validate_schedule),
+                )
+                .route(
+                    "/scheduled-tasks/:id/next-fires",
+                    get(handlers::scheduled_tasks::next_fires),
+                )
+                // S.5: read-only run-history endpoints.  Register before
+                // /:id so axum's matcher routes the longer literal first.
+                .route(
+                    "/scheduled-tasks/:id/runs",
+                    get(handlers::scheduled_tasks::list_scheduled_task_runs),
+                )
+                .route(
+                    "/scheduled-tasks/:id/runs/:run_id",
+                    get(handlers::scheduled_tasks::get_scheduled_task_run),
+                )
+                // S.6: lifecycle controls (pause / resume / trigger) +
+                // run cancel.  Register the longer literals BEFORE
+                // `/scheduled-tasks/:id` so axum's matcher routes them
+                // correctly.
+                .route(
+                    "/scheduled-tasks/:id/pause",
+                    post(handlers::scheduled_tasks::pause_scheduled_task),
+                )
+                .route(
+                    "/scheduled-tasks/:id/resume",
+                    post(handlers::scheduled_tasks::resume_scheduled_task),
+                )
+                .route(
+                    "/scheduled-tasks/:id/trigger",
+                    post(handlers::scheduled_tasks::trigger_scheduled_task),
+                )
+                .route(
+                    "/scheduled-tasks/:id/runs/:run_id/cancel",
+                    post(handlers::scheduled_tasks::cancel_scheduled_task_run),
+                )
+                .route(
+                    "/scheduled-tasks",
+                    post(handlers::scheduled_tasks::create_scheduled_task),
+                )
+                .route(
+                    "/scheduled-tasks",
+                    get(handlers::scheduled_tasks::list_scheduled_tasks),
+                )
+                .route(
+                    "/scheduled-tasks/:id",
+                    get(handlers::scheduled_tasks::get_scheduled_task),
+                )
+                .route(
+                    "/scheduled-tasks/:id",
+                    axum::routing::patch(handlers::scheduled_tasks::patch_scheduled_task),
+                )
+                .route(
+                    "/scheduled-tasks/:id",
+                    delete(handlers::scheduled_tasks::delete_scheduled_task),
+                )
+                // Semantic search (workspace-local documentation index)
+                .route("/semantic-search", post(handlers::semantic_search::search))
+                .route(
+                    "/semantic-search/status",
+                    get(handlers::semantic_search::status),
+                )
+                // Unified encrypted session & chat history index
+                .route(
+                    "/chat-history/status",
+                    get(handlers::chat_history::get_status),
+                )
+                .route(
+                    "/chat-history/sessions",
+                    get(handlers::chat_history::list_or_search_sessions),
+                )
+                .route(
+                    "/chat-history/sessions/:id",
+                    get(handlers::chat_history::get_session_detail),
+                )
+                .route(
+                    "/chat-history/facets",
+                    get(handlers::chat_history::get_facets),
+                )
+                // SDS8: the history conversation model, per source
+                // (`ah history`, `ah mcp history`).
+                .route("/history/sources", get(handlers::history::get_sources))
+                // SDS9: run the history adapters of the configured accounts
+                // (human UIs only; `ah history sync`).
+                .route("/history/sync", post(handlers::history::post_sync))
+                .route(
+                    "/history/conversations",
+                    get(handlers::history::list_conversations),
+                )
+                .route("/history/search", get(handlers::history::search))
+                // SDS17: the screen-activity archive search (entries, not
+                // conversations; `ah history search --source screen-activity`).
+                .route(
+                    "/history/screen-activity/search",
+                    get(handlers::screen_activity::search),
+                )
+                .route(
+                    "/history/conversations/:id",
+                    get(handlers::history::get_conversation),
+                )
+                .route(
+                    "/history/conversations/:id/thread",
+                    get(handlers::history::get_thread),
+                )
+                // Delta application (M46: cross-environment delta transfer)
+                .route("/delta/apply", post(handlers::delta::apply_delta_handler))
+                // Starting points (M52: session starting point management)
+                .route(
+                    "/starting-points",
+                    post(handlers::starting_points::create_starting_point),
+                )
+                .route(
+                    "/starting-points",
+                    get(handlers::starting_points::list_starting_points),
+                )
+                .route(
+                    "/starting-points/gc/status",
+                    get(handlers::starting_points::image_gc_status),
+                )
+                .route(
+                    "/starting-points/branch-maintenance/status",
+                    get(handlers::starting_points::branch_maintenance_status),
+                )
+                .route(
+                    "/starting-points/branch-maintenance/refresh",
+                    post(handlers::starting_points::trigger_branch_maintenance_refresh),
+                )
+                .route(
+                    "/starting-points/branch-maintenance/webhook",
+                    post(handlers::starting_points::trigger_branch_maintenance_webhook),
+                )
+                .route(
+                    "/starting-points/:id",
+                    get(handlers::starting_points::get_starting_point),
+                )
+                .route(
+                    "/starting-points/:id",
+                    delete(handlers::starting_points::delete_starting_point),
+                )
+                // Platform capabilities (always available — returns local mode when disabled)
+                .route(
+                    "/platform/capabilities",
+                    get(handlers::platform::get_capabilities),
+                )
+                // Manager Agent communication channels
+                .route(
+                    "/manager/status",
+                    get(handlers::manager_channels::get_status),
+                )
+                .route(
+                    "/manager/channels",
+                    get(handlers::manager_channels::list_channels),
+                )
+                .route(
+                    "/manager/channels",
+                    post(handlers::manager_channels::create_channel),
+                )
+                .route(
+                    "/manager/channels/:id",
+                    get(handlers::manager_channels::get_channel),
+                )
+                .route(
+                    "/manager/channels/:id",
+                    patch(handlers::manager_channels::update_channel),
+                )
+                .route(
+                    "/manager/channels/:id",
+                    delete(handlers::manager_channels::delete_channel),
+                )
+                .route(
+                    "/manager/channels/:id/test",
+                    post(handlers::manager_channels::test_channel),
+                )
+                // Chat webhook transport (M6 unified, was M4): per-network
+                // + per-bot URL with an unguessable secret.  Returns 404
+                // for any secret that is not currently assigned to a
+                // channel (see the handler's module docs for why the
+                // response shape is uniform).  The `{network}` segment
+                // validates that the secret belongs to a row of the
+                // matching channel_type.
+                .route(
+                    "/chat/:network/webhook/:secret",
+                    post(handlers::chat_webhook::handle_webhook)
+                        // WhatsApp-Channel M1: Meta's webhook-verification
+                        // handshake delivers a GET with
+                        // `hub.mode=subscribe&hub.challenge=<token>&hub.verify_token=<configured>`
+                        // and expects the bare challenge string in the
+                        // response body.  All other networks 405 on GET.
+                        .get(handlers::chat_webhook::handle_webhook_verification)
+                        // The body cap every network's delivery is read under
+                        // (axum's default, stated so it is reviewed here): the
+                        // forge merge confirmation of the telemetry badges reads
+                        // GitHub and GitLab deliveries through this route.
+                        .layer(DefaultBodyLimit::max(
+                            handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
+                        )),
+                )
+                // The per-install hook URL the server registers for a GitLab
+                // install (`{install_id}` and its routing secret); every other
+                // network 404s here. Same body cap as the one-segment route.
+                .route(
+                    "/chat/:network/webhook/:install_id/:secret",
+                    post(handlers::chat_webhook::handle_install_webhook).layer(
+                        DefaultBodyLimit::max(
+                            handlers::chat_webhook::CHAT_WEBHOOK_BODY_LIMIT_BYTES,
+                        ),
+                    ),
+                )
+                // M5: branded-bot admin endpoints — profile / commands /
+                // privacy.  Each wraps a Bot API admin call against the
+                // row's RealTelegramApiClient.  Tenant-scoped: the row
+                // must belong to the caller's tenant and have a non-
+                // platform purpose.
+                //
+                // M6 left these Telegram-specific routes unchanged —
+                // they wrap Bot API methods (`setMyName` / `setMyCommands`
+                // / `setMyDefaultAdministratorRights`) that have no
+                // cross-network analogue.
+                .route(
+                    "/channels/:id/profile",
+                    put(handlers::telegram_branded::put_channel_profile),
+                )
+                .route(
+                    "/channels/:id/commands",
+                    put(handlers::telegram_branded::put_channel_commands),
+                )
+                .route(
+                    "/channels/:id/privacy",
+                    put(handlers::telegram_branded::put_channel_privacy),
+                )
+                // Slack-Chat M2: OAuth install + Sign-in-with-Slack OIDC
+                // user-binding endpoints, plus the DM-button alternative
+                // onboarding entry point.  The `block_actions` callback
+                // that completes the DM-button flow is handled by the
+                // generic `/chat/slack/webhook/:secret` route above.
+                .route(
+                    "/chat/slack/install",
+                    get(handlers::slack_oauth::install_redirect),
+                )
+                .route(
+                    "/chat/slack/oauth-callback",
+                    get(handlers::slack_oauth::install_callback),
+                )
+                .route(
+                    "/chat/slack/user-oauth-callback",
+                    get(handlers::slack_oauth::user_oauth_callback),
+                )
+                .route(
+                    "/chat/slack/invite-dm",
+                    post(handlers::slack_oauth::invite_dm),
+                )
+                // GitHub-Channel M2: App install flow + Sign-in-with-GitHub
+                // OAuth user-binding endpoints.  Install-callback inserts a
+                // `chat_org_installs` row; user-oauth-callback inserts a
+                // `chat_user_bindings` row.
+                .route(
+                    "/chat/github/install",
+                    get(handlers::github_oauth::install_redirect),
+                )
+                .route(
+                    "/chat/github/install-callback",
+                    get(handlers::github_oauth::install_callback),
+                )
+                .route(
+                    "/chat/github/user-oauth-callback",
+                    get(handlers::github_oauth::user_oauth_callback),
+                )
+                // GitLab-Channel M2: OAuth install + GAT registration +
+                // Sign-in-with-GitLab user-binding endpoints.  Install
+                // captures per-tenant (client_id, client_secret, base_url)
+                // up-front via a POST body so the client secret never
+                // appears in URL logs; the callback exchanges the code,
+                // fetches the admin's user record, and inserts a
+                // `chat_org_installs` row.  The GAT POST validates the token
+                // against `/api/v4/user` and stores it.
+                .route(
+                    "/chat/gitlab/install",
+                    get(handlers::gitlab_oauth::install_redirect_get)
+                        .post(handlers::gitlab_oauth::install_redirect),
+                )
+                .route(
+                    "/chat/gitlab/oauth-callback",
+                    get(handlers::gitlab_oauth::install_callback),
+                )
+                .route(
+                    "/chat/gitlab/install/gat",
+                    post(handlers::gitlab_oauth::install_gat),
+                )
+                .route(
+                    "/chat/gitlab/user-oauth-callback",
+                    get(handlers::gitlab_oauth::user_oauth_callback),
+                )
+                // GitLab-Channel M3: operator-only webhook-rescue
+                // endpoint.  When GitLab permanently disabled the group
+                // webhook after 40 consecutive failures, the operator hits
+                // this to delete-then-recreate the hook with a rotated
+                // signing secret.
+                .route(
+                    "/chat/gitlab/webhook-rescue/:install_id",
+                    post(handlers::gitlab_oauth::webhook_rescue),
+                )
+                // Linear-Channel M2: OAuth install + Sign-in-with-Linear
+                // user-binding endpoints.  Install-callback inserts a
+                // `chat_org_installs` row carrying the OAuth tokens + per-
+                // install webhook secret + signing secret, then subscribes
+                // to AppUserNotification webhooks.  user-oauth-callback
+                // inserts a `chat_user_bindings` row.  Both endpoints
+                // CRITICALLY validate that `actor=app` is in the OAuth
+                // scope — Linear does not allow retro-applying this scope.
+                .route(
+                    "/chat/linear/install",
+                    get(handlers::linear_oauth::install_redirect),
+                )
+                .route(
+                    "/chat/linear/oauth-callback",
+                    get(handlers::linear_oauth::install_callback),
+                )
+                .route(
+                    "/chat/linear/user-oauth-callback",
+                    get(handlers::linear_oauth::user_oauth_callback),
+                )
+                // Slack-Chat M3: slash-command webhook endpoint.  Slack
+                // POSTs form-encoded payloads here when a user runs one
+                // of the app manifest's registered commands
+                // (`/agent-harbor`, `/ask`, `/work`, `/status`,
+                // `/connect`).  Signature-verified against the install
+                // matched by `team_id`.
+                .route(
+                    "/chat/slack/slash-commands",
+                    post(handlers::chat_webhook::handle_slack_slash_command),
+                )
+                // Email-Channel M2: per-tenant mailbox install + revoke.
+                // The install handler validates IMAP LOGIN + SMTP NOOP
+                // before inserting the `chat_org_installs` row with
+                // envelope-encrypted credentials.  The revoke handler is
+                // a thin wrapper over `chat_org_installs.revoke`; the
+                // running `MailboxPollLoop` is M3-supervisor scope.
+                .route("/chat/email/install", post(handlers::email_oauth::install))
+                .route(
+                    "/chat/email/install/:id",
+                    delete(handlers::email_oauth::revoke),
+                )
+                // IRC-Channel M2: per-server install (validates SASL via
+                // a real TCP handshake) + revoke.
+                .route("/chat/irc/install", post(handlers::irc_oauth::install))
+                .route("/chat/irc/install/:id", delete(handlers::irc_oauth::revoke))
+                // Matrix-Channel M2: per-homeserver install.  Admin POSTs
+                // the homeserver URL + bot localpart + password; AH calls
+                // `/login` to obtain the access token, envelope-encrypts
+                // it under the tenant's DEK, and persists the
+                // `chat_org_installs` row.  Revoke calls `/logout` to
+                // invalidate the access token + signals any running
+                // /sync worker to stop.
+                .route(
+                    "/chat/matrix/install",
+                    post(handlers::matrix_oauth::install),
+                )
+                .route(
+                    "/chat/matrix/install/:id",
+                    delete(handlers::matrix_oauth::revoke),
+                )
+                // Matrix-Channel M3 — appservice scaffolding.  Two
+                // endpoints: a tenant-facing install endpoint that
+                // persists the appservice token + namespace, and the
+                // homeserver-facing transactions endpoint that receives
+                // events sent by the homeserver as the appservice user.
+                // The latter is registered at the bare
+                // `/_matrix/app/v1/transactions/:txn_id` path so it lines
+                // up with the homeserver's outbound URL.
+                .route(
+                    "/chat/matrix/install/appservice",
+                    post(handlers::matrix_oauth::install_appservice),
+                )
+                // Zulip-Channel M2: per-realm install.  Admin POSTs the
+                // realm base URL + bot email + bot API key; the handler
+                // validates by calling the realm's `GET /api/v1/users/me`
+                // with HTTP Basic auth, envelope-encrypts the API key
+                // under the tenant's DEK, and persists the
+                // `chat_org_installs` row.
+                .route("/chat/zulip/install", post(handlers::zulip_oauth::install))
+                .route(
+                    "/chat/zulip/install/:id",
+                    delete(handlers::zulip_oauth::revoke),
+                )
+                // WhatsApp-Channel M2: per-tenant phone-number install.
+                // Admin POSTs the Cloud API credentials (phone_number_id,
+                // business_account_id, access_token, app_secret,
+                // verify_token); the handler validates the access token
+                // against the Cloud API's GET /<phone_number_id> edge,
+                // envelope-encrypts the secrets under the tenant's DEK,
+                // and persists the `chat_org_installs` row.
+                .route(
+                    "/chat/whatsapp/install",
+                    post(handlers::whatsapp_oauth::install),
+                )
+                // WhatsApp-Channel M3: per-install observability counters
+                // (session messages, template messages, rate-limit hits).
+                .route(
+                    "/chat/whatsapp/metrics",
+                    get(handlers::whatsapp_oauth::metrics),
+                )
+                // Email-Channel M3: relay-mode inbound webhook (SendGrid /
+                // Mailgun / Postmark).
+                .route(
+                    "/chat/email/relay-webhook/:secret",
+                    post(handlers::email_relay::relay_webhook),
+                )
+                // Inbound Email: the inbound message API and the relay webhooks
+                // ([`inbound_email_routes`]).
+                .merge(inbound_email_routes())
+                // Email-Channel M3: admin listing of quarantined messages.
+                .route(
+                    "/chat/email/quarantine",
+                    get(handlers::email_relay::list_quarantine),
+                )
+                // Network-agnostic chat deep-link onboarding (M6, renamed
+                // from M2's `/telegram/*` routes).
+                .route(
+                    "/chat/start-tokens",
+                    post(handlers::chat_onboarding::create_start_token),
+                )
+                .route(
+                    "/chat/bindings",
+                    get(handlers::chat_onboarding::list_bindings),
+                )
+                .route(
+                    "/chat/bindings/:id",
+                    get(handlers::chat_onboarding::get_binding),
+                )
+                .route(
+                    "/chat/bindings/:id",
+                    delete(handlers::chat_onboarding::delete_binding),
+                )
+                // M7 (Telegram-Chat initiative) Slice 1: group-room
+                // binding (Flow A) + listing / revocation REST surface.
+                .route(
+                    "/chat/room-tokens",
+                    post(handlers::chat_rooms::create_room_token),
+                )
+                // GitHub-Channel M2: per-workspace project (repo) binding
+                // Flow A.  Returns a JWT the WebUI hands to a workspace
+                // admin who runs `/connect <token>` on any issue in the
+                // target repo.
+                .route(
+                    "/chat/project-tokens",
+                    post(handlers::chat_projects::create_project_token),
+                )
+                .route("/chat/rooms", get(handlers::chat_rooms::list_rooms))
+                .route("/chat/rooms/:id", get(handlers::chat_rooms::get_room))
+                .route("/chat/rooms/:id", delete(handlers::chat_rooms::delete_room))
+                // M7 (Telegram-Chat initiative) Slice 3: RBAC role-mapping
+                // table.  Reads and writes are tenant-scoped via
+                // TenantContext; the policy object reads from the same
+                // store on every dispatcher call so mutations take effect
+                // on the next inbound (no bot restart required).
+                .route(
+                    "/chat/rbac/mappings",
+                    get(handlers::chat_rbac::list_mappings),
+                )
+                .route(
+                    "/chat/rbac/mappings",
+                    post(handlers::chat_rbac::create_mapping),
+                )
+                .route(
+                    "/chat/rbac/mappings/:id",
+                    delete(handlers::chat_rbac::delete_mapping),
+                )
+                // M7 (Telegram-Chat initiative) Slice 2: agent-facing
+                // tools the manager agent invokes when handling a group
+                // inbound (message search, user lookup, room-member
+                // listing, recent-history paging).
+                .route(
+                    "/chat/tools/search-messages",
+                    post(handlers::chat_tools::search_messages),
+                )
+                .route("/chat/tools/get-user", post(handlers::chat_tools::get_user))
+                .route(
+                    "/chat/tools/list-room-members",
+                    post(handlers::chat_tools::list_room_members),
+                )
+                .route(
+                    "/chat/tools/recent-history",
+                    post(handlers::chat_tools::recent_history),
+                )
+                // Channel message history (chat dispatcher backing)
+                .route("/messages", get(handlers::messages::list_messages))
+                .route(
+                    "/manager/notifications",
+                    post(handlers::sdk::send_notification),
+                )
+                // User preferences
+                .route("/user/preferences", get(handlers::user::get_preferences))
+                .route("/user/preferences", put(handlers::user::update_preferences))
+                // Public Telemetry Badges M4: the JSON badge (public) and the
+                // settings endpoints (`telemetry_badge_routes`).
+                .merge(telemetry_badge_routes())
+                // Tray-icon metrics SSE feed (M8)
+                .route("/metrics/tokens", get(handlers::metrics::tokens_stream))
+        });
 
         // Blind vault-object relay (Credential-Automation M21): the open
         // server is the target of `ah credentials sync`. Opaque ciphertext
