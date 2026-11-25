@@ -54,12 +54,49 @@ const DELIVERY_EVENT_INDEX_FIELD: &str = "_ah_delivery_event_index";
 /// a reopen for a session idle long enough to be evicted.
 pub const MAX_CACHED_WRITERS: usize = 64;
 
+/// The most writers a hub keeps open: a quarter of its open-file soft limit,
+/// between [`MAX_CACHED_WRITERS`] and this. A hub serves about a hundred
+/// active sessions at once (HHP-M5, audit row I5), and a cap below that makes
+/// it close and reopen writers in turn on every append.
+pub const MAX_HUB_CACHED_WRITERS: usize = 1024;
+
+/// The writer cap for a process whose open-file soft limit is `nofile_soft`
+/// (`getrlimit(RLIMIT_NOFILE)`): a quarter of it, leaving the rest for SQLite
+/// connections and sockets, clamped to
+/// [`MAX_CACHED_WRITERS`]..=[`MAX_HUB_CACHED_WRITERS`].
+pub fn writer_cap_for_nofile(nofile_soft: u64) -> usize {
+    usize::try_from(nofile_soft / 4)
+        .unwrap_or(usize::MAX)
+        .clamp(MAX_CACHED_WRITERS, MAX_HUB_CACHED_WRITERS)
+}
+
+/// [`writer_cap_for_nofile`] for this process' current soft limit, or
+/// [`MAX_CACHED_WRITERS`] when it cannot be read.
+pub fn writer_cap_for_this_process() -> usize {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes the limit into the valid, aligned
+        // `rlimit` it is given and reads nothing else.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+            // `rlim_t` is `u64` on every Unix this builds for.
+            return writer_cap_for_nofile(limit.rlim_cur);
+        }
+    }
+    MAX_CACHED_WRITERS
+}
+
 /// Manages per-session AHR event writers.
 ///
 /// Thread-safe: uses interior mutability so it can be shared across
 /// async tasks without holding the session store's write lock.
 pub struct AhrEventWriterRegistry {
     writers: Mutex<WriterCache>,
+    /// The most writers kept open ([`Self::with_max_cached_writers`]).
+    max_cached_writers: usize,
     recordings_dir: PathBuf,
     policy: EventStoragePolicy,
     /// The recording summary maintainer, told the session whenever its
@@ -122,7 +159,8 @@ struct CachedWriter {
     last_used: u64,
 }
 
-/// The open writers, bounded by [`MAX_CACHED_WRITERS`] in least-recently-used
+/// The open writers, bounded by the registry's cap
+/// ([`AhrEventWriterRegistry::max_cached_writers`]) in least-recently-used
 /// order.
 #[derive(Default)]
 struct WriterCache {
@@ -283,6 +321,7 @@ impl AhrEventWriterRegistry {
     pub fn new(recordings_dir: PathBuf, policy: EventStoragePolicy) -> Self {
         Self {
             writers: Mutex::new(WriterCache::default()),
+            max_cached_writers: MAX_CACHED_WRITERS,
             recordings_dir,
             policy,
             recording_summaries: OnceLock::new(),
@@ -290,6 +329,18 @@ impl AhrEventWriterRegistry {
             #[cfg(feature = "test-support")]
             hooks: Mutex::new(test_hooks::Hooks::default()),
         }
+    }
+
+    /// Keep at most `cap` writers open (at least one) instead of
+    /// [`MAX_CACHED_WRITERS`]: the hub's is [`writer_cap_for_this_process`].
+    pub fn with_max_cached_writers(mut self, cap: usize) -> Self {
+        self.max_cached_writers = cap.max(1);
+        self
+    }
+
+    /// The most writers this registry keeps open.
+    pub fn max_cached_writers(&self) -> usize {
+        self.max_cached_writers
     }
 
     /// Install the recording summary maintainer, told of every change to a
@@ -345,7 +396,10 @@ impl AhrEventWriterRegistry {
         }
 
         let events_path = self.recordings_dir.join(session_id).join("events.ahr");
-        {
+        // A writer taken out of the cache is closed (flushed and synced)
+        // after the registry mutex is released: no other session's append
+        // waits for this file's I/O (HHP-M5, audit row I5).
+        let stale = {
             let mut writers = self.lock_writers()?;
             let now = writers.tick();
             if let Some(cached) = writers.map.get_mut(session_id) {
@@ -365,8 +419,13 @@ impl AhrEventWriterRegistry {
                 );
                 // Dropping the stale writer flushes its buffered records into
                 // the file it opened, never into the current one.
-                writers.map.remove(session_id);
+                writers.map.remove(session_id)
+            } else {
+                None
             }
+        };
+        if let Some(stale) = stale {
+            self.close_cached_writer(session_id, stale);
         }
 
         debug!(
@@ -381,7 +440,9 @@ impl AhrEventWriterRegistry {
         // independent in the AHR format, so appending is safe.
         #[cfg(feature = "test-support")]
         self.pause_before_open(session_id);
-        let config = WriterConfig::default();
+        // The tail hint makes the next reopen of this recording decode its
+        // last block instead of all of it (HHP-M5, audit row I6).
+        let config = WriterConfig::default().with_tail_hint(true);
         let writer = AhrWriter::open_append(&events_path, config).with_context(|| {
             format!(
                 "Failed to open events AHR writer at {}",
@@ -398,23 +459,31 @@ impl AhrEventWriterRegistry {
         })?;
         let writer = Arc::new(Mutex::new(writer));
 
-        let mut writers = self.lock_writers()?;
-        let now = writers.tick();
-        // Make room before caching, so the cache never holds more than the
-        // cap (Auto-Daemonization.md § "Event writer lifetime").
-        self.evict_least_recently_used(&mut writers);
-        let previous = writers.map.insert(
-            session_id.to_string(),
-            CachedWriter {
-                writer: Arc::clone(&writer),
-                file,
-                last_used: now,
-            },
-        );
+        let (evicted, previous) = {
+            let mut writers = self.lock_writers()?;
+            let now = writers.tick();
+            // Make room before caching, so the cache never holds more than the
+            // cap (Auto-Daemonization.md § "Event writer lifetime").
+            let evicted = self.evict_least_recently_used(&mut writers);
+            let previous = writers.map.insert(
+                session_id.to_string(),
+                CachedWriter {
+                    writer: Arc::clone(&writer),
+                    file,
+                    last_used: now,
+                },
+            );
+            (evicted, previous)
+        };
+        // Closed after the registry mutex is released, each under its own
+        // session's events lock (held by the eviction until it is closed).
+        for eviction in evicted {
+            eviction.close(self);
+        }
         if let Some(previous) = previous {
             // Only a caller that did not hold the events lock could have
             // cached one meanwhile; flush it rather than lose its records.
-            close_cached_writer(session_id, previous);
+            self.close_cached_writer(session_id, previous);
         }
         Ok(writer)
     }
@@ -513,8 +582,30 @@ impl AhrEventWriterRegistry {
     /// session costs a `stat`, not a rescan, per event. The flush is part of
     /// success: the next allocation reads the file.
     pub fn append_event(&self, session_id: &str, event: &SessionEvent) -> Result<Option<u32>> {
+        Ok(self
+            .append_events(session_id, std::slice::from_ref(event))?
+            .map(|indexes| indexes.start))
+    }
+
+    /// [`Self::append_event`] for a batch: the events get consecutive
+    /// indexes, returned as a range, and are written as one AHR block under
+    /// one acquisition of the session's events lock, with one index
+    /// allocation and one flush for the batch (HHP-M5, audit rows I7 and I9:
+    /// the topic persists its published events in batches). `None` when the
+    /// policy writes no AHR; an empty batch writes nothing. Blocking: call it
+    /// on the blocking pool. On an error nothing of the batch is reported
+    /// written; a block that reached the file is complete, and the next
+    /// allocation reads past it.
+    pub fn append_events(
+        &self,
+        session_id: &str,
+        events: &[SessionEvent],
+    ) -> Result<Option<std::ops::Range<u32>>> {
         if !self.policy.writes_to_ahr() {
             return Ok(None);
+        }
+        if events.is_empty() {
+            return Ok(Some(0..0));
         }
 
         let _file_lock = self.lock_session_events(session_id)?;
@@ -527,21 +618,24 @@ impl AhrEventWriterRegistry {
         writer_guard
             .flush_current_block()
             .with_context(|| format!("flushing AHR before allocating an index for {session_id}"))?;
-        let event_idx = self.next_event_index_locked(session_id)?;
-        writer_guard
-            .append_record(session_event_to_record(event, event_idx, session_id))
-            .with_context(|| {
-                format!("appending event {event_idx} to AHR for session {session_id}")
-            })?;
+        let first = self.next_event_index_locked(session_id)?;
+        let next = u32::try_from(events.len())
+            .ok()
+            .and_then(|count| first.checked_add(count))
+            .ok_or_else(|| anyhow::anyhow!("AHR event index space exhausted for {session_id}"))?;
+        for (event_idx, event) in (first..next).zip(events) {
+            writer_guard
+                .append_record(session_event_to_record(event, event_idx, session_id))
+                .with_context(|| {
+                    format!("appending event {event_idx} to AHR for session {session_id}")
+                })?;
+        }
         writer_guard
             .flush_current_block()
-            .with_context(|| format!("flushing event {event_idx} for session {session_id}"))?;
+            .with_context(|| format!("flushing events {first}..{next} for session {session_id}"))?;
         drop(writer_guard);
 
-        // The lock is still held, so the file ends with this record.
-        let next = event_idx
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("AHR event index space exhausted for {session_id}"))?;
+        // The lock is still held, so the file ends with this batch.
         let events_path = events_ahr_path(&self.recordings_dir, session_id);
         let cursor = std::fs::metadata(&events_path).and_then(|metadata| {
             Ok(IndexCursor {
@@ -564,8 +658,8 @@ impl AhrEventWriterRegistry {
             }
         }
 
-        trace!(session_id = %session_id, event_idx, "Appended event to AHR");
-        Ok(Some(event_idx))
+        trace!(session_id = %session_id, first, next, "Appended events to AHR");
+        Ok(Some(first..next))
     }
 
     /// The next free index of a session's `events.ahr` (0 for an empty or
@@ -931,27 +1025,72 @@ impl AhrEventWriterRegistry {
             Ok(lock) => lock,
             Err(error) => return (0, Some(error)),
         };
-        let mut written = 0;
-        for record in records {
-            if let Err(error) = self.write_raw_record_locked(session_id, record) {
-                return (written, Some(error));
-            }
-            written += 1;
-        }
-        (written, None)
+        self.write_raw_records_locked(session_id, records)
     }
 
     /// [`Self::write_raw_record`] for a caller that holds the events lock.
     fn write_raw_record_locked(&self, session_id: &str, record: Record) -> Result<()> {
-        let writer = self.get_or_create_writer(session_id)?;
-        let mut writer_guard = writer.lock().map_err(|e| {
-            anyhow::anyhow!("AHR writer lock poisoned for session {}: {}", session_id, e)
-        })?;
-        writer_guard
-            .append_record(record)
-            .with_context(|| format!("appending raw record for session {}", session_id))?;
-        writer_guard.flush_current_block().ok();
-        Ok(())
+        match self.write_raw_records_locked(session_id, vec![record]) {
+            (_, Some(error)) => Err(error),
+            (_, None) => Ok(()),
+        }
+    }
+
+    /// Write `records` as one batch for a caller that holds the events lock:
+    /// one writer lookup and one flush, so the batch becomes one AHR block
+    /// (more only when it exceeds the writer's block size), instead of a
+    /// registry lookup, a Brotli encoder and a `write(2)` per record (HHP-M5,
+    /// audit row I7). Returns how many records reached the file and, if a
+    /// step failed, why: a record counts once the block holding it was
+    /// written, so a failed flush never reports records the file lacks.
+    fn write_raw_records_locked(
+        &self,
+        session_id: &str,
+        records: Vec<Record>,
+    ) -> (usize, Option<anyhow::Error>) {
+        if records.is_empty() {
+            return (0, None);
+        }
+        let writer = match self.get_or_create_writer(session_id) {
+            Ok(writer) => writer,
+            Err(error) => return (0, Some(error)),
+        };
+        let mut writer_guard = match writer.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return (
+                    0,
+                    Some(anyhow::anyhow!(
+                        "AHR writer lock poisoned for session {session_id}: {error}"
+                    )),
+                );
+            }
+        };
+        // Every holder of the events lock leaves the writer flushed, so the
+        // count below starts from an empty buffer; flush defensively anyway.
+        if let Err(error) = writer_guard.flush_current_block() {
+            return (
+                0,
+                Some(error.context(format!("flushing AHR writer of {session_id}"))),
+            );
+        }
+        let base = writer_guard.records_flushed();
+        let mut failure = None;
+        for record in records {
+            if let Err(error) = writer_guard.append_record(record) {
+                failure =
+                    Some(error.context(format!("appending raw record for session {session_id}")));
+                break;
+            }
+        }
+        if failure.is_none() {
+            if let Err(error) = writer_guard.flush_current_block() {
+                failure =
+                    Some(error.context(format!("flushing raw records of session {session_id}")));
+            }
+        }
+        let written = usize::try_from(writer_guard.records_flushed() - base).unwrap_or(usize::MAX);
+        (written, failure)
     }
 
     /// Flush the writer's buffer for a session without removing it.
@@ -1111,7 +1250,7 @@ impl AhrEventWriterRegistry {
             }
         };
         if let Some(cached) = removed {
-            close_cached_writer(session_id, cached);
+            self.close_cached_writer(session_id, cached);
             debug!(session_id = %session_id, "Finalized AHR events writer");
         }
         // Bounds the cursors by the live sessions; a later append reads the
@@ -1120,7 +1259,7 @@ impl AhrEventWriterRegistry {
     }
 
     /// Evict least-recently-used writers until the cache has room for one
-    /// more under [`MAX_CACHED_WRITERS`].
+    /// more under the cap ([`Self::max_cached_writers`]).
     ///
     /// The caller holds the registry mutex and the events lock of the session
     /// whose writer it is about to cache, never of the ones evicted here. A writer is
@@ -1132,9 +1271,14 @@ impl AhrEventWriterRegistry {
     /// it here, with the registry mutex held, could deadlock. When every
     /// older writer is busy the cache briefly exceeds the cap, and the next
     /// open evicts again.
-    fn evict_least_recently_used(&self, writers: &mut WriterCache) {
-        if writers.map.len() < MAX_CACHED_WRITERS {
-            return;
+    ///
+    /// The evicted writers are returned, each with its session's events lock,
+    /// for the caller to close once it has released the registry mutex.
+    #[must_use = "evicted writers are closed by the caller, after the registry mutex"]
+    fn evict_least_recently_used(&self, writers: &mut WriterCache) -> Vec<Eviction> {
+        let mut evicted = Vec::new();
+        if writers.map.len() < self.max_cached_writers {
+            return evicted;
         }
         let mut candidates: Vec<(u64, String)> = writers
             .map
@@ -1143,8 +1287,8 @@ impl AhrEventWriterRegistry {
             .collect();
         candidates.sort_unstable();
         for (_, session_id) in candidates {
-            if writers.map.len() < MAX_CACHED_WRITERS {
-                return;
+            if writers.map.len() < self.max_cached_writers {
+                return evicted;
             }
             let lock_path = self.recordings_dir.join(&session_id).join("events.ahr.lock");
             let lock = match OpenOptions::new().read(true).write(true).open(&lock_path) {
@@ -1168,21 +1312,63 @@ impl AhrEventWriterRegistry {
                 }
             }
             if let Some(cached) = writers.map.remove(&session_id) {
-                close_cached_writer(&session_id, cached);
-                debug!(session_id = %session_id, "Evicted idle AHR events writer");
+                debug!(session_id = %session_id, "Evicting idle AHR events writer");
+                evicted.push(Eviction {
+                    session_id,
+                    cached,
+                    _lock: lock,
+                });
             }
-            // Closing the lock's descriptor releases it, after the writer is
-            // closed.
-            drop(lock);
         }
-        if writers.map.len() < MAX_CACHED_WRITERS {
-            return;
+        if writers.map.len() >= self.max_cached_writers {
+            debug!(
+                cached = writers.map.len(),
+                cap = self.max_cached_writers,
+                "Every AHR events writer older than the new one is busy; the cache is over its cap"
+            );
         }
-        debug!(
-            cached = writers.map.len(),
-            cap = MAX_CACHED_WRITERS,
-            "Every AHR events writer older than the new one is busy; the cache is over its cap"
-        );
+        evicted
+    }
+}
+
+/// A writer evicted from the cache, with its session's events lock, to be
+/// closed by [`Eviction::close`] after the registry mutex is released.
+struct Eviction {
+    session_id: String,
+    cached: CachedWriter,
+    /// The session's `events.ahr.lock`, held until the writer is closed, so
+    /// nothing appends to the file or reopens it meanwhile; `None` when the
+    /// session's directory is gone.
+    _lock: Option<File>,
+}
+
+impl Eviction {
+    /// Flush and close the writer, then release the session's events lock
+    /// (closing the lock's descriptor releases it, after the writer is closed).
+    fn close(self, registry: &AhrEventWriterRegistry) {
+        let Self {
+            session_id,
+            cached,
+            _lock,
+        } = self;
+        registry.close_cached_writer(&session_id, cached);
+        drop(_lock);
+    }
+}
+
+impl AhrEventWriterRegistry {
+    /// Flush a writer removed from the cache and close it, for a caller that
+    /// holds its session's events lock and not the registry mutex.
+    ///
+    /// The explicit flush reports a failure; dropping the writer then closes
+    /// its descriptor (its `Drop` retries a failed flush, syncs the file and
+    /// writes its tail hint). Only the cache held the writer outside a write,
+    /// and every write holds the events lock the caller holds, so this is the
+    /// last reference.
+    fn close_cached_writer(&self, session_id: &str, cached: CachedWriter) {
+        #[cfg(feature = "test-support")]
+        self.pause_before_close(session_id);
+        close_cached_writer(session_id, cached);
     }
 }
 
@@ -1221,6 +1407,13 @@ impl SessionEventsGuard {
         self.registry.write_raw_record_locked(&self.session_id, record)
     }
 
+    /// [`AhrEventWriterRegistry::write_raw_records`] under this guard: the
+    /// batch as one AHR block. Returns how many records reached the file and,
+    /// if a step failed, why.
+    pub fn write_raw_records(&self, records: Vec<Record>) -> (usize, Option<anyhow::Error>) {
+        self.registry.write_raw_records_locked(&self.session_id, records)
+    }
+
     /// Flush the session's cached writer, if any, under this guard.
     pub fn flush(&self) {
         self.registry.flush_session_locked(&self.session_id);
@@ -1253,6 +1446,7 @@ pub mod test_hooks {
         pub(super) lock_waits: Option<mpsc::UnboundedSender<String>>,
         pub(super) pauses: Vec<(String, Arc<LockPause>)>,
         pub(super) open_pauses: Vec<(String, Arc<OpenPause>)>,
+        pub(super) close_pauses: Vec<(String, Arc<OpenPause>)>,
     }
 
     /// Holds the next opening of a session's writer just before it opens
@@ -1353,6 +1547,27 @@ impl AhrEventWriterRegistry {
             hooks.open_pauses.push((session_id.to_string(), Arc::clone(&pause)));
         }
         pause
+    }
+
+    /// Hold the next closing of `session_id`'s cached writer (an eviction,
+    /// a replacement or a finalize) just before it flushes and syncs, until
+    /// the returned pause is released: the stand-in for a slow `fsync`.
+    pub fn pause_next_writer_close(&self, session_id: &str) -> Arc<test_hooks::OpenPause> {
+        let pause = Arc::new(test_hooks::OpenPause::default());
+        if let Ok(mut hooks) = self.hooks.lock() {
+            hooks.close_pauses.push((session_id.to_string(), Arc::clone(&pause)));
+        }
+        pause
+    }
+
+    fn pause_before_close(&self, session_id: &str) {
+        let pause = self.hooks.lock().ok().and_then(|mut hooks| {
+            let index = hooks.close_pauses.iter().position(|(id, _)| id == session_id)?;
+            Some(hooks.close_pauses.remove(index).1)
+        });
+        if let Some(pause) = pause {
+            pause.pause();
+        }
     }
 
     fn pause_before_open(&self, session_id: &str) {
@@ -3226,6 +3441,173 @@ mod tests {
         assert_eq!(
             log_messages(&events_ahr_path(tmp.path(), "other")),
             vec!["other first".to_string()]
+        );
+    }
+
+    /// The blocks of the AHR file at `path`, counted by their headers.
+    fn ahr_block_count(path: &Path) -> usize {
+        let bytes = std::fs::read(path).expect("read the recording");
+        let mut cursor = std::io::Cursor::new(&bytes[..]);
+        let mut blocks = 0;
+        while (cursor.position() as usize) < bytes.len() {
+            let header = ah_recorder::format::AhrBlockHeader::read_from(&mut cursor)
+                .expect("a block header");
+            cursor.set_position(cursor.position() + u64::from(header.compressed_len));
+            blocks += 1;
+        }
+        blocks
+    }
+
+    /// `append_writes_one_block_per_batch` (HHP-M5, audit row I7): an
+    /// upload's batch of 50 records becomes one AHR block, not one Brotli
+    /// block per record, and a reader decodes all 50 in order.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn append_writes_one_block_per_batch() {
+        let tmp = TempDir::new().expect("create AHR tempdir");
+        let registry =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+        let expected: Vec<String> = (0..50).map(|index| format!("record {index}")).collect();
+        let records = expected
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                session_event_to_record(
+                    &log_event(message, index as u64 + 1),
+                    index as u32,
+                    "batch",
+                )
+            })
+            .collect();
+        let (written, failure) = registry.write_raw_records("batch", records);
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(written, 50);
+        registry.finalize_session("batch");
+        let path = events_ahr_path(tmp.path(), "batch");
+        assert_eq!(ahr_block_count(&path), 1, "one block for the batch");
+        assert_eq!(log_messages(&path), expected);
+    }
+
+    /// A topic's batch of events (HHP-M5, the I9 seam with HHP-M4): one AHR
+    /// block, consecutive indexes after the ones already in the file, and
+    /// the next single append continues after the batch.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn append_events_writes_a_batch_as_one_block_with_consecutive_indexes() {
+        let tmp = TempDir::new().expect("create AHR tempdir");
+        let registry =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+        assert_eq!(
+            registry.append_event("topic", &log_event("first", 1)).expect("append"),
+            Some(0)
+        );
+        let batch: Vec<SessionEvent> =
+            (0..50).map(|index| log_event(&format!("batched {index}"), index + 2)).collect();
+        assert_eq!(
+            registry.append_events("topic", &batch).expect("batch"),
+            Some(1..51)
+        );
+        assert_eq!(
+            registry.append_event("topic", &log_event("last", 99)).expect("append"),
+            Some(51)
+        );
+        assert_eq!(
+            registry.append_events("topic", &[]).expect("empty"),
+            Some(0..0)
+        );
+        registry.finalize_session("topic");
+        let path = events_ahr_path(tmp.path(), "topic");
+        assert_eq!(
+            ahr_block_count(&path),
+            3,
+            "one block per call, the batch included"
+        );
+        let mut expected = vec!["first".to_string()];
+        expected.extend((0..50).map(|index| format!("batched {index}")));
+        expected.push("last".to_string());
+        assert_eq!(log_messages(&path), expected);
+    }
+
+    /// `append_takes_no_registry_wide_lock_across_io` (HHP-M5, audit row
+    /// I5): while one session's evicted writer is stuck closing (the hook
+    /// holds it just before its flush and `fsync`, standing in for a slow
+    /// disk), appends to 20 other sessions complete, within the append
+    /// target (p99 <= 10 ms, HPA-AREQ2). Before HHP-M5 the eviction closed
+    /// the writer under the registry's one mutex, so every append waited.
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn append_takes_no_registry_wide_lock_across_io() {
+        let mut log = FailureLog::new("no-registry-lock-across-io");
+        let tmp = TempDir::new().expect("create AHR tempdir");
+        let others: Vec<String> = (1..=20).map(|index| format!("o{index}")).collect();
+        let registry = Arc::new(
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly)
+                .with_max_cached_writers(1 + others.len()),
+        );
+        let write = |registry: &AhrEventWriterRegistry, session_id: &str, message: &str| {
+            let record = session_event_to_record(&log_event(message, 1), 0, session_id);
+            let (written, failure) = registry.write_raw_records(session_id, vec![record]);
+            assert!(
+                failure.is_none() && written == 1,
+                "{session_id}: {failure:?}"
+            );
+        };
+        // `slow` first, so it is the least recently used when the cache is full.
+        write(&registry, "slow", "slow 0");
+        for session_id in &others {
+            write(&registry, session_id, "warm");
+        }
+
+        let pause = registry.pause_next_writer_close("slow");
+        let trigger = std::thread::spawn({
+            let registry = Arc::clone(&registry);
+            move || write(&registry, "trigger", "evicts slow")
+        });
+        assert!(
+            pause.wait_held(std::time::Duration::from_secs(60)),
+            "the eviction of slow never started closing it"
+        );
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let appender = std::thread::spawn({
+            let registry = Arc::clone(&registry);
+            let others = others.clone();
+            move || {
+                let mut latencies = Vec::new();
+                for round in 0..5 {
+                    for session_id in &others {
+                        let started = std::time::Instant::now();
+                        write(&registry, session_id, &format!("round {round}"));
+                        latencies.push(started.elapsed());
+                    }
+                }
+                let _ = done.send(());
+                latencies
+            }
+        });
+        let completed_while_held =
+            finished.recv_timeout(std::time::Duration::from_secs(30)).is_ok();
+        pause.release();
+        trigger.join().expect("trigger writer");
+        let mut latencies = appender.join().expect("appender");
+        latencies.sort();
+        let p99 = latencies[latencies.len() * 99 / 100 - 1];
+        let _ = writeln!(log.file, "latencies: {latencies:?}; p99 {p99:?}");
+        assert!(
+            completed_while_held,
+            "appends to other sessions waited for a writer being closed; log {}",
+            log.path.display()
+        );
+        assert!(
+            p99 <= std::time::Duration::from_millis(10),
+            "append p99 {p99:?} over 10 ms while another writer closes; log {}",
+            log.path.display()
+        );
+        assert_eq!(
+            log_messages(&events_ahr_path(tmp.path(), "slow")),
+            vec!["slow 0".to_string()],
+            "the evicted writer's record survived its delayed close"
         );
     }
 
