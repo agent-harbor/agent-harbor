@@ -4750,8 +4750,7 @@ impl NativeTuiHarness {
         .map_err(|e| anyhow::anyhow!("MiniMax Code config.yaml: {e}"))?;
         let config_path = self.working_dir.join(CONFIG_FILE);
         if let Some(parent) = config_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
         fs::write(&config_path, serde_yaml::to_string(&yaml)?)
             .with_context(|| format!("write {}", config_path.display()))?;
