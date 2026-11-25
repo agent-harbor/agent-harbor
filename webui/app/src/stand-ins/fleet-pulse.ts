@@ -39,6 +39,7 @@ import {
 
 import type { SeriesPoint } from '@agent-harbor/webui-shared/lib/charts/series-geometry';
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import { cpuStat, type CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 
 import type {
   ActivitySink,
@@ -184,6 +185,38 @@ export function standInExecutorCpu(kind: Exclude<StandInCpu, 'unavailable'>): Ex
         });
       });
   }
+}
+
+/**
+ * The fleet's CPU over `from`..`to`, one sample a minute up to `to`: each
+ * executor of the CPU scenario wobbling slowly around its latest sample, so
+ * the average, highest and lowest loads move as a live fleet's would and end
+ * on the scenario's numbers. Offline machines stay offline.
+ */
+export function standInCpuHistory(
+  kind: Exclude<StandInCpu, 'unavailable'>,
+  from: number,
+  to: number,
+): CpuStat[] {
+  const rows = standInExecutorCpu(kind);
+  const out: CpuStat[] = [];
+  const first = to - Math.floor((to - from) / 60_000) * 60_000;
+  for (let t = first; t <= to; t += 60_000) {
+    const age = (to - t) / 3_600_000;
+    const at = rows.map((e, i) => {
+      // The wobble fades to 0 at `to`, so the last sample is the scenario's own.
+      const w = Math.min(1, age * 4) * 0.22 * drift(t, i * 1.7 + 0.3);
+      const util = Math.min(1, Math.max(0.01, e.cpu_util * (1 + w)));
+      return {
+        ...e,
+        cpu_util: util,
+        psi_cpu_some: e.psi_cpu_some === null ? null : Math.max(0, e.psi_cpu_some * (1 + 1.5 * w)),
+        load1: e.load1 === null ? null : Math.max(0, e.load1 * (1 + w)),
+      };
+    });
+    out.push(cpuStat(at, t));
+  }
+  return out;
 }
 
 /** 2026-11-24 10:15 UTC: the stand-in's fixed "now". */
@@ -818,6 +851,14 @@ export function createStandInFleetPulseServices(
       if (scenario === 'loading') return pending();
       const kind = cpuKind();
       return kind === 'unavailable' ? gap('executor-cpu') : ready(standInExecutorCpu(kind));
+    },
+    executorCpuHistory: (from, to) => {
+      if (scenario === 'loading') return pending();
+      const kind = cpuKind();
+      // The latest sample is the CPU read's own (at `now`): the history ends a minute before it.
+      return kind === 'unavailable' || !synthetic
+        ? gap('executor-cpu-history')
+        : ready(standInCpuHistory(kind, from, to - 60_000));
     },
     navigate: options.navigate ?? (() => {}),
     now,

@@ -41,7 +41,7 @@ function mount(scenario: StandInScenario, navigate = vi.fn()) {
 }
 
 describe('the strip', () => {
-  it('shows working and waiting sessions, the burn against its target, and the CPU profile', async () => {
+  it('shows working and waiting sessions, the burn against its target, and the CPU over time', async () => {
     const { strip } = mount('above');
     await waitFor(() => expect(strip().getAttribute('aria-label')).toContain('4 overloaded'));
     const sessions = strip().querySelector('[data-cell="sessions"]')!;
@@ -57,18 +57,25 @@ describe('the strip', () => {
     // The target is a solid line, not dashed.
     const target = screen.getByTestId('fleet-pulse-burn-spark-reference');
     expect(target.getAttribute('stroke-dasharray')).toBeNull();
-    // No balance cell any more; the CPU profile instead.
+    // No balance cell; the CPU tile: the average load, every executor online
+    // (a green count), the last hour's three loads.
     expect(strip().querySelector('[data-cell="balance"]')).toBeNull();
-    expect(screen.getByTestId('fleet-pulse-executors').textContent).toMatch(
-      /^6\/6 executors\d+%▲4$/,
-    );
-    expect(screen.getByTestId('fleet-pulse-cpu-profile').dataset['state']).toBe('ready');
+    expect(screen.getByTestId('fleet-pulse-cpu-mean').textContent).toMatch(/^\d+%$/);
+    const executors = screen.getByTestId('fleet-pulse-executors');
+    expect(executors.textContent).toBe('6');
+    expect(executors.dataset['status']).toBe('all-online');
+    const chart = screen.getByTestId('fleet-pulse-cpu-chart');
+    expect(Number(chart.dataset['points'])).toBeGreaterThan(30);
+    expect(chart.dataset['spread']).toBe('lines');
+    expect(screen.getByTestId('fleet-pulse-cpu-chart-ideal')).toBeTruthy();
     const label = strip().getAttribute('aria-label')!;
     expect(label).toMatch(
       /^Fleet: \d+ working sessions; \d+ waiting for your input; you answer in 4m \(median of 37 in 24 h\); burning /,
     );
     expect(label).toContain('above target');
-    expect(label).toMatch(/fleet CPU \d+% on 6 machines, 4 overloaded\. Open the fleet overview$/);
+    expect(label).toMatch(
+      /fleet CPU load \d+% on average, highest \d+%, lowest \d+%, against the ideal 75%, 4 overloaded\. Open the fleet overview$/,
+    );
   });
 
   it('shows the longest wait until the server records answers', async () => {
@@ -103,38 +110,36 @@ describe('the strip', () => {
     await waitFor(() =>
       expect(strip().getAttribute('aria-label')).toContain('fleet CPU not reported'),
     );
-    // The executor summary is served today: the label stays, the profile shows the offline share alone.
-    expect(screen.getByTestId('fleet-pulse-executors').textContent).toBe('4/5 executors');
-    expect(
-      screen
-        .getByTestId('fleet-pulse-cpu-profile')
-        .querySelector('[data-offline]')
-        ?.getAttribute('data-offline'),
-    ).toBe('1');
-    expect(screen.getByTestId('fleet-pulse-cpu-profile').dataset['state']).toBe('unavailable');
+    // The executor summary is served today: the offline count stays, the loads are "–".
+    expect(screen.getByTestId('fleet-pulse-cpu-none').textContent).toBe('CPU –');
+    const executors = screen.getByTestId('fleet-pulse-executors');
+    expect(executors.textContent).toBe('1');
+    expect(executors.dataset['status']).toBe('offline');
+    expect(executors.getAttribute('title')).toBe('4 of 5 executors online, 1 offline');
+    expect(screen.getByTestId('fleet-pulse-cpu-chart').dataset['points']).toBe('0');
   });
 });
 
 describe('offline executors', () => {
-  it('label the box N/M executors and mark the offline machines at the ends of the line', async () => {
+  it('show as a red count beside the average load', async () => {
     render(() => (
       <FleetPulseStrip
         vm={createFleetPulseVM(
-          createStandInFleetPulseServices({ scenario: 'onTarget', cpu: 'healthy' }),
+          createStandInFleetPulseServices({ scenario: 'onTarget', cpu: 'many' }),
         )}
       />
     ));
     await waitFor(() =>
-      expect(screen.getByTestId('fleet-pulse-executors').textContent).toContain('5/6 executors'),
+      expect(screen.getByTestId('fleet-pulse-executors').dataset['status']).toBe('offline'),
     );
-    const profile = screen.getByTestId('fleet-pulse-cpu-profile');
-    expect(profile.querySelector('[data-offline]')?.getAttribute('data-offline')).toBe('1');
-    expect(profile.dataset['points']).toBe('5');
-    expect(profile.querySelector('[data-line]')).toBeTruthy();
-    expect(profile.querySelector('[data-ideal]')).toBeTruthy();
+    const executors = screen.getByTestId('fleet-pulse-executors');
+    expect(executors.textContent).toBe(
+      String(500 - Number(executors.getAttribute('title')!.match(/^(\d+) of/)![1])),
+    );
+    expect(executors.querySelector('.text-status-error-text')).toBeTruthy();
   });
 
-  it('draw an all-offline fleet as the offline span only, with no line', async () => {
+  it('draw an all-offline fleet without a line', async () => {
     render(() => (
       <FleetPulseStrip
         vm={createFleetPulseVM(
@@ -142,12 +147,10 @@ describe('offline executors', () => {
         )}
       />
     ));
-    await waitFor(() =>
-      expect(screen.getByTestId('fleet-pulse-executors').textContent).toContain('0/6 executors'),
-    );
-    const profile = screen.getByTestId('fleet-pulse-cpu-profile');
-    expect(profile.querySelector('[data-line]')).toBeNull();
-    expect(profile.querySelectorAll('[data-offline]').length).toBeGreaterThan(0);
+    await waitFor(() => expect(screen.getByTestId('fleet-pulse-executors').textContent).toBe('6'));
+    expect(screen.getByTestId('fleet-pulse-executors').dataset['status']).toBe('offline');
+    expect(screen.getByTestId('fleet-pulse-cpu-none')).toBeTruthy();
+    expect(screen.getByTestId('fleet-pulse-cpu-chart-mean').getAttribute('d')).toBe('');
   });
 });
 

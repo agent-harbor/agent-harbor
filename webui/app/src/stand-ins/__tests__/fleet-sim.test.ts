@@ -57,3 +57,40 @@ describe('the simulated fleet', () => {
     expect(vms[0]!.sessionsSeries().length).toBeGreaterThan(200);
   });
 });
+
+describe('the simulated balance', () => {
+  it('names the scarce capacity of each scenario and never runs more than it allows', async () => {
+    const expected: Record<string, string> = {
+      calm: 'backlog',
+      overloaded: 'compute',
+      away: 'operator',
+    };
+    for (const [scenario, factor] of Object.entries(expected)) {
+      const services = createSimFleetPulseServices({ scenario: scenario as never, seed: 11 });
+      const b = await services.balance();
+      if (b.state !== 'ready') throw new Error('balance not ready');
+      const pool = b.value.pools[0]!;
+      expect(pool.state.split('+')).toContain(factor);
+      expect(pool.throughput).toBe(
+        Math.min(pool.compute, pool.inference, pool.backlog, pool.operator ?? Infinity),
+      );
+    }
+  });
+
+  it('serves the gaps of a server of today', async () => {
+    const services = createSimFleetPulseServices({ today: true });
+    expect((await services.balance()).state).toBe('unavailable');
+    expect((await services.remedies()).state).toBe('unavailable');
+    expect((await services.executorCpu()).state).toBe('unavailable');
+    expect((await services.accounts()).state).toBe('ready');
+    expect((await services.executorCount()).state).toBe('ready');
+  });
+
+  it('records the CPU over the warm-up hour, a sample a minute', async () => {
+    const services = createSimFleetPulseServices({ scenario: 'busy', seed: 3 });
+    const h = await services.executorCpuHistory(0, Number.MAX_SAFE_INTEGER);
+    if (h.state !== 'ready') throw new Error('history not ready');
+    expect(h.value.length).toBe(60);
+    expect(h.value.every(s => s.online > 0 && s.mean !== null)).toBe(true);
+  });
+});

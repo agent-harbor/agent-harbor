@@ -502,9 +502,14 @@ export function createTaskDetailsPageVM(
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | null>(null);
   const [streamTerminalSessionId, setStreamTerminalSessionId] = createSignal<string | null>(null);
   const [selectedBranchId, setSelectedBranchId] = createSignal<string | null>(null);
+  // The pending fork (TDP-AREQ7): ONE at a time. Choosing another point moves
+  // it; sending forks from it; cancelling (the feed's marker, the composer's
+  // label or Esc in the composer) drops it. `cardId` is the feed card the fork
+  // follows: the feed shows its marker after that card and dims what follows.
   const [pendingBranchPoint, setPendingBranchPoint] = createSignal<{
     position: number;
     momentId: string;
+    cardId?: string;
   } | null>(null);
   const [timelineSeek, setTimelineSeek] = createSignal<{
     momentId: string;
@@ -2007,9 +2012,18 @@ export function createTaskDetailsPageVM(
   const handleTimelineBranch = (position: number, momentId?: string) => {
     const sessionMomentId = toSessionMomentId(momentId);
     if (!sessionMomentId) return;
-    setPendingBranchPoint({ position, momentId: sessionMomentId });
+    setPendingBranchPoint({
+      position,
+      momentId: sessionMomentId,
+      ...(momentId ? { cardId: momentId } : {}),
+    });
     setSelectedBranchId(null);
   };
+
+  /** Drops the pending fork: the feed and the composer return to normal. */
+  const cancelPendingBranch = () => setPendingBranchPoint(null);
+  /** The feed card the pending fork follows (its marker and dimming), if any. */
+  const pendingForkCardId = () => pendingBranchPoint()?.cardId ?? null;
 
   const handleScrubberMomentClick = async (momentId: string) => {
     const sessionId = focusedSessionId();
@@ -2041,6 +2055,7 @@ export function createTaskDetailsPageVM(
       1,
       (timeline?.moments?.findIndex(moment => moment.id === momentId) ?? 0) + 1,
     );
+    // A recorded moment has no feed card to mark: the composer shows the fork.
     setPendingBranchPoint({ position, momentId });
     setSelectedBranchId(null);
   };
@@ -2645,6 +2660,8 @@ export function createTaskDetailsPageVM(
     active,
     handleSubmitPrompt,
     handleTimelineBranch,
+    cancelPendingBranch,
+    pendingForkCardId,
     healthChips,
     historyStepUp,
     initialActivityEvents,

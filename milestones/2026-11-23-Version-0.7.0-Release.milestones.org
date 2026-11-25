@@ -216,6 +216,8 @@
 
 *** Deliverables
     - [ ] Run the guide's step 5.5. =public-channels-gate= passes, and the post-release checks pass for every channel, including the Windows installers on channel 3.
+    - [ ] With the 0.7.0 release, remove the CLI-only Homebrew formula from the public tap: delete =Formula/agent-harbor.rb= from =agent-harbor/homebrew-tap= and the formula steps from its =publish-release-assets.yml=, so the tap serves only the cask. Operator decision H1 (a), Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md; BPP-M2p): the public channel changes when the release that supports it ships, not before. Until this step, the channel probe reports the formula as =RETIRED= and the gate stays red on it.
+    - [ ] The Arch repository install check of the release installs the full =agent-harbor= with its desktop dependencies (Arch has no optional dependencies). Operator decision H4 (a), Zahary Karadjov, 2026-11-25: that is what an Arch user gets, so the check tests it, not only that the package resolves.
 
 *** Verification
     - test_name: release.yml (tag v0.7.0) :: public-channels-gate

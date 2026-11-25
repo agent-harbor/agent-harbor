@@ -87,13 +87,15 @@ fn policy_node(policy: &ConnectorPolicy) -> ConnectorPolicyNode {
         department: policy.department.clone(),
         allowed_egress_hosts: policy.allowed_egress_hosts.clone(),
         shield_patterns: policy.shield_patterns.clone(),
-        read_only_tools: policy.read_only_tools.clone(),
+        read_only_tools: policy.read_only_tool_names().map(str::to_string).collect(),
         write_gated_tools: policy
             .write_gated_tools
             .iter()
             .map(|rule| ConnectorWriteGatedToolNode {
                 tool: rule.tool.clone(),
-                approval_category: rule.approval_category.clone(),
+                // The wire field keeps its name: the rule's capability's
+                // bundle, the category the proposal routes to.
+                approval_category: rule.approval_category().unwrap_or_default().to_string(),
                 amount_field: rule.amount_field.clone(),
                 artifact_dir: rule.artifact_dir.clone(),
             })
@@ -200,7 +202,7 @@ categories = ["saas-connector"]
         let connector = manifest(&format!(
             "{HEADER}[[credentials]]\nname = \"read-key\"\nservice = \"acme\"\nkind = \"api_key\"\nscopes = [\"r\"]\ninject_as = {{ env = \"K\" }}\n\n\
              [[executor_credentials]]\nname = \"write-oauth\"\nservice = \"acme\"\nkind = \"oauth_subscription\"\nscopes = [\"w\"]\ninject_as = {{ env = \"K\" }}\n\n\
-             [connector_policy]\ndepartment = \"ops\"\nallowed_egress_hosts = [\"api.acme.example\"]\nread_only_tools = [\"acme.read\"]\n"
+             [connector_policy]\ndepartment = \"ops\"\nallowed_egress_hosts = [\"api.acme.example\"]\nread_only_tools = [{{ tool = \"acme.read\", capability = \"ledger.read\" }}]\n"
         ));
         let entry = connector_extension(
             "c",

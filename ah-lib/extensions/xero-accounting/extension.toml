@@ -72,19 +72,19 @@ department = "finance"
 allowed_egress_hosts = ["api.xero.com"]
 shield_patterns = ["iban", "tax_id_ein_ssn", "crm_contact_pii"]
 read_only_tools = [
-  "xero.connections.list",
-  "xero.bank_transactions.list",
-  "xero.invoices.list",
-  "xero.currencies.list",
-  "xero.tracking_categories.list",
-  "xero.reports.aged_payables",
-  "xero.reports.aged_receivables",
-  "xero.reports.profit_and_loss",
-  "xero.reports.balance_sheet",
+  { tool = "xero.connections.list", capability = "ledger.read" },
+  { tool = "xero.bank_transactions.list", capability = "ledger.read" },
+  { tool = "xero.invoices.list", capability = "ledger.read" },
+  { tool = "xero.currencies.list", capability = "ledger.read" },
+  { tool = "xero.tracking_categories.list", capability = "ledger.read" },
+  { tool = "xero.reports.aged_payables", capability = "ledger.read" },
+  { tool = "xero.reports.aged_receivables", capability = "ledger.read" },
+  { tool = "xero.reports.profit_and_loss", capability = "ledger.read" },
+  { tool = "xero.reports.balance_sheet", capability = "ledger.read" },
 ]
 write_gated_tools = [
-  { tool = "xero.bills.create_draft", approval_category = "spend.approve", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/bills" },
-  { tool = "xero.credit_notes.create_draft", approval_category = "spend.approve", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/credit-notes" },
+  { tool = "xero.bills.create_draft", capability = "billing.draft.create", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/bills" },
+  { tool = "xero.credit_notes.create_draft", capability = "billing.draft.create", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/credit-notes" },
 ]
 forbidden_tools = [
   "xero.payments.create",

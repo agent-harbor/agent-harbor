@@ -19,6 +19,8 @@
  * vault already holds is never asked about.
  */
 
+import { isThemeId } from '@agent-harbor/webui-shared/lib/themes';
+
 import type { BrowserProfileBody, OnboardingStatus, WizardState, WizardStep } from './wizard-state';
 import { runModesStepHasAQuestion } from './fleet-steps';
 import { hasUnsyncedBrowserServices } from './vault-sync-steps';
@@ -27,6 +29,7 @@ import { hasUnsyncedBrowserServices } from './vault-sync-steps';
 export const STEP_ORDER: readonly WizardStep[] = [
   'welcome',
   'connect-account',
+  'theme',
   'run-modes',
   'system-setup',
   'fskit-activation',
@@ -39,6 +42,8 @@ export const STEP_ORDER: readonly WizardStep[] = [
 export interface StepPlanInputs {
   /** Ask the connect step (see {@link asksConnect}). */
   askConnect: boolean;
+  /** Ask the theme step (see {@link asksTheme}). */
+  askTheme: boolean;
   /** At least one run-modes toggle can be acted on. */
   runModesHasAQuestion: boolean;
   /** macOS, and the daemon or the CLI symlink is missing. */
@@ -66,11 +71,43 @@ export function asksConnect(status: OnboardingStatus, signInSkipped: boolean): b
   return connection !== undefined && !connection.signedIn && !signInSkipped;
 }
 
+/**
+ * The account's theme as this release knows it: `system` or a theme id of
+ * specs/Design-System/Themes.md THM-1, else `undefined` (unset, or a theme a
+ * newer release added).
+ */
+export function knownAccountTheme(theme: string | undefined): string | undefined {
+  return theme === 'system' || isThemeId(theme) ? theme : undefined;
+}
+
+/**
+ * Whether this run asks the theme step (User-Onboarding.md § Step 3: Theme,
+ * Themes.md THM-9d): only while the account has no theme this release knows.
+ * `accountTheme` is the `theme` of `GET /api/v1/user/preferences`, `undefined`
+ * when unset or when the hub could not say (no endpoint, not signed in): the
+ * step is then asked.
+ */
+export function asksTheme(accountTheme: string | undefined): boolean {
+  return knownAccountTheme(accountTheme) === undefined;
+}
+
+/**
+ * The theme the wizard is drawn in before it renders a step: the run's own
+ * choice, else the account's, else `system` (User-Onboarding.md § Step 3).
+ */
+export function wizardTheme(
+  themeSetting: string | undefined,
+  accountTheme: string | undefined,
+): string {
+  return knownAccountTheme(themeSetting) ?? knownAccountTheme(accountTheme) ?? 'system';
+}
+
 /** The steps that run for `inputs`, in run order. */
 export function computeStepPlan(inputs: StepPlanInputs): WizardStep[] {
   const included: Record<WizardStep, boolean> = {
     welcome: true,
     'connect-account': inputs.askConnect,
+    theme: inputs.askTheme,
     'run-modes': inputs.runModesHasAQuestion,
     'system-setup': inputs.needsSystemSetup,
     'fskit-activation': inputs.needsFskit,
@@ -164,11 +201,15 @@ export function planWizardSteps(
   existing: Partial<
     Pick<WizardState, 'steps' | 'askConnect' | 'currentStep' | 'signInSkipped'>
   > | null,
+  accountTheme?: string,
 ): { steps: WizardStep[]; askConnect: boolean } {
   const isMac = status.platform === 'darwin';
   const askConnect = existing?.askConnect ?? asksConnect(status, existing?.signInSkipped ?? false);
   const recomputed = computeStepPlan({
     askConnect,
+    // Re-decided while still ahead, like every later step: a sign-in that
+    // brought the account's theme removes it (mergeStepPlan).
+    askTheme: asksTheme(accountTheme),
     runModesHasAQuestion: runModesStepHasAQuestion(status.modes),
     needsSystemSetup: isMac && (!status.daemon?.installed || !status.cli_symlink?.exists),
     needsFskit: isMac && !status.fskit_extension?.activated,

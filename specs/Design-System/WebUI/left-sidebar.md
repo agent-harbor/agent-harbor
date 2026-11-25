@@ -117,8 +117,9 @@ Top workflows:
   **sessions** (the working count and the operator response latency over
   the working and waiting lines; the waiting count is the inbox bell's, not
   repeated here), **tok/s** (the burn rate against a thin target line) and,
-  from a row width of 250 px, **cpu** ("N/M" over the fleet CPU profile,
-  a line like the other two plots). The tiles are 4 px apart, the same
+  from a row width of 250 px, **cpu** (since 2026-11-25: the average CPU
+  load and the executors' status, a green count or a red offline count,
+  over the last hour's average, highest and lowest load against the ideal). The tiles are 4 px apart, the same
   distance as the last tile's gap to + New (one token, `pulse`; the
   operator, 2026-11-24: "I still don't see the margin between them as big
   as I requested"). The shown tiles are **equal in width** (the operator,
@@ -270,8 +271,9 @@ Top workflows:
 - **LSB-27** **Notice** (an action's result, dismissible): the dismiss
   control is a ≥ 24 × 24 px icon button with an accessible name (today a
   bare `×` in `px-1`).
-- **LSB-28** **Fixture banner** ("Fixture data …"): ≥ 11 px, warning tone at
-  ≥ 4.5:1, at the bottom of the list (stories and demos only).
+- **LSB-28** **No fixture banner.** The tree shows no "Fixture data …" line:
+  production can no longer show fixture data, so the banner and its `mocked`
+  service are removed (operator decision, 2026-11-25; HOME-27).
 
 ### 2.5 Width, reflow, maximize (WHOME-AREQ3)
 
@@ -390,8 +392,8 @@ Top workflows:
   opens, Shift+Enter on the toggle maximizes; the filter box's keys as
   RSB-72.
 - **LSB-48** Motion: chevron and count state ≤ 150 ms; maximize ≤ 150 ms;
-  the running pie's 2.8 s cycle; all stop under `prefers-reduced-motion:
-reduce`. No motion when the order recomputes (at most once a minute) —
+  the running pie's 2.8 s cycle; all stop with
+  motion off (Design-System.md § Motion). No motion when the order recomputes (at most once a minute) —
   rows jump without animation or cross-fade ≤ 150 ms, and never under the
   pointer.
 

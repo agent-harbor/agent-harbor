@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "id": "rem_plan",
+      "kind": "backlog",
+      "action": "backlog.plan",
+      "pool": "any",
+      "summary": "Plan the next milestone: 3 approved specs wait for a plan",
+      "runs_inline": false,
+      "href": "/"
+    },
+    {
+      "id": "rem_hunt",
+      "kind": "backlog",
+      "action": "backlog.hunt",
+      "pool": "any",
+      "summary": "Start a spec-review hunt in agent-harbor",
+      "runs_inline": false,
+      "href": "/"
+    }
+  ]
+}

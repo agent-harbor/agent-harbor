@@ -32,6 +32,7 @@ use ah_fs_snapshots_daemon::client::{
     DaemonClient,
 };
 use ah_fs_snapshots_daemon::types::{Request, Response};
+use ah_process_output::ReliableOutput;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -69,6 +70,11 @@ struct Case {
 impl Case {
     /// Start the daemon. `replace_via` adds `--replace-via <launcher>`.
     fn start(name: &str, replace_via: bool) -> TestResult<Self> {
+        Self::start_with(name, replace_via, &[])
+    }
+
+    /// [`Self::start`], with `extra` appended to the daemon's arguments.
+    fn start_with(name: &str, replace_via: bool, extra: &[&str]) -> TestResult<Self> {
         let temp = tempfile::Builder::new()
             .prefix(&format!("ah-idle-reexec-{name}-"))
             .tempdir()
@@ -138,6 +144,7 @@ wait "$child"
         if replace_via {
             command.arg("--replace-via").arg(&launcher);
         }
+        command.args(extra);
         command
             // The dev shell exports RUST_LOG=error, which would hide the
             // operation lines these cases read.
@@ -248,6 +255,18 @@ wait "$child"
         self.log_text().contains(needle)
     }
 
+    /// Wait (without `&mut self`) until the log contains `needle`.
+    fn wait_until_log(&self, needle: &str) -> TestResult {
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        while !self.log_has(needle) {
+            if Instant::now() >= deadline {
+                return Err(format!("no {needle} in the log:\n{}", self.log_text()));
+            }
+            thread::sleep(POLL);
+        }
+        Ok(())
+    }
+
     fn start_time(&self) -> TestResult<u64> {
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid))
             .map_err(|e| format!("read stat: {e}"))?;
@@ -258,6 +277,25 @@ wait "$child"
             .nth(19)
             .and_then(|field| field.parse().ok())
             .ok_or_else(|| format!("no start time in {stat:?}"))
+    }
+
+    /// The replacement status file the daemon keeps beside its socket
+    /// (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle re-exec",
+    /// "Deadline").
+    fn status_path(&self) -> PathBuf {
+        self.root.join("replacement-status.json")
+    }
+
+    /// The status file's `state`, or `None` when there is no file.
+    fn status_state(&self) -> TestResult<Option<String>> {
+        let text = match std::fs::read_to_string(self.status_path()) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("read status file: {error}")),
+        };
+        let status: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("status file {text:?}: {e}"))?;
+        Ok(status["state"].as_str().map(str::to_string))
     }
 
     fn has_fd(&self, fd: i32) -> bool {
@@ -386,9 +424,13 @@ fn sighup_replaces_image_keeping_pid_and_socket() {
             case.launcher_lines("launch") == 1,
             format!("launcher ran {} times", case.launcher_lines("launch")),
         )?;
+        // The probe before the exec runs `--version` once. A deferral (the
+        // pinging clients may hold the request for a moment) also reads the
+        // activated version with `--version` for the deferral report, so the
+        // launcher may have seen more than one.
         require(
-            case.launcher_lines("probe") == 1,
-            "the launcher was not probed once",
+            case.launcher_lines("probe") >= 1,
+            "the launcher was not probed",
         )?;
         require(case.log_has("idle_reexec"), "no idle_reexec log line")?;
         require(
@@ -501,16 +543,163 @@ fn failing_probe_keeps_old_image_serving() {
             "executed a launcher that failed its probe",
         )?;
         case.client().ping().map_err(|e| format!("old image stopped serving: {e}"))?;
+        // The failure is kept where `ah health` and `rc-service ... upgrade`
+        // read it.
+        let state = case.status_state()?;
+        require(
+            state.as_deref() == Some("failed"),
+            format!("status after a failed replacement: {state:?}"),
+        )?;
 
         // The request was cleared; the next one retries.
         std::fs::remove_file(case.root.join("fail-probe")).map_err(|e| format!("rm: {e}"))?;
         case.signal(libc::SIGHUP)?;
         case.wait_for_replacement(1)?;
+        // At least the two probes (a deferral's version read would add one).
         require(
-            case.launcher_lines("probe") == 2,
+            case.launcher_lines("probe") >= 2,
             "the second request did not probe again",
+        )?;
+        // Replaced: the state file is gone.
+        let state = case.status_state()?;
+        require(
+            state.is_none(),
+            format!("status after the replacement: {state:?}"),
         )
     });
+}
+
+#[test]
+fn held_past_the_deadline_reports_overdue_keeps_serving_and_replaces_once_idle() {
+    run(|| {
+        let mut case = Case::start_with("overdue", true, &["--replacement-deadline", "2s"])?;
+        let start_time = case.start_time()?;
+        let held = UnixStream::connect(&case.socket).map_err(|e| format!("connect: {e}"))?;
+        thread::sleep(Duration::from_millis(200));
+        case.signal(libc::SIGHUP)?;
+
+        // Before the deadline: deferred, and the state file says pending.
+        case.wait_until(Duration::from_secs(5), "the pending state", |case| {
+            Ok(case.status_state()?.as_deref() == Some("pending"))
+        })?;
+        require(
+            !case.log_has("replacement_overdue"),
+            "overdue before its 2 s deadline",
+        )?;
+
+        // Past the deadline: overdue, reported at error level, still the old
+        // image, still serving.
+        case.wait_until(Duration::from_secs(10), "replacement_overdue", |case| {
+            Ok(case.log_has("replacement_overdue")
+                && case.status_state()?.as_deref() == Some("overdue"))
+        })?;
+        let log = case.log_text();
+        let overdue_line = log
+            .lines()
+            .find(|line| line.contains("replacement_overdue"))
+            .unwrap_or_default();
+        require(
+            overdue_line.contains("ERROR"),
+            format!("replacement_overdue is not at error level: {overdue_line}"),
+        )?;
+        require(
+            overdue_line.contains("client connection"),
+            format!("replacement_overdue does not name the live work: {overdue_line}"),
+        )?;
+        require(
+            log.matches("replacement_overdue").count() == 1,
+            "replacement_overdue repeated within its 24 h period",
+        )?;
+        let status: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(case.status_path()).map_err(|e| format!("read: {e}"))?,
+        )
+        .map_err(|e| format!("parse: {e}"))?;
+        require(
+            status["deadline_secs"] == 2
+                && status["waited_secs"].as_u64().is_some_and(|secs| secs >= 2)
+                && status["version"].as_str().is_some_and(|v| !v.is_empty())
+                && status["live_work"][0]["count"] == 1,
+            format!("status fields: {status}"),
+        )?;
+        let mode = std::fs::metadata(case.status_path())
+            .map_err(|e| format!("stat: {e}"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        require(mode == 0o640, format!("status file mode {mode:o}"))?;
+        case.ensure_running()?;
+        require(
+            case.launcher_lines("launch") == 0,
+            "an overdue replacement was forced",
+        )?;
+        case.client().ping().map_err(|e| format!("old image stopped serving: {e}"))?;
+
+        // The request was kept: the first moment without live work replaces.
+        drop(held);
+        case.wait_for_replacement(1)?;
+        require(
+            case.start_time()? == start_time,
+            "the daemon's process was replaced",
+        )?;
+        let state = case.status_state()?;
+        require(
+            state.is_none(),
+            format!("status after the replacement: {state:?}"),
+        )
+    });
+}
+
+#[test]
+fn the_deadline_defaults_to_24_hours_and_a_stale_state_file_is_removed_at_start() {
+    run(|| {
+        let case = Case::start("default-deadline", true)?;
+        case.wait_until_log("replacement_deadline_secs")?;
+        let log = case.log_text();
+        require(
+            log.contains("\"replacement_deadline_secs\":86400")
+                || log.contains("replacement_deadline_secs=86400"),
+            format!("no 24 h deadline in the start line:\n{log}"),
+        )?;
+        // A state file left by an earlier process (here: written after this
+        // daemon started, then a restart of the image) does not survive the
+        // next image's start.
+        std::fs::write(case.status_path(), "{\"state\":\"overdue\"}")
+            .map_err(|e| format!("write: {e}"))?;
+        let mut case = case;
+        case.signal(libc::SIGHUP)?;
+        case.wait_for_replacement(1)?;
+        let state = case.status_state()?;
+        require(
+            state.is_none(),
+            format!("a stale state file survived the start: {state:?}"),
+        )
+    });
+}
+
+#[test]
+fn a_zero_or_malformed_deadline_is_refused() {
+    for value in ["0", "soon", "5x"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ah-fs-snapshots-daemon"))
+            .args(["--replacement-deadline", value, "--help"])
+            .reliable_output()
+            .expect("run the daemon");
+        assert!(
+            !output.status.success(),
+            "--replacement-deadline {value} was accepted"
+        );
+    }
+    // Vacuity guard: the flag exists and takes `--idle-exit-after`'s syntax.
+    for value in ["90", "2s", "30min", "24h"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ah-fs-snapshots-daemon"))
+            .args(["--replacement-deadline", value, "--help"])
+            .reliable_output()
+            .expect("run the daemon");
+        assert!(
+            output.status.success(),
+            "--replacement-deadline {value} was refused: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]

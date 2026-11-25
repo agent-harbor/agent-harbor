@@ -31,10 +31,17 @@ import {
 } from '@agent-harbor/webui-shared/lib/fleet-summary/burn-grade';
 import { formatExecutorCount } from '@agent-harbor/webui-shared/viewmodel/executor-summary-vm';
 import {
+  CPU_TARGET,
   fleetCpuSummary,
   type ExecutorCpu,
   type FleetCpuSummary,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import {
+  addCpuStats,
+  cpuStat,
+  fmtLoad,
+  type CpuStat,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 import {
   LOADING,
   fmtDuration,
@@ -126,6 +133,17 @@ export interface FleetPulseVM {
   executorLabel: Accessor<string | null>;
   /** The fleet's CPU numbers, `null` until the CPU samples are ready. */
   cpu: Accessor<FleetCpuSummary | null>;
+  /**
+   * The fleet's CPU over the strip's hour: the server's history before the
+   * page opened (G4), then one sample per CPU read.
+   */
+  cpuStats: Accessor<CpuStat[]>;
+  /** The latest of `cpuStats`, `null` before the first. */
+  cpuNow: Accessor<CpuStat | null>;
+  /** A longer stretch without a CPU sample is a gap in the lines (ms). */
+  cpuMaxGapMs: number;
+  /** The CPU in words, for accessible names. */
+  cpuWords: Accessor<string>;
 
   // The dialog.
   isOpen: Accessor<boolean>;
@@ -169,6 +187,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const [accounts, setAccounts] = createSignal<Feed<AccountsSummary>>(LOADING);
   const [responseTimes, setResponseTimes] = createSignal<Feed<ResponseTimes>>(LOADING);
   const [executorCpu, setExecutorCpu] = createSignal<Feed<ExecutorCpu[]>>(LOADING);
+  const [cpuStats, setCpuStats] = createSignal<CpuStat[]>([]);
   const [executorCount, setExecutorCount] =
     createSignal<Feed<{ available: number; total: number }>>(LOADING);
   const [isOpen, setOpen] = createSignal(false);
@@ -226,6 +245,19 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     const first = feed.value[0]?.t;
     if (first !== undefined) setHistoryFrom(first);
     setVersion(v => v + 1);
+  });
+
+  // The server's CPU history, when it has one, fills the hour before the page opened.
+  void services
+    .executorCpuHistory(now() - STRIP_WINDOW_MS, now())
+    .catch(e => ({ state: 'error', message: String(e) }) as const)
+    .then(feed => {
+      if (feed.state === 'ready')
+        setCpuStats(prev => addCpuStats(feed.value, prev, STRIP_WINDOW_MS));
+    });
+  const cpuNow = createMemo(() => {
+    const all = cpuStats();
+    return all[all.length - 1] ?? null;
   });
 
   const samples = createMemo(() => {
@@ -371,6 +403,16 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     return n ? formatExecutorCount(n.online, n.total) : null;
   });
 
+  /** The CPU in words: the three loads now, and overload. */
+  const cpuWords = createMemo(() => {
+    const n = cpuNow();
+    if (!n || n.mean === null)
+      return executorCpu().state === 'loading' ? 'fleet CPU loading' : 'fleet CPU not reported';
+    return `fleet CPU load ${fmtLoad(n.mean)} on average, highest ${fmtLoad(n.max!)}, lowest ${fmtLoad(n.min!)}, against the ideal ${fmtLoad(CPU_TARGET)}${
+      n.overloaded > 0 ? `, ${n.overloaded} overloaded` : ''
+    }`;
+  });
+
   const stripLabel = createMemo(() => {
     const parts: string[] = [];
     const f = latest();
@@ -389,16 +431,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     }
     const count = executorLabel();
     if (count) parts.push(count);
-    const c = cpu();
-    parts.push(
-      c
-        ? `fleet CPU ${Math.round(c.meanUtil * 100)}% on ${c.online} machine${c.online === 1 ? '' : 's'}${
-            c.overloaded > 0 ? `, ${c.overloaded} overloaded` : ''
-          }${c.underused > 0 ? `, ${c.underused} under-used` : ''}`
-        : executorCpu().state === 'loading'
-          ? 'fleet CPU loading'
-          : 'fleet CPU not reported',
-    );
+    parts.push(cpuWords());
     return `Fleet: ${parts.join('; ')}. Open the fleet overview`;
   });
 
@@ -416,6 +449,8 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     setBalance(prev => (b.state === 'error' && prev.state === 'ready' ? prev : b));
     setRemedies(prev => (r.state === 'error' && prev.state === 'ready' ? prev : r));
     setExecutorCpu(prev => (c.state === 'error' && prev.state === 'ready' ? prev : c));
+    if (c.state === 'ready')
+      setCpuStats(prev => addCpuStats(prev, [cpuStat(c.value, c.asOf)], STRIP_WINDOW_MS));
     setResponseTimes(prev => (t.state === 'error' && prev.state === 'ready' ? prev : t));
   };
   void readBalance();
@@ -487,6 +522,10 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     executorCounts,
     executorLabel,
     cpu,
+    cpuStats,
+    cpuNow,
+    cpuMaxGapMs: Math.max(3 * services.pollMs, 180_000),
+    cpuWords,
     isOpen,
     open(next: DialogView = 'overview') {
       batch(() => {

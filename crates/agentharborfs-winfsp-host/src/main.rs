@@ -3045,6 +3045,11 @@ impl AgentHarborFsWinFsp {
                                 .map(|p| p.to_string())
                                 .unwrap_or_default()
                                 .into_bytes(),
+                            parent_branch: branch
+                                .parent_branch
+                                .map(|b| b.to_string())
+                                .unwrap_or_default()
+                                .into_bytes(),
                         });
                         Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
                     }
@@ -3086,6 +3091,11 @@ impl AgentHarborFsWinFsp {
                         parent: branch
                             .parent
                             .map(|p| p.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
+                        parent_branch: branch
+                            .parent_branch
+                            .map(|b| b.to_string())
                             .unwrap_or_default()
                             .into_bytes(),
                     })

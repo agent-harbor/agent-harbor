@@ -236,7 +236,7 @@ def clean_recipe_and_closures(h):
     expanded = h.run(["just", "--dry-run", "build-electron-linux-x64"])
     commands = expanded.stdout + expanded.stderr
     assert commands.count(f"just {RECIPE}") == 1, "installer must invoke the tested portable stage"
-    assert commands.index(f"just {RECIPE}") < commands.index("yarn generate-build-info") < commands.index("yarn electron-builder")
+    assert commands.index(f"just {RECIPE}") < commands.index("yarn build:dev") < commands.index("yarn electron-builder")
     release = h.records(h.inspect("release").stdout)
     assert set(release) == {name + "-release" for name in BASE_OUTPUTS}
     for label, derivation in release.items():

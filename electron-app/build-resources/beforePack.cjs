@@ -12,10 +12,15 @@
 // On Linux it also refuses a build without our AppImage toolset (appimage-toolset.cjs):
 // without APPIMAGE_TOOLS_PATH electron-builder would put the stock runtime into the
 // AppImage without a word.
+//
+// It stamps the source revision into the packaged app's package.json
+// (source-revision.cjs; specs/Packaging.md § "Version and revision stamp"), and refuses to
+// package when the revision cannot be determined.
 
 const { execFileSync } = module.require('node:child_process');
 const path = module.require('node:path');
 const { checkAppImageToolset } = module.require('./appimage-toolset.cjs');
+const { stampSourceRevision } = module.require('./source-revision.cjs');
 
 exports.default = async function beforePack(context) {
   // A failed check makes execFileSync throw, which fails the electron-builder run. The
@@ -33,6 +38,10 @@ exports.default = async function beforePack(context) {
     ],
     { stdio: 'inherit' },
   );
+  // electron-builder reads extraMetadata from this configuration when it copies the
+  // app's package.json, which happens after this hook.
+  const revision = stampSourceRevision(context.packager.config);
+  console.log(`  Source revision: ${revision} (agentHarbor.revision in package.json)`);
   if (context.electronPlatformName === 'linux') {
     const toolsets = context.packager.config.toolsets || {};
     const { runtime, sha256 } = checkAppImageToolset({

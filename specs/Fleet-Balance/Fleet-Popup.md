@@ -12,7 +12,7 @@ last_updated: 2026-11-24
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 >
-> ☐ **Amended (proposed 2026-11-24, awaiting the operator).** This popup
+> ☐ **Amended (proposed 2026-11-24; operator answers of 2026-11-25 recorded in [Operator-Capacity.md](Operator-Capacity.md); dialog under redesign).** This popup
 > becomes one presentation of the [fleet summary](Fleet-Summary.md), which
 > now owns the content (vital signs, balance, fleet rows, remedies, the
 > per-factor drill-downs) and its data feed; the WebUI's fleet pulse strip
@@ -20,6 +20,19 @@ last_updated: 2026-11-24
 > describing here shuold be specified once in the spec and it should govern
 > both the tray icon popup and this popup." The approved text below is kept;
 > the amended passages are marked _Amended 2026-11-24_.
+>
+> ☐ **Under redesign (2026-11-25).** The operator released the earlier
+> visualization requirements of this popup and the WebUI dialog ("You can
+> drop the specific requirements I had for how to visualize it"). The
+> brief is
+> [Fleet-Summary.md → What the summary is for](Fleet-Summary.md#what-the-summary-is-for),
+> and the candidate concepts are in [Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog).
+> The layout below stays until the operator chooses one.
+>
+> **For implementers:** what is settled and what is still moving, and what
+> this popup should do today in each case, is
+> [Fleet-Summary.md → Design status for implementers](Fleet-Summary.md#design-status-for-implementers),
+> kept current with every operator decision.
 
 ## Summary
 
@@ -135,7 +148,7 @@ the waiting count, the operator response latency and the burn sparkline.
   is drawn light. Bars of equal length are chosen over a triangle or radar
   chart because lengths on a common axis can be compared at a glance, and the
   slack reads directly as the part past the rule.
-  _Amended 2026-11-24 (proposed, awaiting the operator,
+  _Amended 2026-11-24 (proposed; operator answers of 2026-11-25 recorded in Operator-Capacity.md;
   [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)):_
   the bars are replaced by the **balance square** of the four capacities
   (inference, compute, backlog and operator) at 96 px, with four factor rows
