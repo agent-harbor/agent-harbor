@@ -39,7 +39,8 @@ use crate::dialect::portable;
 
 /// The columns every read selects, in the order [`row_to_workspace`] expects.
 const SELECT_COLUMNS: &str = "branch_id, name, exec_path, source_path, provider, working_copy, \
-     cleanup_token, task_branch, created_at, last_entered_at, deleted_at, workspace_root";
+     cleanup_token, task_branch, created_at, last_entered_at, deleted_at, workspace_root, \
+     parent_branch_id, created_by_session";
 
 /// One recorded branch working copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +75,12 @@ pub struct BranchWorkspace {
     /// RFC-3339 UTC timestamp the branch's resources were confirmed reclaimed.
     /// `Some` means the working copy no longer exists.
     pub deleted_at: Option<String>,
+    /// The branch this one was created inside, its genesis parent
+    /// (`specs/CLI/snapshot.md` § `ah branch create`, "Parent"). Kept after
+    /// the parent is deleted.
+    pub parent_branch_id: Option<String>,
+    /// The session (`AH_SESSION_ID`) that created the branch, if one did.
+    pub created_by_session: Option<String>,
 }
 
 impl BranchWorkspace {
@@ -114,6 +121,10 @@ pub struct NewBranchWorkspace<'a> {
     pub cleanup_token: Option<&'a str>,
     /// The git task branch created inside the working copy, if any.
     pub task_branch: Option<&'a str>,
+    /// The branch it was created inside, if any.
+    pub parent_branch_id: Option<&'a str>,
+    /// The session that created it, if any.
+    pub created_by_session: Option<&'a str>,
 }
 
 /// Store for recorded branch working copies over a borrowed pool.
@@ -136,6 +147,8 @@ fn row_to_workspace(row: &sqlx::any::AnyRow) -> Result<BranchWorkspace> {
         created_at: row.try_get("created_at")?,
         last_entered_at: row.try_get("last_entered_at")?,
         deleted_at: row.try_get("deleted_at")?,
+        parent_branch_id: row.try_get("parent_branch_id")?,
+        created_by_session: row.try_get("created_by_session")?,
     })
 }
 
@@ -178,8 +191,9 @@ impl<'a> BranchWorkspaceStore<'a> {
             self.pool,
             "INSERT INTO branch_workspaces \
                 (branch_id, name, exec_path, source_path, provider, working_copy, \
-                 cleanup_token, task_branch, created_at, workspace_root) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 cleanup_token, task_branch, created_at, workspace_root, parent_branch_id, \
+                 created_by_session) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .await?;
         let result = sqlx::query(&sql)
@@ -193,6 +207,8 @@ impl<'a> BranchWorkspaceStore<'a> {
             .bind(new.task_branch)
             .bind(&now)
             .bind(new.workspace_root)
+            .bind(new.parent_branch_id)
+            .bind(new.created_by_session)
             .execute(self.pool)
             .await;
         if let Err(error) = result {
@@ -221,6 +237,8 @@ impl<'a> BranchWorkspaceStore<'a> {
             created_at: now,
             last_entered_at: None,
             deleted_at: None,
+            parent_branch_id: new.parent_branch_id.map(str::to_string),
+            created_by_session: new.created_by_session.map(str::to_string),
         })
     }
 
@@ -333,6 +351,8 @@ mod tests {
             working_copy: "cow-overlay",
             cleanup_token: Some("zfs:ah_1_2"),
             task_branch: Some("task-42"),
+            parent_branch_id: None,
+            created_by_session: None,
         }
     }
 

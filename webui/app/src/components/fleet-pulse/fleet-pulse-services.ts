@@ -16,6 +16,7 @@
 
 import type { AccountsSummary } from '@agent-harbor/webui-shared/lib/fleet-summary/accounts';
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import type { CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 import type {
   ActivityFrame,
   ActivitySample,
@@ -81,6 +82,12 @@ export interface FleetPulseServices {
   executorCount(): Promise<Feed<{ available: number; total: number }>>;
   /** Each executor's latest CPU sample (`GET /api/v1/fleet/executors/cpu`, gap G4). */
   executorCpu(): Promise<Feed<ExecutorCpu[]>>;
+  /**
+   * The fleet's CPU over `from`..`to`, one sample a minute: the average,
+   * highest and lowest load of the online executors and the counts
+   * (`GET /api/v1/fleet/executors/cpu/history`, gap G4).
+   */
+  executorCpuHistory(from: number, to: number): Promise<Feed<CpuStat[]>>;
   navigate(path: string): void;
   /** The clock; default `Date.now`. */
   now?: () => number;

@@ -47,7 +47,7 @@
   font-weight: 600;
   line-height: 1;
   font-variant-numeric: tabular-nums;
-  transition: background-color 120ms ease;
+  transition: background-color var(--motion-duration-fast) ease;
 }
 
 /* On the shown GUI choice (its own tinted fill), the box is a step of the accent. */
@@ -96,12 +96,6 @@
   color: color-mix(in oklab, var(--brand-primary) 72%, var(--text-primary));
   font-size: 12px;
   text-align: center;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .gsc-box {
-    transition: none;
-  }
 }
 
 /* The popup reads in the UI sans (production's menus); only the initials and

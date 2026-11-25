@@ -734,19 +734,19 @@ renumbered at its merge, as any colliding AREQ number is.
 
 An AREQ is in exactly one stage at a time:
 
-| Stage                | Means                                                                               | Computed from                                                                                     |
-| -------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card (see below)                                                       |
-| `approved`           | Approved (as worded, or after rewording), by the operator or by the approval policy | `[status:approved]` (the operator) or `[status:approved by policy:<value>]` (FM-AREQ50)           |
-| `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                             |
-| `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                            |
-| `reviewed`           | Their review passed                                                                 | the milestones' review records ([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)) |
-| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's `unstable` role branch                                               |
-| `landed on mainline` | They reached the mainline (`dev`)                                                   | reachability from the `mainline` role branch                                                      |
-| `shipped`            | They are in a release                                                               | reachability from a release tag                                                                   |
-| `rejected`           | The operator rejected it                                                            | `[status:rejected]`                                                                               |
-| `superseded`         | Another AREQ replaced it                                                            | `[status:superseded by <ID>]`                                                                     |
-| `withdrawn`          | Its proposer retracted it before approval                                           | `[status:withdrawn]`                                                                              |
+| Stage                | Means                                                                               | Computed from                                                                           |
+| -------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card (see below)                                             |
+| `approved`           | Approved (as worded, or after rewording), by the operator or by the approval policy | `[status:approved]` (the operator) or `[status:approved by policy:<value>]` (FM-AREQ50) |
+| `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                   |
+| `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                  |
+| `reviewed`           | Their review passed                                                                 | those milestones' `:review: passed <date> by <who>` property (see below)                |
+| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's `unstable` role branch                                     |
+| `landed on mainline` | They reached the mainline (`dev`)                                                   | reachability from the `mainline` role branch                                            |
+| `shipped`            | They are in a release                                                               | reachability from a release tag                                                         |
+| `rejected`           | The operator rejected it                                                            | `[status:rejected]`                                                                     |
+| `superseded`         | Another AREQ replaced it                                                            | `[status:superseded by <ID>]`                                                           |
+| `withdrawn`          | Its proposer retracted it before approval                                           | `[status:withdrawn]`                                                                    |
 
 The stages from `proposed` to `shipped` are the operator's ("These AREQs go from
 proposed to approved to planned to implemented, reivewed, merged into agents,
@@ -754,6 +754,16 @@ shipped into a release, etc."); `landed on mainline`, `rejected`, `superseded`
 and `withdrawn` are the "etc." (all kept, operator, 2026-11-19). A repository
 with no `unstable` branch skips `merged into agents`; one with no releases ends
 at `landed on mainline`.
+
+`implemented` and `reviewed` are told apart by two properties of the citing
+milestones (operator decision, 2026-11-24): `:status: completed`, which the
+completion gate sets (`ah milestone complete`, and `ah review milestone` through
+it), and `:review: passed <YYYY-MM-DD> by <who>`, which only a passing
+`ah review milestone` writes
+([Milestones-Files.md → Review Record](../ah-lib/specs/Milestones-Files.md#review-record);
+[CLI/review.md → ah review milestone](CLI/review.md#ah-review-milestone)). An
+AREQ is `reviewed` when every milestone citing it carries that line; a
+milestone completed without it leaves the AREQ `implemented`.
 
 The stage tags are read from the card's heading only, with or without code-span
 backticks around them. A `☐ Proposed` marker is the documentation conventions'

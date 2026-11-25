@@ -341,7 +341,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
       >
         <div
           ref={bar}
-          class="absolute inset-x-0 top-1/2 h-0.5 -translate-y-1/2 cursor-pointer overflow-hidden rounded-full bg-bdr-interactive/45 transition-[height] duration-200 group-hover/strip:h-1 group-focus-within/strip:h-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
+          class="absolute inset-x-0 top-1/2 h-0.5 -translate-y-1/2 cursor-pointer overflow-hidden rounded-full bg-bdr-interactive/45 transition-[height] duration-base group-hover/strip:h-1 group-focus-within/strip:h-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/40"
           role="group"
           tabIndex={0}
           aria-label="Session activity: when the task was active and idle. Left and right arrows step between events."
@@ -354,7 +354,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
           <For each={segments()}>
             {segment => (
               <div
-                class={`absolute inset-y-0 transition-colors duration-200 ${
+                class={`absolute inset-y-0 transition-colors duration-base ${
                   segment.kind === 'active'
                     ? 'bg-brand/75 group-hover/strip:bg-brand group-focus-within/strip:bg-brand'
                     : 'text-text-muted/70 bg-[repeating-linear-gradient(135deg,currentColor_0_1.5px,transparent_1.5px_4px)] group-hover/strip:text-text-muted group-focus-within/strip:text-text-muted'
@@ -404,7 +404,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                 }}
               >
                 <span
-                  class={`block rounded-full transition-[transform,opacity] duration-200 ease-out ${
+                  class={`block rounded-full transition-[transform,opacity] duration-base ease-out ${
                     DOT_CLASS[marker.kind]
                   } ${branchPoint ? 'h-[5px] w-[5px] outline outline-1 outline-offset-1 outline-brand/20 group-hover/strip:outline-brand/40' : 'h-1 w-1'} ${
                     current()

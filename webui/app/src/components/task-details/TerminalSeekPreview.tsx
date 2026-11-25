@@ -22,6 +22,7 @@ import { Show, createEffect, createSignal, onCleanup, onMount, type JSX } from '
 
 import type { TerminalAtMoment } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 
+import { disposeTerminal } from '../../lib/terminal-dispose';
 import { TERMINAL_FONT_PX } from '../../lib/terminal-layout';
 import { followTerminalTheme, terminalThemeColors } from '../../lib/terminal-theme';
 
@@ -87,7 +88,10 @@ export function TerminalSeekPreview(props: {
     onCleanup(() => {
       disposed = true;
       stopTheme();
-      term()?.dispose();
+      // No answer still loading writes into it once it is gone.
+      generation++;
+      const instance = term();
+      if (instance) disposeTerminal(instance);
     });
   });
 

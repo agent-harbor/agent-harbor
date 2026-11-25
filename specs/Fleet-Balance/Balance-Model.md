@@ -9,7 +9,7 @@ last_updated: 2026-11-24
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 >
-> ☐ **Amended (proposed 2026-11-24, awaiting the operator):** operator capacity
+> ☐ **Amended (proposed 2026-11-24; operator answers of 2026-11-25 recorded in [Operator-Capacity.md](Operator-Capacity.md)):** operator capacity
 > is the fourth supply, `O`
 > ([FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)).
 > The passages it changes are marked _Amended 2026-11-24_.

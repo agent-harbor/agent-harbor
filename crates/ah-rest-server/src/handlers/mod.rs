@@ -42,6 +42,7 @@ pub mod approval_surfaces;
 pub mod approvals;
 pub mod areqs;
 pub mod capability_policy;
+pub mod composer;
 pub mod compute_orders;
 pub mod credentials;
 pub mod delegated_agent_drafts;

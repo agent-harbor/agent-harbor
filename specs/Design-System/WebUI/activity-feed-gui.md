@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed expandes -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed expandes timelne -->
 
 # The activity feed (GUI) — specification
 
@@ -483,7 +483,10 @@ some sort"
   click (or Enter on focus) scrolls to that message and expands it.
   **Order:** outstanding feedback items (questions, approvals; TDP-AREQ22,
   FEED-53) stay first at the top of the column; the sticky message sits
-  directly under them, both fully visible, never overlapping. It reflows
+  directly under them, both fully visible, never overlapping. An open
+  question grows in place ([feedback.md](feedback.md) FB-26, FB-27): the
+  strip grows down over the feed and this sticky message, and takes its
+  collapsed height again when the question closes. The sticky message reflows
   nothing below it (an overlay over the scroll area with the scroll
   padding accounting for it), cross-fades ≤ 120 ms (instant under reduced
   motion), and works in both themes and for other operators' colours.
@@ -991,6 +994,41 @@ Styles` stories, the timeline's card view (`ActivityTimeline`,
   draws, the timeline search overlay, `AgentActivity`) are deleted.
   `withProvenPipeBytes` (FST-B-53) is a stories-only stand-in.
 
+### 3.14 The pending fork (2026-11-25)
+
+The operator (2026-11-25): "When I click a fork here button, the position
+where the fork starts should continue to show an indicator "The fork will
+start from here". In the instructions composer, the current "Fork Point"
+label at the top of the composer should read Fork Instructions. Both
+indicators should have a button that can be used to dismiss the potential
+fork. Once the fork is dismissed, the timelne gets back to normal (events
+past the fork point are no longer dimmed) and the instruction composer
+returns to its normal state". On the wording: "The in-timeline label for the
+fork can also be something shorter like "Fork starting point" or "Fork starts
+here". Up to you and the agent who will be working on the visual design to
+make it pretty".
+
+- **FST-B-57 The pending fork's marker.** The page holds at most one pending
+  fork (TDP-AREQ7); the feed draws it from the host's `forkCardId` (the card
+  the fork follows) and owns no fork state of its own. Where the fork starts
+  (the branch insertion point after that card), the point's hover-only
+  "Fork here" gives way to a full-width divider row, `.af-fork-marker`:
+  the label **Fork starts here** (12 px, weight 500, primary text) with the
+  fork icon tinted in `--status-waiting-text` (the one tint, shared with the
+  composer's "Fork Instructions" chip), a 24 px × button named "Cancel the
+  fork" (secondary text, the feed's hover fill and focus outline), and the
+  feed's neutral divider rules (`--af-edge`) either side, as the other
+  dividers (FST-B-5) draw them. No coloured frame and no left-edge accent
+  bar (Design-System.md "Borders" rule 7). The rows after it are dimmed
+  (`.af[data-dimmed]`, 45 %). Choosing another point moves the marker;
+  the × (or the composer's ×, or Esc in the composer) cancels the fork, and
+  the feed returns to normal: the point offers Fork here again and nothing
+  is dimmed.
+  _Check:_ `ActivityFeed.test.tsx` (marker, move, dismiss),
+  `BranchInsertionPoint.test.tsx`, `task-details-fork.test.tsx`; stories
+  `pages-taskdetails--card-fork-mode` (pending) and
+  `pages-taskdetails--card-fork-dismissed`.
+
 ## 4. Anti-patterns (in addition to FEED §8)
 
 - A style that wins vertical economy by hiding facts (AFP-AREQ1) or by
@@ -1103,8 +1141,8 @@ _Check:_ line says.
   focus (`:focus-within`; every entry is reachable with Tab or the feed's
   arrow keys, FEED-48). The time sits in a fixed slot that exists at rest
   (it changes opacity only), so revealing it moves nothing: 0 px layout
-  shift. The reveal fades in ≤ 120 ms, instantly under
-  `prefers-reduced-motion`.
+  shift. The reveal fades in ≤ 120 ms, instantly with
+  motion off (Design-System.md § Motion).
   _Check:_ the bounding boxes of the entry's text are identical before
   and during hover; Tab onto an earlier entry shows its time; the `hover`
   capture shows an earlier entry's time.
