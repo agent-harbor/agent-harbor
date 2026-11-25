@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), M8 (6130e8ee13); M9 (c4a1aa4b89) and M10 (35222f5063) queued; M12's question model (5bf3153ff3) queued; M13 with this change. Next: the e2e harness's ZCode agent type and M12's native-TUI matrix rows, then M14; M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
+  :next_steps: Landed 2026-11-24: M5 (96b45a5bb4), M22 (63e596abe4), M6 (56170d5b23), M4 (b3bf927419), M2 (4e4cc01cbf), M8 (6130e8ee13); M9 (c4a1aa4b89) and M10 (35222f5063) queued; M12's question model (5bf3153ff3) queued; M13 with this change. Next: M14 (resume, anti-halting and fault-injection matrices); M1 still lacks approval-prompt screens, hook trust and telemetry-host captures.
   :last_updated: 2026-11-25
-  :current_milestone: M12
+  :current_milestone: M14
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard Z.ai's first-party agent ZCode (`zcode`) as a native AgentSoftware::Zcode adapter at tier-1 parity (no ACP; Native TUI path); repair the OpenCode zai-coding-plan mapping alongside.
@@ -327,14 +327,15 @@
 
 ** M12: Native TUI Harness and Question-Automation Matrix
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M8 M9 M10
    :END:
 
 *** Deliverables
     - [X] =QuestionAgent::Zcode=, capability descriptor per captured fixtures, recognizer verdict, golden screen, mode-entry table (spec obligations 1–8): =AskUserQuestion= with Claude Code's schema from =agent-requests/zcode/0.18.0= (native only, not plan-mode-only); =recognize_zcode= (=StructuredChoice=) over real 80x24 captures (single, multi, and the =Review answers= negative), whose last-question answer adds the review Enter (=review_step=); modes =build= (default) and =plan= (=--mode plan=); =ah session= features map ZCode
-    - [ ] =matrix_native_tui.rs= and =native_tui_harness.rs= rows
-    - Deviations: the matrix rows need ZCode as an agent type of the end-to-end harness (=tests/e2e-tests/acp-client-runs-scenario=, where ZCode still falls back to OpenCode), which no milestone has yet; they land with it, next.
+    - [X] =matrix_native_tui.rs= and =native_tui_harness.rs= rows: =AgentType::Zcode= in the end-to-end harness (native TUI only, an isolated data root whose =provider_config.json= routes to the scenario proxy, =--mode yolo=, the prompt typed once =Type a prompt= is on screen); =e2e_native_tui_question_real_agent_zcode= drives the real 0.18.0 TUI under =ah agent record --native-tui-auto-answer=: the picker is recognized, answered (JWT), its review step submitted, and ZCode continues to the post-answer shell step
+    - Found and fixed on the way: the scenario proxy had no question agent for ZCode and =build_tool_call= no ZCode input shape, so a scenario =agentQuestion= was silently dropped; and the review step's Enter, written with the answer, was lost, so the recorder pipe now sends it once the =Review answers= panel is on screen (=review_step_visible=) and confirms only after the panel is gone.
+    - Not addressed here: =test_session_supervision_native_resume_history_matrix::zcode= fails with "declares no tested version range"; the cell is generated from the recovery registry entry (M5) and is M14's.
 
 *** Verification
     - test_name: test_capability_registry_matches_captured_fixtures_full_supported_set
@@ -345,6 +346,10 @@
       description: zcode has an explicit recognizer verdict backed by a golden screen
       status: passing
       file: crates/ah-scenario-format/tests/agent_question_tui.rs
+    - test_name: e2e_native_tui_question_real_agent_zcode
+      description: The real ZCode TUI asks a genuine AskUserQuestion that the recorder pipe answers, and continues past it
+      status: passing
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
 
 ** M13: Launcher, Recording, and Sandbox Matrix Extension
    :PROPERTIES:

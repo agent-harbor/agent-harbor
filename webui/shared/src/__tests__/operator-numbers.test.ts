@@ -8,9 +8,10 @@
 
 import { describe, expect, it } from 'vitest';
 
-import type { OperatorAttention, OperatorHistory } from '../lib/fleet-summary/model';
+import type { OperatorAttention, OperatorHistory, RemedySummary } from '../lib/fleet-summary/model';
 import {
   fmtCount,
+  keepsFromLimit,
   practicalLimit,
   sumAttention,
   sumResponses,
@@ -64,13 +65,52 @@ describe('near the practical limit', () => {
     forYou: 34,
     activeSeconds: 30 * 3600,
     spanMs: WEEK,
+    remedies: [] as RemedySummary[],
   };
+  const remedy = (action: string): RemedySummary => ({
+    id: action,
+    kind: action.split('.')[0] as RemedySummary['kind'],
+    action,
+    pool: 'any',
+    summary: action,
+    runs_inline: false,
+    href: '/',
+  });
 
   it('holds when the operator binds, most is resolved without them and they put in a full load', () => {
     const l = practicalLimit(base);
     expect(l.state).toBe('near-practical-limit');
     expect(l.share).toBeCloseTo(0.85);
     expect(l.healthyHours).toBe(25);
+    expect(l.left).toEqual([]);
+  });
+
+  it('needs the reasonable remedies exhausted, else remedies are left, the away-hours one first', () => {
+    const offered = [
+      remedy('backlog.unblock'),
+      remedy('operator.interview'),
+      remedy('release.stop_rented'),
+      remedy('operator.away_work'),
+    ];
+    const l = practicalLimit({ ...base, remedies: offered });
+    expect(l.state).toBe('remedies-left');
+    expect(l.left.map(r => r.action)).toEqual(['operator.away_work', 'operator.interview']);
+    // Another capacity's remedy keeps the fleet from the limit too.
+    expect(
+      practicalLimit({ ...base, remedies: [remedy('inference.add_subscription')] }).state,
+    ).toBe('remedies-left');
+    // Answering faster and releasing waste are not remedies towards the limit.
+    expect(
+      practicalLimit({
+        ...base,
+        remedies: [remedy('backlog.unblock'), remedy('release.stop_rented')],
+      }).state,
+    ).toBe('near-practical-limit');
+    // Remedies not read yet: the fourth condition is unproven.
+    expect(practicalLimit({ ...base, remedies: null }).state).toBe('remedies-left');
+    // Below the first three conditions the remedies do not matter.
+    expect(practicalLimit({ ...base, forYou: 10, remedies: offered }).state).toBe('normal');
+    expect(keepsFromLimit(remedy('compute.rent_managed'))).toBe(true);
   });
 
   it('does not hold when any condition fails', () => {

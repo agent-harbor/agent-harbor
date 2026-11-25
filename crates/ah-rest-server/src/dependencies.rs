@@ -180,6 +180,11 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
 /// statements, so a small pool serves it.
 const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 
+/// How often the hub checkpoints its SQLite WAL passively
+/// (`Database::spawn_wal_checkpointer`). At production's ingest rate (tens of
+/// KB/s) the WAL gains well under a MB between two checkpoints.
+const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Genesis tenant relations that no hosted serving path touches: the
 /// base-local `agents` and `runtimes` (SQLite local-mode stores only) and the
 /// durable-HA control plane `operations`, `shards`, `org_cell_routes`,
@@ -4986,6 +4991,10 @@ impl DefaultServerDependencies {
                 .await?,
             )
         };
+        // The WAL is checkpointed off the request path (HHP-M5, audit row
+        // X3); `wal_autocheckpoint` only bounds it should this fall behind.
+        // Nothing on PostgreSQL or in-memory SQLite.
+        let _wal_checkpointer = db.spawn_wal_checkpointer(HUB_WAL_CHECKPOINT_INTERVAL);
         if real_hosted {
             let names = config
                 .hosted_pg_names
@@ -5512,6 +5521,13 @@ impl DefaultServerDependencies {
                 ) {
                     Some(preparer) => task_executor.with_contract_preparer(preparer),
                     None => task_executor,
+                };
+            // NSP5: sessions admitted from a named starting point are
+            // prepared from its publication.
+            let task_executor =
+                match crate::named_starting_point_sessions::NamedSessions::from_config(&config) {
+                    Ok(sessions) => task_executor.with_named_sessions(sessions),
+                    Err(_) => task_executor,
                 };
             // Graph-Workflows GW4: a registered command's execution reaches
             // the SDK with a token bound to its own operation, at this

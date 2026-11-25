@@ -1,0 +1,51 @@
+{
+  "from": "2026-11-17T11:30:00Z",
+  "to": "2026-11-24T11:30:00Z",
+  "models": [
+    {
+      "model": "claude-opus-4",
+      "provider": "anthropic",
+      "billing": "subscription",
+      "tokens_per_sec_now": 421,
+      "input_tokens": 110865624,
+      "output_tokens": 105810245,
+      "cache_read_tokens": 347057604,
+      "cache_write_tokens": 24101223,
+      "api_rate_equivalent_usd": 10571.24
+    },
+    {
+      "model": "claude-sonnet-4",
+      "provider": "anthropic",
+      "billing": "subscription",
+      "tokens_per_sec_now": 348,
+      "input_tokens": 115476292,
+      "output_tokens": 87408463,
+      "cache_read_tokens": 262808113,
+      "cache_write_tokens": 19909706,
+      "api_rate_equivalent_usd": 1811.06
+    },
+    {
+      "model": "claude-haiku-4",
+      "provider": "anthropic",
+      "billing": "subscription",
+      "tokens_per_sec_now": 92,
+      "input_tokens": 57633358,
+      "output_tokens": 23002227,
+      "cache_read_tokens": 41915170,
+      "cache_write_tokens": 5239396,
+      "api_rate_equivalent_usd": 183.39
+    },
+    {
+      "model": "gpt-5-codex",
+      "provider": "openai",
+      "billing": "api",
+      "tokens_per_sec_now": 55,
+      "input_tokens": 28292739,
+      "output_tokens": 13801336,
+      "cache_read_tokens": 31436377,
+      "cache_write_tokens": 3143638,
+      "api_rate_equivalent_usd": 182.22
+    }
+  ],
+  "subscription_cost_usd": 183.97
+}

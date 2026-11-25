@@ -1,0 +1,82 @@
+#+TITLE: The Windows per-machine activation store has no scope for users who cannot write it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =agents= @ =2a8d96325c7= (a gap in the plan and the specs; nothing runs it yet)
+  :area: =crates/ah-activation-store= (the scope rule of BPP-M2q); IVA M5 (=milestones/Installed-Version-Activation.milestones.org=, the Windows launcher and staging)
+  :END:
+
+* Observed
+
+  =specs/Packaging.md= § Canonical Locations puts a per-machine MSI install's
+  activation store in =%ProgramData%\Agent Harbor\versions\<version>\=. IVA
+  M5 (=planned=) adds "a stable Windows =ah.exe= launcher that reads
+  activation-store =current.json=" and stages per-machine installs there.
+
+  No Windows launcher exports =AH_ACTIVATION_STORE= today: the only launchers
+  that do are =packaging/nfpm/launchers/agent-harbor-launcher=,
+  =packaging/portable/ah-launcher= and
+  =electron-app/build-resources/ah-macos-launcher.sh=, and IVA M5's baseline
+  row says "There is no stable Windows launcher or ProgramData/LocalAppData
+  activation hook". So nothing fails yet.
+
+  Once a launcher exports the per-machine store, it raises the question the
+  Linux native packages raised
+  (issues/2026-11-25-an-ordinary-users-ah-cannot-open-the-root-owned-native-package-activation-store.org):
+  the installer writes the store elevated, and a standard user's =ah.exe=
+  then reads it and needs to record its live references and pins somewhere.
+  What a standard user may do in =%ProgramData%\Agent Harbor= depends on the
+  ACL it inherits from =%ProgramData%= or the one the MSI sets; neither is
+  specified, and it was not measured on a Windows host for this issue.
+
+* Expected
+
+  =specs/Packaging.md= § Store access by other users (BPP-M2q, approved by
+  Zahary Karadjov 2026-11-25) states the rule for any "store that a
+  package's root script creates", but its mechanisms are POSIX ones: mode
+  1733 on =users/=, mode 0700 and the owner uid of =users/<uid>/=, =/proc=
+  for running processes. Not specified for Windows. Proposed:
+
+  - Before a Windows launcher exports the per-machine store (IVA M5), the
+    spec states the Windows form of the same scope: =users\<SID>\= under a
+    =users\= whose ACL lets Users create a subdirectory but not list or open
+    another's, each =users\<SID>\= owned by and accessible only to that SID
+    (and SYSTEM and Administrators), and the cleanup's process probe through
+    the Windows process and module APIs instead of =/proc=.
+  - The scope rule (by write access to the store root) and the shared read
+    lock (=LockFileEx= without =LOCKFILE_EXCLUSIVE_LOCK=, which Rust's
+    =File::lock_shared= uses) carry over to Windows as written; BPP-M2q's
+    library tests that use POSIX modes do not run there.
+
+* Evidence
+
+  - =specs/Packaging.md= § Canonical Locations, the Windows MSI row, and §
+    Store access by other users.
+  - =milestones/Installed-Version-Activation.milestones.org= M5's
+    deliverables and its baseline row for Windows Electron installers.
+  - =grep -rln AH_ACTIVATION_STORE packaging electron-app crates/ah-cli/src=
+    on =2a8d96325c7=: no Windows launcher.
+  - =LockFileEx= takes a shared lock unless =LOCKFILE_EXCLUSIVE_LOCK= is
+    given: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex
+
+* Suggested direction
+
+  Specify and test it as part of IVA M5, before its launcher exports the
+  store. An alternative is a per-user store on Windows that copies the
+  payload as the macOS user store does, which avoids sharing the store at
+  the cost of a copy per user; the operator rejected that (option C2) for
+  Linux on disk-cost grounds.
+
+* Ownership
+
+  Installed-Version-Activation M5 (no manager). Recorded by BPP (operator
+  decision AS8, Zahary Karadjov, 2026-11-25, bpp-answers-2026-11-25.md Part
+  12).
+
+* Related
+
+  - issues/2026-11-25-an-ordinary-users-ah-cannot-open-the-root-owned-native-package-activation-store.org
+  - =milestones/2026-11-02-Background-Process-Packaging.milestones.org= BPP-M2q.
+  - =specs/Packaging.md= § Windows Packaging.
