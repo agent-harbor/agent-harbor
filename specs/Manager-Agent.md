@@ -1656,6 +1656,19 @@ refuses it unless the session's execution contract was admitted for the caller
 (`POST /api/v1/sessions`). A sub-session never inherits the setting: the SDK
 removes it from an agent it copies.
 
+**A baseline launched from the command line** (`FM-AREQ4`, `FM-AREQ33`, approved
+by the operator 2026-11-24) names a launch configuration in its `managerFeed`
+setting, `launchConfig`, and every start, feed and fork of it carries the same one.
+It holds `workdir` (the launch's own directory, used instead of the fixed one; it may
+be inside a git repository, § The seed script), `env` (variables added to the
+agent's environment ahead of those the launch sets itself, which win),
+`appendSystemPromptFile` (passed as Claude Code's `--append-system-prompt-file`
+after its own arguments) and `pinnedExecutor` (the executor every process runs on,
+without executor selection: a resume or a fork finds the baseline's transcript only
+on the host and in the directory that wrote it). Each part is optional. A malformed
+one fails the launch, naming the part
+(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`).
+
 Every launch of one baseline uses the same fixed directory, `in_place`, the
 same account and the same MCP servers (`FM-AREQ38`): the executor adds
 `--strict-mcp-config` after the setting's arguments (`manager_feed_cli_args`),
