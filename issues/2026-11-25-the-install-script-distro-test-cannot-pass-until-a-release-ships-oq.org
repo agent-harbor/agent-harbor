@@ -1,0 +1,69 @@
+#+TITLE: The install-script distro test cannot pass until a release ships oq
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ 121a64da9d5 (agents), release dry run 45646594613
+  :area: =install/lib/common.sh=, =tests/install-script-distro-test/distro-test.sh=, =.github/workflows/install-script-distro-test.yml=
+  :END:
+
+* Observed
+
+  Release dry run 45646594613 (dispatched on =agents= at 121a64da9d5) calls
+  =install-script-distro-test.yml=. Every distribution whose =EXPECTATIONS=
+  row in =tests/install-script-distro-test/distro-test.sh= is =installed=
+  failed: ubuntu 22.04 and 24.04, debian 11 and 12, fedora 41, almalinux 9,
+  rockylinux 9 and centos stream9. The four rows that expect =fails= or
+  =refused= (archlinux, alpine, opensuse leap, gentoo) passed.
+
+  Each failing job installs =agent-harbor 0.6.17-1= from the production
+  repositories (debian:12: =Get:333 https://apt.agent-harbor.com
+  stable/main amd64 agent-harbor amd64 0:0.6.17-1=), then stops in the
+  installer's verification step:
+
+  #+begin_example
+  ==> Verifying agent-harbor
+  [INFO] Verified: ah --version
+  [ERROR] Verification failed: 'oq --version' did not succeed.
+  [ERROR] Native installation failed
+  #+end_example
+
+  The verification list comes from =install/lib/common.sh= (the function
+  that prints ="ah --version" "oq --version" "agentharborfs-fuse --help"=),
+  which 22c9ef373ad (BPP-M2p) made unconditional. v0.6.17 (a7bee7c3209)
+  ships no =oq=: the packaging that bundles it (93a7818fac5, e3cd5fe392b,
+  d456b672338) landed after that tag. So the branch's installer verifies a
+  binary that no published package has. The test will stay red on every
+  dry run and nightly run until a release carrying =oq= is published.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § Testing describes
+  =install-script-distro-test.yml= as "a branch's bundle against the
+  production repositories, on each listed distribution, with the expected
+  outcome per distribution". Its purpose there is that release dry runs and
+  the nightly run tell us whether the install path works. When a run is red
+  for a reason every run shares, a new regression in the install path is
+  hidden behind it.
+
+  The spec does not say what the test should do when the branch's installer
+  expects more than the published release provides. Options, each needing an
+  operator decision because each changes what the test proves:
+
+  1. Record the skew in =EXPECTATIONS=. The eight =installed= rows become
+     =fails= with the text ="Verification failed: 'oq --version'"=, and the
+     first release that ships =oq= surfaces as an unexpected pass that
+     restores them. This weakens the assertion until then.
+  2. In release dry runs, install from the packages the dry run itself built
+     (a local repository in the build's layout) instead of production, and
+     keep the production-repository run for the nightly job.
+  3. Make the installer verify only the binaries the installed package
+     version provides.
+
+* Related
+
+  - =2026-11-19-the-release-never-checks-oq-in-the-packages-it-ships-and-never-installs-from-the-arch-and-alpine-repositories.org=
+  - Operator decision H2 (a), 2026-11-25 (612ec03c1dd): the test moved from
+    =nix-ci.yml= to the nightly run and the release dry run.
+  - Milestone =milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org= (IS-M2).

@@ -7189,7 +7189,11 @@
           "catalog.read",
           "secret.plaintext.read",
           "process.ambient",
-          "plugin.resources"
+          "plugin.resources",
+          "intent.open-page",
+          "intent.session.open-popup",
+          "intent.account.switch",
+          "intent.input-command.prepare"
         ]
       },
       "CapabilityPolicy": {
@@ -7757,6 +7761,26 @@
                 "enum": [
                   "ambient"
                 ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The sessions an intent capability reaches.",
+            "required": [
+              "sessions",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "intent-sessions"
+                ]
+              },
+              "sessions": {
+                "$ref": "#/components/schemas/IntentSessionReach",
+                "description": "`viewed` or `any`."
               }
             }
           },
@@ -16284,6 +16308,14 @@
             "description": "The task's title (its prompt's first line), when the server knows it."
           }
         }
+      },
+      "IntentSessionReach": {
+        "type": "string",
+        "description": "Which sessions an intent capability reaches (`specs/Intents.md` § The\nfirst intent forms). `any` covers `viewed`.",
+        "enum": [
+          "viewed",
+          "any"
+        ]
       },
       "IssueDeviceTokenRequest": {
         "type": "object",

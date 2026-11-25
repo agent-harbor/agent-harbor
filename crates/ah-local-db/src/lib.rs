@@ -49,6 +49,7 @@ pub mod executor_gateways;
 pub mod executor_policy;
 pub mod executor_team_authorizations;
 pub mod fork_sessions;
+pub mod group_commit;
 pub mod history;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;

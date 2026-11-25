@@ -69,6 +69,51 @@ pub const DEFAULT_CAP_PERCENT_OF_HOST: u64 = 25;
 /// never takes more than this.
 pub const DEFAULT_CAP_CEILING: u64 = 8 * GIB;
 
+/// The default cap's ceiling for `component` when no cap variable is set.
+///
+/// The daemon's is 2 GiB, a quarter of the 8 GiB other components get: a
+/// healthy daemon stays at 0.4-0.8 GB (nixos-ci-bare-004, 2026-11-23/24,
+/// 0.5 GB after 3 h 22 min), while the 8 GiB default let the daemon on a
+/// 30 GB workstation reach 6.7 GB and wedge it for ten hours before the kernel
+/// killed it (AH-MEM-CAP). At 2 GiB the same growth (1.8 GB/h) stops the
+/// daemon within the hour and leaves the host's memory to its sessions; a
+/// stopped daemon is started again by the next `ah` command that needs it
+/// (specs/Process-Memory-Bounds.md, PMB-AREQ2).
+pub fn default_cap_ceiling(component: &str) -> u64 {
+    match component {
+        "daemon" => DAEMON_DEFAULT_CAP_CEILING,
+        _ => DEFAULT_CAP_CEILING,
+    }
+}
+
+/// The daemon's default cap ceiling ([`default_cap_ceiling`]).
+pub const DAEMON_DEFAULT_CAP_CEILING: u64 = 2 * GIB;
+
+/// The cap `component` runs under, as `lookup` (an environment) configures it,
+/// with `available` memory: its own variable ([`component_cap_env`]), else
+/// [`CAP_ENV`], else the default up to [`default_cap_ceiling`]. Returns the
+/// cap (`None`: no guard), what was wrong with a setting that does not parse,
+/// and the variable that was read. [`MemoryGuard::from_env_up_to`] resolves a
+/// process's own cap the same way; a spawner uses this to know the cap of the
+/// process it starts (`specs/Process-Memory-Bounds.md` § Placement).
+pub fn resolve_component_cap(
+    component: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+    available: Option<u64>,
+) -> (Option<u64>, Option<String>, String) {
+    let component_env = component_cap_env(component);
+    let (variable, setting) = match lookup(&component_env) {
+        Some(value) => (component_env, Some(value)),
+        None => (CAP_ENV.to_string(), lookup(CAP_ENV)),
+    };
+    let (cap, problem) = resolve_cap_up_to(
+        setting.as_deref(),
+        available,
+        default_cap_ceiling(component),
+    );
+    (cap, problem, variable)
+}
+
 /// The exit status of a process the guard had to exit itself
 /// (`EX_TEMPFAIL`: a temporary failure that a relaunch is invited to retry).
 pub const FORCED_EXIT_STATUS: i32 = 75;
