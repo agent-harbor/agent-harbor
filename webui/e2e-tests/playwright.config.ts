@@ -273,6 +273,9 @@ export default defineConfig({
         '**/complete-rest-m13-open-ide-modes.spec.ts',
         '**/complete-rest-m66-task-details-starting-points.spec.ts',
         '**/complete-rest-m66-task-details-ah-browser.spec.ts',
+        // NSP5: the task page's contraction record (removed repositories and
+        // why), on the M66 task-details fixture.
+        '**/nsp5-task-details-contraction.spec.ts',
         '**/complete-rest-m17-custom-form-feedback.spec.ts',
         '**/share-task.spec.ts',
         '**/spec-suggestions.spec.ts',
