@@ -129,7 +129,7 @@ function simSidebar(
   scenario: SimScenario,
   speed: number,
   width = 288,
-  dialog?: { focus?: Indicator; today?: boolean },
+  dialog?: { focus?: Indicator | null; today?: boolean },
 ) {
   const vm = createWorkspaceSidebarVM(
     createStandInWorkspaceSidebarServices({
@@ -156,6 +156,8 @@ function simSidebar(
 }
 
 type SimArgs = { scenario: SimScenario; speed: 1 | 10 };
+/** The dialog's entry: the tray (no tile, `none`) or a strip tile (its "came from" highlight). */
+type SimDialogArgs = SimArgs & { focus: 'none' | Indicator };
 
 /**
  * A simulated fleet driving the strip in real time through the same service
@@ -304,17 +306,19 @@ export const DrillInferenceToday: Story = { render: () => sidebar('today', { ope
 /** Backlog on a server of today. */
 export const DrillBacklogToday: Story = { render: () => sidebar('today', { open: 'backlog' }) };
 
-/** The strip opens the dialog; a factor opens its drill-down; back returns. */
+/** The strip opens the dialog; Capacity and waste opens, a capacity opens its drill-down; Escape closes it. */
 export const OpenAndDrill: Story = {
   render: () => sidebar('above'),
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
     const canvas = within(canvasElement);
     const body = within(canvasElement.ownerDocument.body);
     await userEvent.click(await canvas.findByTestId('fleet-pulse-strip'));
+    await userEvent.click(await body.findByTestId('fleet-node-capacity'));
     await userEvent.click(await body.findByTestId('fleet-factor-compute'));
     await expect(await body.findByTestId('fleet-chart-compute-supply')).toBeVisible();
-    await userEvent.click(body.getByTestId('fleet-back'));
-    await expect(await body.findByTestId('fleet-balance')).toBeVisible();
+    await userEvent.keyboard('{Escape}');
+    await waitFor(() => expect(body.queryByTestId('fleet-area-factor:compute')).toBeNull());
+    await expect(body.getByTestId('fleet-balance')).toBeVisible();
   },
 };
 
@@ -440,17 +444,25 @@ export const DialogFromCpu: Story = {
   render: () => sidebar('onTarget', { open: 'overview', focus: 'cpu', cpu: 'overloaded' }),
 };
 
-/** The dialog over the simulated fleet, live; controls: the scenario and the speed. */
-export const DialogSimulated: StoryObj<SimArgs> = {
-  args: { scenario: 'busy', speed: 10 },
+/**
+ * The dialog over the simulated fleet, live; controls: the scenario, the
+ * speed and the entry (`focus`: none, the tray's entry with no tile
+ * highlighted, by default; or the strip tile it was opened from).
+ */
+export const DialogSimulated: StoryObj<SimDialogArgs> = {
+  args: { scenario: 'busy', speed: 10, focus: 'none' },
   argTypes: {
     scenario: {
       control: 'select',
       options: ['calm', 'busy', 'overloaded', 'away', 'remedies-left', 'limit', 'capped'],
     },
     speed: { control: 'inline-radio', options: [1, 10] },
+    focus: { control: 'inline-radio', options: ['none', 'sessions', 'burn', 'cpu'] },
   },
-  render: args => simSidebar(args.scenario, Number(args.speed), 288, { focus: 'cpu' }),
+  render: args =>
+    simSidebar(args.scenario, Number(args.speed), 288, {
+      focus: args.focus === 'none' ? null : args.focus,
+    }),
 };
 
 /**
@@ -467,7 +479,8 @@ export const DialogNearLimit: Story = {
 /**
  * Remedies left: the same load and autonomy, but the away hours go unused
  * and the interview is open, so the bottleneck stands and they follow
- * "What's left before the practical limit", the away-hours remedy first.
+ * "What's left before the practical limit", the away-hours remedy first;
+ * the rented machine idles, so a release remedy follows them.
  */
 export const DialogRemediesLeft: Story = {
   render: () => simSidebar('remedies-left', 10, 288, {}),
@@ -475,7 +488,8 @@ export const DialogRemediesLeft: Story = {
 
 /**
  * Inference capped by the workspace's policy: the bottleneck is "inference,
- * at the workspace's limit" and no subscription is offered.
+ * at the workspace's limit" (wording awaiting the operator) and no
+ * subscription is offered.
  */
 export const DialogAcquisitionCapped: Story = {
   render: () => simSidebar('capped', 10, 288, {}),
@@ -486,9 +500,9 @@ export const DialogTreeCommits: Story = {
   render: () => sidebar('onTarget', { open: 'overview', path: ['commits', 'repo:agent-harbor'] }),
 };
 
-/** The tree: Token burn's details (per model, the API-rate equivalent) in place of your numbers. */
+/** The tree: Token burn's details (per model, the API-rate equivalent) in place of your numbers (`agent-harbor://fleet/burn`). */
 export const DialogTreeBurn: Story = {
-  render: () => sidebar('onTarget', { open: 'overview', focus: 'burn' }),
+  render: () => sidebar('onTarget', { open: 'overview', path: ['burn'] }),
 };
 
 /** The tree: Fleet CPU's machines, one machine open below its row. */

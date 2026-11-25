@@ -8,26 +8,28 @@
  * POP-24). The tray popup presents the same content in its own window
  * (Fleet-Popup.md).
  *
- * The overview (the operator, 2026-11-25), top to bottom:
- * - **Indicators**: the strip's three tiles in detail, over 1 h or 24 h:
- *   sessions working and waiting with the response time, the burn against
- *   its target, the fleet CPU's average, highest and lowest load with the
- *   executors' status. The tile that opened the dialog is in focus.
+ * A tree of expanding details (Fleet-Summary.md § The tree of details).
+ * The root (the operator, 2026-11-25), top to bottom:
+ * - **Indicators**: the strip's three tiles side by side, each a node whose
+ *   details open below the row (the large plot over 1 h or 24 h, then its
+ *   kind's detail). The tile the dialog was opened from has its Details
+ *   focused and a transient "came from here" fill until another node opens.
+ * - **You**: four of the operator's numbers, each a node.
  * - **The bottleneck**: "The current bottleneck is …" with its numbers, and
  *   the remedies phrased as outcomes ("Make Agent Harbor more autonomous
  *   by …").
- * - **Capacity now**: you, accounts, machines and ready work on one scale
- *   with the throughput rule and each one's trend; a row opens its
- *   drill-down.
- * - **Going to waste** and **What changed** (the bottleneck's last changes).
+ * - **Capacity and waste** and **What changed**: rows with a live one-line
+ *   summary; opened, the row is the header of its area (the four
+ *   capacities with their drill-downs and what goes to waste; the
+ *   bottleneck's last changes).
  *
- * A drill-down replaces the body in place (a back button returns), with its
- * time range (1 h, 24 h, 7 d) above the plots it scopes. Anything whose data
- * the server does not serve shows the designed unavailable state naming
- * what is missing.
+ * Escape closes the deepest open node (its button takes the focus back),
+ * the dialog only when nothing is open. An opened area scrolls into view
+ * below the sticky trail. Anything whose data the server does not serve
+ * shows the designed unavailable state naming what is missing.
  */
 
-import { For, Match, Show, Switch, createMemo, onMount, type JSX } from 'solid-js';
+import { For, Match, Show, Switch, createMemo, onCleanup, onMount, type JSX } from 'solid-js';
 
 import { CpuBars } from '@agent-harbor/webui-shared/components/charts/CpuBars';
 import { CpuLoadChart } from '@agent-harbor/webui-shared/components/charts/CpuLoadChart';
@@ -47,6 +49,7 @@ import { fmtLoad } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series
 import {
   INDICATOR_BUCKET_MS,
   bucketActivity,
+  stepSeries,
   type IndicatorRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/indicators';
 import {
@@ -86,33 +89,64 @@ import {
 import { ResponseIcon, burnGlyph } from './FleetPulseStrip';
 import type { ActivitySpan, FleetPulseVM, Indicator } from './fleet-pulse-vm';
 
-const FACTOR_NAME: Record<Factor, string> = {
-  operator: 'Operator',
-  inference: 'Inference',
-  compute: 'Compute',
-  backlog: 'Backlog',
-};
-
+/** What each capacity measures, in one line (the user-facing names: You, Accounts, Machines, Ready work). */
 const FACTOR_BLURB: Record<Factor, string> = {
-  operator:
-    'Your attention: the sessions you can keep answered over the next 5 hours, from how fast you answer and how much attention each session needs.',
-  inference: 'LLM quota on your accounts, in sessions it can sustain for the next 5 hours.',
-  compute: 'Room on your executors for more sessions, by CPU, memory and slots.',
-  backlog: 'Ready work: running sessions plus milestones and issues ready to start.',
+  operator: 'The sessions you can keep answered over the next 5 hours.',
+  inference: "The sessions your accounts' quota can sustain over the next 5 hours.",
+  compute: 'Room on your machines for more sessions (CPU, memory, slots).',
+  backlog: 'Sessions running plus milestones and issues ready to start.',
 };
 
 const LABEL = 'text-[11px] font-semibold uppercase tracking-wide text-secondary';
+
+/**
+ * A node's disclosure chevron: points right while closed and turns down
+ * while open. A remedy, which goes somewhere, ends in an arrow instead.
+ */
+function Chevron(props: { open: boolean; class?: string }): JSX.Element {
+  return (
+    <svg
+      class={`inline-block h-3 w-3 flex-none transition-transform duration-fast ${props.open ? 'rotate-90' : ''} ${props.class ?? 'text-secondary'}`}
+      viewBox="0 0 12 12"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+      data-chevron={props.open ? 'open' : 'closed'}
+    >
+      <path d="M4.5 2.5 8 6l-3.5 3.5" />
+    </svg>
+  );
+}
+
+/** A node's row: the hover fill closed; open, the selected fill with heading text. */
+function nodeRowClass(open: boolean): string {
+  return `rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+    open ? 'bg-surface-hover text-heading' : 'hover:bg-surface-hover'
+  }`;
+}
+
+/** The tone of a CPU load, the charts' threshold: above the ideal amber, overloaded (above the cores) red. */
+function loadTone(load: number, overloaded = load > 1): string {
+  if (overloaded) return 'text-status-error-text';
+  return load > CPU_TARGET ? 'text-status-warning-text' : '';
+}
 
 const clockTime = (t: number) =>
   new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
 const dayTime = (t: number) =>
   new Date(t).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
-const timeFormat = (range: SummaryRange) =>
-  range === '7d' || range === '30d' ? dayTime : clockTime;
+/** An axis's times: the clock within an hour, the weekday too over a day or more (a day's ends share a clock time). */
+const timeFormat = (range: SummaryRange | IndicatorRange) => (range === '1h' ? clockTime : dayTime);
+/** The sessions' step lines bucket a minute over the hour (no jitter per 15 s sample), 5 minutes over the day. */
+const SESSIONS_STEP_MS: Record<IndicatorRange, number> = { '1h': 60_000, '24h': 300_000 };
 const sessionsFmt = (v: number) => fmtSessions(v);
 const pctFmt = (v: number) => `${Math.round(v)}%`;
 const shareFmt = (v: number) => `${Math.round(v * 100)}%`;
-const hoursFmt = (h: number) => (h < 10 ? h.toFixed(1).replace(/\.0$/, '') : String(Math.round(h)));
+const hoursFmt = (h: number) =>
+  h < 10 ? h.toFixed(1).replace(/\.0$/, '') : fmtCount(Math.round(h));
 
 /** The designed state of a read the server does not serve (or that failed). */
 export function Unavailable(props: {
@@ -184,10 +218,10 @@ export function perishableLines(snapshot: BalanceSnapshot | null, now: number): 
       const hours = (Date.parse(p.resets_at) - now) / 3_600_000;
       if (hours >= 0 && hours <= 24)
         out.push(
-          `${hoursFmt(p.session_hours)} session-hours of ${p.account} quota reset unused in ${Math.max(1, Math.round(hours))} h`,
+          `${hoursFmt(p.session_hours)} session-hours of ${p.account} quota reset unused in ${fmtDuration(Math.max(1, Math.round(hours)) * 3600)}`,
         );
     } else if (p.idle_hours > 1) {
-      out.push(`${p.executor} has idled ${hoursFmt(p.idle_hours)} h (rented)`);
+      out.push(`${p.executor} has idled ${fmtDuration(p.idle_hours * 3600)} (rented)`);
     }
   }
   return out;
@@ -220,33 +254,45 @@ function cpuDetail(vm: FleetPulseVM): string {
   return parts.length > 0 ? parts.join(' · ') : 'At the ideal';
 }
 
-function RangeSwitch(props: { vm: FleetPulseVM }): JSX.Element {
-  const ranges: SummaryRange[] = ['1h', '24h', '7d'];
+/** A window switch, the one segmented control (`.segmented`) as a radio group. */
+function Segmented<T extends string>(props: {
+  label: string;
+  options: readonly T[];
+  value: T;
+  onChange: (value: T) => void;
+  testId: (value: T) => string;
+}): JSX.Element {
   return (
-    <div
-      role="radiogroup"
-      aria-label="Time range"
-      class="inline-flex rounded-md border border-bdr-subtle p-0.5"
-    >
-      <For each={ranges}>
+    <div role="radiogroup" aria-label={props.label} class="segmented">
+      <For each={props.options}>
         {r => (
           <button
             type="button"
             role="radio"
-            aria-checked={props.vm.range() === r}
-            class={`rounded px-2 py-0.5 text-[11px] tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
-              props.vm.range() === r
-                ? 'bg-surface-hover font-semibold text-heading'
-                : 'text-secondary hover:text-heading'
-            }`}
-            onClick={() => props.vm.setRange(r)}
-            data-testid={`fleet-range-${r}`}
+            aria-checked={props.value === r}
+            class="segmented-item tabular-nums"
+            onClick={() => props.onChange(r)}
+            data-testid={props.testId(r)}
           >
             {r}
           </button>
         )}
       </For>
     </div>
+  );
+}
+
+const DRILL_RANGES: readonly SummaryRange[] = ['1h', '24h', '7d'];
+
+function RangeSwitch(props: { vm: FleetPulseVM }): JSX.Element {
+  return (
+    <Segmented
+      label="Time range"
+      options={DRILL_RANGES}
+      value={props.vm.range()}
+      onChange={r => props.vm.setRange(r)}
+      testId={r => `fleet-range-${r}`}
+    />
   );
 }
 
@@ -276,7 +322,8 @@ function Plot(props: {
 
 function SupplyPlot(props: { vm: FleetPulseVM; factor: Factor }): JSX.Element {
   const vm = props.vm;
-  const name = () => FACTOR_NAME[props.factor];
+  const name = () => CAPACITY_NAME[props.factor];
+  const phrase = () => BOTTLENECK_PHRASE[props.factor];
   const data = createMemo(() => {
     const h = vm.history();
     if (h.state !== 'ready') return null;
@@ -292,21 +339,21 @@ function SupplyPlot(props: { vm: FleetPulseVM; factor: Factor }): JSX.Element {
   });
   return (
     <Plot
-      title={`${name()} supply and throughput`}
-      blurb={`In sustainable sessions. Shaded: the hours ${name().toLowerCase()} was the limit.`}
+      title={`${name()}: capacity and throughput`}
+      blurb={`In sessions. Shaded: the hours the bottleneck was ${phrase()}.`}
       testId={`fleet-plot-${props.factor}-supply`}
     >
       <Show when={data()} fallback={<Unavailable feed={vm.history()} what="Balance history" />}>
         <TimeSeriesChart
-          title={`${name()} supply and throughput in sustainable sessions`}
+          title={`${name()}: capacity and throughput in sessions`}
           series={[
-            { id: 'supply', label: `${name()} supply`, points: data()!.supply, area: true },
+            { id: 'supply', label: `${name()} capacity`, points: data()!.supply, area: true },
             { id: 'throughput', label: 'Throughput', points: data()!.throughput },
           ]}
           span={vm.rangeSpan()}
           format={sessionsFmt}
           formatTime={timeFormat(vm.range())}
-          bands={{ label: `${name()} limiting`, spans: data()!.bound }}
+          bands={{ label: `The bottleneck: ${phrase()}`, spans: data()!.bound }}
           testId={`fleet-chart-${props.factor}-supply`}
         />
       </Show>
@@ -316,27 +363,24 @@ function SupplyPlot(props: { vm: FleetPulseVM; factor: Factor }): JSX.Element {
 
 const LOSS_TEXT: Record<Factor, { title: string; blurb: string; figure: (h: string) => string }> = {
   compute: {
-    title: 'CPU-induced inference loss',
-    blurb:
-      'Sessions your quota and ready work could have run while the executors had no room: min(inference, backlog, operator) − compute, in the hours compute bound.',
+    title: 'Lost to full machines',
+    blurb: 'Sessions accounts, ready work and you could have run while machines were the limit.',
     figure: h => `${h} session-hours lost`,
   },
   inference: {
-    title: 'Compute idle for want of accounts',
-    blurb:
-      'Sessions the executors had room for and ready work to fill while no account could serve them: min(compute, backlog, operator) − inference, in the hours inference bound.',
+    title: 'Machines idle for want of accounts',
+    blurb: 'Sessions machines, ready work and you could have run while accounts were the limit.',
     figure: h => `${h} session-hours idle`,
   },
   backlog: {
-    title: 'Capacity starved of ready work',
-    blurb:
-      'Sessions quota and executors could have run with nothing ready: min(compute, inference, operator) − backlog, in the hours the backlog bound.',
+    title: 'Idle for want of ready work',
+    blurb: 'Sessions accounts, machines and you could have run while ready work was the limit.',
     figure: h => `${h} session-hours starved`,
   },
   operator: {
     title: 'Capacity waiting on you',
     blurb:
-      'Sessions quota, executors and ready work could have run while sessions waited on you: min(inference, compute, backlog) − operator, in the hours you were the limit.',
+      'Sessions accounts, machines and ready work could have run while your answers were the limit.',
     figure: h => `${h} session-hours waiting`,
   },
 };
@@ -451,14 +495,14 @@ function ComputeView(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <>
       <Plot
-        title="Fleet CPU now"
-        blurb={`Each executor's CPU demand along the line, the most loaded at the left. The thin line is the ideal (${Math.round(CPU_TARGET * 100)}% of each machine's cores): a healthy fleet is a straight line on it; idle machines dip below it; CPU demand the cores cannot serve (PSI CPU pressure, else load beyond the cores, or steal) rises above it, shaded toward red; offline machines are the dotted right end, in proportion to their number.`}
+        title="CPU per machine now"
+        blurb={`The most loaded at the left; the thin line is the ideal (${Math.round(CPU_TARGET * 100)}%), demand above it shaded toward red, offline machines dotted at the right.`}
         figure={cpuDetail(vm)}
         testId="fleet-plot-compute-profile"
       >
         <Show
           when={cpuRows(vm)}
-          fallback={<Unavailable feed={vm.executorCpu()} what="Fleet CPU" height={96} />}
+          fallback={<Unavailable feed={vm.executorCpu()} what="CPU per machine" height={96} />}
         >
           <CpuProfile
             class="h-24 w-full"
@@ -471,13 +515,13 @@ function ComputeView(props: { vm: FleetPulseVM }): JSX.Element {
       </Plot>
       <SupplyPlot vm={vm} factor="compute" />
       <Plot
-        title="Executor CPU utilization"
-        blurb={`Busy cores as a share of each executor's cores over the range. The thin line is the ideal, ${Math.round(CPU_TARGET * 100)}%.`}
+        title="CPU per machine over time"
+        blurb={`Busy share of each machine's cores; the thin line is the ideal (${Math.round(CPU_TARGET * 100)}%).`}
         testId="fleet-plot-compute-cpu"
       >
         <Show
           when={cpu()}
-          fallback={<Unavailable feed={vm.executorHistory()} what="Executor CPU utilization" />}
+          fallback={<Unavailable feed={vm.executorHistory()} what="CPU per machine over time" />}
         >
           <Multiples
             rows={cpu()!}
@@ -491,21 +535,21 @@ function ComputeView(props: { vm: FleetPulseVM }): JSX.Element {
       <LossPlot vm={vm} factor="compute" />
       <Plot
         title="Sessions per machine"
-        blurb="Active sessions on each machine, from the live activity stream."
+        blurb="Working sessions on each machine, from the live activity stream."
         testId="fleet-plot-compute-machines"
       >
         <Show
           when={machines().length > 0}
           fallback={
             <p class="text-[11px] text-muted">
-              No per-machine breakdown: this server reports this machine only.
+              No per-machine breakdown: this server reports one machine only.
             </p>
           }
         >
           <Multiples
             rows={machines()}
             span={vm.span()}
-            label={(n, l) => `${n} active sessions, now ${l}`}
+            label={(n, l) => `${n} working sessions, now ${l}`}
             testId="fleet-machine-multiples"
           />
         </Show>
@@ -546,8 +590,10 @@ function InferenceView(props: { vm: FleetPulseVM }): JSX.Element {
       />
       <Plot
         title="Account windows"
-        blurb="Each account's limit window nearest its cap, in percent used. Every account at its limit at once is a span with no usable account."
-        figure={noUsable() ? `${hoursFmt(noUsable()!.hours)} h with no usable account` : null}
+        blurb="Each account's limit window nearest its cap, in percent used."
+        figure={
+          noUsable() ? `${fmtDuration(noUsable()!.hours * 3600)} with no usable account` : null
+        }
         testId="fleet-plot-inference-accounts"
       >
         <Show
@@ -604,8 +650,8 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
     <>
       <SupplyPlot vm={vm} factor="operator" />
       <Plot
-        title="Response latency"
-        blurb="How long sessions waited for your answer: the median and the 90th percentile per hour; dashed, the median counted only while you were present. The thin line is your response target."
+        title="Your answer time"
+        blurb="How long sessions waited for your answer, per hour; dashed, only while you were present."
         figure={(() => {
           const s = vm.responseStat();
           return s ? `${s.kind === 'median' ? 'median' : 'longest wait now'} ${s.text}` : null;
@@ -617,7 +663,7 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
           fallback={<Unavailable feed={vm.operatorHistory()} what="Response latency" />}
         >
           <TimeSeriesChart
-            title="Operator response latency, median and present median, in minutes"
+            title="Your answer time, the median and the median while present, in minutes"
             series={[
               {
                 id: 'p50',
@@ -635,7 +681,9 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
             format={v => durationFmt(v * 60)}
             formatTime={timeFormat(vm.range())}
             reference={
-              target() ? { value: target()! / 60, label: `Target ${durationFmt(target()!)}` } : null
+              target()
+                ? { value: target()! / 60, label: `Target ${durationFmt(target()!)}`, dashed: true }
+                : null
             }
             testId="fleet-chart-operator-latency"
           />
@@ -643,7 +691,7 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
       </Plot>
       <Plot
         title="Waiting for input"
-        blurb="Sessions waiting on you, over the last hour, from the inbox as this page recorded it."
+        blurb="Over the last hour, from the inbox as this page recorded it."
         figure={vm.waitingOnYou() !== null ? `${vm.waitingOnYou()} waiting now` : null}
         testId="fleet-plot-operator-waiting"
       >
@@ -662,7 +710,7 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
       <LossPlot vm={vm} factor="operator" />
       <Plot
         title="Who answered"
-        blurb="Requests answered by you, by the fleet manager and automatically, over the range. Every request the manager or a rule answers is attention you keep."
+        blurb="Requests answered by you, by the fleet manager and automatically, over the range."
         testId="fleet-plot-operator-answered"
       >
         <Show
@@ -687,7 +735,7 @@ function OperatorView(props: { vm: FleetPulseVM }): JSX.Element {
       </Plot>
       <Plot
         title="Attention"
-        blurb="Your active minutes per hour by surface, your input volume and the reading estimate, from your own daemon. Only you see it."
+        blurb="Your active minutes per hour by surface, from your own daemon. Only you see it."
         testId="fleet-plot-operator-attention"
       >
         <Unavailable
@@ -718,7 +766,7 @@ function BacklogView(props: { vm: FleetPulseVM }): JSX.Element {
       <SupplyPlot vm={vm} factor="backlog" />
       <Plot
         title="Ready and running work"
-        blurb="Work ready to start (milestones whose dependencies are done, ready issues) against the sessions running it."
+        blurb="Milestones and issues ready to start, against the sessions running."
         testId="fleet-plot-backlog-work"
       >
         <Show
@@ -750,7 +798,7 @@ function BacklogView(props: { vm: FleetPulseVM }): JSX.Element {
       <LossPlot vm={vm} factor="backlog" />
       <Plot
         title="Waiting on you"
-        blurb="Specs, plans, initiatives, inbox items and provisional issues that wait on your decision. They are not ready work until you act."
+        blurb="Specs, plans, inbox items and issues waiting on your decision."
         figure={vm.waitingOnYou() !== null ? `${vm.waitingOnYou()} in the inbox now` : null}
         testId="fleet-plot-backlog-waiting"
       >
@@ -780,38 +828,17 @@ const INDICATOR_RANGES: IndicatorRange[] = ['1h', '24h'];
 /** The indicators' window: the strip's hour, or the day. */
 function IndicatorRangeSwitch(props: { vm: FleetPulseVM }): JSX.Element {
   return (
-    <div
-      role="radiogroup"
-      aria-label="Indicator window"
-      class="inline-flex rounded-md border border-bdr-subtle p-0.5"
-    >
-      <For each={INDICATOR_RANGES}>
-        {r => (
-          <button
-            type="button"
-            role="radio"
-            aria-checked={props.vm.indicatorRange() === r}
-            class={`rounded px-2 py-0.5 text-[11px] tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
-              props.vm.indicatorRange() === r
-                ? 'bg-surface-hover font-semibold text-heading'
-                : 'text-secondary hover:text-heading'
-            }`}
-            onClick={() => props.vm.setIndicatorRange(r)}
-            data-testid={`fleet-indicator-range-${r}`}
-          >
-            {r}
-          </button>
-        )}
-      </For>
-    </div>
+    <Segmented
+      label="Indicator window"
+      options={INDICATOR_RANGES}
+      value={props.vm.indicatorRange()}
+      onChange={r => props.vm.setIndicatorRange(r)}
+      testId={r => `fleet-indicator-range-${r}`}
+    />
   );
 }
 
-/**
- * One indicator in detail: its heading and numbers over a plot with axes.
- * The one whose tile was clicked is in focus: outlined, and scrolled into
- * view (with the `ui.motion` setting's scroll behaviour).
- */
+/** One indicator in detail: its numbers and the window switch over a plot with axes. */
 function IndicatorPanel(props: {
   vm: FleetPulseVM;
   id: Indicator;
@@ -855,18 +882,28 @@ function IndicatorTile(props: {
   value: JSX.Element;
   detail: JSX.Element;
   chart: JSX.Element;
+  /** Why the chart is empty ("collecting since this page opened"), `null` when it has a line. */
+  empty?: string | null;
+  /** The chart's rule, named in the axis row ("┄ target 3.9k", "— ideal 75%"). */
+  rule?: JSX.Element;
   footer?: JSX.Element;
 }): JSX.Element {
   const open = () => props.vm.path()[0] === props.id;
-  // Highlighted when its tile opened the dialog, or when its details are open.
-  const lit = () => open() || props.vm.focus() === props.id;
+  // "Came from this tile" (the dialog opened from it): a fill, weaker than
+  // open (the brand outline), until another node opens.
+  const cameFrom = () => !open() && props.vm.cameFrom() === props.id;
   return (
     <section
-      class={`flex min-w-0 flex-col gap-1 rounded-lg px-2.5 py-2 @max-[380px]/indicators:py-1.5 @max-[380px]/indicators:grid @max-[380px]/indicators:grid-cols-2 @max-[380px]/indicators:items-center ${
-        lit() ? 'bg-surface-inset ring-1 ring-brand-primary' : 'bg-surface-inset/60'
+      class={`flex min-w-0 flex-col gap-1 rounded-lg px-inset-card py-2 @max-[380px]/indicators:py-1.5 @max-[380px]/indicators:grid @max-[380px]/indicators:grid-cols-2 @max-[380px]/indicators:items-center ${
+        open()
+          ? 'bg-surface-inset ring-1 ring-brand-primary'
+          : cameFrom()
+            ? 'bg-surface-hover'
+            : 'bg-surface-inset/60'
       }`}
       data-testid={`fleet-indicator-${props.id}`}
-      data-focused={lit() ? '' : undefined}
+      data-focused={open() || cameFrom() ? '' : undefined}
+      data-state={open() ? 'open' : cameFrom() ? 'came-from' : undefined}
       aria-label={props.title}
     >
       <div class="min-w-0">
@@ -886,12 +923,25 @@ function IndicatorTile(props: {
         <div class="truncate text-[11px] text-secondary">{props.detail}</div>
       </div>
       <div class="min-w-0">
-        <div class="relative h-8">{props.chart}</div>
+        <div class="relative h-8">
+          {props.chart}
+          <Show when={props.empty}>
+            <span
+              class="absolute inset-0 flex items-center justify-center text-center text-[10px] text-muted"
+              data-testid={`fleet-tile-empty-${props.id}`}
+            >
+              {props.empty}
+            </span>
+          </Show>
+        </div>
         <div
-          class="mt-0.5 flex justify-between text-[9px] tabular-nums text-muted @max-[380px]/indicators:hidden"
+          class="mt-0.5 flex items-center justify-between gap-1 text-[9px] tabular-nums text-muted @max-[380px]/indicators:hidden"
           aria-hidden="true"
         >
           <span>−1h</span>
+          <Show when={props.rule}>
+            <span class="truncate">{props.rule}</span>
+          </Show>
           <span>now</span>
         </div>
         {props.footer}
@@ -901,13 +951,71 @@ function IndicatorTile(props: {
 }
 
 /** The three indicators side by side, a third of the dialog each; stacked as rows below 380 px. */
+/** A chart rule's swatch in a legend or an axis row: dashed for a target, solid for an ideal. */
+function RuleSwatch(props: { dashed?: boolean }): JSX.Element {
+  return (
+    <svg class="mr-0.5 inline-block h-1.5 w-3 align-middle" viewBox="0 0 12 6" aria-hidden="true">
+      <line
+        x1="0"
+        x2="12"
+        y1="3"
+        y2="3"
+        stroke="var(--text-secondary)"
+        stroke-width="1.5"
+        stroke-dasharray={props.dashed ? '3 2' : undefined}
+      />
+    </svg>
+  );
+}
+
+/** Why a tile's chart has no line yet: the feed not reported, or the page only just started recording. */
+function emptyChart(points: number, unavailable: boolean): string | null {
+  if (points >= 2) return null;
+  return unavailable ? 'not reported' : 'collecting since this page opened';
+}
+
+/**
+ * The machines' status under the CPU number: the accepted green count when
+ * all are online and none is overloaded; neutral when all are online but
+ * the CPU is overloaded (green would argue with the red load above it);
+ * the offline count in the error colour.
+ */
+function MachinesStatus(props: {
+  online: number;
+  total: number;
+  overloaded: boolean;
+  long?: boolean;
+}): JSX.Element {
+  const all = () => props.online === props.total;
+  return (
+    <span
+      class={
+        !all()
+          ? 'text-status-error-text'
+          : props.overloaded
+            ? 'text-secondary'
+            : 'text-status-success-text'
+      }
+      data-testid={props.long ? 'fleet-cpu-executors' : 'fleet-tile-cpu-machines-status'}
+    >
+      {all()
+        ? `${props.total} machine${props.total === 1 ? '' : 's'}${props.long ? ', all online' : ' online'}`
+        : `${props.total - props.online} of ${props.total} machines offline`}
+    </span>
+  );
+}
+
 function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
   const counts = () => vm.executorCounts();
   const mean = () => vm.cpuNow()?.mean ?? null;
+  const sessions = createMemo(() => stepSeries(vm.sessionsSeries(), SESSIONS_STEP_MS['1h']));
+  const waiting = createMemo(() => stepSeries(vm.waitingSeries(), SESSIONS_STEP_MS['1h']));
+  const streamDown = () => vm.activityState() === 'unavailable';
+  const overloaded = () => (vm.cpu()?.overloaded ?? 0) > 0;
   return (
     <section class="@container/indicators" data-testid="fleet-indicators">
-      <div class="grid grid-cols-3 gap-2 @max-[380px]/indicators:grid-cols-1">
+      <div class="grid grid-cols-3 gap-gutter-grid @max-[380px]/indicators:grid-cols-1">
         <IndicatorTile
           vm={vm}
           id="sessions"
@@ -934,15 +1042,16 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
           chart={
             <Sparkline
               class="absolute inset-0 h-full w-full text-brand-primary"
-              points={vm.sessionsSeries()}
-              extra={[{ points: vm.waitingSeries(), class: 'text-status-waiting', dashed: true }]}
+              points={sessions()}
+              extra={[{ points: waiting(), class: 'text-status-waiting', dashed: true }]}
               span={vm.span()}
               step
-              fit
-              label="Working sessions and those waiting on you, the last hour"
+              area
+              label="Working sessions and those waiting on you, the last hour, a minute a step"
               testId="fleet-tile-chart-sessions"
             />
           }
+          empty={emptyChart(sessions().filter(p => p.v !== null).length, streamDown())}
         />
         <IndicatorTile
           vm={vm}
@@ -974,10 +1083,18 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
               points={vm.burnSeries()}
               span={vm.span()}
               reference={vm.burn()?.target ?? null}
+              referenceDashed
               smooth
               label="Tokens per second against the target, the last hour"
               testId="fleet-tile-chart-burn"
             />
+          }
+          empty={emptyChart(vm.burnSeries().filter(p => p.v !== null).length, streamDown())}
+          rule={
+            <Show when={(vm.burn()?.target ?? 0) > 0}>
+              <RuleSwatch dashed />
+              target
+            </Show>
           }
         />
         <IndicatorTile
@@ -986,24 +1103,35 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
           title="Fleet CPU"
           value={
             <>
-              {mean() === null ? '–' : fmtLoad(mean()!)}
+              <span
+                class={mean() === null ? '' : loadTone(mean()!)}
+                data-testid="fleet-tile-cpu-mean"
+              >
+                {mean() === null ? '–' : fmtLoad(mean()!)}
+              </span>
               <span class="text-xs font-normal text-secondary"> average</span>
             </>
           }
           detail={
-            <Show when={counts()} fallback="executors not reported">
+            <Show when={counts()} fallback="machines not reported">
               {n => (
-                <span
-                  class={
-                    n().online === n().total ? 'text-status-success-text' : 'text-status-error-text'
-                  }
-                >
-                  {n().online === n().total
-                    ? `${n().total} executors online`
-                    : `${n().total - n().online} of ${n().total} offline`}
-                </span>
+                <MachinesStatus online={n().online} total={n().total} overloaded={overloaded()} />
               )}
             </Show>
+          }
+          empty={
+            vm.cpuView() === 'series'
+              ? emptyChart(
+                  vm.cpuStats().filter(c => c.mean !== null).length,
+                  vm.executorCpu().state === 'unavailable',
+                )
+              : null
+          }
+          rule={
+            <>
+              <RuleSwatch />
+              ideal {fmtLoad(CPU_TARGET)}
+            </>
           }
           chart={
             <Show
@@ -1047,6 +1175,7 @@ function SessionsPanel(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
   const data = () => vm.indicatorActivity();
   const bucket = () => INDICATOR_BUCKET_MS[vm.indicatorRange()];
+  const step = () => SESSIONS_STEP_MS[vm.indicatorRange()];
   return (
     <IndicatorPanel
       vm={vm}
@@ -1078,13 +1207,14 @@ function SessionsPanel(props: { vm: FleetPulseVM }): JSX.Element {
           {
             id: 'working',
             label: 'Working',
-            points: sampleSeries(data().samples, 'activeAgents', bucket()),
+            points: stepSeries(sampleSeries(data().samples, 'activeAgents', bucket()), step()),
             step: true,
+            area: true,
           },
           {
             id: 'waiting',
             label: 'Waiting on you',
-            points: sampleSeries(data().samples, 'waiting', bucket()),
+            points: stepSeries(sampleSeries(data().samples, 'waiting', bucket()), step()),
             step: true,
             dashed: true,
             class: 'text-status-waiting',
@@ -1092,7 +1222,7 @@ function SessionsPanel(props: { vm: FleetPulseVM }): JSX.Element {
         ]}
         span={vm.indicatorSpan()}
         format={sessionsFmt}
-        formatTime={clockTime}
+        formatTime={timeFormat(vm.indicatorRange())}
         height={96}
         testId="fleet-chart-sessions"
       />
@@ -1141,15 +1271,49 @@ function BurnPanel(props: { vm: FleetPulseVM }): JSX.Element {
           },
         ]}
         reference={
-          target() > 0 ? { value: target(), label: `Target ${formatRate(target())} tok/s` } : null
+          target() > 0
+            ? { value: target(), label: `Target ${formatRate(target())} tok/s`, dashed: true }
+            : null
         }
         span={vm.indicatorSpan()}
         format={v => formatRate(v)}
-        formatTime={clockTime}
+        formatTime={timeFormat(vm.indicatorRange())}
         height={96}
         testId="fleet-chart-burn"
       />
     </IndicatorPanel>
+  );
+}
+
+/** The CPU chart's legend: the three loads by weight and dash, the ideal's rule, the colour above it. */
+function CpuLegend(): JSX.Element {
+  const line = (width: number, dash?: string) => (
+    <svg class="h-2 w-4 text-brand-primary" viewBox="0 0 16 8" aria-hidden="true">
+      <line
+        x1="0"
+        x2="16"
+        y1="4"
+        y2="4"
+        stroke="currentColor"
+        stroke-width={width}
+        stroke-dasharray={dash}
+      />
+    </svg>
+  );
+  return (
+    <p
+      class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-secondary"
+      data-testid="fleet-cpu-legend"
+    >
+      <span class="inline-flex items-center gap-1">{line(2)}Average</span>
+      <span class="inline-flex items-center gap-1">{line(1)}Highest</span>
+      <span class="inline-flex items-center gap-1">{line(1, '2 2')}Lowest</span>
+      <span class="inline-flex items-center gap-1">
+        <RuleSwatch />
+        Ideal {fmtLoad(CPU_TARGET)}
+      </span>
+      <span>above it orange, overloaded red</span>
+    </p>
   );
 }
 
@@ -1184,23 +1348,20 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
       figure={
         <>
           <Show when={now()?.mean != null} fallback="CPU –">
-            {fmtLoad(now()!.mean!)} average · highest {fmtLoad(now()!.max!)} · lowest{' '}
+            <span class={loadTone(now()!.mean!)}>{fmtLoad(now()!.mean!)} average</span> · highest{' '}
+            <span class={loadTone(now()!.max!)}>{fmtLoad(now()!.max!)}</span> · lowest{' '}
             {fmtLoad(now()!.min!)}
           </Show>
           <Show when={counts()}>
             {n => (
               <>
                 {' · '}
-                <span
-                  class={
-                    n().online === n().total ? 'text-status-success-text' : 'text-status-error-text'
-                  }
-                  data-testid="fleet-cpu-executors"
-                >
-                  {n().online === n().total
-                    ? `${n().total} executors, all online`
-                    : `${n().total - n().online} of ${n().total} executors offline`}
-                </span>
+                <MachinesStatus
+                  online={n().online}
+                  total={n().total}
+                  overloaded={(vm.cpu()?.overloaded ?? 0) > 0}
+                  long
+                />
               </>
             )}
           </Show>
@@ -1281,15 +1442,12 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
           </div>
           <span />
           <div class="mt-0.5 flex justify-between text-[10px] tabular-nums text-secondary">
-            <span>{clockTime(span().from)}</span>
-            <span>{clockTime((span().from + span().to) / 2)}</span>
-            <span>{clockTime(span().to)}</span>
+            <span>{timeFormat(vm.indicatorRange())(span().from)}</span>
+            <span>{timeFormat(vm.indicatorRange())((span().from + span().to) / 2)}</span>
+            <span>{timeFormat(vm.indicatorRange())(span().to)}</span>
           </div>
         </div>
-        <p class="text-[11px] text-secondary">
-          The average load (thick), the highest and the lowest machine (thin) against the ideal,{' '}
-          {fmtLoad(CPU_TARGET)} of the cores (grey); above it, amber to red.
-        </p>
+        <CpuLegend />
         <table class="sr-only">
           <caption>Fleet CPU load, the latest samples</caption>
           <thead>
@@ -1338,7 +1496,7 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
   };
   const reassurance = () => {
     const l = vm.practicalLimit();
-    return `The fleet is running close to what's practically possible: the manager already resolves ${Math.round((l.share ?? 0) * 100)}% of blocked sessions on its own, and you've been active ${Math.round(l.activeHours)} h over ${SPAN_WORDS[vm.activitySpan()]}.`;
+    return `The fleet is running close to what's practically possible: the manager already resolves ${Math.round((l.share ?? 0) * 100)}% of blocked sessions on its own, and you've been active ${fmtDuration(l.activeHours * 3600)} over ${SPAN_WORDS[vm.activitySpan()]}.`;
   };
   return (
     <section class="space-y-2" data-testid="fleet-balance" data-state={vm.practicalLimit().state}>
@@ -1391,9 +1549,9 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
           </Match>
           <Match when={vm.remedies().state === 'ready'}>
             <Show when={state() === 'remedies-left'}>
-              <p class="mb-1 text-[11px] text-secondary" data-testid="fleet-remedies-left">
+              <h3 class={`${LABEL} mb-1`} data-testid="fleet-remedies-left">
                 What's left before the practical limit
-              </p>
+              </h3>
             </Show>
             <ul class="space-y-1">
               <For each={items()}>
@@ -1412,9 +1570,10 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
                       data-kind={r.kind}
                     >
                       <span class="min-w-0 flex-1">{r.summary}</span>
+                      {/* A remedy goes somewhere: an arrow, never a node's disclosure chevron. */}
                       <Show when={r.href}>
-                        <span class="text-secondary" aria-hidden="true">
-                          ›
+                        <span class="flex-none text-secondary" aria-hidden="true">
+                          →
                         </span>
                       </Show>
                     </button>
@@ -1481,16 +1640,16 @@ function Capacities(props: { vm: FleetPulseVM }): JSX.Element {
           {f => {
             const v = () => supply(f);
             const limiting = () => (vm.pool() ? binds(vm.pool()!.state, f) : false);
+            const open = () => vm.path()[1] === `factor:${f}`;
             return (
               <div role="listitem">
                 <button
                   type="button"
-                  class="grid w-full grid-cols-[5rem_1fr_2.25rem_4.5rem_0.75rem] items-center gap-2 rounded-md px-1.5 py-1 text-left hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+                  class={`grid w-full grid-cols-[5rem_1fr_2.25rem_4.5rem_0.75rem] items-center gap-2 px-1.5 py-1 text-left ${nodeRowClass(open())}`}
                   onClick={() => vm.toggleNode(1, `factor:${f}`)}
-                  aria-expanded={vm.path()[1] === `factor:${f}`}
+                  aria-expanded={open()}
                   data-node={`factor:${f}`}
-                  title={`${FACTOR_NAME[f]} capacity`}
-                  aria-label={`${CAPACITY_NAME[f]}: ${v() === null ? proxy(vm, f) : `${fmtSessions(v()!)} sessions`}${limiting() ? ', the bottleneck' : ''}. Show the ${FACTOR_NAME[f].toLowerCase()} details`}
+                  aria-label={`${CAPACITY_NAME[f]}: ${v() === null ? proxy(vm, f) : `${fmtSessions(v()!)} sessions`}${limiting() ? ', the bottleneck' : ''}. Show the details of ${CAPACITY_NAME[f]}`}
                   data-testid={`fleet-factor-${f}`}
                   data-binding={limiting() ? '' : undefined}
                 >
@@ -1537,11 +1696,9 @@ function Capacities(props: { vm: FleetPulseVM }): JSX.Element {
                       )}
                     </Show>
                   </span>
-                  <span class="text-xs text-muted" aria-hidden="true">
-                    ›
-                  </span>
+                  <Chevron open={open()} />
                 </button>
-                <Show when={vm.path()[1] === `factor:${f}`}>
+                <Show when={open()}>
                   <NodeArea
                     vm={vm}
                     level={1}
@@ -1779,13 +1936,6 @@ function ActivityLane(props: {
   );
 }
 
-/** "5h12" from seconds. */
-const hoursMinutes = (seconds: number) => {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.round((seconds % 3600) / 60);
-  return h ? `${h}h${String(m).padStart(2, '0')}` : `${m}m`;
-};
-
 const SPAN_WORDS: Record<ActivitySpan, string> = {
   '24h': 'the last 24 h',
   '7d': 'the last 7 days',
@@ -1826,11 +1976,15 @@ function useOperatorTotals(vm: FleetPulseVM) {
   };
 }
 
-/** "Resolved without you": the answers the manager or an automatic answer gave, and their share. */
+/** "Resolved without you": the answers the manager or an automatic answer gave, compact. */
 function withoutYou(r: { answers: number; forYou: number } | null): string | null {
-  if (!r) return null;
-  const all = r.answers + r.forYou;
-  return all ? `${r.forYou} (${Math.round((r.forYou / all) * 100)}%)` : '0';
+  return r ? fmtCount(r.forYou) : null;
+}
+
+/** Their share of all answered items: "42% of answers". */
+function withoutYouShare(r: { answers: number; forYou: number } | null): string | null {
+  const all = r ? r.answers + r.forYou : 0;
+  return r && all ? `${Math.round((r.forYou / all) * 100)}% of answers` : null;
 }
 
 const ACTIVITY_SPANS: ActivitySpan[] = ['24h', '7d', '30d'];
@@ -1899,30 +2053,13 @@ function OperatorActivity(props: { vm: FleetPulseVM }): JSX.Element {
     <div class="space-y-3" data-testid="fleet-operator-activity">
       <div class="flex items-center justify-between">
         <span class="text-[11px] text-secondary">{SPAN_WORDS[vm.activitySpan()]}</span>
-        <div
-          role="radiogroup"
-          aria-label="Activity span"
-          class="inline-flex rounded-md border border-bdr-subtle p-0.5"
-        >
-          <For each={ACTIVITY_SPANS}>
-            {span => (
-              <button
-                type="button"
-                role="radio"
-                aria-checked={vm.activitySpan() === span}
-                class={`rounded px-2 py-0.5 text-[11px] tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
-                  vm.activitySpan() === span
-                    ? 'bg-surface-hover font-semibold text-heading'
-                    : 'text-secondary hover:text-heading'
-                }`}
-                onClick={() => vm.setActivitySpan(span)}
-                data-testid={`fleet-activity-span-${span}`}
-              >
-                {span}
-              </button>
-            )}
-          </For>
-        </div>
+        <Segmented
+          label="Activity span"
+          options={ACTIVITY_SPANS}
+          value={vm.activitySpan()}
+          onChange={span => vm.setActivitySpan(span)}
+          testId={span => `fleet-activity-span-${span}`}
+        />
       </div>
       <div class="space-y-1">
         <Show
@@ -1934,7 +2071,7 @@ function OperatorActivity(props: { vm: FleetPulseVM }): JSX.Element {
             cells={cells()}
             value={active}
             max={cellMs() / 1000}
-            total={hoursMinutes(spanTotals()?.activeSeconds ?? 0)}
+            total={fmtDuration(spanTotals()?.activeSeconds ?? 0)}
             testId="fleet-activity-active"
           />
         </Show>
@@ -1988,7 +2125,7 @@ function OperatorActivity(props: { vm: FleetPulseVM }): JSX.Element {
               cells={cells()}
               value={c => s.byCell.get(c) ?? 0}
               max={maxSurface()}
-              total={hoursMinutes(s.total)}
+              total={fmtDuration(s.total)}
               tone="bg-text-secondary"
               testId={`fleet-activity-surface-${s.surface}`}
             />
@@ -2031,8 +2168,8 @@ function OperatorNumbers(props: { vm: FleetPulseVM }): JSX.Element {
       {
         id: 'active',
         label: 'Active time',
-        today: aT && hoursMinutes(aT.activeSeconds),
-        span: aS && hoursMinutes(aS.activeSeconds),
+        today: aT && fmtDuration(aT.activeSeconds),
+        span: aS && fmtDuration(aS.activeSeconds),
         feed: vm.spanAttention(),
       },
       {
@@ -2052,15 +2189,15 @@ function OperatorNumbers(props: { vm: FleetPulseVM }): JSX.Element {
       {
         id: 'answers',
         label: 'Your answers',
-        today: rT && String(rT.answers),
-        span: rS && String(rS.answers),
+        today: rT && fmtCount(rT.answers),
+        span: rS && fmtCount(rS.answers),
         feed: vm.spanResponses(),
       },
       {
         id: 'without-you',
         label: 'Resolved without you',
-        today: withoutYou(rT),
-        span: withoutYou(rS),
+        today: rT && [withoutYou(rT), withoutYouShare(rT)].filter(Boolean).join(' · '),
+        span: rS && [withoutYou(rS), withoutYouShare(rS)].filter(Boolean).join(' · '),
         feed: vm.spanResponses(),
       },
       {
@@ -2081,7 +2218,7 @@ function OperatorNumbers(props: { vm: FleetPulseVM }): JSX.Element {
   });
   return (
     <div
-      class="grid grid-cols-4 gap-1.5"
+      class="grid grid-cols-4 gap-gutter-grid"
       role="list"
       aria-label="Your numbers, today and over the span"
       data-testid="fleet-operator-numbers"
@@ -2090,7 +2227,7 @@ function OperatorNumbers(props: { vm: FleetPulseVM }): JSX.Element {
         {c => (
           <div
             role="listitem"
-            class="rounded-md bg-surface-inset px-2 py-1.5"
+            class="rounded-md bg-surface-inset px-inset-card py-1.5"
             data-testid={`fleet-number-${c.id}`}
             data-state={c.today === null && c.span === null ? 'unavailable' : 'ready'}
             title={
@@ -2155,10 +2292,10 @@ function NodeToggle(props: {
       type="button"
       class={
         props.class ??
-        `flex-none rounded px-1.5 py-0.5 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+        `inline-flex flex-none items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
           open()
-            ? 'bg-surface-hover font-semibold text-heading'
-            : 'text-secondary hover:text-heading'
+            ? 'bg-surface-hover text-heading'
+            : 'text-secondary hover:bg-surface-hover hover:text-heading'
         }`
       }
       aria-expanded={open()}
@@ -2168,60 +2305,136 @@ function NodeToggle(props: {
       data-testid={`fleet-node-${props.id}`}
     >
       {props.children}
-      <span class={`ml-1 inline-block ${open() ? 'rotate-90' : ''}`} aria-hidden="true">
-        ›
-      </span>
+      <Chevron open={open()} class="text-current" />
     </button>
   );
 }
 
+/** The nearest scrolling ancestor of `el` (the dialog's body). */
+function scrollParent(el: HTMLElement): HTMLElement | null {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const overflow = getComputedStyle(p).overflowY;
+    if (overflow === 'auto' || overflow === 'scroll') return p;
+  }
+  return null;
+}
+
+/**
+ * Brings an opened area fully into view below the sticky trail, with the
+ * motion helper's scroll (`ui.motion`): nothing moves when it already
+ * shows; an area that fits is scrolled up until its bottom shows, a taller
+ * one until its top meets the trail (its `scroll-margin-top`). Measured
+ * after layout, whichever element holds the focus and in every browser.
+ */
+function revealBelowTrail(el: HTMLElement | undefined): void {
+  if (!el) return;
+  const run = () => {
+    const scroller = scrollParent(el);
+    if (!scroller) return;
+    const box = scroller.getBoundingClientRect();
+    const trail =
+      scroller.querySelector('[data-testid="fleet-trail"]')?.getBoundingClientRect().height ?? 0;
+    const top = box.top + trail;
+    const r = el.getBoundingClientRect();
+    if (r.top >= top && r.bottom <= box.bottom) return;
+    const fits = r.height <= box.bottom - top;
+    scrollIntoView(el, { block: fits && r.top >= top ? 'end' : 'start' });
+  };
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+  else queueMicrotask(run);
+}
+
+/** Moves the focus to node `id`'s button (after its area closed). */
+function focusNode(id: string | undefined): void {
+  if (!id) return;
+  queueMicrotask(() =>
+    (document.querySelector(`[data-node="${CSS.escape(id)}"]`) as HTMLElement | null)?.focus(),
+  );
+}
+
+/** Closes the node open at `level` and below, its button taking the focus back. */
+function closeAt(vm: FleetPulseVM, level: number): void {
+  const id = vm.path()[level];
+  vm.closeNode(level);
+  focusNode(id);
+}
+
 /**
  * An open node's area: full width below its row, pushing what follows down.
- * Opened by the user, it takes the focus and scrolls into view (following
- * `ui.motion`); opened by a deep link, it just shows.
+ * Opened by the user, its heading takes the focus; opened by the user or a
+ * deep link, the deepest area scrolls fully into view below the trail.
+ *
+ * Level 0 is framed by the structural hairline; a level-1 area inside it is
+ * a fill step with no frame of its own. A root row's area is `headless`:
+ * the row above is its header (no second title, no second ×).
  */
 function NodeArea(props: {
   vm: FleetPulseVM;
   level: number;
   id: string;
   title: string;
+  headless?: boolean;
+  /** What to bring into view instead of the area (a root row with its area). */
+  scrollTarget?: () => HTMLElement | undefined;
   children: JSX.Element;
 }): JSX.Element {
+  let area: HTMLElement | undefined;
   let heading: HTMLHeadingElement | undefined;
   onMount(() => {
-    const opener = document.querySelector(`[data-node="${CSS.escape(props.id)}"]`);
-    if (opener && opener === document.activeElement) {
-      heading?.focus();
-      scrollIntoView(heading, { block: 'nearest' });
-    }
+    const p = props.vm.path();
+    // A deep link mounts its whole path at once: only the deepest scrolls.
+    if (p[p.length - 1] !== props.id) return;
+    if (props.vm.userOpened() === props.id) heading?.focus({ preventScroll: true });
+    revealBelowTrail(props.scrollTarget?.() ?? area);
   });
   return (
-    <section
-      class={`rounded-lg border border-bdr-subtle ${props.level > 0 ? 'mt-1 bg-surface-inset/40' : 'bg-surface-inset/30'} px-3 py-2.5`}
-      data-testid={`fleet-area-${props.id}`}
-      data-level={props.level}
-      aria-label={props.title}
+    <Show
+      when={!props.headless}
+      fallback={
+        <div
+          ref={el => (area = el)}
+          class="space-y-3 px-inset-card pb-3 pt-2"
+          role="region"
+          data-testid={`fleet-area-${props.id}`}
+          data-level={props.level}
+          aria-label={props.title}
+        >
+          {props.children}
+        </div>
+      }
     >
-      <div class="mb-2 flex items-center gap-2">
-        <h4
-          ref={heading}
-          tabindex="-1"
-          class="text-[13px] font-semibold text-heading focus:outline-none"
-        >
-          {props.title}
-        </h4>
-        <button
-          type="button"
-          class="ml-auto rounded px-1.5 text-sm leading-none text-muted hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
-          aria-label={`Close ${props.title}`}
-          onClick={() => props.vm.closeNode(props.level)}
-          data-testid={`fleet-area-close-${props.id}`}
-        >
-          ×
-        </button>
-      </div>
-      <div class="space-y-3">{props.children}</div>
-    </section>
+      <section
+        ref={el => (area = el)}
+        class={`scroll-mt-12 scroll-mb-2 ${
+          props.level > 0
+            ? 'mt-1 rounded-md bg-surface-inset px-1.5 py-2'
+            : 'rounded-lg border border-bdr bg-surface-inset/30 px-inset-card py-2.5'
+        }`}
+        data-testid={`fleet-area-${props.id}`}
+        data-level={props.level}
+        aria-label={props.title}
+      >
+        <div class="mb-2 flex items-center gap-2">
+          <h4
+            ref={heading}
+            tabindex="-1"
+            class="text-[13px] font-semibold text-heading focus:outline-none"
+          >
+            {props.title}
+          </h4>
+          <button
+            type="button"
+            class="ml-auto rounded px-1.5 text-sm leading-none text-muted hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+            aria-label={`Close ${props.title}`}
+            onClick={() => closeAt(props.vm, props.level)}
+            data-testid={`fleet-area-close-${props.id}`}
+          >
+            ×
+          </button>
+        </div>
+        <div class="space-y-3">{props.children}</div>
+      </section>
+    </Show>
   );
 }
 
@@ -2230,14 +2443,14 @@ function TreeTrail(props: { vm: FleetPulseVM }): JSX.Element {
   return (
     <Show when={props.vm.path().length > 0}>
       <nav
-        class="sticky top-0 z-10 -mx-5 -mt-4 flex items-center gap-1 border-b border-bdr-subtle bg-surface-popup px-5 py-1.5 text-[11px]"
+        class="sticky top-0 z-10 -mx-5 -mt-4 flex items-center gap-1 bg-surface-popup px-5 py-2 text-[11px]"
         aria-label="Open details"
         data-testid="fleet-trail"
       >
         <button
           type="button"
           class="text-secondary hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
-          onClick={() => props.vm.collapseAll()}
+          onClick={() => closeAt(props.vm, 0)}
         >
           Fleet
         </button>
@@ -2254,7 +2467,7 @@ function TreeTrail(props: { vm: FleetPulseVM }): JSX.Element {
                     ? 'font-semibold text-heading'
                     : 'text-secondary hover:text-heading'
                 }`}
-                onClick={() => props.vm.closeNode(i() + 1)}
+                onClick={() => closeAt(props.vm, i() + 1)}
               >
                 {nodeLabel(id)}
               </button>
@@ -2264,7 +2477,7 @@ function TreeTrail(props: { vm: FleetPulseVM }): JSX.Element {
         <button
           type="button"
           class="ml-auto text-secondary hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
-          onClick={() => props.vm.collapseAll()}
+          onClick={() => closeAt(props.vm, 0)}
           data-testid="fleet-collapse-all"
         >
           Collapse all
@@ -2533,12 +2746,13 @@ function CpuDetail(props: { vm: FleetPulseVM }): JSX.Element {
         <For each={rows()}>
           {r => {
             const id = `host:${r.e.executor}`;
+            const open = () => vm.path()[1] === id;
             return (
               <div role="listitem">
                 <button
                   type="button"
-                  class="grid w-full grid-cols-[1fr_4rem_4rem_3rem_4rem_1.25rem] items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
-                  aria-expanded={vm.path()[1] === id}
+                  class={`grid w-full grid-cols-[1fr_4rem_4rem_3rem_4rem_1.25rem] items-center gap-2 px-1.5 py-1 text-left text-xs ${nodeRowClass(open())}`}
+                  aria-expanded={open()}
                   onClick={() => vm.toggleNode(1, id)}
                   data-node={id}
                   data-testid={`fleet-node-${id}`}
@@ -2548,7 +2762,8 @@ function CpuDetail(props: { vm: FleetPulseVM }): JSX.Element {
                     {r.e.online ? '' : ' (offline)'}
                   </span>
                   <span
-                    class={`text-right tabular-nums ${r.d.overloaded ? 'text-status-error-text' : 'text-primary'}`}
+                    class={`text-right tabular-nums ${(r.e.online && loadTone(r.d.demand, r.d.overloaded)) || 'text-primary'}`}
+                    data-testid={`fleet-host-load-${r.e.executor}`}
                   >
                     {r.e.online ? fmtLoad(r.d.demand) : '–'}
                   </span>
@@ -2559,12 +2774,15 @@ function CpuDetail(props: { vm: FleetPulseVM }): JSX.Element {
                   <span class="text-right tabular-nums text-secondary">
                     {sessionsOn(r.e.executor) ?? '–'}
                   </span>
-                  <span class="text-xs text-muted" aria-hidden="true">
-                    ›
-                  </span>
+                  <Chevron open={open()} />
                 </button>
-                <Show when={vm.path()[1] === id}>
-                  <NodeArea vm={vm} level={1} id={id} title={`${r.e.executor} over ${vm.range()}`}>
+                <Show when={open()}>
+                  <NodeArea
+                    vm={vm}
+                    level={1}
+                    id={id}
+                    title={`${r.e.executor} over ${vm.indicatorRange()}`}
+                  >
                     <HostDetail vm={vm} executor={r.e.executor} />
                   </NodeArea>
                 </Show>
@@ -2572,16 +2790,23 @@ function CpuDetail(props: { vm: FleetPulseVM }): JSX.Element {
             );
           }}
         </For>
+        <p class="mt-1 px-1.5 text-[10px] text-muted">
+          Load: orange above the ideal ({fmtLoad(CPU_TARGET)}), red when overloaded.
+        </p>
       </div>
     </Show>
   );
 }
 
-/** One machine's busy share and sessions over the drill-down's range (G4's per-executor history). */
+/** One machine's busy share over the indicators' window, 1 h or 24 h (G4's per-executor history). */
 function HostDetail(props: { vm: FleetPulseVM; executor: string }): JSX.Element {
+  // The window the Fleet CPU area's switch chose; the history read covers
+  // the drill-down's range, so its points are cut to the window.
+  const span = () => props.vm.indicatorSpan();
   const series = () => {
     const h = props.vm.executorHistory();
-    return h.state === 'ready' ? (h.value.find(x => x.executor === props.executor) ?? null) : null;
+    const x = h.state === 'ready' ? h.value.find(e => e.executor === props.executor) : undefined;
+    return x ? { ...x, points: x.points.filter(p => p.t >= span().from) } : null;
   };
   return (
     <Show
@@ -2597,10 +2822,10 @@ function HostDetail(props: { vm: FleetPulseVM; executor: string }): JSX.Element 
             { id: 'busy', label: 'Busy share', points: s().points, smooth: true, area: true },
           ]}
           reference={{ value: CPU_TARGET, label: `Ideal ${Math.round(CPU_TARGET * 100)}%` }}
-          span={props.vm.rangeSpan()}
+          span={span()}
           domainFloor={1}
           format={shareFmt}
-          formatTime={timeFormat(props.vm.range())}
+          formatTime={timeFormat(props.vm.indicatorRange())}
           height={80}
           testId={`fleet-host-${props.executor}`}
         />
@@ -2608,6 +2833,12 @@ function HostDetail(props: { vm: FleetPulseVM; executor: string }): JSX.Element 
     </Show>
   );
 }
+
+/**
+ * The commits area's one column grid: repositories and languages at every
+ * depth share it, so names, bars and values start at the same x.
+ */
+const COMMITS_GRID = 'grid grid-cols-[8rem_1fr_9rem_0.75rem] items-center gap-2 px-1.5';
 
 /** Lines changed per language, as one bar each of added, edited and removed. */
 function LanguageRows(props: {
@@ -2619,18 +2850,15 @@ function LanguageRows(props: {
     <div class="space-y-1" data-testid={props.testId}>
       <For each={props.rows}>
         {r => (
-          <div
-            class="grid grid-cols-[6rem_1fr_9rem] items-center gap-2 text-xs"
-            data-language={r.language}
-          >
-            <span class="text-primary">{r.language}</span>
+          <div class={`${COMMITS_GRID} py-0.5 text-xs`} data-language={r.language}>
+            <span class="truncate text-primary">{r.language}</span>
             <span class="flex h-2 overflow-hidden rounded-sm bg-surface-hover" aria-hidden="true">
               <span
                 class="h-full bg-status-success"
                 style={{ width: `${(r.added / max()) * 100}%` }}
               />
               <span
-                class="h-full bg-brand-primary"
+                class="h-full bg-text-muted"
                 style={{ width: `${(r.edited / max()) * 100}%` }}
               />
               <span
@@ -2638,13 +2866,18 @@ function LanguageRows(props: {
                 style={{ width: `${(r.removed / max()) * 100}%` }}
               />
             </span>
-            <span class="text-right tabular-nums text-secondary">
-              +{fmtCount(r.added)} ~{fmtCount(r.edited)} −{fmtCount(r.removed)}
+            <span class="flex justify-end gap-1.5 tabular-nums">
+              <span class="text-status-success-text">+{fmtCount(r.added)}</span>
+              <span class="text-secondary">~{fmtCount(r.edited)}</span>
+              <span class="text-status-error-text">−{fmtCount(r.removed)}</span>
             </span>
+            <span />
           </div>
         )}
       </For>
-      <p class="text-[10px] text-muted">Added (+, green) · edited (~) · removed (−, red)</p>
+      <p class="px-1.5 text-[10px] text-muted">
+        Added (+, green) · edited (~, grey) · removed (−, red)
+      </p>
     </div>
   );
 }
@@ -2669,12 +2902,13 @@ function CommitsDetail(props: { vm: FleetPulseVM }): JSX.Element {
           <For each={list()}>
             {r => {
               const id = `repo:${r.repository}`;
+              const open = () => vm.path()[1] === id;
               return (
                 <div role="listitem">
                   <button
                     type="button"
-                    class="grid w-full grid-cols-[8rem_1fr_3rem_1.25rem] items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
-                    aria-expanded={vm.path()[1] === id}
+                    class={`${COMMITS_GRID} w-full py-1 text-left text-xs ${nodeRowClass(open())}`}
+                    aria-expanded={open()}
                     onClick={() => vm.toggleNode(1, id)}
                     data-node={id}
                     data-testid={`fleet-node-${id}`}
@@ -2686,22 +2920,24 @@ function CommitsDetail(props: { vm: FleetPulseVM }): JSX.Element {
                         style={{ width: `${(r.commits / max()) * 100}%` }}
                       />
                     </span>
-                    <span class="text-right tabular-nums text-heading">{r.commits}</span>
-                    <span class="text-muted" aria-hidden="true">
-                      ›
+                    <span class="text-right tabular-nums text-heading">
+                      {fmtCount(r.commits)} commit{r.commits === 1 ? '' : 's'}
                     </span>
+                    <Chevron open={open()} />
                   </button>
-                  <Show when={vm.path()[1] === id}>
+                  <Show when={open()}>
                     <NodeArea
                       vm={vm}
                       level={1}
                       id={id}
                       title={`${r.repository}: lines per language`}
                     >
-                      <LanguageRows
-                        rows={r.by_language}
-                        testId={`fleet-repo-${r.repository}-languages`}
-                      />
+                      <div class="-mx-1.5">
+                        <LanguageRows
+                          rows={r.by_language}
+                          testId={`fleet-repo-${r.repository}-languages`}
+                        />
+                      </div>
                     </NodeArea>
                   </Show>
                 </div>
@@ -2779,27 +3015,27 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
         id: 'without-you',
         label: 'Resolved without you',
         value: withoutYou(r),
-        sub: null,
+        sub: withoutYouShare(r),
         feed: vm.spanResponses(),
       },
       {
         id: 'answers',
         label: 'Your answers',
-        value: r ? String(r.answers) : null,
+        value: r ? fmtCount(r.answers) : null,
         sub: t.median() ? `median ${t.median()}` : null,
         feed: vm.spanResponses(),
       },
       {
         id: 'active',
         label: 'Active time',
-        value: a ? hoursMinutes(a.activeSeconds) : null,
+        value: a ? fmtDuration(a.activeSeconds) : null,
         sub: null,
         feed: vm.spanAttention(),
       },
       {
         id: 'commits',
         label: 'Commits',
-        value: g ? String(g.repositories.reduce((n, x) => n + x.commits, 0)) : null,
+        value: g ? fmtCount(g.repositories.reduce((n, x) => n + x.commits, 0)) : null,
         sub: lines ? `+${fmtCount(lines.added)} / −${fmtCount(lines.removed)} lines` : null,
         feed: vm.gitActivity(),
       },
@@ -2813,7 +3049,7 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
         <span class="text-[10px] text-muted">{SPAN_WORDS[vm.activitySpan()]}</span>
       </div>
       <div
-        class="grid grid-cols-4 gap-1.5 @max-[420px]/you:grid-cols-2"
+        class="grid grid-cols-4 gap-gutter-grid @max-[420px]/you:grid-cols-2"
         role="list"
         aria-label={`Your numbers, ${SPAN_WORDS[vm.activitySpan()]}`}
       >
@@ -2821,7 +3057,10 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
           {c => {
             const body = (
               <>
-                <div class="truncate text-[10px] text-secondary">{c.label}</div>
+                <div class="flex items-center gap-1">
+                  <span class="min-w-0 flex-1 truncate text-[10px] text-secondary">{c.label}</span>
+                  <Chevron open={open() === c.id} />
+                </div>
                 <div class="text-sm font-semibold tabular-nums text-heading">{c.value ?? '–'}</div>
                 <Show when={c.value !== null && c.sub}>
                   <div class="truncate text-[10px] tabular-nums text-muted">{c.sub}</div>
@@ -2843,22 +3082,21 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
                     : undefined
                 }
               >
-                <Show when={true}>
-                  <button
-                    type="button"
-                    class={`w-full rounded-md px-2 py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
-                      open() === c.id
-                        ? 'bg-surface-hover ring-1 ring-brand-primary'
-                        : 'bg-surface-inset hover:bg-surface-hover'
-                    }`}
-                    aria-expanded={open() === c.id}
-                    onClick={() => vm.toggleNode(0, c.id)}
-                    data-node={c.id}
-                    data-testid={`fleet-node-${c.id}`}
-                  >
-                    {body}
-                  </button>
-                </Show>
+                <button
+                  type="button"
+                  class={`w-full rounded-md px-inset-card py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+                    open() === c.id
+                      ? 'bg-surface-inset ring-1 ring-brand-primary'
+                      : 'bg-surface-inset/60 hover:bg-surface-hover'
+                  }`}
+                  aria-expanded={open() === c.id}
+                  aria-label={`${c.label}: ${c.value ?? 'not reported yet'}${c.sub && c.value !== null ? `, ${c.sub}` : ''}. Details`}
+                  onClick={() => vm.toggleNode(0, c.id)}
+                  data-node={c.id}
+                  data-testid={`fleet-node-${c.id}`}
+                >
+                  {body}
+                </button>
               </div>
             );
           }}
@@ -2866,14 +3104,12 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
       </div>
       <Show when={open()}>
         {id => (
-          <div class="mt-2">
+          <div class="mt-gutter-grid">
             <NodeArea vm={vm} level={0} id={id()} title={nodeLabel(id())}>
               <Switch>
                 <Match when={id() === 'commits'}>
                   <CommitsDetail vm={vm} />
-                  <div class="text-[11px] text-secondary">
-                    Lines changed per language, every repository
-                  </div>
+                  <h5 class={`${LABEL} px-1.5`}>Lines changed per language, every repository</h5>
                   <LinesDetail vm={vm} />
                 </Match>
                 <Match when={true}>
@@ -2888,40 +3124,128 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
   );
 }
 
-/** A root row that opens a group below it (Capacity and waste, What changed). */
+/**
+ * A root row that opens a group below it (Capacity and waste, What changed),
+ * its right side a live one-line summary. Open, the row is the header of
+ * its area: one surface, one frame, one title, closed by the row itself.
+ */
 function RootNode(props: {
   vm: FleetPulseVM;
   id: string;
-  hint: string;
+  summary: string;
   children: JSX.Element;
 }): JSX.Element {
   const open = () => props.vm.path()[0] === props.id;
+  let section: HTMLElement | undefined;
   return (
-    <section data-testid={`fleet-root-${props.id}`}>
+    <section
+      ref={section}
+      class={`scroll-mt-12 scroll-mb-2 rounded-lg border border-bdr ${open() ? 'bg-surface-inset/30' : ''}`}
+      data-testid={`fleet-root-${props.id}`}
+    >
       <button
         type="button"
-        class="flex w-full items-center gap-2 rounded-lg border border-bdr-subtle px-3 py-2 text-left hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+        class={`flex w-full items-center gap-2 px-inset-card py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+          open() ? 'rounded-t-lg bg-surface-hover' : 'rounded-lg hover:bg-surface-hover'
+        }`}
         aria-expanded={open()}
         onClick={() => props.vm.toggleNode(0, props.id)}
         data-node={props.id}
         data-testid={`fleet-node-${props.id}`}
       >
-        <span class={`text-xs text-muted ${open() ? 'rotate-90' : ''}`} aria-hidden="true">
-          ›
+        <Chevron open={open()} />
+        <span class="flex-none text-[13px] font-semibold text-heading">{nodeLabel(props.id)}</span>
+        <span
+          class="ml-auto min-w-0 truncate text-[11px] text-secondary"
+          data-testid={`fleet-root-summary-${props.id}`}
+        >
+          {props.summary}
         </span>
-        <span class="text-[13px] font-semibold text-heading">{nodeLabel(props.id)}</span>
-        <span class="ml-auto truncate text-[11px] text-secondary">{props.hint}</span>
       </button>
       <Show when={open()}>
-        <div class="mt-1">
-          <NodeArea vm={props.vm} level={0} id={props.id} title={nodeLabel(props.id)}>
-            {props.children}
-          </NodeArea>
-        </div>
+        <NodeArea
+          vm={props.vm}
+          level={0}
+          id={props.id}
+          title={nodeLabel(props.id)}
+          headless
+          scrollTarget={() => section}
+        >
+          {props.children}
+        </NodeArea>
       </Show>
     </section>
   );
 }
+
+/** A bottleneck state in words, capitalized: "Accounts", "Ready work and machines". */
+function bindingWords(state: string): { words: string; plural: boolean } {
+  const parts = state.split('+').map(f => BOTTLENECK_PHRASE[f as Factor] ?? f);
+  const words = parts.join(' and ');
+  return {
+    words: words.charAt(0).toUpperCase() + words.slice(1),
+    plural: parts.length > 1 || parts[0] !== 'ready work',
+  };
+}
+
+/**
+ * Capacity and waste's row summary: what binds and the largest thing going
+ * to waste ("Accounts bind · rent-01 idle 1h24m"); while the balance is a
+ * gap, what is missing.
+ */
+function capacitySummary(vm: FleetPulseVM): string {
+  const b = vm.balance();
+  if (b.state === 'loading') return 'reading…';
+  if (b.state === 'unavailable') return 'not measured: the server has no balance yet';
+  if (b.state === 'error') return 'the balance could not be read';
+  const p = vm.pool();
+  const limit = !p
+    ? 'Bottleneck not known'
+    : p.state === 'balanced'
+      ? 'Balanced'
+      : p.state === 'unknown'
+        ? 'Bottleneck not known'
+        : (() => {
+            const w = bindingWords(p.state);
+            return `${w.words} ${w.plural ? 'bind' : 'binds'}`;
+          })();
+  const now = vm.now();
+  const waste = (() => {
+    for (const x of b.value.perishable) {
+      if (x.kind === 'rented_compute_idling' && x.idle_hours > 1)
+        return `${x.executor} idle ${fmtDuration(x.idle_hours * 3600)}`;
+    }
+    for (const x of b.value.perishable) {
+      if (x.kind !== 'quota_resetting_unused') continue;
+      const s = (Date.parse(x.resets_at) - now) / 1000;
+      if (s >= 0 && s <= 86_400) return `${x.account} quota resets unused in ${fmtDuration(s)}`;
+    }
+    const room = b.value.fleet.machines.room;
+    if (room > 0) return `${room} under-used machine${room === 1 ? '' : 's'}`;
+    return 'nothing going to waste';
+  })();
+  return `${limit} · ${waste}`;
+}
+
+/** What changed's row summary: the bottleneck's last change and how long ago; while the history is a gap, that. */
+function changesSummary(vm: FleetPulseVM): string {
+  const h = vm.history();
+  if (h.state === 'loading') return 'reading…';
+  if (h.state === 'unavailable') return 'not recorded: the server keeps no balance history yet';
+  if (h.state === 'error') return 'the history could not be read';
+  const last = bottleneckChanges(h.value.samples, 1)[0];
+  if (!last) return `No change over the last ${vm.range()}`;
+  const ago = fmtDuration((vm.rangeSpan().to - last.t) / 1000);
+  return last.state === 'balanced'
+    ? `Balanced since ${ago} ago`
+    : `Bottleneck moved to ${BOTTLENECK_PHRASE_OF(last.state)} ${ago} ago`;
+}
+
+const BOTTLENECK_PHRASE_OF = (state: string) =>
+  state
+    .split('+')
+    .map(f => BOTTLENECK_PHRASE[f as Factor] ?? f)
+    .join(' and ');
 
 /**
  * The dialog as a tree of details (the operator, 2026-11-25: "the whole UI
@@ -2961,20 +3285,12 @@ function Overview(props: { vm: FleetPulseVM }): JSX.Element {
       </Show>
       <Summary vm={vm} />
       <Bottleneck vm={vm} />
-      <div class="space-y-2" data-testid="fleet-explore">
-        <RootNode
-          vm={vm}
-          id="capacity"
-          hint={
-            vm.pool()
-              ? 'the four capacities, their trends and what goes unused'
-              : 'what each capacity reports today'
-          }
-        >
+      <div class="space-y-gutter-grid" data-testid="fleet-explore">
+        <RootNode vm={vm} id="capacity" summary={capacitySummary(vm)}>
           <Capacities vm={vm} />
           <Waste vm={vm} />
         </RootNode>
-        <RootNode vm={vm} id="changes" hint="the bottleneck over time">
+        <RootNode vm={vm} id="changes" summary={changesSummary(vm)}>
           <Changes vm={vm} />
         </RootNode>
       </div>
@@ -2984,29 +3300,42 @@ function Overview(props: { vm: FleetPulseVM }): JSX.Element {
 
 export function FleetDialog(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
-  // Escape closes the deepest open node first, its opener taking the focus
-  // back; with nothing open it closes the dialog (the Modal's own rule).
-  const onKey = (e: KeyboardEvent) => {
-    const p = vm.path();
-    if (e.key !== 'Escape' || p.length === 0) return;
-    e.preventDefault();
-    const id = p[p.length - 1]!;
-    vm.closeNode(p.length - 1);
-    queueMicrotask(() =>
-      (document.querySelector(`[data-node="${CSS.escape(id)}"]`) as HTMLElement | null)?.focus(),
-    );
-  };
+  onMount(() => {
+    // Escape, at the dialog's level wherever the focus is (the panel after a
+    // deep link, the body after an area's × removed the focused button):
+    // it closes the deepest open node, its button taking the focus back;
+    // with nothing open, the dialog.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      const p = vm.path();
+      if (p.length === 0) vm.close();
+      else closeAt(vm, p.length - 1);
+    };
+    document.addEventListener('keydown', onKey);
+    onCleanup(() => document.removeEventListener('keydown', onKey));
+    // Opened from a strip tile: that tile's Details takes the focus, so Enter
+    // opens its details.
+    const from = vm.cameFrom();
+    if (from)
+      queueMicrotask(() =>
+        (document.querySelector(`[data-node="${CSS.escape(from)}"]`) as HTMLElement | null)?.focus({
+          preventScroll: true,
+        }),
+      );
+  });
   return (
     <Modal
       title="Fleet"
       subtitle={<span data-testid="fleet-dialog-header">{vm.header()}</span>}
       onClose={() => vm.close()}
+      closeOnEscape={false}
       size="md"
       testId="fleet-dialog"
       bodyClass="px-5 py-4"
       panelAttrs={{ 'data-view': vm.view(), 'data-path': vm.path().join('/') }}
     >
-      <div class="space-y-4" onKeyDown={onKey}>
+      <div class="space-y-4">
         <Overview vm={vm} />
       </div>
     </Modal>
