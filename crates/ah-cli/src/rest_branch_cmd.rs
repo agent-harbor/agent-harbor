@@ -475,6 +475,94 @@ async fn refuse_outside_enclosing_subtree(
     )
 }
 
+/// The genesis parent recorded for `branch_id`: the catalog's, or for a
+/// branch the catalog does not hold, the ledger obligation's.
+async fn recorded_parent(
+    store: &ResourceIntentStore,
+    workspace: Option<&BranchWorkspace>,
+    branch_id: &str,
+) -> Option<String> {
+    match workspace.and_then(|w| w.parent_branch_id.clone()) {
+        Some(parent) => Some(parent),
+        None => store.branch_parent(branch_id).await.unwrap_or(None),
+    }
+}
+
+/// Every live branch on this host (each ledger branch and each catalog-only
+/// one, as `list` shows them) with its recorded parent.
+async fn live_branch_parents(
+    store: &ResourceIntentStore,
+    catalog: &BranchWorkspaceStore<'_>,
+) -> Result<Vec<(String, Option<String>)>> {
+    let recorded = catalog.list_live().await.context("Failed to list this host's branches")?;
+    let mut live = Vec::new();
+    for listing in ledger_branch_listings(store, DEFAULT_ABANDONED_AFTER_DAYS).await? {
+        let workspace = recorded.iter().find(|row| row.branch_id == listing.branch_id);
+        let parent = recorded_parent(store, workspace, &listing.branch_id).await;
+        live.push((listing.branch_id, parent));
+    }
+    for row in &recorded {
+        if !live.iter().any(|(id, _)| id == &row.branch_id) {
+            live.push((row.branch_id.clone(), row.parent_branch_id.clone()));
+        }
+    }
+    Ok(live)
+}
+
+/// What `ah branch show` adds about the tree (`specs/CLI/snapshot.md`,
+/// `list`): the recorded parent, whether it is gone, and the live children.
+struct TreeFacts {
+    parent: Option<String>,
+    parent_deleted: bool,
+    children: Vec<String>,
+}
+
+impl TreeFacts {
+    async fn of(
+        store: &ResourceIntentStore,
+        catalog: &BranchWorkspaceStore<'_>,
+        workspace: Option<&BranchWorkspace>,
+        branch_id: &str,
+    ) -> Result<Self> {
+        let parent = recorded_parent(store, workspace, branch_id).await;
+        let live = live_branch_parents(store, catalog).await?;
+        let parent_deleted = parent.as_ref().is_some_and(|p| !live.iter().any(|(id, _)| id == p));
+        let children = live
+            .into_iter()
+            .filter(|(_, p)| p.as_deref() == Some(branch_id))
+            .map(|(id, _)| id)
+            .collect();
+        Ok(Self {
+            parent,
+            parent_deleted,
+            children,
+        })
+    }
+
+    fn add_to_json(&self, row: &mut serde_json::Value) {
+        if let Some(object) = row.as_object_mut() {
+            object.insert("parent_branch_id".into(), json!(self.parent));
+            object.insert("parent_deleted".into(), json!(self.parent_deleted));
+            object.insert("children".into(), json!(self.children));
+        }
+    }
+
+    fn write_lines(&self) -> Result<()> {
+        if let Some(parent) = &self.parent {
+            let gone = if self.parent_deleted {
+                " (deleted)"
+            } else {
+                ""
+            };
+            write_stdout_line(format!("    parent: {parent}{gone}"))?;
+        }
+        if !self.children.is_empty() {
+            write_stdout_line(format!("    children: {}", self.children.join(", ")))?;
+        }
+        Ok(())
+    }
+}
+
 /// One branch of `ah branch list`, with what places it in the tree.
 struct TreeEntry {
     branch_id: String,
@@ -988,10 +1076,7 @@ impl RestBranchListArgs {
         // the catalog or, for a branch it does not hold, the ledger.
         let mut entries = Vec::with_capacity(rows.len() + catalog_only.len());
         for (listing, resources, workspace) in &rows {
-            let parent = match workspace.as_ref().and_then(|w| w.parent_branch_id.clone()) {
-                Some(parent) => Some(parent),
-                None => store.branch_parent(&listing.branch_id).await.unwrap_or(None),
-            };
+            let parent = recorded_parent(&store, workspace.as_ref(), &listing.branch_id).await;
             let mut lines = vec![branch_listing_line(listing)];
             lines.extend(workspace.iter().map(workspace_line));
             lines.extend(resources.iter().map(intent_line));
@@ -1256,14 +1341,23 @@ impl RestBranchCreateArgs {
             .with_context(|| format!("resolve workspace root for {}", source_dir.display()))?;
 
         // --- allocation ---
+        //
+        // A provider that records a ledger obligation commits the branch's
+        // genesis parent with it, before allocating (`specs/CLI/snapshot.md`
+        // § `ah branch create`, "Parent"); see `genesis_store`.
         let (mut output, owns_zfs_workspace) = if uses_agentharborfs {
             (
-                provision_agentharborfs_branch_with_obligation(&branch_id, prepare_args).await?,
+                provision_agentharborfs_branch_with_obligation(
+                    &branch_id,
+                    parent_branch_id.as_deref(),
+                    prepare_args,
+                )
+                .await?,
                 false,
             )
         } else {
             let db = crate::agent::branch::open_branch_intent_db().await?;
-            let store = ResourceIntentStore::new(db.pool());
+            let store = genesis_store(db.pool(), &branch_id, parent_branch_id.as_deref());
             let prepared = if session_owned {
                 prepare_args.prepare_with_zfs_intent(&branch_id, &store).await
             } else {
@@ -1968,12 +2062,28 @@ fn create_uses_agentharborfs(
 /// NOTE: durable-ledger recording for the *non-AgentHarborFS* providers (git/zfs/
 /// Other providers retain their cleanup-token contract. ZFS write-ahead is
 /// handled by `WorkspacePrepareArgs::prepare_with_zfs_intent` (M19).
+/// The ledger store a branch's allocation commits its obligation through:
+/// one that commits `parent`, the branch's genesis parent, with the
+/// branch's ownership root ([`ResourceIntentStore::with_branch_parent`]).
+fn genesis_store(
+    pool: &sqlx::AnyPool,
+    branch_id: &str,
+    parent: Option<&str>,
+) -> ResourceIntentStore {
+    let store = ResourceIntentStore::new(pool);
+    match parent {
+        Some(parent) => store.with_branch_parent(branch_id, parent),
+        None => store,
+    }
+}
+
 async fn provision_agentharborfs_branch_with_obligation(
     owner_id: &str,
+    parent: Option<&str>,
     prepare_args: WorkspacePrepareArgs,
 ) -> Result<WorkspacePrepareOutput> {
     let db = crate::agent::branch::open_branch_intent_db().await?;
-    let store = ResourceIntentStore::new(db.pool());
+    let store = genesis_store(db.pool(), owner_id, parent);
     let provider = crate::agent::branch::branch_ledger_provider();
 
     let out_slot: std::sync::Arc<std::sync::Mutex<Option<WorkspacePrepareOutput>>> =
@@ -2568,14 +2678,8 @@ async fn record_branch_workspace(
         .await
         .map_err(anyhow::Error::from)
         .with_context(|| format!("Failed to record the working copy of branch {branch_id}"))?;
-    // The ledger obligation, when the provider holds one, carries the parent
-    // as well (`resource_branches.parent_branch_id`).
-    if let Some(parent) = genesis.parent_branch_id {
-        ResourceIntentStore::new(db.pool())
-            .record_branch_parent(branch_id, parent)
-            .await
-            .with_context(|| format!("Failed to record the parent of branch {branch_id}"))?;
-    }
+    // The ledger obligation, when the provider holds one, already carries
+    // the parent: it was committed with it, before allocation.
     Ok(())
 }
 
@@ -2918,17 +3022,19 @@ impl RestBranchShowArgs {
             .into_iter()
             .find(|listing| listing.branch_id == branch_id);
 
+        // Its place in the tree of genesis (WA3b D1).
+        let tree = TreeFacts::of(&store, &catalog, workspace.as_ref(), &branch_id).await?;
         match (listing, workspace) {
             (Some(listing), workspace) => {
                 let resources = ledger_branch_resources(&store, &branch_id).await?;
                 if json {
-                    print_json(&branch_with_resources_json(
-                        &listing,
-                        &resources,
-                        workspace.as_ref(),
-                    ))
+                    let mut row =
+                        branch_with_resources_json(&listing, &resources, workspace.as_ref());
+                    tree.add_to_json(&mut row);
+                    print_json(&row)
                 } else {
-                    write_branch_with_resources(&listing, &resources, workspace.as_ref())
+                    write_branch_with_resources(&listing, &resources, workspace.as_ref())?;
+                    tree.write_lines()
                 }
             }
             // A branch whose provider records no ledger obligation still exists,
@@ -2936,10 +3042,13 @@ impl RestBranchShowArgs {
             // heard of the id `ah branch list` just printed.
             (None, Some(workspace)) => {
                 if json {
-                    print_json(&catalog_only_branch_json(&workspace))
+                    let mut row = catalog_only_branch_json(&workspace);
+                    tree.add_to_json(&mut row);
+                    print_json(&row)
                 } else {
                     write_stdout_line(format!("  {} — no owned resources", workspace.branch_id))?;
-                    write_stdout_line(workspace_line(&workspace))
+                    write_stdout_line(workspace_line(&workspace))?;
+                    tree.write_lines()
                 }
             }
             (None, None) => bail!("{}", unknown_local_branch(&branch_id)),
@@ -3287,6 +3396,39 @@ mod tests {
         ));
         std::fs::write(&path, format!("test={name}\n")).expect("create unique test log");
         path
+    }
+
+    /// WA3b D1: an `ah branch create` whose provider holds a ledger
+    /// obligation commits the genesis parent with it: when allocation
+    /// starts, the obligation row already names the parent
+    /// (`specs/CLI/snapshot.md` § `ah branch create`, "Parent"). Red before:
+    /// the parent was written after allocation, so a crash in between lost it.
+    #[tokio::test]
+    async fn the_parent_is_on_the_obligation_before_allocation() {
+        let db = ah_local_db::Database::open_in_memory().await.expect("db");
+        let store = genesis_store(db.pool(), "branch-child", Some("branch-parent"));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (probe, seen_in) = (store.clone(), seen.clone());
+        crate::agent::branch::provision_branch_intent(
+            &store,
+            "branch-child",
+            crate::agent::branch::branch_ledger_provider(),
+            move |_intent| async move {
+                *seen_in.lock().unwrap() = probe.branch_parent("branch-child").await?;
+                Ok("agentharborfs-branch-child".to_string())
+            },
+        )
+        .await
+        .expect("provision");
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some("branch-parent"),
+            "the parent is committed before the allocation runs"
+        );
+        // A root records none.
+        let root = genesis_store(db.pool(), "branch-root", None);
+        root.ensure_branch("branch-root").await.unwrap();
+        assert_eq!(root.branch_parent("branch-root").await.unwrap(), None);
     }
 
     /// A reaped branch (every resource `terminated`) must drop out of the

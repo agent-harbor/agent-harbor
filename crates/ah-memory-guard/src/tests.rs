@@ -64,6 +64,26 @@ fn the_default_cap_is_a_quarter_of_the_memory_up_to_a_ceiling() {
 }
 
 #[test]
+fn a_component_ceiling_lowers_only_the_default() {
+    let memory = Some(31 * GIB);
+    // Unset: a quarter of the memory, at most the component's ceiling.
+    assert_eq!(
+        resolve_cap_up_to(None, memory, 2 * GIB),
+        (Some(2 * GIB), None)
+    );
+    assert_eq!(default_cap_up_to(4 * GIB, 2 * GIB), 4 * GIB / 100 * 25);
+    // Set: taken as it is, above the ceiling too.
+    assert_eq!(
+        resolve_cap_up_to(Some("6GiB"), memory, 2 * GIB),
+        (Some(6 * GIB), None)
+    );
+    assert_eq!(
+        resolve_cap_up_to(Some("off"), memory, 2 * GIB),
+        (None, None)
+    );
+}
+
+#[test]
 fn resolving_the_cap_reports_a_bad_setting_and_uses_the_default() {
     let memory = Some(16 * GIB);
     assert_eq!(
