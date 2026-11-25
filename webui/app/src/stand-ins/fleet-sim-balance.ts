@@ -11,9 +11,12 @@
  * perishable surplus.
  *
  * - **Compute**: each online machine hosts `(ideal − base load) / session
- *   cost` sessions at the ideal CPU; the fleet's compute is their sum, at
- *   most 1.3 × the scenario's concurrency cap (the fleet never runs more
- *   sessions than its cap, so room beyond it is not capacity it can use).
+ *   cost` sessions at the ideal CPU; the fleet's compute is their sum, less
+ *   the CPU the sessions waiting for input hold (a sixth of a working one's
+ *   each, as fleet-sim.ts draws it), at most 1.3 × the scenario's
+ *   concurrency cap (the fleet never runs more sessions than its cap, so
+ *   room beyond it is not capacity it can use). So an overloaded fleet's
+ *   "can run" is below the sessions working, as its CPU above the ideal says.
  * - **Inference**: about six sessions per usable account (not at a limit,
  *   signed in), at most 1.5 × the cap.
  *
@@ -69,7 +72,7 @@ export function simSupplies(s: SimState): Supplies {
     if (!e.online) continue;
     compute += machineSessions(e.cores, s.sessionCost);
   }
-  compute = Math.min(compute, s.cap * COMPUTE_CAP_FACTOR);
+  compute = Math.min(Math.max(0, compute - s.waiting / 6), s.cap * COMPUTE_CAP_FACTOR);
   const usable = s.accounts.filter(a => a.limitedUntil <= s.t && !a.signedOut).length;
   const median = s.medianAnswerSeconds ?? 300;
   let operator = s.away

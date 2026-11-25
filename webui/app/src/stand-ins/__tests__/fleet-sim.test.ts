@@ -191,7 +191,7 @@ describe('the away-hours remedy', () => {
       const away = r.value[at]!;
       // Per night, capped by the fleet's observed peak (the operator, 2026-11-25).
       expect(away.summary).toMatch(
-        /^Use the hours you're away by asking the manager to plan for them: about [\d.]+k? session-hours (of compute )?a night go unused$/,
+        /^Use the hours you're away by asking the manager to plan for them \(about [\d.]+k? session-hours (of compute )?a night\)$/,
       );
       const perNight = Number(/about ([\d.]+)/.exec(away.summary)![1]);
       const shape = simFleetShape(scenario);

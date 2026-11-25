@@ -7,8 +7,11 @@
  * of the same unit, an optional dashed reference line (a target, a
  * threshold) drawn over the series, optional shaded spans (the hours a
  * resource bound), 3 round value ticks (in the caller's steps when given)
- * and the span's start, middle and end times. Zero sits 3 px above the axis
- * rule, so a series at 0 reads as a line of its own.
+ * and the span's start, middle and end times. The floor reads "0" in every
+ * unit (never "0s"). Zero sits 3 px above the baseline, a hairline at the
+ * plot's foot, so a series at 0 reads as a line resting on the floor, not as
+ * the floor; the baseline and every tick's gridline are the structural
+ * hairline (`--border-default`), faint but visible in every theme.
  *
  * Marks: 2 px lines in the series' token colour (the first the brand, the
  * second the secondary text colour, dashed, so identity is never colour
@@ -286,7 +289,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
               />
             )}
           </For>
-          {/* Grid and value ticks: recessive. */}
+          {/* Grid and value ticks: recessive hairlines; the floor's is the baseline. */}
           <For each={ticks()}>
             {tick => (
               <>
@@ -295,8 +298,9 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                   x2={PAD.left + plot().width}
                   y1={crispY(tickY(tick))}
                   y2={crispY(tickY(tick))}
-                  stroke="var(--border-subtle)"
+                  stroke="var(--border-default)"
                   stroke-width="1"
+                  data-grid={tick === domain().min ? 'baseline' : ''}
                 />
                 <text
                   x={PAD.left - 6}
@@ -305,7 +309,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                   dominant-baseline="middle"
                   class="fill-[var(--text-secondary)] text-[10px] tabular-nums"
                 >
-                  {props.format(tick)}
+                  {tick === 0 ? '0' : props.format(tick)}
                 </text>
               </>
             )}

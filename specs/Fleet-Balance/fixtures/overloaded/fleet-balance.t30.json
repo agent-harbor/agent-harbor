@@ -6,13 +6,13 @@
     {
       "pool": "any",
       "label": "Any",
-      "compute": 13.5,
+      "compute": 11.8,
       "inference": 30,
       "backlog": 43,
       "operator": 37.5,
-      "throughput": 13.5,
+      "throughput": 11.8,
       "state": "compute",
-      "deficit_sessions": 16.5,
+      "deficit_sessions": 18.2,
       "waiting_on_operator": {
         "specs": 1,
         "plans": 2,
@@ -28,11 +28,11 @@
     }
   ],
   "total": {
-    "compute": 13.5,
+    "compute": 11.8,
     "inference": 30,
     "backlog": 43,
     "operator": 37.5,
-    "throughput": 13.5,
+    "throughput": 11.8,
     "waiting_on_operator": {
       "specs": 1,
       "plans": 2,

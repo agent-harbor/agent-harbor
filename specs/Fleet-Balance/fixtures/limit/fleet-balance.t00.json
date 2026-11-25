@@ -9,15 +9,15 @@
       "compute": 26,
       "inference": 30,
       "backlog": 34,
-      "operator": 14.7,
-      "throughput": 14.7,
+      "operator": 13.5,
+      "throughput": 13.5,
       "state": "operator",
-      "deficit_sessions": 11.3,
+      "deficit_sessions": 12.5,
       "waiting_on_operator": {
         "specs": 1,
         "plans": 2,
         "initiatives": 0,
-        "inbox": 15,
+        "inbox": 14,
         "issues": 0
       },
       "unknown": {
@@ -31,13 +31,13 @@
     "compute": 26,
     "inference": 30,
     "backlog": 34,
-    "operator": 14.7,
-    "throughput": 14.7,
+    "operator": 13.5,
+    "throughput": 13.5,
     "waiting_on_operator": {
       "specs": 1,
       "plans": 2,
       "initiatives": 0,
-      "inbox": 15,
+      "inbox": 14,
       "issues": 0
     },
     "unknown": {
@@ -65,14 +65,14 @@
     "attention_available_minutes_per_hour": 28,
     "present_latency_p50_seconds": 671,
     "target_response_seconds": 900,
-    "oldest_wait_seconds": 1672,
+    "oldest_wait_seconds": 1962,
     "capped": false,
     "near_limit": "near-practical-limit"
   },
   "fleet": {
     "machines": {
       "room": 5,
-      "ok": 1,
+      "ok": 0,
       "full": 0,
       "unknown": 0,
       "offline": 0,
@@ -96,23 +96,19 @@
         {
           "name": "gpu-01",
           "status": "room"
-        },
-        {
-          "name": "rent-01",
-          "status": "ok"
         }
       ]
     },
     "accounts": {
-      "in_rotation": 5,
-      "exhausted": 1,
-      "soonest_reset_at": "2026-11-24T11:20:46.274Z",
+      "in_rotation": 6,
+      "exhausted": 0,
+      "soonest_reset_at": null,
       "needs_login": 0
     },
     "work": {
       "running": 20,
       "ready": 14,
-      "waiting_on_operator": 15
+      "waiting_on_operator": 14
     }
   }
 }

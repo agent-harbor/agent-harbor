@@ -242,8 +242,12 @@ function defaultCpu(scenario: StandInScenario): StandInCpu {
         : 'unavailable';
 }
 
-/** 2026-11-24 10:15 UTC: the stand-in's fixed "now". */
-export const STAND_IN_NOW = Date.UTC(2026, 10, 24, 10, 15, 0);
+/**
+ * 2026-11-24 11:00 UTC: the stand-in's fixed "now", the simulated fleet's
+ * own after its two-hour warm-up (fleet-sim.ts starts at 09:00), so every
+ * story reads one clock ("since 08:00 (5h ago)" means the same hour in each).
+ */
+export const STAND_IN_NOW = Date.UTC(2026, 10, 24, 11, 0, 0);
 
 const MACHINES = ['build-01', 'build-02', 'build-03', 'mac-01', 'gpu-01'];
 

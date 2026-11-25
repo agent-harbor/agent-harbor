@@ -3354,7 +3354,7 @@
     },
     {
       "at": "2026-11-24T10:40:01Z",
-      "compute": 23.4,
+      "compute": 21.6,
       "inference": 27,
       "backlog": 28,
       "operator": 3,
@@ -3414,7 +3414,7 @@
     },
     {
       "at": "2026-11-24T11:05:01Z",
-      "compute": 22.9,
+      "compute": 19.9,
       "inference": 27,
       "backlog": 27,
       "operator": 3,
@@ -3426,7 +3426,7 @@
     },
     {
       "at": "2026-11-24T11:10:01Z",
-      "compute": 23.4,
+      "compute": 22.1,
       "inference": 27,
       "backlog": 28,
       "operator": 3,

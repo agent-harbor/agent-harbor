@@ -135,7 +135,7 @@ describe('away-capacity-unused', () => {
     // U = min(12 − 2, 20 − 1) = 10 an hour, 630 over 63 hours, over 8 away windows.
     expect(e.unused.combined).toBe(630);
     expect(awaySummary(e, WEEK)).toBe(
-      "Use the hours you're away by asking the manager to plan for them: about 80 session-hours a night go unused",
+      "Use the hours you're away by asking the manager to plan for them (about 80 session-hours a night)",
     );
     const nights = samples.filter(x => away.has(x.t));
     // Presence unknown: too few present hours.

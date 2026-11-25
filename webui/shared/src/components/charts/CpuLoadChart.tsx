@@ -14,8 +14,10 @@
  * colour at the top, so overload reads by position and colour together.
  * Loads past the scale's top (1.5 ideals unless the caller passes the
  * window's highest) are capped at the top, or, with `clipAbove`, leave the
- * plot, a dotted mark along the top where they do. Gaps (no sample, or no executor
- * online) break the lines. A dot marks the latest average. With
+ * plot, a row of short upright ticks along the top edge where they do (in
+ * the highest line's colour, never the lowest line's dots). Gaps (no sample,
+ * or no executor online) break the lines; with no sample at all the plot
+ * stays empty, without the ideal. A dot marks the latest average. With
  * `statusColours={false}` (the dialog) every line keeps its own colour and
  * dash above the ideal too, matching its legend.
  *
@@ -68,7 +70,7 @@ export interface CpuLoadChartProps {
   statusColours?: boolean;
   /**
    * Loads above `top` leave the plot instead of riding its top edge, and a
-   * dotted mark along the top shows where the highest load is off the scale
+   * row of short upright ticks along the top shows where the highest load is off the scale
    * (the dialog's tile, scaled to the average and the ideal so they stay
    * readable when one machine is far above them).
    */
@@ -274,33 +276,39 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
           <stop offset="1" stop-color="var(--status-error)" />
         </linearGradient>
       </defs>
-      <line
-        x1="0"
-        x2={W}
-        y1={refY()}
-        y2={refY()}
-        stroke="var(--text-secondary)"
-        stroke-opacity="0.75"
-        stroke-width="1"
-        vector-effect="non-scaling-stroke"
-        data-testid={props.testId ? `${props.testId}-ideal` : undefined}
-      />
+      {/* No sample at all: nothing to read against the ideal, so no rule either. */}
+      <Show when={series().mean.some(p => p.v !== null)}>
+        <line
+          x1="0"
+          x2={W}
+          y1={refY()}
+          y2={refY()}
+          stroke="var(--text-secondary)"
+          stroke-opacity="0.75"
+          stroke-width="1"
+          vector-effect="non-scaling-stroke"
+          data-testid={props.testId ? `${props.testId}-ideal` : undefined}
+        />
+      </Show>
       <Show when={props.statusColours ?? true} fallback={<Lines />}>
         <Layer over={false} />
         <Layer over={true} />
       </Show>
+      {/* Off the scale: short upright ticks (a 3 px tall, 1 px wide comb, every
+          3 px) along the top edge, in the highest line's colour; unlike the
+          lowest line's 2 px dashes, which lie flat. */}
       <For each={offScale()}>
         {r => (
           <line
             x1={r.x0}
-            x2={Math.max(r.x1, r.x0 + 0.5)}
-            y1={INSET / 2}
-            y2={INSET / 2}
+            x2={Math.max(r.x1, r.x0 + 1)}
+            y1={INSET * 0.75}
+            y2={INSET * 0.75}
             stroke="currentColor"
-            stroke-opacity="0.55"
-            stroke-width="1.5"
-            stroke-dasharray="0 3"
-            stroke-linecap="round"
+            stroke-opacity="0.8"
+            stroke-width="3"
+            stroke-dasharray="1 2"
+            stroke-linecap="butt"
             vector-effect="non-scaling-stroke"
             data-off-scale=""
           />

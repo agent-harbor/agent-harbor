@@ -193,7 +193,9 @@ const PARAMS: Record<SimScenario, Params> = {
     answerMedianMin: 12,
     answerSigma: 0.7,
     sessionCost: 0.12,
-    machines: MACHINES,
+    // At its end state the fleet rents nothing: the five owned machines
+    // (`idleRented` adds rent-01, idling, so that story counts six).
+    machines: MACHINES.slice(0, 5),
     away: false,
     readyBase: 14,
     accounts: 6,
@@ -316,8 +318,19 @@ export function createFleetSim(
   } = {},
 ): FleetSim {
   const base = PARAMS[options.scenario ?? 'busy'];
+  // An idling rented machine joins a fleet that has none, so the count says six.
+  const rented = MACHINES.find(m => m.name.startsWith('rent-'))!;
   const p: Params =
-    options.idleRented === undefined ? base : { ...base, idleRented: options.idleRented };
+    options.idleRented === undefined
+      ? base
+      : {
+          ...base,
+          idleRented: options.idleRented,
+          machines:
+            options.idleRented && !base.machines.includes(rented)
+              ? [...base.machines, rented]
+              : base.machines,
+        };
   const rnd = prng(options.seed ?? 7);
   const gauss = () => {
     const u = Math.max(1e-9, rnd());

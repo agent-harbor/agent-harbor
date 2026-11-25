@@ -3330,7 +3330,7 @@
     },
     {
       "at": "2026-11-24T10:30:01Z",
-      "compute": 26.4,
+      "compute": 24.4,
       "inference": 18,
       "backlog": 29,
       "operator": 29.5,
@@ -3366,7 +3366,7 @@
     },
     {
       "at": "2026-11-24T10:45:01Z",
-      "compute": 26.4,
+      "compute": 24.4,
       "inference": 24,
       "backlog": 32,
       "operator": 14.2,
@@ -3390,7 +3390,7 @@
     },
     {
       "at": "2026-11-24T10:55:01Z",
-      "compute": 21.3,
+      "compute": 19.4,
       "inference": 24,
       "backlog": 34,
       "operator": 13.5,
@@ -3402,7 +3402,7 @@
     },
     {
       "at": "2026-11-24T11:00:01Z",
-      "compute": 18.7,
+      "compute": 16.5,
       "inference": 24,
       "backlog": 34,
       "operator": 12.7,
@@ -3414,7 +3414,7 @@
     },
     {
       "at": "2026-11-24T11:05:01Z",
-      "compute": 21.3,
+      "compute": 18.8,
       "inference": 24,
       "backlog": 34,
       "operator": 12.1,
@@ -3438,7 +3438,7 @@
     },
     {
       "at": "2026-11-24T11:15:01Z",
-      "compute": 26.4,
+      "compute": 24.1,
       "inference": 24,
       "backlog": 33,
       "operator": 11.2,

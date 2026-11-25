@@ -167,11 +167,12 @@ export function aboutSessionHours(n: number): string {
 }
 
 /**
- * The remedy's summary line (Away-Hours.md § The remedy): the combined
- * unused session-hours, or the compute alone when the combined figure is
- * under the minimum, per night ("about 60 session-hours a night"): the
- * span's figure over its away windows (the operator, 2026-11-25: "Cap + per
- * night").
+ * The remedy's summary line (Away-Hours.md § The remedy): "<outcome> by
+ * <action>" with the unused session-hours in parentheses, like the other
+ * remedies' "(about 6 more sessions)", so it keeps one line: the combined
+ * figure, or the compute alone when the combined figure is under the
+ * minimum, per night ("(about 60 session-hours a night)"): the span's figure
+ * over its away windows (the operator, 2026-11-25: "Cap + per night").
  */
 export function awaySummary(e: AwayEvidence, spanMs: number): string {
   const min = AWAY_MIN_UNUSED_PER_WEEK * (spanMs / (7 * 86_400_000));
@@ -180,7 +181,7 @@ export function awaySummary(e: AwayEvidence, spanMs: number): string {
     e.unused.combined >= min
       ? `${aboutSessionHours(e.unused.combined / nights)} session-hours a night`
       : `${aboutSessionHours(e.unused.compute / nights)} session-hours of compute a night`;
-  return `Use the hours you're away by asking the manager to plan for them: ${what} go unused`;
+  return `Use the hours you're away by asking the manager to plan for them (${what})`;
 }
 
 /**

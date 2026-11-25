@@ -574,7 +574,7 @@ export const GAP_NEEDS: Record<FleetGap, string> = {
   'executor-history': 'Machines do not report their CPU over time yet.',
   accounts: 'The account limits are not available to this browser.',
   'account-history': 'The server does not record the account limits over time yet.',
-  remedies: 'The server does not suggest remedies yet.',
+  remedies: 'The server does not suggest remedies.',
   'executor-cpu': 'Machines report their load and free slots, not their CPU use, yet.',
   'executor-cpu-history': 'The server does not keep CPU from before this page opened yet.',
   'operator-history': 'The server does not record your answer times and who answered yet.',
