@@ -143,7 +143,14 @@ reference and reclaim what became unreachable; `snapshot.delete` of a
 snapshot that a live branch was created from is refused, as today.
 `branch.delete` removes that branch only. Snapshots taken of it that a live
 branch was made from remain, as orphan snapshots, until their last
-dependent branch is deleted.
+dependent branch is deleted. A snapshot taken of it that no live branch was
+made from stays as an explicit snapshot until `snapshot.delete` removes it;
+only a snapshot with dependents is released automatically, with its last
+one. A branch and a snapshot also record the scope of the bound control
+channel that created them (`created_within`,
+[AgentHarborFS-Control-Messages.md § Bound control channels](AgentHarborFS-Control-Messages.md#bound-control-channels)),
+in the same record, so a daemon that reopens its store confines bound
+channels as before.
 
 - The store indexes which blobs each stored object version names, so a
   deletion finds the blobs nothing else references without reading other

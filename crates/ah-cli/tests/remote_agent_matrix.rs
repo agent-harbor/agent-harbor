@@ -2293,13 +2293,15 @@ enum RealAgentLaunch {
 /// without that namespace. grok stays off on Linux: it is a static
 /// executable outside both shims, reaching the capture only through proxy
 /// variables, so nothing would refuse a connect it made around them. qwen
-/// stays off: the refused command-exec socket its marker cell met inside
-/// that namespace (an expired ControlMaster, not the namespace) and the
-/// stall before qwen started (a direct event route to a daemon socket
-/// nothing served) are fixed, and on 2026-11-25 its cell, gate opened
-/// locally, passed in that namespace; outside it, it failed twice on
-/// refused connects to a second address of a DashScope host, so the gate
-/// decision stays with the issue's qwen row.
+/// (2026-11-25, after the capture began redirecting every address a routed
+/// host resolves to): its marker cell passed three times out of three
+/// inside that namespace, with both DashScope addresses in its hosts file
+/// and the order swapped on one run, and three times out of three without
+/// it; each run's native log records both addresses and redirects every
+/// DashScope connect, none refused. `e2e_qwen_question_round_trip` ran
+/// inside the namespace with every connect redirected; it takes its tracked
+/// skip on a question-registry refusal (issue 2026-11-25, the matrix's
+/// `-acp` version label).
 /// Every cell checks the shims' logs itself (`ConnectLogPaths`).
 ///
 /// Extend this list only with the same kind of evidence, recorded in the issue.
@@ -2308,7 +2310,9 @@ fn real_agent_launch_is_hermetic(agent: AgentType, launch: RealAgentLaunch) -> b
         (AgentType::CursorCli | AgentType::Goose | AgentType::Codex, RealAgentLaunch::Acp) => {
             cfg!(any(target_os = "macos", target_os = "linux"))
         }
-        (AgentType::ClaudeCode, RealAgentLaunch::Acp) => cfg!(target_os = "linux"),
+        (AgentType::ClaudeCode | AgentType::Qwen, RealAgentLaunch::Acp) => {
+            cfg!(target_os = "linux")
+        }
         (AgentType::Grok, RealAgentLaunch::Acp) => cfg!(target_os = "macos"),
         _ => false,
     }
@@ -2548,7 +2552,7 @@ fn only_launches_shown_hermetic_run_real_agents() {
                     AgentType::CursorCli | AgentType::Goose | AgentType::Codex => {
                         cfg!(any(target_os = "macos", target_os = "linux"))
                     }
-                    AgentType::ClaudeCode => cfg!(target_os = "linux"),
+                    AgentType::ClaudeCode | AgentType::Qwen => cfg!(target_os = "linux"),
                     AgentType::Grok => cfg!(target_os = "macos"),
                     _ => false,
                 };

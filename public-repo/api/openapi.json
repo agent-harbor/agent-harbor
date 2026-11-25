@@ -31130,6 +31130,13 @@
           "redacted"
         ],
         "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's description (the first line of its task prompt, at most\n120 characters), so a joiner can name the session it is about to\nsteer before it joins. Absent for a redacted (external) grant and from\nolder servers."
+          },
           "live": {
             "type": "boolean",
             "description": "`true` while the session is running (live view), `false` once it ended\n(recording replay). The same stable link resolves both."

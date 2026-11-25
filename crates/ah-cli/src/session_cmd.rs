@@ -650,6 +650,21 @@ pub struct SessionJoinArgs {
     /// else a generated id).
     #[arg(long = "as", value_name = "USER")]
     pub as_user: Option<String>,
+    /// Where the link being joined came from (`os` or `surface`), as the
+    /// process that started the joiner states it: the dashboard's joiner
+    /// window and `ah open` pass `os`. A `drive` join from `os` asks in this
+    /// terminal before it steers (`specs/Intents.md` § Joining a shared
+    /// session to drive it). Without the flag the join is the user's own
+    /// command and does not ask. Not for people to type, so hidden.
+    #[arg(long = "intent-origin", value_name = "ORIGIN", hide = true, value_parser = parse_intent_origin)]
+    pub intent_origin: Option<ah_intents::OriginKind>,
+}
+
+/// Read `--intent-origin`: `os` or `surface`. `extension` is not accepted, as
+/// only the core states an Extension's origin.
+fn parse_intent_origin(value: &str) -> std::result::Result<ah_intents::OriginKind, String> {
+    ah_intents::OriginKind::from_arg(value)
+        .ok_or_else(|| format!("{value:?} is not an intent origin (os or surface)"))
 }
 
 /// `ah session viewer-exited` — the tmux `pane-died` hook a viewer arms its
@@ -2636,6 +2651,8 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                 None,
                 args.read_only,
                 None,
+                // `ah session attach <link>` is the user's own command.
+                ah_intents::OriginKind::Surface,
             )
             .await;
         }
@@ -3028,6 +3045,7 @@ async fn handle_session_join(config: &Config, args: SessionJoinArgs) -> Result<(
                 mode_hint,
                 args.read_only,
                 args.as_user.clone(),
+                args.intent_origin.unwrap_or(ah_intents::OriginKind::Surface),
             )
             .await
         }
@@ -3064,6 +3082,9 @@ pub async fn join_from_open_url(config: &Config, url: String) -> Result<()> {
         predict: crate::show_execution::PredictionMode::Auto,
         predict_threshold_ms: 15,
         as_user: None,
+        // `ah open` delivers with origin `os` (`specs/Intents.md` § Origins, D1):
+        // an agent or a script can run it as easily as the user can.
+        intent_origin: Some(ah_intents::OriginKind::Os),
     };
     handle_session_join(config, args).await
 }
@@ -3100,6 +3121,7 @@ async fn join_remote_share(
     mode_hint: Option<ah_rest_api_contract::sharing::ShareMode>,
     read_only: bool,
     as_user: Option<String>,
+    intent_origin: ah_intents::OriginKind,
 ) -> Result<()> {
     use ah_core::session_event_from_contract;
     use ah_rest_api_contract::sharing::{GranteeIdentity, ShareMode};
@@ -3147,6 +3169,48 @@ async fn join_remote_share(
     let mut effective = descriptor.clone();
     if read_only {
         effective.mode = ShareMode::View;
+    }
+
+    // A `drive` join from a link asks first (`specs/Intents.md` § Joining a
+    // shared session to drive it, D4): before the roster registration and
+    // before the composer is enabled. The resolved grant decides, never the
+    // link's `scope=` hint or `--mode`.
+    let resolved_grant = match effective.mode {
+        ShareMode::View => ah_intents::JoinGrant::View,
+        ShareMode::Suggest => ah_intents::JoinGrant::Suggest,
+        ShareMode::Drive => ah_intents::JoinGrant::Drive,
+    };
+    if ah_intents::drive_join_asks(intent_origin, resolved_grant) {
+        let prompt = crate::drive_join_confirm::DriveJoinPrompt {
+            session_id: session_id.clone(),
+            description: descriptor.description.clone(),
+            server: base_url.clone(),
+        };
+        let choice = crate::drive_join_confirm::ask_on_terminal(&prompt)
+            .context("asking before joining the shared session to drive it")?;
+        tracing::info!(
+            session_id = %session_id,
+            origin = %intent_origin,
+            choice = ?choice,
+            "intent form=open-page target=shared: drive join confirmation answered"
+        );
+        use crate::drive_join_confirm::DriveJoinChoice;
+        match choice {
+            DriveJoinChoice::Drive => {}
+            DriveJoinChoice::ReadOnly => effective.mode = ShareMode::View,
+            DriveJoinChoice::Cancelled => {
+                bail!("not joined: you cancelled joining session {session_id} to drive it")
+            }
+            DriveJoinChoice::TimedOut => bail!(
+                "not joined: the confirmation to drive session {session_id} was not answered \
+                 within 60 seconds"
+            ),
+            DriveJoinChoice::NoTerminal => bail!(
+                "not joined: session {session_id} is shared with steering rights, and a link \
+                 must be confirmed in a terminal first; open it in a terminal, or join with \
+                 --read-only"
+            ),
+        }
     }
     let interactive = effective.mode >= ShareMode::Suggest;
     tracing::info!(
