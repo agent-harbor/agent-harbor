@@ -381,7 +381,9 @@ must ask first.
 
 ### Switch a session's account
 
-- **URL.** `agent-harbor://account/switch?session=<id>[&to=<account-id>]`.
+- **URL.** `agent-harbor://account/switch?session=<id>[&to=<account-id>]`,
+  `<account-id>` 1 to 128 characters of `A-Z a-z 0-9 _ . : @ -` after
+  decoding (an agent-qualified account such as `claude:work` is one).
 - **Does.** Switches the session's provider account
   ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)
   § Operator-initiated switch), to `to` when given and the picker's
