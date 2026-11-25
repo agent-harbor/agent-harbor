@@ -7,14 +7,15 @@ when), `assumed` (the manager proceeded on a default; revisit if wrong).
 
 ## Settled
 
-| ID  | Decision                                                                                                                                                                        | Who / when           | Source  |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- | ------- |
-| S1  | The campaign dogfoods the `ah` CLI: `ah bundle` for packing, `ah ask` for reviews. Defects found in agent-harbor are fixed in agent-harbor, not worked around                   | Operator, 2026-11-25 | Session |
-| S2  | Order of work: produce bundles, then test the delivery formats with manual `ah ask`, then codify the winners in `ah spec refine` and the higher-level workflows                 | Operator, 2026-11-25 | Session |
-| S3  | Delivery formats under test: one packed file (repomix or `ah bundle`), separate attached files, a zip the reviewer unpacks. Oversized bundles are a risk to measure, not a goal | Operator, 2026-11-25 | Session |
-| S4  | Findings go through the provisional-issue process. The guide and prompts in `ah-lib/` are drafts that this campaign is meant to improve                                         | Operator, 2026-11-25 | Session |
-| S5  | Guide improvements stay **project-agnostic**: agent-harbor users apply them to their own projects. No metacraft or agent-harbor specifics in `ah-lib/guides/`                   | Operator, 2026-11-25 | Session |
-| S6  | Scope: every spec repository in the workspaces (agent-harbor, platform, runquota, reprobuild, vivafolio, grip, gosti, io-mon, codetracer, blocksense, infra, policies, ...)     | Operator, 2026-11-25 | Session |
+| ID  | Decision                                                                                                                                                                                                   | Who / when           | Source  |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- | ------- |
+| S1  | The campaign dogfoods the `ah` CLI: `ah bundle` for packing, `ah ask` for reviews. Defects found in agent-harbor are fixed in agent-harbor, not worked around                                              | Operator, 2026-11-25 | Session |
+| S2  | Order of work: produce bundles, then test the delivery formats with manual `ah ask`, then codify the winners in `ah spec refine` and the higher-level workflows                                            | Operator, 2026-11-25 | Session |
+| S3  | Delivery formats under test: one packed file (repomix or `ah bundle`), separate attached files, a zip the reviewer unpacks. Oversized bundles are a risk to measure, not a goal                            | Operator, 2026-11-25 | Session |
+| S4  | Findings go through the provisional-issue process. The guide and prompts in `ah-lib/` are drafts that this campaign is meant to improve                                                                    | Operator, 2026-11-25 | Session |
+| S5  | Guide improvements stay **project-agnostic**: agent-harbor users apply them to their own projects. No metacraft or agent-harbor specifics in `ah-lib/guides/`                                              | Operator, 2026-11-25 | Session |
+| S6  | Scope: every spec repository in the workspaces (agent-harbor, platform, runquota, reprobuild, vivafolio, grip, gosti, io-mon, codetracer, blocksense, infra, policies, ...)                                | Operator, 2026-11-25 | Session |
+| S7  | Only `--deep-think` (alias `--pro`) reviews are reliable. Nothing weaker is run by anyone: no plain `ah ask`, no `--instant`, no `--deep-research`. Answers from another modality are discarded and re-run | Operator, 2026-11-25 | Session |
 
 ## Open
 

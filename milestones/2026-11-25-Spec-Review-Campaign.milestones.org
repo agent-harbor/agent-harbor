@@ -72,6 +72,16 @@ this repository before the session moves on.** A session that restarts reads
   first or together with the code. Every amendment is reported to the operator
   with its file, section, new text and reason. An agent does not approve a spec:
   amendments carry status =Proposed= until a named human approves.
+- **Only deep-think reviews count (operator, 2026-11-25).** Every online review
+  runs with =ah ask --deep-think= (alias =--pro=: ChatGPT Pro Extended and
+  Gemini Deep Think). Nothing weaker is run, not even as a pilot, a retry, a
+  triage helper or a "quick check": no plain =ah ask=, no =--instant=, and no
+  =--deep-research= (a different feature, not the reasoning level the operator
+  trusts). The submission log records the exact command line and each answer's
+  modality; an answer from any other modality is discarded and re-run. Every
+  brief given to a sub-agent or fleet session repeats this rule. Local-agent
+  reviewers ( =--with-agents= ) are not a substitute for a deep-think reviewer in
+  a convergence claim.
 - **Independence.** At least two distinct reviewers per round for any
   convergence claim. The triage and judge sessions are never told what share of
   findings to expect.
@@ -207,6 +217,7 @@ and reviewed by an independent sub-agent before any submission.
 *** Deliverables
     - [ ] Matrix: formats (packed file, separate attachments, zip) x services (ChatGPT Pro, Gemini Deep Think) x clusters (three pilots) x two repetitions per cell for run-to-run variance
     - [ ] Size ladder: the same cluster family at about 50K, 150K and 400K tokens in the format that works best, to find where quality falls off
+    - [ ] Every cell runs =--deep-think=; the delivery format is the only variable, and the log of each submission records the exact command and modality
     - [ ] One fixed, un-primed prompt per cell: the template in =platform/specs/Review-Methodology.md= with the mandatory flag-externals instruction, identical across cells
     - [ ] Scoring sheet defined up front: distinct valid findings, findings the independent checker upholds, spec sections cited, externals flagged that were in fact supplied (a reviewer that never opened half the files shows up here), unreadable or truncated answers, wall-clock time, retries
     - [ ] Pre-flight facts to establish first, each one recorded: attachment count and size limits per service; whether each service can unpack a zip; whether =ah ask --attach-file= handles each shape
@@ -224,7 +235,7 @@ and reviewed by an independent sub-agent before any submission.
    :depends_on: M3
    :END:
 
-Manual =ah ask= submissions with =--incognito= and =--deep-think=. One
+Manual =ah ask= submissions with =--incognito= and =--deep-think= (the only modality used, see the rules). One
 submission at a time on the browser host. Each failure of =ah ask= is a defect
 to fix, not a cell to drop.
 

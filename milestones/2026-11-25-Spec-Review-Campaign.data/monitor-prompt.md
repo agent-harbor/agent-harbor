@@ -20,7 +20,10 @@ resume protocol in the sibling `.data/README.md`.
 3. Host health: `df -h /nix` against the 42 GiB floor, and any `nix develop` or
    `ah` process the manager started, by PID.
 4. Online reviews (from M4 on): a review with no saved raw answer, or an answer
-   under 400 characters.
+   under 400 characters. **Modality rule (operator, 2026-11-25): only
+   `--deep-think`/`--pro` reviews are allowed.** Flag any `ah ask` process or
+   log line from this campaign without `--deep-think`/`--pro`, or using
+   `--instant` or `--deep-research`: stop it by PID and discard its answer.
 
 Report to the operator only when something needs them; otherwise one line:
 `monitor: no change` plus the current milestone. Append anything notable to the
