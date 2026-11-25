@@ -715,12 +715,12 @@
     - spec: specs/Forge-CI-Provider-Contracts.md
       sections: Summary; forge.provider@1 > Capabilities; forge.provider@1 > Interface; forge.provider@1 > Refs, comparisons and pull request checks (1.1); forge.provider@1 > The core's GitHub provider (core:github); Sufficiency; Conformance & fixtures; Reference implementations (X9c)
       summary: forge.provider@1.1, dated 2026-11-22: four optional methods behind capability flags, so 1.0 providers stay conformant: getBranches (one tip or null per name), listBranches (a real prefix match, first up to 100, truncated, aheadBy against an optional compareTo), compareRefs (base...head ahead/behind, null for a missing ref) and listPullRequestHeads (the newest pull requests into a base with their head's check state and committer date), plus history:false for a provider of only these; argument limits, absent-is-not-failed, and error codes (not-found, rate-limited, unauthorized, unavailable, invalid, unsupported, failed). The server's own provider core:github: GitHub GraphQL with the server's token (AH_PLUGIN_FORGE_GITHUB_TOKEN, or a private token file from AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE or experimental.plugins.forgeProviders.github.tokenFile), one query per 8 repositories, 502 halving, rate limits and credential failures told apart with a pause until the reset time, recorded responses in tests held to one golden.
-      commits: pending
+      commits: 4900124b71
       approval: approved 2026-11-22 by operator (relayed by the promotions manager)
     - spec: specs/Plugin-Framework.md
       sections: Authoritative requirements (PF-AREQ5); V1 Contract Freeze; Services and Composition > Core providers; Manifest; Plugin Protocol; Trust and Security Model
       summary: Core providers, as the additive protocol minor 1.4: a service the server implements for consumer plugins (core:github, the server's forge.provider@1.1 for GitHub) so the server holds the credential and no plugin or plugin host receives it; announced to the host in AH_PLUGIN_HOST_CORE_PROVIDERS (ids and interfaces only); offered only to a tenant-tier consumer whose consumes entry requires minor 1 or later (never to ^1); a call is a service/invoke line to the core tagged with the consumer's tenant and naming plugin and provider, answered by a service/result echoing plugin with a code on failure; the core checks the tenant's hello again (shared-tier, no-provider, invalid, not-granted); unavailable after AH_PLUGIN_HOST_SERVICE_TIMEOUT_MS (120 s) on a core of 1.3 or older; a recorded core:github only in tests. The promotion monitor's manifest consumes forge.provider 1.1 and declares no network or secrets.
-      commits: pending
+      commits: 4900124b71
       approval: approved 2026-11-22 by operator (relayed by the promotions manager)
 
 *** Verification
