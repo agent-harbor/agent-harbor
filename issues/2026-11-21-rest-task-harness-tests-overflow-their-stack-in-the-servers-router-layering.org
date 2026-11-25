@@ -90,3 +90,16 @@
   The three hosted tests of =crates/ah-rest-server/tests/approval_person_passkey.rs=
   overflow the same way on =agents= (=8eaf371ac7=, 4 of 4 runs) and use the
   same workaround (=on_entrypoint_stack= in that file) until the fix lands.
+
+* Partial fix (2026-11-25, gpu-server-002)
+
+  =2f6657350bf= builds the server's route chain in its own stack frame
+  (=Server::build_app='s temporaries, about 420 KB in a debug build, are
+  released before the router's layering runs). That was enough for =ah-cli=
+  =session_search_server= (11/11; 4-5 of its tests overflowed once agents
+  added a middleware layer), but not for =rest_cache_warmth=: both of its
+  tests still overflow on the merged tree
+  (=just test-rust-package-focused acp-client-runs-scenario --test
+  rest_cache_warmth=, 0/2, stack overflow). The layering itself (about 1 MB
+  of nested =tower= frames on a 2 MiB test thread) remains the cause; this
+  issue stays open.
