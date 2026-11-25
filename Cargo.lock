@@ -28,9 +28,11 @@ dependencies = [
  "ah-agent-activity",
  "ah-agents",
  "ah-analytics",
+ "ah-cache-algebra",
  "ah-cli",
  "ah-config-types",
  "ah-core",
+ "ah-credentials",
  "ah-domain-types",
  "ah-egress-broker",
  "ah-execution-profiles",
@@ -45,6 +47,7 @@ dependencies = [
  "ah-manager-agent",
  "ah-migrate",
  "ah-mux-core",
+ "ah-named-starting-points",
  "ah-notification-routing",
  "ah-platform-api",
  "ah-proc-contain",
@@ -61,6 +64,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-server",
+ "ah-session-view",
  "ah-sudo-broker",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -1549,6 +1553,7 @@ dependencies = [
  "ah-scheduled-tasks-runtime",
  "ah-screen-activity",
  "ah-screen-archive",
+ "ah-secret-prompt",
  "ah-semantic-index",
  "ah-server",
  "ah-session-supervision",
@@ -2505,6 +2510,7 @@ dependencies = [
  "ah-lib-loader",
  "ah-org-context",
  "ah-process-output",
+ "ah-rest-api-contract",
  "ah-vault-crypto",
  "anyhow",
  "blake3",
@@ -4697,6 +4703,16 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-secret-prompt"
+version = "0.6.17"
+dependencies = [
+ "libc",
+ "nix 0.30.1",
+ "windows-sys 0.60.2",
+ "zeroize",
 ]
 
 [[package]]

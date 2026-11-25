@@ -287,6 +287,15 @@ impl XpcControlService {
                 Some(libc::ENOTSUP as u32),
             )
             .as_ssz_bytes()),
+            // Bound control channels (a per-branch endpoint for a hosted
+            // session) are the AgentHarborFS daemon's
+            // (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+            // § Bound control channels); this host has none to hand out.
+            Request::BranchEndpoint((_, _)) => Ok(Response::error(
+                "Branch endpoints are not supported by the FSKit host control service".into(),
+                Some(libc::ENOTSUP as u32),
+            )
+            .as_ssz_bytes()),
         }
     }
 

@@ -86,12 +86,11 @@ export function burnPosition(grade: BurnGrade, hasTarget: boolean): BurnPosition
 /**
  * The semantic status tone of a grade (status-tone.ts's families): the tray's
  * hues mapped onto the WebUI tokens. Calm idle is neutral; fresh idle and a
- * stall are the attention states; far below target is a warning, below it a
- * wait; on target is healthy; above is active (the tray's "celebratory" blue).
+ * stall are the attention states; below target (▼, far below or not) is a
+ * warning, never the amber that means "waiting on you"; on target is healthy;
+ * above is active (the tray's "celebratory" blue).
  */
-export function burnTone(
-  grade: BurnGrade,
-): 'neutral' | 'error' | 'warning' | 'waiting' | 'success' | 'active' {
+export function burnTone(grade: BurnGrade): 'neutral' | 'error' | 'warning' | 'success' | 'active' {
   switch (grade) {
     case 'idleCalm':
       return 'neutral';
@@ -100,9 +99,8 @@ export function burnTone(
       return 'error';
     case 'idleSettling':
     case 'low':
-      return 'warning';
     case 'belowTarget':
-      return 'waiting';
+      return 'warning';
     case 'nearTarget':
       return 'success';
     case 'aboveTarget':

@@ -276,8 +276,9 @@ export const Tooltip: ParentComponent<TooltipProps> = props => {
       class="relative inline-flex"
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
-      onFocus={handleFocus}
-      onBlur={handleBlur}
+      // focusin / focusout bubble: the focusable thing is the trigger's child.
+      onFocusIn={handleFocus}
+      onFocusOut={handleBlur}
       data-testid="tooltip-trigger"
     >
       {/* Trigger content */}

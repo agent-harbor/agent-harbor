@@ -58,7 +58,7 @@ describe('the strip', () => {
     const vm = await scenario('above');
     expect(vm.balanceWord()).toBe('Compute');
     expect(vm.headline()).toBe(
-      'The current bottleneck is machines: 9 sessions can run; 19 could without it.',
+      'The current bottleneck is machines: 11 sessions can run; 19 could without it.',
     );
   });
 
@@ -257,5 +257,34 @@ describe('deep links into the tree', () => {
       'factor:compute',
     ]);
     expect(parseFleetPath('agent-harbor://fleet')).toEqual([]);
+  });
+});
+
+describe('the stand-in agrees with itself (one definition)', () => {
+  it("ends each capacity's history on the snapshot, lists one set of machines, and keeps a day within its week", async () => {
+    const services = createStandInFleetPulseServices({
+      scenario: 'onTarget',
+      balance: 'operatorBound',
+    });
+    const b = await services.balance();
+    const h = await services.balanceHistory('24h');
+    if (b.state !== 'ready' || h.state !== 'ready') throw new Error('not ready');
+    const pool = b.value.pools[0]!;
+    const last = h.value.samples[h.value.samples.length - 1]!;
+    for (const f of ['operator', 'inference', 'compute', 'backlog'] as const)
+      expect(last[f], f).toBeCloseTo(pool[f] as number, 0);
+    // The CPU read, the history and the balance name the same machines.
+    const cpu = await services.executorCpu();
+    const hist = await services.executorHistory('1h');
+    if (cpu.state !== 'ready' || hist.state !== 'ready') throw new Error('not ready');
+    const names = cpu.value.map(e => e.executor).sort();
+    expect(hist.value.map(e => e.executor).sort()).toEqual(names);
+    expect((b.value.fleet.machines.executors ?? []).map(e => e.name).sort()).toEqual(names);
+    // Who answered over a day is at most the week's answers.
+    const day = await services.operatorHistory('24h');
+    const week = await services.operatorHistory('7d');
+    if (day.state !== 'ready' || week.state !== 'ready') throw new Error('not ready');
+    const sum = (x: typeof day.value) => x.by_responder.reduce((n, r) => n + r.operator, 0);
+    expect(sum(day.value)).toBeLessThanOrEqual(sum(week.value));
   });
 });

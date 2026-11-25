@@ -390,6 +390,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ContractLlmPolicy,
             ContractContraction,
             ContractPathFocus,
+            ContractionChoice,
+            LaunchNamedStartingPoint,
             ExecutionContract,
             ExecutionContractRecord,
             PutBindingBudgetRequest,

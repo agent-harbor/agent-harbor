@@ -1,0 +1,116 @@
+#+TITLE: A launch from a named starting point widens its own view by not reporting (or under-reporting) its accounts
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-20 (NSP5 fix round 2, branch =nsp5=)
+  :recorded: 2026-11-20
+  :observed_in: agent-harbor branch =nsp5= (NSP5 review, nixos-ci-bare-003), based on =agents= @ 5b9246cdf89
+  :area: =crates/ah-rest-server/src/admission.rs= (=named_starting_point_contraction=), =crates/ah-rest-api-contract= (=LaunchNamedStartingPoint::configured_accounts=), =specs/Named-Starting-Points.md= § "Eligibility at admission (NSP5)", =specs/Execution-Profiles.md= § "Admission" (RAR6)
+  :END:
+
+* Observed
+
+  Admission decides which repositories of a named starting point the
+  launch's agent is admissible on from the accounts the *caller* reports
+  in =executionProfile.namedStartingPoint.configuredAccounts= (labels with
+  a provider). The server does not cross-check them against anything:
+
+  - with no =configuredAccounts= the policy is left unresolved and the full
+    selection is admitted (=named_starting_point_contraction=: =inputs= is
+    =None=, the offer is the whole closure);
+  - with an account the repository policy admits everywhere (for example an
+    =anthropic= label when the agent will in fact run on an =openai=
+    account) the full closure is admissible and nothing is removed.
+
+  The executor then prepares the session through =start_session= on a
+  hosted placement (=enforced=) with that full selection, so the excluded
+  repository's source and artifacts are in the session view. NSP5's e2e
+  mutation m1 (admission ignores the reported accounts) shows the result:
+  the proprietary marker is readable in the session root.
+
+  The specification makes the contraction an access boundary on hosted
+  executors (=specs/Named-Starting-Points.md= § "Contraction": "an access
+  boundary on hosted executors, a focus aid on developer machines"), and
+  NSP-AREQ6 is observed as "an agent that was not admissible on the whole
+  starting point is admitted on the contracted one". Under the current
+  wiring an agent that is not admissible is admitted on the whole starting
+  point whenever its caller omits or misstates its accounts.
+
+* Expected
+
+  On a hosted executor the accounts the contraction is decided from are
+  the accounts the session's agent can actually use, which the server or
+  executor knows (for example the daemon's credential registry,
+  =ServerConfig::credential_registry=, or the credential the executor
+  releases to the session), not a caller's self-description; or, failing
+  that, a launch from a named starting point that reports no accounts on a
+  hosted executor is refused rather than admitted on the full selection.
+
+* Context
+
+  The trust model is inherited from RAR6 (=specs/Execution-Profiles.md=
+  § "Admission": server launches hold no account registry; "a launch that
+  reports no accounts leaves the policy unresolved on the server, and the
+  launching client still enforces it at credential selection"). For a
+  named starting point the boundary is the view the *server's* executor
+  prepares, so the client's enforcement at credential selection does not
+  protect it. The same caller-asserted pattern applies to
+  =inheritsFromSession=: the history rule runs only when the caller names
+  the session it inherits.
+
+  Which source of accounts is authoritative changes NSP-AREQ6's enforcement
+  and RAR6's trust model, so it is a decision for the developer, not the
+  implementation.
+
+* Decision
+
+  Developer decision 2026-11-20 (Option A of the manager's write-up,
+  relayed by the manager), recorded as NSP-AREQ12 in
+  =specs/Named-Starting-Points.md=: on a hosted executor the contraction is
+  decided from the accounts the server or executor determines; caller
+  =configuredAccounts= can only narrow them and =inheritsFromSession= can
+  only add history; the history rule reads the server's own lineage; a launch
+  whose accounts the server cannot determine is refused, never admitted on
+  the full selection. Developer-machine contraction (focus only) and RAR6's
+  client-side enforcement at credential selection are unchanged.
+
+* Resolution
+
+  - Accounts (=crates/ah-rest-server/src/admission.rs=, =session_accounts=,
+    =server_accounts_of=, =narrow_to_reported=): the active accounts of the
+    launch's agent in the daemon's credential registry
+    (=ServerConfig::credential_registry=, which the executor's agent selects
+    its stored credential from), labelled by the server
+    (=ConfiguredAccount::from_account=). Caller labels keep only the
+    server's accounts they name by agent and name; a reported provider is
+    ignored. Refused with =session-accounts-undetermined= when the launch
+    brings its own =llmProvider= credential, names no single known agent, or
+    the server has no registry, cannot read it, or holds no active account of
+    the agent; refused with =reported-accounts-not-held= when the labels name
+    none of the server's accounts. The "no accounts → full selection" branch
+    is gone.
+  - History (=launch_history=): the session the server records the task as
+    forking from (=parentSessionId=, stored as the session's =forked_from=
+    and parent) is inherited whether or not it is declared; a declared
+    =inheritsFromSession= is added to it. An unreadable session in either
+    role refuses the launch.
+  - Specs: =specs/Named-Starting-Points.md= NSP-AREQ12 and § "Eligibility at
+    admission (NSP5)"; =specs/Execution-Profiles.md= § "Admission" (the
+    amendment of RAR6's trust model for hosted named-starting-point
+    launches); =specs/REST-Service/API.md= (the two diagnostics).
+  - Tests (=tests/e2e-tests/acp-client-runs-scenario/tests/nsp5_contraction_e2e.rs=,
+    real ZFS): =e2e_nsp5_hosted_launch_without_accounts_is_refused=,
+    =e2e_nsp5_misreported_accounts_cannot_widen_the_view=,
+    =e2e_nsp5_hidden_fork_keeps_its_history=, each red under its falsifying
+    mutation (see the NSP5 plan section, fix round 2).
+
+* Left for later (not a gap in the boundary)
+
+  The executor does not yet pin the credential it releases to the account
+  admission bound (=llmPolicy.associatedAccount=); the agent's launcher
+  selects its account under the policy of the repositories present in the
+  prepared view (RAR6), so it can only select an account admitted on that
+  view. A launch that brings its own credential, or runs on an executor whose
+  accounts this server does not hold, stays refused until the executor's
+  credential selection reports to admission.

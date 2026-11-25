@@ -114,6 +114,7 @@ pub mod inbound_email;
 pub mod inbound_messages;
 pub mod inbox;
 pub mod inbox_claims;
+pub mod ingest_facts;
 pub mod irc_inbound;
 /// Stops and cancels that reach a session while its launch is in progress.
 pub mod launch_fence;
@@ -139,6 +140,7 @@ pub mod mock_dependencies;
 pub mod mock_spend_ledger;
 pub mod models;
 pub mod named_starting_point_maintenance;
+pub mod named_starting_point_sessions;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
 pub mod operation_effects;

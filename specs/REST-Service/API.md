@@ -999,6 +999,7 @@ Notes:
 - `prompt` is a required non-empty text string in the current REST contract. Use `contextFiles` or `taskContextFiles` for additional workspace context; multi-modal ACP content blocks are not accepted by REST task creation.
 
 - ✓ **Admission** ([Execution Profiles](../Execution-Profiles.md#admission), WA5). `executionProfile` (optional `{ profile?, revision?, overrides? }`) names the execution profile the task runs under — its configuration layers in the caller's organization, team and (when `workspace.id` names one) workspace scope, or a published revision of the caller's team — and the launch's explicit overrides of it. The request's inline fields resolve together with it; a field set both inline and by the profile without an override is refused as `ambiguous-field`, and an empty `agents` list leaves the agent to the profile. The resolved contract is authorized against what holds now (the workspace, the pinned sandbox profile, untrusted layers, the dependency closure against the repository grant, credential release) and persisted before the task row exists; everything the server does next works on the request rebuilt from it. A refusal is `422` `{ "error": "admission_refused", "detail", "diagnostics": [FieldDiagnostic] }`. `Idempotency-Key` makes a retry run under the contract it was admitted with: `200` with the original task, or the task created under the persisted contract when the original stopped before its task existed; changed configuration defaults do not apply, and the same key with a different request is `409`. `GET /api/v1/tasks/{id}/execution-contract` returns the task's `ExecutionContractRecord`.
+- ✓ **Launch from a named starting point** ([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5), NSP5). `executionProfile.namedStartingPoint` (`{ name, contraction?: "accept" | "decline", inheritsFromSession?, configuredAccounts?: [{ agent, name, provider? }] }`) starts the task's session from the current publication of the starting point `name` of the task's workspace. Admission offers the largest selection of its closure the agent is admissible on (by the accounts the server holds for the agent in its credential registry, narrowed by `configuredAccounts` when sent, and the repositories' `[repo.llm-policy]`; NSP-AREQ12) and records it in the contract's `contraction` (`removedRepositories`, `removalReasons`, `reason`); `422` diagnostics on `executionProfile.namedStartingPoint`: `unknown-starting-point`, `contraction-cuts-dependency` (naming each `repository → dependency` edge), `contraction-declined` (the offered record in the message), `session-accounts-undetermined` (the server cannot determine the accounts of the session's agent: the request carries `llmProvider`, names no single known agent, or the server holds no credential registry or no active account of the agent; never admitted on the full selection), `reported-accounts-not-held` (`configuredAccounts` names none of the server's accounts of the agent; labels only narrow), `named-starting-point-conflicts-with-starting-point` (the request also selects another starting point with `fromSnapshot` or the profile's `starting-point`; a `repo.url` is accepted, and the executor selects no starting point on top of the view), `session-history-undetermined` (a session of the inherited lineage is absent, has no admitted contract, or records no policy, contraction or closure to read its exposure from; never read as an empty history), and RAR3's `disjoint-repository-llm-policy` on `repositories` for an inherited transcript that has seen a removed repository — the history of the session the task's `parentSessionId` names (recorded as the session it forks from), and transitively of every session the server records it as spawned by, forked from or continuing, is inherited whether or not `inheritsFromSession` names it. The session's contraction is read with `GET /api/v1/sessions/{id}/execution-contract` (`contract.contraction`).
 
 - `extensions` is an optional `ExtensionsRequest` (serde default — omitting it falls through to the layered/database defaults, exactly as `manager.auto_answer` is carried on `CreateTaskRequest`). It carries the per-task [Extensions](../Extensions.md) selection:
 
@@ -6104,6 +6105,22 @@ Every replica of a deployment signs them with the deployment's
   that executor is not connected they answer
   `503 {"code": "executor_unavailable"}`, never the server's own disk
   ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+  A sub-session whose ancestry includes a session prepared from a named
+  starting point (the task was launched with
+  `executionProfile.namedStartingPoint`, or a session it names in
+  `parentSessionIds` or `continuesFrom`, or one the server records any of
+  them as spawned by, forked from or continuing, was) is refused with `422`
+  and the diagnostic `named-starting-point-sub-sessions-unsupported` on
+  `(lineage)`, as is one whose ancestry the server cannot determine; nothing
+  is reserved, recorded or placed
+  ([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5),
+  "Sub-sessions under a named starting-point session"). The same refusal
+  applies to a task-graph node (`PUT /api/v1/tasks/{id}/graph`), which fails
+  with the diagnostic in its error, and to a session operation
+  (`POST /api/v1/tasks/{id}/operations`, kind `session`, and an operation's
+  execution session), which fails with `dispatch_failed` whose detail
+  carries the diagnostic. Developer-machine contraction (focus only) records
+  no contraction on the server and is unaffected.
 - `GET /api/v1/tasks/{id}/loop-state` - read task loop state. The response body
   includes `stateJson` and `etag`, and the HTTP response carries the same ETag.
 - `PUT /api/v1/tasks/{id}/loop-state` - write task loop state. Requires

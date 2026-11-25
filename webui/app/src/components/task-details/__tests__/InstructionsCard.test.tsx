@@ -351,7 +351,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(onPromptKeyDown).not.toHaveBeenCalled();
     });
 
-    it('inline at its fork point the card has no label (its place says it); Esc still cancels', () => {
+    it('inline at its fork point the card has no label (its place says it), only the ×; both it and Esc cancel', () => {
       const onCancelFork = vi.fn();
       render(() => (
         <InstructionsCard
@@ -363,9 +363,18 @@ describe('M0.6: InstructionsCard Component Tests', () => {
         />
       ));
       expect(screen.queryByTestId('fork-indicator')).toBeNull();
-      expect(screen.queryByRole('button', { name: 'Cancel the fork' })).toBeNull();
-      fireEvent.keyDown(screen.getByTestId('instructions-input'), { key: 'Escape' });
+      expect(screen.getByTestId('fork-inline-header').textContent).toBe('');
+      const dismiss = screen.getByRole('button', { name: 'Cancel the fork' });
+      expect(dismiss.getAttribute('data-testid')).toBe('fork-inline-dismiss');
+      fireEvent.click(dismiss);
       expect(onCancelFork).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(screen.getByTestId('instructions-input'), { key: 'Escape' });
+      expect(onCancelFork).toHaveBeenCalledTimes(2);
+    });
+
+    it('inline without a cancel handler there is no ×', () => {
+      render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} forkEdge="inline" />);
+      expect(screen.queryByTestId('fork-inline-header')).toBeNull();
     });
 
     it('stuck to an edge, the header strip names the fork point and points at it; a click reveals it', () => {

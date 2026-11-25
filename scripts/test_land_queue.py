@@ -2173,6 +2173,40 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(sorted(r.branch for r in self.manager_store.registrations()), names)
 
 
+    def test_writers_sharing_one_store_checkout_do_not_break_each_others_refresh(self) -> None:
+        """voice-mgr's BPP drivers, 2026-11-25: processes refreshing one shared
+        .repro/records at once failed with "Cannot rebase onto multiple
+        branches" (overlapping ``git pull`` runs, two FETCH_HEAD entries)."""
+
+        shared = self.clone(self.records, "shared-store", "latest")
+        mover = lq.Store(self.clone(self.records, "mover-store", "latest"))
+        script = (
+            "import sys; from pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(lq.__file__).parent)!r})\n"
+            "import land_queue as lq\n"
+            "store = lq.Store(Path(sys.argv[1]))\n"
+            "for round in range(4):\n"
+            "    store.refresh()\n"
+            "    lq.register(store, f'{sys.argv[2]}-{round}', f'h:{sys.argv[2]}', 't')\n"
+        )
+        # Git's repository pointers would aim the writers at another repository
+        # (scripts/hook_test_env.py); the harness's identity and config stay.
+        pointers = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+        env = {k: v for k, v in os.environ.items() if k not in pointers and k != "AH_LANDING_STORE"}
+        writers = [
+            subprocess.Popen([sys.executable, "-c", script, str(shared), f"w{i}"], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for i in range(6)
+        ]
+        for round in range(4):  # the remote moves under them, from another clone
+            lq.register(mover, f"mover-{round}", "h:mover", "t")
+        outputs = [w.communicate(timeout=300)[0] for w in writers]
+        for writer, output in zip(writers, outputs):
+            self.assertEqual(writer.returncode, 0, output)
+        self.manager_store.refresh()
+        expected = sorted([f"w{i}-{r}" for i in range(6) for r in range(4)] + [f"mover-{r}" for r in range(4)])
+        self.assertEqual(sorted(r.branch for r in self.manager_store.registrations()), expected)
+
 class DiagnosticsTests(unittest.TestCase):
     """What a bounce names from a gate log (§3.5), in prek's indented output."""
 

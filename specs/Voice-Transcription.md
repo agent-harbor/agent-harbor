@@ -118,6 +118,10 @@ Query Semantic Index for "snapshot provider" →
   → Correct to "FS Snapshot Provider"
 ```
 
+The index scores each candidate's own occurrences (with their surrounding tokens), not whole
+documents; variants of one term in the same document are separated by the syntax around each
+occurrence (a `def` versus a `class`).
+
 **3. Compound Term Recognition**
 
 Domain terms are often multi-word. The corrector maintains n-gram patterns from the vocabulary:
@@ -132,7 +136,9 @@ After strategies 1-3, a contextual pass may rewrite the transcript with a langua
 given the transcript, the correction candidates, and the surface's context (a call's brief, a
 review's visible changes and gaze context, the workspace identifiers). It returns `Correction`
 records like the other strategies, with `source: 'context'`, and never adds content the user did
-not say. It is off by default (`contextual_pass = false`) until its identifier recall and latency
+not say. A correction's corrected text must be a spelling of its original span: its letters and
+digits, separators removed, are within edit distance ⌈len/2⌉ of the original's, or it is a
+candidate term whose spoken form matches the span. It is off by default (`contextual_pass = false`) until its identifier recall and latency
 against strategies 1-3 are measured.
 
 **Gaze ranking.** With gaze context, a candidate term that occurs in an object the user looked at
@@ -208,12 +214,76 @@ Each strategy is measured alone against the baseline, then in combination, on th
 
 - exact-identifier word error rate;
 - identifier recall;
-- the false-correction rate (a correct word changed);
+- the false-correction rate (a correct word changed: a correction that, applied alone, lowers the
+  transcript's matched reference tokens or raises its edit distance to the reference, over the
+  corrections that change the transcript's exact tokens);
 - the added latency, at p50 and p90;
 
 per strategy and per surface prompt. The baseline is the prototypes' finding: on-screen
 identifiers as the prompt took the exact-identifier word error rate from 0.74 to 0.49, with recall
 of 0.27.
+
+_The definitions of "never adds content" (strategy 4), of what the index ranks (strategy 2) and
+of "a correct word changed": approved 2026-11-25 by Zahary Karadjov, from VUC-T2 to VUC-T5._
+
+## Real-Use Data Collection
+
+Synthetic speech cannot show how the correction strategies behave on a user's own voice, sessions
+and screens. An experimental mode therefore keeps each real utterance with what every strategy
+made of it, so that the strategies can be compared on the same real data and the comparison can
+decide which of them is live. It is off by default and is turned on only by configuration
+(`[voice.collection] enabled = true`). While it is on, every voice surface shows that it is
+collecting.
+
+**What is kept, per utterance:**
+
+- the audio as captured (16 kHz mono WAV), unless `keep_audio = false`;
+- the raw transcript, with the STT provider, the model and the Stage 1 prompt;
+- the context each strategy used: the prompt material, the workspace identifiers the vocabulary
+  was built from (their hash and the terms used), and the visible editor or screen text the
+  surface provides;
+- the live correction, and each shadow strategy's corrections, with their latencies;
+- the read-back shown, the user's answers, and the committed text, or "cancelled";
+- a timestamp for each stage.
+
+**Where it is kept.** Only on the machine that captured it, in
+`~/Library/Application Support/agent-harbor/voice-collection.noindex/` on macOS and
+`$XDG_DATA_HOME/agent-harbor/voice-collection/` elsewhere: the directory is mode 0700 and its
+files 0600. The mode uploads and sends nothing anywhere, except what a shadow strategy is allowed
+to send (below); copying the records to another host is the user's own action. Deleting the
+directory deletes everything collected.
+
+**Retention.** Records older than `retention_days` (default 30) are deleted at the next start.
+
+**Redaction**, on by default (`redact = true`):
+
+- Before anything is written, every text field (transcripts, context, the committed text) passes
+  through a secret scanner. It finds key and token formats, private-key blocks,
+  `password=`-style assignments, `.env` lines and long high-entropy strings, and replaces each
+  match with `[REDACTED:<kind>]`.
+- Context from a file or window on an exclusion list (`.env*`, `*secret*`, `*.pem`, `*.key`,
+  credential and password managers, terminal panes showing a password prompt) is never captured;
+  the record says "context excluded".
+- Audio cannot be redacted: a user who expects to speak a secret aloud pauses collection.
+
+**Pause.** Each surface that captures voice has a pause toggle: the desktop hold-to-talk, and the
+voice input of the TUI session viewer. While paused, voice input works as usual and nothing is
+written.
+
+**Microphone.** Collection never opens a microphone. It keeps only what a voice surface captured
+on the user's own action (a key held, a button pressed, a command run). Automated tests use
+fixture WAVs, never a microphone.
+
+**Shadow strategies.** The strategies that are not live run on the same utterance and context,
+off the live path, after the read-back is shown. They never change what the user sees, never
+delay or block the live path, and their failures are logged, never raised. Each writes its
+`Correction` records and its latency to the utterance's record. A shadow strategy that needs a
+remote model (strategy 4) receives only redacted text and context, never audio, and only on a
+host the configuration names; without one, it is replayed from the record after collection, with
+the same inputs.
+
+_Real-Use Data Collection: approved 2026-11-25 by Zahary Karadjov, from VUC-T7 (enabled by
+configuration only; redaction implemented and on by default)._
 
 ## Configuration
 
@@ -229,6 +299,14 @@ max_edit_distance = 2
 phonetic_matching = true
 context_disambiguation = true
 contextual_pass = false        # strategy 4; off until measured
+
+[voice.collection]             # Real-Use Data Collection
+enabled = false                # on only by configuration
+keep_audio = true
+retention_days = 30
+redact = true                  # secret scanner and context exclusions before any write
+shadow = ["vocabulary", "context", "contextual_pass"]   # strategies run in shadow, never shown
+shadow_remote_host = ""        # where strategy 4's shadow may send redacted text; "" = replay offline
 ```
 
 ## Cross-References

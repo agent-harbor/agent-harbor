@@ -85,16 +85,16 @@ summary = <outcome> " by " <what Agent Harbor or the operator does, as a gerund 
 One outcome per kind (and `backlog.unblock`, whose outcome is the sessions it
 frees), so a glance at the list says what each line buys:
 
-| Remedies                       | Outcome                           | Example                                                                                             |
-| ------------------------------ | --------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `operator.*` (but `away_work`) | Make Agent Harbor more autonomous | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts          |
-| `operator.away_work`           | Use the hours you're away         | Use the hours you're away by asking the manager to plan for them: 41 session-hours unused last week |
-| `backlog.unblock`              | Get _n_ sessions moving again     | Get 13 sessions moving again by answering them                                                      |
-| the other `backlog.*`          | Keep the fleet busy               | Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan                |
-| `inference.*`                  | Get more quota                    | Get more quota by signing in to review-pool again                                                   |
-| `compute.*` (adding machines)  | Get more throughput               | Get more throughput by renting a managed executor (16 cores) for 4 h                                |
-| `compute.acquisition_review`   | Decide how to grow the fleet      | Decide how to grow the fleet by reviewing the last month's compute-bound hours                      |
-| `release.*`                    | Stop paying for idle capacity     | Stop paying for idle capacity by stopping rent-01, idle 1.4 h                                       |
+| Remedies                       | Outcome                           | Example                                                                                           |
+| ------------------------------ | --------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `operator.*` (but `away_work`) | Make Agent Harbor more autonomous | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts        |
+| `operator.away_work`           | Use the hours you're away         | Use the hours you're away by asking the manager to plan for them (about 60 session-hours a night) |
+| `backlog.unblock`              | Get _n_ sessions moving again     | Get 13 sessions moving again by answering them                                                    |
+| the other `backlog.*`          | Keep the fleet busy               | Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan              |
+| `inference.*`                  | Get more quota                    | Get more quota by signing in to review-pool again                                                 |
+| `compute.*` (adding machines)  | Get more throughput               | Get more throughput by renting a managed 16-core machine for 4h (about 4 more sessions)           |
+| `compute.acquisition_review`   | Decide how to grow the fleet      | Decide how to grow the fleet by reviewing the last month's compute-bound hours                    |
+| `release.*`                    | Stop paying for idle capacity     | Stop paying for idle capacity by stopping rent-01, idle 1.4 h                                     |
 
 The rules: no price in the line (prices stay on the remedy's page,
 [§ Prices](#prices)); at most about 100 characters; the action's own numbers
@@ -189,6 +189,15 @@ reaches it, and nothing reasonable is left to try. The state is
 - **Do not ask the operator to answer faster**: `backlog.unblock` is not
   offered, and "Nothing to do: this is a healthy load." takes the remedies'
   place.
+
+**Release remedies stand apart** (_settled 2026-11-25_, the operator: "Own
+'Going to waste' line"). A `release.*` remedy gives back capacity nothing
+uses; it does not raise throughput or move the fleet toward the limit. So
+in every state, `near-practical-limit` included, the presentations never
+list it among the remedies or under "What's left before the practical
+limit": it has its own line under a **Going to waste** label below them
+(under "Nothing to do: this is a healthy load." near the limit), and it
+does not count against condition 4.
 
 At `remedies-left` (_amended 2026-11-25_), the operator already gives a
 full load and the manager already resolves most items, but the fleet has
@@ -329,7 +338,10 @@ Open remedies of all kinds are ranked by, in order:
    resource in deficit. _Amended 2026-11-25:_ cost class orders the ways
    of growing the same capacity; it never holds back a costing remedy that
    the free ones do not cover, because the objective is speed
-   ([§ Ranking principles](#ranking-principles)).
+   ([§ Ranking principles](#ranking-principles)). Nor does it put first a
+   free remedy that frees a resource other than the one in deficit
+   (reclaiming disk while the machines' CPU binds): it gains nothing by
+   rule 3 and ranks after the remedies that relieve the bottleneck.
 2. **Perishability.** Remedies that use perishable surplus before its deadline.
 3. **Throughput gained.** `min(effect_sessions, deficit)`.
 4. **Time to effect.** Shorter first.

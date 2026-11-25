@@ -144,6 +144,87 @@ async fn require_recording_session(
     Ok(())
 }
 
+/// What a recording append needs about its session (HHP-M5, I2), and where
+/// they came from.
+struct AppendFacts {
+    facts: crate::ingest_facts::IngestFacts,
+    events_path: PathBuf,
+    /// The session's topic and the ingest-slot version the facts were read
+    /// at, re-checked under the events lock before the write; `None` when the
+    /// session has no topic (the facts were read from the database for this
+    /// append alone).
+    slot: Option<FactsVersion>,
+}
+
+/// The facts of `session_id` for an append: from its topic's ingest slot
+/// when it holds them (no database read), else from the database (the
+/// recording generation, the direct-session row, the recordings_index row),
+/// stored in the slot unless a fact changed meanwhile
+/// ([`crate::ingest_facts::IngestSlot::fill`]). Multi-tenant servers keep no
+/// slot.
+async fn append_facts(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> Result<AppendFacts, Response> {
+    use crate::append_timing::{AppendStep, timed};
+    let recordings_dir = state.config.recordings_dir.as_ref().ok_or_else(|| {
+        ServerError::NotImplemented("recordings_dir not configured on this server".into())
+            .into_response()
+    })?;
+    let events_path = events_ahr_path(recordings_dir, session_id);
+    let topic = (state.config.deployment_mode == DeploymentMode::SingleUser)
+        .then(|| state.session_store.active_sessions())
+        .flatten()
+        .and_then(|topics| topics.get(session_id));
+    let seen = topic.as_ref().map(|topic| topic.ingest().snapshot());
+    if let (Some(topic), Some((version, Some(facts)))) = (&topic, &seen) {
+        return Ok(AppendFacts {
+            facts: facts.clone(),
+            events_path,
+            slot: Some((Arc::clone(topic), *version)),
+        });
+    }
+    let generation = timed(
+        AppendStep::Generation,
+        session_recording_generation(state, tenant_ctx, session_id),
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
+    let direct = timed(
+        AppendStep::OriginCheck,
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, session_id),
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
+    let (_, row) = timed(
+        AppendStep::IndexRow,
+        recordings_index_row(state, session_id),
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
+    let facts = crate::ingest_facts::IngestFacts {
+        generation,
+        direct_origin: direct.map(|row| row.origin_device_id),
+        acknowledged_seq: row.as_ref().map_or(0, |row| row.acknowledged_seq.max(0) as u64),
+        finalized: row.as_ref().is_some_and(|row| row.finalized),
+    };
+    let slot = match (topic, seen) {
+        (Some(topic), Some((version, _))) => {
+            // Kept for the next append unless a fact changed meanwhile; this
+            // append re-checks `version` under the events lock either way.
+            topic.ingest().fill(version, facts.clone());
+            Some((topic, version))
+        }
+        _ => None,
+    };
+    Ok(AppendFacts {
+        facts,
+        events_path,
+        slot,
+    })
+}
+
 /// Whether the `sessions` table has a row for `session_id`, in any
 /// organization (SingleUser), read on the read pool.
 async fn session_row_exists(state: &AppState, session_id: &str) -> ServerResult<bool> {
@@ -243,19 +324,19 @@ pub async fn append_recording(
             .map_err(|e| refused_by_status(&session_id, e.into_response()))
     })
     .await?;
+    // What the append needs about its session: from the session's ingest
+    // slot when known, else read from the database once and kept there
+    // (HHP-M5, I2).
+    let facts = append_facts(&state, &tenant_ctx, &session_id).await?;
     // A direct session's recording is uploaded by its origin only (M20,
     // `PUT /api/v1/sessions/{id}/direct`). Its refusal is logged under its own
     // name (`direct_session_upload_refused`).
-    timed(
-        AppendStep::OriginCheck,
-        crate::handlers::direct_sessions::require_direct_upload_origin(
-            &state,
-            &tenant_ctx,
-            &session_id,
-            &headers,
-        ),
+    crate::handlers::direct_sessions::require_named_origin(
+        facts.facts.direct_origin.as_deref(),
+        &session_id,
+        &headers,
     )
-    .await?;
+    .map_err(|refusal| *refusal)?;
 
     let registry = state.ahr_event_writers.as_ref().ok_or_else(|| {
         append_refused(
@@ -287,13 +368,7 @@ pub async fn append_recording(
     };
     parse_probe.finish(AppendStep::Parse);
 
-    match timed(
-        AppendStep::Generation,
-        session_recording_generation(&state, &tenant_ctx, &session_id),
-    )
-    .await
-    .map_err(IntoResponse::into_response)?
-    {
+    match facts.facts.generation {
         // Both paths are boxed: their state machines (the writes, the
         // high-water-mark commit, the index and ledger steps) live on the
         // heap rather than in this handler's future, which a current-thread
@@ -306,6 +381,7 @@ pub async fn append_recording(
             &session_id,
             &request,
             batch,
+            facts,
         ))
         .await
         .map_err(|response| refused_by_status(&session_id, response)),
@@ -338,31 +414,32 @@ async fn append_live(
     session_id: &str,
     request: &AppendRequest,
     batch: ValidatedFrameBatch,
+    facts: AppendFacts,
 ) -> Result<Json<RecordingAppendResponse>, Response> {
-    // The recordings_index row holds the HWM. A session's first append finds
-    // none: its mark is 0, and its high-water-mark commit creates the row, in
-    // the group's transaction (HHP-M5), so no append pays a write of its own
-    // for it. A missing row is never finalized.
+    // The HWM and the finalized flag come with the facts (the recordings_index
+    // row, or the slot). A session's first append finds no row: its mark is
+    // 0, and its high-water-mark commit creates the row, in the group's
+    // transaction (HHP-M5), so no append pays a write of its own for it. A
+    // missing row is never finalized.
     use crate::append_timing::{AppendStep, timed};
-    let (events_path, row) = timed(
-        AppendStep::IndexRow,
-        recordings_index_row(state, session_id),
-    )
-    .await
-    .map_err(IntoResponse::into_response)?;
-    let hwm = match &row {
-        Some(row) => {
-            refuse_finalized(row).map_err(|r| append_refused(session_id, "finalized", r))?
-        }
-        None => 0,
-    };
+    if facts.facts.finalized {
+        return Err(append_refused(
+            session_id,
+            "finalized",
+            finalized_response(facts.facts.acknowledged_seq),
+        ));
+    }
+    let hwm = facts.facts.acknowledged_seq;
+    let AppendFacts {
+        events_path, slot, ..
+    } = facts;
     let (mut persisted, _) = persist_frames(
         state,
         session_id,
         hwm,
         request,
         batch,
-        FrameSink::Live(Arc::clone(registry)),
+        FrameSink::Live(Arc::clone(registry), slot.clone()),
         Publish::Inline,
     )
     .await?;
@@ -371,6 +448,10 @@ async fn append_live(
         commit_acknowledged_seq(state, session_id, &events_path, hwm, &persisted),
     )
     .await?;
+    // Committed: the slot knows the new mark (it only rises).
+    if let Some((topic, _)) = &slot {
+        topic.ingest().raise_acknowledged_seq(response.acknowledged_seq);
+    }
     // Queued for the session index and returned from at once: the entry is
     // updated by the session's debounced flusher (HHP-M5, I8).
     let indexed = std::mem::take(&mut persisted.indexed);
@@ -584,13 +665,18 @@ fn refused_by_status(session_id: &str, response: Response) -> Response {
 #[allow(clippy::result_large_err)]
 fn refuse_finalized(row: &ah_local_db::RecordingsIndexRecord) -> Result<u64, Response> {
     if row.finalized {
-        let body = json!({
-            "error": "session finalized",
-            "acknowledged_seq": row.acknowledged_seq as u64,
-        });
-        return Err((StatusCode::CONFLICT, Json(body)).into_response());
+        return Err(finalized_response(row.acknowledged_seq.max(0) as u64));
     }
     Ok(row.acknowledged_seq.max(0) as u64)
+}
+
+/// The `409` of an append to a finalized recording, with its mark.
+fn finalized_response(acknowledged_seq: u64) -> Response {
+    let body = json!({
+        "error": "session finalized",
+        "acknowledged_seq": acknowledged_seq,
+    });
+    (StatusCode::CONFLICT, Json(body)).into_response()
 }
 
 /// When an uploaded event reaches live subscribers.
@@ -624,19 +710,34 @@ enum FrameSink {
     /// A live session: the batch under one acquisition of the session's
     /// events lock ([`AhrEventWriterRegistry::write_raw_records`]), so it
     /// lands contiguously even beside a retransmission of it.
-    Live(Arc<AhrEventWriterRegistry>),
+    /// With the session's ingest slot and the version its facts were read
+    /// at, the write first re-checks, under the events lock, that the slot
+    /// is still at that version (HHP-M5, [`crate::ingest_facts`]).
+    Live(Arc<AhrEventWriterRegistry>, Option<FactsVersion>),
     /// A session under recording generations: under the events lock the
     /// caller holds from its generation check to its high-water-mark update.
     Held(SessionEventsGuard),
 }
 
+/// A session's topic and the ingest-slot version its facts were read at.
+type FactsVersion = (Arc<crate::active_session::ActiveSession>, u64);
+
 impl FrameSink {
     /// Write `records` in order; how many were written and, if one failed,
-    /// why. Blocking.
-    fn write_all(&self, session_id: &str, records: Vec<Record>) -> (usize, Option<anyhow::Error>) {
+    /// why. `None`, with nothing written, when the session's facts changed
+    /// since the append read them. Blocking.
+    fn write_all(
+        &self,
+        session_id: &str,
+        records: Vec<Record>,
+    ) -> Option<(usize, Option<anyhow::Error>)> {
         match self {
-            Self::Live(registry) => registry.write_raw_records(session_id, records),
-            Self::Held(guard) => guard.write_raw_records(records),
+            Self::Live(registry, Some((topic, version))) => {
+                registry
+                    .write_raw_records_if(session_id, records, || topic.ingest().still(*version))
+            }
+            Self::Live(registry, None) => Some(registry.write_raw_records(session_id, records)),
+            Self::Held(guard) => Some(guard.write_raw_records(records)),
         }
     }
 }
@@ -737,15 +838,30 @@ async fn persist_frames(
     use crate::append_timing::{AppendStep, timed};
     let owned_session_id = session_id.to_string();
     let write_probe = crate::append_timing::Probe::start();
-    let (sink, written, failure) = tokio::task::spawn_blocking(move || {
-        let (written, failure) = sink.write_all(&owned_session_id, records);
-        (sink, written, failure)
+    let (sink, written) = tokio::task::spawn_blocking(move || {
+        let written = sink.write_all(&owned_session_id, records);
+        (sink, written)
     })
     .await
     .map_err(|e| {
         ServerError::Internal(format!("persisting AHR frames did not finish: {e}")).into_response()
     })?;
     write_probe.finish(AppendStep::Write);
+    // The session's facts changed (its recording generation, say) between
+    // the read and the write: nothing was written and the mark is untouched,
+    // so the client sends the batch again and the retry reads the new facts
+    // (HHP-M5's stale-generation rule; a 5xx is what an uploader retries).
+    let Some((written, failure)) = written else {
+        return Err(append_refused(
+            session_id,
+            "facts_changed",
+            ServerError::ServiceUnavailable(
+                "the session's recording state changed while this append was in flight; send it again"
+                    .to_string(),
+            )
+            .into_response(),
+        ));
+    };
 
     for frame in planned.into_iter().take(written) {
         if let Some(seq) = frame.seq {
@@ -1154,6 +1270,8 @@ async fn finalize_checked(
         .map_err(|e| {
             ServerError::Internal(format!("recordings_index mark_finalized: {e}")).into_response()
         })?;
+    // The session's ingest facts said "not finalized" (HHP-M5).
+    crate::ingest_facts::invalidate(state, session_id);
 
     Ok((Json(RecordingFinalizeResponse { finalized_at: now }), true))
 }

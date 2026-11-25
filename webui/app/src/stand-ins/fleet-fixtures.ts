@@ -231,7 +231,12 @@ function executorHistory(sim: FleetSim) {
       cores: m.cores,
       samples: samples.map(s => {
         const row = s.rows.find(r => r.executor === m.name)!;
-        return { at: iso(s.t), busy_cores: row.busy_cores, sessions: row.sessions };
+        return {
+          at: iso(s.t),
+          busy_cores: row.busy_cores,
+          pressure: row.pressure,
+          sessions: row.sessions,
+        };
       }),
     })),
   };
