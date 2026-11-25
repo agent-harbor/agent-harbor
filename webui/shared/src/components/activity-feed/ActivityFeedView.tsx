@@ -2182,6 +2182,12 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
     list: listRef,
     enabled: virtualized,
     estimate: 48,
+    keep: () => {
+      const id = props.keepRowId;
+      if (id === undefined) return undefined;
+      const index = visibleTop().findIndex(item => item.id === id);
+      return index < 0 ? undefined : index;
+    },
   });
   createEffect(() => {
     const element = props.scroller?.();
