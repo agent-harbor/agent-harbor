@@ -121,15 +121,15 @@ Agent Harbor supports two fundamentally different execution modes, depending on 
 
 ### Execution Mode Matrix
 
-| Agent       | Primary Automated Mode | Native TUI Capture | ACP Launch Command | Notes                                                                |
-| ----------- | ---------------------- | ------------------ | ------------------ | -------------------------------------------------------------------- |
-| Claude Code | Native TUI / ACP       | Yes                | Claude ACP wrapper | Hooks can provide authoritative snapshot points                      |
-| Codex       | Native TUI / ACP       | Yes                | Codex ACP wrapper  | Rollout JSONL watcher plus OpenAI-compatible request capture         |
-| Goose       | ACP                    | Yes                | `goose acp`        | JSONL session watcher remains available for native-session agreement |
-| OpenCode    | ACP                    | Yes                | `opencode acp`     | Multi-file session store and output matcher support native harnesses |
-| Grok Build  | ACP first              | Yes                | `grok agent stdio` | Native TUI uses Grok output matcher and `chat_history.jsonl` watcher |
-| MiniMax Code | ACP first             | Yes                | `mcode acp`        | `messages.jsonl` watcher and TUI output matcher; `ask_user` questionnaire card |
-| AntiGravity | Native TUI / ACP       | Yes                | `agy acp`          | GUI-based agent with local language_server backing                   |
+| Agent        | Primary Automated Mode | Native TUI Capture | ACP Launch Command | Notes                                                                          |
+| ------------ | ---------------------- | ------------------ | ------------------ | ------------------------------------------------------------------------------ |
+| Claude Code  | Native TUI / ACP       | Yes                | Claude ACP wrapper | Hooks can provide authoritative snapshot points                                |
+| Codex        | Native TUI / ACP       | Yes                | Codex ACP wrapper  | Rollout JSONL watcher plus OpenAI-compatible request capture                   |
+| Goose        | ACP                    | Yes                | `goose acp`        | JSONL session watcher remains available for native-session agreement           |
+| OpenCode     | ACP                    | Yes                | `opencode acp`     | Multi-file session store and output matcher support native harnesses           |
+| Grok Build   | ACP first              | Yes                | `grok agent stdio` | Native TUI uses Grok output matcher and `chat_history.jsonl` watcher           |
+| MiniMax Code | ACP first              | Yes                | `mcode acp`        | `messages.jsonl` watcher and TUI output matcher; `ask_user` questionnaire card |
+| AntiGravity  | Native TUI / ACP       | Yes                | `agy acp`          | GUI-based agent with local language_server backing                             |
 
 ## Event Capture Pipeline (Native TUI Mode)
 
@@ -199,14 +199,14 @@ pub trait AgentOutputMatcher: Send + Sync {
 <!-- markdownlint-disable MD060 -->
 <!-- Table uses Unicode symbols which confuse column alignment calculation -->
 
-| Agent       | Message Indicator                        | Tool Output Indicator                      |
-| ----------- | ---------------------------------------- | ------------------------------------------ |
-| Claude Code | Activity indicator: `⏺`                 | Prefixes: `✦`, `✓`, `✗`, indentation       |
-| Codex       | Lines between `shell>` prompts           | Lines after prompts                        |
-| Goose       | Lines outside `developer__*` blocks      | Indented tool output                       |
-| OpenCode    | Conversational lines outside tool blocks | Tool cards and indented result blocks      |
-| Grok Build  | Plain assistant text outside TUI chrome  | `◆` tool cards and `┃` detail/output lines |
-| MiniMax Code | `●` lines                               | `└ • Running`/`└ • Ran` tool lines          |
+| Agent        | Message Indicator                        | Tool Output Indicator                      |
+| ------------ | ---------------------------------------- | ------------------------------------------ |
+| Claude Code  | Activity indicator: `⏺`                 | Prefixes: `✦`, `✓`, `✗`, indentation       |
+| Codex        | Lines between `shell>` prompts           | Lines after prompts                        |
+| Goose        | Lines outside `developer__*` blocks      | Indented tool output                       |
+| OpenCode     | Conversational lines outside tool blocks | Tool cards and indented result blocks      |
+| Grok Build   | Plain assistant text outside TUI chrome  | `◆` tool cards and `┃` detail/output lines |
+| MiniMax Code | `●` lines                                | `└ • Running`/`└ • Ran` tool lines         |
 
 <!-- markdownlint-enable MD060 -->
 
@@ -234,15 +234,15 @@ Events are received via the channel returned by `start()`, not by calling a `nex
 
 **Session file locations:**
 
-| Agent       | Session File Pattern                                               |
-| ----------- | ------------------------------------------------------------------ |
-| Claude Code | `~/.claude/projects/<encoded-path>/<session-id>.jsonl`             |
-| Codex       | `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl`          |
-| Goose       | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl`              |
-| OpenCode    | OpenCode data directory session JSON files                         |
-| Grok Build  | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl` |
+| Agent        | Session File Pattern                                                      |
+| ------------ | ------------------------------------------------------------------------- |
+| Claude Code  | `~/.claude/projects/<encoded-path>/<session-id>.jsonl`                    |
+| Codex        | `~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl`                 |
+| Goose        | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl`                     |
+| OpenCode     | OpenCode data directory session JSON files                                |
+| Grok Build   | `~/.grok/sessions/<encoded-cwd>/<session-uuid>/chat_history.jsonl`        |
 | MiniMax Code | `~/.minimax/v2/sessions/YYYY/MM/DD/<time>-session_<b64id>/messages.jsonl` |
-| AntiGravity | `~/.antigravity/sessions/<session-id>.jsonl`                       |
+| AntiGravity  | `~/.antigravity/sessions/<session-id>.jsonl`                              |
 
 ### Event Types (SessionEntryType)
 

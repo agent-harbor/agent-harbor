@@ -2762,7 +2762,6 @@ human_question_agent_test!(e2e_native_tui_question_human_path_grok, AgentType::G
 human_question_agent_test!(e2e_native_tui_question_human_path_gemini, AgentType::Gemini);
 human_question_agent_test!(e2e_native_tui_question_human_path_qwen, AgentType::Qwen);
 
-
 /// M14 human-path: for each supported native-TUI agent, an explicit verdict; and
 /// where a genuine structured native-TUI question surface + binary + scenario
 /// exist, the real agent renders the question under the production recorder pipe

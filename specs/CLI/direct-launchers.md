@@ -361,17 +361,17 @@ prompts bypassed, with or without its OS sandbox, `--no-sandbox` included
 tree, and a direct launch exists to run unattended, including
 non-interactively (`-p`, `exec`, `run`). The argument each agent receives:
 
-| Agent         | Bypass argument                              |
-| ------------- | -------------------------------------------- |
-| `ah claude`   | `--dangerously-skip-permissions`             |
-| `ah agy`      | `--dangerously-skip-permissions`             |
-| `ah codex`    | `--dangerously-bypass-approvals-and-sandbox` |
-| `ah grok`     | `--always-approve`                           |
-| `ah muse`     | `--approval-mode never --disable-sandbox`    |
-| `ah zcode`    | `--mode yolo`                                |
+| Agent             | Bypass argument                                                              |
+| ----------------- | ---------------------------------------------------------------------------- |
+| `ah claude`       | `--dangerously-skip-permissions`                                             |
+| `ah agy`          | `--dangerously-skip-permissions`                                             |
+| `ah codex`        | `--dangerously-bypass-approvals-and-sandbox`                                 |
+| `ah grok`         | `--always-approve`                                                           |
+| `ah muse`         | `--approval-mode never --disable-sandbox`                                    |
+| `ah zcode`        | `--mode yolo`                                                                |
 | `ah minimax-code` | `permissionMode: bypassPermissions` (TUI, ACP); `--permission full` (`exec`) |
-| `ah amp`      | `--dangerously-allow-all`                    |
-| `ah opencode` | none                                         |
+| `ah amp`          | `--dangerously-allow-all`                                                    |
+| `ah opencode`     | none                                                                         |
 
 OpenCode gets no bypass argument from Agent Harbor: its default permission
 set already allows its tools, and an operator who wants its `--auto` passes it
@@ -551,17 +551,17 @@ nobody at the agent's terminal. A launch is one-shot when it has
 `--non-interactive`, or when the arguments after `--` select the agent's own
 one-shot mode (before any inner `--`):
 
-| Agent         | One-shot arguments           |
-| ------------- | ---------------------------- |
-| `ah codex`    | `exec` (or its alias `e`)    |
-| `ah opencode` | `run`                        |
-| `ah claude`   | `-p`, `--print`              |
-| `ah grok`     | `-p`, `--single`             |
-| `ah muse`     | `exec`                       |
-| `ah zcode`    | `-p`, `--prompt`, `--target` |
-| `ah minimax-code` | `exec`                   |
-| `ah agy`      | `-p`, `--print`, `--prompt`  |
-| `ah amp`      | `-x`, `--execute`            |
+| Agent             | One-shot arguments           |
+| ----------------- | ---------------------------- |
+| `ah codex`        | `exec` (or its alias `e`)    |
+| `ah opencode`     | `run`                        |
+| `ah claude`       | `-p`, `--print`              |
+| `ah grok`         | `-p`, `--single`             |
+| `ah muse`         | `exec`                       |
+| `ah zcode`        | `-p`, `--prompt`, `--target` |
+| `ah minimax-code` | `exec`                       |
+| `ah agy`          | `-p`, `--print`, `--prompt`  |
+| `ah amp`          | `-x`, `--execute`            |
 
 A stdin that is not a terminal is not a signal either way: a wrapper commonly
 gives `ah` a pseudo-terminal, and an interactive launch may be fed from a pipe
