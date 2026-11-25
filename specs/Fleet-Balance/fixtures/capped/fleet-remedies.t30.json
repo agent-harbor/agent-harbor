@@ -5,7 +5,7 @@
       "kind": "operator",
       "action": "operator.away_work",
       "pool": "any",
-      "summary": "Use the hours you're away by asking the manager to plan for them: about 100 session-hours a night go unused",
+      "summary": "Use the hours you're away by asking the manager to plan for them (about 100 session-hours a night)",
       "runs_inline": true,
       "href": "/"
     }

@@ -1,10 +1,10 @@
 {
-  "total": 6,
-  "available": 6,
+  "total": 5,
+  "available": 5,
   "byOs": {
     "linux": {
-      "total": 5,
-      "available": 5
+      "total": 4,
+      "available": 4
     },
     "macos": {
       "total": 1,

@@ -44,6 +44,12 @@ export interface SparklineProps {
    */
   referenceDashed?: boolean;
   /**
+   * Draw the reference at half its strength: small multiples, about 16 px
+   * of plot, where a series a few percent off the rule would otherwise merge
+   * with it into one grey line. The rule stays under the series.
+   */
+  referenceFaint?: boolean;
+  /**
    * The scale's top at least this: small multiples pass one top so every
    * row is drawn on the same scale (a load of 172 % next to one of 64 %).
    */
@@ -180,7 +186,7 @@ export function Sparkline(props: SparklineProps): JSX.Element {
           y1={refY()!}
           y2={refY()!}
           stroke="var(--text-secondary)"
-          stroke-opacity="0.75"
+          stroke-opacity={props.referenceFaint ? '0.35' : '0.75'}
           stroke-width="1"
           stroke-dasharray={props.referenceDashed ? '3 2' : undefined}
           vector-effect="non-scaling-stroke"

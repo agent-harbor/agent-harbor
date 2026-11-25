@@ -199,7 +199,7 @@ export function Unavailable(props: {
               <circle cx="8" cy="8" r="6.25" stroke-dasharray="2.5 2" />
               <path d="M8 5v3.5M8 11h.01" stroke-linecap="round" />
             </svg>
-            {props.what}: not reported yet
+            {props.what}: not reported
           </span>
           <span class="text-[11px] text-muted" title={GAP_SOURCE[gap()!]}>
             {GAP_NEEDS[gap()!]}
@@ -467,7 +467,9 @@ function LossPlot(props: {
 
 /**
  * Small multiples: one row per entity, a sparkline on a shared scale and its
- * latest value (in its status tone where it has one). Names are in the
+ * latest value (in its status tone where it has one). A reference rule (the
+ * ideal, a limit) is drawn faint under the series, so a row running near it
+ * stays readable. Names are in the
  * body face, metadata ("16c") muted. With history shorter than a tenth of
  * the span the sparklines would be ticks, so the rows show the values only,
  * still at the right edge.
@@ -509,7 +511,9 @@ function Multiples(props: {
                 class="block h-5 w-full text-brand-primary"
                 points={row.points}
                 span={props.span}
-                {...(props.reference !== undefined ? { reference: props.reference } : {})}
+                {...(props.reference !== undefined
+                  ? { reference: props.reference, referenceFaint: true }
+                  : {})}
                 {...(props.top !== undefined ? { top: props.top } : {})}
                 area
                 label={props.label(row.name, row.latest)}
@@ -1171,8 +1175,9 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
   const streamDown = () => vm.activityState() === 'unavailable';
   // The CPU tile's scale keeps the average and the ideal readable: the
   // hour's highest average (or the ideal) with a quarter's headroom, never
-  // below 1.5 ideals; a highest load above it leaves the plot, marked
-  // along the top (`clipAbove`). The area's plot keeps the full scale.
+  // below 1.5 ideals; a highest load above it leaves the plot, marked by
+  // upright ticks along the top (`clipAbove`), its legend entry's tooltip
+  // saying so. The area's plot keeps the full scale.
   const cpuScale = createMemo(() => {
     const avg = Math.max(CPU_TARGET, ...vm.cpuStats().map(c => c.mean ?? 0));
     return Math.max(CPU_TARGET * MAX_LENGTH, Math.ceil((avg * 1.25) / 0.25) * 0.25);
@@ -1316,7 +1321,7 @@ function IndicatorRow(props: { vm: FleetPulseVM }): JSX.Element {
                       <LegendItem
                         swatch={<LineSwatch width={l.width} opacity={l.opacity} dash={l.dash} />}
                         name={l.short}
-                        title={`${l.name} load of the online machines`}
+                        title={`${l.name} load of the online machines${l.id === 'highest' ? '; upright ticks along the top where it is above this scale' : ''}`}
                       />
                     )}
                   </For>
@@ -2253,6 +2258,14 @@ function useOperatorTotals(vm: FleetPulseVM) {
         ? fmtDuration(t.value.median_seconds)
         : null;
     },
+    /** The median's line: "median 4m", or "no answers in the last 24h" when its window holds none. */
+    medianLine: () => {
+      const t = vm.responseTimes();
+      if (t.state !== 'ready') return null;
+      return t.value.median_seconds !== null
+        ? `median ${fmtDuration(t.value.median_seconds)}`
+        : `no answers in the last ${fmtDuration(t.value.window_seconds)}`;
+    },
   };
 }
 
@@ -3087,7 +3100,12 @@ function CpuDetail(props: { vm: FleetPulseVM }): JSX.Element {
   );
 }
 
-/** One machine's busy share over the indicators' window, 1 h or 24 h (G4's per-executor history). */
+/**
+ * One machine's load over the indicators' window, 1 h or 24 h (G4's
+ * per-executor history): the busy share plus pressure, the CPU table's and
+ * Machines' measure, uncapped on the same scale rule (`cpuTop`), with the
+ * busy share dashed beside it.
+ */
 function HostDetail(props: { vm: FleetPulseVM; executor: string }): JSX.Element {
   // The window the Fleet CPU area's switch chose; the history read covers
   // the drill-down's range, so its points are cut to the window.
@@ -3095,7 +3113,14 @@ function HostDetail(props: { vm: FleetPulseVM; executor: string }): JSX.Element 
   const series = () => {
     const h = props.vm.executorHistory();
     const x = h.state === 'ready' ? h.value.find(e => e.executor === props.executor) : undefined;
-    return x ? { ...x, points: x.points.filter(p => p.t >= span().from) } : null;
+    if (!x) return null;
+    const inWindow = (ps: readonly SeriesPoint[]) => ps.filter(p => p.t >= span().from);
+    const load = inWindow(x.load);
+    return {
+      load,
+      busy: inWindow(x.points),
+      top: cpuTop(Math.max(0, ...load.map(p => p.v ?? 0))),
+    };
   };
   return (
     <Show
@@ -3106,13 +3131,14 @@ function HostDetail(props: { vm: FleetPulseVM; executor: string }): JSX.Element 
     >
       {s => (
         <TimeSeriesChart
-          title={`${props.executor}: busy share of its cores`}
+          title={`${props.executor}: load (busy share plus pressure) and busy share`}
           series={[
-            { id: 'busy', label: 'Busy share', points: s().points, smooth: true, area: true },
+            { id: 'load', label: 'Load', points: s().load, smooth: true, area: true },
+            { id: 'busy', label: 'Busy share', points: s().busy, smooth: true, dashed: true },
           ]}
-          reference={{ value: CPU_TARGET, label: `Ideal ${Math.round(CPU_TARGET * 100)}%` }}
+          reference={{ value: CPU_TARGET, label: `Ideal ${fmtLoad(CPU_TARGET)}` }}
           span={span()}
-          domainFloor={1}
+          domainFloor={s().top / 1.1}
           format={shareFmt}
           formatTime={timeFormat(props.vm.indicatorRange())}
           height={80}
@@ -3290,7 +3316,7 @@ const YOU_NEEDS: Partial<Record<FleetGap, string>> = {
   'operator-history': 'the server to record your answers',
   'response-times': 'the server to record your answers',
   attention: 'your own daemon to record your active time',
-  'git-activity': 'the git activity collector',
+  'git-activity': 'the git activity collector to record your commits',
 };
 
 /** "a, b and c". */
@@ -3340,7 +3366,7 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
         id: 'answers',
         label: 'Your answers',
         value: r ? fmtCount(r.answers) : null,
-        sub: t.median() ? `median ${t.median()}` : null,
+        sub: t.medianLine(),
         feed: vm.spanResponses(),
       },
       {
@@ -3373,8 +3399,8 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
       ),
     ];
     return needs.length > 0
-      ? `Your numbers aren't reported yet: they need ${listWords(needs)}.`
-      : "Your numbers aren't reported yet.";
+      ? `Your numbers aren't reported: they need ${listWords(needs)}.`
+      : "Your numbers aren't reported.";
   });
   return (
     <section class="@container/you" data-testid="fleet-operator-summary">
@@ -3542,16 +3568,17 @@ function agoWords(seconds: number): string {
  * Capacity and waste's row summary: the "Going to waste" section's own list
  * (`perishableLines`), so the two never disagree, never the verdict again
  * ("rent-01 (rented) idle 1h24m · team-pool-b's quota resets in 21h, 32
- * session-hours unused", "Nothing going to waste"). A rented machine whose
+ * session-hours unused", "Nothing is going to waste", the section's own
+ * words). A rented machine whose
  * release remedy the root already shows on its "Going to waste" line, just
  * above the row, is not said twice: the row leads with the rest ("Nothing
- * else going to waste" when that was all). While the balance is a gap, what
+ * else is going to waste" when that was all). While the balance is a gap, what
  * is missing.
  */
 function capacitySummary(vm: FleetPulseVM): string {
   const b = vm.balance();
   if (b.state === 'loading') return 'reading…';
-  if (b.state === 'unavailable') return 'Not measured yet: the server does not measure capacity';
+  if (b.state === 'unavailable') return 'Not measured: the server does not measure capacity';
   if (b.state === 'error') return 'The capacities could not be read';
   const r = vm.remedies();
   const released = new Set(
@@ -3567,7 +3594,7 @@ function capacitySummary(vm: FleetPulseVM): string {
   const all = perishableLines(b.value, vm.now());
   const rest = all.filter(l => l.executor === null || !released.has(l.executor));
   if (rest.length === 0)
-    return all.length > 0 ? 'Nothing else going to waste' : 'Nothing going to waste';
+    return all.length > 0 ? 'Nothing else is going to waste' : 'Nothing is going to waste';
   return rest.map(l => l.text).join(' · ');
 }
 
@@ -3612,7 +3639,7 @@ function bottleneckRuns(
 function changesSummary(vm: FleetPulseVM): string {
   const h = vm.history();
   if (h.state === 'loading') return 'reading…';
-  if (h.state === 'unavailable') return 'Not recorded yet: the server keeps no capacity history';
+  if (h.state === 'unavailable') return 'Not recorded: the server keeps no capacity history';
   if (h.state === 'error') return 'The history could not be read';
   const p = vm.pool();
   if (!p || p.state === 'unknown') return 'Bottleneck not known';

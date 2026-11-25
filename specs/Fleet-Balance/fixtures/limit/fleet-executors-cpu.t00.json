@@ -4,8 +4,8 @@
     {
       "executor": "build-01",
       "cores": 16,
-      "cpu_util": 0.246,
-      "load1": 3.9,
+      "cpu_util": 0.371,
+      "load1": 5.9,
       "psi_cpu_some": 0,
       "steal": null,
       "online": true
@@ -13,8 +13,8 @@
     {
       "executor": "build-02",
       "cores": 16,
-      "cpu_util": 0.342,
-      "load1": 5.5,
+      "cpu_util": 0.121,
+      "load1": 1.9,
       "psi_cpu_some": 0,
       "steal": null,
       "online": true
@@ -22,8 +22,8 @@
     {
       "executor": "build-03",
       "cores": 16,
-      "cpu_util": 0.128,
-      "load1": 2.1,
+      "cpu_util": 0.28,
+      "load1": 4.5,
       "psi_cpu_some": 0,
       "steal": null,
       "online": true
@@ -31,8 +31,8 @@
     {
       "executor": "mac-01",
       "cores": 10,
-      "cpu_util": 0.139,
-      "load1": 1.4,
+      "cpu_util": 0.337,
+      "load1": 3.4,
       "psi_cpu_some": null,
       "steal": null,
       "online": true
@@ -42,15 +42,6 @@
       "cores": 32,
       "cpu_util": 0.202,
       "load1": 6.5,
-      "psi_cpu_some": 0,
-      "steal": null,
-      "online": true
-    },
-    {
-      "executor": "rent-01",
-      "cores": 8,
-      "cpu_util": 0.379,
-      "load1": 3,
       "psi_cpu_some": 0,
       "steal": null,
       "online": true
