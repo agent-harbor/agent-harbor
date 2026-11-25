@@ -882,6 +882,53 @@ impl<'h> RegistryHandle<'h> {
 // `service/invoke` / `service/result` wire messages (unknown-field preserving).
 // ---------------------------------------------------------------------------
 
+/// The method of a brokered service call (broker → provider). Inside the host
+/// it travels between worker threads; since protocol 1.4 the host also writes
+/// it on its stdout when the provider is the **core** (a provider id starting
+/// with [`CORE_PROVIDER_PREFIX`]), tagged with the consumer's tenant, and the
+/// core answers with one [`SERVICE_RESULT_METHOD`] line.
+pub const SERVICE_INVOKE_METHOD: &str = "service/invoke";
+/// The reply to a [`SERVICE_INVOKE_METHOD`] (provider → broker).
+pub const SERVICE_RESULT_METHOD: &str = "service/result";
+
+/// The prefix of a provider id the **core** implements (protocol 1.4,
+/// `specs/Plugin-Framework.md` § Services and Composition, "Core providers"):
+/// `core:github` is the server's own `forge.provider` for GitHub. No plugin id
+/// can take it, since a plugin id never contains `:` (it prefixes every
+/// contribution id as `<plugin>:<contribution>`).
+pub const CORE_PROVIDER_PREFIX: &str = "core:";
+
+/// [`ServiceResultParams::code`]: the consumer may not call this provider (it
+/// does not consume the interface at the required minor, or is not enabled
+/// for the tenant that asked).
+pub const SERVICE_ERROR_NOT_GRANTED: &str = "not-granted";
+/// [`ServiceResultParams::code`]: the call came from a shared-tier execution;
+/// a core provider answers tenant-tier consumers only.
+pub const SERVICE_ERROR_SHARED_TIER: &str = "shared-tier";
+/// [`ServiceResultParams::code`]: no such provider, or no core provider of
+/// that id is configured on this server.
+pub const SERVICE_ERROR_NO_PROVIDER: &str = "no-provider";
+/// [`ServiceResultParams::code`]: the call is malformed (no plugin, an
+/// interface or arguments the provider cannot read).
+pub const SERVICE_ERROR_INVALID: &str = "invalid";
+/// [`ServiceResultParams::code`]: the provider does not implement this method
+/// (a capability flag says so beforehand).
+pub const SERVICE_ERROR_UNSUPPORTED: &str = "unsupported";
+/// [`ServiceResultParams::code`]: the forge does not know the repository, or
+/// the provider's credential cannot see it.
+pub const SERVICE_ERROR_NOT_FOUND: &str = "not-found";
+/// [`ServiceResultParams::code`]: the forge's rate limit is exhausted; the
+/// message says until when.
+pub const SERVICE_ERROR_RATE_LIMITED: &str = "rate-limited";
+/// [`ServiceResultParams::code`]: the forge refused the provider's credential.
+pub const SERVICE_ERROR_UNAUTHORIZED: &str = "unauthorized";
+/// [`ServiceResultParams::code`]: the forge did not answer usefully this time
+/// (a 5xx, a 502 the provider could not split away, a network failure), or the
+/// core did not answer in time.
+pub const SERVICE_ERROR_UNAVAILABLE: &str = "unavailable";
+/// [`ServiceResultParams::code`]: any other failure.
+pub const SERVICE_ERROR_FAILED: &str = "failed";
+
 /// `service/invoke` — broker → provider. Carries the negotiated interface string,
 /// the method, and JSON args. The `#[serde(flatten)] extra` catch-all preserves
 /// unknown fields a newer-minor peer may send.
@@ -893,6 +940,14 @@ pub struct ServiceInvokeParams {
     pub interface: String,
     pub method: String,
     pub args: Value,
+    /// (1.4) The consumer plugin that called: set on a call the host sends to
+    /// the core, which checks it against the tenant's `hello`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    /// (1.4) The provider called (`core:github`): set on a call the host sends
+    /// to the core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -907,8 +962,47 @@ pub struct ServiceResultParams {
     pub value: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// (1.4) The calling plugin, echoed by the core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    /// (1.4) Why the call failed, beside `error`: [`SERVICE_ERROR_NOT_FOUND`]
+    /// and the other `SERVICE_ERROR_*` codes. A later minor may add codes,
+    /// which a reader treats as [`SERVICE_ERROR_FAILED`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl ServiceResultParams {
+    /// A successful answer to `request_id` from the core, for `plugin`.
+    pub fn answered(request_id: &str, plugin: Option<&str>, value: Value) -> Self {
+        Self {
+            request_id: request_id.to_string(),
+            value: Some(value),
+            error: None,
+            plugin: plugin.map(str::to_string),
+            code: None,
+            extra: Map::new(),
+        }
+    }
+
+    /// A refusal or failure with `code` and a message for a person.
+    pub fn refused(
+        request_id: &str,
+        plugin: Option<&str>,
+        code: &str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            request_id: request_id.to_string(),
+            value: None,
+            error: Some(message.into()),
+            plugin: plugin.map(str::to_string),
+            code: Some(code.to_string()),
+            extra: Map::new(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 ---
 title: Forge & CI Provider Contracts
 status: Draft (Experimental)
-last_updated: 2026-07-17
+last_updated: 2026-11-22
 ---
 
 # Forge & CI Provider Contracts
@@ -32,6 +32,13 @@ The interfaces are defined here (initially owned by `repo-stats`); they are
 candidates for promotion to host-level shared contracts once a second consumer
 depends on them (see [Plugin
 Framework](Plugin-Framework.md) open questions).
+
+`forge.provider@1.1` (2026-11-22) adds optional branch, comparison and
+pull-request-check reads ([Refs, comparisons and pull request
+checks](#refs-comparisons-and-pull-request-checks-11)), and the server itself
+provides them for GitHub with its own token ([The core's GitHub
+provider](#the-cores-github-provider-coregithub)), so a consumer such as the
+promotion monitor reads GitHub without holding a credential.
 
 ## Design principles
 
@@ -162,6 +169,11 @@ interface ForgeCapabilities {
   events: boolean; // supports live subscription (else poll-only)
   mergedBy: boolean; // can attribute the merge actor
   lineStats: boolean; // can report additions/deletions
+  // 1.1 (2026-11-22). Absent means: history true, the other three false.
+  history?: boolean; // serves listRepositories / listCommits / listPullRequests / listReviews
+  refs?: boolean; // getBranches, listBranches
+  compare?: boolean; // compareRefs, and listBranches' compareTo
+  prChecks?: boolean; // listPullRequestHeads
 }
 ```
 
@@ -241,8 +253,152 @@ interface ForgeProvider {
 
   // Ack write-back — present iff capabilities.reviewRequests; backs an inbox-item action
   markReviewRequestHandled?(repo: RepoRef, prNumber: number): Promise<void>;
+
+  // 1.1 — refs, comparisons and pull request checks (see below)
+  getBranches?(args: { repo: RepoRef; names: string[] }): Promise<{ items: (BranchTip | null)[] }>;
+  listBranches?(args: {
+    repo: RepoRef;
+    prefix: string;
+    first?: number;
+    compareTo?: string;
+  }): Promise<{ items: Branch[]; truncated?: boolean }>;
+  compareRefs?(args: { repo: RepoRef; base: string; head: string }): Promise<RefComparison | null>;
+  listPullRequestHeads?(args: {
+    repo: RepoRef;
+    base: string;
+    last?: number;
+  }): Promise<{ items: PullRequestHead[] }>;
 }
 ```
+
+### Refs, comparisons and pull request checks (1.1)
+
+Added 2026-11-22 (the operator's decision (2) of 2026-11-22, approved
+2026-11-22 by the operator, relayed by the promotions manager;
+[milestones/2026-11-04-Promotion-Monitor.milestones.org](../milestones/2026-11-04-Promotion-Monitor.milestones.org),
+PMON-M4). Four **optional** methods, each present iff its capability flag is
+set, so a 1.0 provider (the X9c `github` and `gitlab` plugins) stays
+conformant without them. They are what the promotion monitor reads to place a
+repository in the `agents` → `dev` promotion procedure: whether `agents` exists,
+how far `agents` and `dev` are apart, the stabilisation branches
+(`agents-to-dev-*`) and whether `dev` holds them, and the newest pull requests
+into `dev` with their checks.
+
+```ts
+interface BranchTip {
+  name: string; // without refs/heads/
+  sha: string; // the tip commit
+  committedAt?: Iso8601; // the tip's committer date, when the forge reports it
+}
+
+interface Branch extends BranchTip {
+  aheadBy?: number; // commits of this branch that compareTo lacks (0: contained in it)
+}
+
+interface RefComparison {
+  aheadBy: number; // commits head has that base lacks
+  behindBy: number; // commits base has that head lacks
+}
+
+type CheckState = 'success' | 'failure' | 'error' | 'pending' | 'expected';
+
+interface PullRequestHead {
+  number: number;
+  url: string;
+  state: PrState;
+  headRef: string; // the head branch
+  mergedAt?: Iso8601;
+  head?: { committedAt?: Iso8601; checks: CheckState | null }; // null: no checks
+}
+```
+
+| Method                 | Flag       | Answers                                                                                                                                                                                                                                                                                                           |
+| ---------------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getBranches`          | `refs`     | One entry per name, in order: its tip, or `null` when no such branch exists. 1 to 20 names.                                                                                                                                                                                                                       |
+| `listBranches`         | `refs`     | The branches whose name **starts with** `prefix` (a real prefix match; a forge's substring filter, such as GitHub's `refs(query:)`, is filtered again by the provider), at most `first` (default 30, at most 100), with `truncated` when more matched. With `compareTo`, each carries `aheadBy` against that ref. |
+| `compareRefs`          | `compare`  | The `base...head` comparison, or `null` when either ref does not exist.                                                                                                                                                                                                                                           |
+| `listPullRequestHeads` | `prChecks` | The newest `last` (default 5, at most 50) pull requests whose base is `base`, newest first (by creation), each with its head commit's combined checks and committer date.                                                                                                                                         |
+
+- **Arguments and answers on the wire.** Each method takes one argument
+  object (the `args` of `service/invoke`), and its `service/result` `value` is
+  the answer shown, serialized: `getBranches` → `{ items }`, `listBranches` →
+  `{ items, truncated? }`, `compareRefs` → the comparison or `null`,
+  `listPullRequestHeads` → `{ items }`. `repo.owner` and `repo.name` are 1 to
+  100 of `A-Z a-z 0-9 . _ -`; branch names, prefixes and refs follow `git
+check-ref-format` (no space, control character, `~ ^ : ? * [ \` or `..`, not
+  starting with `-` or `/`). A provider refuses anything else as `invalid`
+  before it asks the forge.
+- **Absent is not failed.** A missing branch is `null` in `getBranches`, a
+  missing ref makes `compareRefs` `null`, and a missing `compareTo` leaves
+  `aheadBy` out; none of them is an error.
+- **Errors.** A failed call carries a code beside its message (protocol 1.4
+  `service/result` `code`, [Plugin Framework](Plugin-Framework.md#plugin-protocol)):
+  `not-found` (the forge does not know the repository, or the provider's
+  credential cannot see it), `rate-limited` (the message says until when),
+  `unauthorized` (the forge refused the credential), `unavailable` (the forge
+  did not answer usefully this time), `invalid`, `unsupported` (the method is
+  not served; its flag says so beforehand) or `failed`. A consumer may read a
+  repository it cannot see as unknown and keep reading the others, but must not
+  read `rate-limited` or `unauthorized` as an empty repository.
+- **`history: false`.** A provider of only the 1.1 reads sets it and answers
+  the four 1.0 list methods `unsupported`. Absent means `true`, which every
+  1.0 provider is.
+
+### The core's GitHub provider (`core:github`)
+
+Specified 2026-11-22 (same decision). The server implements
+`forge.provider@1.1` for GitHub itself and offers it to consumer plugins as
+the **core provider** `core:github`
+([Plugin Framework](Plugin-Framework.md#core-providers)): the GitHub calls are
+made by the server with **its own** token, and no plugin, and no plugin host,
+ever receives that token. Its capabilities are the 1.1 reads only: `refs`,
+`compare`, `prChecks` true; `history`, `reviews`, `reviewRequests`, `events`,
+`mergedBy` and `lineStats` false.
+
+- **Token.** `AH_PLUGIN_FORGE_GITHUB_TOKEN` (the token), or a token file:
+  `AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE`, else the configuration key
+  `experimental.plugins.forgeProviders.github.tokenFile`. A token file is read
+  only when it is a private regular file, as the server's API key file is.
+  Setting both the token and a file is an error. Both variable names match the
+  server-secret rule (an `AH_*` name containing `TOKEN`), so they are scrubbed
+  from everything the server starts, the plugin host included; the host is
+  also started without `GH_TOKEN` and `GITHUB_TOKEN`. With no token configured
+  the server offers no `core:github`. The endpoint is
+  `https://api.github.com/graphql`, or
+  `experimental.plugins.forgeProviders.github.graphqlUrl` /
+  `AH_PLUGIN_FORGE_GITHUB_GRAPHQL_URL` (GitHub Enterprise Server): an
+  `https://` URL (plain `http://` only on the loopback address, for a local
+  test double) without credentials of its own. It is registered only behind
+  `experimental.plugins`.
+- **Whose data.** Every tenant whose plugin consumes the provider reads with
+  the server's credential. An operator of a multi-tenant server gives it a
+  token limited to what every tenant may see (a fine-grained, read-only token),
+  or configures none.
+- **Batching.** The provider gathers the calls that arrive together (a
+  consumer's refresh sends all of them at once; it keeps gathering while they
+  keep arriving, each within 25 ms of the last, for at most 1 s) and
+  answers up to 8 repositories with one GraphQL query: one `repository` alias
+  per repository, one field alias per call, every owner, name and ref passed as
+  a GraphQL variable, never spliced into the query text. That is the request
+  volume of dotfiles `promotion-status` (one query per 8 repositories). A
+  `listBranches` page holds 100 branches; a further page is read only while
+  fewer than `first` prefix matches were found (at most 5 pages).
+- **Errors, told apart.** HTTP 502 (a query too expensive to finish in time):
+  the provider halves the repositories per query and asks again, keeping the
+  smaller size until its queue drains; a repository that still gets 502 alone
+  is `unavailable`. HTTP 401, or a 403 that is no rate limit: `unauthorized`.
+  A 403 or 429 with `x-ratelimit-remaining: 0`, a `retry-after`, or a
+  secondary-rate-limit message, or a 200 whose errors are `RATE_LIMITED`:
+  `rate-limited`, and the provider then answers every call `rate-limited`
+  without asking GitHub until the reset time GitHub gave (`retry-after`, else
+  `x-ratelimit-reset`, else 60 s; at most 1 h). Another 5xx, or no HTTP answer:
+  `unavailable`. A repository GitHub does not resolve: `not-found` for that
+  repository only. A body that is not JSON, or has no `data`: `failed`.
+- **Recorded responses in tests.** The server's tests replay the 2026-11-04
+  capture through the provider's transport seam; the plugin host's tests offer
+  a recorded `core:github` over the same capture when the host's environment
+  sets `AH_PLUGIN_HTTP_FIXTURES` to a directory holding `core-github.json`
+  (never in production). Both are held to one golden of normalized answers.
 
 ## `ci.provider@1`
 
@@ -359,6 +515,12 @@ test that the interfaces are complete:
 | CI job-time time series            | `listRuns.durationMs` over time                                                                                            |
 | Custom per-file metric series      | `fetchMetrics` → `timeseries/append` keyed by `(project, file, metric)`                                                    |
 
+The promotion monitor (PMON-M4) is the second consumer, of the 1.1 reads only:
+its phase of a repository comes from `getBranches(["agents"])`,
+`compareRefs("dev", "agents")`, `listBranches("agents-to-dev-", compareTo:
+"dev")` and `listPullRequestHeads("dev", last: 5)`, the facts dotfiles
+`promotion-status` reads with its GraphQL query.
+
 The `work-activity` (commercial) plugin reuses the _same_ `forge.provider` for
 its `activity-feed` items (`review.performed` ← `pr.review_submitted`), which is
 why these interfaces are candidates for host-level promotion.
@@ -380,6 +542,18 @@ strategy](Plugin-Framework.md#testing-strategy):
   tests, so a new forge is validated by one fixture set, not a full re-test of
   the aggregator.
 
+- **1.1 conformance.** A kit asks a provider through `invoke(method, args)`, as
+  the broker does, and checks each method its flags announce: one tip or `null`
+  per name, a prefix match that leaves out a name that only contains the
+  prefix, `first` honoured, `compareRefs` `null` for a missing ref, at most
+  `last` pull requests, newest first, with their checks; every answer validates
+  against the model schema. A provider without the flags is asked nothing more
+  (`js-libs/plugin-host/tests/forge-provider-refs.test.ts`). The core's GitHub
+  provider and the host's recorded one are held to one golden of answers over
+  the 2026-11-04 capture
+  (`js-libs/plugin-host/tests/fixtures/promotion-monitor/core-github-2026-11-04.json`,
+  `crates/ah-rest-server/tests/plugin_core_forge.rs`).
+
 Recorded API-response fixtures follow the framework's data-management rules:
 prefer a small generator where the shape is regular; keep normalized-model
 goldens (text, diffable) in-repo; annex only large raw captures.
@@ -397,6 +571,10 @@ under `js-libs/plugin-host/tests/fixtures/plugins-live-x9c/`:
 - `github-actions` — a real `ci.provider@1` plugin: runs/jobs with durations,
   current status per workflow, and `fetchMetrics` that downloads and unzips a run
   artifact to ingest `.ah/metrics/*.jsonl` into `MetricRecord` per-file series.
+
+These are `forge.provider@1.0` / `ci.provider@1.0` providers: they set none of
+the 1.1 flags and serve none of the 1.1 methods, and still conform (checked by
+`js-libs/plugin-host/tests/forge-provider-refs.test.ts`).
 
 Each provider uses an **injectable HTTP transport seam** (`http.mjs`): production
 uses real `fetch`; tests replay recorded API responses (matched by method + URL,

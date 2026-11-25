@@ -236,7 +236,12 @@ async function run() {
         if (pending) {
           pendingCalls.delete(msg.callId);
           if (msg.ok) pending.resolve(msg.value);
-          else pending.reject(new Error(msg.error ?? 'service call denied'));
+          else {
+            // Protocol 1.4: the broker or the (core) provider names why.
+            const err = new Error(msg.error ?? 'service call denied');
+            if (typeof msg.code === 'string') err.code = msg.code;
+            pending.reject(err);
+          }
         }
         break;
       }

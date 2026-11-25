@@ -19,6 +19,15 @@
  * grants and mirrors the policy in the synchronous {@link ServiceHost}; the only
  * difference is that dispatch travels the wire to a live worker instead of calling
  * an in-process handler.
+ *
+ * **Core providers (protocol 1.4).** A provider may also be the server itself
+ * (`core:github`, the server's `forge.provider@1.1` for GitHub, which holds the
+ * server's own token): it is listed to a consumer beside the plugin providers,
+ * but only to one whose `consumes` entry requires minor 1 or later of the
+ * interface (a `^1` consumer, written before any core provider existed, never
+ * sees it), and a call to it passes the same checks and goes to the
+ * {@link LiveServiceHostOptions.coreServiceSource} (in `serve.ts`, a
+ * `service/invoke` line to the core). No secret is involved on this side.
  */
 
 import { readFileSync } from 'node:fs';
@@ -34,6 +43,12 @@ import type {
   SessionsQuery,
   WorkerToHost,
 } from './plugin-api.js';
+import {
+  type CoreProviderDecl,
+  type CoreServiceSource,
+  coreProvidersFromEnv,
+  recordedCoreServicesFromEnv,
+} from './core-services.js';
 import { type PanelSpan, PanelSpans } from './panel-span.js';
 import {
   type PluginOptionDecl,
@@ -55,6 +70,7 @@ import {
   negotiateInterface,
   parseConsumes,
   parseProvides,
+  parseServiceInterface,
 } from './services.js';
 
 const WORKER_URL = new URL('./worker.mjs', import.meta.url);
@@ -231,6 +247,19 @@ export interface LiveServiceHostOptions {
    * shared-tier worker. Without it every read is refused as `unavailable`.
    */
   sessionsSource?: (request: SessionsRequest) => Promise<SessionsAnswer>;
+  /**
+   * The providers the core implements (protocol 1.4), listed to consumers that
+   * require the interface at minor 1 or later. Default: the recorded
+   * `core:github` when the environment selects one (tests), else the core
+   * providers the supervisor named in `AH_PLUGIN_HOST_CORE_PROVIDERS`.
+   */
+  coreProviders?: CoreProviderDecl[];
+  /**
+   * Where a call to a core provider goes, after the broker's checks. Without
+   * one every such call is refused as `unavailable`. Default: the recorded
+   * `core:github` when the environment selects one.
+   */
+  coreServiceSource?: CoreServiceSource;
 }
 
 /**
@@ -297,6 +326,8 @@ export class LiveServiceHost {
   private readonly sessionsSource:
     | ((request: SessionsRequest) => Promise<SessionsAnswer>)
     | undefined;
+  private readonly coreProviders: CoreProviderDecl[];
+  private readonly coreServiceSource: CoreServiceSource | undefined;
   /**
    * The configured option values per `(tenant, plugin)`: the tenant's
    * `extensions.<name>.options` object, unresolved (protocol 1.2).
@@ -333,6 +364,14 @@ export class LiveServiceHost {
     this.onConsumerActivity = opts.onConsumerActivity;
     this.onOptionDiagnostic = opts.onOptionDiagnostic;
     this.sessionsSource = opts.sessionsSource;
+    // A recording the environment selects (tests only) answers `core:github`
+    // in-process; otherwise the core providers are the ones the supervisor named.
+    const recorded =
+      opts.coreProviders === undefined && opts.coreServiceSource === undefined
+        ? recordedCoreServicesFromEnv()
+        : undefined;
+    this.coreProviders = opts.coreProviders ?? recorded?.providers ?? coreProvidersFromEnv();
+    this.coreServiceSource = opts.coreServiceSource ?? recorded?.source;
   }
 
   /**
@@ -893,7 +932,129 @@ export class LiveServiceHost {
       });
     }
     out.sort((a, b) => a.plugin.localeCompare(b.plugin));
+    // Core providers (1.4) after the plugin ones, for a tenant-tier consumer
+    // that requires minor 1 or later.
+    if (consumer.ctx.tenant !== undefined) {
+      for (const core of this.coreProviders) {
+        const neg = this.negotiateCore(binding.req, core, iface);
+        if (!neg) continue;
+        if (repo && core.forge !== undefined && core.forge !== repo.provider) continue;
+        out.push({ plugin: core.id, interface: { name: iface, version: neg }, implName: core.id });
+      }
+    }
     return out;
+  }
+
+  /**
+   * The version a consumer requiring `req` speaks with core provider `core` of
+   * `iface`, or `undefined`: a core provider is offered only to a requirement
+   * of at least minor 1 (`"1.1"`), never to `^1`.
+   */
+  private negotiateCore(
+    req: ConsumeRequirement['req'],
+    core: CoreProviderDecl,
+    iface: string,
+  ): ReturnType<typeof negotiateInterface> {
+    const provided = parseServiceInterface(core.interface);
+    if (!provided || provided.name !== iface) return undefined;
+    if (req.kind !== 'atLeast' || req.minor < 1) return undefined;
+    return negotiateInterface(req, provided.version);
+  }
+
+  /**
+   * Broker a call to a core provider (protocol 1.4): the same enablement,
+   * consume and rate checks as a plugin provider, then the
+   * {@link coreServiceSource} with the consumer's own tenant. The answer's
+   * error code reaches the consumer beside the message.
+   */
+  private brokerCoreCall(
+    consumer: WorkerRec,
+    callId: string,
+    core: CoreProviderDecl,
+    method: string,
+    args: unknown,
+    tenant: string,
+    deny: (outcome: CallOutcome, detail: string, code?: string) => void,
+  ): void {
+    const iface = parseServiceInterface(core.interface)?.name ?? core.interface;
+    const binding = (consumer.consumes ?? []).find(c => c.interface === iface);
+    const neg = binding ? this.negotiateCore(binding.req, core, iface) : undefined;
+    if (!neg) {
+      return deny(
+        'denied-not-consumed',
+        `consumer ${consumer.pluginId} does not consume ${iface} at minor 1 or later, so the core's ${core.id} is not offered to it`,
+        'not-granted',
+      );
+    }
+    if (!this.withinRateLimit(tenant, consumer.pluginId, iface)) {
+      return deny('rate-limited', `rate limit exceeded on ${iface}`, 'rate-limited');
+    }
+    const negStr = interfaceString({ name: iface, version: neg });
+    const record = (outcome: CallOutcome) =>
+      this.log.push({
+        tenant,
+        consumer: consumer.pluginId,
+        provider: core.id,
+        interface: negStr,
+        method,
+        outcome,
+      });
+    const source = this.coreServiceSource;
+    if (!source) {
+      record('provider-failed');
+      this.post(consumer, {
+        type: 'serviceResponse',
+        callId,
+        ok: false,
+        error: `this plugin host has no route to the core's ${core.id}`,
+        code: 'unavailable',
+      });
+      return;
+    }
+    void source({
+      pluginId: consumer.pluginId,
+      tenant,
+      provider: core.id,
+      interface: negStr,
+      method,
+      args,
+    })
+      .catch(err => ({ ok: false as const, code: 'failed', error: String(err) }))
+      .then(answer => {
+        if (answer.ok) {
+          record('delivered');
+          this.post(consumer, { type: 'serviceResponse', callId, ok: true, value: answer.value });
+        } else {
+          record('provider-failed');
+          this.post(consumer, {
+            type: 'serviceResponse',
+            callId,
+            ok: false,
+            error: answer.error,
+            code: answer.code,
+          });
+        }
+      });
+  }
+
+  /** Count one call against the `(tenant, consumer, interface)` rate limit. */
+  private withinRateLimit(tenant: string, consumer: string, iface: string): boolean {
+    const key = `${tenant}\u0000${consumer}\u0000${iface}`;
+    const limit = this.limits.get(key);
+    if (!limit) return true;
+    const t = this.now();
+    let w = this.windows.get(key);
+    if (!w) {
+      w = { start: t, count: 0 };
+      this.windows.set(key, w);
+    }
+    if (t - w.start >= limit.windowSecs) {
+      w.start = t;
+      w.count = 0;
+    }
+    if (w.count >= limit.maxCalls) return false;
+    w.count += 1;
+    return true;
   }
 
   /** Broker one consumer→provider call over the wire, capability + rate checked. */
@@ -908,7 +1069,7 @@ export class LiveServiceHost {
     // Live service workers are tenant-tier (X5/X9b): they are always spawned with
     // a real tenant. Shared-tier live brokering is X9b-2; guard defensively.
     const tenant = consumer.ctx.tenant;
-    const deny = (outcome: CallOutcome, detail: string) => {
+    const deny = (outcome: CallOutcome, detail: string, code?: string) => {
       this.log.push({
         tenant: tenant ?? '',
         consumer: consumer.pluginId,
@@ -917,7 +1078,13 @@ export class LiveServiceHost {
         method,
         outcome,
       });
-      this.post(consumer, { type: 'serviceResponse', callId, ok: false, error: detail });
+      this.post(consumer, {
+        type: 'serviceResponse',
+        callId,
+        ok: false,
+        error: detail,
+        ...(code !== undefined ? { code } : {}),
+      });
     };
 
     if (tenant === undefined) {
@@ -928,7 +1095,12 @@ export class LiveServiceHost {
     }
     // 1. Structural tenant isolation: the consumer must be enabled.
     if (!this.caps.isEnabled(tenant, consumer.pluginId)) {
-      return deny('denied-not-enabled', `consumer ${consumer.pluginId} not enabled`);
+      return deny('denied-not-enabled', `consumer ${consumer.pluginId} not enabled`, 'not-granted');
+    }
+    // 1b. A core provider (protocol 1.4): the server answers, not a worker.
+    const core = this.coreProviders.find(c => c.id === providerId);
+    if (core) {
+      return this.brokerCoreCall(consumer, callId, core, method, args, tenant, deny);
     }
     // 2. Locate the provider worker under this tenant.
     const provider = this.findWorker(providerId, tenant);
@@ -952,23 +1124,8 @@ export class LiveServiceHost {
     }
     const negStr = interfaceString({ name: ifaceName, version: neg });
     // 4. Rate limit at the boundary.
-    const key = `${consumer.ctx.tenant} ${consumer.pluginId} ${ifaceName}`;
-    const limit = this.limits.get(key);
-    if (limit) {
-      const t = this.now();
-      let w = this.windows.get(key);
-      if (!w) {
-        w = { start: t, count: 0 };
-        this.windows.set(key, w);
-      }
-      if (t - w.start >= limit.windowSecs) {
-        w.start = t;
-        w.count = 0;
-      }
-      if (w.count >= limit.maxCalls) {
-        return deny('rate-limited', `rate limit exceeded on ${ifaceName}`);
-      }
-      w.count += 1;
+    if (!this.withinRateLimit(tenant, consumer.pluginId, ifaceName)) {
+      return deny('rate-limited', `rate limit exceeded on ${ifaceName}`);
     }
     // 5. Dispatch over the wire to the PROVIDER worker (a real service/invoke).
     const requestId = `r${this.callSeq++}`;

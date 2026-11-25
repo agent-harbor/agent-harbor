@@ -352,6 +352,13 @@ impl Server {
                 crate::handlers::sessions::allow_unscoped_sessions(&state),
             ),
         ));
+        // Protocol 1.4 core providers (PMON-M4, the operator's decision (2) of
+        // 2026-11-22): the server's own `forge.provider@1.1` for GitHub,
+        // `core:github`, reading GitHub with the server's own token when one is
+        // configured, so a plugin never holds it. Registered before the plugin
+        // host is spawned below, which is told the provider's id (never its
+        // token). Only behind `experimental.plugins`.
+        crate::plugin_core_services::register_configured_core_providers();
         // The REAL-HOSTED platform surface (the production hosted plane): when the
         // deployment is multi-tenant + platform-enabled + NOT on the readiness
         // fixtures path + backed by PostgreSQL, boot the SHARED forced-RLS hosted

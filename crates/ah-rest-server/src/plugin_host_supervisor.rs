@@ -25,7 +25,12 @@
 //!     the `sessions.read` capability) is decided against the grants the
 //!     tenant's `hello` declared and answered with one `sessions/result` line
 //!     on the child's stdin, from the server's session store for that tenant
-//!     only ([`crate::plugin_sessions`]);
+//!     only ([`crate::plugin_sessions`]); and a `service/invoke` line whose
+//!     provider is a core provider (protocol 1.4, `core:github`) is decided
+//!     against the `consumes` the tenant's `hello` declared, answered by the
+//!     server's own provider with the server's own credential, and its
+//!     `service/result` written back the same way
+//!     ([`crate::plugin_core_services`]);
 //!   - **tell each generation the TUI boxes**: the dashboard's
 //!     `contribution/resize` POSTs are forwarded once the child has said
 //!     `hello`, and right after that handshake the child is first told the last
@@ -62,6 +67,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::plugin_core_services::{CoreServiceDecision, CoreServiceGrants};
 use crate::plugin_frames::{ContributionResizeRecord, plugin_frame_hub};
 use crate::plugin_sessions::{SessionsDecision, SessionsGrants};
 
@@ -308,12 +314,28 @@ impl ProtocolEnvelope {
     }
 }
 
+/// Credentials the plugin host does not inherit beyond the server-secret rule:
+/// the generic GitHub token names (`gh` and Actions conventions).
+pub const PLUGIN_HOST_REMOVED_ENV_VARS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
+
 /// Build the host launch command (piped stdio, killed with the parent).
 fn build_command(config: &PluginHostConfig) -> Command {
     let mut cmd = host_launcher_command(config);
     // Plugin code runs in this process tree. No plugin reads a server credential
     // from its environment, so none is passed.
     ah_core::server_secrets::scrub_tokio(&mut cmd);
+    // Nor a GitHub token the operator's shell holds: the server rule passes
+    // these generic names on to agents, but a plugin reaches GitHub only
+    // through the core's provider, which holds the server's own token
+    // (protocol 1.4, `crate::plugin_core_services`).
+    for name in PLUGIN_HOST_REMOVED_ENV_VARS {
+        cmd.env_remove(name);
+    }
+    // Which core providers exist (ids and interfaces, never a credential).
+    match crate::plugin_core_services::host_env_value() {
+        Some(value) => cmd.env(crate::plugin_core_services::CORE_PROVIDERS_ENV, value),
+        None => cmd.env_remove(crate::plugin_core_services::CORE_PROVIDERS_ENV),
+    };
     cmd.env("AH_PLUGIN_HOST_PLUGINS_DIR", &config.plugins_dir)
         // The child host must also see the gate as on (its own routes/relays gate
         // on it). The server only spawns a child when the gate is on, so this is
@@ -701,6 +723,9 @@ where
 /// `sessions/result` line is sent on `replies`, which the supervisor writes to
 /// the child's stdin. The read runs in its own task, so a slow store never
 /// holds back the frames behind it. Without `replies` a query is not answered.
+/// A `service/invoke` line to a core provider (protocol 1.4) is decided against
+/// the `consumes` of this generation's `hello` lines ([`CoreServiceGrants`]) and
+/// answered the same way, from its own task.
 async fn pump_stdout_with_replies<R>(
     stdout: R,
     commercial: bool,
@@ -721,6 +746,11 @@ async fn pump_stdout_with_replies<R>(
     let mut activity: HashMap<String, Vec<(String, ActivityItem)>> = HashMap::new();
     // The plugins each tenant's `hello` granted `sessions.read` (protocol 1.3).
     let mut sessions_grants = SessionsGrants::default();
+    // The consumers each tenant's `hello` declared (protocol 1.4 core providers).
+    let mut core_grants = CoreServiceGrants::default();
+    let core_calls = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        crate::plugin_core_services::MAX_CONCURRENT_CORE_CALLS,
+    ));
     // At most this many session reads run at once for one host generation; a
     // plugin that asks in a loop queues behind them instead of fanning out
     // store reads.
@@ -769,6 +799,7 @@ async fn pump_stdout_with_replies<R>(
                     }
                     for tenant in &targets {
                         sessions_grants.record_hello(tenant, &params);
+                        core_grants.record_hello(tenant, &params);
                     }
                     let plugins = params
                         .plugins
@@ -816,6 +847,45 @@ async fn pump_stdout_with_replies<R>(
                             .await;
                             let _ = replies
                                 .send(crate::plugin_sessions::result_line(Some(&tenant), &result));
+                        });
+                    }
+                }
+            }
+            // Protocol 1.4: a consumer calls a core provider (`core:github`).
+            ah_plugin_protocol::services::SERVICE_INVOKE_METHOD => {
+                let Some(replies) = replies.as_ref() else {
+                    continue;
+                };
+                match crate::plugin_core_services::decide(
+                    envelope.scope.as_deref(),
+                    envelope.tenant.as_deref(),
+                    &envelope.params,
+                    &core_grants,
+                ) {
+                    CoreServiceDecision::Drop => {}
+                    CoreServiceDecision::Refuse { tenant, result } => {
+                        debug!(plugin = ?result.plugin, code = ?result.code, "plugin-host: service/invoke refused");
+                        let _ = replies.send(crate::plugin_core_services::result_line(
+                            tenant.as_deref(),
+                            &result,
+                        ));
+                    }
+                    CoreServiceDecision::Invoke {
+                        tenant,
+                        provider,
+                        params,
+                    } => {
+                        let replies = replies.clone();
+                        let core_calls = core_calls.clone();
+                        tokio::spawn(async move {
+                            // Never closed: this waits for a permit.
+                            let _permit = core_calls.acquire_owned().await;
+                            let result =
+                                crate::plugin_core_services::answer(&provider, &params).await;
+                            let _ = replies.send(crate::plugin_core_services::result_line(
+                                Some(&tenant),
+                                &result,
+                            ));
                         });
                     }
                 }
