@@ -85,16 +85,16 @@ summary = <outcome> " by " <what Agent Harbor or the operator does, as a gerund 
 One outcome per kind (and `backlog.unblock`, whose outcome is the sessions it
 frees), so a glance at the list says what each line buys:
 
-| Remedies                       | Outcome                           | Example                                                                                                    |
-| ------------------------------ | --------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `operator.*` (but `away_work`) | Make Agent Harbor more autonomous | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts                 |
-| `operator.away_work`           | Use the hours you're away         | Use the hours you're away by asking the manager to plan for them: about 60 session-hours a night go unused |
-| `backlog.unblock`              | Get _n_ sessions moving again     | Get 13 sessions moving again by answering them                                                             |
-| the other `backlog.*`          | Keep the fleet busy               | Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan                       |
-| `inference.*`                  | Get more quota                    | Get more quota by signing in to review-pool again                                                          |
-| `compute.*` (adding machines)  | Get more throughput               | Get more throughput by renting a managed 16-core machine for 4h (about 4 more sessions)                    |
-| `compute.acquisition_review`   | Decide how to grow the fleet      | Decide how to grow the fleet by reviewing the last month's compute-bound hours                             |
-| `release.*`                    | Stop paying for idle capacity     | Stop paying for idle capacity by stopping rent-01, idle 1.4 h                                              |
+| Remedies                       | Outcome                           | Example                                                                                           |
+| ------------------------------ | --------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `operator.*` (but `away_work`) | Make Agent Harbor more autonomous | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts        |
+| `operator.away_work`           | Use the hours you're away         | Use the hours you're away by asking the manager to plan for them (about 60 session-hours a night) |
+| `backlog.unblock`              | Get _n_ sessions moving again     | Get 13 sessions moving again by answering them                                                    |
+| the other `backlog.*`          | Keep the fleet busy               | Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan              |
+| `inference.*`                  | Get more quota                    | Get more quota by signing in to review-pool again                                                 |
+| `compute.*` (adding machines)  | Get more throughput               | Get more throughput by renting a managed 16-core machine for 4h (about 4 more sessions)           |
+| `compute.acquisition_review`   | Decide how to grow the fleet      | Decide how to grow the fleet by reviewing the last month's compute-bound hours                    |
+| `release.*`                    | Stop paying for idle capacity     | Stop paying for idle capacity by stopping rent-01, idle 1.4 h                                     |
 
 The rules: no price in the line (prices stay on the remedy's page,
 [§ Prices](#prices)); at most about 100 characters; the action's own numbers
