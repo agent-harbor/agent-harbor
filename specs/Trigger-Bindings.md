@@ -73,7 +73,7 @@ capability grants, option validation, and existing installation/activation autho
 | Source          | Behavior                                                                                            |
 | --------------- | --------------------------------------------------------------------------------------------------- |
 | HTTP webhook    | Validate sender/credential, normalize an event, persist acceptance, and acknowledge.                |
-| Internal event  | Subscribe to the durable workspace/server feed with its cursor.                                     |
+| Internal event  | Subscribe to the durable workspace/server feed with its cursor; includes fleet conditions (below).  |
 | Polling         | Query an external service, emit observations/events, and advance a durable cursor after acceptance. |
 | Schedule        | Reuse Scheduled Tasks recurrence, timezone, misfire, and run identity.                              |
 | Custom workflow | Run a bounded graph/program observation workflow through the shared operation API.                  |
@@ -90,6 +90,38 @@ observation revision, and supporting references. Observation workflows receive
 read-only capabilities and separate bounded budgets; arbitrary scripts remain
 usable within those declared capabilities. Evaluation failure is unknown,
 never an event to execute or a false convergence result.
+
+#### Fleet conditions as internal events
+
+☐ Proposed 2026-11-25 ([Away-Hours.md](Fleet-Balance/Away-Hours.md)). The
+hub publishes some fleet conditions on its durable feed, so a binding with
+source `internal-event` can react to them like an alert from outside. The
+first is **`fleet.away_spare`**: the operator is away and compute or
+inference is spare ([Away-Hours.md → The away condition](Fleet-Balance/Away-Hours.md#the-away-condition-fleetaway_spare)).
+
+- **Events.** One event per change of the condition, `state` `started`,
+  `updated` or `cleared`, payload `fleet-away-spare.v1`, deduplicated by
+  `(away_window_id, state, at)`. The hub's rate limits (one identity per
+  away window, updates at most every 30 minutes, at most three starts per
+  window) bound how often a binding fires.
+- **Subscribing.** `source = "internal-event"`, `event = "fleet.away_spare"`.
+  A filter may read the payload (`spare.sessions >= 2`,
+  `quiet_hours == true`); the mapping passes the payload to the workflow as
+  typed input. The payload never selects credentials, accounts or
+  executors: placement and budget come from the binding's execution profile.
+- **Modes.** `level-triggered` keeps one unfinished campaign per binding
+  while the condition holds; its authoritative condition is
+  `GET /api/v1/fleet/away`, and events only wake reconciliation. `per-event`
+  starts one run per accepted event; most bindings filter on
+  `state == "started"`.
+- **`on-clear`** (level-triggered bindings on a fleet condition): what the
+  campaign does when the condition clears. `drain` (default) starts no new
+  work and lets each running session finish its item and pause at its next
+  checkpoint within `fleet.balance.away.drain`; `pause` pauses at once with
+  state kept; `continue` runs to completion. A clear is not an authorised
+  stop, so the campaign resumes when the condition starts again.
+- **Visibility.** The binding's runs carry the origin `trigger_binding`, which
+  the away evidence counts under `worked`.
 
 ### Event envelope and mapping
 

@@ -102,7 +102,9 @@ use crate::handlers::approvals::{Caller, approval_document, load_request, resolv
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::sdk_auth::SdkAuthContext;
 use crate::state::AppState;
-use crate::webui_passkey::{PasskeyError, PasskeyRelyingParty, StoredPasskey};
+use crate::webui_passkey::{
+    PasskeyError, PasskeyRelyingParty, StoredPasskey, VerifiedRegistration,
+};
 
 /// `POST`: registration options (a challenge) for a passkey of the caller.
 pub const REGISTRATION_OPTIONS_PATH: &str = "/api/v1/person-passkeys/registration/options";
@@ -729,20 +731,23 @@ pub async fn registration(
         .await);
     }
 
-    let mut tx = state
-        .db
-        .begin_tenant_tx(&person.org)
-        .await
-        .map_err(|error| ServerError::Internal(error.to_string()))?;
-    if PersonPasskeys::has_active(tx.as_mut(), &person.org, &person.user).await?
-        && !ceremonies.take_act(
-            &person.org,
-            &person.user,
-            &person.credential,
-            PersonPasskeyPurpose::PasskeyRegistration,
-        )
-    {
-        drop(tx);
+    let stored = store_registration(
+        &state.db,
+        &person.org,
+        &person.user,
+        &verified,
+        &nickname,
+        || {
+            ceremonies.take_act(
+                &person.org,
+                &person.user,
+                &person.credential,
+                PersonPasskeyPurpose::PasskeyRegistration,
+            )
+        },
+    )
+    .await?;
+    let Some(stored) = stored else {
         return Err(refuse(
             &state,
             &tenant,
@@ -753,18 +758,7 @@ pub async fn registration(
              assertion of an existing one confirms it (purpose passkey_registration)",
         )
         .await);
-    }
-    let stored = PersonPasskeys::register(
-        tx.as_mut(),
-        &person.org,
-        &person.user,
-        &verified.credential_id,
-        &verified.public_key,
-        verified.sign_count,
-        &nickname,
-    )
-    .await?;
-    tx.commit().await.map_err(|error| ServerError::Internal(error.to_string()))?;
+    };
     if stored == Registered::AlreadyRegistered {
         return Err(ServerError::Conflict(
             "that passkey is already registered".to_string(),
@@ -1280,6 +1274,53 @@ mod tests {
             "the counter moved to the asserted value"
         );
     }
+
+    /// A first registration stored while another connection holds SQLite's
+    /// write lock waits for it, instead of failing "database is locked": its
+    /// transaction reads the person's passkeys and then writes, so it must
+    /// write first. The hosted passkey integration tests answered `500` from
+    /// `POST /api/v1/person-passkeys/registration` in some runs.
+    #[tokio::test]
+    async fn a_registration_waits_for_a_concurrent_sqlite_writer() {
+        let temp = tempfile::tempdir().expect("a database directory");
+        let url = format!("sqlite:{}", temp.path().join("state.db").display());
+        let db = ah_local_db::Database::open(
+            &url,
+            &ah_local_db::PoolConfig {
+                min_connections: 1,
+                max_connections: 3,
+                ..ah_local_db::PoolConfig::default()
+            },
+        )
+        .await
+        .expect("a file-backed SQLite database");
+        let org = ah_local_db::DEFAULT_TENANT_ID;
+        let mut blocker = db.pool().acquire().await.expect("a writer connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *blocker)
+            .await
+            .expect("take the write lock");
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            sqlx::query("COMMIT").execute(&mut *blocker).await.expect("commit the writer");
+        };
+        let verified = VerifiedRegistration {
+            credential_id: "cred-1".to_string(),
+            public_key: "key".to_string(),
+            sign_count: 0,
+        };
+        let started = std::time::Instant::now();
+        let registration = store_registration(&db, org, "person-1", &verified, "laptop", || false);
+        let (stored, ()) = tokio::join!(registration, release);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(150),
+            "the registration answered before the writer lock was released"
+        );
+        assert_eq!(
+            stored.expect("the registration waits for the writer instead of failing"),
+            Some(Registered::Stored)
+        );
+    }
 }
 
 /// What an assertion did to the passkey's record.
@@ -1356,6 +1397,62 @@ pub(crate) async fn check_and_record_assertion(
             Ok(AssertionOutcome::Refused { error, disabled })
         }
     }
+}
+
+/// Store a verified registration. `act_confirmed` answers (and consumes) the
+/// person's passkey-registration act, which a second passkey needs. `None`
+/// when the person has a passkey and no act confirms the new one.
+///
+/// The transaction writes first (`begin_registration_write`): it reads, then
+/// writes, so a deferred SQLite transaction would hold a read snapshot that a
+/// concurrent commit invalidates, and the write would fail "database is
+/// locked" without waiting.
+async fn store_registration(
+    db: &ah_local_db::Database,
+    org: &str,
+    user: &str,
+    verified: &VerifiedRegistration,
+    nickname: &str,
+    act_confirmed: impl FnOnce() -> bool,
+) -> ServerResult<Option<Registered>> {
+    let mut tx = begin_registration_write(db, org).await?;
+    if PersonPasskeys::has_active(tx.as_mut(), org, user).await? && !act_confirmed() {
+        return Ok(None);
+    }
+    let stored = PersonPasskeys::register(
+        tx.as_mut(),
+        org,
+        user,
+        &verified.credential_id,
+        &verified.public_key,
+        verified.sign_count,
+        nickname,
+    )
+    .await?;
+    tx.commit().await.map_err(|error| ServerError::Internal(error.to_string()))?;
+    Ok(Some(stored))
+}
+
+/// A transaction whose first statement is a write that changes nothing, so on
+/// SQLite it takes the write lock (waiting for it, within the pool's busy
+/// timeout) before anything is read.
+async fn begin_registration_write<'a>(
+    db: &'a ah_local_db::Database,
+    org: &str,
+) -> ServerResult<sqlx::Transaction<'a, sqlx::Any>> {
+    let mut tx = db
+        .begin_tenant_tx(org)
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))?;
+    let lock = ah_local_db::dialect::portable_conn(
+        tx.as_mut(),
+        "UPDATE person_passkeys SET sign_count = sign_count WHERE 1 = 0",
+    );
+    sqlx::query(&lock)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))?;
+    Ok(tx)
 }
 
 /// A transaction that writes the passkey row `credential_id` first, so on

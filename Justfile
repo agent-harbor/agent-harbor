@@ -1422,6 +1422,18 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 test-sandboxed-session-suites-linux *args:
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test connector_broker_launch --test connector_approved_call --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | binary(connector_broker_launch) | binary(connector_approved_call) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
 
+# The `branch_tree` cells that need a host filesystem (a ZFS pool and this
+# checkout's ah-fs-snapshots daemon, the Btrfs loop device, FUSE): the WA3b
+# branch-tree shape on each provider. They fail, never skip, without their
+# prerequisites (`just create-test-filesystems`,
+# `just start-ah-fs-snapshots-daemon`), so only this recipe runs them, on a
+# host that has them; the Git cells of the same file run anywhere.
+BRANCH_TREE_HOST_FS_TESTS := "tree_deleting_a_parent_keeps_its_children_zfs|tree_deleting_a_parent_keeps_its_children_btrfs|tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse"
+
+[positional-arguments]
+test-branch-tree-host-fs *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test branch_tree -E "test(/^({{BRANCH_TREE_HOST_FS_TESTS}})$/)"'"$({{quote-args}})"
+
 # The ZFS-only `sandbox_repository_boundary` tests, for a host with a ZFS pool
 # and the ah-fs-snapshots daemon (`just create-test-filesystems`,
 # `just start-ah-fs-snapshots-daemon`). CI lists these instead of running them.
@@ -4953,6 +4965,15 @@ test-install-script-windows-served *ARGS:
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
 
+# Windows binaries are signed inside electron-builder (MSI4 (a)): the hook and
+# its wiring in electron-builder.yml and release.yml, its argument handling,
+# and the check that the update metadata hashes the signed installers. No
+# Windows host: signing itself is proved by the release job's checks.
+test-windows-signing:
+    @python3 "{{root-dir}}/tests/windows_signing_contract_test.py"
+    @python3 "{{root-dir}}/tests/check_windows_update_metadata_test.py"
+    @node --test "{{root-dir}}/tests/custom_sign_hook_test.cjs"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
@@ -6217,8 +6238,8 @@ notarize-local *args:
     fi
     ./scripts/notarize-local.sh {{ args }}
 
-# Run the local Windows signing pipeline: build → sign → verify
-# Requires WIN_CSC_LINK (local dev) or AZURE_KEY_VAULT_URI (production).
+# Run the local Windows signing pipeline: build (signing inside electron-builder) → verify
+# Requires WIN_CSC_LINK (local dev) or AZURE_CODE_SIGNING_ENDPOINT (production).
 # Run `just user-setup` first to generate a self-signed certificate.
 sign-windows-local *args:
     #!/usr/bin/env bash

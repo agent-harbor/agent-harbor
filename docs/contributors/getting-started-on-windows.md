@@ -256,8 +256,10 @@ just user-setup
 ```
 
 After setup, `direnv reload` picks up the new values.
-electron-builder reads `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD` natively
-and signs all `.exe` and `.msi` output during the build.
+electron-builder's signing hook (`electron-app/build-resources/customSign.cjs`)
+then signs with that certificate during the build: every `.exe`, `.dll` and
+`.node` before it is packed, then the installers
+(`scripts/sign-windows-local.sh --sign-file` does each signature).
 
 For production signing with a CA-issued certificate via Azure Key Vault,
 see `docs/contributors/how-to-set-up-production-code-signing.md`.

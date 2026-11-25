@@ -93,6 +93,7 @@ pub mod safety_controller;
 /// `ah server set-password`: the WebUI sign-in password (Self-Hosted-Fleet §3.9).
 pub mod maintenance;
 pub mod set_password;
+pub mod show_launcher;
 
 pub mod backup_database;
 pub mod bootstrap_token;
@@ -223,6 +224,13 @@ pub enum ServerCommands {
     /// reconcile now. A config key and a data row; no unit, no privilege.
     #[command(name = "remote-tasks")]
     RemoteTasks(crate::daemon::modes::RemoteTasksArgs),
+    /// Show the resident launcher (the Background Process's window).
+    ///
+    /// For a keybinding on desktops that cannot register a global shortcut
+    /// (GNOME on Wayland), and for when `background.quick-launch-shortcuts` is
+    /// off. Fails when no Background Process is running; starts nothing.
+    #[command(name = "show-launcher")]
+    ShowLauncher(show_launcher::ShowLauncherArgs),
     /// Print whether the server is running based on the PID file.
     Status(crate::daemon::status::StatusArgs),
     /// Activate an installed Agent Harbor version and hand off a running server.
@@ -332,6 +340,7 @@ impl ServerArgs {
             Some(ServerCommands::Install(args)) => args.run().await,
             Some(ServerCommands::Autostart(args)) => args.run(config, json).await,
             Some(ServerCommands::RemoteTasks(args)) => args.run(config, json).await,
+            Some(ServerCommands::ShowLauncher(args)) => args.run().await,
             Some(ServerCommands::Status(args)) => args.run(json).await,
             Some(ServerCommands::ActivateInstalledVersion(args)) => args.run().await,
             Some(ServerCommands::CleanupInstalledVersion(args)) => args.run().await,

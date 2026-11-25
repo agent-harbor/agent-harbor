@@ -1880,7 +1880,7 @@ list`, `search`, `show` and `status` (its record counts, storage totals
         (`conversations.index_features`; one from before counts as the
         default) and the backlog treats one with other features as stale, so
         the ordinary catch-up rebuilds it.
-      - **PostgreSQL** (migration `20261125001000_history_index_features`):
+      - **PostgreSQL** (migration `20261125006000_history_index_features`):
         the `ah_history_stem` configuration (the Snowball English stemmer,
         no stop words); `ah_history_words_text` (the unaccented text with the
         separators of identifiers, paths, host names and e-mail addresses

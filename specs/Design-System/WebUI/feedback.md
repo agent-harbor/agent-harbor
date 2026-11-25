@@ -251,10 +251,21 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   6 px bottom padding and its bottom rule close the grown strip, so no gap,
   no second edge and no sliver of feed text shows under the open row
   (POP-54). Opening and closing animate the row's height only (0 to its
-  content, `grid-template-rows` 0fr → 1fr) at the motion tokens
-  (`--motion-duration-base`, 180 ms, `--motion-ease-standard`, ease-out); the
-  header never moves. With motion off (`ui.motion` Off, or System on an OS
+  content, `grid-template-rows` 0fr → 1fr) at the fast motion token
+  (`--motion-duration-fast`, 120 ms at Normal speed, times `ui.motionSpeed`'s
+  factor; `--motion-ease-standard`); the header never moves. The operator,
+  2026-11-25: "The default speed for expanding questions/feedback-requests
+  should be higher". The grow answers the user's own click on a row whose
+  header stays put, so it is click feedback (`fast`), not a panel the eye
+  must follow (`base`). With motion off (`ui.motion` Off, or System on an OS
   that asks for reduced motion) the row opens and closes at once.
+  The grown row covers the feed for the pointer too: no fork point of the
+  feed shows or answers inside it (the feed is an isolated stacking context
+  under the strip's z-20 slot; TDP-AREQ7, FEED-39). The open row is one
+  unit, the question, its content or the agent's form, and its Send, with
+  no fork point anywhere in it. The operator, 2026-11-25: "There is an
+  issue within the dialogs. The "fork here" UI appears when the mouse is on
+  the line that separates the content/choices from the submit button".
 - **FB-28** The open form is as tall as its content up to the top of the
   column's bottom dock (the composer and the request cards, which it never
   covers): at full height the grown strip's bottom edge lies on the dock's

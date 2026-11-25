@@ -5833,7 +5833,7 @@ the archived resume).
   unicode61, title, body, identifier parts) and =history_subs= (trigram),
   and per-tenant vocabulary tables) for coding sessions, chat records and
   adapter conversations, the token rows and the old FTS5 tables dropped by a
-  resumable rebuild; on PostgreSQL migration =20261125001000_history_index_features=
+  resumable rebuild; on PostgreSQL migration =20261125006000_history_index_features=
   (Snowball =ah_history_stem=, =words_vector=, =parts_vector=,
   =history_index_words= with =pg_trgm=); the measurement example
   =index_features_measure=. Spec: Encrypted-Chat-History-Database.md "As

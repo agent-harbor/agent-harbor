@@ -1596,65 +1596,35 @@ button.af-divider-label:hover {
   opacity: 0.45;
 }
 
-/* The pending fork's marker (TDP-AREQ7): a full-width divider where the fork
-   starts, "Fork starts here", with the fork icon of the
-   composer's "Fork Instructions" chip (the only tint); its × cancels the
-   fork. A divider like the others (FST-B-5): neutral rules either side, no
-   coloured edge or accent bar. */
-.af-fork-marker {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 24px;
-  margin-block: 8px;
-  font-size: 12px;
-  color: var(--text-primary);
+/* The inline fork composer (TDP-AREQ7, FST-B-57): while a fork is pending
+   the page's Instructions Card stands in the feed at the fork point, in
+   `.af-fork-slot`. Sticky on both edges of the feed's scroller: it rides at
+   its place while that is on screen and sticks to the top edge (the point is
+   above) or the bottom edge (the point is below) instead of scrolling away.
+   `.af-fork-point` is the gap before it and the point the page measures
+   (fork-composer.ts; the 8 px is FORK_STICK_INSET_PX). A panel: the feed's
+   surface, the structural hairline, no coloured edge or accent bar
+   (Design-System.md "Borders" rules 4 and 7); stuck, it floats over the
+   rows with the popup shadow. Above the sticky message band (z 6). */
+.af-fork-point,
+.af-fork-gap {
+  height: 8px;
 }
 
-.af-fork-marker::before,
-.af-fork-marker::after {
-  content: '';
-  flex: 1;
-  height: 1px;
-  background: var(--af-edge);
+.af-fork-slot {
+  position: sticky;
+  top: 8px;
+  bottom: 8px;
+  z-index: 8;
+  /* No overflow clip: the card's popups (completion, chips) open out of it. */
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--surface-section);
 }
 
-.af-fork-marker-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-weight: 500;
-}
-
-.af-fork-marker-label > svg {
-  flex-shrink: 0;
-  color: var(--status-waiting-text);
-}
-
-.af-fork-marker-dismiss {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 24px;
-  height: 24px;
-  margin-left: -4px;
-  border-radius: 6px;
-  color: var(--text-secondary);
-}
-
-.af-fork-marker-dismiss:hover {
-  color: var(--text-primary);
-  background: var(--af-hover);
-}
-
-.af-fork-marker-dismiss:focus-visible {
-  outline: 2px solid var(--af-d-focus, var(--brand-primary));
-  outline-offset: 1px;
+.af-fork-slot[data-edge='top'],
+.af-fork-slot[data-edge='bottom'] {
+  box-shadow: var(--shadow-popup);
 }
 
 /* A page card inside the feed (FST-B-54): the card's own look, the feed's column. */
@@ -1715,7 +1685,8 @@ button.af-divider-label:hover {
 .af-jump {
   position: absolute;
   right: 20px;
-  bottom: 12px;
+  /* Lifted over the fork composer stuck to the bottom edge (FST-B-57). */
+  bottom: calc(12px + var(--af-jump-lift, 0px));
   z-index: 10;
   display: inline-flex;
   align-items: center;

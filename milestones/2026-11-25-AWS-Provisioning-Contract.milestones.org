@@ -1,0 +1,227 @@
+#+TITLE: AWS Provisioning Contract Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @nsp-mgr
+  :last_updated: 2026-11-25
+  :current_milestone: AWP1 (planned)
+  :executive_summary: Agent Harbor launches VM-backed sessions on AWS with no human login and a bounded, layered guarantee that nothing it creates keeps costing money. The account setup is a documented contract (=specs/Cloud-VM-AWS-Account-Contract.md=), flexible for other teams; Agent Harbor ships a reference Terraform module and a doctor that checks an account; Metacraft Labs applies the module to a dedicated =agent-harbor-dev= account through its own infra workflows. NSP11's real AWS run becomes the proof run of this campaign.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: A vault credential for unattended AWS access, resource tagging and deadlines with a layered no-leak guarantee, tools to audit and clean up, a reference Terraform module, and our own account set up through it, proven on real AWS at small cost.
+  :related_specs: [[file:../specs/Cloud-VM-AWS-Account-Contract.md][Cloud VM AWS Account Contract]], [[file:../specs/Cloud-VM-Adapters.md][Cloud VM Adapters]], [[file:../specs/Cloud-VM-Base-Images.md][Cloud VM Base Images]], [[file:../specs/Vault-Account-Credentials.md][Vault Account Credentials]], [[file:../specs/Credential-Threat-Model.md][Credential Threat Model]], [[file:2026-11-13-Named-Starting-Points.milestones.org][Named Starting Points (NSP11 is the proof run)]]
+  :END:
+
+  The operator's decisions are the authoritative requirements AWC-AREQ1 to AWC-AREQ10 in [[file:../specs/Cloud-VM-AWS-Account-Contract.md][Cloud VM AWS Account Contract]]. This file says how the work gets there. A behaviour a milestone needs that the spec does not state goes into the spec first, with the manager's confirmation.
+
+  *Starting state (2026-11-25, =agents=).* The in-tree AWS adapter (=crates/ah-cloud-vm/src/aws.rs=) reads credentials from the environment, =~/.aws/credentials= or instance metadata (a stub), supports no =aws login=, SSO or =credential_process= profile, and creates resources with only partial tags. The session image pipeline (=infra/packer/aws-session-base.pkr.hcl=) and the plain-AMI fallback exist and are tested against mocks. The infra repository (=metacraft-labs/infra=) has the AWS management workflows (=aws-login=, =aws-create-account=, =aws-bootstrap-plan|apply|outputs=, state backend, =bootstrap/aws/<account>= configs) and one account, =metacraft-prod=; there is no Agent Harbor account in it yet.
+
+  *Test practice.* [[file:../ah-lib/guides/Testing-Architecture.md][Testing Architecture]]: real components; a mock needs an =allowed_mocks= justification (AWS endpoints may be stood in by a recording local endpoint or LocalStack; IAM decisions are checked with the IAM policy simulator, never by reading policy text). Safety properties (a resource outside its run or without the tag is untouchable; an expired resource is deleted) get a negative control and a falsifying mutation. Anything that spends money or changes a real account is a manager-owned step, listed under AWP5 and AWP6, never run by a driver.
+
+* Campaign Executor Table
+
+| Host | OS | Workspace / Window | Milestone Queue (in order) |
+| --- | --- | --- | --- |
+| =xps-nixos= | NixOS | =~/ah/fixes/awp-adapter= (=awp-adapter@nsp-mgr=) | =AWP1=, =AWP2=, =AWP3= |
+| =nixos-ci-bare-002= | NixOS | =~/ah/fixes/awp-module= (=awp-module@nsp-mgr=) | =AWP4=, then =AWP5= (plan only; applies are the manager's) |
+| manager (=nsp-mgr=) | any | the manager session | review gates, the real-account steps of =AWP5=, =AWP6=, then NSP11 |
+
+Hosts were chosen on 2026-11-25 from =fleet-campaign load=: =xps-nixos= has room, =nixos-ci-bare-002= is moderately loaded but has 775 GiB free (=arch= has no Nix or Terraform). If a host has no room when its turn comes, the manager reassigns the queue and records it here.
+
+* Milestones
+
+** AWP1: The AWS credential source and the vault credential
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Serves AWC-AREQ2 and AWC-AREQ9 (the credential side).
+
+*** Deliverables
+    - [ ] A credential resolver for the five sources of AWC-AREQ2 (vault static key with AssumeRole, Roles Anywhere, named profile and SSO including =aws login= / =credential_process= profiles and the =[profile name]= section fix, web identity, ambient), selected by the =credential.source= parameter and by the session's configuration; the existing environment and file sources stay.
+    - [ ] A vault account credential of kind =aws-provisioner= (static key; certificate and key for Roles Anywhere), with metadata (account id, role ARN, region, key id, created and rotated times) and the standard vault status, merge, sync and custody behaviour; =ah credentials= can add, push, show and rotate it.
+    - [ ] Session minting: a one-hour STS session per launch, named after the session, narrowed by a session policy to the run tag; the long-lived material never leaves the minting process (no environment file, log, user-data, guest or Terraform input).
+    - [ ] Rotation: =ah= creates the replacement access key through the provisioner's own permission to rotate its user's key (documented as part of the contract), verifies it, replaces the vault entry and deletes the old key; a failed rotation keeps the old key.
+    - [ ] The credential-isolation entry of the Credential Threat Model gains the AWS kind.
+
+*** Verification
+    - test_name: aws_resolver_mints_a_narrowed_short_lived_session
+      description: Against a recording STS endpoint (an allowed mock: AWS has no local mode for STS), the resolver for each source sends the specified request (AssumeRole with the run-tag session policy and the session name, a one-hour duration, the web identity or Roles Anywhere exchange) and the adapter signs its next EC2 call with the returned session credentials.
+      status: pending
+      vacuity_guard: The recording endpoint rejects a request with no session policy or a duration over 3600 seconds, and the test asserts it did so for a hand-made bad request.
+      negative_control: A resolver configured with a wrong role ARN fails with the diagnostic for that source and sends no EC2 call.
+      falsifying_mutation: Dropping the session policy from the request turns the policy assertion red.
+    - test_name: aws_provisioner_secret_never_leaves_the_vault_and_minter
+      description: A launch with a distinctive static key in the vault; every byte the launch writes (user-data, logs, the ledger, the session's files, the guest's carrier payload, the process environment of children) is scanned for the key and its secret half, with the same scan on a planted marker as the vacuity guard.
+      status: pending
+      vacuity_guard: The scan finds the planted marker where it is deliberately placed.
+      negative_control: A launch from a profile source (no vault credential) shows the same scan clean.
+      falsifying_mutation: Passing the key to a child process in its environment turns the scan red.
+    - test_name: aws_provisioner_rotation_keeps_the_old_key_on_failure
+      description: Rotation against a recording IAM endpoint creates a key, verifies it with an STS call, replaces the vault entry and deletes the old key, in that order; with the verification made to fail, the old key stays in the vault and the new one is deleted.
+      status: pending
+      vacuity_guard: The recording endpoint shows the delete call after the verify call in the success case.
+      negative_control: Rotation with a vault entry already newer than the request is a no-op.
+      falsifying_mutation: Deleting the old key before verifying turns the failure case red.
+
+** AWP2: Tags, deadlines, the ledger and the guest dead-man
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AWP1
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Serves AWC-AREQ4 and AWC-AREQ5 (L1, L2, the deadline and the bound).
+
+*** Deliverables
+    - [ ] Every resource the AWS adapter creates (instance, volume, network interface, security group, key pair, snapshot, image, address) carries the tags of AWC-AREQ4 set in the create call; the deadline comes from the session's request, capped by =limits.max_deadline=.
+    - [ ] The ledger: each created resource id is appended and synced before the creating call returns control; teardown reads it; a documented file format and location.
+    - [ ] Launch parameters from the contract: =InstanceInitiatedShutdownBehavior=terminate=, a shutdown at the deadline from user-data on the plain-AMI and the image paths, volumes =DeleteOnTermination=, the region and instance-type allowlists, and the per-run security group admitting the configured ingress only.
+    - [ ] Teardown verification: after terminating and deleting, a describe by run tag for every resource kind returns nothing; a failure retries with backoff and then reports, naming what remains; the session's end status carries the result.
+    - [ ] The earlier open items of =Cloud-VM-Adapters.md= (subnet, security group, key pair, IAM profile and disk settable) are completed where the contract needs them.
+
+*** Verification
+    - test_name: aws_adapter_tags_every_created_resource_at_creation
+      description: A launch and teardown against a recording EC2 endpoint; every create call carries the required tags in its TagSpecifications, with the deadline inside the limit, and no CreateTags follows.
+      status: pending
+      vacuity_guard: The endpoint's own count of create calls equals the number the test asserts on.
+      negative_control: A request for a deadline over the cap is refused before any call.
+      falsifying_mutation: Tagging a key pair after creation (as the old code could) turns the "no CreateTags" assertion red.
+    - test_name: aws_teardown_proves_nothing_remains_and_reports_what_does
+      description: With the endpoint made to keep one volume after termination, teardown retries, then fails with the volume's id; with it behaving, teardown succeeds only after the final describe shows nothing for the run tag.
+      status: pending
+      vacuity_guard: The describe the test checks is the one filtered by the run tag.
+      negative_control: A run with a different run tag is not touched by this run's teardown.
+      falsifying_mutation: Skipping the final describe lets the leaking case pass and turns the test red.
+    - test_name: aws_instance_dead_man_terminates_at_the_deadline
+      description: On a local VM standing in for the plain base instance, the user-data's shutdown schedule powers the machine off at the deadline with no client present, and the launch parameters carry the terminate-on-shutdown behaviour.
+      status: pending
+      vacuity_guard: The VM is shown running just before the deadline.
+      negative_control: A launch without a deadline is refused.
+      falsifying_mutation: Removing the schedule from user-data leaves the VM running past the deadline and turns the test red.
+
+** AWP3: The doctor, the audit and the reap commands
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AWP2
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Serves AWC-AREQ5 (audit), AWC-AREQ6 and AWC-AREQ7.
+
+*** Deliverables
+    - [ ] =ah cloud aws doctor= with a read-only check per requirement of the contract (credential source, role capabilities through the IAM policy simulator, boundary, tag enforcement, deadline and reaper presence and schedule, budget and action, quotas and limits, allowed regions and types, network), a pass, fail or not-applicable verdict each, the computed bound, JSON and text output, and the optional =--canary= (smallest instance, five-minute deadline, abandoned run, confirms the reaper removes it).
+    - [ ] The launch gate: a real launch is refused when the last passing doctor result is older than =doctor.max_age= or an earlier check failed; an explicit named override exists for one launch.
+    - [ ] =ah cloud aws audit= and =ah cloud aws reap [--run <id>|--all-expired]= (JSON mode), reading the ledger and the account.
+    - [ ] A user guide in =ah-lib= for adopting teams: how to read the contract, choose parameters, run the doctor.
+
+*** Verification
+    - test_name: aws_doctor_fails_a_deliberately_wrong_account
+      description: Against a recording account state (a fixture set), the doctor passes a conforming account and fails each of a list of wrong ones (a provisioner able to touch IAM, a missing deadline tag condition, no reaper, no budget action, an extra region, an unbounded instance type), naming the requirement each time; the simulator-based checks run through the real policy simulator against the reference policies.
+      status: pending
+      vacuity_guard: Each wrong account differs from the conforming one in exactly one asserted way.
+      negative_control: The conforming account passes with the computed bound printed.
+      falsifying_mutation: Skipping the simulator step lets the IAM-touching account pass and turns that case red.
+    - test_name: aws_launch_gate_refuses_a_stale_or_failed_doctor_result
+      description: A launch with no result, a stale result and a failed result is refused before any EC2 call; with a fresh passing result it proceeds; the named override proceeds once and is recorded.
+      status: pending
+      vacuity_guard: The refused cases are shown to make no EC2 call, the proceeding case to make one.
+      negative_control: The override does not persist to the next launch.
+      falsifying_mutation: Ignoring the result age turns the stale case red.
+    - test_name: aws_audit_and_reap_find_and_remove_expired_resources
+      description: Against the recording endpoint with one expired and one live run, audit lists both and marks the expired, =reap --all-expired= deletes only the expired run's resources including volume, interface, snapshot and image, and a resource without =ah:managed= is never touched.
+      status: pending
+      vacuity_guard: The endpoint's state shows the expired resources present before and absent after.
+      negative_control: The untagged resource survives.
+      falsifying_mutation: Matching on the run tag only (not =ah:managed=) deletes the untagged resource and turns the control red.
+
+** AWP4: The reference Terraform module
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Serves AWC-AREQ3, AWC-AREQ5 (L3 to L5), AWC-AREQ8 and AWC-AREQ9. Independent of AWP1 to AWP3 except that the doctor's checks (AWP3) are the module's acceptance test; the module is written against the spec.
+
+*** Deliverables
+    - [ ] A Terraform module in the Agent Harbor repository (=contrib/terraform/aws-session-provisioning/=) with variables mirroring the contract's parameters: the provisioner role and its policy, the permission boundary, the AssumeRole-only IAM user (no access key resource, AWC-AREQ9), the optional Roles Anywhere trust anchor and profile, the guest instance profile (optional), the reaper (function, schedule, role, alarms), the budget with alert and the deny-attach action, the network (default VPC, given, or managed), and outputs safe to print.
+    - [ ] The reaper's code with unit tests for its decisions (expired, within grace, wrong tag, other region, every resource kind including interfaces, addresses, snapshots, images, security groups and key pairs; ordering of deletes).
+    - [ ] Module documentation: how to apply it with Terraform, how another team adapts it or writes its own, mapping each contract requirement to the module part that meets it.
+    - [ ] The minting recipe for the long-lived credential outside Terraform (a script or =just= recipe that creates the access key or certificate and calls =ah credentials push=; the secret never touches a file or the state).
+
+*** Verification
+    - test_name: aws_module_policies_pass_the_policy_simulator_checks
+      description: The module's rendered policies are evaluated with the IAM policy simulator (or an equivalent local evaluator accepted by the milestone's review) for a list of allowed and denied actions per role (create with and without the run tag, terminate a resource with and without =ah:managed=, any IAM action, a disallowed region and instance type, a longer deadline than the cap).
+      status: pending
+      vacuity_guard: The list contains actions that must be allowed and the test asserts each is.
+      negative_control: A policy with the tag condition removed makes the denied-without-tag case fail.
+      falsifying_mutation: Removing the boundary from the module turns the IAM-action case red.
+    - test_name: aws_reaper_deletes_exactly_the_expired_managed_resources
+      description: The reaper's code against a local fake of the EC2 API (a local endpoint such as LocalStack where it supports the calls, a recording one where it does not): expired and managed resources of every kind are deleted in a valid order, unexpired, within-grace and unmanaged ones are not.
+      status: pending
+      vacuity_guard: The fake's initial state is asserted to hold one resource of every kind in every class.
+      negative_control: A second run deletes nothing more.
+      falsifying_mutation: Ignoring the grace period deletes a within-grace resource and turns that case red.
+    - test_name: aws_module_validates_and_plans_clean
+      description: =terraform validate= and a plan against a fake provider configuration succeed for the default variables and for each network mode and credential source; no output or attribute holds a secret (checked by a scan of the plan JSON for the key and certificate fields).
+      status: pending
+      vacuity_guard: A planted fake secret in an input variable is found by the scan.
+      negative_control: A configuration with an invalid budget cap fails validation.
+      falsifying_mutation: Adding an access key resource turns the secret scan red.
+
+** AWP5: Our organization applies the module (the =agent-harbor-dev= account)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AWP4
+   :complexity: medium
+   :external_prereqs: the operator's IAM Identity Center login to the management account for the account creation and every apply; operator approval of each apply
+   :END:
+
+   Serves AWC-AREQ8. Written by a driver in the infra repository (=metacraft-labs/infra=, =live= mainline), up to plans; every step that changes the real AWS organization is the manager's, with the operator's approval.
+
+*** Deliverables
+    - [ ] =metacraft-org.json= and =bootstrap/aws/agent-harbor-dev/= (config for the new member account, in the pattern of =metacraft-prod=), the account creation through =aws-create-account= (made parametric over the account name and email), the module call with Metacraft's parameters (region us-east-1, default VPC, the allowlists, cap and budget alert emails), the state backend for the account.
+    - [ ] Just recipes (=aws-credits-status=, the minting recipe) and the runbook step list, in the pattern of =docs/runbooks/Add-New-Environment.runbook.md=.
+    - [ ] The recorded plan output for the manager's review.
+    - [ ] *Manager-owned, with the operator's approval at each:* create the account, apply the module, mint the vault credential, run the doctor.
+
+*** Verification
+    - test_name: infra_plan_for_agent_harbor_dev_is_clean_and_reviewed
+      description: =aws-bootstrap-plan= for the new config produces a plan that creates only the module's resources in the new account (asserted by a scan of the plan JSON), and the existing =metacraft-prod= plan is unchanged.
+      status: pending
+      vacuity_guard: The scan counts the resources and compares with the module's documented list.
+      negative_control: The prod plan shows no diff.
+      falsifying_mutation: Pointing the config at the prod account makes the account assertion red.
+
+** AWP6: The proof run
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AWP3 AWP5 NSP10
+   :complexity: medium
+   :external_prereqs: the operator's approval of the spend (cap $10 for this run), the account from AWP5
+   :END:
+
+   Serves AWC-AREQ10 and replaces the real-account setup of NSP11 (=~/ah/nsp11-prereqs.md=). Manager-owned.
+
+*** Deliverables
+    - [ ] The doctor passes on =agent-harbor-dev=, with its canary: an abandoned run is deleted by the reaper.
+    - [ ] A deliberately killed session (the client killed with =kill -9= mid-run) leaves no resource after the deadline plus the reaper period (L2 and L3 shown independently: once with the reaper disabled, once with the guest dead-man disabled, by tags the test controls on the canary only).
+    - [ ] Then NSP11 itself (one real CLI-started session that runs an agent command, torn down, verified through the EC2 API), recorded in the infra status document.
+    - [ ] The standing budget guard exercised on a test threshold.
+
+*** Verification
+    - test_name: live_aws_proof_run_leaves_nothing
+      description: Behind =live-aws=; the sequence above, ending with =ah cloud aws audit= reporting no =ah:managed= resource in any allowed region and the cost explorer or credits status showing the spend under the cap.
+      status: pending
+      vacuity_guard: The audit run before the sequence shows the resources that the canary and the killed session created.
+      negative_control: A dry-run launch creates nothing.
+      falsifying_mutation: Disabling L1, L2 and L3 together leaks the instance, which the test shows before cleaning up by hand.

@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
     Keystroke, QuestionDriver, RecognizedKind, drive, keystrokes_to_bytes, recognize,
+    review_step_visible,
 };
 use ah_scenario_format::{AgentQuestionData, ExpectedAnswer, QuestionKind, QuestionSpec, Scenario};
 use vt100::Parser;
@@ -621,7 +622,8 @@ fn codex_single_choice() {
 /// ZCode single-select (real 0.18.0 capture, 80x24): the cursor is on `Teal`.
 /// The `Other` row is ZCode's own. Answering the last question opens
 /// `Review answers`, which a second Enter submits (measured: the tool result
-/// reaches the model only after it), so the drive ends with two Enters.
+/// reaches the model only after it). That Enter is sent by the pipe once the
+/// panel is on screen (`review_step_visible`), not as part of the drive.
 fn zcode_single_choice() {
     let parser = golden_parser("zcode_single_choice");
     let recognized =
@@ -657,10 +659,7 @@ fn zcode_single_choice() {
             optionLabels: ["Amber"]"#,
     );
     let keystrokes = drive(&recognized, &question.questions[0]);
-    assert_eq!(
-        keystrokes,
-        vec![Keystroke::Down, Keystroke::Enter, Keystroke::Enter]
-    );
+    assert_eq!(keystrokes, vec![Keystroke::Down, Keystroke::Enter]);
 
     // A question before the last one has no review step: its Enter moves on
     // to the next question, which is recognized afresh.
@@ -681,16 +680,20 @@ fn zcode_single_choice() {
         vec![Keystroke::Down, Keystroke::Enter]
     );
 
-    // The review panel and other agents' pickers are not ZCode questions.
+    // The review panel is not a question, but it is ZCode's review step; the
+    // picker is not, and no other agent has one.
     let review = golden_parser("zcode_negative_review_answers");
     assert_eq!(recognize(QuestionAgent::Zcode, review.screen()), None);
+    assert!(review_step_visible(QuestionAgent::Zcode, review.screen()));
+    assert!(!review_step_visible(QuestionAgent::Zcode, parser.screen()));
+    assert!(!review_step_visible(QuestionAgent::Claude, review.screen()));
     let claude = golden_parser("claude_single_choice");
     assert_eq!(recognize(QuestionAgent::Zcode, claude.screen()), None);
 }
 
 /// ZCode multi-select (real capture after one Space): `[x] Teal` is checked
 /// and focused. Selecting Amber as well toggles it (Down, Space), then Enter
-/// reviews and Enter submits.
+/// reviews; the pipe submits the review step.
 fn zcode_multi_choice() {
     let parser = golden_parser("zcode_multi_choice");
     let recognized =
@@ -719,12 +722,7 @@ fn zcode_multi_choice() {
     );
     assert_eq!(
         drive(&recognized, &question.questions[0]),
-        vec![
-            Keystroke::Down,
-            Keystroke::Space,
-            Keystroke::Enter,
-            Keystroke::Enter
-        ]
+        vec![Keystroke::Down, Keystroke::Space, Keystroke::Enter]
     );
 }
 

@@ -6,7 +6,7 @@
     {
       "pool": "any",
       "label": "Any",
-      "compute": 31.6,
+      "compute": 28.6,
       "inference": 24,
       "backlog": 32,
       "operator": 19,
@@ -28,7 +28,7 @@
     }
   ],
   "total": {
-    "compute": 31.6,
+    "compute": 28.6,
     "inference": 24,
     "backlog": 32,
     "operator": 19,
@@ -54,6 +54,10 @@
       "resets_at": "2026-11-25T07:00:00.000Z"
     }
   ],
+  "inference": {
+    "acquisition": "open",
+    "reason": null
+  },
   "operator": {
     "verdict": "overwhelmed",
     "basis": "measured",
@@ -62,19 +66,20 @@
     "present_latency_p50_seconds": 308,
     "target_response_seconds": 900,
     "oldest_wait_seconds": 1096,
-    "capped": false
+    "capped": false,
+    "near_limit": "normal"
   },
   "fleet": {
     "machines": {
-      "room": 2,
-      "ok": 4,
+      "room": 4,
+      "ok": 2,
       "full": 0,
       "unknown": 0,
       "offline": 0,
       "executors": [
         {
           "name": "build-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "build-02",
@@ -86,7 +91,7 @@
         },
         {
           "name": "mac-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "gpu-01",

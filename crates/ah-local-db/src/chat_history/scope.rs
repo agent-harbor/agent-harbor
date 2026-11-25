@@ -67,7 +67,7 @@ pub fn hosted_history_owner_predicate(security_schema: &str) -> String {
 /// [`HOSTED_HISTORY_OWNER_POLICY`]; unlike them they exist on PostgreSQL
 /// only (on SQLite the content store is SDS3's `history.sqlite`).
 ///
-/// `history_index_words` (migration `20261125001000_history_index_features`)
+/// `history_index_words` (migration `20261125006000_history_index_features`)
 /// is the vocabulary of a tenant's coding sessions (`vocabulary-trigrams`):
 /// its rows are the tenant's (owner `''`), as a coding session's
 /// conversation is.

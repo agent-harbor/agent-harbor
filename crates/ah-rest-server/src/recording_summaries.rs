@@ -42,10 +42,10 @@
 //! Only a single-user server lists sessions from their recordings, so only
 //! one keeps the rows ([`start`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ah_domain_types::agent::AgentChoice;
 use ah_local_db::{RecordingSummaries, RecordingSummaryRecord};
@@ -73,6 +73,35 @@ pub const FOLDS_AT_ONCE: usize = 2;
 
 /// How often the backfill compares every recording with its row.
 pub const RESCAN_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// How many sessions' usage folds the maintainer keeps in memory (HHP-M2
+/// L1): the sessions it folded lately, the active ones among them. A fold of
+/// a session whose usage fold is not in memory restores it from the row
+/// (`usage_fold` and `usage_window`), without reading the recording.
+pub const USAGE_LEDGERS_KEPT: usize = 256;
+
+/// How many of a session's most recent usage request ids its usage fold
+/// keeps ([`UsageFoldState`]): a retransmitted usage record is counted once,
+/// and a better record of its request in place of the earlier one, while
+/// that request is among them. Retransmits come near the tail (a recorder
+/// sending again after a reconnect), so the window is bounded, not the
+/// session's whole history.
+pub const USAGE_WINDOW: usize = 256;
+
+/// The pause between two background usage fills, each one recording folded
+/// from its start: the fill never takes more than one recording at a time.
+pub const USAGE_FILL_GAP: Duration = Duration::from_millis(250);
+
+/// The most sessions waiting for a usage fill; more are dropped and asked
+/// for again by the next list or append that needs them. A sidebar shows 200
+/// rows every 5 s: a page of rows without a usage fold must not queue 200
+/// whole-recording decodes each time.
+pub const USAGE_FILL_QUEUE_MAX: usize = 64;
+
+/// How long after a session's fill began it is not asked for again: a fill
+/// that failed, or a recording that has no usage fold to make, is not
+/// retried by every poll of the page that shows it.
+pub const USAGE_FILL_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// Keeps each recording's summary row as the recording is written (module
 /// docs).
@@ -113,6 +142,273 @@ pub struct RecordingSummaryMaintainer {
     settled: tokio::sync::Notify,
     /// Told when the maintainer is dropped, which ends the backfill task.
     dropped: Arc<tokio::sync::Notify>,
+    /// The usage ledgers of the sessions folded lately, each at the file
+    /// identity and offset it was folded to ([`USAGE_LEDGERS_KEPT`]): a fold
+    /// that resumes at that position folds the appended usage records into
+    /// it, so a session's list cost is kept as its recording grows (HHP-M2
+    /// L1).
+    usage_ledgers: Mutex<UsageLedgers>,
+    /// The sessions waiting for a background usage fill, the ones that
+    /// append first ([`Self::want_usage`]).
+    usage_fill: Mutex<UsageFillQueue>,
+    /// Told when a session joins [`Self::usage_fill`].
+    usage_fill_wake: Arc<tokio::sync::Notify>,
+    /// The sessions whose next fold folds their recording from its start, to
+    /// fill their usage fold.
+    usage_wanted: Mutex<HashSet<String>>,
+}
+
+/// A session's usage ledger at the position it was folded to.
+#[derive(Debug, Clone)]
+pub(crate) struct UsageLedgerAt {
+    file_identity: String,
+    offset: i64,
+    state: UsageFoldState,
+}
+
+/// A session's usage totals: what its list cost is made of
+/// (`ah_llm_cost::session_cost::CostPair`), and the gap markers counted.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct UsageTotals {
+    api_usd: f64,
+    real_usd: f64,
+    without_real: u64,
+    requests: u64,
+    gaps: u64,
+}
+
+/// `recording_summaries.usage_fold`: the totals and the recording position
+/// they were folded to.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct StoredUsageFold {
+    file_identity: String,
+    offset: i64,
+    #[serde(flatten)]
+    totals: UsageTotals,
+}
+
+/// One request of [`UsageFoldState::recent`]: its id, the quality of the
+/// record counted for it (from a proxy, not estimated), and what that record
+/// added to the totals (API-equivalent USD, real USD, no real figure).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct RecentRequest(String, bool, bool, f64, f64, bool);
+
+/// A session's usage fold (HHP-M2 L1): its totals, and its most recent
+/// request ids ([`USAGE_WINDOW`]). The same figures as the usage summary's
+/// ledger (`ah_llm_cost::live_usage::UsageLedger`), which counts each request
+/// once and a better record of it in place of the earlier one, as long as
+/// the duplicate's request is among the recent ones.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct UsageFoldState {
+    totals: UsageTotals,
+    recent: VecDeque<RecentRequest>,
+}
+
+impl UsageFoldState {
+    /// Count `event`, a usage record, with `table`'s prices. Returns whether
+    /// the recent request ids changed.
+    pub(crate) fn count(
+        &mut self,
+        event: &ah_rest_api_contract::SessionEvent,
+        table: &ah_llm_cost::PriceTable,
+    ) -> bool {
+        use ah_llm_cost::live_usage::UsageSource;
+        use ah_llm_cost::session_cost::CostChoice;
+        let ah_rest_api_contract::SessionEvent::LlmUsage(event) = event else {
+            return false;
+        };
+        let record = ah_llm_usage::usage_record(event);
+        if record.source == UsageSource::Gap {
+            self.totals.gaps += 1;
+            return false;
+        }
+        let cost = ah_llm_cost::session_cost::request_cost(&record, table);
+        let api = cost.value(CostChoice::ApiEquivalent);
+        let real = cost.value(CostChoice::Real);
+        let without_real = cost.real.is_none() && cost.api_equivalent.is_some();
+        let (proxy, exact) = (record.source.is_proxy(), !record.estimated);
+        if record.request_id.is_empty() {
+            self.add(api, real, without_real);
+            self.totals.requests += 1;
+            return false;
+        }
+        if let Some(counted) = self.recent.iter_mut().find(|counted| counted.0 == record.request_id)
+        {
+            if (proxy, exact) <= (counted.1, counted.2) {
+                return false;
+            }
+            let (old_api, old_real, old_without_real) = (counted.3, counted.4, counted.5);
+            *counted = RecentRequest(record.request_id, proxy, exact, api, real, without_real);
+            self.totals.api_usd -= old_api;
+            self.totals.real_usd -= old_real;
+            self.totals.without_real -= u64::from(old_without_real);
+            self.add(api, real, without_real);
+            return true;
+        }
+        self.add(api, real, without_real);
+        self.totals.requests += 1;
+        self.recent.push_back(RecentRequest(
+            record.request_id,
+            proxy,
+            exact,
+            api,
+            real,
+            without_real,
+        ));
+        if self.recent.len() > USAGE_WINDOW {
+            self.recent.pop_front();
+        }
+        true
+    }
+
+    fn add(&mut self, api: f64, real: f64, without_real: bool) {
+        self.totals.api_usd += api;
+        self.totals.real_usd += real;
+        self.totals.without_real += u64::from(without_real);
+    }
+
+    /// The session's list cost; `None` without a usage source (no request
+    /// and no gap marker counted, and not `announced` by a remote proxy).
+    pub(crate) fn list_cost(
+        &self,
+        announced: bool,
+    ) -> Option<ah_rest_api_contract::SessionListCost> {
+        let totals = &self.totals;
+        (announced || totals.requests > 0 || totals.gaps > 0).then(|| {
+            ah_rest_api_contract::SessionListCost {
+                api_equivalent_micro_usd: crate::usage_summary::micro_usd(totals.api_usd),
+                real_micro_usd: crate::usage_summary::micro_usd(totals.real_usd),
+                real_approximate: totals.without_real > 0,
+            }
+        })
+    }
+
+    fn stored_fold(&self, file_identity: &str, offset: i64) -> String {
+        serde_json::to_string(&StoredUsageFold {
+            file_identity: file_identity.to_string(),
+            offset,
+            totals: self.totals.clone(),
+        })
+        .unwrap_or_default()
+    }
+
+    fn window_json(&self) -> String {
+        serde_json::to_string(&self.recent).unwrap_or_default()
+    }
+
+    /// The usage fold a row stores, when it is at the row's own position
+    /// (`file_identity`, `offset`) and its window parses.
+    fn restored(
+        usage_fold: Option<&str>,
+        usage_window: Option<&str>,
+        file_identity: &str,
+        offset: i64,
+    ) -> Option<Self> {
+        let stored: StoredUsageFold = serde_json::from_str(usage_fold?).ok()?;
+        if stored.file_identity != file_identity || stored.offset != offset {
+            return None;
+        }
+        let recent = serde_json::from_str(usage_window.unwrap_or("[]")).ok()?;
+        Some(Self {
+            totals: stored.totals,
+            recent,
+        })
+    }
+}
+
+/// The usage records of `block_events` counted into `state`: the agent
+/// messages whose payload is a `llm_usage` event, picked out by their tag and
+/// the start of their payload, so no other record is decoded. Returns
+/// whether the recent request ids changed.
+fn fold_usage_records(
+    block_events: &[ah_recorder::ahr_events::AhrEvent],
+    state: &mut UsageFoldState,
+    table: &ah_llm_cost::PriceTable,
+) -> bool {
+    const USAGE_PREFIX: &[u8] = br#"{"type":"llm_usage","#;
+    let mut changed = false;
+    for ahr_event in block_events {
+        let ah_recorder::ahr_events::AhrEvent::AgentEvent {
+            event_kind_tag,
+            payload,
+            ..
+        } = ahr_event
+        else {
+            continue;
+        };
+        if *event_kind_tag != ah_recorder::format::EVENT_TAG_AGENT_MESSAGE
+            || !payload.starts_with(USAGE_PREFIX)
+        {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(payload) {
+            changed |= state.count(&event, table);
+        }
+    }
+    changed
+}
+
+/// What a fold starts a session's usage from (HHP-M2 L1).
+struct UsageInput {
+    /// The usage fold at the stored row's position: the maintainer's, or
+    /// the row's own. `None`: the row has none there.
+    ledger: Option<UsageFoldState>,
+    /// Fold the recording from its start to fill the usage fold (a
+    /// background fill, [`RecordingSummaryMaintainer::fill_usage`]).
+    from_start: bool,
+}
+
+/// [`RecordingSummaryMaintainer::usage_ledgers`]: at most
+/// [`USAGE_LEDGERS_KEPT`], the least recently used one let go first.
+#[derive(Debug, Default)]
+struct UsageLedgers {
+    by_session: HashMap<String, (UsageLedgerAt, u64)>,
+    uses: u64,
+}
+
+impl UsageLedgers {
+    fn keep(&mut self, session_id: &str, ledger: UsageLedgerAt) {
+        self.uses += 1;
+        self.by_session.insert(session_id.to_string(), (ledger, self.uses));
+        if self.by_session.len() > USAGE_LEDGERS_KEPT {
+            let oldest = self
+                .by_session
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(session_id, _)| session_id.clone());
+            if let Some(oldest) = oldest {
+                self.by_session.remove(&oldest);
+            }
+        }
+    }
+
+    /// The ledger of `session_id` if it was folded to `file_identity` at
+    /// `offset`, taken out for a fold that resumes there.
+    fn take(
+        &mut self,
+        session_id: &str,
+        file_identity: &str,
+        offset: i64,
+    ) -> Option<UsageFoldState> {
+        let (ledger, _) = self.by_session.remove(session_id)?;
+        (ledger.file_identity == file_identity && ledger.offset == offset).then_some(ledger.state)
+    }
+
+    fn snapshot(&self, session_id: &str) -> Option<UsageLedgerAt> {
+        self.by_session.get(session_id).map(|(ledger, _)| ledger.clone())
+    }
+}
+
+/// [`RecordingSummaryMaintainer::usage_fill`]: the sessions waiting, each
+/// once, and when each recent fill began ([`USAGE_FILL_RETRY_AFTER`]).
+#[derive(Debug, Default)]
+struct UsageFillQueue {
+    order: VecDeque<String>,
+    queued: HashSet<String>,
+    began: HashMap<String, Instant>,
+    /// How many fills of each session began (tests).
+    #[cfg(test)]
+    fills: HashMap<String, u32>,
 }
 
 impl Drop for RecordingSummaryMaintainer {
@@ -154,6 +450,10 @@ pub fn start(state: &AppState) -> bool {
         return false;
     }
     let dropped = Arc::clone(&maintainer.dropped);
+    tokio::spawn(RecordingSummaryMaintainer::fill_usage(
+        Arc::downgrade(&maintainer),
+        Arc::clone(&dropped),
+    ));
     let maintainer = Arc::downgrade(&maintainer);
     tokio::spawn(async move {
         loop {
@@ -199,6 +499,151 @@ impl RecordingSummaryMaintainer {
             wait_changed: Mutex::new(None),
             settled: tokio::sync::Notify::new(),
             dropped: Arc::new(tokio::sync::Notify::new()),
+            usage_ledgers: Mutex::new(UsageLedgers::default()),
+            usage_fill: Mutex::new(UsageFillQueue::default()),
+            usage_fill_wake: Arc::new(tokio::sync::Notify::new()),
+            usage_wanted: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Ask for `session_id`'s usage to be folded from its recording's start
+    /// in the background ([`Self::fill_usage`]): ahead of the others when
+    /// `urgent` (a session that appends), else after them (a listed one).
+    /// Never blocks.
+    pub(crate) fn want_usage(&self, session_id: &str, urgent: bool) {
+        let mut fill = self.usage_fill.lock().unwrap_or_else(|poison| poison.into_inner());
+        if fill.queued.contains(session_id)
+            || fill
+                .began
+                .get(session_id)
+                .is_some_and(|began| began.elapsed() < USAGE_FILL_RETRY_AFTER)
+        {
+            return;
+        }
+        if fill.queued.len() >= USAGE_FILL_QUEUE_MAX {
+            // A session that appends goes ahead of a listed one, which is
+            // dropped and asked for again by a later page.
+            if !urgent {
+                return;
+            }
+            let Some(dropped) = fill.order.pop_back() else {
+                return;
+            };
+            fill.queued.remove(&dropped);
+        }
+        fill.queued.insert(session_id.to_string());
+        if urgent {
+            fill.order.push_front(session_id.to_string());
+        } else {
+            fill.order.push_back(session_id.to_string());
+        }
+        drop(fill);
+        self.usage_fill_wake.notify_one();
+    }
+
+    /// Let go of every usage fold held in memory, as a restart does (tests).
+    #[cfg(test)]
+    pub(crate) fn forget_usage_ledgers(&self) {
+        *self.usage_ledgers.lock().unwrap_or_else(|poison| poison.into_inner()) =
+            UsageLedgers::default();
+    }
+
+    /// How many usage fills of `session_id` began (tests).
+    #[cfg(test)]
+    pub(crate) fn usage_fills_of(&self, session_id: &str) -> u32 {
+        let fill = self.usage_fill.lock().unwrap_or_else(|poison| poison.into_inner());
+        fill.fills.get(session_id).copied().unwrap_or(0)
+    }
+
+    /// The usage ledger the maintainer holds for `session_id`, if any.
+    pub(crate) fn usage_ledger(&self, session_id: &str) -> Option<UsageLedgerAt> {
+        self.usage_ledgers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .snapshot(session_id)
+    }
+
+    /// Fill the usage folds [`Self::want_usage`] asked for, one recording at
+    /// a time, until the maintainer is dropped: each is folded from its
+    /// recording's start by the session's ordinary fold (so it never races
+    /// another fold of the session), on the blocking pool like every fold,
+    /// with [`USAGE_FILL_GAP`] between two. Nothing holds a database
+    /// connection while a recording is decoded: the fold reads its row, then
+    /// decodes, then writes in one short transaction.
+    async fn fill_usage(maintainer: std::sync::Weak<Self>, dropped: Arc<tokio::sync::Notify>) {
+        loop {
+            let Some(current) = maintainer.upgrade() else {
+                return;
+            };
+            let next = {
+                let mut fill =
+                    current.usage_fill.lock().unwrap_or_else(|poison| poison.into_inner());
+                let next = fill.order.pop_front();
+                if let Some(session_id) = &next {
+                    fill.queued.remove(session_id);
+                    fill.began.insert(session_id.clone(), Instant::now());
+                    if fill.began.len() > 4 * USAGE_FILL_QUEUE_MAX {
+                        fill.began.retain(|_, began| began.elapsed() < USAGE_FILL_RETRY_AFTER);
+                    }
+                    #[cfg(test)]
+                    {
+                        *fill.fills.entry(session_id.clone()).or_default() += 1;
+                    }
+                }
+                next
+            };
+            let Some(session_id) = next else {
+                // Waits without holding the maintainer, so that dropping it
+                // ends this task.
+                let wake = Arc::clone(&current.usage_fill_wake);
+                drop(current);
+                // `dropped` holds one permit, which the backfill task may
+                // take: the periodic look at the maintainer ends this one.
+                tokio::select! {
+                    () = wake.notified() => continue,
+                    () = dropped.notified() => return,
+                    () = tokio::time::sleep(Duration::from_secs(30)) => continue,
+                }
+            };
+            current
+                .usage_wanted
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(session_id.clone());
+            let started = Instant::now();
+            current.notify(&session_id);
+            while current
+                .folding
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .contains_key(&session_id)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            current
+                .usage_wanted
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&session_id);
+            let elapsed = started.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                tracing::info!(
+                    session_id = %session_id,
+                    elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    "filled a session's usage fold from its recording"
+                );
+            } else {
+                debug!(
+                    session_id = %session_id,
+                    elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    "filled a session's usage fold from its recording"
+                );
+            }
+            drop(current);
+            tokio::select! {
+                () = tokio::time::sleep(USAGE_FILL_GAP) => {}
+                () = dropped.notified() => return,
+            }
         }
     }
 
@@ -289,8 +734,35 @@ impl RecordingSummaryMaintainer {
         // Before the recording is read: a truncation after this is seen by
         // the check before the write.
         let truncations = self.truncations(session_id);
-        let folded = self.read_fold(session_id).await?;
-        self.write_fold(session_id, truncations, folded).await
+        let (folded, usage) = self.read_fold(session_id).await?;
+        let row_written = matches!(folded, Folded::Row(..));
+        let again = self.write_fold(session_id, truncations, folded).await?;
+        if again {
+            return Ok(true);
+        }
+        match usage {
+            Some(ledger) => self
+                .usage_ledgers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .keep(session_id, ledger),
+            // The recording grew and the row's usage fold stayed behind (the
+            // row had none at its position): the session appends, so its
+            // usage is filled first. Not again from the fill itself, nor
+            // without prices (the fill would make none either).
+            None if row_written
+                && !self
+                    .usage_wanted
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .contains(session_id)
+                && crate::budget::price_table().is_ok() =>
+            {
+                self.want_usage(session_id, true);
+            }
+            None => {}
+        }
+        Ok(false)
     }
 
     /// How many truncations of `session_id`'s recording the registry made so
@@ -309,8 +781,36 @@ impl RecordingSummaryMaintainer {
 
     /// What the recording of `session_id` makes of its stored row. Reads the
     /// recording without its events lock.
-    async fn read_fold(&self, session_id: &str) -> anyhow::Result<Folded> {
+    async fn read_fold(&self, session_id: &str) -> anyhow::Result<(Folded, Option<UsageLedgerAt>)> {
         let stored = RecordingSummaries::get(&self.pool, session_id).await?;
+        let mut ledger = stored.as_ref().and_then(|row| {
+            self.usage_ledgers.lock().unwrap_or_else(|poison| poison.into_inner()).take(
+                session_id,
+                &row.file_identity,
+                row.folded_offset,
+            )
+        });
+        // Not in memory (a restart, or let go): the row's own usage fold, when
+        // it is at the row's position, resumes without reading the recording.
+        if ledger.is_none() {
+            if let Some(row) = stored.as_ref().filter(|row| row.usage_fold.is_some()) {
+                let window = RecordingSummaries::usage_window(&self.pool, session_id).await?;
+                ledger = UsageFoldState::restored(
+                    row.usage_fold.as_deref(),
+                    window.as_deref(),
+                    &row.file_identity,
+                    row.folded_offset,
+                );
+            }
+        }
+        let usage = UsageInput {
+            ledger,
+            from_start: self
+                .usage_wanted
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .contains(session_id),
+        };
         // The session's wait-state row as it is before the recording is
         // read: only the events after its recording mark are kept for it, and
         // the row is written only if it is still this one (its version), so
@@ -325,7 +825,7 @@ impl RecordingSummaryMaintainer {
         let recordings_dir = self.recordings_dir.clone();
         let owned_id = session_id.to_string();
         Ok(tokio::task::spawn_blocking(move || {
-            fold_recording(&recordings_dir, &owned_id, stored, wait_base)
+            fold_recording_with_usage(&recordings_dir, &owned_id, stored, wait_base, usage)
         })
         .await?)
     }
@@ -696,23 +1196,44 @@ struct FoldState {
     failed_in_latest_execution: bool,
 }
 
-/// Fold what was appended to `session_id`'s recording since `stored`.
-/// Blocking IO.
+/// [`fold_recording_with_usage`] with no usage fold to resume (tests).
+#[cfg(all(test, unix))]
 fn fold_recording(
     recordings_dir: &Path,
     session_id: &str,
     stored: Option<RecordingSummaryRecord>,
     wait_base: WaitBase,
 ) -> Folded {
+    let usage = UsageInput {
+        ledger: None,
+        from_start: false,
+    };
+    fold_recording_with_usage(recordings_dir, session_id, stored, wait_base, usage).0
+}
+
+/// Fold what was appended to `session_id`'s recording since `stored`, and
+/// its usage records into `usage`'s fold when there is one (from the
+/// recording's start when there is none and `usage.from_start`). Returns the
+/// usage fold at the new row's position (at the stored row's when nothing
+/// changed), `None` when there is none there. Blocking IO.
+fn fold_recording_with_usage(
+    recordings_dir: &Path,
+    session_id: &str,
+    stored: Option<RecordingSummaryRecord>,
+    wait_base: WaitBase,
+    usage: UsageInput,
+) -> (Folded, Option<UsageLedgerAt>) {
     // A deleted session's recording is not a session (NI-OD6).
     if crate::session_deletion::recording_marked_deleted(recordings_dir, session_id) {
-        return Folded::Gone;
+        return (Folded::Gone, None);
     }
     let path = ahr_events::events_ahr_path(recordings_dir, session_id);
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => metadata,
-        Ok(_) => return Folded::Gone,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Folded::Gone,
+        Ok(_) => return (Folded::Gone, None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Folded::Gone, None);
+        }
         Err(error) => {
             // Not proof that the recording is gone (an unmounted volume, a
             // permission error): keep the row and let the next change or
@@ -723,22 +1244,53 @@ fn fold_recording(
                 error = %error,
                 "statting a recording to keep its summary failed"
             );
-            return Folded::Unchanged;
+            return (Folded::Unchanged, None);
         }
     };
     let modified_ms = modified_ms(&metadata);
+    // The usage fold the row holds, kept as it is when this fold has none to
+    // advance: the list shows it as the last one known.
+    let stored_usage_fold = stored.as_ref().and_then(|row| row.usage_fold.clone());
     let stored = stored.filter(|row| row.fold_version == FOLD_VERSION);
+    let table = crate::budget::price_table().ok();
+    let UsageInput {
+        ledger: resumed_usage,
+        from_start: usage_from_start,
+    } = usage;
+    // A fill folds the recording from its start, unless the usage fold is
+    // already at the row's position.
+    let fill = usage_from_start && resumed_usage.is_none() && table.is_some();
     if let Some(row) = &stored {
         let unchanged = ahr_events::file_identity_key(&path)
             .is_ok_and(|identity| identity == row.file_identity)
             && i64::try_from(metadata.len()).is_ok_and(|len| len == row.recording_len)
             && modified_ms == row.recording_modified_ms;
-        if unchanged {
-            return Folded::Unchanged;
+        if unchanged && !fill {
+            let kept = resumed_usage.map(|state| UsageLedgerAt {
+                file_identity: row.file_identity.clone(),
+                offset: row.folded_offset,
+                state,
+            });
+            return (Folded::Unchanged, kept);
         }
     }
-    let resumed = stored.as_ref().and_then(|row| Some((position_of(row)?, fold_of(row)?)));
+    let resumed = if fill {
+        None
+    } else {
+        stored.as_ref().and_then(|row| Some((position_of(row)?, fold_of(row)?)))
+    };
     let from_start = resumed.is_none();
+    // The usage fold advances with the summary's: from nothing when the
+    // recording is folded from its start, else from the one at the row's
+    // position. Without prices there is none.
+    let mut usage_state = match &table {
+        None => None,
+        Some(_) if from_start => Some(UsageFoldState::default()),
+        Some(_) => resumed_usage,
+    };
+    // The window is written when it changed, and always by a fold from the
+    // start (the stored one is another fold's).
+    let mut window_changed = from_start;
     let (mut tail, mut fold) = match resumed {
         Some((position, fold)) => (SessionEventsTail::resume(path.clone(), &position), fold),
         None => (SessionEventsTail::new(path.clone()), Fold::default()),
@@ -758,6 +1310,12 @@ fn fold_recording(
     let read = tail.read_new_blocks(|block| match block {
         TailBlock::Restart => {
             fold = Fold::default();
+            // The whole file is read again from its start, so its usage is
+            // folded from nothing.
+            if table.is_some() {
+                usage_state = Some(UsageFoldState::default());
+                window_changed = true;
+            }
             wait.events.clear();
             wait.untrusted = false;
             if placed {
@@ -770,6 +1328,9 @@ fn fold_recording(
         }
         TailBlock::Block(block_events) => {
             placed = true;
+            if let (Some(state), Some(table)) = (usage_state.as_mut(), table) {
+                window_changed |= fold_usage_records(&block_events, state, table);
+            }
             let first_ordinal = u64::try_from(fold.agent_events).unwrap_or(u64::MAX) + 1;
             fold.agent_events += ahr_events::visit_block_summary_and_wait_events(
                 &path,
@@ -804,7 +1365,7 @@ fn fold_recording(
                 error = %error,
                 "reading a recording to keep its summary failed"
             );
-            return Folded::Unchanged;
+            return (Folded::Unchanged, None);
         }
     }
     if tail.is_stalled() {
@@ -815,12 +1376,29 @@ fn fold_recording(
         );
     }
     match tail.position() {
-        Some(position) => Folded::Row(
-            Box::new(row_of(session_id, &fold, &position, modified_ms)),
-            wait,
-        ),
+        Some(position) => {
+            let mut row = row_of(session_id, &fold, &position, modified_ms);
+            let kept = match usage_state {
+                Some(state) => {
+                    row.usage_fold = Some(state.stored_fold(&row.file_identity, row.folded_offset));
+                    if window_changed {
+                        row.usage_window = Some(state.window_json());
+                    }
+                    Some(UsageLedgerAt {
+                        file_identity: row.file_identity.clone(),
+                        offset: row.folded_offset,
+                        state,
+                    })
+                }
+                None => {
+                    row.usage_fold = stored_usage_fold;
+                    None
+                }
+            };
+            (Folded::Row(Box::new(row), wait), kept)
+        }
         // Gone during the read.
-        None => Folded::Gone,
+        None => (Folded::Gone, None),
     }
 }
 
@@ -922,6 +1500,10 @@ fn row_of(
         // A fold state always serializes; an empty one would only make the
         // next fold start again from the recording's start.
         fold_state: serde_json::to_string(&state).unwrap_or_default(),
+        // Set by the fold that keeps the session's usage
+        // ([`fold_recording_with_usage`]).
+        usage_fold: None,
+        usage_window: None,
     }
 }
 
@@ -1117,6 +1699,86 @@ pub(crate) async fn forget(state: &AppState, session_id: &str) {
     maintainer.notify(session_id);
 }
 
+/// The list cost of each of `session_ids` from its row's usage fold (HHP-M2
+/// L1), in one read for the whole page: `None` for a session whose usage
+/// has no source (no chip), and no entry for one whose row has no usage fold
+/// yet (no chip either). A usage fold missing or behind its row's position
+/// is asked for in the background ([`RecordingSummaryMaintainer::want_usage`]);
+/// one behind is still shown, as the last one known. No recording is read.
+///
+/// `None` when this server keeps no recording summaries: the caller computes
+/// the costs itself.
+pub(crate) async fn list_costs(
+    state: &AppState,
+    session_ids: &[String],
+) -> Option<HashMap<String, Option<ah_rest_api_contract::SessionListCost>>> {
+    let maintainer = Arc::clone(state.ahr_event_writers.as_ref()?.recording_summaries()?);
+    let folds = match RecordingSummaries::usage_folds(state.db.pool(), session_ids).await {
+        Ok(folds) => folds,
+        Err(error) => {
+            warn!("reading the listed sessions' usage folds failed: {error:#}");
+            return Some(HashMap::new());
+        }
+    };
+    let mut costs = HashMap::with_capacity(folds.len());
+    for row in folds {
+        let stored = row
+            .usage_fold
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<StoredUsageFold>(json).ok());
+        let current = stored.as_ref().is_some_and(|stored| {
+            stored.file_identity == row.file_identity && stored.offset == row.folded_offset
+        });
+        if !current {
+            maintainer.want_usage(&row.session_id, false);
+        }
+        if let Some(stored) = stored {
+            let state = UsageFoldState {
+                totals: stored.totals,
+                recent: VecDeque::new(),
+            };
+            costs.insert(row.session_id, state.list_cost(false));
+        }
+    }
+    Some(costs)
+}
+
+/// `session_id`'s usage fold, for a reader that counts more records into it
+/// (a remote proxy's backlog of the session): the maintainer's, else the
+/// row's, else an empty one. Reads no recording.
+pub(crate) async fn usage_fold_of(state: &AppState, session_id: &str) -> UsageFoldState {
+    let maintainer = state
+        .ahr_event_writers
+        .as_ref()
+        .and_then(|registry| registry.recording_summaries());
+    if let Some(ledger) = maintainer.and_then(|maintainer| maintainer.usage_ledger(session_id)) {
+        return ledger.state;
+    }
+    let pool = state.db.pool();
+    let Ok(Some(row)) = RecordingSummaries::get(pool, session_id).await else {
+        return UsageFoldState::default();
+    };
+    if row.usage_fold.is_none() {
+        return UsageFoldState::default();
+    }
+    let window = RecordingSummaries::usage_window(pool, session_id).await.ok().flatten();
+    UsageFoldState::restored(
+        row.usage_fold.as_deref(),
+        window.as_deref(),
+        &row.file_identity,
+        row.folded_offset,
+    )
+    .or_else(|| {
+        // Behind the row: its totals still count, without its window.
+        let stored: StoredUsageFold = serde_json::from_str(row.usage_fold.as_deref()?).ok()?;
+        Some(UsageFoldState {
+            totals: stored.totals,
+            recent: VecDeque::new(),
+        })
+    })
+    .unwrap_or_default()
+}
+
 /// The summaries the session list shows of the recordings of `session_ids`
 /// that have a listable row, read from their rows alone.
 pub(crate) async fn listed_summaries(
@@ -1284,6 +1946,201 @@ mod tests {
         );
         assert!(registry.set_recording_summaries(Arc::clone(&maintainer)));
         (db, maintainer, registry)
+    }
+
+    /// A usage record of `request_id`, from `source` (`local-proxy`,
+    /// `transcript`), costing `input` input tokens (HHP-M2 L1).
+    fn usage(
+        request_id: &str,
+        source: &str,
+        input: u64,
+        completed_at_ms: u64,
+    ) -> ah_rest_api_contract::SessionEvent {
+        ah_rest_api_contract::SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+            request_id: request_id.as_bytes().to_vec(),
+            role: b"main".to_vec(),
+            model: b"claude-opus-5-5".to_vec(),
+            source: source.as_bytes().to_vec(),
+            usage: Some(Arc::new(ah_rest_api_contract::TokenUsage {
+                input_tokens: Some(input),
+                output_tokens: Some(10),
+                ..Default::default()
+            })),
+            completed_at_ms,
+            ..Default::default()
+        })
+    }
+
+    /// The list cost the usage summary makes of `events`: the figure a list
+    /// showed before HHP-M2 L1, from the session's whole history.
+    fn summary_list_cost(
+        events: &[ah_rest_api_contract::SessionEvent],
+    ) -> Option<ah_rest_api_contract::SessionListCost> {
+        let table = crate::budget::price_table().expect("prices");
+        let mut state = crate::usage_summary::UsageSummaryState::new();
+        for event in events {
+            state.fold(event);
+        }
+        crate::usage_summary::list_cost(&state.summary("sess", 0, table))
+    }
+
+    /// The list cost `session_id`'s row holds; `None` without a usage fold.
+    /// Asserts it is at the row's position.
+    async fn stored_list_cost(
+        db: &ah_local_db::Database,
+        session_id: &str,
+    ) -> Option<Option<ah_rest_api_contract::SessionListCost>> {
+        let row = RecordingSummaries::get(db.pool(), session_id)
+            .await
+            .expect("read")
+            .expect("row");
+        let stored: StoredUsageFold =
+            serde_json::from_str(row.usage_fold.as_deref()?).expect("json");
+        assert_eq!(
+            (stored.file_identity.as_str(), stored.offset),
+            (row.file_identity.as_str(), row.folded_offset),
+            "the usage fold is at the row's position"
+        );
+        let state = UsageFoldState {
+            totals: stored.totals,
+            recent: VecDeque::new(),
+        };
+        Some(state.list_cost(false))
+    }
+
+    /// The usage fold counts a request once, and a better record of it (from
+    /// a proxy, over a transcript's) in place of the earlier one: the usage
+    /// summary's figures. A request without an id is always counted.
+    #[test]
+    fn the_usage_fold_counts_each_request_once_as_the_summary_does() {
+        let table = crate::budget::price_table().expect("prices");
+        let events = [
+            usage("req_a", "transcript", 1_000, 1),
+            usage("req_b", "local-proxy", 2_000, 2),
+            usage("req_a", "local-proxy", 1_500, 3),
+            usage("req_a", "transcript", 9_000, 4),
+            usage("req_b", "local-proxy", 2_000, 5),
+            usage("", "transcript", 500, 6),
+        ];
+        let mut state = UsageFoldState::default();
+        for event in &events {
+            state.count(event, table);
+        }
+        assert_eq!(
+            state.totals.requests, 3,
+            "req_a, req_b and the one without an id"
+        );
+        assert_eq!(state.list_cost(false), summary_list_cost(&events));
+        assert!(state.list_cost(false).is_some_and(|cost| cost.api_equivalent_micro_usd > 0));
+        assert_eq!(
+            UsageFoldState::default().list_cost(false),
+            None,
+            "no source, no chip"
+        );
+        // The window is bounded.
+        for index in 0..(USAGE_WINDOW + 10) {
+            state.count(&usage(&format!("req_{index}"), "local-proxy", 10, 7), table);
+        }
+        assert_eq!(state.recent.len(), USAGE_WINDOW);
+    }
+
+    /// Fill requests are deduplicated and bounded: each session waits once,
+    /// at most [`USAGE_FILL_QUEUE_MAX`] wait (a listed one is dropped past
+    /// that, a session that appends goes first and pushes the last listed one
+    /// out), and a session whose fill began recently is not asked for again.
+    #[tokio::test]
+    async fn usage_fill_requests_are_deduplicated_and_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_db, maintainer, _registry) = maintained(tmp.path()).await;
+        for _ in 0..3 {
+            for index in 0..200 {
+                maintainer.want_usage(&format!("listed-{index}"), false);
+            }
+        }
+        maintainer.want_usage("appending", true);
+        let fill = maintainer.usage_fill.lock().unwrap();
+        assert_eq!(fill.order.len(), USAGE_FILL_QUEUE_MAX);
+        assert_eq!(fill.queued.len(), USAGE_FILL_QUEUE_MAX);
+        assert_eq!(fill.order.front().map(String::as_str), Some("appending"));
+        assert_eq!(
+            fill.order.iter().filter(|id| id.as_str() == "listed-0").count(),
+            1,
+            "each session waits once"
+        );
+        assert!(!fill.queued.contains(&format!("listed-{}", USAGE_FILL_QUEUE_MAX - 1)));
+        drop(fill);
+
+        maintainer
+            .usage_fill
+            .lock()
+            .unwrap()
+            .began
+            .insert("recent".to_string(), Instant::now());
+        maintainer.want_usage("recent", true);
+        assert!(
+            !maintainer.usage_fill.lock().unwrap().queued.contains("recent"),
+            "a fill that began recently is not asked for again"
+        );
+    }
+
+    /// The maintainer keeps a session's usage fold as its recording grows, in
+    /// the row (HHP-M2 L1), with the usage summary's figures. After a restart
+    /// (a maintainer with nothing in memory), the next fold resumes the usage
+    /// fold from the row: a retransmitted request is still counted once, and
+    /// no fill from the recording's start is asked for.
+    #[tokio::test]
+    async fn the_usage_fold_follows_appends_and_resumes_after_a_restart_from_the_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        let first = [
+            usage("req_a", "local-proxy", 1_000, 1),
+            usage("req_b", "transcript", 2_000, 2),
+        ];
+        for (index, event) in (0_u32..).zip(&first) {
+            registry.write_event("sess", event, index).expect("write event");
+        }
+        registry.flush_session("sess");
+        maintainer.settle().await;
+        assert!(summary_list_cost(&first).is_some());
+        assert_eq!(
+            stored_list_cost(&db, "sess").await,
+            Some(summary_list_cost(&first))
+        );
+
+        drop(registry);
+        drop(maintainer);
+        let maintainer = Arc::new(RecordingSummaryMaintainer::new(
+            db.pool().clone(),
+            tmp.path().to_path_buf(),
+            tokio::runtime::Handle::current(),
+        ));
+        let registry = ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        assert!(registry.set_recording_summaries(Arc::clone(&maintainer)));
+        let later = [
+            // A retransmit of req_b, then a better record of it, then a new request.
+            usage("req_b", "transcript", 2_000, 2),
+            usage("req_b", "local-proxy", 2_500, 3),
+            usage("req_c", "local-proxy", 4_000, 4),
+        ];
+        for (index, event) in (2_u32..).zip(&later) {
+            registry.write_event("sess", event, index).expect("write event");
+        }
+        registry.flush_session("sess");
+        maintainer.settle().await;
+        let all = first.iter().chain(&later).cloned().collect::<Vec<_>>();
+        assert_eq!(
+            stored_list_cost(&db, "sess").await,
+            Some(summary_list_cost(&all))
+        );
+        let fill = maintainer.usage_fill.lock().unwrap();
+        assert!(
+            fill.order.is_empty(),
+            "resumed from the row, not filled from the start: {:?}",
+            fill.order
+        );
     }
 
     fn record(registry: &ahr_events::AhrEventWriterRegistry, session_id: &str, count: u32) {
@@ -1560,7 +2417,7 @@ mod tests {
 
         // A fold reads the recording of two events ...
         let truncations = maintainer.truncations("sess");
-        let overtaken = maintainer.read_fold("sess").await.expect("read");
+        let overtaken = maintainer.read_fold("sess").await.expect("read").0;
         // ... and the session is re-imported with one: truncated, its row
         // removed (in the import's transaction), the new recording written
         // and folded.
@@ -1694,7 +2551,7 @@ mod tests {
         maintainer.settle().await;
         record(&registry, "sess", 1);
         let truncations = maintainer.truncations("sess");
-        let folded = maintainer.read_fold("sess").await.expect("read");
+        let folded = maintainer.read_fold("sess").await.expect("read").0;
 
         registry.truncate_session("other").expect("truncate");
         let again = maintainer.write_fold("sess", truncations, folded).await.expect("write");
@@ -1720,7 +2577,7 @@ mod tests {
         // fold of the old recording has a row to write.
         RecordingSummaries::delete(db.pool(), "sess").await.expect("delete");
         let truncations = maintainer.truncations("sess");
-        let folded = maintainer.read_fold("sess").await.expect("read");
+        let folded = maintainer.read_fold("sess").await.expect("read").0;
         let counting = Arc::clone(&maintainer);
         *maintainer.after_row_write.lock().unwrap() =
             Some(Box::new(move || counting.truncated("sess")));

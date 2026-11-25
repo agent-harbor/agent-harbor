@@ -192,11 +192,11 @@
       "name": "spare-pool",
       "limit_provider": "anthropic",
       "plan_tier": "max",
-      "signed_in": "yes",
+      "signed_in": "no",
       "availability": {
-        "state": "now",
+        "state": "unknown",
         "available_at_ms": null,
-        "reason": null,
+        "reason": "signed_out",
         "stale": false
       },
       "windows": [

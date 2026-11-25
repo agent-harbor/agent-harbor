@@ -25,7 +25,7 @@
 //!   [`super::identifiers`]) or, with `vocabulary-trigrams`, any word of the
 //!   tenant's vocabulary (`history_index_words`) that holds it; the shared
 //!   ranker then verifies every match (migration
-//!   `20261125001000_history_index_features`);
+//!   `20261125006000_history_index_features`);
 //! - an entry records the features it was indexed with
 //!   (`index_features`): one indexed with other features than the index's
 //!   is in the backlog, so changing the setting rebuilds the entries through

@@ -484,7 +484,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   sequence.
 /// * `history_index_words`: the vocabulary of a tenant's coding sessions on
 ///   PostgreSQL (`vocabulary-trigrams`; migration
-///   `20261125001000_history_index_features`). The session index adds a
+///   `20261125006000_history_index_features`). The session index adds a
 ///   coding session's words when it writes its entry and reads them to
 ///   expand and suggest query words, in the owning org's signed tenant
 ///   transaction; it never updates a row, and a tenant data move removes
