@@ -167,7 +167,10 @@ type SimArgs = { scenario: SimScenario; speed: 1 | 10 };
 export const SidebarSimulated: StoryObj<SimArgs> = {
   args: { scenario: 'busy', speed: 1 },
   argTypes: {
-    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away', 'limit'] },
+    scenario: {
+      control: 'select',
+      options: ['calm', 'busy', 'overloaded', 'away', 'remedies-left', 'limit', 'capped'],
+    },
     speed: { control: 'inline-radio', options: [1, 10] },
   },
   render: args => simSidebar(args.scenario, args.speed),
@@ -441,19 +444,41 @@ export const DialogFromCpu: Story = {
 export const DialogSimulated: StoryObj<SimArgs> = {
   args: { scenario: 'busy', speed: 10 },
   argTypes: {
-    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away', 'limit'] },
+    scenario: {
+      control: 'select',
+      options: ['calm', 'busy', 'overloaded', 'away', 'remedies-left', 'limit', 'capped'],
+    },
     speed: { control: 'inline-radio', options: [1, 10] },
   },
   render: args => simSidebar(args.scenario, Number(args.speed), 288, { focus: 'cpu' }),
 };
 
 /**
- * Near the practical limit: your answers are the bottleneck, but the manager
- * already resolves most blocked sessions and you have put in long hours, so
- * the dialog reassures instead of asking you to answer faster.
+ * Near the practical limit: your answers are the bottleneck, the manager
+ * already resolves most blocked sessions, you have put in long hours, and
+ * nothing reasonable is left (the manager runs away-hours work, the
+ * interview is taken), so the dialog reassures: "Nothing to do: this is a
+ * healthy load."
  */
 export const DialogNearLimit: Story = {
   render: () => simSidebar('limit', 10, 288, {}),
+};
+
+/**
+ * Remedies left: the same load and autonomy, but the away hours go unused
+ * and the interview is open, so the bottleneck stands and they follow
+ * "What's left before the practical limit", the away-hours remedy first.
+ */
+export const DialogRemediesLeft: Story = {
+  render: () => simSidebar('remedies-left', 10, 288, {}),
+};
+
+/**
+ * Inference capped by the workspace's policy: the bottleneck is "inference,
+ * at the workspace's limit" and no subscription is offered.
+ */
+export const DialogAcquisitionCapped: Story = {
+  render: () => simSidebar('capped', 10, 288, {}),
 };
 
 /** The tree of details: Commits open, a repository open below it (`agent-harbor://fleet/commits/repo:agent-harbor`). */

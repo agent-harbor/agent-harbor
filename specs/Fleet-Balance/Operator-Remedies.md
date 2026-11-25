@@ -31,6 +31,35 @@ sessions:
 - the answers are **codified** as policies in the manager's behavior files,
   the repository specs, or the [workspace knowledge base](#the-workspace-knowledge-base).
 
+_Amended 2026-11-25 (☐ proposed,
+[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
+The operator: "The ultimate bottleneck is decision making. When the operator
+is present, their time is used to steer sessions that need steering. More
+detailed specs reduce the need for steering. well defined issues with clear
+verification criteria can often be fixed without steering." These remedies
+are where the suite's chain ends
+([Fleet-Balance.md → Objective and the end state](Fleet-Balance.md#objective-and-the-end-state)):
+inference, compute and backlog can be bought or built, decisions cannot, so
+once the operator binds the only growth left is in how much steering each
+session needs, the attention `a` of
+[Balance-Model.md → Operator supply](Balance-Model.md#operator-supply-o).
+Four levers lower it, and the remedies here and in
+[Backlog-Remedies.md](Backlog-Remedies.md) pull them:
+
+- **Detailed specs**: a session that implements a spec which already
+  answers its questions asks fewer. The interview's first-principles
+  questions and codification into repository specs serve this.
+- **Well-defined issues with clear verification criteria**: an issue that
+  states how its fix is verified can often be fixed without steering. Hunted
+  issues become ready only with a failing test
+  ([FBAL-AREQ10](Fleet-Balance.md#fbal-areq10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it)),
+  and triage states the criteria when an issue lacks them
+  ([Backlog-Remedies.md → Intake](Backlog-Remedies.md#5-intake)).
+- **Codified policies**: dreaming finds the decisions the operator keeps
+  making, and the interview turns them into policies.
+- **The manager's autonomy**: delegation and autonomy changes let the
+  manager answer what the policies cover.
+
 Like the backlog remedies, every remedy here is free in money. Dreaming costs
 quota and compute, which an operator deficit leaves unused; the interview
 costs a bounded slice of the operator's time, offered with the time it is
@@ -83,11 +112,20 @@ its own):
 | `operator.autonomy`          | Make Agent Harbor more autonomous by letting the manager approve dependency bumps you always approve |
 | `operator.away_work`         | Use the hours you're away by asking the manager to plan for them: 41 session-hours unused last week  |
 
-When the fleet runs [near the practical limit](Remedies.md#near-the-practical-limit)
-(the operator binds, the manager already resolves most blocked sessions and
-the operator already puts in a full load), these remedies are optional ("If
-you have time") and `backlog.unblock` is not offered: the presentations
-reassure instead of asking for more of the operator.
+When the operator binds, the manager already resolves most blocked
+sessions and the operator already puts in a full load, `backlog.unblock` is
+not offered, and these remedies are what is left before the practical
+limit. _Amended 2026-11-25 (☐ proposed,
+[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
+they are no longer optional ("If you have time"): the fleet is
+[near the practical limit](Remedies.md#near-the-practical-limit), and the
+presentations reassure, only once none of them is left unaddressed (done,
+verified, unverified, or under a standing "Don't suggest this again" rule).
+Until then they are listed under "What's left before the practical limit",
+the first one highlighted.
+
+The away-hours remedy, for accounts and machines that idle while the
+operator is away, is specified in [Away-Hours.md](Away-Hours.md).
 
 Under an operator deficit, [`backlog.unblock`](Backlog-Remedies.md#1-unblock)
 (which asks for the operator's attention) is ranked after these: the

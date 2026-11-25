@@ -17,6 +17,7 @@ import { createWorkspaceSidebarVM } from '../../sidebar/workspace-sidebar-vm';
 import { FleetDialog } from '../FleetDialog';
 import { FleetPulseStrip } from '../FleetPulseStrip';
 import { createFleetPulseVM, type FleetPulseVM } from '../fleet-pulse-vm';
+import { createSimFleetPulseServices, type SimScenario } from '../../../stand-ins/fleet-sim';
 import {
   createStandInFleetPulseServices,
   type StandInScenario,
@@ -412,6 +413,63 @@ describe('the bottleneck', () => {
         'The current bottleneck is ready work: nothing can run.',
       ),
     );
+  });
+});
+
+describe('the end state', () => {
+  function mountSim(scenario: SimScenario) {
+    render(() => {
+      const vm = createFleetPulseVM(createSimFleetPulseServices({ scenario, seed: 11 }));
+      vm.open();
+      return <FleetDialog vm={vm} />;
+    });
+  }
+
+  it('lists what is left before the practical limit, the away hours first, asking for no answers', async () => {
+    mountSim('remedies-left');
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-balance').getAttribute('data-state')).toBe('remedies-left'),
+    );
+    expect(screen.getByTestId('fleet-headline').textContent).toMatch(
+      /^The current bottleneck is your answers: /,
+    );
+    expect(screen.getByTestId('fleet-remedies-left').textContent).toBe(
+      "What's left before the practical limit",
+    );
+    const rows = screen.getAllByTestId('fleet-remedy');
+    expect(rows[0]!.textContent).toMatch(/^Use the hours you're away by asking the manager/);
+    expect(rows[0]!.className).toContain('bg-brand-primary/15');
+    expect(rows.some(r => /by answering/.test(r.textContent ?? ''))).toBe(false);
+  });
+
+  it('reassures near the practical limit, with nothing to do', async () => {
+    mountSim('limit');
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-balance').getAttribute('data-state')).toBe(
+        'near-practical-limit',
+      ),
+    );
+    expect(screen.getByTestId('fleet-headline').textContent).toMatch(
+      /^The fleet is running close to what's practically possible: /,
+    );
+    expect(screen.getByTestId('fleet-headline-bottleneck').textContent).toMatch(
+      /That is expected at this level of autonomy\.$/,
+    );
+    expect(screen.getByTestId('fleet-remedies-none').textContent).toBe(
+      'Nothing to do: this is a healthy load.',
+    );
+    expect(screen.queryAllByTestId('fleet-remedy')).toHaveLength(0);
+  });
+
+  it("names a capped inference as the workspace's limit and offers no subscription", async () => {
+    mountSim('capped');
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-headline').textContent).toMatch(
+        /^The current bottleneck is inference, at the workspace's limit/,
+      ),
+    );
+    const rows = screen.getAllByTestId('fleet-remedy').map(r => r.textContent ?? '');
+    expect(rows.some(r => /upgrading|subscription/.test(r))).toBe(false);
   });
 });
 

@@ -39,14 +39,12 @@ import type {
 } from '../components/fleet-pulse/fleet-pulse-services';
 import {
   simAccounts,
-  simBalance,
   simHistory,
-  simRemedies,
   simSample,
   syntheticActivity,
   syntheticCpu,
 } from './fleet-sim-balance';
-import { attentionSteps, awayInputs, policiesCodified, responseSteps } from './fleet-sim-operator';
+import { attentionSteps, policiesCodified, responseSteps, simOffer } from './fleet-sim-operator';
 import {
   gitActivity,
   modelUsage,
@@ -62,14 +60,31 @@ const COMMITS_PER_DAY: Record<SimScenario, number> = {
   overloaded: 22,
   away: 8,
   limit: 16,
+  'remedies-left': 16,
+  capped: 18,
 };
 
 /**
- * `limit`: near the practical limit (Remedies.md): the operator is the
- * bottleneck though the manager already resolves most blocked sessions and
- * the operator has put in long hours.
+ * The scenarios (Remedies.md § Near the practical limit, Inference-Remedies.md
+ * § Acquisition open or capped):
+ * - `remedies-left`: the operator is the bottleneck though the manager
+ *   already resolves most blocked sessions and the operator has put in long
+ *   hours, but reasonable remedies remain: the away hours go unused, the
+ *   interview and the delegation are open.
+ * - `limit`: the same fleet at its end state: the manager runs away-hours
+ *   work, the interview is taken and the delegation on, so nothing
+ *   reasonable is left (near the practical limit).
+ * - `capped`: the busy fleet, whose inference binds while the workspace's
+ *   policy caps acquisition: no subscription is offered.
  */
-export type SimScenario = 'calm' | 'busy' | 'overloaded' | 'away' | 'limit';
+export type SimScenario =
+  | 'calm'
+  | 'busy'
+  | 'overloaded'
+  | 'away'
+  | 'limit'
+  | 'remedies-left'
+  | 'capped';
 
 interface Params {
   arrivalsPerMin: number;
@@ -161,6 +176,32 @@ const PARAMS: Record<SimScenario, Params> = {
     away: false,
     readyBase: 14,
     accounts: 6,
+  },
+  'remedies-left': {
+    arrivalsPerMin: 1.1,
+    cap: 20,
+    workMinutes: 6,
+    finishMinutes: 25,
+    answerMedianMin: 12,
+    answerSigma: 0.7,
+    sessionCost: 0.12,
+    machines: MACHINES,
+    away: false,
+    readyBase: 14,
+    accounts: 6,
+  },
+  capped: {
+    arrivalsPerMin: 1.2,
+    cap: 22,
+    workMinutes: 6,
+    finishMinutes: 25,
+    answerMedianMin: 1.5,
+    answerSigma: 0.8,
+    sessionCost: 0.13,
+    machines: MACHINES,
+    away: false,
+    readyBase: 12,
+    accounts: 2,
   },
 };
 
@@ -540,11 +581,8 @@ export function createSimFleetPulseServices(
         past.push(syntheticActivity(scenario, t));
       return ready([...past, ...recorded.filter(s => s.t >= from && s.t <= to)]);
     },
-    balance: () => (today ? gap('balance') : ready(simBalance(sim.state()))),
-    remedies: () =>
-      today
-        ? gap('remedies')
-        : ready(simRemedies(simBalance(sim.state()), sim.state(), awayInputs(sim, scenario))),
+    balance: () => (today ? gap('balance') : ready(simOffer(sim, scenario).snapshot)),
+    remedies: () => (today ? gap('remedies') : ready(simOffer(sim, scenario).remedies)),
     balanceHistory: range =>
       today
         ? gap('balance-history')

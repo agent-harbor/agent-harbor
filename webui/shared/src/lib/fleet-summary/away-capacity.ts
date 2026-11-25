@@ -11,13 +11,16 @@
  * session held: `R` counts working and waiting sessions), `U_I = max(0, I −
  * W)` (quota no working session burned: `W` counts working sessions only),
  * `U = min(U_C, U_I)`, each times the sample's step, summed in
- * session-hours. The hub's `I_away` reserves the quota the operator's own
- * hours will need; a balance sample carries `I`, which stands in for it here.
+ * session-hours. While the workspace's acquisition of inference is open
+ * (Inference-Remedies.md § Acquisition open or capped), nothing is reserved
+ * and `I_away = I` (Away-Hours.md, amended 2026-11-25): a balance sample's
+ * `I` is exact. While capped, the hub's `I_away` reserves the quota the
+ * operator's own hours will need; `I` stands in for it here.
  *
  * Pure.
  */
 
-import type { BalanceSample, OperatorAttention } from './model.js';
+import type { BalanceSample, InferenceAcquisition, OperatorAttention } from './model.js';
 
 /** `fleet.balance.away.min-unused`: session-hours per 7 days, scaled to the span. */
 export const AWAY_MIN_UNUSED_PER_WEEK = 10;
@@ -45,6 +48,27 @@ export interface AwayEvidence {
   capacity: Triple;
   unused: Triple;
   share: Triple;
+  /** Whether more inference can be bought; while capped, with the reason. */
+  inference_acquisition: InferenceAcquisition;
+  /**
+   * The session-hours the operator's present hours would lack over the
+   * coming week if the away work used `unused.inference` (Away-Hours.md,
+   * amended 2026-11-25); `null` without a weekly quota to compare with.
+   * Above zero while acquisition is open, the request to the manager asks it
+   * to weigh recommending another subscription.
+   */
+  inference_shortfall: number | null;
+}
+
+/** What `awayCapacityUnused` needs beyond the samples. */
+export interface AwayOptions {
+  /** Defaults to open (a server before 2026-11-25 does not report it). */
+  acquisition?: InferenceAcquisition | undefined;
+  /**
+   * The quota the weekly windows allow, in session-hours per 7 days; the
+   * shortfall is the present hours' work plus the away work beyond it.
+   */
+  weeklyQuota?: number;
 }
 
 export function awayCapacityUnused(
@@ -52,14 +76,22 @@ export function awayCapacityUnused(
   away: ReadonlySet<number>,
   stepSeconds: number,
   presentHours: number,
+  options: AwayOptions = {},
 ): AwayEvidence {
   const hour = 3_600_000;
   const h = stepSeconds / 3600;
   const capacity: Triple = { compute: 0, inference: 0, combined: 0 };
   const unused: Triple = { compute: 0, inference: 0, combined: 0 };
   let awayH = 0;
+  let spanH = 0;
+  // The work of the present hours, in session-hours of quota burned.
+  let presentWork = 0;
   for (const s of samples) {
-    if (!away.has(Math.floor(s.t / hour) * hour)) continue;
+    spanH += h;
+    if (!away.has(Math.floor(s.t / hour) * hour)) {
+      presentWork += Math.max(0, s.running - s.waiting_on_operator) * h;
+      continue;
+    }
     awayH += h;
     const r = s.running;
     const w = Math.max(0, s.running - s.waiting_on_operator);
@@ -73,7 +105,12 @@ export function awayCapacityUnused(
     unused.combined += Math.min(uc, ui) * h;
   }
   const share = (k: keyof Triple) => (capacity[k] > 0 ? unused[k] / capacity[k] : 0);
+  const quota =
+    options.weeklyQuota !== undefined && spanH > 0 ? (options.weeklyQuota * spanH) / 168 : null;
   return {
+    inference_acquisition: options.acquisition ?? { acquisition: 'open', reason: null },
+    inference_shortfall:
+      quota === null ? null : Math.max(0, presentWork + unused.inference - quota),
     away_hours: awayH,
     present_hours: presentHours,
     capacity,

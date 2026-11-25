@@ -94,6 +94,8 @@ const TYPICAL: Record<SimScenario, Supplies> = {
   overloaded: { compute: 15, inference: 34, backlog: 40, operator: 34 },
   away: { compute: 27, inference: 30, backlog: 22, operator: 3 },
   limit: { compute: 30, inference: 36, backlog: 30, operator: 14 },
+  'remedies-left': { compute: 30, inference: 36, backlog: 30, operator: 14 },
+  capped: { compute: 27, inference: 12, backlog: 26, operator: 30 },
 };
 
 function drift(t: number, seed: number): number {
@@ -110,14 +112,22 @@ export function syntheticSample(scenario: SimScenario, t: number): BalanceSample
   const base = TYPICAL[scenario];
   const hour = new Date(t).getUTCHours();
   const night = hour < 7 || hour >= 22;
+  // At its end state (`limit`) the manager runs away-hours work: the nights
+  // need no operator, so the fleet runs and seldom waits on them.
+  const awayWork = night && scenario === 'limit';
+  const compute = round1(base.compute * (1 + 0.12 * drift(t, 1)));
+  const inference = Math.max(0, Math.round(base.inference * (1 + 0.22 * drift(t, 2))));
   const sup: Supplies = {
-    compute: round1(base.compute * (1 + 0.12 * drift(t, 1))),
-    inference: Math.max(0, Math.round(base.inference * (1 + 0.22 * drift(t, 2)))),
+    compute,
+    inference,
     backlog: Math.max(0, Math.round(base.backlog * (1 + 0.25 * drift(t, 3)))),
-    operator: round1(night ? 3 : base.operator * (1 + 0.2 * drift(t, 4))),
+    operator: round1(
+      awayWork ? Math.min(compute, inference) : night ? 3 : base.operator * (1 + 0.2 * drift(t, 4)),
+    ),
   };
   const st = stateOf(sup);
   const running = Math.max(0, Math.round(st.throughput * (0.85 + 0.1 * drift(t, 5))));
+  const waitShare = awayWork ? 0.04 : night ? 0.4 : 0.12;
   return {
     t,
     ...sup,
@@ -125,7 +135,7 @@ export function syntheticSample(scenario: SimScenario, t: number): BalanceSample
     state: st.state,
     running,
     ready: Math.max(0, Math.round(sup.backlog - running)),
-    waiting_on_operator: night ? Math.round(running * 0.4) : Math.round(running * 0.12),
+    waiting_on_operator: Math.round(running * waitShare),
   };
 }
 
@@ -246,6 +256,11 @@ export function simBalance(s: SimState): BalanceSnapshot {
       unknown: { executors: 0, accounts: 0 },
     },
     perishable: perishable(s, sup, st.throughput),
+    // The capped fleet's workspace buys no more subscriptions (its policy).
+    inference:
+      s.scenario === 'capped'
+        ? { acquisition: 'capped', reason: 'policy' }
+        : { acquisition: 'open', reason: null },
     operator: {
       verdict: s.away ? 'away' : st.state.includes('operator') ? 'overwhelmed' : 'ok',
       basis: 'measured',
@@ -315,6 +330,12 @@ export function simRemedies(
   const out: RemedySummary[] = [];
   // The away-hours remedy (Away-Hours.md): offered while the evidence
   // away-capacity-unused holds; accepting it opens a Manager conversation.
+  // At the end state (`limit`) the steering-reduction remedies are
+  // addressed: the interview taken, routine prompts delegated.
+  const addressed = s.scenario === 'limit';
+  // While the workspace caps acquisition only the free inference remedies
+  // are offered (Inference-Remedies.md § Acquisition open or capped).
+  const capped = b.inference?.acquisition === 'capped';
   const awayRemedy: RemedySummary | null = away
     ? {
         id: 'rem_away',
@@ -349,24 +370,26 @@ export function simRemedies(
             true,
           ),
         );
-      out.push(
-        r(
-          'rem_delegate',
-          'operator',
-          'operator.delegate',
-          'Make Agent Harbor more autonomous by letting the manager answer routine permission prompts',
-          '/settings',
-        ),
-      );
-      out.push(
-        r(
-          'rem_interview',
-          'operator',
-          'operator.interview',
-          'Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week',
-          '/',
-        ),
-      );
+      if (!addressed)
+        out.push(
+          r(
+            'rem_delegate',
+            'operator',
+            'operator.delegate',
+            'Make Agent Harbor more autonomous by letting the manager answer routine permission prompts',
+            '/settings',
+          ),
+        );
+      if (!addressed)
+        out.push(
+          r(
+            'rem_interview',
+            'operator',
+            'operator.interview',
+            'Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week',
+            '/',
+          ),
+        );
     } else if (f === 'inference') {
       const signedOut = s.accounts.find(a => a.signedOut);
       if (signedOut)
@@ -380,15 +403,16 @@ export function simRemedies(
             true,
           ),
         );
-      out.push(
-        r(
-          'rem_upgrade',
-          'inference',
-          'inference.upgrade_plan',
-          'Get more quota by upgrading team-pool-a to the next plan',
-          '/portal/account-limits',
-        ),
-      );
+      if (!capped)
+        out.push(
+          r(
+            'rem_upgrade',
+            'inference',
+            'inference.upgrade_plan',
+            'Get more quota by upgrading team-pool-a to the next plan',
+            '/portal/account-limits',
+          ),
+        );
     } else if (f === 'compute') {
       out.push(
         r(

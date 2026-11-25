@@ -900,17 +900,31 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    A sibling session's task-details page finds the campaign's item through
    `pausedSessions`.
 
-   The card shows no dollar value derived from API prices. A USD ceiling is shown
-   as the percentage used, and a token ceiling as its token figures. The
+   **Money on the card (operator decision, 2026-11-25).** Asked which money
+   the card shows under the amended
+   [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1), the operator chose,
+   verbatim: "Subscription-equiv. $". The spend so far and the requested
+   top-up are to be shown in subscription-equivalent dollars, with the
+   labelled API-rate equivalent and the savings in the card's details.
+
+   As implemented (2026-11-25): the full card's details list the window's
+   spend as **Real cost** and **API-equivalent cost**, with the cost popup's
+   names and tooltips. The budget's spend and ceilings are API-equivalent
+   dollars (`subscription_accounting`, and `InboxBudgetApproval.spend`
+   carries no real figure), so the real cost reads "not known: the budget
+   counts its spend at API rates" and no saving is shown. The API-equivalent
+   cost is the ceiling's spent amount against the ceiling for a USD ceiling
+   (`$5.02 of the $5.00 ceiling`), and otherwise the priced turns' cost when
+   the item carries the spend, with the unpriced turns counted. The
+   subscription-equivalent spend, the top-up in subscription-equivalent
+   dollars and the saving wait for the server to price the window's turns
+   at plan cost ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost))
+   and to convert a top-up into the ceiling's unit. The headline stays a
+   share of the ceiling, and a token ceiling shows its token figures. The
    breakdown is in tokens, and the top sessions and models are shares of the
    window in the tripped unit. The cache line is time left ("Cache warm for
-   3m 40s"), with no "$ saved". The card contents listed above quote a spent
-   amount and a saving in dollars. Since the operator amended
-   [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1) on 2026-11-25, a spent
-   amount may be shown as subscription-equivalent dollars, or as an API-rate
-   equivalent labelled as one, and a saving against API rates is a legitimate
-   figure. Which of them the card adds is the operator's decision; until then
-   dollars appear only as the top-up the operator authorizes. A USD ceiling offers **Approve +$10 &
+   3m 40s"). The top-ups the operator authorizes are budget amounts in the
+   ceiling's unit. A USD ceiling offers **Approve +$10 &
    Resume** and **Approve +$50 & Resume**. A dollar top-up cannot raise a
    token ceiling, so a token ceiling offers its suggested top-up instead
    (for example **Approve +600k tokens & Resume**). A subscription-window
@@ -926,9 +940,10 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    next approver (a solo workspace) shows the
    `ah session resume <id> --approve-budget <delta>` command for the
    operator's terminal. A refusal that names a next approver names its role
-   and people. A `spend_top_up_invalid` refusal of a USD top-up is explained
-   without the server's `detail`, which quotes the window's spend in dollars;
-   a token ceiling's detail is in tokens and is shown. `spend_pause_already_approved` and `not_paused_by_budget`
+   and people. A `spend_top_up_invalid` refusal shows the server's `detail`:
+   for a USD top-up it quotes the window's spend at API rates, so it is shown
+   labelled ("API-equivalent dollars: $10.04 spent leaves …"); a token
+   ceiling's detail is in tokens. `spend_pause_already_approved` and `not_paused_by_budget`
    re-read the inbox.
 
    **M5 status (round D).** An approval from the card carries per-level

@@ -25,6 +25,21 @@ pure function of the verdicts and measurements
 signals of [Operator-Capacity.md](Operator-Capacity.md), plus the measured
 footprints. It holds no state except the [balance history](#balance-history).
 
+_Amended 2026-11-25 (☐ proposed,
+[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
+the four are not symmetric. The operator: "The ultimate objective of agent
+harbor is to develop projects as fast as possible. The ultimate bottleneck
+is decision making." `I`, `C` and `B` can be grown, by buying subscriptions
+(within the workspace's policy), adding compute and adding ready work; `O`
+grows only as the attention per session `a` falls
+([§ Operator supply](#operator-supply-o)). So the balance the suite aims at
+is not four equal supplies but a fleet where `O` binds and the reasonable
+remedies are exhausted
+([Fleet-Balance.md → Objective and the end state](Fleet-Balance.md#objective-and-the-end-state)).
+A binding `I`, `C` or `B` is a step on the way, and the snapshot says
+whether inference can still be bought (`inference.acquisition`,
+[Inference-Remedies.md → Acquisition open or capped](Inference-Remedies.md#acquisition-open-or-capped)).
+
 ## Capacity pools
 
 Work is not fungible across executors. A milestone that `:requires:` macOS can
@@ -174,7 +189,11 @@ O     = min(O_fit, demand × target_response / present_latency_p50)   when it is
   summed over `fleet.balance.footprint-window` and divided by the session-hours
   run in it. Items answered by the fleet manager or automatically cost the
   operator nothing and are not in `a`, so raising the manager's autonomy
-  lowers `a` and grows `O`. Without attention signals, `a` is the operator
+  lowers `a` and grows `O`. _Amended 2026-11-25:_ `a` is the steering a
+  session needs, and detailed specs, well-defined issues with clear
+  verification criteria and codified policies lower it as well
+  ([Operator-Remedies.md → Summary](Operator-Remedies.md#summary)); it is
+  the one lever on `O` the suite pulls. Without attention signals, `a` is the operator
   items per session-hour times the median handling time of their channels.
   Before `fleet.balance.operator.min-observed-hours` of present time, the
   prior `attention-per-session-hour` (default 3 minutes) applies.

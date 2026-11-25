@@ -1321,13 +1321,20 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
 /** The verdict and what would help: "The current bottleneck is …", then the remedies as outcomes. */
 function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
-  const near = () => vm.practicalLimit().state === 'near-practical-limit';
-  // Near the practical limit no remedy asks the operator to answer faster:
-  // `backlog.unblock` is dropped and the rest are optional (Remedies.md).
+  // Three states (Remedies.md § Near the practical limit): at `normal` the
+  // offered remedies; at `remedies-left` those still between the fleet and
+  // the limit, the away-hours one first and no `backlog.unblock` (the
+  // operator already gives a full load); at `near-practical-limit` none.
+  const state = () => vm.practicalLimit().state;
+  const near = () => state() === 'near-practical-limit';
   const items = () => {
     const r = vm.remedies();
-    if (r.state !== 'ready') return [];
-    return (near() ? r.value.filter(x => x.action !== 'backlog.unblock') : r.value).slice(0, 3);
+    if (r.state !== 'ready' || near()) return [];
+    if (state() !== 'remedies-left') return r.value.slice(0, 3);
+    // A `release.*` remedy (waste) still follows those left.
+    const left = vm.practicalLimit().left;
+    const release = r.value.filter(x => x.kind === 'release');
+    return [...left, ...release].slice(0, 3);
   };
   const reassurance = () => {
     const l = vm.practicalLimit();
@@ -1376,15 +1383,17 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
       <div data-testid="fleet-remedies">
         <Switch>
           <Match when={vm.remedies().state === 'ready' && items().length === 0}>
-            <p class="text-xs text-secondary">
+            <p class="text-xs text-secondary" data-testid="fleet-remedies-none">
               {near()
                 ? 'Nothing to do: this is a healthy load.'
                 : 'Nothing to improve: no remedy is offered.'}
             </p>
           </Match>
           <Match when={vm.remedies().state === 'ready'}>
-            <Show when={near()}>
-              <p class="mb-1 text-[11px] text-secondary">If you have time</p>
+            <Show when={state() === 'remedies-left'}>
+              <p class="mb-1 text-[11px] text-secondary" data-testid="fleet-remedies-left">
+                What's left before the practical limit
+              </p>
             </Show>
             <ul class="space-y-1">
               <For each={items()}>
@@ -1393,7 +1402,7 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
                     <button
                       type="button"
                       class={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active disabled:cursor-default ${
-                        i() === 0 && (!near() || r.action === 'operator.away_work')
+                        i() === 0
                           ? 'bg-brand-primary/15 font-medium text-heading hover:bg-brand-primary/25'
                           : 'text-primary hover:bg-surface-hover'
                       }`}

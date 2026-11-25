@@ -14,6 +14,10 @@ any particular mechanism. If a custom arrangement uses the hours well, it
 counts, and the remedy stops being offered. If what you built runs but leaves
 the capacity idle, the remedy comes back.
 
+How this fits the fleet's wider objective, and when buying more inference is
+the better answer than rationing it:
+[Fleet-Economics-For-Managers.md](Fleet-Economics-For-Managers.md).
+
 ## Read the evidence first
 
 ```sh
@@ -34,9 +38,14 @@ Note which capacity was unused, when, and in which pool:
 - **Quota reset unused** (`perishable_session_hours`): this quota is lost
   whatever you do, so it is the cheapest to spend.
 
-`I_away`, the inference the evidence counts, already reserves what the
-operator's own hours used before. Spending more than it shows takes quota the
-operator will want the next day.
+While the workspace's policy caps buying more subscriptions, `I_away`, the
+inference the evidence counts, reserves what the operator's own hours used
+before, and spending more than it shows takes quota the operator will want
+the next day. While acquisition is open (`inference_acquisition` in the
+evidence), nothing is reserved: Agent Harbor's objective is speed, and quota
+can be bought. If the away work would leave the operator short
+(`inference_shortfall`), recommend another subscription to the operator
+beside any rationing you propose, and let them choose.
 
 ## Before building: ask
 
@@ -183,7 +192,8 @@ base. Weigh, for example:
 - **Which machines.** Servers that run all night against a laptop that
   sleeps; pools that idle against pools that are full.
 - **Which accounts.** Windows that reset overnight are free to spend; weekly
-  windows need the reserve.
+  windows need the reserve while acquisition is capped, and otherwise a
+  look at whether another subscription is the better answer.
 - **Which projects.** Where ready issues wait, where hunting has paid off,
   where the test suites are long enough to deserve the night.
 - **The operator's history.** What they approved, rejected or reverted from

@@ -80,6 +80,30 @@ describe('away-capacity-unused', () => {
     expect(away.unused).toEqual({ compute: 7, inference: 17, combined: 7 });
     expect(away.capacity).toEqual({ compute: 12, inference: 20, combined: 12 });
     expect(away.share.compute).toBeCloseTo(7 / 12);
+    // Acquisition open by default; no weekly quota, no shortfall to tell.
+    expect(away.inference_acquisition).toEqual({ acquisition: 'open', reason: null });
+    expect(away.inference_shortfall).toBeNull();
+  });
+
+  it('tells the shortfall the away work would leave in the present hours, and the cap', () => {
+    // One present hour (10 working) and one away hour (17 quota unused), over 2 h.
+    const samples = [
+      sample(DAY0 + 12 * HOUR, 12, 20, 10, 0),
+      sample(DAY0 + 2 * HOUR, 12, 20, 5, 2),
+    ];
+    const capped = { acquisition: 'capped', reason: 'policy' } as const;
+    // A weekly quota of 168 × 20 session-hours is 40 over the 2 h: 10 + 17 fits.
+    const fits = awayCapacityUnused(samples, awayHours(week), 3600, 105, {
+      weeklyQuota: 168 * 20,
+      acquisition: capped,
+    });
+    expect(fits.inference_shortfall).toBe(0);
+    expect(fits.inference_acquisition).toEqual(capped);
+    // At 168 × 10 (20 over the 2 h), 27 leaves 7 short.
+    const short = awayCapacityUnused(samples, awayHours(week), 3600, 105, {
+      weeklyQuota: 168 * 10,
+    });
+    expect(short.inference_shortfall).toBe(7);
   });
 
   it('holds with presence known and compute or inference mostly unused, and words the remedy', () => {

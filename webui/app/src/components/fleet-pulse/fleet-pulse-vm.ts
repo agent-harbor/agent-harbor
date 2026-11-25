@@ -82,6 +82,7 @@ import {
 
 import {
   practicalLimit,
+  remediesLeft,
   sumAttention,
   sumResponses,
   type PracticalLimit,
@@ -222,9 +223,12 @@ export interface FleetPulseVM {
   /** Policies codified since midnight and over the span (G9). */
   policies: Accessor<{ today: Feed<PoliciesCodified>; span: Feed<PoliciesCodified> }>;
   /**
-   * Whether the fleet runs near the practical limit: the operator binds,
-   * most blocked sessions are resolved without them, and they already put in
-   * a full load (Remedies.md § Near the practical limit).
+   * How far the fleet is from its end state (Remedies.md § Near the
+   * practical limit): `near-practical-limit` when the operator binds, most
+   * blocked sessions are resolved without them, they already put in a full
+   * load and no reasonable remedy is left; `remedies-left` when only the
+   * last fails, with the remedies left; else `normal`. The snapshot's
+   * `operator.near_limit` wins when served.
    */
   practicalLimit: Accessor<PracticalLimit>;
   /** Local midnight today (the "today" of the operator's numbers). */
@@ -507,9 +511,13 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     const b = balance();
     return b.state === 'ready' ? poolAny(b.value) : undefined;
   });
+  const inferenceCapped = () => {
+    const b = balance();
+    return b.state === 'ready' && b.value.inference?.acquisition === 'capped';
+  };
   const headline = createMemo(() => {
     const p = pool();
-    return p ? bottleneckSentence(p) : null;
+    return p ? bottleneckSentence(p, { inferenceCapped: inferenceCapped() }) : null;
   });
   const balanceWord = createMemo(() => {
     const p = pool();
@@ -653,13 +661,23 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     const responses =
       r.state === 'ready' ? sumResponses(r.value, to - span, to) : { answers: 0, forYou: 0 };
     const active = a.state === 'ready' ? sumAttention(a.value, to - span, to).activeSeconds : 0;
-    return practicalLimit({
+    const offered = remedies();
+    const computed = practicalLimit({
       operatorBinds: !!p && binds(p.state, 'operator'),
       answers: responses.answers,
       forYou: responses.forYou,
       activeSeconds: active,
       spanMs: span,
+      remedies: offered.state === 'ready' ? offered.value : null,
     });
+    // The server's state wins once the snapshot carries it (Remedies.md §
+    // Near the practical limit); the remedies left are still the offered ones.
+    const b = balance();
+    const served = b.state === 'ready' ? b.value.operator?.near_limit : undefined;
+    if (!served || served === computed.state) return computed;
+    const left =
+      served === 'remedies-left' && offered.state === 'ready' ? remediesLeft(offered.value) : [];
+    return { ...computed, state: served, left };
   });
 
   const indicatorSpan = createMemo(() => {

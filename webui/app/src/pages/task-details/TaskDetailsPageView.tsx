@@ -39,7 +39,11 @@ import { StartingPointCard } from '@agent-harbor/webui-shared/components/task-de
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
-import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+import {
+  API_EQUIVALENT_LABEL,
+  API_EQUIVALENT_TOOLTIP,
+  withoutByModel,
+} from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import { useInbox } from '../../contexts/InboxContext';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
@@ -895,8 +899,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     <Show when={modelSwitch.spend()}>
       {rows => (
         <section aria-label="Spend per model" data-testid="spend-by-model">
-          <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-            By model, with the sub-agents
+          {/* The per-model dollars are API-rate equivalents (WUI-AREQ1): labelled as the
+              cost popup labels its API-equivalent sections. */}
+          <h3
+            class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted"
+            title={API_EQUIVALENT_TOOLTIP}
+          >
+            By model, with the sub-agents ({API_EQUIVALENT_LABEL})
           </h3>
           <For each={rows()}>
             {row => (

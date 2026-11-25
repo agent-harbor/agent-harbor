@@ -27,6 +27,23 @@ export function formatMicroUsd(microUsd: number): string {
   return `$${dollars}.${(cents % 100).toString().padStart(2, '0')}`;
 }
 
+/**
+ * What the real figure is (WUI-AREQ1): subscription-equivalent dollars, the
+ * name's tooltip wherever a real figure is shown.
+ */
+export const REAL_COST_TOOLTIP =
+  "Subscription-equivalent: a subscription request costs its share of the plan's price for the quota it used; an API-key request costs what it was charged at API rates.";
+
+/**
+ * What an API-equivalent figure is (WUI-AREQ1): the tooltip of every figure,
+ * row or heading labelled `API-equivalent`.
+ */
+export const API_EQUIVALENT_TOOLTIP =
+  "API-rate equivalent: what the same tokens would cost at the provider's API list prices. Not what a subscription pays.";
+
+/** The label a section or figure in the API-equivalent figure carries. */
+export const API_EQUIVALENT_LABEL = 'API-equivalent';
+
 /** The mark of a figure that is the API-equivalent although the real one was chosen. */
 export const APPROXIMATE_MARK = '~';
 

@@ -3,6 +3,8 @@ status: Draft
 last_updated: 2026-11-25
 ---
 
+<!-- cspell:ignore spendind -- the operator's verbatim quote keeps its typo -->
+
 # Away Hours
 
 > **Status:** ☐ Proposed 2026-11-25, awaiting the operator. Nothing here is
@@ -134,8 +136,11 @@ U       = min(U_C, U_I)                 sessions that could have run on both
 
 The balance's `I` spreads each window's remaining quota over the horizon. At
 night that would count tomorrow's quota as spare, and away-hours work that
-drains a weekly window leaves the operator short the next afternoon. So the
-evidence and the away condition use `I_away`, which reserves for the
+drains a weekly window leaves the operator short the next afternoon. When
+quota cannot be replaced, that only moves the spending around. So, while
+inference acquisition is **capped**
+([Inference-Remedies.md → Acquisition open or capped](Inference-Remedies.md#acquisition-open-or-capped)),
+the evidence and the away condition use `I_away`, which reserves for the
 operator's forecast present hours what those hours have used before:
 
 ```text
@@ -159,6 +164,26 @@ I_away   = Σ over accounts of I_away_a
   the perishable surplus of
   [Balance-Model.md → Perishable surplus](Balance-Model.md#perishable-surplus),
   reported as `perishable_session_hours`.
+
+_Amended 2026-11-25 (☐ proposed,
+[FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
+the operator: "You may be right that spending subscriptions during the
+offline hours of the operators may just move the spendind around, but when
+looked through the lens of the ultimate objective, the operators can just
+obtain more subscriptions (unless they have set a hard budget/limit on that
+in their workspace policy I guess)". So the reserve applies only while
+acquisition is capped. While it is **open**, `reserve_w = 0` for every
+window and `I_away = I`: quota the away hours leave unused counts in full,
+and if away work would leave the operator short the next day, the answer is
+more inference, not idle nights. The remedy then carries that alternative
+([§ The remedy](#the-remedy-operatoraway_work)): its `detail` gains
+`inference_shortfall`, the session-hours the operator's forecast present
+hours would lack in the coming week if the away work used `unused_inference`,
+and when it is above zero the request to the manager says so and asks it to
+weigh recommending more subscriptions
+([Inference-Remedies.md → Buying capacity](Inference-Remedies.md#57-buying-capacity))
+beside rationing the quota held. `away_evidence` also carries
+`inference_acquisition` (`open` or `capped`) and, while capped, the reason.
 
 ### Over the span
 
@@ -290,6 +315,11 @@ conversation store, as the remedy's principal:
   when it is active. Evidence: remedy rem_01J…, `ah fleet away --span 7d`.
   ```
 
+  While acquisition is open and `inference_shortfall` is above zero, the
+  turn adds: "Using this quota at night would leave your own hours about
+  _n_ session-hours short next week. Weigh recommending another
+  subscription against holding quota back." (_amended 2026-11-25_)
+
 - a link from the remedy to the conversation: the remedy's `evidence` gains
   the conversation id, and `href` becomes `/c/<id>`.
 
@@ -324,8 +354,11 @@ the capacity is used.
 ([Remedies.md → Ranking](Remedies.md#ranking)). It needs a few minutes of the
 operator's time in the conversation, so while the operator binds it ranks
 after the remedies that need none. `perishable_session_hours` above zero ranks
-it as perishable. Near the practical limit it is listed under "If you have
-time" like the other operator remedies.
+it as perishable. While it is open the fleet is not
+[near the practical limit](Remedies.md#near-the-practical-limit)
+(_amended 2026-11-25_): at `remedies-left` it is listed first under "What's
+left before the practical limit", because it asks for no more of the
+operator than the few minutes of the conversation.
 
 **Delivery.** A free remedy: the WebUI inbox only, unless routed elsewhere,
 and never a notification that wakes the operator while they are away.
@@ -550,7 +583,10 @@ turn it on for a user who turned it off, as with the other balance keys.
   nothing leaves it holding.
 - **Inference reserve.** A weekly window with 60 % remaining and a measured
   daytime burn that needs 50 % before its reset yields `I_away` from the 10 %
-  left; a 5-hour window resetting at 03:00 counts in full.
+  left; a 5-hour window resetting at 03:00 counts in full. Both hold only
+  with acquisition capped; with it open, the weekly window counts its full
+  60 %, and a forecast shortfall appears as `inference_shortfall` and in the
+  request to the manager.
 - **Boundaries.** Table-driven over shares and session-hours at the raise
   and clear thresholds, `unknown` samples, fewer than the minimum present
   hours, absences shorter than `min-window`, and several answering people.

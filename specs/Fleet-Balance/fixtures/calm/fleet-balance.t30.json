@@ -61,6 +61,10 @@
       "auto_stop_at": "2026-11-24T14:06:00.000Z"
     }
   ],
+  "inference": {
+    "acquisition": "open",
+    "reason": null
+  },
   "operator": {
     "verdict": "ok",
     "basis": "measured",
@@ -69,7 +73,8 @@
     "present_latency_p50_seconds": 181,
     "target_response_seconds": 900,
     "oldest_wait_seconds": 128,
-    "capped": false
+    "capped": false,
+    "near_limit": "normal"
   },
   "fleet": {
     "machines": {

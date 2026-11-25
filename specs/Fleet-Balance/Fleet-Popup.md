@@ -149,6 +149,13 @@ remedies phrased as outcomes and the four capacity rows of the amended
 layout ([Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation));
 the headline, bars and square below are superseded and kept as the approved
 record.
+_Amended 2026-11-25_ ([FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
+the section reads in three states, `normal`, `remedies-left` (the bottleneck
+sentence, then "What's left before the practical limit" without
+`backlog.unblock`, the first highlighted) and `near-practical-limit` (the
+reassurance and "Nothing to do: this is a healthy load."), and names a
+capped inference "inference, at the workspace's limit"
+([Fleet-Summary.md → Balance](Fleet-Summary.md#balance)).
 
 - **Headline.** It names the state of the pool `any` from the
   [balance model](Balance-Model.md#binding-resource-and-state): "Limited by

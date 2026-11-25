@@ -29,8 +29,8 @@ import type {
 } from '@agent-harbor/rest-client';
 
 import { createFleetSim, type FleetSim, type SimScenario } from './fleet-sim';
-import { simBalance, simHistory, simRemedies } from './fleet-sim-balance';
-import { attentionSteps, awayInputs, policiesCodified, responseSteps } from './fleet-sim-operator';
+import { simHistory } from './fleet-sim-balance';
+import { attentionSteps, policiesCodified, responseSteps, simOffer } from './fleet-sim-operator';
 import {
   gitActivity,
   modelUsage,
@@ -40,7 +40,16 @@ import {
 } from './fleet-detail-data';
 
 export const FIXTURE_SEED = 11;
-export const FIXTURE_SCENARIOS = ['calm', 'busy', 'overloaded', 'away', 'limit', 'today'] as const;
+export const FIXTURE_SCENARIOS = [
+  'calm',
+  'busy',
+  'overloaded',
+  'away',
+  'limit',
+  'remedies-left',
+  'capped',
+  'today',
+] as const;
 export type FixtureScenario = (typeof FIXTURE_SCENARIOS)[number];
 /** The snapshots' points: minutes after the warm-up. */
 export const FIXTURE_POINTS = [
@@ -167,7 +176,7 @@ function executorSummary(sim: FleetSim): ExecutorSummaryResponse {
 }
 
 /** G2: `GET /api/v1/fleet/balance` (`fleet-balance-snapshot.v1`). */
-const balance = (sim: FleetSim) => simBalance(sim.state());
+const balance = (sim: FleetSim, scenario: SimScenario) => simOffer(sim, scenario).snapshot;
 
 /** G4: `GET /api/v1/fleet/executors/cpu`. */
 function executorCpu(sim: FleetSim) {
@@ -176,7 +185,7 @@ function executorCpu(sim: FleetSim) {
 
 /** G5: `GET /api/v1/fleet/remedies?status=offered`. */
 const remedies = (sim: FleetSim, scenario: SimScenario) => ({
-  items: simRemedies(simBalance(sim.state()), sim.state(), awayInputs(sim, scenario)),
+  items: simOffer(sim, scenario).remedies,
 });
 
 /** G6: `GET /api/v1/inbox/response-times?window=24h`. */
@@ -266,6 +275,8 @@ const COMMITS: Record<SimScenario, number> = {
   overloaded: 22,
   away: 8,
   limit: 16,
+  'remedies-left': 16,
+  capped: 18,
 };
 
 /** G10: `GET /api/v1/metrics/tokens/by-model?from=&to=` over the last 7 days. */
@@ -334,7 +345,7 @@ export function fleetFixtures(): Map<string, unknown> {
       put('account-limits', accountLimits(sim));
       put('executors-summary', executorSummary(sim));
       if (today) continue;
-      put('fleet-balance', balance(sim));
+      put('fleet-balance', balance(sim, simScenario));
       put('fleet-remedies', remedies(sim, simScenario));
       put('fleet-executors-cpu', executorCpu(sim));
       put('inbox-response-times', responseTimes(sim));

@@ -20,6 +20,8 @@ const STORIES = [
   'components-fleetpulse--dialog-on-target',
   'components-fleetpulse--dialog-simulated',
   'components-fleetpulse--dialog-near-limit',
+  'components-fleetpulse--dialog-remedies-left',
+  'components-fleetpulse--dialog-acquisition-capped',
   'components-fleetpulse--dialog-simulated-today',
   'components-fleetpulse--dialog-from-cpu',
 ];
