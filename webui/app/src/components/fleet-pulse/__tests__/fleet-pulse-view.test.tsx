@@ -188,12 +188,13 @@ describe('the dialog', () => {
     );
     expect(within(dialog).getByTestId('fleet-factor-backlog').textContent).toContain('Ready work');
     expect(within(dialog).getByTestId('fleet-perishable').textContent).toContain(
-      'session-hours of team-pool-b quota reset unused in 21h',
+      'team-pool-b quota resets in 21h with 32 session-hours unused',
     );
     fireEvent.click(within(dialog).getByTestId('fleet-node-changes'));
     await within(dialog).findByTestId('fleet-changes');
     expect(within(dialog).getByTestId('fleet-dialog-header').textContent).toMatch(
-      /working on 5 machines/,
+      // One source with the CPU tile: 5 of its 6 machines are online.
+      /working on 5 of 6 machines/,
     );
   });
 
@@ -300,9 +301,10 @@ describe('the dialog', () => {
     fireEvent.click(await screen.findByTestId('fleet-node-capacity'));
     fireEvent.click(await screen.findByTestId('fleet-factor-compute'));
     await screen.findByTestId('fleet-chart-compute-supply');
-    expect(screen.getByTestId('fleet-cpu-multiples').querySelectorAll('li')).toHaveLength(5);
+    // The machines of the CPU read, every one of them (rent-01 included).
+    expect(screen.getByTestId('fleet-cpu-multiples').querySelectorAll('li')).toHaveLength(6);
     expect(screen.getByTestId('fleet-plot-compute-loss-figure').textContent).toMatch(
-      /session-hours lost$/,
+      /session-hours unused$/,
     );
     fireEvent.click(screen.getByTestId('fleet-range-7d'));
     expect(screen.getByTestId('fleet-range-7d').getAttribute('aria-checked')).toBe('true');
@@ -316,7 +318,7 @@ describe('the dialog', () => {
     fireEvent.click(strip());
     const dialog = await screen.findByTestId('fleet-dialog');
     expect(within(dialog).getByTestId('fleet-balance-unavailable').textContent).toMatch(
-      /^The current bottleneck is not measured yet\. .*GET \/api\/v1\/fleet\/balance/,
+      /^The current bottleneck is not measured yet\. The server does not measure the four capacities yet\.$/,
     );
     // The capacities show what each reports today.
     fireEvent.click(within(dialog).getByTestId('fleet-node-capacity'));
@@ -359,6 +361,23 @@ describe('the dialog', () => {
     expect(screen.queryByTestId('fleet-dialog')).toBeNull();
   });
 
+  it('leaves Escape to a modal opened on top of the dialog', async () => {
+    const { strip } = mount('onTarget');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    fireEvent.click(strip());
+    await screen.findByTestId('fleet-dialog');
+    fireEvent.click(screen.getByTestId('fleet-node-capacity'));
+    const above = document.createElement('div');
+    above.setAttribute('role', 'dialog');
+    const button = document.createElement('button');
+    above.appendChild(button);
+    document.body.appendChild(above);
+    fireEvent.keyDown(button, { key: 'Escape' });
+    // The fleet dialog's open node stays open: the key was the other modal's.
+    expect(screen.getByTestId('fleet-node-capacity').getAttribute('aria-expanded')).toBe('true');
+    above.remove();
+  });
+
   it('shows open nodes as open, and the root rows as one surface with a live summary', async () => {
     const { strip } = mount('onTarget');
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
@@ -366,7 +385,8 @@ describe('the dialog', () => {
     await screen.findByTestId('fleet-dialog');
     await waitFor(() =>
       expect(screen.getByTestId('fleet-root-summary-capacity').textContent).toMatch(
-        /^Ready work binds · /,
+        // What is going to waste, never the verdict again.
+        /^Quota resets in 21h with 32 session-hours unused$/,
       ),
     );
     expect(screen.getByTestId('fleet-root-summary-changes').textContent).not.toBe('');
@@ -469,9 +489,15 @@ describe('the bottleneck', () => {
 });
 
 describe('the end state', () => {
-  function mountSim(scenario: SimScenario) {
+  function mountSim(scenario: SimScenario, idleRented?: boolean) {
     render(() => {
-      const vm = createFleetPulseVM(createSimFleetPulseServices({ scenario, seed: 11 }));
+      const vm = createFleetPulseVM(
+        createSimFleetPulseServices({
+          scenario,
+          seed: 11,
+          ...(idleRented ? { idleRented } : {}),
+        }),
+      );
       vm.open();
       return <FleetDialog vm={vm} />;
     });
@@ -492,6 +518,12 @@ describe('the end state', () => {
     expect(rows[0]!.textContent).toMatch(/^Use the hours you're away by asking the manager/);
     expect(rows[0]!.className).toContain('bg-brand-primary/15');
     expect(rows.some(r => /by answering/.test(r.textContent ?? ''))).toBe(false);
+    // The release remedy is never what's left: it has its own "Going to waste" line.
+    const left = screen.getByTestId('fleet-remedies').querySelectorAll('[data-kind="release"]');
+    expect(left).toHaveLength(0);
+    expect(
+      screen.getByTestId('fleet-remedies-waste').querySelector('[data-kind="release"]'),
+    ).toBeTruthy();
   });
 
   it('reassures near the practical limit, with nothing to do', async () => {
@@ -511,13 +543,41 @@ describe('the end state', () => {
       'Nothing to do: this is a healthy load.',
     );
     expect(screen.queryAllByTestId('fleet-remedy')).toHaveLength(0);
+    expect(screen.getByTestId('fleet-remedies-none-check')).toBeTruthy();
+  });
+
+  it('keeps the release remedy on its own "Going to waste" line near the practical limit', async () => {
+    mountSim('limit', true);
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-balance').getAttribute('data-state')).toBe(
+        'near-practical-limit',
+      ),
+    );
+    expect(screen.getByTestId('fleet-remedies-none').textContent).toBe(
+      'Nothing to do: this is a healthy load.',
+    );
+    const waste = await screen.findByTestId('fleet-remedies-waste');
+    expect(waste.textContent).toMatch(/^Going to waste/);
+    expect(waste.textContent).toMatch(/Stop paying for idle capacity by stopping rent-01/);
+  });
+
+  it('agrees with the verdict in the root rows, without repeating it', async () => {
+    mountSim('capped');
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-root-summary-changes').textContent).toMatch(
+        /^Bottleneck: inference /,
+      ),
+    );
+    expect(screen.getByTestId('fleet-root-summary-capacity').textContent).not.toMatch(
+      /bind|bottleneck/i,
+    );
   });
 
   it("names a capped inference as the workspace's limit and offers no subscription", async () => {
     mountSim('capped');
     await waitFor(() =>
       expect(screen.getByTestId('fleet-headline').textContent).toMatch(
-        /^The current bottleneck is inference, at the workspace's limit/,
+        /^The current bottleneck is inference: .* could without it\. Inference is at the workspace's limit\.$/,
       ),
     );
     const rows = screen.getAllByTestId('fleet-remedy').map(r => r.textContent ?? '');

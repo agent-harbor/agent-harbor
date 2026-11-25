@@ -6,7 +6,7 @@
     {
       "pool": "any",
       "label": "Any",
-      "compute": 31.6,
+      "compute": 28.6,
       "inference": 6,
       "backlog": 21,
       "operator": 40,
@@ -28,7 +28,7 @@
     }
   ],
   "total": {
-    "compute": 31.6,
+    "compute": 28.6,
     "inference": 6,
     "backlog": 21,
     "operator": 40,

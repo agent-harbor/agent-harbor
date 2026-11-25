@@ -114,7 +114,12 @@ export function stepSeries(points: readonly SeriesPoint[], stepMs: number): Seri
     sum += p.v;
     n++;
   }
+  const lastT = points[points.length - 1]?.t;
   flush();
+  // The last step holds to the latest sample, so the line reaches "now".
+  const last = out[out.length - 1];
+  if (last && last.v !== null && lastT !== undefined && lastT > last.t)
+    out.push({ t: lastT, v: last.v });
   return out;
 }
 

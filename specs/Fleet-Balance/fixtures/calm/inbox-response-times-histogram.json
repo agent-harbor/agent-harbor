@@ -7,31 +7,31 @@
     },
     {
       "le": 30,
-      "count": 13
+      "count": 12
     },
     {
       "le": 60,
-      "count": 56
+      "count": 53
     },
     {
       "le": 120,
-      "count": 138
+      "count": 130
     },
     {
       "le": 300,
-      "count": 250
+      "count": 236
     },
     {
       "le": 600,
-      "count": 126
+      "count": 119
     },
     {
       "le": 900,
-      "count": 35
+      "count": 33
     },
     {
       "le": 1800,
-      "count": 21
+      "count": 19
     },
     {
       "le": 3600,

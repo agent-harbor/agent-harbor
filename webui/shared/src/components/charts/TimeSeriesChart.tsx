@@ -64,7 +64,12 @@ export interface TimeSeriesChartProps {
   /** A reference rule: dashed for a target, solid for an ideal. */
   reference?: { value: number; label: string; dashed?: boolean } | null;
   /** Shaded spans with what they mean (shown in the legend). */
-  bands?: { label: string; spans: readonly ChartBand[] } | null;
+  bands?: {
+    label: string;
+    spans: readonly ChartBand[];
+    /** The bands' tint: the waiting tone (default), or the error tone for a failure ("no usable account"). */
+    tone?: 'waiting' | 'error';
+  } | null;
   /** The value axis's top at least this (a capacity, 100 %). */
   domainFloor?: number;
   /** The plot area's height in px (default 112). */
@@ -223,7 +228,11 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
           <Show when={(props.bands?.spans.length ?? 0) > 0}>
             <span class="inline-flex items-center gap-1">
               <span
-                class="inline-block h-2 w-3 rounded-sm bg-status-waiting-bg ring-1 ring-status-waiting/40"
+                class={`inline-block h-2 w-3 rounded-sm ring-1 ${
+                  props.bands?.tone === 'error'
+                    ? 'bg-status-error-bg ring-status-error/40'
+                    : 'bg-status-waiting-bg ring-status-waiting/40'
+                }`}
                 aria-hidden="true"
               />
               {props.bands!.label}
@@ -254,7 +263,9 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                 y={PAD.top}
                 width={Math.max(1, xOf(band.to) - xOf(band.from))}
                 height={plot().height}
-                class="fill-status-waiting-bg"
+                class={
+                  props.bands?.tone === 'error' ? 'fill-status-error-bg' : 'fill-status-waiting-bg'
+                }
                 data-band=""
               />
             )}

@@ -6,13 +6,13 @@
     {
       "pool": "any",
       "label": "Any",
-      "compute": 34.2,
+      "compute": 26,
       "inference": 30,
       "backlog": 32,
       "operator": 12.6,
       "throughput": 12.6,
       "state": "operator",
-      "deficit_sessions": 17.4,
+      "deficit_sessions": 13.4,
       "waiting_on_operator": {
         "specs": 1,
         "plans": 2,
@@ -28,7 +28,7 @@
     }
   ],
   "total": {
-    "compute": 34.2,
+    "compute": 26,
     "inference": 30,
     "backlog": 32,
     "operator": 12.6,
@@ -52,6 +52,13 @@
       "window": "weekly",
       "session_hours": 59.3,
       "resets_at": "2026-11-25T07:00:00.000Z"
+    },
+    {
+      "kind": "rented_compute_idling",
+      "executor": "rent-01",
+      "ownership": "managed",
+      "idle_hours": 1.4,
+      "auto_stop_at": "2026-11-24T13:51:00.000Z"
     }
   ],
   "inference": {
@@ -71,8 +78,8 @@
   },
   "fleet": {
     "machines": {
-      "room": 0,
-      "ok": 6,
+      "room": 1,
+      "ok": 5,
       "full": 0,
       "unknown": 0,
       "offline": 0,
@@ -99,7 +106,7 @@
         },
         {
           "name": "rent-01",
-          "status": "ok"
+          "status": "room"
         }
       ]
     },
