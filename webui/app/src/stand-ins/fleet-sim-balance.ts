@@ -11,9 +11,12 @@
  * perishable surplus.
  *
  * - **Compute**: each online machine hosts `(ideal − base load) / session
- *   cost` sessions at the ideal CPU; the fleet's compute is their sum, at
- *   most 1.3 × the scenario's concurrency cap (the fleet never runs more
- *   sessions than its cap, so room beyond it is not capacity it can use).
+ *   cost` sessions at the ideal CPU; the fleet's compute is their sum, less
+ *   the CPU the sessions waiting for input hold (a sixth of a working one's
+ *   each, as fleet-sim.ts draws it), at most 1.3 × the scenario's
+ *   concurrency cap (the fleet never runs more sessions than its cap, so
+ *   room beyond it is not capacity it can use). So an overloaded fleet's
+ *   "can run" is below the sessions working, as its CPU above the ideal says.
  * - **Inference**: about six sessions per usable account (not at a limit,
  *   signed in), at most 1.5 × the cap.
  *
@@ -69,7 +72,7 @@ export function simSupplies(s: SimState): Supplies {
     if (!e.online) continue;
     compute += machineSessions(e.cores, s.sessionCost);
   }
-  compute = Math.min(compute, s.cap * COMPUTE_CAP_FACTOR);
+  compute = Math.min(Math.max(0, compute - s.waiting / 6), s.cap * COMPUTE_CAP_FACTOR);
   const usable = s.accounts.filter(a => a.limitedUntil <= s.t && !a.signedOut).length;
   const median = s.medianAnswerSeconds ?? 300;
   let operator = s.away
@@ -140,13 +143,35 @@ function drift(t: number, seed: number): number {
   );
 }
 
+/**
+ * The hour (UTC) each scenario's operator starts the day: their own
+ * schedule, so each fleet's bottleneck changes at its own time. `limit` and
+ * `remedies-left` are the same fleet and share it. Everyone stops at 22:00.
+ */
+export const DAY_START_HOUR: Record<SimScenario, number> = {
+  calm: 8,
+  busy: 7,
+  overloaded: 6,
+  away: 7,
+  limit: 8,
+  'remedies-left': 8,
+  capped: 9,
+};
+
+/** Whether the scenario's operator is away (asleep) in the hour holding `t`. */
+export function simNight(scenario: SimScenario, t: number): boolean {
+  const hour = new Date(t).getUTCHours();
+  return hour < DAY_START_HOUR[scenario] || hour >= 22;
+}
+
 /** A past sample of the scenario: its typical supplies with a daily rhythm (the operator away at night). */
 export function syntheticSample(scenario: SimScenario, t: number): BalanceSample {
   const base = typical(scenario);
-  const hour = new Date(t).getUTCHours();
-  const night = hour < 7 || hour >= 22;
+  const night = simNight(scenario, t);
   // At its end state (`limit`) the manager runs away-hours work: the nights
-  // need no operator, so the fleet runs and seldom waits on them.
+  // seldom wait on the operator, so the fleet runs nearly as far as its
+  // machines and inference allow; the operator (the manager on their
+  // behalf) is still the bottleneck, as in `remedies-left`.
   const awayWork = night && scenario === 'limit';
   const compute = round1(base.compute * (1 + 0.12 * drift(t, 1)));
   const inference = Math.max(0, Math.round(base.inference * (1 + 0.22 * drift(t, 2))));
@@ -155,7 +180,11 @@ export function syntheticSample(scenario: SimScenario, t: number): BalanceSample
     inference,
     backlog: Math.max(0, Math.round(base.backlog * (1 + 0.25 * drift(t, 3)))),
     operator: round1(
-      awayWork ? Math.min(compute, inference) : night ? 3 : base.operator * (1 + 0.2 * drift(t, 4)),
+      awayWork
+        ? 0.7 * Math.min(compute, inference)
+        : night
+          ? 3
+          : base.operator * (1 + 0.2 * drift(t, 4)),
     ),
   };
   const st = stateOf(sup);
@@ -188,7 +217,9 @@ export function syntheticActivity(scenario: SimScenario, t: number): ActivitySam
 /** A past CPU sample of the scenario: the fleet's loads follow its running sessions. */
 export function syntheticCpu(scenario: SimScenario, t: number, machines: number): CpuStat {
   const b = syntheticSample(scenario, t);
-  const busy = Math.min(1.6, 0.1 + (b.running / Math.max(1, b.compute)) * 0.7);
+  // A session waiting for input idles at a sixth of a working one's CPU (fleet-sim.ts).
+  const sessions = b.running - b.waiting_on_operator + b.waiting_on_operator / 6;
+  const busy = Math.min(1.6, 0.1 + (sessions / Math.max(1, b.compute)) * 0.7);
   const mean = Math.max(0.05, busy * (1 + 0.05 * drift(t, 7)));
   const max = Math.min(2, mean * (1.3 + 0.1 * drift(t, 8)));
   return {
@@ -217,20 +248,35 @@ export function simSample(s: SimState): BalanceSample {
   };
 }
 
+/**
+ * Each scenario's account whose weekly window resets with quota unused, and
+ * the hour (UTC, Wednesday) it resets: its own, so the fleets differ.
+ * `limit` and `remedies-left` are the same fleet and share it.
+ */
+const QUOTA_RESET: Record<SimScenario, { account: number; hour: number }> = {
+  calm: { account: 2, hour: 3 },
+  busy: { account: 1, hour: 7 },
+  overloaded: { account: 3, hour: 9 },
+  away: { account: 4, hour: 5 },
+  limit: { account: 0, hour: 8 },
+  'remedies-left': { account: 0, hour: 8 },
+  capped: { account: 1, hour: 6 },
+};
+
 /** The perishable surplus now: quota resetting unused, a rented machine idling. */
 function perishable(s: SimState, sup: Supplies, throughput: number): PerishableEntry[] {
   const out: PerishableEntry[] = [];
   const spare = sup.inference - throughput;
   if (spare >= 4) {
-    // The weekly windows reset on Wednesday 07:00 UTC.
-    const reset = Date.UTC(2026, 10, 25, 7, 0);
+    const q = QUOTA_RESET[s.scenario];
+    const reset = Date.UTC(2026, 10, 25, q.hour, 0);
     const hours = Math.max(
       1,
       (reset > s.t ? reset - s.t : reset + 7 * 86_400_000 - s.t) / 3_600_000,
     );
     out.push({
       kind: 'quota_resetting_unused',
-      account: s.accounts[1]?.name ?? 'team-pool-b',
+      account: s.accounts[q.account % s.accounts.length]?.name ?? 'team-pool-b',
       window: 'weekly',
       session_hours: round1(Math.min(spare, 12) * Math.min(hours, 24) * 0.25),
       resets_at: new Date(s.t + hours * 3_600_000).toISOString(),
@@ -451,7 +497,7 @@ export function simRemedies(
             'rem_upgrade',
             'inference',
             'inference.upgrade_plan',
-            'Get more quota by upgrading team-pool-a to the next plan',
+            `Get more quota by upgrading team-pool-a to the next plan (about ${SESSIONS_PER_ACCOUNT} more sessions)`,
             '/portal/account-limits',
           ),
         );
@@ -461,7 +507,7 @@ export function simRemedies(
           'rem_rent',
           'compute',
           'compute.rent_managed',
-          'Get more throughput by renting a managed machine (16 cores) for 4h',
+          `Get more throughput by renting a managed 16-core machine for 4h (about ${Math.round(machineSessions(16, s.sessionCost))} more sessions)`,
           '/portal/executors',
         ),
       );

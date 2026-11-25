@@ -234,26 +234,26 @@
     },
     {
       "at": "2026-11-18T07:00:00Z",
-      "count": 10,
-      "median_seconds": 390,
-      "p90_seconds": 1326,
-      "present_median_seconds": 331.5,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 10,
-        "manager": 5,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
       "at": "2026-11-18T08:00:00Z",
-      "count": 11,
-      "median_seconds": 300,
-      "p90_seconds": 1020,
-      "present_median_seconds": 255,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 11,
-        "manager": 6,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
@@ -522,26 +522,26 @@
     },
     {
       "at": "2026-11-19T07:00:00Z",
-      "count": 10,
-      "median_seconds": 390,
-      "p90_seconds": 1326,
-      "present_median_seconds": 331.5,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 10,
-        "manager": 5,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
       "at": "2026-11-19T08:00:00Z",
-      "count": 11,
-      "median_seconds": 300,
-      "p90_seconds": 1020,
-      "present_median_seconds": 255,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 11,
-        "manager": 6,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
@@ -810,26 +810,26 @@
     },
     {
       "at": "2026-11-20T07:00:00Z",
-      "count": 10,
-      "median_seconds": 390,
-      "p90_seconds": 1326,
-      "present_median_seconds": 331.5,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 10,
-        "manager": 5,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
       "at": "2026-11-20T08:00:00Z",
-      "count": 11,
-      "median_seconds": 300,
-      "p90_seconds": 1020,
-      "present_median_seconds": 255,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 11,
-        "manager": 6,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
@@ -1098,26 +1098,26 @@
     },
     {
       "at": "2026-11-21T07:00:00Z",
-      "count": 10,
-      "median_seconds": 390,
-      "p90_seconds": 1326,
-      "present_median_seconds": 331.5,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 10,
-        "manager": 5,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
       "at": "2026-11-21T08:00:00Z",
-      "count": 11,
-      "median_seconds": 300,
-      "p90_seconds": 1020,
-      "present_median_seconds": 255,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 11,
-        "manager": 6,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
@@ -1386,26 +1386,26 @@
     },
     {
       "at": "2026-11-22T07:00:00Z",
-      "count": 10,
-      "median_seconds": 390,
-      "p90_seconds": 1326,
-      "present_median_seconds": 331.5,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 10,
-        "manager": 5,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
       "at": "2026-11-22T08:00:00Z",
-      "count": 11,
-      "median_seconds": 300,
-      "p90_seconds": 1020,
-      "present_median_seconds": 255,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 11,
-        "manager": 6,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
@@ -1674,26 +1674,26 @@
     },
     {
       "at": "2026-11-23T07:00:00Z",
-      "count": 10,
-      "median_seconds": 390,
-      "p90_seconds": 1326,
-      "present_median_seconds": 331.5,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 10,
-        "manager": 5,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
       "at": "2026-11-23T08:00:00Z",
-      "count": 11,
-      "median_seconds": 300,
-      "p90_seconds": 1020,
-      "present_median_seconds": 255,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 11,
-        "manager": 6,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
@@ -1962,26 +1962,26 @@
     },
     {
       "at": "2026-11-24T07:00:00Z",
-      "count": 10,
-      "median_seconds": 390,
-      "p90_seconds": 1326,
-      "present_median_seconds": 331.5,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 10,
-        "manager": 5,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {
       "at": "2026-11-24T08:00:00Z",
-      "count": 11,
-      "median_seconds": 300,
-      "p90_seconds": 1020,
-      "present_median_seconds": 255,
+      "count": 0,
+      "median_seconds": null,
+      "p90_seconds": null,
+      "present_median_seconds": null,
       "by_responder": {
-        "operator": 11,
-        "manager": 6,
-        "auto_answer": 1
+        "operator": 0,
+        "manager": 2,
+        "auto_answer": 0
       }
     },
     {

@@ -1164,6 +1164,21 @@ below, which replaced the three groups of the reference design's footer,
     All shortcuts. The bell and Next in inbox stay.
   - _Observed by:_ a component test of the order and the drop order; stories
     with 0, 1 and 12 waiting items.
+- ☐ Amended (operator, 2026-11-25): asked whether the inbox item's place
+  should show below 1536 px, where the footer hides the page's `start` group
+  and with it the item strip ("Inbox · Normal priority · … · 1 of 3"), the
+  operator answered "yes": below 1536 px, when the start group is hidden, a
+  compact "1 of 3" shows next to the bell, with the item's reason on hover and
+  on focus. It shows only while an inbox item is current (when the strip would
+  say "n of N"), hides from 1536 px (`2xl:hidden`, the strip's breakpoint, so
+  the two never show together), is keyboard-focusable, is named "Inbox item
+  1 of 3: <reason>", and its tooltip reads "Inbox · <reason>"
+  ([Design-System/WebUI/status-bar.md](Design-System/WebUI/status-bar.md)
+  STAT-22).
+  - _Observed by:_ a component test that the compact position renders in the
+    footer while an item is current and not otherwise, that its tooltip and
+    accessible name carry the reason, and that its class is `2xl:hidden`
+    against the strip's `hidden 2xl:flex`.
 - _Observed by:_ a component test of the order of the global hints, the
   contextual hints' alignment, the absent items and the drop order; a
   component test that every hint is a button doing what its key does; stories

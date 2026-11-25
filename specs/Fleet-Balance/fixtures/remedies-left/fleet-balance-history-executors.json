@@ -11,302 +11,362 @@
       "samples": [
         {
           "at": "2026-11-24T10:30:01Z",
-          "busy_cores": 8.909,
+          "busy_cores": 4.109,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:31:01Z",
-          "busy_cores": 9.123,
+          "busy_cores": 4.323,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:32:01Z",
-          "busy_cores": 9.173,
+          "busy_cores": 4.373,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:33:01Z",
-          "busy_cores": 8.825,
+          "busy_cores": 2.425,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:34:01Z",
-          "busy_cores": 8.756,
+          "busy_cores": 3.956,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:35:01Z",
-          "busy_cores": 8.492,
+          "busy_cores": 3.692,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:36:01Z",
-          "busy_cores": 9.12,
+          "busy_cores": 2.72,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:37:01Z",
-          "busy_cores": 8.87,
+          "busy_cores": 2.47,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:38:01Z",
-          "busy_cores": 8.791,
+          "busy_cores": 2.391,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:39:01Z",
-          "busy_cores": 8.568,
+          "busy_cores": 2.168,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:40:01Z",
-          "busy_cores": 8.556,
+          "busy_cores": 2.156,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:41:01Z",
-          "busy_cores": 8.589,
+          "busy_cores": 2.189,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:42:01Z",
-          "busy_cores": 8.693,
+          "busy_cores": 2.293,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:43:01Z",
-          "busy_cores": 8.707,
+          "busy_cores": 2.307,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:44:01Z",
-          "busy_cores": 8.955,
+          "busy_cores": 4.155,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:45:01Z",
-          "busy_cores": 9.175,
+          "busy_cores": 4.375,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:46:01Z",
-          "busy_cores": 8.818,
+          "busy_cores": 4.018,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:47:01Z",
-          "busy_cores": 8.614,
+          "busy_cores": 5.414,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:48:01Z",
-          "busy_cores": 9.192,
+          "busy_cores": 5.992,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:49:01Z",
-          "busy_cores": 8.903,
+          "busy_cores": 5.703,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:50:01Z",
-          "busy_cores": 9.011,
+          "busy_cores": 4.211,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:51:01Z",
-          "busy_cores": 9.004,
+          "busy_cores": 5.804,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:52:01Z",
-          "busy_cores": 8.666,
+          "busy_cores": 5.466,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:53:01Z",
-          "busy_cores": 8.967,
+          "busy_cores": 5.767,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:54:01Z",
-          "busy_cores": 9.008,
+          "busy_cores": 5.808,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:55:01Z",
-          "busy_cores": 8.886,
+          "busy_cores": 4.086,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:56:01Z",
-          "busy_cores": 8.827,
+          "busy_cores": 4.027,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:57:01Z",
-          "busy_cores": 8.835,
+          "busy_cores": 4.035,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:58:01Z",
-          "busy_cores": 9.414,
+          "busy_cores": 3.014,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T10:59:01Z",
-          "busy_cores": 9.313,
+          "busy_cores": 2.913,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:00:01Z",
-          "busy_cores": 8.684,
+          "busy_cores": 2.284,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:01:01Z",
-          "busy_cores": 9.099,
+          "busy_cores": 2.699,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:02:01Z",
-          "busy_cores": 9.012,
+          "busy_cores": 2.612,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:03:01Z",
-          "busy_cores": 9.255,
+          "busy_cores": 2.855,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:04:01Z",
-          "busy_cores": 9.096,
+          "busy_cores": 2.696,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:05:01Z",
-          "busy_cores": 9.352,
+          "busy_cores": 2.952,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:06:01Z",
-          "busy_cores": 9.199,
+          "busy_cores": 2.799,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:07:01Z",
-          "busy_cores": 8.802,
+          "busy_cores": 2.402,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:08:01Z",
-          "busy_cores": 8.646,
+          "busy_cores": 2.246,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:09:01Z",
-          "busy_cores": 8.637,
+          "busy_cores": 2.237,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:10:01Z",
-          "busy_cores": 9.082,
+          "busy_cores": 2.682,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:11:01Z",
-          "busy_cores": 8.809,
+          "busy_cores": 4.009,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:12:01Z",
-          "busy_cores": 8.78,
+          "busy_cores": 3.98,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:13:01Z",
-          "busy_cores": 8.586,
+          "busy_cores": 3.786,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:14:01Z",
-          "busy_cores": 8.737,
+          "busy_cores": 3.937,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:15:01Z",
-          "busy_cores": 8.779,
+          "busy_cores": 3.979,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:16:01Z",
-          "busy_cores": 8.929,
+          "busy_cores": 2.529,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:17:01Z",
-          "busy_cores": 8.525,
+          "busy_cores": 3.725,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:18:01Z",
-          "busy_cores": 8.974,
+          "busy_cores": 4.174,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:19:01Z",
-          "busy_cores": 8.742,
-          "sessions": 4
+          "busy_cores": 2.022,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T11:20:01Z",
-          "busy_cores": 8.901,
+          "busy_cores": 5.701,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:21:01Z",
-          "busy_cores": 9.069,
+          "busy_cores": 4.269,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:22:01Z",
-          "busy_cores": 9.162,
+          "busy_cores": 2.762,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:23:01Z",
-          "busy_cores": 9.254,
+          "busy_cores": 2.854,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:24:01Z",
-          "busy_cores": 9.493,
+          "busy_cores": 3.093,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:25:01Z",
-          "busy_cores": 9.31,
+          "busy_cores": 4.51,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:26:01Z",
-          "busy_cores": 8.832,
+          "busy_cores": 4.032,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:27:01Z",
-          "busy_cores": 8.689,
+          "busy_cores": 3.889,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:28:01Z",
-          "busy_cores": 8.724,
+          "busy_cores": 7.124,
+          "pressure": 0,
           "sessions": 4
         },
         {
           "at": "2026-11-24T11:29:01Z",
-          "busy_cores": 8.816,
+          "busy_cores": 4.016,
+          "pressure": 0,
           "sessions": 4
         }
       ]
@@ -318,303 +378,363 @@
       "samples": [
         {
           "at": "2026-11-24T10:30:01Z",
-          "busy_cores": 8.974,
-          "sessions": 4
+          "busy_cores": 2.254,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:31:01Z",
-          "busy_cores": 9.103,
-          "sessions": 4
+          "busy_cores": 2.383,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:32:01Z",
-          "busy_cores": 9.162,
-          "sessions": 4
+          "busy_cores": 2.442,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:33:01Z",
-          "busy_cores": 9.245,
-          "sessions": 4
+          "busy_cores": 2.525,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:34:01Z",
-          "busy_cores": 8.983,
-          "sessions": 4
+          "busy_cores": 3.863,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:35:01Z",
-          "busy_cores": 9.272,
-          "sessions": 4
+          "busy_cores": 4.152,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:36:01Z",
-          "busy_cores": 9.155,
-          "sessions": 4
+          "busy_cores": 4.035,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:37:01Z",
-          "busy_cores": 9.263,
-          "sessions": 4
+          "busy_cores": 2.543,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:38:01Z",
-          "busy_cores": 9.065,
-          "sessions": 4
+          "busy_cores": 2.345,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:39:01Z",
-          "busy_cores": 9.267,
-          "sessions": 4
+          "busy_cores": 4.147,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:40:01Z",
-          "busy_cores": 9.318,
-          "sessions": 4
+          "busy_cores": 4.198,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:41:01Z",
-          "busy_cores": 9.168,
-          "sessions": 4
+          "busy_cores": 4.048,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:42:01Z",
-          "busy_cores": 9.172,
-          "sessions": 4
+          "busy_cores": 4.052,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:43:01Z",
-          "busy_cores": 8.632,
-          "sessions": 4
+          "busy_cores": 3.512,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:44:01Z",
-          "busy_cores": 8.642,
-          "sessions": 4
+          "busy_cores": 3.522,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T10:45:01Z",
-          "busy_cores": 6.935,
+          "busy_cores": 2.135,
+          "pressure": 0,
           "sessions": 3
         },
         {
           "at": "2026-11-24T10:46:01Z",
-          "busy_cores": 7.237,
+          "busy_cores": 4.037,
+          "pressure": 0,
           "sessions": 3
         },
         {
           "at": "2026-11-24T10:47:01Z",
-          "busy_cores": 6.872,
-          "sessions": 3
+          "busy_cores": 3.992,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:48:01Z",
-          "busy_cores": 6.874,
-          "sessions": 3
+          "busy_cores": 5.594,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:49:01Z",
-          "busy_cores": 7,
-          "sessions": 3
+          "busy_cores": 5.72,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:50:01Z",
-          "busy_cores": 7.121,
-          "sessions": 3
+          "busy_cores": 5.841,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:51:01Z",
-          "busy_cores": 7.136,
-          "sessions": 3
+          "busy_cores": 5.856,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:52:01Z",
-          "busy_cores": 6.688,
-          "sessions": 3
+          "busy_cores": 5.408,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:53:01Z",
-          "busy_cores": 7.131,
-          "sessions": 3
+          "busy_cores": 4.251,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:54:01Z",
-          "busy_cores": 7.279,
-          "sessions": 3
+          "busy_cores": 5.999,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:55:01Z",
-          "busy_cores": 6.854,
-          "sessions": 3
+          "busy_cores": 5.574,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:56:01Z",
-          "busy_cores": 6.918,
-          "sessions": 3
+          "busy_cores": 4.038,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:57:01Z",
-          "busy_cores": 7.171,
-          "sessions": 3
+          "busy_cores": 4.291,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:58:01Z",
-          "busy_cores": 7.221,
-          "sessions": 3
+          "busy_cores": 4.341,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:59:01Z",
-          "busy_cores": 6.872,
-          "sessions": 3
+          "busy_cores": 3.992,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:00:01Z",
-          "busy_cores": 6.948,
-          "sessions": 3
+          "busy_cores": 4.068,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:01:01Z",
-          "busy_cores": 7.187,
-          "sessions": 3
+          "busy_cores": 2.707,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:02:01Z",
-          "busy_cores": 6.751,
-          "sessions": 3
+          "busy_cores": 2.271,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:03:01Z",
-          "busy_cores": 7.773,
-          "sessions": 3
+          "busy_cores": 4.893,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:04:01Z",
-          "busy_cores": 7.243,
-          "sessions": 3
+          "busy_cores": 4.363,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:05:01Z",
-          "busy_cores": 7.012,
-          "sessions": 3
+          "busy_cores": 4.132,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:06:01Z",
-          "busy_cores": 7.255,
-          "sessions": 3
+          "busy_cores": 4.375,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:07:01Z",
-          "busy_cores": 7.206,
-          "sessions": 3
+          "busy_cores": 4.326,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:08:01Z",
-          "busy_cores": 7.4,
-          "sessions": 3
+          "busy_cores": 4.52,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:09:01Z",
-          "busy_cores": 7.412,
-          "sessions": 3
+          "busy_cores": 2.932,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:10:01Z",
-          "busy_cores": 6.957,
-          "sessions": 3
+          "busy_cores": 2.477,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:11:01Z",
-          "busy_cores": 7.129,
-          "sessions": 3
+          "busy_cores": 2.649,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:12:01Z",
-          "busy_cores": 7.085,
-          "sessions": 3
+          "busy_cores": 2.605,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:13:01Z",
-          "busy_cores": 7.086,
-          "sessions": 3
+          "busy_cores": 2.606,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:14:01Z",
-          "busy_cores": 7.039,
-          "sessions": 3
+          "busy_cores": 2.559,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:15:01Z",
-          "busy_cores": 7.162,
-          "sessions": 3
+          "busy_cores": 2.682,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:16:01Z",
-          "busy_cores": 4.979,
-          "sessions": 2
+          "busy_cores": 4.019,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:17:01Z",
-          "busy_cores": 7.285,
-          "sessions": 3
+          "busy_cores": 4.405,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:18:01Z",
-          "busy_cores": 7.061,
-          "sessions": 3
+          "busy_cores": 4.181,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:19:01Z",
-          "busy_cores": 7.087,
-          "sessions": 3
+          "busy_cores": 4.207,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:20:01Z",
-          "busy_cores": 7.69,
-          "sessions": 3
+          "busy_cores": 6.41,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:21:01Z",
-          "busy_cores": 7.166,
-          "sessions": 3
+          "busy_cores": 5.886,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:22:01Z",
-          "busy_cores": 5.307,
-          "sessions": 2
+          "busy_cores": 4.027,
+          "pressure": 0,
+          "sessions": 3
         },
         {
           "at": "2026-11-24T11:23:01Z",
-          "busy_cores": 6.562,
-          "sessions": 3
+          "busy_cores": 5.282,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:24:01Z",
-          "busy_cores": 7.029,
-          "sessions": 3
+          "busy_cores": 5.749,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:25:01Z",
-          "busy_cores": 7.318,
-          "sessions": 3
+          "busy_cores": 6.038,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:26:01Z",
-          "busy_cores": 7.013,
-          "sessions": 3
+          "busy_cores": 5.733,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:27:01Z",
-          "busy_cores": 6.845,
-          "sessions": 3
+          "busy_cores": 7.165,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:28:01Z",
-          "busy_cores": 7.121,
-          "sessions": 3
+          "busy_cores": 7.441,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:29:01Z",
-          "busy_cores": 6.987,
-          "sessions": 3
+          "busy_cores": 5.707,
+          "pressure": 0,
+          "sessions": 4
         }
       ]
     },
@@ -625,303 +745,363 @@
       "samples": [
         {
           "at": "2026-11-24T10:30:01Z",
-          "busy_cores": 7.339,
-          "sessions": 3
+          "busy_cores": 2.859,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:31:01Z",
-          "busy_cores": 7.325,
-          "sessions": 3
+          "busy_cores": 4.445,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:32:01Z",
-          "busy_cores": 7.381,
-          "sessions": 3
+          "busy_cores": 2.901,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:33:01Z",
-          "busy_cores": 7.208,
-          "sessions": 3
+          "busy_cores": 2.728,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:34:01Z",
-          "busy_cores": 7.378,
-          "sessions": 3
+          "busy_cores": 2.898,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:35:01Z",
-          "busy_cores": 7.162,
-          "sessions": 3
+          "busy_cores": 2.682,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:36:01Z",
-          "busy_cores": 6.998,
-          "sessions": 3
+          "busy_cores": 2.518,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:37:01Z",
-          "busy_cores": 7.345,
-          "sessions": 3
+          "busy_cores": 2.865,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:38:01Z",
-          "busy_cores": 7.472,
-          "sessions": 3
+          "busy_cores": 2.992,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:39:01Z",
-          "busy_cores": 7.189,
-          "sessions": 3
+          "busy_cores": 2.709,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:40:01Z",
-          "busy_cores": 6.793,
-          "sessions": 3
+          "busy_cores": 3.913,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:41:01Z",
-          "busy_cores": 7.06,
-          "sessions": 3
+          "busy_cores": 5.78,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:42:01Z",
-          "busy_cores": 7.32,
-          "sessions": 3
+          "busy_cores": 4.44,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:43:01Z",
-          "busy_cores": 7.524,
-          "sessions": 3
+          "busy_cores": 4.644,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:44:01Z",
-          "busy_cores": 7.35,
-          "sessions": 3
+          "busy_cores": 4.47,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:45:01Z",
-          "busy_cores": 6.992,
-          "sessions": 3
+          "busy_cores": 4.112,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:46:01Z",
-          "busy_cores": 7.211,
-          "sessions": 3
+          "busy_cores": 4.331,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:47:01Z",
-          "busy_cores": 7.262,
-          "sessions": 3
+          "busy_cores": 4.382,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:48:01Z",
-          "busy_cores": 7.047,
-          "sessions": 3
+          "busy_cores": 4.167,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:49:01Z",
-          "busy_cores": 6.938,
-          "sessions": 3
+          "busy_cores": 4.058,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:50:01Z",
-          "busy_cores": 7.128,
-          "sessions": 3
+          "busy_cores": 4.248,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:51:01Z",
-          "busy_cores": 5.3,
-          "sessions": 2
+          "busy_cores": 4.34,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:52:01Z",
-          "busy_cores": 7.24,
-          "sessions": 3
+          "busy_cores": 5.96,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:53:01Z",
-          "busy_cores": 7.185,
-          "sessions": 3
+          "busy_cores": 7.505,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:54:01Z",
-          "busy_cores": 6.84,
-          "sessions": 3
+          "busy_cores": 5.56,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:55:01Z",
-          "busy_cores": 6.559,
-          "sessions": 3
+          "busy_cores": 5.279,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:56:01Z",
-          "busy_cores": 6.923,
-          "sessions": 3
+          "busy_cores": 8.843,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:57:01Z",
-          "busy_cores": 6.764,
-          "sessions": 3
+          "busy_cores": 8.684,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:58:01Z",
-          "busy_cores": 7.172,
-          "sessions": 3
+          "busy_cores": 9.092,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T10:59:01Z",
-          "busy_cores": 6.798,
-          "sessions": 3
+          "busy_cores": 8.718,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:00:01Z",
-          "busy_cores": 6.79,
-          "sessions": 3
+          "busy_cores": 8.71,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:01:01Z",
-          "busy_cores": 6.948,
-          "sessions": 3
+          "busy_cores": 8.868,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:02:01Z",
-          "busy_cores": 6.916,
-          "sessions": 3
+          "busy_cores": 8.836,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:03:01Z",
-          "busy_cores": 6.951,
-          "sessions": 3
+          "busy_cores": 7.271,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:04:01Z",
-          "busy_cores": 6.92,
-          "sessions": 3
+          "busy_cores": 5.64,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:05:01Z",
-          "busy_cores": 7.315,
-          "sessions": 3
+          "busy_cores": 6.035,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:06:01Z",
-          "busy_cores": 7.395,
-          "sessions": 3
+          "busy_cores": 4.515,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:07:01Z",
-          "busy_cores": 7.114,
-          "sessions": 3
+          "busy_cores": 4.234,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:08:01Z",
-          "busy_cores": 7.045,
-          "sessions": 3
+          "busy_cores": 4.165,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:09:01Z",
-          "busy_cores": 6.622,
-          "sessions": 3
+          "busy_cores": 3.742,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:10:01Z",
-          "busy_cores": 6.842,
-          "sessions": 3
+          "busy_cores": 3.962,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:11:01Z",
-          "busy_cores": 7.089,
-          "sessions": 3
+          "busy_cores": 4.209,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:12:01Z",
-          "busy_cores": 7.271,
-          "sessions": 3
+          "busy_cores": 5.991,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:13:01Z",
-          "busy_cores": 6.925,
-          "sessions": 3
+          "busy_cores": 7.245,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:14:01Z",
-          "busy_cores": 6.771,
-          "sessions": 3
+          "busy_cores": 5.491,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:15:01Z",
-          "busy_cores": 7.39,
-          "sessions": 3
+          "busy_cores": 6.11,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:16:01Z",
-          "busy_cores": 7.115,
+          "busy_cores": 3.915,
+          "pressure": 0,
           "sessions": 3
         },
         {
           "at": "2026-11-24T11:17:01Z",
-          "busy_cores": 7.128,
-          "sessions": 3
+          "busy_cores": 5.848,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:18:01Z",
-          "busy_cores": 7.079,
-          "sessions": 3
+          "busy_cores": 5.799,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:19:01Z",
-          "busy_cores": 6.982,
-          "sessions": 3
+          "busy_cores": 5.702,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:20:01Z",
-          "busy_cores": 7.007,
-          "sessions": 3
+          "busy_cores": 4.127,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:21:01Z",
-          "busy_cores": 7.189,
-          "sessions": 3
+          "busy_cores": 5.909,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:22:01Z",
-          "busy_cores": 6.7,
-          "sessions": 3
+          "busy_cores": 5.42,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:23:01Z",
-          "busy_cores": 6.604,
-          "sessions": 3
+          "busy_cores": 3.724,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:24:01Z",
-          "busy_cores": 6.882,
-          "sessions": 3
+          "busy_cores": 4.002,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:25:01Z",
-          "busy_cores": 7.128,
-          "sessions": 3
+          "busy_cores": 4.248,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:26:01Z",
-          "busy_cores": 6.922,
-          "sessions": 3
+          "busy_cores": 4.042,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:27:01Z",
-          "busy_cores": 6.739,
-          "sessions": 3
+          "busy_cores": 3.859,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:28:01Z",
-          "busy_cores": 6.961,
-          "sessions": 3
+          "busy_cores": 4.081,
+          "pressure": 0,
+          "sessions": 4
         },
         {
           "at": "2026-11-24T11:29:01Z",
-          "busy_cores": 7.131,
-          "sessions": 3
+          "busy_cores": 2.651,
+          "pressure": 0,
+          "sessions": 4
         }
       ]
     },
@@ -932,302 +1112,362 @@
       "samples": [
         {
           "at": "2026-11-24T10:30:01Z",
-          "busy_cores": 2.997,
+          "busy_cores": 1.397,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:31:01Z",
-          "busy_cores": 2.957,
+          "busy_cores": 1.357,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:32:01Z",
-          "busy_cores": 2.659,
+          "busy_cores": 1.059,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:33:01Z",
-          "busy_cores": 2.464,
+          "busy_cores": 0.864,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:34:01Z",
-          "busy_cores": 2.891,
+          "busy_cores": 1.291,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:35:01Z",
-          "busy_cores": 2.808,
+          "busy_cores": 1.208,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:36:01Z",
-          "busy_cores": 2.91,
+          "busy_cores": 1.31,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:37:01Z",
-          "busy_cores": 2.866,
+          "busy_cores": 1.266,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:38:01Z",
-          "busy_cores": 2.838,
+          "busy_cores": 1.238,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:39:01Z",
-          "busy_cores": 2.729,
+          "busy_cores": 1.129,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:40:01Z",
-          "busy_cores": 2.818,
+          "busy_cores": 1.218,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:41:01Z",
-          "busy_cores": 2.649,
+          "busy_cores": 1.049,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:42:01Z",
-          "busy_cores": 2.856,
+          "busy_cores": 1.256,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:43:01Z",
           "busy_cores": 2.84,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:44:01Z",
           "busy_cores": 2.708,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:45:01Z",
           "busy_cores": 2.837,
+          "pressure": 0,
           "sessions": 1
         },
         {
           "at": "2026-11-24T10:46:01Z",
           "busy_cores": 4.802,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:47:01Z",
           "busy_cores": 4.654,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:48:01Z",
           "busy_cores": 4.63,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:49:01Z",
           "busy_cores": 4.792,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:50:01Z",
           "busy_cores": 4.838,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:51:01Z",
           "busy_cores": 4.619,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:52:01Z",
           "busy_cores": 4.62,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:53:01Z",
-          "busy_cores": 4.697,
+          "busy_cores": 3.097,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:54:01Z",
-          "busy_cores": 4.506,
+          "busy_cores": 1.306,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:55:01Z",
-          "busy_cores": 4.683,
+          "busy_cores": 1.483,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:56:01Z",
-          "busy_cores": 4.953,
+          "busy_cores": 1.753,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:57:01Z",
-          "busy_cores": 4.741,
+          "busy_cores": 1.541,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:58:01Z",
-          "busy_cores": 4.55,
+          "busy_cores": 1.35,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T10:59:01Z",
-          "busy_cores": 4.58,
+          "busy_cores": 2.98,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:00:01Z",
-          "busy_cores": 4.556,
+          "busy_cores": 1.356,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:01:01Z",
-          "busy_cores": 4.5,
+          "busy_cores": 1.3,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:02:01Z",
-          "busy_cores": 4.576,
+          "busy_cores": 1.376,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:03:01Z",
-          "busy_cores": 4.634,
+          "busy_cores": 1.434,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:04:01Z",
-          "busy_cores": 4.707,
+          "busy_cores": 1.507,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:05:01Z",
-          "busy_cores": 4.655,
+          "busy_cores": 1.455,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:06:01Z",
-          "busy_cores": 4.659,
+          "busy_cores": 1.459,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:07:01Z",
-          "busy_cores": 4.611,
+          "busy_cores": 1.411,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:08:01Z",
-          "busy_cores": 4.533,
+          "busy_cores": 1.333,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:09:01Z",
-          "busy_cores": 4.42,
+          "busy_cores": 1.22,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:10:01Z",
-          "busy_cores": 4.57,
+          "busy_cores": 1.37,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:11:01Z",
-          "busy_cores": 4.638,
+          "busy_cores": 1.438,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:12:01Z",
-          "busy_cores": 4.792,
+          "busy_cores": 1.592,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:13:01Z",
-          "busy_cores": 4.801,
+          "busy_cores": 1.601,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:14:01Z",
-          "busy_cores": 4.582,
+          "busy_cores": 1.382,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:15:01Z",
-          "busy_cores": 4.442,
+          "busy_cores": 1.242,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:16:01Z",
-          "busy_cores": 4.57,
+          "busy_cores": 1.37,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:17:01Z",
-          "busy_cores": 4.771,
+          "busy_cores": 1.571,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:18:01Z",
-          "busy_cores": 4.503,
+          "busy_cores": 1.303,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:19:01Z",
-          "busy_cores": 4.467,
+          "busy_cores": 1.267,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:20:01Z",
-          "busy_cores": 4.787,
+          "busy_cores": 1.587,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:21:01Z",
-          "busy_cores": 4.795,
+          "busy_cores": 1.595,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:22:01Z",
-          "busy_cores": 4.769,
+          "busy_cores": 1.569,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:23:01Z",
-          "busy_cores": 4.234,
+          "busy_cores": 1.034,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:24:01Z",
-          "busy_cores": 4.356,
+          "busy_cores": 1.156,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:25:01Z",
-          "busy_cores": 4.583,
+          "busy_cores": 1.383,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:26:01Z",
-          "busy_cores": 4.638,
+          "busy_cores": 1.438,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:27:01Z",
-          "busy_cores": 4.542,
+          "busy_cores": 1.342,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:28:01Z",
-          "busy_cores": 4.517,
+          "busy_cores": 1.317,
+          "pressure": 0,
           "sessions": 2
         },
         {
           "at": "2026-11-24T11:29:01Z",
-          "busy_cores": 4.886,
+          "busy_cores": 3.286,
+          "pressure": 0,
           "sessions": 2
         }
       ]
@@ -1239,302 +1479,362 @@
       "samples": [
         {
           "at": "2026-11-24T10:30:01Z",
-          "busy_cores": 13.78,
-          "sessions": 6
+          "busy_cores": 11.22,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:31:01Z",
-          "busy_cores": 12.942,
-          "sessions": 6
+          "busy_cores": 8.782,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:32:01Z",
-          "busy_cores": 13.82,
-          "sessions": 6
+          "busy_cores": 8.06,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:33:01Z",
-          "busy_cores": 14.286,
-          "sessions": 6
+          "busy_cores": 6.926,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:34:01Z",
-          "busy_cores": 13.665,
-          "sessions": 6
+          "busy_cores": 6.305,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:35:01Z",
-          "busy_cores": 13.365,
-          "sessions": 6
+          "busy_cores": 6.005,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:36:01Z",
-          "busy_cores": 13.339,
-          "sessions": 6
+          "busy_cores": 5.979,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:37:01Z",
-          "busy_cores": 13.975,
-          "sessions": 6
+          "busy_cores": 8.215,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:38:01Z",
-          "busy_cores": 14.07,
-          "sessions": 6
+          "busy_cores": 6.71,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:39:01Z",
-          "busy_cores": 14.081,
-          "sessions": 6
+          "busy_cores": 6.721,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:40:01Z",
-          "busy_cores": 14.232,
-          "sessions": 6
+          "busy_cores": 8.472,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:41:01Z",
-          "busy_cores": 14.061,
-          "sessions": 6
+          "busy_cores": 11.501,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:42:01Z",
-          "busy_cores": 14.956,
-          "sessions": 6
+          "busy_cores": 12.396,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:43:01Z",
-          "busy_cores": 14.609,
-          "sessions": 6
+          "busy_cores": 10.449,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:44:01Z",
-          "busy_cores": 14.574,
-          "sessions": 6
+          "busy_cores": 10.414,
+          "pressure": 0,
+          "sessions": 8
         },
         {
           "at": "2026-11-24T10:45:01Z",
-          "busy_cores": 13.813,
+          "busy_cores": 4.213,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:46:01Z",
-          "busy_cores": 14.952,
+          "busy_cores": 6.952,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:47:01Z",
-          "busy_cores": 14.839,
+          "busy_cores": 8.439,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:48:01Z",
-          "busy_cores": 14.092,
+          "busy_cores": 6.092,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:49:01Z",
-          "busy_cores": 13.427,
+          "busy_cores": 5.427,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:50:01Z",
-          "busy_cores": 14.13,
+          "busy_cores": 6.13,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:51:01Z",
-          "busy_cores": 14.514,
-          "sessions": 6
+          "busy_cores": 6.194,
+          "pressure": 0,
+          "sessions": 5
         },
         {
           "at": "2026-11-24T10:52:01Z",
-          "busy_cores": 14.135,
+          "busy_cores": 6.135,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:53:01Z",
-          "busy_cores": 14.55,
+          "busy_cores": 6.55,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:54:01Z",
-          "busy_cores": 14.597,
+          "busy_cores": 6.597,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:55:01Z",
-          "busy_cores": 14.452,
+          "busy_cores": 6.452,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:56:01Z",
-          "busy_cores": 13.669,
+          "busy_cores": 5.669,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:57:01Z",
-          "busy_cores": 13.959,
+          "busy_cores": 5.959,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:58:01Z",
-          "busy_cores": 13.405,
+          "busy_cores": 5.405,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T10:59:01Z",
-          "busy_cores": 13.825,
+          "busy_cores": 4.225,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:00:01Z",
-          "busy_cores": 14.327,
+          "busy_cores": 4.727,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:01:01Z",
-          "busy_cores": 13.951,
+          "busy_cores": 4.351,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:02:01Z",
-          "busy_cores": 14.615,
+          "busy_cores": 5.015,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:03:01Z",
-          "busy_cores": 14.586,
+          "busy_cores": 4.986,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:04:01Z",
-          "busy_cores": 14.493,
+          "busy_cores": 4.893,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:05:01Z",
-          "busy_cores": 13.616,
+          "busy_cores": 4.016,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:06:01Z",
-          "busy_cores": 14.437,
+          "busy_cores": 4.837,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:07:01Z",
-          "busy_cores": 14.326,
+          "busy_cores": 7.926,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:08:01Z",
-          "busy_cores": 13.945,
+          "busy_cores": 7.545,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:09:01Z",
-          "busy_cores": 14.554,
+          "busy_cores": 8.154,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:10:01Z",
-          "busy_cores": 14.481,
+          "busy_cores": 8.081,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:11:01Z",
-          "busy_cores": 13.523,
+          "busy_cores": 7.123,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:12:01Z",
-          "busy_cores": 14.325,
+          "busy_cores": 7.925,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:13:01Z",
-          "busy_cores": 13.514,
+          "busy_cores": 7.114,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:14:01Z",
-          "busy_cores": 13.627,
+          "busy_cores": 7.227,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:15:01Z",
-          "busy_cores": 13.545,
+          "busy_cores": 7.145,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:16:01Z",
-          "busy_cores": 13.025,
+          "busy_cores": 6.625,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:17:01Z",
-          "busy_cores": 13.645,
+          "busy_cores": 7.245,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:18:01Z",
-          "busy_cores": 13.833,
+          "busy_cores": 4.233,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:19:01Z",
-          "busy_cores": 12.321,
-          "sessions": 5
+          "busy_cores": 4.641,
+          "pressure": 0,
+          "sessions": 6
         },
         {
           "at": "2026-11-24T11:20:01Z",
-          "busy_cores": 13.739,
+          "busy_cores": 4.139,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:21:01Z",
-          "busy_cores": 14.308,
+          "busy_cores": 9.508,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:22:01Z",
-          "busy_cores": 14.662,
+          "busy_cores": 9.862,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:23:01Z",
-          "busy_cores": 14.203,
+          "busy_cores": 7.803,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:24:01Z",
-          "busy_cores": 14.402,
+          "busy_cores": 6.402,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:25:01Z",
-          "busy_cores": 14.34,
+          "busy_cores": 6.34,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:26:01Z",
-          "busy_cores": 14.56,
+          "busy_cores": 4.96,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:27:01Z",
-          "busy_cores": 14.507,
+          "busy_cores": 4.907,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:28:01Z",
-          "busy_cores": 13.838,
+          "busy_cores": 4.238,
+          "pressure": 0,
           "sessions": 6
         },
         {
           "at": "2026-11-24T11:29:01Z",
-          "busy_cores": 14.017,
+          "busy_cores": 4.417,
+          "pressure": 0,
           "sessions": 6
         }
       ]
@@ -1546,303 +1846,363 @@
       "samples": [
         {
           "at": "2026-11-24T10:30:01Z",
-          "busy_cores": 4.255,
-          "sessions": 2
+          "busy_cores": 0.415,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:31:01Z",
-          "busy_cores": 4.393,
-          "sessions": 2
+          "busy_cores": 0.553,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:32:01Z",
-          "busy_cores": 4.414,
-          "sessions": 2
+          "busy_cores": 0.574,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:33:01Z",
-          "busy_cores": 4.775,
-          "sessions": 2
+          "busy_cores": 0.935,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:34:01Z",
-          "busy_cores": 4.261,
-          "sessions": 2
+          "busy_cores": 0.421,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:35:01Z",
-          "busy_cores": 4.362,
-          "sessions": 2
+          "busy_cores": 0.522,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:36:01Z",
-          "busy_cores": 4.485,
-          "sessions": 2
+          "busy_cores": 0.645,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:37:01Z",
-          "busy_cores": 4.719,
-          "sessions": 2
+          "busy_cores": 0.879,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:38:01Z",
-          "busy_cores": 4.48,
-          "sessions": 2
+          "busy_cores": 0.64,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:39:01Z",
-          "busy_cores": 4.525,
-          "sessions": 2
+          "busy_cores": 0.685,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:40:01Z",
-          "busy_cores": 4.358,
-          "sessions": 2
+          "busy_cores": 0.518,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:41:01Z",
-          "busy_cores": 4.348,
-          "sessions": 2
+          "busy_cores": 0.508,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:42:01Z",
-          "busy_cores": 4.515,
-          "sessions": 2
+          "busy_cores": 0.675,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:43:01Z",
-          "busy_cores": 4.517,
-          "sessions": 2
+          "busy_cores": 0.677,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:44:01Z",
-          "busy_cores": 4.513,
-          "sessions": 2
+          "busy_cores": 0.673,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:45:01Z",
-          "busy_cores": 2.378,
-          "sessions": 1
+          "busy_cores": 0.458,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:46:01Z",
-          "busy_cores": 2.514,
-          "sessions": 1
+          "busy_cores": 0.594,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:47:01Z",
-          "busy_cores": 4.471,
-          "sessions": 2
+          "busy_cores": 0.631,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:48:01Z",
-          "busy_cores": 4.485,
-          "sessions": 2
+          "busy_cores": 0.645,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:49:01Z",
-          "busy_cores": 4.305,
-          "sessions": 2
+          "busy_cores": 0.465,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:50:01Z",
-          "busy_cores": 4.271,
-          "sessions": 2
+          "busy_cores": 0.431,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:51:01Z",
-          "busy_cores": 4.166,
-          "sessions": 2
+          "busy_cores": 0.326,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:52:01Z",
-          "busy_cores": 4.402,
-          "sessions": 2
+          "busy_cores": 0.562,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:53:01Z",
-          "busy_cores": 4.493,
-          "sessions": 2
+          "busy_cores": 0.653,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:54:01Z",
-          "busy_cores": 4.491,
-          "sessions": 2
+          "busy_cores": 0.651,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:55:01Z",
-          "busy_cores": 4.532,
-          "sessions": 2
+          "busy_cores": 0.692,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:56:01Z",
-          "busy_cores": 4.566,
-          "sessions": 2
+          "busy_cores": 0.726,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:57:01Z",
-          "busy_cores": 4.341,
-          "sessions": 2
+          "busy_cores": 0.501,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:58:01Z",
-          "busy_cores": 4.29,
-          "sessions": 2
+          "busy_cores": 0.45,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T10:59:01Z",
-          "busy_cores": 4.469,
-          "sessions": 2
+          "busy_cores": 0.629,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:00:01Z",
-          "busy_cores": 4.622,
-          "sessions": 2
+          "busy_cores": 0.782,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:01:01Z",
-          "busy_cores": 4.63,
-          "sessions": 2
+          "busy_cores": 0.79,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:02:01Z",
-          "busy_cores": 4.305,
-          "sessions": 2
+          "busy_cores": 0.465,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:03:01Z",
-          "busy_cores": 4.354,
-          "sessions": 2
+          "busy_cores": 0.514,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:04:01Z",
-          "busy_cores": 4.395,
-          "sessions": 2
+          "busy_cores": 0.555,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:05:01Z",
-          "busy_cores": 4.469,
-          "sessions": 2
+          "busy_cores": 0.629,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:06:01Z",
-          "busy_cores": 4.307,
-          "sessions": 2
+          "busy_cores": 0.467,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:07:01Z",
-          "busy_cores": 4.453,
-          "sessions": 2
+          "busy_cores": 0.613,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:08:01Z",
-          "busy_cores": 4.586,
-          "sessions": 2
+          "busy_cores": 0.746,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:09:01Z",
-          "busy_cores": 4.51,
-          "sessions": 2
+          "busy_cores": 0.67,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:10:01Z",
-          "busy_cores": 4.418,
-          "sessions": 2
+          "busy_cores": 0.578,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:11:01Z",
-          "busy_cores": 4.341,
-          "sessions": 2
+          "busy_cores": 0.501,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:12:01Z",
-          "busy_cores": 4.474,
-          "sessions": 2
+          "busy_cores": 0.634,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:13:01Z",
-          "busy_cores": 4.429,
-          "sessions": 2
+          "busy_cores": 0.589,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:14:01Z",
-          "busy_cores": 4.654,
-          "sessions": 2
+          "busy_cores": 0.814,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:15:01Z",
-          "busy_cores": 4.413,
-          "sessions": 2
+          "busy_cores": 0.573,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:16:01Z",
-          "busy_cores": 4.481,
-          "sessions": 2
+          "busy_cores": 0.641,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:17:01Z",
-          "busy_cores": 4.337,
-          "sessions": 2
+          "busy_cores": 0.497,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:18:01Z",
-          "busy_cores": 4.406,
-          "sessions": 2
+          "busy_cores": 0.566,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:19:01Z",
-          "busy_cores": 4.338,
-          "sessions": 2
+          "busy_cores": 0.498,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:20:01Z",
-          "busy_cores": 4.21,
-          "sessions": 2
+          "busy_cores": 0.37,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:21:01Z",
-          "busy_cores": 4.211,
-          "sessions": 2
+          "busy_cores": 0.371,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:22:01Z",
-          "busy_cores": 4.373,
-          "sessions": 2
+          "busy_cores": 0.533,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:23:01Z",
-          "busy_cores": 4.507,
-          "sessions": 2
+          "busy_cores": 0.667,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:24:01Z",
-          "busy_cores": 4.489,
-          "sessions": 2
+          "busy_cores": 0.649,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:25:01Z",
-          "busy_cores": 4.38,
-          "sessions": 2
+          "busy_cores": 0.54,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:26:01Z",
-          "busy_cores": 4.407,
-          "sessions": 2
+          "busy_cores": 0.567,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:27:01Z",
-          "busy_cores": 4.425,
-          "sessions": 2
+          "busy_cores": 0.585,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:28:01Z",
-          "busy_cores": 4.568,
-          "sessions": 2
+          "busy_cores": 0.728,
+          "pressure": 0,
+          "sessions": 0
         },
         {
           "at": "2026-11-24T11:29:01Z",
-          "busy_cores": 4.488,
-          "sessions": 2
+          "busy_cores": 0.648,
+          "pressure": 0,
+          "sessions": 0
         }
       ]
     }

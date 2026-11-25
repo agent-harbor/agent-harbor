@@ -543,27 +543,6 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
       .join(' + ');
   });
 
-  const header = createMemo(() => {
-    const f = latest();
-    if (!f) return activityState() === 'unavailable' ? 'Fleet activity unavailable' : 'Connecting…';
-    const parts: string[] = [];
-    const m = machines();
-    const count = m ? m.online + m.offline : 0;
-    parts.push(
-      m
-        ? `${f.activeAgents} working on ${count} machine${count === 1 ? '' : 's'}`
-        : `${f.activeAgents} working`,
-    );
-    parts.push(`${formatRate(f.tokensPerSec)} tok/s`);
-    const b = burn();
-    if (b?.percent != null) parts.push(`${b.percent}% of target`);
-    const w = services.waiting();
-    if (w && w.sessions > 0) parts.push(`${w.sessions} waiting on you`);
-    let line = parts.join(' · ');
-    if (f.degraded) line += ' · this machine only (fleet reporting unavailable)';
-    return line;
-  });
-
   const waitingSeries = createMemo(() => sampleSeries(samples(), 'waiting'));
   const oldestWaitSeconds = createMemo(() => {
     const w = services.waiting();
@@ -602,6 +581,28 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const executorLabel = createMemo(() => {
     const n = executorCounts();
     return n ? formatExecutorCount(n.online, n.total) : null;
+  });
+
+  const header = createMemo(() => {
+    const f = latest();
+    if (!f) return activityState() === 'unavailable' ? 'Fleet activity unavailable' : 'Connecting…';
+    const parts: string[] = [];
+    // The machines as the CPU tile counts them (one source): "on 6 machines",
+    // "on 5 of 6 machines" while some are offline.
+    const n = executorCounts();
+    parts.push(
+      n
+        ? `${f.activeAgents} working on ${n.online === n.total ? '' : `${n.online} of `}${n.total} machine${n.total === 1 ? '' : 's'}`
+        : `${f.activeAgents} working`,
+    );
+    parts.push(`${formatRate(f.tokensPerSec)} tok/s`);
+    const b = burn();
+    if (b?.percent != null) parts.push(`${b.percent}% of target`);
+    const w = services.waiting();
+    if (w && w.sessions > 0) parts.push(`${w.sessions} waiting on you`);
+    let line = parts.join(' · ');
+    if (f.degraded) line += ' · this machine only (fleet reporting unavailable)';
+    return line;
   });
 
   /** The CPU in words: the three loads now, and overload. */

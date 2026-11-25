@@ -12,8 +12,14 @@
  * height (the tok/s target's style). Whatever rises above the ideal is drawn
  * in a vertical gradient from the warning colour at the ideal to the error
  * colour at the top, so overload reads by position and colour together.
- * Loads past 1.5 ideals are capped at the top. Gaps (no sample, or no
- * executor online) break the lines. A dot marks the latest average.
+ * Loads past the scale's top (1.5 ideals unless the caller passes the
+ * window's highest) are capped at the top, or, with `clipAbove`, leave the
+ * plot, a row of short upright ticks along the top edge where they do (in
+ * the highest line's colour, never the lowest line's dots). Gaps (no sample,
+ * or no executor online) break the lines; with no sample at all the plot
+ * stays empty, without the ideal. A dot marks the latest average. With
+ * `statusColours={false}` (the dialog) every line keeps its own colour and
+ * dash above the ideal too, matching its legend.
  *
  * It stretches to its box (`preserveAspectRatio="none"`, non-scaling
  * strokes), so the caller sizes it with classes. An `img` named by `label`.
@@ -55,6 +61,20 @@ export interface CpuLoadChartProps {
    * so an overloaded fleet is drawn, not flattened.
    */
   top?: number;
+  /**
+   * Draw what rises above the ideal from the warning to the error colour
+   * (the strip's tile, accepted by the operator). The dialog passes `false`:
+   * each line keeps its own colour and dash, the ones its legend shows, and
+   * the status is in the value text.
+   */
+  statusColours?: boolean;
+  /**
+   * Loads above `top` leave the plot instead of riding its top edge, and a
+   * row of short upright ticks along the top shows where the highest load is off the scale
+   * (the dialog's tile, scaled to the average and the ideal so they stay
+   * readable when one machine is far above them).
+   */
+  clipAbove?: boolean;
   label: string;
   class?: string;
   testId?: string;
@@ -71,7 +91,8 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
     const s = props.span;
     return s.to > s.from ? ((t - s.from) / (s.to - s.from)) * W : W / 2;
   };
-  const y = (v: number) => INSET + inner - (Math.min(Math.max(v, 0), top()) / top()) * inner;
+  const y = (v: number) =>
+    INSET + inner - (Math.min(Math.max(v, 0), props.clipAbove ? Infinity : top()) / top()) * inner;
   // The box stretches, so a user unit is not a pixel: the ideal rule is
   // placed on whole device pixels from the rendered height.
   let svg: SVGSVGElement | undefined;
@@ -126,6 +147,24 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
   const meanPath = createMemo(() => path(runs(series().mean)));
   const minPath = createMemo(() => path(runs(series().min)));
   const maxPath = createMemo(() => path(runs(series().max)));
+  /** Where the highest load is above the scale (`clipAbove`): its stretches' x ranges. */
+  const offScale = createMemo(() => {
+    if (!props.clipAbove) return [];
+    const out: Array<{ x0: number; x1: number }> = [];
+    let start: number | null = null;
+    let prev: number | null = null;
+    for (const p of series().max) {
+      const over = p.v !== null && p.v > top();
+      if (over && start === null) start = x(p.t);
+      if (!over && start !== null) {
+        out.push({ x0: start, x1: prev ?? start });
+        start = null;
+      }
+      prev = x(p.t);
+    }
+    if (start !== null) out.push({ x0: start, x1: prev ?? start });
+    return out;
+  });
   const last = createMemo(() => {
     const m = series().mean;
     for (let i = m.length - 1; i >= 0; i--) {
@@ -172,6 +211,39 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
     );
   };
 
+  /** The lines in their own colours, no status (the dialog's): the legend's swatches. */
+  const Lines = () => (
+    <g>
+      <For each={[minPath(), maxPath()]}>
+        {(d, i) => (
+          <path
+            d={d}
+            fill="none"
+            stroke="currentColor"
+            stroke-opacity="0.55"
+            stroke-width="1"
+            stroke-dasharray={i() === 0 ? '2 2' : undefined}
+            stroke-linejoin="round"
+            stroke-linecap="round"
+            vector-effect="non-scaling-stroke"
+            data-line={i() === 0 ? 'lowest' : 'highest'}
+          />
+        )}
+      </For>
+      <path
+        d={meanPath()}
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linejoin="round"
+        stroke-linecap="round"
+        vector-effect="non-scaling-stroke"
+        data-line="average"
+        data-testid={props.testId ? `${props.testId}-mean` : undefined}
+      />
+    </g>
+  );
+
   return (
     <svg
       ref={svg}
@@ -204,19 +276,44 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
           <stop offset="1" stop-color="var(--status-error)" />
         </linearGradient>
       </defs>
-      <line
-        x1="0"
-        x2={W}
-        y1={refY()}
-        y2={refY()}
-        stroke="var(--text-secondary)"
-        stroke-opacity="0.75"
-        stroke-width="1"
-        vector-effect="non-scaling-stroke"
-        data-testid={props.testId ? `${props.testId}-ideal` : undefined}
-      />
-      <Layer over={false} />
-      <Layer over={true} />
+      {/* No sample at all: nothing to read against the ideal, so no rule either. */}
+      <Show when={series().mean.some(p => p.v !== null)}>
+        <line
+          x1="0"
+          x2={W}
+          y1={refY()}
+          y2={refY()}
+          stroke="var(--text-secondary)"
+          stroke-opacity="0.75"
+          stroke-width="1"
+          vector-effect="non-scaling-stroke"
+          data-testid={props.testId ? `${props.testId}-ideal` : undefined}
+        />
+      </Show>
+      <Show when={props.statusColours ?? true} fallback={<Lines />}>
+        <Layer over={false} />
+        <Layer over={true} />
+      </Show>
+      {/* Off the scale: short upright ticks (a 3 px tall, 1 px wide comb, every
+          3 px) along the top edge, in the highest line's colour; unlike the
+          lowest line's 2 px dashes, which lie flat. */}
+      <For each={offScale()}>
+        {r => (
+          <line
+            x1={r.x0}
+            x2={Math.max(r.x1, r.x0 + 1)}
+            y1={INSET * 0.75}
+            y2={INSET * 0.75}
+            stroke="currentColor"
+            stroke-opacity="0.8"
+            stroke-width="3"
+            stroke-dasharray="1 2"
+            stroke-linecap="butt"
+            vector-effect="non-scaling-stroke"
+            data-off-scale=""
+          />
+        )}
+      </For>
       <Show when={last()}>
         {p => (
           <line
@@ -224,7 +321,9 @@ export function CpuLoadChart(props: CpuLoadChartProps): JSX.Element {
             x2={p().x}
             y1={p().y}
             y2={p().y}
-            stroke={p().over ? 'var(--status-error)' : 'currentColor'}
+            stroke={
+              p().over && (props.statusColours ?? true) ? 'var(--status-error)' : 'currentColor'
+            }
             stroke-width="4"
             stroke-linecap="round"
             vector-effect="non-scaling-stroke"
