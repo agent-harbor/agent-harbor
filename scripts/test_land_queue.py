@@ -663,6 +663,125 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertNotIn("below the batch tip", self.sent("host-two:two@mgr")[0])
         self.assertEqual(q.metrics["landing_notify_failures_total"], 0)
 
+    # -- merge messages in a public history --------------------------------
+
+    def set_repo_config(self, text: str) -> None:
+        """Publishes ``landing/<repo>/config.toml`` to the record store, as an operator does."""
+
+        def apply() -> list[Path]:
+            path = self.manager_store.root / "config.toml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            return [path]
+
+        self.manager_store.write(apply, "test: repository config")
+
+    def merge_message(self, commit: str) -> str:
+        """The commit's message exactly as stored: everything after the header."""
+
+        return self.run_git(self.origin, "cat-file", "commit", commit).stdout.split("\n\n", 1)[1]
+
+    def test_without_public_history_the_merge_message_is_unchanged(self) -> None:
+        """agent-harbor's store sets no ``public_history``: its merges read exactly as before."""
+
+        q = self.make_queue()
+        for name, config in (("absent", None), ("other", 'mode = "direct"\n'), ("off", "public_history = false\n")):
+            if config is not None:
+                self.set_repo_config(config)
+            sha = self.push(self.session(name), (f"{name}.rs", f"fn {name}\n"))
+            self.assertTrue(q.step())
+            self.assertEqual(self.merge_message(self.agents()), (
+                f"Merge {name} ({sha[:12]}) into agents\n\n"
+                f"Landed by the landing queue for session host-{name}:{name}@mgr.\n\n"
+                f"Landing-Branch: {name}\nLanding-Snapshot: {sha}\n"
+            ), config)
+        self.assertEveryTipGated()
+
+    def test_a_public_history_merge_names_no_session(self) -> None:
+        self.set_repo_config('mode = "direct"\npublic_history = true\n')
+        sha = self.push(self.session("feat"), ("feature.rs", "fn feature\n"))
+        q = self.make_queue()
+        self.assertTrue(q.step())
+        message = self.merge_message(self.agents())
+        self.assertEqual(message, (
+            f"Merge feat ({sha[:12]}) into agents\n\n"
+            "Landed by the landing queue.\n\n"
+            f"Landing-Branch: feat\nLanding-Snapshot: {sha}\n"
+        ))
+        self.assertNotIn("host-feat", message)
+        self.assertNotIn("@mgr", message)
+        self.assertEqual(self.landed_snapshots(self.base), [sha], "the trailers still parse")
+        self.assertEveryTipGated()
+
+    def test_a_public_history_still_tells_the_session_by_its_handle_of_its_landing_and_its_bounce(self) -> None:
+        """Notices and bounce records are private (the hub, the record store): they keep the session."""
+
+        self.set_repo_config("public_history = true\n")
+        a, b = self.session("a"), self.session("b")
+        asha = self.push(a, ("README.md", "from a\n"))
+        bsha = self.push(b, ("README.md", "from b\n"))
+        q = self.make_queue()
+        q.state["seen"] = {"a": {"sha": asha, "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [asha])
+        landed = self.sent("host-a:a@mgr")
+        self.assertEqual(len(landed), 1, landed)
+        self.assertTrue(landed[0].startswith(f"landing queue: a @ {asha[:12]} landed on agents"), landed)
+        q.step()  # b waited behind a (§3.2), and now conflicts with agents
+        record = self.bounce("b", bsha)
+        self.assertEqual((record["reason"], record["session"]), (lq.CONFLICT, "host-b:b@mgr"))
+        self.assertEqual(len(self.sent("host-b:b@mgr")), 1)
+
+    def test_a_malformed_public_history_is_a_queue_error_and_lands_nothing(self) -> None:
+        """A typo on a public repository must stop landing, never publish session handles."""
+
+        self.set_repo_config('public_history = "true"\n')
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertEqual(self.agents(), self.base, "nothing landed")
+        self.assertEqual(self.gate_log(), [], "nothing was gated")
+        self.assertIsNone(self.bounce("one", one), "and no candidate is bounced for it")
+        self.assertEqual(q.state["queue_error"]["codes"], ["public_history_malformed"])
+        [alert] = self.sent("ops-host:ops@mgr")
+        self.assertIn("public_history", alert)
+        self.assertIn("config.toml", alert)
+        self.assertIn("landing_queue_errors_total 1", (self.tmp / "q.prom").read_text())
+        self.assertFalse(q.step(), "the queue pauses after its own error")
+
+        self.set_repo_config("public_history = true\n")
+        q.suspect_until = 0.0
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one], "the candidate lands once the setting is fixed")
+        self.assertNotIn("host-one", self.merge_message(self.agents()))
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEveryTipGated()
+
+    def test_public_history_is_false_only_when_absent_or_false_and_fails_closed_otherwise(self) -> None:
+        store = lq.Store(self.tmp / "settings-store")
+        self.assertFalse(store.public_history(), "no config.toml")
+        store.root.mkdir(parents=True)
+        path = store.root / "config.toml"
+        for text, expected in (
+            ("public_history = true\n", True),
+            ("public_history = false\n", False),
+            ('mode = "queue"\n', False),
+            ("", False),
+        ):
+            path.write_text(text)
+            self.assertIs(store.public_history(), expected, text)
+        for text in (
+            'public_history = "true"\n',
+            "public_history = 1\n",
+            "public_history = [true]\n",
+            "public_history = True\n",  # not TOML
+        ):
+            path.write_text(text)
+            with self.assertRaises(lq.LandQueueError, msg=text) as raised:
+                store.public_history()
+            self.assertIn("public_history", str(raised.exception))
+            self.assertIn(str(path), str(raised.exception))
+
     # -- notices by handle (§5.1, §5.2; §7 tests 16 and 17) ----------------
 
     def test_a_notice_to_a_session_on_another_host_goes_through_the_hub_by_handle(self) -> None:

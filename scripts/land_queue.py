@@ -414,6 +414,36 @@ class Store:
             return "direct"
         return mode if mode in ("queue", "direct") else "direct"
 
+    def public_history(self) -> bool:
+        """Whether the target's history is public: ``public_history = true`` in ``config.toml``.
+
+        A public repository's merge messages name no session, because a
+        session's handle names internal hosts and managers; notices and bounce
+        records stay private and keep it. A missing ``config.toml``, or one
+        without the key, is ``false``: the private history agent-harbor has
+        always had. Unlike ``mode``, this setting fails closed: a key that is
+        present with any value but a TOML boolean (``"true"``, ``1``), or a
+        ``config.toml`` that cannot be read or parsed (``public_history =
+        True`` is not TOML), raises ``LandQueueError`` naming the key and the
+        file, so a typo on a public repository stops landing instead of
+        publishing session handles.
+        """
+
+        path = self.root / "config.toml"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise LandQueueError(f"cannot read public_history from {path}: {error}") from error
+        try:
+            value = tomllib.loads(text).get("public_history", False)
+        except tomllib.TOMLDecodeError as error:
+            raise LandQueueError(f"cannot read public_history from {path}: {error}") from error
+        if not isinstance(value, bool):
+            raise LandQueueError(f"public_history in {path} must be a TOML boolean (true or false), not {value!r}")
+        return value
+
     def github_app(self) -> dict | None:
         """This repository's ``[github_app]`` setting (§6): ``app_id`` and ``installation_id``, or None.
 
@@ -1402,6 +1432,7 @@ class Queue:
         """Merges ``candidates`` onto ``base`` in order; returns what merged and what bounced."""
 
         self._clean_checkout(base)
+        public = self.store.public_history()
         merged: list[Merged] = []
         bounces: list[Bounce] = []
         for cand in candidates:
@@ -1411,9 +1442,11 @@ class Queue:
                 # would make no commit, and the batch would "land" the base).
                 self.state["handled"][cand.branch] = cand.sha
                 continue
+            # A public history gets no session handle (``Store.public_history``).
+            landed_by = "Landed by the landing queue." if public else f"Landed by the landing queue for session {cand.session}."
             message = (
                 f"Merge {cand.branch} ({cand.sha[:12]}) into {self.c.target}\n\n"
-                f"Landed by the landing queue for session {cand.session}.\n\n"
+                f"{landed_by}\n\n"
                 f"Landing-Branch: {cand.branch}\nLanding-Snapshot: {cand.sha}\n"
             )
             result = self._git("merge", "-q", "--no-ff", "--no-verify", "-m", message, cand.sha, check=False)
@@ -2031,6 +2064,13 @@ class Queue:
             if self.c.clock() < self.suspect_until:
                 # The gate host is suspected or the queue hit its own error:
                 # a split batch's remaining candidates wait too.
+                return
+            try:
+                # Read before merging: a malformed setting must stop landing,
+                # never land with session handles in a public history (P4).
+                self.store.public_history()
+            except LandQueueError as error:
+                self.on_queue_error(["public_history_malformed"], str(error), None)
                 return
             base = self._fetch_target()
             merged, bounces = self.merge_batch(base, candidates)
