@@ -86,7 +86,13 @@ model API.**
   comes from `npm install --package-lock-only --ignore-scripts` on its
   tarball; its dependency hash from the fixed-output fetch (fetcher version
   2). `scripts/check-agent-archive-coverage.py` gates the
-  `agent-requests/minimax-code/` change points over the window.
+  `agent-requests/minimax-code/` change points over the window. Captured
+  2026-11-25 from each version's ACP session (the tools of its first
+  `/v1/messages` request): 0.7.7 rewrote six tool descriptions (`ask_user`'s
+  among them; its schema is unchanged) and `mcp_invoke`'s `arguments`; 0.7.8
+  rewrote `skill`, `task` and `task_append` and added `tool_search`'s
+  `namespace` parameter; 0.7.9 equals 0.7.8. So the archives are 0.7.6, 0.7.7
+  and 0.7.8.
 
 ## Integration Path Decision: native `AgentSoftware` adapter (plus the existing OpenCode provider mapping)
 

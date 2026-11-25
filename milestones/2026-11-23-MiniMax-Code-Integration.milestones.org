@@ -429,14 +429,14 @@
 
 ** M21: Rolling-Window Release Tracking
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M15
    :END:
 
    Weekly npm releases need the rolling window and CM3 upkeep from the start.
 
 *** Deliverables
-    - [ ] =nix/agent-versions.nix= entries from npm; per-version fixtures
+    - [X] =nix/agent-versions.nix= entries from npm (=minimax-code= 0.7.6–0.7.9, default 0.7.6; per-version lock files under =nix/npm/minimax-code/=, built by =minimax-code-version=, =bin/mcode-<version>= in =agentVersionMatrix=, =mcode --version= in =checks.agent-version-packaging=); per-version fixtures: change-point =tools.json= archives at 0.7.6, 0.7.7 and 0.7.8 (0.7.9 resolves to 0.7.8), and =minimax-code= moved from the allowlist into =scripts/check-agent-archive-coverage.py='s =TOOLS=
 
 *** Verification
     - The rolling-window check covers minimax-code
