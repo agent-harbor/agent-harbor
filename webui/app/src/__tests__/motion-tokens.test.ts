@@ -76,6 +76,14 @@ describe('motion tokens (Design-System.md, "Motion")', () => {
     }
   });
 
+  it('a question row grows at the fast token (feedback.md FB-27)', () => {
+    // The operator (2026-11-25): "The default speed for expanding
+    // questions/feedback-requests should be higher".
+    expect(declarations('.question-expand').get('transition')).toBe(
+      'grid-template-rows var(--motion-duration-fast) var(--motion-ease-standard)',
+    );
+  });
+
   it('no stylesheet reads prefers-reduced-motion itself: data-motion is the one switch', () => {
     expect(css).not.toMatch(/@media\s*\(prefers-reduced-motion/);
     expect(css).not.toContain('.reduce-motion');

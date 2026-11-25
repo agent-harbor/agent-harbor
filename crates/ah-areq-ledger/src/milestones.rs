@@ -36,6 +36,11 @@ pub struct Milestone {
     /// 2026-11-24; `specs/Manager-Agent.md` `FM-AREQ42`), separately from
     /// `:status: completed`.
     pub review_passed: bool,
+    /// The checkboxes of its `*** Deliverables` section that are ticked
+    /// (`- [x]`), and all of them (the home tree's progress pies, operator
+    /// 2026-11-24: "We can count the deliverables for the circles").
+    pub deliverables_done: u32,
+    pub deliverables_total: u32,
 }
 
 /// The first word of a passed review's `:review:` value.
@@ -105,6 +110,7 @@ pub fn parse_plan_doc(content: &str) -> PlanDoc {
 enum Part {
     Intro,
     Planning,
+    Deliverables,
     Other,
 }
 
@@ -143,6 +149,8 @@ pub fn parse_milestones(content: &str) -> Vec<Milestone> {
                             status: "unknown".to_string(),
                             cites: BTreeSet::new(),
                             review_passed: false,
+                            deliverables_done: 0,
+                            deliverables_total: 0,
                         },
                         String::new(),
                     ));
@@ -157,12 +165,28 @@ pub fn parse_milestones(content: &str) -> Vec<Milestone> {
         if let Some(sub) = line.strip_prefix("*** ") {
             part = if PLANNING_SECTIONS.contains(&sub.trim()) {
                 Part::Planning
+            } else if sub.trim().eq_ignore_ascii_case("Deliverables") {
+                Part::Deliverables
             } else {
                 Part::Other
             };
             continue;
         }
         let trimmed = line.trim();
+        if part == Part::Deliverables {
+            // `- [x]`/`- [X]` is done; `- [ ]` and `- [-]` (in progress) are not.
+            if let Some(rest) = trimmed.strip_prefix("- [").or_else(|| trimmed.strip_prefix("+ ["))
+            {
+                let mark = rest.chars().next();
+                if rest.chars().nth(1) == Some(']') {
+                    milestone.deliverables_total += 1;
+                    if matches!(mark, Some('x' | 'X')) {
+                        milestone.deliverables_done += 1;
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(status) = trimmed.strip_prefix(":status:") {
             if part == Part::Intro && milestone.status == "unknown" {
                 milestone.status = status.trim().to_string();
@@ -225,6 +249,51 @@ mod tests {
 * Appendix
 ** NOTE: not a milestone FM-AREQ5
 ";
+
+    #[test]
+    fn deliverables_count_ticked_and_all_checkboxes_of_the_section() {
+        let plan = "\
+* Milestones
+** M1: One
+   :PROPERTIES:
+   :status: active
+   :END:
+   - [x] not a deliverable (the intro)
+*** Deliverables
+    - [x] done
+    - [X] done too
+    - [ ] open
+    - [-] in progress
+    - plain line, no box
+*** Verification
+    - [x] not a deliverable either
+** M2: Two
+*** Deliverables
+    - [ ] open
+";
+        let milestones = parse_milestones(plan);
+        assert_eq!(
+            (
+                milestones[0].deliverables_done,
+                milestones[0].deliverables_total
+            ),
+            (2, 4)
+        );
+        assert_eq!(
+            (
+                milestones[1].deliverables_done,
+                milestones[1].deliverables_total
+            ),
+            (0, 1)
+        );
+        // The fixture above: one open deliverable in FM15, none in FM16.
+        let fixture = parse_milestones(PLAN);
+        assert_eq!(
+            (fixture[0].deliverables_done, fixture[0].deliverables_total),
+            (0, 1)
+        );
+        assert_eq!(fixture[1].deliverables_total, 0);
+    }
 
     #[test]
     fn milestones_cite_from_intro_and_spec_changes_only() {

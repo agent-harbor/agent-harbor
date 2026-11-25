@@ -11,7 +11,8 @@ import { createRoot } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createFleetPulseVM } from '../../components/fleet-pulse/fleet-pulse-vm';
-import { createFleetSim, createSimFleetPulseServices } from '../fleet-sim';
+import { createFleetSim, createSimFleetPulseServices, type SimScenario } from '../fleet-sim';
+import { simBalance, simRemedies } from '../fleet-sim-balance';
 
 afterEach(() => vi.useRealTimers());
 
@@ -110,18 +111,75 @@ describe('the simulated day', () => {
 });
 
 describe('near the practical limit', () => {
-  it('is where the limit scenario runs: the dialog reassures and asks for no answers', async () => {
+  async function stateOf(scenario: SimScenario) {
     let vm!: ReturnType<typeof createFleetPulseVM>;
     const dispose = createRoot(d => {
-      vm = createFleetPulseVM(createSimFleetPulseServices({ scenario: 'limit', seed: 11 }));
+      vm = createFleetPulseVM(createSimFleetPulseServices({ scenario, seed: 11 }));
       vm.open();
       return d;
     });
-    await vi.waitFor(() => expect(vm.practicalLimit().state).toBe('near-practical-limit'), {
+    await vi.waitFor(() => expect(vm.practicalLimit().state).not.toBe('normal'), {
       timeout: 3000,
     });
-    expect(vm.practicalLimit().share!).toBeGreaterThanOrEqual(0.8);
-    expect(vm.practicalLimit().activeHours).toBeGreaterThanOrEqual(25);
+    const limit = vm.practicalLimit();
     dispose();
+    return limit;
+  }
+
+  it('is where the limit scenario runs: nothing reasonable is left', async () => {
+    const limit = await stateOf('limit');
+    expect(limit.state).toBe('near-practical-limit');
+    expect(limit.share!).toBeGreaterThanOrEqual(0.8);
+    expect(limit.activeHours).toBeGreaterThanOrEqual(25);
+    // The snapshot carries the state, as the hub will.
+    const b = await createSimFleetPulseServices({ scenario: 'limit', seed: 11 }).balance();
+    expect(b.state === 'ready' && b.value.operator?.near_limit).toBe('near-practical-limit');
+  });
+
+  it('leaves remedies where the away hours go unused and the interview is open', async () => {
+    const limit = await stateOf('remedies-left');
+    expect(limit.state).toBe('remedies-left');
+    expect(limit.left.map(r => r.action).slice(0, 2)).toEqual([
+      'operator.away_work',
+      'operator.delegate',
+    ]);
+  });
+});
+
+describe('acquisition capped', () => {
+  it('reports the cap and offers only the free inference remedies', async () => {
+    const services = createSimFleetPulseServices({ scenario: 'capped', seed: 11 });
+    const b = await services.balance();
+    if (b.state !== 'ready') throw new Error('balance not ready');
+    expect(b.value.inference).toEqual({ acquisition: 'capped', reason: 'policy' });
+    expect(b.value.pools[0]!.state).toContain('inference');
+    const r = await services.remedies();
+    if (r.state !== 'ready') throw new Error('remedies not ready');
+    expect(r.value.map(x => x.action)).not.toContain('inference.upgrade_plan');
+    // The same fleet with acquisition open is offered the next plan.
+    const sim = createFleetSim({ scenario: 'capped', seed: 11 });
+    const snapshot = simBalance(sim.state());
+    snapshot.inference = { acquisition: 'open', reason: null };
+    expect(simRemedies(snapshot, sim.state()).map(x => x.action)).toContain(
+      'inference.upgrade_plan',
+    );
+  });
+});
+
+describe('the away-hours remedy', () => {
+  it('is offered first where the operator binds and capacity idles while they are away', async () => {
+    for (const scenario of ['away', 'remedies-left'] as const) {
+      const services = createSimFleetPulseServices({ scenario, seed: 11 });
+      const r = await services.remedies();
+      if (r.state !== 'ready') throw new Error('remedies not ready');
+      expect(r.value[0]?.action, scenario).toBe('operator.away_work');
+      expect(r.value[0]!.summary).toMatch(
+        /^Use the hours you're away by asking the manager to plan for them: \d+ session-hours (of compute )?unused last week$/,
+      );
+      expect(r.value[0]!.runs_inline).toBe(true);
+      // Accepting it opens a Manager conversation.
+      const accepted = await services.acceptRemedy(r.value[0]!);
+      expect(accepted.state === 'ready' && accepted.value.href).toBe('/c/conv-away-hours');
+    }
   });
 });
