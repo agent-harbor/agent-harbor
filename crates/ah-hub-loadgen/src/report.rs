@@ -25,6 +25,10 @@ fn p99_target_ms(name: &str) -> Option<f64> {
         target::LIST_SIDEBAR | target::LIST_PAGE => Some(100.0),
         target::INBOX => Some(50.0),
         target::WATCH_FIRST_FRAME => Some(50.0),
+        // Not an HPA-AREQ2 target; listed against the inbox's, the nearest
+        // polled read.
+        target::ACCOUNT_LIMITS => Some(50.0),
+        target::ACCOUNT_LIMITS_EVENTS_FIRST => Some(50.0),
         _ => None,
     }
 }
@@ -136,6 +140,8 @@ impl Report {
             "watch_cards": args.watch_cards,
             "cli_pollers": args.cli_pollers,
             "scheduler_pollers": args.scheduler_pollers,
+            "wrappers": args.wrappers,
+            "wrapper_streams": args.wrapper_streams,
             "warmup_secs": args.warmup_secs,
         });
         Self {
