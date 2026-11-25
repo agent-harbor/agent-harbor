@@ -643,6 +643,11 @@ def guard_reasons(snap: dict, first: dict, limits: dict) -> list[str]:
     return out
 
 
+def guard_rules(reasons: list[str]) -> list[str]:
+    """Which rules the reasons name (load, memory, swap), without their changing figures."""
+    return sorted({r.split()[0] if not r.startswith("memory") else "memory" for r in reasons})
+
+
 GUARD_LIMITS = {"load1_max": 16, "free_pct_min_when_warning": 20, "swap_growth_mb_max": 1024}
 
 
@@ -671,6 +676,10 @@ class LoadGuard:
             if paused_at is None:
                 paused_at = snap["at"]
                 print(f"    guard: pausing ({'; '.join(reasons)})", flush=True)
+            elif guard_rules(reasons) != guard_rules(checks[-2]["reasons"]):
+                # A new line whenever the rules holding the pause change (a load
+                # pause that turns into a swap pause must be visible in the log).
+                print(f"    guard: still paused, now ({'; '.join(reasons)})", flush=True)
             time.sleep(self.recheck_secs)
 
 

@@ -25,6 +25,8 @@ Doubles, and why each is justified:
   the shape run_utterance writes (checked against a real one in
   test_run_utterance_with_the_real_vad), produced by an ideal VAD that
   pauses exactly `value` after each gap at least that long.
+- A scripted guard.host_load in test_guard_prints_when_the_pause_reason_changes:
+  the host's real load, memory and swap cannot be steered by a test.
 """
 
 import asyncio
@@ -217,6 +219,20 @@ def test_guard_reasons(log):
     assert es.guard_reasons(snap(mp="normal", free=10), first, lim) == []
     assert es.guard_reasons(snap(swap=11100.0), first, lim)[0].startswith("swap grew 1100 MB")
     assert es.guard_reasons(snap(swap=11000.0), first, lim) == []
+
+
+def test_guard_prints_when_the_pause_reason_changes(log, tmp_path, monkeypatch, capsys):
+    seq = [snap(load1=24.5, swap=10000.0), snap(load1=20.0, swap=10000.0), snap(load1=6.0, swap=11500.0),
+           snap(load1=6.5, swap=11600.0), snap(load1=6.0, swap=10500.0)]
+    monkeypatch.setattr(es.guard, "host_load", lambda: dict(seq.pop(0), at=1.0))
+    (tmp_path / "first.json").write_text(json.dumps(snap(swap=10000.0)))
+    lg = es.LoadGuard(tmp_path / "first.json", recheck_secs=0)
+    checks, pauses = [], []
+    lg.wait_clear(checks, pauses)
+    out = capsys.readouterr().out.splitlines()
+    log(out)
+    assert len(out) == 2 and "load 24.5" in out[0] and "now (swap grew 1500 MB" in out[1]
+    assert len(checks) == 5 and len(pauses) == 1
 
 
 def test_label_dictation_synthetic(log):
