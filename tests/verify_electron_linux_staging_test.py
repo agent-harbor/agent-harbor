@@ -49,11 +49,19 @@ class StagedPackagesAreReadable(unittest.TestCase):
             path = source / name
             path.write_bytes(b"package\n")
             path.chmod(0o600)  # what a umask-077 runner downloads
+        workspace = Path(tempfile.mkdtemp(prefix="stage-ws-"))
         script = f'{stage_function()}\numask 077\nstage_nfpm_packages {fmt} "{source}"\n'
         out = subprocess.run(
-            ["bash", "-c", script], check=True, capture_output=True, text=True
+            ["bash", "-c", script],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=workspace,
         ).stdout.strip()
-        self.addCleanup(subprocess.run, ["rm", "-rf", "--", out, str(source)])
+        self.addCleanup(subprocess.run, ["rm", "-rf", "--", str(workspace), str(source)])
+        # The directory must be inside the working directory (the checkout in
+        # CI), not in /tmp, where the Docker daemon may not see it.
+        self.assertEqual(Path(out).parent.resolve(), workspace.resolve())
         return Path(out)
 
     def assert_world_readable(self, staged: Path, expected: int) -> None:
