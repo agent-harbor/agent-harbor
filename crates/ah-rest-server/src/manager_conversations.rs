@@ -306,6 +306,17 @@ impl ConversationStore {
     }
 
     /// Whether the conversation exists.
+    /// The operator's first message of each conversation the operator
+    /// started, with when it was sent (the composer's prompt history).
+    pub fn first_operator_messages(&self) -> Vec<(String, DateTime<Utc>)> {
+        self.lock()
+            .values()
+            .filter_map(|stored| stored.turns.first())
+            .filter(|turn| turn.author == TurnAuthor::Operator)
+            .map(|turn| (turn.text.clone(), turn.at))
+            .collect()
+    }
+
     pub fn exists(&self, id: &str) -> bool {
         self.lock().contains_key(id)
     }
