@@ -7,6 +7,9 @@ export default {
   dashboard: {
     title: 'Dashboard',
   },
+  settings: {
+    title: 'Settings',
+  },
   'keyboard-shortcuts': {
     title: 'Keyboard Shortcuts',
   },
