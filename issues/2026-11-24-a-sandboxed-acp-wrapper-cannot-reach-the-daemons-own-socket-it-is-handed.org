@@ -100,6 +100,9 @@
         inside it);
      c. do not choose the direct route when the sandbox cannot carry the
         daemon's socket directory (fall back to the recorder's socket).
-   - macOS fails differently: Seatbelt denies the unix-socket connect
-     (=Operation not permitted=) rather than the socket being hidden. That
-     is tracked in its own issue (to be filed).
+   - macOS failed differently: Seatbelt denied the unix-socket connect
+     (=Operation not permitted=) rather than the socket being hidden. Fixed
+     on 2026-11-25 by admitting each handed task-manager socket by its exact
+     path (=macos_sandbox_task_manager_sockets=); the other endpoints the
+     macOS workload is handed are tracked in
+     [[file:2026-11-25-the-macos-sandbox-admits-no-connect-to-the-recorder-command-trace-and-safety-prompt-sockets-it-hands-the-workload.org][2026-11-25-the-macos-sandbox-admits-no-connect-to-the-recorder-command-trace-and-safety-prompt-sockets-it-hands-the-workload]].

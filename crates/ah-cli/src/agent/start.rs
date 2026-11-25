@@ -2015,6 +2015,106 @@ fn sandbox_task_manager_socket_dirs(
     dirs
 }
 
+/// File names of the daemon sockets no sandboxed workload may connect to,
+/// whatever directory they are in: the control socket (`daemon.sock`,
+/// [`ah_server::paths::default_control_socket_path`]) and the ACP socket
+/// (`acp.sock`). [`macos_sandbox_task_manager_sockets`] refuses to admit a
+/// handed "task-manager socket" by either name.
+#[cfg(target_os = "macos")]
+const DAEMON_PRIVATE_SOCKET_NAMES: &[&str] = &["daemon.sock", "acp.sock"];
+
+/// The sockets of the daemon this launch's recorder reports to that a
+/// sandboxed workload must never reach: its control socket
+/// ([`recording_daemon_control_socket`]) and the control and ACP sockets its
+/// PID file publishes. Read from this process's environment, so callers must
+/// run it before the daemon coordinates are scrubbed.
+#[cfg(target_os = "macos")]
+fn recording_daemon_private_sockets() -> Vec<PathBuf> {
+    let mut sockets = vec![recording_daemon_control_socket()];
+    let pid_file = recording_daemon_pid_file();
+    match ah_server::pidfile::read_pid_file_opt(&pid_file) {
+        Ok(Some(published)) => {
+            sockets.push(published.control_sock);
+            sockets.extend(published.acp_sock);
+        }
+        Ok(None) => {}
+        // An unreadable PID file publishes nothing; the sockets it would have
+        // named stay refused by name ([`DAEMON_PRIVATE_SOCKET_NAMES`]) unless
+        // the daemon was started with custom ones, which the launch then
+        // cannot tell apart from a task-manager socket.
+        Err(err) => tracing::warn!(
+            pid_file = %pid_file.display(),
+            error = %err,
+            "macOS sandbox: cannot read the daemon's PID file for the sockets it publishes"
+        ),
+    }
+    sockets
+}
+
+/// The paths a macOS-sandboxed launch admits a connect to, and carries
+/// read-only, for the task-manager sockets it hands its workload:
+///
+/// * `recorder_socket`, the recorder's (`--task-manager-socket` or
+///   `AH_TASK_MANAGER_SOCKET`);
+/// * `agent_socket`, the agent's own `--task-manager-socket`
+///   ([`ah_agents::AgentLaunchConfig::task_manager_socket`]), the daemon's own
+///   socket on the "Direct to the daemon's own socket" route
+///   ([`RecordedAcpEventRoute::DirectToDaemonSocket`]).
+///
+/// With the network denied, Seatbelt admits a Unix-socket connect only to a
+/// path the profile names, so a socket left out here is refused with `EPERM`:
+/// before this, neither was named and the Harbor ACP wrapper failed with
+/// "connect direct task-manager socket …: Operation not permitted"
+/// (`specs/Sandboxing/Local-Sandboxing-on-macOS.md` §5.2; `specs/ACP.md` §
+/// "Which daemon a recorded launch reports to").
+///
+/// Each socket is admitted once, as given and as resolved
+/// ([`crate::sandbox::seatbelt_path_forms`]: Seatbelt matches the resolved
+/// path, `/private/var/…` for `/var/…`). Exact paths only: never a directory,
+/// and never a socket in `never_admitted` (the daemon's control and ACP
+/// sockets, [`recording_daemon_private_sockets`]) or named like one
+/// ([`DAEMON_PRIVATE_SOCKET_NAMES`]), even if a caller hands one as its
+/// task-manager socket, directly or through a symbolic link: every form is
+/// checked.
+#[cfg(target_os = "macos")]
+fn macos_sandbox_task_manager_sockets(
+    recorder_socket: Option<&Path>,
+    agent_socket: Option<&Path>,
+    never_admitted: &[PathBuf],
+) -> Vec<PathBuf> {
+    let is_private = |path: &Path| {
+        let private_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| DAEMON_PRIVATE_SOCKET_NAMES.contains(&name));
+        private_name
+            || never_admitted
+                .iter()
+                .any(|private| ah_core::task_manager_wire::same_socket_path(private, path))
+    };
+    let mut forms: Vec<PathBuf> = Vec::new();
+    for socket in [recorder_socket, agent_socket].into_iter().flatten() {
+        // Every form is checked, not only the path as handed: the resolved
+        // form follows a symbolic link at the socket itself, so a handed
+        // `tm.sock` linking to `daemon.sock` resolves to the control socket.
+        let socket_forms = crate::sandbox::seatbelt_path_forms(socket);
+        if !socket.is_absolute() || socket_forms.iter().any(|form| is_private(form)) {
+            tracing::warn!(
+                socket = %socket.display(),
+                "macOS sandbox: not admitting a connect to a handed task-manager socket that is \
+                 (or resolves to) the daemon's control or ACP socket, or not an absolute path"
+            );
+            continue;
+        }
+        for form in socket_forms {
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    forms
+}
+
 async fn resolve_devcontainer_starting_point_image_with<T, S, SFut, E, EFut, V, VFut, M, MFut>(
     from_snapshot: Option<&str>,
     starting_point: Option<&StartingPointMode>,
@@ -10469,6 +10569,17 @@ impl AgentStartArgs {
         // scrub removes the first two (`scrub_internal_env_vars_after`); the
         // agent's managed `HOME` replaces the user's only in the agent's own
         // environment.
+        // The daemon's control and ACP sockets, which the macOS sandbox arm
+        // never admits a connect to even when a task-manager socket it is
+        // handed names one (`macos_sandbox_task_manager_sockets`). Resolved,
+        // like the hidden state, before the scrub removes the daemon
+        // coordinates they are read from.
+        #[cfg(target_os = "macos")]
+        let daemon_private_sockets = if self.sandbox {
+            recording_daemon_private_sockets()
+        } else {
+            Vec::new()
+        };
         #[cfg(target_os = "macos")]
         let hidden_state_paths = scrub_internal_env_vars_after(|| {
             if self.sandbox {
@@ -10854,6 +10965,37 @@ impl AgentStartArgs {
                         }
                     }
                 }
+                // The task-manager sockets the workload is handed: the
+                // recorder's (`--task-manager-socket` or
+                // `AH_TASK_MANAGER_SOCKET`) and the agent's own
+                // `--task-manager-socket` (`config`), which on the direct
+                // route to the daemon's own socket is the daemon's
+                // (`specs/ACP.md` § "Which daemon a recorded launch reports
+                // to"). Each is admitted by its exact path and its resolved
+                // form, and carried read-only by that exact path, not its
+                // directory: the daemon's lies in `$AH_HOME` beside the
+                // agent's writable managed home, which a directory carry
+                // would seal. The daemon's control and ACP sockets are never
+                // admitted (`macos_sandbox_task_manager_sockets`).
+                let recorder_task_manager_socket = self
+                    .task_manager_socket
+                    .clone()
+                    .or_else(|| std::env::var_os("AH_TASK_MANAGER_SOCKET").map(PathBuf::from));
+                let task_manager_socket_forms = macos_sandbox_task_manager_sockets(
+                    recorder_task_manager_socket.as_deref(),
+                    config.task_manager_socket.as_deref(),
+                    &daemon_private_sockets,
+                );
+                for form in &task_manager_socket_forms {
+                    tracing::info!(
+                        socket = %form.display(),
+                        "macOS sandbox: admitting a connect to a task-manager socket the workload \
+                         is handed"
+                    );
+                    if !unix_socket_allow.contains(form) {
+                        unix_socket_allow.push(form.clone());
+                    }
+                }
 
                 // MACSB-AREQ2 (specs/Sandboxing/Local-Sandboxing-on-macOS.md):
                 // the network-denied profile still lets the workload connect
@@ -10998,6 +11140,14 @@ impl AgentStartArgs {
                 for dir in &endpoint_dirs_read_only {
                     launcher_config =
                         launcher_config.deny_write(dir.to_string_lossy().into_owned());
+                }
+                // Each handed task-manager socket, carried read-only by its
+                // exact path (and its ancestors pinned against renaming), so
+                // the workload can neither unlink it nor bind a listener in
+                // its place while the rest of its directory keeps its grants.
+                for socket in &task_manager_socket_forms {
+                    launcher_config =
+                        launcher_config.deny_write(socket.to_string_lossy().into_owned());
                 }
                 // MACSB-AREQ2: the loopback carve-outs (ignored when the
                 // network is allowed).

@@ -9699,6 +9699,129 @@ fn the_linux_sandbox_carries_the_directory_of_the_socket_the_agent_is_handed() {
     );
 }
 
+/// The macOS sandbox admits a connect to exactly the task-manager sockets the
+/// workload is handed — the recorder's and, on the direct route to the
+/// daemon's own socket, the daemon's `$AH_HOME/task-manager.sock` — each as
+/// given and as Seatbelt resolves it (`/private/var/folders/…` for the
+/// temporary directory's `/var/folders/…`), and never a directory, the
+/// daemon's control socket or its ACP socket, even through a symbolic link.
+/// Before, the macOS arm named neither task-manager socket, so the Harbor ACP
+/// wrapper's connect was refused with `EPERM`.
+///
+/// Real directories and socket paths, no mocks: the helper's only input from
+/// the world is how each path resolves.
+///
+/// @tag acp
+/// @tag sandbox
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+/// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_sandbox_admits_exactly_the_task_manager_sockets_the_workload_is_handed() {
+    let log = create_test_log("macos-sandbox-admits-handed-task-manager-sockets");
+    // Every socket is handed through a symbolic link to its real directory,
+    // as `/var/folders/…` reaches `/private/var/folders/…`, so each has a
+    // resolved form distinct from the path it is handed as, wherever the
+    // temporary directory is.
+    let root = tempfile::tempdir().expect("scratch directory");
+    let real = root.path().join("real");
+    std::fs::create_dir_all(&real).expect("real directory");
+    let linked = root.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).expect("link to the real directory");
+    let ah_home = linked.join("ah-home");
+    let recorder_dir = linked.join("ah-task-create");
+    std::fs::create_dir_all(&ah_home).expect("AH_HOME");
+    std::fs::create_dir_all(&recorder_dir).expect("recorder socket directory");
+    let recorder_socket = recorder_dir.join("tm-4242-0.sock");
+    let daemon_socket = ah_home.join("task-manager.sock");
+    let control_socket = ah_home.join("daemon.sock");
+    let custom_control_socket = ah_home.join("c.sock");
+    let acp_socket = recorder_dir.join("acp.sock");
+    let never_admitted = vec![control_socket.clone(), custom_control_socket.clone()];
+    let resolved = |socket: &Path| {
+        socket
+            .parent()
+            .expect("socket parent")
+            .canonicalize()
+            .expect("canonical socket directory")
+            .join(socket.file_name().expect("socket name"))
+    };
+    assert_ne!(
+        resolved(&daemon_socket),
+        daemon_socket,
+        "precondition: the linked directory resolves elsewhere ({})",
+        linked.display()
+    );
+    let mut lines = Vec::new();
+    let mut admitted = |recorder: Option<&Path>, agent: Option<&Path>| {
+        let forms = macos_sandbox_task_manager_sockets(recorder, agent, &never_admitted);
+        lines.push(format!(
+            "recorder={recorder:?} agent={agent:?} -> {forms:?}"
+        ));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        forms
+    };
+
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&daemon_socket)),
+        vec![
+            recorder_socket.clone(),
+            resolved(&recorder_socket),
+            daemon_socket.clone(),
+            resolved(&daemon_socket),
+        ],
+        "the direct route to the daemon's own socket: the recorder's socket and the daemon's, \
+         each as handed and resolved, and nothing else; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&recorder_socket)),
+        vec![recorder_socket.clone(), resolved(&recorder_socket)],
+        "the agent handed the recorder's own socket: admitted once; log: {}",
+        log.display()
+    );
+    for private in [&control_socket, &custom_control_socket, &acp_socket] {
+        assert_eq!(
+            admitted(Some(&recorder_socket), Some(private)),
+            vec![recorder_socket.clone(), resolved(&recorder_socket)],
+            "{} is the daemon's control or ACP socket and is never admitted, even when handed \
+             as a task-manager socket; log: {}",
+            private.display(),
+            log.display()
+        );
+    }
+    assert_eq!(
+        admitted(None, Some(&resolved(&control_socket))),
+        Vec::<PathBuf>::new(),
+        "the control socket by its resolved path is refused too; log: {}",
+        log.display()
+    );
+    // A handed socket that is itself a symbolic link to the control socket
+    // resolves to it, and is refused although neither its name nor the path
+    // it is handed as is the control socket's.
+    std::fs::write(&control_socket, b"").expect("stand-in for the control socket");
+    let linked_socket = recorder_dir.join("tm-link.sock");
+    std::os::unix::fs::symlink(&control_socket, &linked_socket)
+        .expect("link to the control socket");
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&linked_socket)),
+        vec![recorder_socket.clone(), resolved(&recorder_socket)],
+        "a socket linked to the control socket is never admitted; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        admitted(Some(Path::new("relative/tm.sock")), None),
+        Vec::<PathBuf>::new(),
+        "a relative path names no socket the profile can match; log: {}",
+        log.display()
+    );
+    assert!(
+        admitted(None, None).is_empty(),
+        "no socket, nothing admitted; log: {}",
+        log.display()
+    );
+}
+
 /// The daemon sockets a recorded ACP launch weighs come from the daemon that
 /// will serve it: a running daemon that published its PID file owns only the
 /// socket it advertises, while with no daemon, a stale PID file or a daemon
