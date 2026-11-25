@@ -1045,11 +1045,12 @@ instructions card to make sure it looks good when sticked to both edges".
   is computed from the point's and the scroller's geometry on scroll and
   resize (`forkComposerEdge`, webui/shared/src/lib/activity-feed/
   fork-composer.ts), the rule `position: sticky` follows; the card shows its
-  "Fork Instructions · from HH:MM ↑/↓" strip only when stuck (CARD-36). A
+  "Fork Instructions · from HH:MM ↑/↓" strip only when stuck; inline it
+  shows only its × ("Cancel the fork") at the top right (CARD-36). A
   long session's virtual list keeps the fork's row rendered wherever the
   viewport is (`keepRowId`), so the stuck card never leaves the DOM. The
   rows after it are dimmed (`.af[data-dimmed]`, 45 %). Choosing another
-  point moves the slot, and the card with it; cancelling (the strip's ×,
+  point moves the slot, and the card with it; cancelling (the card's ×, inline or in the strip, or
   Esc in the composer) removes the slot, the card returns to the bottom,
   the point offers Fork here again and nothing is dimmed.
   **Placement.** Fork points (and so the slot) stand only between
