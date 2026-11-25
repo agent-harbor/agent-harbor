@@ -161,7 +161,7 @@ type SimArgs = { scenario: SimScenario; speed: 1 | 10 };
 export const SidebarSimulated: StoryObj<SimArgs> = {
   args: { scenario: 'busy', speed: 1 },
   argTypes: {
-    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away'] },
+    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away', 'limit'] },
     speed: { control: 'inline-radio', options: [1, 10] },
   },
   render: args => simSidebar(args.scenario, args.speed),
@@ -411,10 +411,19 @@ export const DialogFromCpu: Story = {
 export const DialogSimulated: StoryObj<SimArgs> = {
   args: { scenario: 'busy', speed: 10 },
   argTypes: {
-    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away'] },
+    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away', 'limit'] },
     speed: { control: 'inline-radio', options: [1, 10] },
   },
   render: args => simSidebar(args.scenario, Number(args.speed), 288, { focus: 'cpu' }),
+};
+
+/**
+ * Near the practical limit: your answers are the bottleneck, but the manager
+ * already resolves most blocked sessions and you have put in long hours, so
+ * the dialog reassures instead of asking you to answer faster.
+ */
+export const DialogNearLimit: Story = {
+  render: () => simSidebar('limit', 10, 288, {}),
 };
 
 /** The simulated busy fleet on a server of today: every gap's designed state, the indicators since the page opened. */

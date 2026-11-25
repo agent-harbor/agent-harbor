@@ -27,8 +27,19 @@
  * what is missing.
  */
 
-import { For, Match, Show, Switch, createMemo, onMount, type JSX } from 'solid-js';
+import {
+  For,
+  Match,
+  Show,
+  Switch,
+  createMemo,
+  createSignal,
+  createUniqueId,
+  onMount,
+  type JSX,
+} from 'solid-js';
 
+import { CpuBars } from '@agent-harbor/webui-shared/components/charts/CpuBars';
 import { CpuLoadChart } from '@agent-harbor/webui-shared/components/charts/CpuLoadChart';
 import { CpuProfile } from '@agent-harbor/webui-shared/components/charts/CpuProfile';
 import { Sparkline } from '@agent-harbor/webui-shared/components/charts/Sparkline';
@@ -45,17 +56,27 @@ import { formatRate } from '@agent-harbor/webui-shared/lib/fleet-summary/burn-gr
 import { fmtLoad } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 import {
   INDICATOR_BUCKET_MS,
+  bucketActivity,
   type IndicatorRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/indicators';
+import {
+  fmtCount,
+  sumAttention,
+  sumResponses,
+  surfaceHours,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/operator-numbers';
+import type { FleetCpuView } from '@agent-harbor/webui-shared/lib/ui-settings';
 import { scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
 import {
   CPU_TARGET,
+  cpuDemand,
   type ExecutorCpu,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 import {
   BOTTLENECK_PHRASE,
   CAPACITY_NAME,
   GAP_NEEDS,
+  RANGE_MS,
   binds,
   fmtDuration,
   fmtSessions,
@@ -72,7 +93,7 @@ import {
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
 import { ResponseIcon, burnGlyph } from './FleetPulseStrip';
-import type { FleetPulseVM, Indicator } from './fleet-pulse-vm';
+import type { ActivitySpan, FleetPulseVM, Indicator } from './fleet-pulse-vm';
 
 const FACTOR_NAME: Record<Factor, string> = {
   operator: 'Operator',
@@ -95,7 +116,8 @@ const clockTime = (t: number) =>
   new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
 const dayTime = (t: number) =>
   new Date(t).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
-const timeFormat = (range: SummaryRange) => (range === '7d' ? dayTime : clockTime);
+const timeFormat = (range: SummaryRange) =>
+  range === '7d' || range === '30d' ? dayTime : clockTime;
 const sessionsFmt = (v: number) => fmtSessions(v);
 const pctFmt = (v: number) => `${Math.round(v)}%`;
 const shareFmt = (v: number) => `${Math.round(v * 100)}%`;
@@ -958,6 +980,12 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
   const now = () => vm.cpuNow();
   const counts = () => vm.executorCounts();
   const span = () => vm.indicatorSpan();
+  // The machines' scale: the highest machine's load now, rounded up, never below 1.5 ideals.
+  const machinesTop = createMemo(() => {
+    const rows = cpuRows(vm) ?? [];
+    const highest = Math.max(0, ...rows.filter(r => r.online).map(r => cpuDemand(r).demand));
+    return Math.max(CPU_TARGET * 1.5, Math.ceil((highest * 1.05) / 0.25) * 0.25);
+  });
   // The scale grows to the window's highest load (to the next 25 %), never below 1.5 ideals.
   const top = createMemo(() => {
     const highest = Math.max(0, ...data().samples.map(s => s.max ?? 0));
@@ -999,9 +1027,53 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
         </>
       }
     >
+      <Show when={vm.cpuView() === 'machines'}>
+        <Show
+          when={cpuRows(vm)}
+          fallback={<Unavailable feed={vm.executorCpu()} what="Each machine's CPU" height={96} />}
+        >
+          {rows => (
+            <div class="grid grid-cols-[2.25rem_1fr] gap-x-1.5">
+              <div
+                class="relative h-[96px] text-right text-[10px] tabular-nums text-secondary"
+                aria-hidden="true"
+              >
+                <span class="absolute right-0 top-0 -translate-y-1/3">
+                  {fmtLoad(machinesTop())}
+                </span>
+                <span
+                  class="absolute right-0 -translate-y-1/2"
+                  style={{ top: `${(1 - CPU_TARGET / machinesTop()) * 100}%` }}
+                >
+                  {fmtLoad(CPU_TARGET)}
+                </span>
+                <span class="absolute bottom-0 right-0 translate-y-1/3">0%</span>
+              </div>
+              <CpuBars
+                executors={rows()}
+                top={machinesTop()}
+                label={`Each machine's CPU now, the most loaded at the left: ${cpuDetail(vm)}`}
+                testId="fleet-chart-cpu-machines"
+              />
+              <span />
+              <div
+                class="mt-0.5 flex justify-between text-[10px] text-secondary"
+                aria-hidden="true"
+              >
+                <span>most loaded</span>
+                <span>least loaded, then offline</span>
+              </div>
+            </div>
+          )}
+        </Show>
+      </Show>
       <Show
-        when={data().samples.some(s => s.mean !== null)}
-        fallback={<Unavailable feed={vm.executorCpu()} what="Fleet CPU" height={96} />}
+        when={vm.cpuView() === 'series' && data().samples.some(s => s.mean !== null)}
+        fallback={
+          <Show when={vm.cpuView() === 'series'}>
+            <Unavailable feed={vm.executorCpu()} what="Fleet CPU" height={96} />
+          </Show>
+        }
       >
         <div class="grid grid-cols-[2.25rem_1fr] gap-x-1.5" aria-hidden="true">
           <div class="relative h-[96px] text-right text-[10px] tabular-nums text-secondary">
@@ -1062,6 +1134,7 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
           </tbody>
         </table>
       </Show>
+      <CpuViewPager vm={vm} />
     </IndicatorPanel>
   );
 }
@@ -1069,12 +1142,20 @@ function CpuPanel(props: { vm: FleetPulseVM }): JSX.Element {
 /** The verdict and what would help: "The current bottleneck is …", then the remedies as outcomes. */
 function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
+  const near = () => vm.practicalLimit().state === 'near-practical-limit';
+  // Near the practical limit no remedy asks the operator to answer faster:
+  // `backlog.unblock` is dropped and the rest are optional (Remedies.md).
   const items = () => {
     const r = vm.remedies();
-    return r.state === 'ready' ? r.value.slice(0, 3) : [];
+    if (r.state !== 'ready') return [];
+    return (near() ? r.value.filter(x => x.action !== 'backlog.unblock') : r.value).slice(0, 3);
+  };
+  const reassurance = () => {
+    const l = vm.practicalLimit();
+    return `The fleet is running close to what's practically possible: the manager already resolves ${Math.round((l.share ?? 0) * 100)}% of blocked sessions on its own, and you've been active ${Math.round(l.activeHours)} h over ${SPAN_WORDS[vm.activitySpan()]}.`;
   };
   return (
-    <section class="space-y-2" data-testid="fleet-balance">
+    <section class="space-y-2" data-testid="fleet-balance" data-state={vm.practicalLimit().state}>
       <Show
         when={vm.headline()}
         fallback={
@@ -1091,16 +1172,41 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
           </Show>
         }
       >
-        <p class="text-[15px] font-semibold leading-snug text-heading" data-testid="fleet-headline">
-          {vm.headline()}
-        </p>
+        <Show
+          when={near()}
+          fallback={
+            <p
+              class="text-[15px] font-semibold leading-snug text-heading"
+              data-testid="fleet-headline"
+            >
+              {vm.headline()}
+            </p>
+          }
+        >
+          <p
+            class="text-[15px] font-semibold leading-snug text-heading"
+            data-testid="fleet-headline"
+          >
+            {reassurance()}
+          </p>
+          <p class="text-xs text-secondary" data-testid="fleet-headline-bottleneck">
+            {vm.headline()} That is expected at this level of autonomy.
+          </p>
+        </Show>
       </Show>
       <div data-testid="fleet-remedies">
         <Switch>
           <Match when={vm.remedies().state === 'ready' && items().length === 0}>
-            <p class="text-xs text-secondary">Nothing to improve: no remedy is offered.</p>
+            <p class="text-xs text-secondary">
+              {near()
+                ? 'Nothing to do: this is a healthy load.'
+                : 'Nothing to improve: no remedy is offered.'}
+            </p>
           </Match>
           <Match when={vm.remedies().state === 'ready'}>
+            <Show when={near()}>
+              <p class="mb-1 text-[11px] text-secondary">If you have time</p>
+            </Show>
             <ul class="space-y-1">
               <For each={items()}>
                 {(r, i) => (
@@ -1108,7 +1214,7 @@ function Bottleneck(props: { vm: FleetPulseVM }): JSX.Element {
                     <button
                       type="button"
                       class={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active disabled:cursor-default ${
-                        i() === 0
+                        i() === 0 && !near()
                           ? 'bg-brand-primary/15 font-medium text-heading hover:bg-brand-primary/25'
                           : 'text-primary hover:bg-surface-hover'
                       }`}
@@ -1356,7 +1462,7 @@ function Changes(props: { vm: FleetPulseVM }): JSX.Element {
           .join(' and ')}`;
   return (
     <section data-testid="fleet-changes">
-      <h3 class={`${LABEL} mb-1`}>What changed · last {vm.range()}</h3>
+      <p class="mb-1 text-[11px] text-secondary">Over the last {vm.range()}</p>
       <Show
         when={samples()}
         fallback={<Unavailable feed={vm.history()} what="The bottleneck over time" height={40} />}
@@ -1383,11 +1489,549 @@ function Changes(props: { vm: FleetPulseVM }): JSX.Element {
   );
 }
 
+/**
+ * The CPU indicator's two views as a dot pager under it (the operator,
+ * 2026-11-25: "simple dot-like pickers"): the fleet over time, or each
+ * machine now. The choice is the user's `ui.fleet.cpuView`.
+ */
+function CpuViewPager(props: { vm: FleetPulseVM }): JSX.Element {
+  const views: Array<[FleetCpuView, string]> = [
+    ['series', 'Over time'],
+    ['machines', 'Each machine now'],
+  ];
+  return (
+    <div class="flex items-center justify-center gap-2 pt-0.5">
+      <div role="radiogroup" aria-label="Fleet CPU view" class="flex items-center gap-1.5">
+        <For each={views}>
+          {([id, label]) => (
+            <button
+              type="button"
+              role="radio"
+              aria-checked={props.vm.cpuView() === id}
+              aria-label={label}
+              title={label}
+              class="flex h-5 w-5 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+              onClick={() => props.vm.setCpuView(id)}
+              data-testid={`fleet-cpu-view-${id}`}
+            >
+              <span
+                class={`block h-2 w-2 rounded-full ${
+                  props.vm.cpuView() === id ? 'bg-brand-primary' : 'border border-text-secondary'
+                }`}
+              />
+            </button>
+          )}
+        </For>
+      </div>
+      <span class="text-[10px] text-secondary">
+        {props.vm.cpuView() === 'series' ? 'Over time' : 'Each machine now'}
+      </span>
+    </div>
+  );
+}
+
+const SURFACE_NAME: Record<string, string> = {
+  inbox: 'Inbox',
+  session: 'Sessions',
+  review: 'Review',
+  spec: 'Specs',
+  manager: 'Manager',
+  fleet: 'Fleet',
+  launcher: 'Launcher',
+  settings: 'Settings',
+  voice: 'Voice',
+  other: 'Other',
+};
+
+/** One lane of the activity: a label, a cell per bucket of the span, and a total at the right. */
+function ActivityLane(props: {
+  label: string;
+  cells: number[];
+  value: (t: number) => number | null;
+  max: number;
+  total: string;
+  tone?: string;
+  testId: string;
+}): JSX.Element {
+  return (
+    <div class="grid grid-cols-[5.5rem_1fr_3rem] items-center gap-2" data-testid={props.testId}>
+      <span class="text-[11px] text-secondary">{props.label}</span>
+      <div class={`flex h-3 ${props.cells.length > 40 ? '' : 'gap-px'}`} aria-hidden="true">
+        <For each={props.cells}>
+          {t => {
+            const v = () => props.value(t);
+            return (
+              <span
+                class={`h-full flex-1 ${props.cells.length > 40 ? '' : 'rounded-[2px]'} ${v() === null ? 'bg-transparent' : (props.tone ?? 'bg-brand-primary')}`}
+                style={{
+                  opacity:
+                    v() === null
+                      ? 1
+                      : String(0.1 + 0.9 * Math.min(1, (v() ?? 0) / (props.max || 1))),
+                }}
+              />
+            );
+          }}
+        </For>
+      </div>
+      <span class="text-right text-[11px] tabular-nums text-primary">{props.total}</span>
+    </div>
+  );
+}
+
+/** "5h12" from seconds. */
+const hoursMinutes = (seconds: number) => {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.round((seconds % 3600) / 60);
+  return h ? `${h}h${String(m).padStart(2, '0')}` : `${m}m`;
+};
+
+const SPAN_WORDS: Record<ActivitySpan, string> = {
+  '24h': 'the last 24 h',
+  '7d': 'the last 7 days',
+  '30d': 'the last 30 days',
+};
+/** Each span's cells: an hour over a day, two hours over a week, a day over a month. */
+const SPAN_CELL_MS: Record<ActivitySpan, number> = {
+  '24h': 3_600_000,
+  '7d': 2 * 3_600_000,
+  '30d': 86_400_000,
+};
+
+/** The operator's reads over the span, summed: the same sums the `ah_operator_*` metrics export. */
+function useOperatorTotals(vm: FleetPulseVM) {
+  const to = () => vm.indicatorSpan().to + 1;
+  const from = () => to() - RANGE_MS[vm.activitySpan()];
+  const att = () => {
+    const a = vm.spanAttention();
+    return a.state === 'ready' ? a.value : null;
+  };
+  const responses = () => {
+    const r = vm.spanResponses();
+    return r.state === 'ready' ? r.value : null;
+  };
+  return {
+    from,
+    to,
+    att,
+    responses,
+    attention: (start: number) => (att() ? sumAttention(att()!, start, to()) : null),
+    answers: (start: number) => (responses() ? sumResponses(responses()!, start, to()) : null),
+    median: () => {
+      const t = vm.responseTimes();
+      return t.state === 'ready' && t.value.median_seconds !== null
+        ? fmtDuration(t.value.median_seconds)
+        : null;
+    },
+  };
+}
+
+/** "Resolved without you": the answers the manager or an automatic answer gave, and their share. */
+function withoutYou(r: { answers: number; forYou: number } | null): string | null {
+  if (!r) return null;
+  const all = r.answers + r.forYou;
+  return all ? `${r.forYou} (${Math.round((r.forYou / all) * 100)}%)` : '0';
+}
+
+/**
+ * The first screen's operator summary: four numbers over the activity span
+ * (7 days by default), "Resolved without you" among them; the rest is in
+ * "Your activity" below (the operator, 2026-11-25: "We don't want to cram the
+ * first screen with too much data, but the design should allow the user to
+ * explore such interesting metrics").
+ */
+function OperatorSummary(props: { vm: FleetPulseVM }): JSX.Element {
+  const vm = props.vm;
+  const t = useOperatorTotals(vm);
+  const cells = createMemo(() => {
+    const a = t.attention(t.from());
+    const r = t.answers(t.from());
+    return [
+      {
+        id: 'answers',
+        label: 'Your answers',
+        value: r ? String(r.answers) : null,
+        feed: vm.spanResponses(),
+      },
+      {
+        id: 'without-you',
+        label: 'Resolved without you',
+        value: withoutYou(r),
+        feed: vm.spanResponses(),
+      },
+      { id: 'median', label: 'Median answer, 24 h', value: t.median(), feed: vm.responseTimes() },
+      {
+        id: 'active',
+        label: 'Active time',
+        value: a ? hoursMinutes(a.activeSeconds) : null,
+        feed: vm.spanAttention(),
+      },
+    ];
+  });
+  return (
+    <section data-testid="fleet-operator-summary">
+      <div class="mb-1 flex items-baseline justify-between">
+        <h3 class={LABEL}>You</h3>
+        <span class="text-[10px] text-muted">{SPAN_WORDS[vm.activitySpan()]}</span>
+      </div>
+      <div
+        class="grid grid-cols-4 gap-1.5"
+        role="list"
+        aria-label={`Your numbers, ${SPAN_WORDS[vm.activitySpan()]}`}
+      >
+        <For each={cells()}>
+          {c => (
+            <div
+              role="listitem"
+              class="rounded-md bg-surface-inset px-2 py-1.5"
+              data-testid={`fleet-summary-${c.id}`}
+              title={
+                c.value === null && c.feed.state === 'unavailable'
+                  ? GAP_NEEDS[c.feed.gap]
+                  : undefined
+              }
+            >
+              <div class="truncate text-[10px] text-secondary">{c.label}</div>
+              <div class="text-sm font-semibold tabular-nums text-heading">{c.value ?? '–'}</div>
+              <Show when={c.value === null}>
+                <div class="truncate text-[10px] text-muted">
+                  {c.feed.state === 'loading' ? 'reading…' : 'not reported yet'}
+                </div>
+              </Show>
+            </div>
+          )}
+        </For>
+      </div>
+    </section>
+  );
+}
+
+/** A group of the dialog that opens in place: its heading is the button. */
+function Explore(props: {
+  title: string;
+  hint: string;
+  testId: string;
+  open?: boolean;
+  children: JSX.Element;
+}): JSX.Element {
+  const [open, setOpen] = createSignal(props.open ?? false);
+  const id = createUniqueId();
+  return (
+    <section class="rounded-lg border border-bdr-subtle" data-testid={props.testId}>
+      <button
+        type="button"
+        class="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+        aria-expanded={open()}
+        aria-controls={id}
+        onClick={() => setOpen(!open())}
+        data-testid={`${props.testId}-toggle`}
+      >
+        <span class={`text-xs text-muted ${open() ? 'rotate-90' : ''}`} aria-hidden="true">
+          ›
+        </span>
+        <span class="text-[13px] font-semibold text-heading">{props.title}</span>
+        <span class="ml-auto truncate text-[11px] text-secondary">{props.hint}</span>
+      </button>
+      <Show when={open()}>
+        <div id={id} class="space-y-3 border-t border-bdr-subtle px-3 py-3">
+          {props.children}
+        </div>
+      </Show>
+    </section>
+  );
+}
+
+const ACTIVITY_SPANS: ActivitySpan[] = ['24h', '7d', '30d'];
+
+/**
+ * The operator's activity over the span (the operator, 2026-11-25: "the
+ * operator activity timeline below the 3 indicators", "the span for operator
+ * activity should cover the last week by default"): lanes of when you were
+ * active, the sessions waiting on you, your answers and where your time went
+ * by surface; then every number, today and over the span. Each part shows
+ * its unavailable state while its read (G1, G7, G8, G9) is a gap.
+ */
+function OperatorActivity(props: { vm: FleetPulseVM }): JSX.Element {
+  const vm = props.vm;
+  const t = useOperatorTotals(vm);
+  const cellMs = () => SPAN_CELL_MS[vm.activitySpan()];
+  const cells = createMemo(() => {
+    const end = Math.floor(t.to() / cellMs()) * cellMs();
+    const n = Math.round(RANGE_MS[vm.activitySpan()] / cellMs());
+    return Array.from({ length: n }, (_, i) => end - (n - 1 - i) * cellMs());
+  });
+  const inCell = (stepT: number, cell: number) => stepT >= cell && stepT < cell + cellMs();
+  const active = (cell: number) => {
+    const a = t.att();
+    if (!a) return null;
+    return a.steps
+      .filter(s => inCell(s.t, cell))
+      .reduce((n, s) => n + s.surfaces.reduce((m, x) => m + x.active_seconds, 0), 0);
+  };
+  const answersIn = (cell: number) => {
+    const r = t.responses();
+    if (!r) return null;
+    return r.by_responder.filter(b => inCell(b.t, cell)).reduce((n, b) => n + b.operator, 0);
+  };
+  const maxAnswers = createMemo(() => Math.max(1, ...cells().map(c => answersIn(c) ?? 0)));
+  const surfaces = createMemo(() =>
+    t.att()
+      ? surfaceHours(t.att()!, t.from(), t.to())
+          .slice(0, 3)
+          .map(s => {
+            const byCell = new Map<number, number>();
+            for (const [st, v] of s.byStep) {
+              const c = Math.floor(st / cellMs()) * cellMs();
+              byCell.set(c, (byCell.get(c) ?? 0) + v);
+            }
+            return { ...s, byCell };
+          })
+      : [],
+  );
+  const maxSurface = createMemo(() =>
+    Math.max(1, ...surfaces().flatMap(s => [...s.byCell.values()])),
+  );
+  const spanTotals = createMemo(() => t.attention(t.from()));
+  const waiting = createMemo(() => {
+    const d = vm.spanActivity();
+    const samples = d.state === 'ready' ? d.value : vm.indicatorActivity().samples;
+    return sampleSeries(
+      bucketActivity(samples, Math.min(cellMs(), 3_600_000)),
+      'waiting',
+      Math.min(cellMs(), 3_600_000),
+    );
+  });
+  const ticks = () => [t.from(), (t.from() + t.to()) / 2, t.to()];
+  const tickLabel = (x: number) => (vm.activitySpan() === '24h' ? clockTime(x) : dayTime(x));
+  return (
+    <div class="space-y-3" data-testid="fleet-operator-activity">
+      <div class="flex items-center justify-between">
+        <span class="text-[11px] text-secondary">{SPAN_WORDS[vm.activitySpan()]}</span>
+        <div
+          role="radiogroup"
+          aria-label="Activity span"
+          class="inline-flex rounded-md border border-bdr-subtle p-0.5"
+        >
+          <For each={ACTIVITY_SPANS}>
+            {span => (
+              <button
+                type="button"
+                role="radio"
+                aria-checked={vm.activitySpan() === span}
+                class={`rounded px-2 py-0.5 text-[11px] tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+                  vm.activitySpan() === span
+                    ? 'bg-surface-hover font-semibold text-heading'
+                    : 'text-secondary hover:text-heading'
+                }`}
+                onClick={() => vm.setActivitySpan(span)}
+                data-testid={`fleet-activity-span-${span}`}
+              >
+                {span}
+              </button>
+            )}
+          </For>
+        </div>
+      </div>
+      <div class="space-y-1">
+        <Show
+          when={t.att()}
+          fallback={<Unavailable feed={vm.spanAttention()} what="Your activity" height={32} />}
+        >
+          <ActivityLane
+            label="Active"
+            cells={cells()}
+            value={active}
+            max={cellMs() / 1000}
+            total={hoursMinutes(spanTotals()?.activeSeconds ?? 0)}
+            testId="fleet-activity-active"
+          />
+        </Show>
+        <div
+          class="grid grid-cols-[5.5rem_1fr_3rem] items-center gap-2"
+          data-testid="fleet-activity-waiting"
+        >
+          <span class="text-[11px] text-secondary">Waiting on you</span>
+          <div class="relative h-5">
+            <Sparkline
+              class="absolute inset-0 h-full w-full text-status-waiting"
+              points={waiting()}
+              span={{ from: t.from(), to: t.to() }}
+              step
+              area
+              label={`Sessions waiting on you over ${SPAN_WORDS[vm.activitySpan()]}`}
+            />
+          </div>
+          <span class="text-right text-[11px] tabular-nums text-primary">
+            {vm.waitingOnYou() ?? '–'} now
+          </span>
+        </div>
+        <Show
+          when={t.responses()}
+          fallback={<Unavailable feed={vm.spanResponses()} what="Your answers" height={32} />}
+        >
+          <div
+            class="grid grid-cols-[5.5rem_1fr_3rem] items-center gap-2"
+            data-testid="fleet-activity-answers"
+          >
+            <span class="text-[11px] text-secondary">Your answers</span>
+            <div class="flex h-4 items-end" aria-hidden="true">
+              <For each={cells()}>
+                {c => (
+                  <span
+                    class="flex-1 bg-brand-primary"
+                    style={{ height: `${((answersIn(c) ?? 0) / maxAnswers()) * 100}%` }}
+                  />
+                )}
+              </For>
+            </div>
+            <span class="text-right text-[11px] tabular-nums text-primary">
+              {t.answers(t.from())?.answers ?? 0}
+            </span>
+          </div>
+        </Show>
+        <For each={surfaces()}>
+          {s => (
+            <ActivityLane
+              label={SURFACE_NAME[s.surface] ?? s.surface}
+              cells={cells()}
+              value={c => s.byCell.get(c) ?? 0}
+              max={maxSurface()}
+              total={hoursMinutes(s.total)}
+              tone="bg-text-secondary"
+              testId={`fleet-activity-surface-${s.surface}`}
+            />
+          )}
+        </For>
+        <div
+          class="grid grid-cols-[5.5rem_1fr_3rem] gap-2 text-[10px] tabular-nums text-secondary"
+          aria-hidden="true"
+        >
+          <span />
+          <div class="flex justify-between">
+            <For each={ticks()}>{x => <span>{tickLabel(x)}</span>}</For>
+          </div>
+          <span />
+        </div>
+      </div>
+      <OperatorNumbers vm={vm} />
+    </div>
+  );
+}
+
+/**
+ * Every operator number, today and over the span: what you put in and took
+ * out of Agent Harbor, the same sums the `ah_operator_*` metrics export
+ * (Fleet-Observability.md § 5.2; the operator, 2026-11-25: "vanity metrics
+ * such as how much input the operator provider or how much words we've
+ * estimated to have been read").
+ */
+function OperatorNumbers(props: { vm: FleetPulseVM }): JSX.Element {
+  const vm = props.vm;
+  const t = useOperatorTotals(vm);
+  const today = () => vm.todayStart();
+  const cells = createMemo(() => {
+    const aT = t.attention(today());
+    const aS = t.attention(t.from());
+    const rT = t.answers(today());
+    const rS = t.answers(t.from());
+    const p = vm.policies();
+    return [
+      {
+        id: 'active',
+        label: 'Active time',
+        today: aT && hoursMinutes(aT.activeSeconds),
+        span: aS && hoursMinutes(aS.activeSeconds),
+        feed: vm.spanAttention(),
+      },
+      {
+        id: 'input',
+        label: 'Typed or dictated',
+        today: aT && `${fmtCount(aT.characters)} chars`,
+        span: aS && `${fmtCount(aS.characters)} chars`,
+        feed: vm.spanAttention(),
+      },
+      {
+        id: 'read',
+        label: aS?.gaze ? 'Read (est., gaze)' : 'Read (est.)',
+        today: aT && `${fmtCount(aT.wordsRead)} words`,
+        span: aS && `${fmtCount(aS.wordsRead)} words`,
+        feed: vm.spanAttention(),
+      },
+      {
+        id: 'answers',
+        label: 'Your answers',
+        today: rT && String(rT.answers),
+        span: rS && String(rS.answers),
+        feed: vm.spanResponses(),
+      },
+      {
+        id: 'without-you',
+        label: 'Resolved without you',
+        today: withoutYou(rT),
+        span: withoutYou(rS),
+        feed: vm.spanResponses(),
+      },
+      {
+        id: 'median',
+        label: 'Median answer, 24 h',
+        today: t.median(),
+        span: null,
+        feed: vm.responseTimes(),
+      },
+      {
+        id: 'policies',
+        label: 'Policies codified',
+        today: p.today.state === 'ready' ? String(p.today.value.count) : null,
+        span: p.span.state === 'ready' ? String(p.span.value.count) : null,
+        feed: p.span,
+      },
+    ];
+  });
+  return (
+    <div
+      class="grid grid-cols-4 gap-1.5"
+      role="list"
+      aria-label="Your numbers, today and over the span"
+      data-testid="fleet-operator-numbers"
+    >
+      <For each={cells()}>
+        {c => (
+          <div
+            role="listitem"
+            class="rounded-md bg-surface-inset px-2 py-1.5"
+            data-testid={`fleet-number-${c.id}`}
+            data-state={c.today === null && c.span === null ? 'unavailable' : 'ready'}
+            title={
+              c.today === null && c.span === null && c.feed.state === 'unavailable'
+                ? GAP_NEEDS[c.feed.gap]
+                : undefined
+            }
+          >
+            <div class="truncate text-[10px] text-secondary">{c.label}</div>
+            <div class="text-sm font-semibold tabular-nums text-heading">{c.today ?? '–'}</div>
+            <div class="truncate text-[10px] tabular-nums text-muted">
+              {c.id === 'median'
+                ? 'from the inbox'
+                : c.span === null
+                  ? 'not reported yet'
+                  : `${vm.activitySpan()}: ${c.span}`}
+            </div>
+          </div>
+        )}
+      </For>
+    </div>
+  );
+}
+
 const CAPACITY_ROWS: Factor[] = ['operator', 'inference', 'compute', 'backlog'];
 
 /** The overview, top to bottom: the three indicators in detail, the bottleneck and what would help, the capacities, the waste, what changed. */
 function Overview(props: { vm: FleetPulseVM }): JSX.Element {
   const vm = props.vm;
+  const bottleneck = () => {
+    const p = vm.pool();
+    return p ? p.state : null;
+  };
   return (
     <>
       <section class="space-y-1" data-testid="fleet-indicators">
@@ -1400,9 +2044,35 @@ function Overview(props: { vm: FleetPulseVM }): JSX.Element {
         <CpuPanel vm={vm} />
       </section>
       <Bottleneck vm={vm} />
-      <Capacities vm={vm} />
-      <Waste vm={vm} />
-      <Changes vm={vm} />
+      <OperatorSummary vm={vm} />
+      <div class="space-y-2" data-testid="fleet-explore">
+        <Explore
+          title="Your activity"
+          hint="when you were active, your answers, your numbers"
+          testId="fleet-explore-activity"
+        >
+          <OperatorActivity vm={vm} />
+        </Explore>
+        <Explore
+          title="Capacity and waste"
+          hint={
+            bottleneck()
+              ? 'the four capacities, their trends and what goes unused'
+              : 'what each capacity reports today'
+          }
+          testId="fleet-explore-capacity"
+        >
+          <Capacities vm={vm} />
+          <Waste vm={vm} />
+        </Explore>
+        <Explore
+          title="What changed"
+          hint="the bottleneck over time"
+          testId="fleet-explore-changes"
+        >
+          <Changes vm={vm} />
+        </Explore>
+      </div>
     </>
   );
 }

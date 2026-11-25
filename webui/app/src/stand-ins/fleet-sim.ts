@@ -46,8 +46,14 @@ import {
   syntheticActivity,
   syntheticCpu,
 } from './fleet-sim-balance';
+import { attentionSteps, policiesCodified, responseSteps } from './fleet-sim-operator';
 
-export type SimScenario = 'calm' | 'busy' | 'overloaded' | 'away';
+/**
+ * `limit`: near the practical limit (Remedies.md): the operator is the
+ * bottleneck though the manager already resolves most blocked sessions and
+ * the operator has put in long hours.
+ */
+export type SimScenario = 'calm' | 'busy' | 'overloaded' | 'away' | 'limit';
 
 interface Params {
   arrivalsPerMin: number;
@@ -126,6 +132,19 @@ const PARAMS: Record<SimScenario, Params> = {
     away: true,
     readyBase: 9,
     accounts: 5,
+  },
+  limit: {
+    arrivalsPerMin: 1.1,
+    cap: 20,
+    workMinutes: 6,
+    finishMinutes: 25,
+    answerMedianMin: 12,
+    answerSigma: 0.7,
+    sessionCost: 0.12,
+    machines: MACHINES,
+    away: false,
+    readyBase: 14,
+    accounts: 6,
   },
 };
 
@@ -513,7 +532,34 @@ export function createSimFleetPulseServices(
         ? gap('balance-history')
         : ready(simHistory(scenario, range, sim.now(), sim.balanceSamples())),
     executorHistory: () => gap('executor-history'),
-    operatorHistory: () => gap('operator-history'),
+    operatorHistory: range => {
+      if (today) return gap('operator-history');
+      const steps = responseSteps(
+        sim,
+        scenario,
+        range === '1h' ? 1 : range === '24h' ? 24 : range === '7d' ? 168 : 720,
+      );
+      const series = (k: 'count' | 'median_seconds' | 'p90_seconds' | 'present_median_seconds') =>
+        steps.map(s => ({ t: s.t, v: s[k] }));
+      return ready({
+        count: series('count'),
+        p50: series('median_seconds'),
+        p90: series('p90_seconds'),
+        present_p50: series('present_median_seconds'),
+        by_responder: steps.map(s => ({ t: s.t, ...s.by_responder })),
+        target_seconds: 900,
+      });
+    },
+    operatorAttention: (from, to) => {
+      if (today) return gap('attention');
+      const hours = Math.max(1, Math.ceil((Math.min(to, sim.now()) - from) / 3_600_000));
+      return ready({
+        step_seconds: 3600,
+        steps: attentionSteps(sim, scenario, Math.min(hours, 24 * 31)),
+      });
+    },
+    policiesCodified: (from, to) =>
+      today ? gap('policies') : ready(policiesCodified(scenario, from, to)),
     accounts: () => ready(simAccounts(sim.state())),
     accountHistory: () => gap('account-history'),
     waiting,

@@ -27,6 +27,7 @@ import {
   type AccountUsageSeries,
   type ActivityFrame,
   type ActivitySample,
+  type OperatorAttention,
   type BalanceHistory,
   type BalanceSample,
   type BalanceSnapshot,
@@ -889,6 +890,43 @@ export function createStandInFleetPulseServices(
       const kind = cpuKind();
       return kind === 'unavailable' ? gap('executor-cpu') : ready(standInExecutorCpu(kind));
     },
+    operatorAttention: (from, to) => {
+      if (scenario === 'loading') return pending();
+      if (!synthetic) return gap('attention');
+      // Working hours: the inbox, the sessions and reviews, more in the morning.
+      const steps: OperatorAttention['steps'] = [];
+      for (let t = Math.ceil(from / 3_600_000) * 3_600_000; t < to; t += 3_600_000) {
+        const hour = new Date(t).getUTCHours();
+        const n = hour < 7 || hour >= 22 ? 0 : 6 + (hour % 4) * 2;
+        const surface = (name: string, per: number) => ({
+          surface: name,
+          front_end: 'webui',
+          active_seconds: Math.min(3600, n * per),
+          input_characters: { typed: n * (name === 'inbox' ? 140 : 20), dictated: 0, pasted: 0 },
+          words_spoken: 0,
+          input_events: { answer: name === 'inbox' ? n : 0 },
+          read_words_estimated: { viewport: n * (name === 'review' ? 220 : 90), gaze: null },
+        });
+        steps.push({
+          t,
+          surfaces: n ? [surface('inbox', 70), surface('session', 45), surface('review', 60)] : [],
+        });
+      }
+      return ready({ step_seconds: 3600, steps });
+    },
+    policiesCodified: (from, to) =>
+      scenario === 'loading'
+        ? pending()
+        : synthetic
+          ? ready({
+              count: Math.round(((to - from) / 86_400_000) * 1.2),
+              by_destination: {
+                behavior_file: Math.round(((to - from) / 86_400_000) * 0.7),
+                spec: Math.round(((to - from) / 86_400_000) * 0.3),
+                knowledge_base: Math.round(((to - from) / 86_400_000) * 0.2),
+              },
+            })
+          : gap('policies'),
     executorCpuHistory: (from, to) => {
       if (scenario === 'loading') return pending();
       const kind = cpuKind();

@@ -22,7 +22,10 @@ import {
   type StandInScenario,
 } from '../../../stand-ins/fleet-pulse';
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 
 function mount(scenario: StandInScenario, navigate = vi.fn()) {
   let vm!: FleetPulseVM;
@@ -175,6 +178,11 @@ describe('the dialog', () => {
     const remedies = within(dialog).getAllByTestId('fleet-remedy');
     expect(remedies).toHaveLength(3);
     expect(remedies[0]!.textContent).toMatch(/^Keep the fleet busy by /);
+    // The operator's summary on the first screen; the rest behind the groups, closed.
+    expect(within(dialog).getByTestId('fleet-operator-summary')).toBeTruthy();
+    expect(within(dialog).queryByTestId('fleet-factor-backlog')).toBeNull();
+    fireEvent.click(within(dialog).getByTestId('fleet-explore-capacity-toggle'));
+    fireEvent.click(within(dialog).getByTestId('fleet-explore-changes-toggle'));
     expect(within(dialog).getByTestId('fleet-factor-backlog').hasAttribute('data-binding')).toBe(
       true,
     );
@@ -186,6 +194,47 @@ describe('the dialog', () => {
     expect(within(dialog).getByTestId('fleet-dialog-header').textContent).toMatch(
       /active on 5 machines/,
     );
+  });
+
+  it('switches the CPU between over time and each machine now, reading a bar by keyboard', async () => {
+    const { strip } = mount('above');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    fireEvent.click(strip());
+    await screen.findByTestId('fleet-chart-cpu');
+    fireEvent.click(screen.getByTestId('fleet-cpu-view-machines'));
+    expect(screen.getByTestId('fleet-cpu-view-machines').getAttribute('aria-checked')).toBe('true');
+    const bars = await screen.findByTestId('fleet-chart-cpu-machines');
+    const svg = bars.querySelector('svg')!;
+    expect(Number(svg.dataset['bars'])).toBe(6);
+    fireEvent.keyDown(svg, { key: 'Home' });
+    // The most loaded machine first: its name, load, pressure and cores.
+    expect(screen.getByTestId('fleet-chart-cpu-machines-readout').textContent).toMatch(
+      /^mac-01: load 172%, busy 97%, pressure \d+%, 10 cores, overloaded$/,
+    );
+    expect(svg.getAttribute('aria-description')).toMatch(/^mac-01: load 172%/);
+    expect(localStorage.getItem('ah.ui.fleet.cpuView')).toBe('machines');
+    fireEvent.click(screen.getByTestId('fleet-cpu-view-series'));
+    await screen.findByTestId('fleet-chart-cpu');
+  });
+
+  it('summarizes you over the last 7 days, and opens your activity on demand', async () => {
+    const { strip } = mount('onTarget');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    fireEvent.click(strip());
+    const summary = await screen.findByTestId('fleet-operator-summary');
+    expect(summary.textContent).toContain('the last 7 days');
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-summary-without-you').textContent).toMatch(
+        /Resolved without you\d+ \(\d+%\)/,
+      ),
+    );
+    expect(screen.queryByTestId('fleet-operator-activity')).toBeNull();
+    fireEvent.click(screen.getByTestId('fleet-explore-activity-toggle'));
+    await screen.findByTestId('fleet-activity-active');
+    expect(screen.getByTestId('fleet-activity-span-7d').getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByTestId('fleet-number-policies').dataset['state']).toBe('ready');
+    fireEvent.click(screen.getByTestId('fleet-activity-span-24h'));
+    expect(screen.getByTestId('fleet-activity-span-24h').getAttribute('aria-checked')).toBe('true');
   });
 
   it('switches the indicators to the day', async () => {
@@ -204,6 +253,7 @@ describe('the dialog', () => {
     const { strip } = mount('above');
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
     fireEvent.click(strip());
+    fireEvent.click(await screen.findByTestId('fleet-explore-capacity-toggle'));
     fireEvent.click(await screen.findByTestId('fleet-factor-compute'));
     await screen.findByTestId('fleet-chart-compute-supply');
     expect(screen.getByTestId('fleet-cpu-multiples').querySelectorAll('li')).toHaveLength(5);
@@ -225,6 +275,7 @@ describe('the dialog', () => {
       /^The current bottleneck is not measured yet\. .*GET \/api\/v1\/fleet\/balance/,
     );
     // The capacities show what each reports today.
+    fireEvent.click(within(dialog).getByTestId('fleet-explore-capacity-toggle'));
     expect(within(dialog).getByTestId('fleet-factor-compute').textContent).toContain(
       '4 of 5 machines up',
     );
@@ -234,6 +285,7 @@ describe('the dialog', () => {
     const gaps = screen.getAllByTestId('fleet-unavailable').map(e => e.dataset['gap']);
     expect(gaps).toContain('balance-history');
     fireEvent.click(screen.getByTestId('fleet-back'));
+    fireEvent.click(screen.getByTestId('fleet-explore-capacity-toggle'));
     fireEvent.click(screen.getByTestId('fleet-factor-compute'));
     await waitFor(() =>
       expect(screen.getAllByTestId('fleet-unavailable').map(e => e.dataset['gap'])).toContain(
@@ -254,6 +306,7 @@ describe('the dialog', () => {
     expect(cpu.hasAttribute('data-focused')).toBe(true);
     expect(screen.getByTestId('fleet-indicator-sessions').hasAttribute('data-focused')).toBe(false);
     // A capacity row still opens its drill-down.
+    fireEvent.click(screen.getByTestId('fleet-explore-capacity-toggle'));
     fireEvent.click(screen.getByTestId('fleet-factor-compute'));
     await screen.findByTestId('fleet-chart-compute-supply');
     fireEvent.click(screen.getByTestId('fleet-back'));
@@ -289,6 +342,7 @@ describe('the bottleneck', () => {
         'The current bottleneck is your answers: 4 sessions can run; 12 could without it.',
       ),
     );
+    fireEvent.click(screen.getByTestId('fleet-explore-capacity-toggle'));
     expect(screen.getByTestId('fleet-factor-operator').hasAttribute('data-binding')).toBe(true);
     expect(screen.getAllByTestId('fleet-remedy')[1]!.textContent).toMatch(
       /^Make Agent Harbor more autonomous by /,

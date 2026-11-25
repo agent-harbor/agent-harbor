@@ -108,3 +108,20 @@ describe('the simulated day', () => {
     expect(ever.value.length).toBeLessThanOrEqual(7 * 1440 + 60);
   });
 });
+
+describe('near the practical limit', () => {
+  it('is where the limit scenario runs: the dialog reassures and asks for no answers', async () => {
+    let vm!: ReturnType<typeof createFleetPulseVM>;
+    const dispose = createRoot(d => {
+      vm = createFleetPulseVM(createSimFleetPulseServices({ scenario: 'limit', seed: 11 }));
+      vm.open();
+      return d;
+    });
+    await vi.waitFor(() => expect(vm.practicalLimit().state).toBe('near-practical-limit'), {
+      timeout: 3000,
+    });
+    expect(vm.practicalLimit().share!).toBeGreaterThanOrEqual(0.8);
+    expect(vm.practicalLimit().activeHours).toBeGreaterThanOrEqual(25);
+    dispose();
+  });
+});

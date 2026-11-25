@@ -47,7 +47,9 @@ export type FleetGap =
   /** The operator response latency and who answered, over time (G7). */
   | 'operator-history'
   /** The operator's attention store on their own daemon (G8). */
-  | 'attention';
+  | 'attention'
+  /** `GET /api/v1/operator/policies/codified`: policies codified from interviews (G9). */
+  | 'policies';
 
 /** One read of the summary's data. */
 export type Feed<T> =
@@ -115,6 +117,29 @@ export interface OperatorHistory {
   by_responder: Array<{ t: number; operator: number; manager: number; auto_answer: number }>;
   /** The response target (s) when the history carries it; else the snapshot's operator block gives it. */
   target_seconds: number | null;
+}
+
+/** The input and reading surfaces of G8 (Operator-Capacity.md § S4). */
+export interface AttentionSurface {
+  surface: string;
+  front_end: string;
+  active_seconds: number;
+  input_characters: { typed: number; dictated: number; pasted: number };
+  words_spoken: number;
+  input_events: Record<string, number>;
+  read_words_estimated: { viewport: number | null; gaze: number | null };
+}
+
+/** G8, `GET /api/v1/operator/attention`: per step, the operator's attention by surface. */
+export interface OperatorAttention {
+  step_seconds: number;
+  steps: Array<{ t: number; surfaces: AttentionSurface[] }>;
+}
+
+/** G9, `GET /api/v1/operator/policies/codified`: policies codified over the window, by destination. */
+export interface PoliciesCodified {
+  count: number;
+  by_destination: { behavior_file: number; spec: number; knowledge_base: number };
 }
 
 /** Compact duration for the strip: 45s, 4m, 1h12, 3d. */
@@ -295,11 +320,13 @@ export interface WasteEvent {
 }
 
 /** The time ranges of the drill-downs. */
-export type SummaryRange = '1h' | '24h' | '7d';
+/** The drill-downs' ranges, and 30 d for the operator's activity. */
+export type SummaryRange = '1h' | '24h' | '7d' | '30d';
 export const RANGE_MS: Record<SummaryRange, number> = {
   '1h': 60 * 60 * 1000,
   '24h': 24 * 60 * 60 * 1000,
   '7d': 7 * 24 * 60 * 60 * 1000,
+  '30d': 30 * 24 * 60 * 60 * 1000,
 };
 
 export interface BalanceHistory {
@@ -466,6 +493,8 @@ export const GAP_NEEDS: Record<FleetGap, string> = {
     'Needs the attention store on your own daemon (active time by surface, input volume, reading estimate; G8).',
   'response-times':
     'The server does not record when requests are answered yet (GET /api/v1/inbox/response-times).',
+  policies:
+    'Needs the server to count the policies codified from operator interviews (GET /api/v1/operator/policies/codified, G9).',
 };
 
 function finite(value: unknown, field: string): number {

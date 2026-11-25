@@ -15,7 +15,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'nod
 import { dirname, join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { FIXTURE_SCENARIOS, fleetFixtures } from '../fleet-fixtures';
+import { FIXTURE_POINTS, FIXTURE_SCENARIOS, fleetFixtures } from '../fleet-fixtures';
 
 const SPECS = resolve(process.cwd(), '../../specs');
 const ROOT = join(SPECS, 'Fleet-Balance/fixtures');
@@ -85,7 +85,8 @@ describe('the fleet fixtures', () => {
       }
     };
     const snapshots = [...fixtures].filter(([p]) => p.includes('/fleet-balance.t'));
-    expect(snapshots.length).toBe(12);
+    // Every scenario but today's server, at each point.
+    expect(snapshots.length).toBe((FIXTURE_SCENARIOS.length - 1) * FIXTURE_POINTS.length);
     for (const [path, body] of snapshots) walk(body, schema, path);
     expect(problems).toEqual([]);
   });

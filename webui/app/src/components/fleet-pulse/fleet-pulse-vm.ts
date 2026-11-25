@@ -46,6 +46,7 @@ import {
   LOADING,
   fmtDuration,
   RANGE_MS,
+  binds,
   bottleneckSentence,
   poolAny,
   type AccountUsageSeries,
@@ -58,7 +59,9 @@ import {
   type Factor,
   type Feed,
   type FleetGap,
+  type OperatorAttention,
   type OperatorHistory,
+  type PoliciesCodified,
   type RemedySummary,
   type ResponseTimes,
   type SummaryRange,
@@ -72,6 +75,18 @@ import {
   joinHistory,
   type IndicatorRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/indicators';
+
+import {
+  practicalLimit,
+  sumAttention,
+  sumResponses,
+  type PracticalLimit,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/operator-numbers';
+import {
+  readFleetCpuViewSetting,
+  saveFleetCpuViewSetting,
+  type FleetCpuView,
+} from '@agent-harbor/webui-shared/lib/ui-settings';
 
 import type { FleetPulseServices } from './fleet-pulse-services';
 
@@ -96,6 +111,9 @@ export interface BurnView {
 }
 
 export type DialogView = 'overview' | Factor;
+
+/** The operator activity's spans. */
+export type ActivitySpan = '24h' | '7d' | '30d';
 
 /** The strip's three indicators, which the dialog shows in detail. */
 export type Indicator = 'sessions' | 'burn' | 'cpu';
@@ -182,6 +200,31 @@ export interface FleetPulseVM {
   indicatorActivity: Accessor<IndicatorData<ActivitySample>>;
   /** The fleet CPU over the window, bucketed. */
   indicatorCpu: Accessor<IndicatorData<CpuStat>>;
+  /** The CPU indicator's view: over time, or each machine now (`ui.fleet.cpuView`). */
+  cpuView: Accessor<FleetCpuView>;
+  setCpuView(view: FleetCpuView): void;
+  /**
+   * The operator's activity span: the last 24 h, 7 days (the default; the
+   * operator, 2026-11-25) or 30 days.
+   */
+  activitySpan: Accessor<ActivitySpan>;
+  setActivitySpan(span: ActivitySpan): void;
+  /** The activity over the span (the sessions waiting on you). */
+  spanActivity: Accessor<Feed<ActivitySample[]>>;
+  /** The operator's attention by surface, per hour, over the span (G8). */
+  spanAttention: Accessor<Feed<OperatorAttention>>;
+  /** The answers per step and who answered, over the span (G7). */
+  spanResponses: Accessor<Feed<OperatorHistory>>;
+  /** Policies codified since midnight and over the span (G9). */
+  policies: Accessor<{ today: Feed<PoliciesCodified>; span: Feed<PoliciesCodified> }>;
+  /**
+   * Whether the fleet runs near the practical limit: the operator binds,
+   * most blocked sessions are resolved without them, and they already put in
+   * a full load (Remedies.md § Near the practical limit).
+   */
+  practicalLimit: Accessor<PracticalLimit>;
+  /** Local midnight today (the "today" of the operator's numbers). */
+  todayStart: Accessor<number>;
   close(): void;
   view: Accessor<DialogView>;
   select(view: DialogView): void;
@@ -235,12 +278,42 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const [indicatorRange, setIndicatorRangeSignal] = createSignal<IndicatorRange>('1h');
   const [dayActivity, setDayActivity] = createSignal<Feed<ActivitySample[]>>(LOADING);
   const [dayCpu, setDayCpu] = createSignal<Feed<CpuStat[]>>(LOADING);
+  const [cpuView, setCpuViewSignal] = createSignal<FleetCpuView>(readFleetCpuViewSetting());
+  const [activitySpan, setActivitySpanSignal] = createSignal<ActivitySpan>('7d');
+  const [spanActivity, setSpanActivity] = createSignal<Feed<ActivitySample[]>>(LOADING);
+  const [spanAttention, setSpanAttention] = createSignal<Feed<OperatorAttention>>(LOADING);
+  const [spanResponses, setSpanResponses] = createSignal<Feed<OperatorHistory>>(LOADING);
+  const [policiesToday, setPoliciesToday] = createSignal<Feed<PoliciesCodified>>(LOADING);
+  const [policiesSpan, setPoliciesSpan] = createSignal<Feed<PoliciesCodified>>(LOADING);
+  /** The operator's reads over the span (G1, G7, G8, G9). */
+  const readSpan = () => {
+    const to = now();
+    const from = to - RANGE_MS[activitySpan()];
+    const fail = (e: unknown) => ({ state: 'error' as const, message: String(e) });
+    batch(() => {
+      setSpanActivity(LOADING);
+      setSpanAttention(LOADING);
+      setSpanResponses(LOADING);
+      setPoliciesSpan(LOADING);
+    });
+    void services.activityHistory(from, to).catch(fail).then(setSpanActivity);
+    void services.operatorAttention(from, to).catch(fail).then(setSpanAttention);
+    void services.operatorHistory(activitySpan()).catch(fail).then(setSpanResponses);
+    void services.policiesCodified(from, to).catch(fail).then(setPoliciesSpan);
+  };
+  const todayStart = () => {
+    const d = new Date(clock());
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  };
   const readDay = () => {
     const to = now();
     const from = to - INDICATOR_RANGE_MS['24h'];
     const fail = (e: unknown) => ({ state: 'error' as const, message: String(e) });
     void services.activityHistory(from, to).catch(fail).then(setDayActivity);
     void services.executorCpuHistory(from, to).catch(fail).then(setDayCpu);
+    void services.policiesCodified(todayStart(), to).catch(fail).then(setPoliciesToday);
+    readSpan();
   };
 
   // Updates in real time (Fleet-Summary.md § Updates in real time): every
@@ -509,6 +582,24 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     onCleanup(() => clearInterval(timer));
   }
 
+  const limit = createMemo<PracticalLimit>(() => {
+    const p = pool();
+    const r = spanResponses();
+    const a = spanAttention();
+    const span = RANGE_MS[activitySpan()];
+    const to = clock() + 1;
+    const responses =
+      r.state === 'ready' ? sumResponses(r.value, to - span, to) : { answers: 0, forYou: 0 };
+    const active = a.state === 'ready' ? sumAttention(a.value, to - span, to).activeSeconds : 0;
+    return practicalLimit({
+      operatorBinds: !!p && binds(p.state, 'operator'),
+      answers: responses.answers,
+      forYou: responses.forYou,
+      activeSeconds: active,
+      spanMs: span,
+    });
+  });
+
   const indicatorSpan = createMemo(() => {
     const to = clock();
     return { from: to - INDICATOR_RANGE_MS[indicatorRange()], to };
@@ -622,6 +713,24 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     indicatorSpan,
     indicatorActivity,
     indicatorCpu,
+    cpuView,
+    setCpuView(view) {
+      setCpuViewSignal(view);
+      saveFleetCpuViewSetting(view);
+    },
+    activitySpan,
+    setActivitySpan(span) {
+      if (span === activitySpan()) return;
+      setActivitySpanSignal(span);
+      setClock(now());
+      readSpan();
+    },
+    spanActivity,
+    spanAttention,
+    spanResponses,
+    policies: () => ({ today: policiesToday(), span: policiesSpan() }),
+    practicalLimit: limit,
+    todayStart,
     open(next: DialogView = 'overview', at: Indicator | null = null) {
       batch(() => {
         setClock(now());

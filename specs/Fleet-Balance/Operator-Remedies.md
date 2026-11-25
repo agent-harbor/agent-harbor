@@ -80,6 +80,12 @@ then the action:
 | `operator.interview`         | Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week       |
 | `operator.autonomy`          | Make Agent Harbor more autonomous by letting the manager approve dependency bumps you always approve |
 
+When the fleet runs [near the practical limit](Remedies.md#near-the-practical-limit)
+(the operator binds, the manager already resolves most blocked sessions and
+the operator already puts in a full load), these remedies are optional ("If
+you have time") and `backlog.unblock` is not offered: the presentations
+reassure instead of asking for more of the operator.
+
 Under an operator deficit, [`backlog.unblock`](Backlog-Remedies.md#1-unblock)
 (which asks for the operator's attention) is ranked after these: the
 operator's attention is the scarce resource, so the first remedies spend

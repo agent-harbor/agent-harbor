@@ -93,6 +93,7 @@ const TYPICAL: Record<SimScenario, Supplies> = {
   busy: { compute: 27, inference: 22, backlog: 26, operator: 30 },
   overloaded: { compute: 15, inference: 34, backlog: 40, operator: 34 },
   away: { compute: 27, inference: 30, backlog: 22, operator: 3 },
+  limit: { compute: 30, inference: 36, backlog: 30, operator: 14 },
 };
 
 function drift(t: number, seed: number): number {
