@@ -34,6 +34,7 @@ fn every_agent_software_has_an_explicit_credential_transport_category() {
             AgentSoftware::Muse,
             AgentSoftware::CursorCli,
             AgentSoftware::AntiGravity,
+            AgentSoftware::MinimaxCode,
         ])
     );
     let compatibility: HashSet<_> = AgentSoftware::all()
@@ -192,6 +193,60 @@ fn muse_llm_provider_env_uses_meta_api_key_and_keeps_it_out_of_argv() {
     );
 }
 
+/// MiniMax Code campaign M19: the REST provider key reaches MiniMax Code as
+/// `MCODE_PROVIDER_API_KEY` in the environment, never in argv; the endpoint is
+/// the launcher's `--llm-api` (the adapter writes it into `config.yaml`), and
+/// no generic OpenAI name is published. A placeholder defers to the
+/// operator's own exported key.
+#[test]
+#[serial_test::parallel(env)]
+fn minimax_code_llm_provider_env_uses_its_key_and_keeps_it_out_of_argv() {
+    let provider = test_llm_provider(Some("MiniMax-M3"));
+    let mut env_vars = Vec::new();
+    let released =
+        configure_llm_provider_env_vars(&AgentSoftware::MinimaxCode, &provider, &mut env_vars)
+            .expect("configure MiniMax Code provider environment");
+    assert!(released, "a configured key is a released credential");
+    let env: HashMap<_, _> = env_vars.into_iter().collect();
+    assert_eq!(
+        env.get("MCODE_PROVIDER_API_KEY").map(String::as_str),
+        Some("test-key")
+    );
+    for name in ["OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_API_BASE"] {
+        assert!(
+            !env.contains_key(name),
+            "MiniMax Code reads no OpenAI variable; {name} must not be published: {env:?}"
+        );
+    }
+
+    let mut args = Vec::new();
+    append_rest_provider_cli_args(&AgentSoftware::MinimaxCode, &provider, &mut args);
+    assert_eq!(args, ["--llm-api", provider.base_url.as_str()]);
+
+    let placeholder = test_placeholder_provider(None);
+    let mut env_vars = vec![(
+        "MCODE_PROVIDER_API_KEY".to_string(),
+        "operator-invented-minimax-key".to_string(),
+    )];
+    let released =
+        configure_llm_provider_env_vars(&AgentSoftware::MinimaxCode, &placeholder, &mut env_vars)
+            .expect("configure MiniMax Code placeholder environment");
+    assert!(
+        released,
+        "the operator's own key is released to the session"
+    );
+    let resolved: Vec<_> = env_vars
+        .iter()
+        .filter(|(key, _)| key == "MCODE_PROVIDER_API_KEY")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(
+        resolved.last().copied(),
+        Some("operator-invented-minimax-key"),
+        "a placeholder must defer to the operator's MCODE_PROVIDER_API_KEY: {resolved:?}"
+    );
+}
+
 /// CVA-AREQ2 (`specs/Cloud-VM-Adapters.md`): a cloud VM guest gets the
 /// session's own provider key, mapped as a launch on this host maps it, and
 /// never a value from the operator's environment. The operator's exported
@@ -232,8 +287,8 @@ fn cloud_guest_env_carries_only_the_session_key() {
 /// CVA-AREQ2: what cannot be carried is refused with the reason, so the
 /// route refuses before anything boots: a placeholder (which on this host
 /// resolves to the operator's own key, here exported), a key not in hand, an
-/// agent whose key travels only in argv, Muse and Cursor CLI, whose endpoint
-/// does, and `agy`, which reads no provider endpoint or key.
+/// agent whose key travels only in argv, Muse, Cursor CLI and MiniMax Code,
+/// whose endpoint does, and `agy`, which reads no provider endpoint or key.
 #[test]
 #[serial_test::serial(env)]
 fn cloud_guest_env_refuses_what_it_cannot_carry() {
@@ -260,7 +315,11 @@ fn cloud_guest_env_refuses_what_it_cannot_carry() {
     let argv_only = refusal(AgentSoftware::Cursor, &test_llm_provider(None));
     assert!(argv_only.contains("`--llm-api-key`"), "{argv_only}");
 
-    for endpoint_on_argv in [AgentSoftware::Muse, AgentSoftware::CursorCli] {
+    for endpoint_on_argv in [
+        AgentSoftware::Muse,
+        AgentSoftware::CursorCli,
+        AgentSoftware::MinimaxCode,
+    ] {
         let refused = refusal(endpoint_on_argv, &test_llm_provider(None));
         assert!(refused.contains("`--llm-api`"), "{refused}");
     }

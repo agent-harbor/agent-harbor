@@ -232,13 +232,8 @@ fn state_of(snapshot: &GrantSnapshot, grant: Grant) -> GrantState {
 
 /// What the operator does next, for a grant still missing. Names Agent Harbor
 /// and never a terminal.
-fn next_steps(grant: Grant, eligible: bool, read: &GrantRead) -> Vec<String> {
+fn next_steps(grant: Grant, read: &GrantRead) -> Vec<String> {
     let fix = grant.fix_command();
-    if !eligible {
-        return vec![format!(
-            "The Agent Harbor daemon is not eligible to hold this grant. Run `ah health fix-daemon`, then `{fix}` again."
-        )];
-    }
     match read {
         GrantRead::Snapshot(_) => match grant {
             Grant::Accessibility => vec![
@@ -259,10 +254,12 @@ fn next_steps(grant: Grant, eligible: bool, read: &GrantRead) -> Vec<String> {
 /// Run the fix for `grant`. The steps are the spec's, in order:
 ///
 /// 1. not applicable here: say so and stop;
-/// 2. read the daemon's grant (starting the daemon first, in `Apply` mode, when
-///    it is not running);
+/// 2. in `Apply` mode, make the daemon the one the grant belongs to first
+///    ([`GrantService::start_daemon`]: started through launchd on macOS, and a
+///    daemon launchd did not start handed over to one it did, DMI-AREQ1
+///    decision D6), then read its grant;
 /// 3. granted already: stop, with no request (idempotence);
-/// 4. an ineligible daemon, or an unreachable one: stop and point to `fix-daemon`;
+/// 4. an unreachable daemon: stop and point to `fix-daemon`;
 /// 5. `Explain`: describe the request and stop;
 /// 6. confirm (unless `yes`), then ask the daemon for the prompt;
 /// 7. when the OS will not show the prompt again, open the Settings pane (once,
@@ -289,8 +286,12 @@ pub async fn run_fix(
         return report;
     }
 
+    // A request must reach the daemon the OS attributes the grant to, so in
+    // `Apply` mode the daemon is readied before anything is read from it,
+    // also when one is running: one that launchd did not start is handed
+    // over first. `Explain` changes nothing and only reads.
     let mut read = service.read().await;
-    if mode == Mode::Apply && !matches!(read, GrantRead::Snapshot(_)) {
+    if mode == Mode::Apply {
         if let Err(error) = service.start_daemon().await {
             return refuse(
                 grant,
@@ -307,14 +308,14 @@ pub async fn run_fix(
     let snapshot = match &read {
         GrantRead::Snapshot(snapshot) => snapshot.clone(),
         GrantRead::NotRunning => {
-            report.next_steps = next_steps(grant, true, &read);
+            report.next_steps = next_steps(grant, &read);
             operator.say(
                 "The Agent Harbor daemon is not running. Run `ah health fix-daemon` to start it.",
             );
             return report;
         }
         GrantRead::Unreachable(detail) => {
-            let steps = next_steps(grant, true, &read);
+            let steps = next_steps(grant, &read);
             return refuse(
                 grant,
                 report,
@@ -337,17 +338,6 @@ pub async fn run_fix(
         return report;
     }
 
-    if !snapshot.eligible {
-        let steps = next_steps(grant, false, &read);
-        return refuse(
-            grant,
-            report,
-            operator,
-            "the Agent Harbor daemon is not eligible to hold the grant".to_string(),
-            steps,
-        );
-    }
-
     if mode == Mode::Explain {
         report.changes.push(Change::new(
             raise_action(grant),
@@ -358,7 +348,7 @@ pub async fn run_fix(
             ),
         ));
         report.outcome = Outcome::NeedsUserAction;
-        report.next_steps = next_steps(grant, true, &read);
+        report.next_steps = next_steps(grant, &read);
         operator.say(&format!(
             "No request is made (dry run, or no terminal). The fix would ask Agent Harbor's daemon to raise the {} prompt.",
             title(grant)
@@ -378,7 +368,7 @@ pub async fn run_fix(
                 None,
             ));
             report.outcome = Outcome::NeedsUserAction;
-            report.next_steps = next_steps(grant, true, &read);
+            report.next_steps = next_steps(grant, &read);
             operator.say("Nothing was requested.");
             return report;
         }
@@ -494,8 +484,7 @@ pub async fn run_fix(
         }
         other => {
             report.outcome = Outcome::NeedsUserAction;
-            let eligible = matches!(other, GrantRead::Snapshot(snapshot) if snapshot.eligible);
-            report.next_steps = next_steps(grant, eligible, other);
+            report.next_steps = next_steps(grant, other);
             operator.say(&format!(
                 "{}: not granted yet. Next: {}",
                 title(grant),

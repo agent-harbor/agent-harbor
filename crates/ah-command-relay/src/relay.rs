@@ -24,7 +24,7 @@
 //!   * a takeover, after which it writes the `[AH-ANTI-HALT]` block to its
 //!     standard output and **exits normally** with the synthetic code
 //!     (`specs/Agent-Anti-Halting.md` § "What each harness waits for": the
-//!     agent's direct child must exit normally with 130, never die by a
+//!     agent's direct child must exit normally with 119, never die by a
 //!     signal).
 //!
 //! Meanwhile every signal a harness or a terminal sends it

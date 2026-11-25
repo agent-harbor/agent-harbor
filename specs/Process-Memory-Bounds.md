@@ -19,7 +19,9 @@ limit:
 - nixos-ci-bare-002: an `ah claude` wrapper up 27 h held 15.5 GB resident, a
   user-level `ah daemon` up 67 min held 8.8 GB; with builds on top the host
   thrashed (load 663, PSI `some` 92 %).
-- xps-nixos: a 6.4 GB daemon.
+- xps-nixos: a 6.4 GB daemon; on 2026-11-24 the kernel killed it at 6.7 GB
+  after it had wedged the 30 GB host for ten hours, and its successor reached
+  7.4 GB in 4 h.
 - nixos-ci-bare-004: the recorder of an `ah claude` wrapper (pin 24.1,
   agent-harbor `4b3c1a2f6c`) up 12 h reached 8.7 GB resident plus 36 GB of
   swap, drove the host to 82 of 95 GB swap at load 94, and was killed by the
@@ -39,9 +41,10 @@ bound (drop, spill to disk, or evict).
 _Why:_ the operator's requirement after the 2026-11-23 incidents (§ Problem).
 _Observed by:_ an allocation- or RSS-budget test per bounded structure that
 fails when the bound is removed (§ [Bounded structures](#bounded-structures)).
-_Partial:_ the terminal parser's OSC buffer, the structure that grew in the
-incidents, is bounded; the per-command sets of § [Other
-structures](#other-structures) are not yet.
+_Partial:_ the terminal parser's OSC buffer and the daemon's reading of a
+session's recording for upload, the structures that grew in the incidents, are
+bounded; the per-command sets of § [Other structures](#other-structures) are
+not yet.
 
 ### PMB-AREQ2: No wrapper or daemon takes a host down `[status:implemented]`
 
@@ -107,6 +110,34 @@ inputs. `ah` consumes no OSC payload through
 `ah-mux-ah`, handle CSI queries only), so the limit changes nothing `ah`
 shows.
 
+### The daemon's upload of a session's recording
+
+The daemon uploads each session it records to the servers it reaches
+(`crates/ah-server/src/direct_upstream.rs`, [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)):
+batch by batch until the server holds the recording, then what the session
+appends. It read and decoded the session's whole `events.ahr` on every upload
+pass, about every half second while the session ran, to find the few records
+not acknowledged yet. On xps-nixos (2026-11-24) a live Claude session had
+recorded 435 MB (1.6 M records): the daemon decoded about 0.5 GB per pass, one
+worker thread ran at 77 % of a core, and its heap rose at ~16 MB/s through a
+pass and fell back by ~0.5 GB after it. Over four hours 7.2 GB of its 7.4 GB
+resident memory sat in glibc's per-thread malloc arenas (170 regions of up to
+128 MiB). The likely mechanism, not proven inside that process: each pass ran
+on whichever runtime thread was free, and glibc keeps the memory an arena held
+at its peak after it is freed, so every arena kept the largest pass it saw.
+
+**Bound and policy.** The upload reads a recording incrementally
+(`crates/ah-server/src/recording_tail.rs`): it keeps the offset of the first
+block it has not read, the number of records before it, and what the records
+read so far say of the session's lifecycle, and each pass decodes only the
+blocks appended since, one at a time. A block its writer is still appending is
+read by a later pass. A batch is read from the block that holds its first
+record, found from the block the previous batch started in (from the file's
+start when the server lost the session and it is sent again). A pass holds one
+block (at most 256 KiB decoded, as `ah_recorder::writer` cuts them) and one
+batch (`DirectUpstreamConfig::batch_records`, 256 records), whatever the
+recording's length; nothing is dropped.
+
 ### Other structures
 
 The live terminal model keeps at most `LIVE_SCROLLBACK_LINES` (10 000) lines
@@ -117,12 +148,14 @@ grow per recorded command with a small constant per entry
 `issues/2026-11-23-recorder-per-command-sets-grow-for-the-whole-session.org`.
 The memory guard bounds the process meanwhile.
 
-The daemon growth reported from bare-002 and xps-nixos was not reproduced on
-bare-004, where daemons of two builds kept replacing each other every few
-minutes (`issues/2026-11-23-daemons-of-two-builds-keep-replacing-each-other-on-one-host.org`)
-and a fresh daemon stayed at 0.4–0.8 GB. Its cause is not known. The
-daemon's terminal models (the agent-screen collector, recording replays) use
-the same bounded parser, and its memory guard bounds it either way.
+The daemon growth reported from bare-002 was not reproduced on bare-004,
+where daemons of two builds kept replacing each other every few minutes
+(`issues/2026-11-23-daemons-of-two-builds-keep-replacing-each-other-on-one-host.org`)
+and a fresh daemon stayed at 0.4–0.8 GB; the xps-nixos growth is the upload of
+§ [The daemon's upload of a session's
+recording](#the-daemons-upload-of-a-sessions-recording). The daemon's terminal
+models (the agent-screen collector, recording replays) use the same bounded
+parser, and its memory guard bounds it either way.
 
 ## The memory guard
 
@@ -214,6 +247,9 @@ the AH recording is finished by the normal stop path (PMB-AREQ3).
   which commands run a guard, under which component.
 - `blocksense-network/vt100-rust` (branch `agent-harbor`), `src/parser.rs`:
   the OSC payload limit; pinned through `Cargo.lock`.
+- `crates/ah-server/src/recording_tail.rs`, over
+  `ah_recorder::AhrReader::block_at` and `read_block_records`: the
+  incremental reading of a recording for upload.
 
 ## Key Integration Tests
 
@@ -224,6 +260,13 @@ the AH recording is finished by the normal stop path (PMB-AREQ3).
 - `crates/ah-recorder/tests/terminal_state_memory_budget.rs`: the recorder's
   live terminal model stays within its allocation budget under an
   unterminated OSC.
+- `crates/ah-server/tests/direct_upstream_memory.rs`: uploading a 64 MiB
+  recording, and each later pass that sends a few new records, adds at most
+  16 MiB to the daemon's heap.
+- `crates/ah-server/src/recording_tail.rs` tests: a range read holds exactly
+  the records the whole file holds there; a growing recording is read where it
+  grew, a block still being written later; the lifecycle folded block by block
+  is the whole file's; a replaced recording is read again.
 - `crates/ah-memory-guard` tests: cap parsing, the footprint and cgroup
   probes, the escalation state machine, and a child process that keeps
   allocating is stopped through its `SIGTERM` handler near its cap, or exited

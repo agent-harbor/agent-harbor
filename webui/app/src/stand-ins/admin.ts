@@ -120,6 +120,10 @@ export function createStandInAdminApi(): AdminApi {
     }),
     getTenant: async id => find(id),
     createTenant: async data => {
+      // The server refuses a slug that is taken (409).
+      if (tenants.some(t => t.slug === data.slug)) {
+        throw Object.assign(new Error(`Tenant slug '${data.slug}' is taken`), { status: 409 });
+      }
       const tenant: Tenant = {
         id: `tenant-${tenants.length + 1}`,
         name: data.name,

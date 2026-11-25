@@ -63,7 +63,7 @@ const HANDOVER_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// Where the hand-over has got to, as last recorded by either side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum HandoverPhase {
+pub enum HandoverPhase {
     /// The successor is initialising; the predecessor has not been signalled.
     Preparing,
     /// The coordinator gave up before commit. The successor must not signal
@@ -99,7 +99,7 @@ pub(crate) enum HandoverPhase {
 impl HandoverPhase {
     /// Whether the predecessor has been asked to drain: the signal was
     /// delivered. `signalling` is not committed (see [`Self::Signalling`]).
-    pub(crate) fn is_committed(self) -> bool {
+    pub fn is_committed(self) -> bool {
         matches!(
             self,
             Self::Committed
@@ -110,7 +110,7 @@ impl HandoverPhase {
         )
     }
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Preparing => "preparing",
             Self::Aborted => "aborted",
@@ -247,14 +247,14 @@ fn should_fail_records_after_signal() -> bool {
 
 /// The successor's handle on the record.
 #[derive(Debug, Clone)]
-pub(crate) struct SuccessorHandover {
+pub struct SuccessorHandover {
     pid_file: PathBuf,
     successor_pid: u32,
     predecessor_pid: u32,
 }
 
 impl SuccessorHandover {
-    pub(crate) fn new(pid_file: &Path, predecessor_pid: u32) -> Self {
+    pub fn new(pid_file: &Path, predecessor_pid: u32) -> Self {
         Self {
             pid_file: pid_file.to_path_buf(),
             successor_pid: std::process::id(),
@@ -265,14 +265,14 @@ impl SuccessorHandover {
     /// Record the start of preparation. Best effort: a successor that cannot
     /// write the record still hands over, and the coordinator then treats it
     /// as a successor that predates the protocol.
-    pub(crate) fn begin(&self) {
+    pub fn begin(&self) {
         self.record(HandoverPhase::Preparing, None);
     }
 
     /// Record `phase` under the lock, unless the coordinator has already
     /// aborted this successor (an abort is final). Best effort; failures are
     /// logged.
-    pub(crate) fn record(&self, phase: HandoverPhase, detail: Option<String>) {
+    pub fn record(&self, phase: HandoverPhase, detail: Option<String>) {
         let result = (|| -> Result<()> {
             let _lock = acquire_handover_lock(&self.pid_file)?;
             if self.aborted_by_coordinator() {
@@ -308,7 +308,7 @@ impl SuccessorHandover {
     /// successor records a later phase (`draining`, `starting`, `serving`), and
     /// treats the predecessor letting go of its PID file meanwhile as proof
     /// that the signal was delivered (`daemon::upgrade`).
-    pub(crate) fn commit(&self, signal: impl FnOnce() -> Result<()>) -> Result<()> {
+    pub fn commit(&self, signal: impl FnOnce() -> Result<()>) -> Result<()> {
         let _lock = acquire_handover_lock(&self.pid_file)
             .context("taking the hand-over lock to commit the hot upgrade")?;
         if self.aborted_by_coordinator() {
@@ -375,6 +375,7 @@ impl SuccessorHandover {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 /// What the coordinator found when it tried to abort.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AbortOutcome {
@@ -390,6 +391,7 @@ pub(crate) enum AbortOutcome {
     InDoubt(HandoverRecord),
 }
 
+#[cfg(not(target_os = "macos"))]
 /// Coordinator side: atomically abort the hand-over unless `successor_pid` has
 /// already committed or its record is in doubt (`signalling`). `on_abort` runs while the lock is still held, so the
 /// successor cannot commit between the decision and it (it kills the
@@ -427,6 +429,7 @@ pub(crate) fn abort_unless_committed(
     Ok(AbortOutcome::Aborted { last })
 }
 
+#[cfg(not(target_os = "macos"))]
 /// Coordinator side: the record of `successor_pid`, if it wrote one.
 pub(crate) fn successor_record(
     pid_file: &Path,
@@ -436,6 +439,7 @@ pub(crate) fn successor_record(
     read_handover_record(pid_file).filter(|record| record.names(successor_pid, predecessor_pid))
 }
 
+#[cfg(not(target_os = "macos"))]
 /// Render a record for an error message: `phase` plus detail.
 pub(crate) fn describe_record(record: Option<&HandoverRecord>) -> String {
     match record {
@@ -492,6 +496,7 @@ mod tests {
         assert_eq!(record.predecessor_pid, 4242);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     #[serial_test::parallel(env)]
     fn abort_before_commit_prevents_the_signal() {
@@ -526,6 +531,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     #[serial_test::parallel(env)]
     fn abort_after_commit_is_refused() {
@@ -616,6 +622,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
     /// A record left `signalling` (the successor died mid-signal, or could
     /// not record the outcome) is in doubt: the coordinator must not kill the
     /// successor, nor record an abort over it.
@@ -642,6 +649,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     #[serial_test::parallel(env)]
     fn records_of_other_successors_are_ignored() {
@@ -657,6 +665,7 @@ mod tests {
         assert_eq!(outcome, AbortOutcome::Aborted { last: None });
     }
 
+    #[cfg(not(target_os = "macos"))]
     /// A stale record whose successor pid was recycled, but which belongs to a
     /// hand-over from another predecessor, neither blocks a new successor's
     /// commit (as an `aborted` record would) nor makes a coordinator treat it

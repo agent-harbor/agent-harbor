@@ -75,7 +75,7 @@ export function Sparkline(props: SparklineProps): JSX.Element {
     ...props.points,
     ...(props.extra ?? []).flatMap(e => e.points),
   ]);
-  const domain = createMemo(() => {
+  const rawDomain = () => {
     const ref = props.reference ?? 0;
     const base = valueDomain(allPoints(), ref > 0 ? (ref * 1.5) / 1.1 : 0);
     if (!props.fit) return base;
@@ -85,7 +85,19 @@ export function Sparkline(props: SparklineProps): JSX.Element {
     const hi = Math.max(...values);
     const pad = Math.max(1, (hi - lo) * 0.15);
     return { min: Math.max(0, lo - pad), max: hi + pad };
-  });
+  };
+  // The scale with hysteresis (Fleet-Summary.md § Updates in real time): it
+  // grows at once when the data outgrows it and shrinks only when the data
+  // has fallen well inside it, so a live plot's scale does not flicker.
+  type Domain = { min: number; max: number };
+  const domain = createMemo((prev: Domain | undefined): Domain => {
+    const next = rawDomain();
+    if (!prev) return next;
+    const span = prev.max - prev.min || 1;
+    const max = next.max > prev.max || next.max < prev.min + span * 0.7 ? next.max : prev.max;
+    const min = next.min < prev.min || next.min > prev.min + span * 0.3 ? next.min : prev.min;
+    return min === prev.min && max === prev.max ? prev : { min, max };
+  }, undefined);
   // Inset 1.5 units top and bottom so the stroke and the dot are not clipped.
   const box = { width: W, height: H - 3 };
   const line = createMemo(() =>
@@ -122,6 +134,7 @@ export function Sparkline(props: SparklineProps): JSX.Element {
       class={props.class}
       data-testid={props.testId}
       data-points={props.points.length}
+      data-max={domain().max.toFixed(2)}
     >
       <title>{props.label}</title>
       <Show when={refY() !== null}>

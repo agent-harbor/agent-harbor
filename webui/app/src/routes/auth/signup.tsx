@@ -6,33 +6,35 @@
  *
  * Gates on the `auth` platform capability (UpgradeCTA in local mode) and, in
  * commercial mode, renders the real `SignupPage` from the platform submodule via
- * the `@agent-harbor/platform-contract/auth` seam. The shell injects the
- * apiClient, router navigate, and query accessor.
+ * the `@agent-harbor/platform-contract/auth` seam (pages/auth/AuthFormPageView).
+ * The shell supplies the account calls (`useAuthPageServices`), the router
+ * navigate and the query accessor. The platform submodule's stories import
+ * this module's default export.
  */
 
 import { Title } from '@solidjs/meta';
 import { useNavigate, useSearchParams } from '@solidjs/router';
-import { SignupPage } from '@agent-harbor/platform-contract/auth';
-import { apiClient } from '~/lib/api';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
 
-function SignUpForm() {
+import { AuthFormPageView } from '~/pages/auth/AuthFormPageView';
+import { createAuthFormPageVM } from '~/pages/auth/auth-form-page-vm';
+import { useAuthPageServices } from '~/pages/auth/services-context';
+
+export default function SignUpRoute() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const getParam = (key: string) => {
     const v = searchParams[key];
     return typeof v === 'string' ? v : undefined;
   };
-  return <SignupPage api={apiClient} navigate={navigate} getParam={getParam} />;
-}
-
-export default function SignUpRoute() {
+  const vm = createAuthFormPageVM(useAuthPageServices(), {
+    kind: 'signup',
+    navigate: (path, options) => navigate(path, options),
+    getParam,
+  });
   return (
     <>
       <Title>Sign Up - Agent Harbor</Title>
-      <PlatformOnly feature="auth" featureLabel="Authentication">
-        <SignUpForm />
-      </PlatformOnly>
+      <AuthFormPageView vm={vm} />
     </>
   );
 }

@@ -77,6 +77,7 @@ pub mod session_moments;
 pub mod snapshot_association;
 pub mod snapshot_payload;
 pub mod snapshots;
+pub mod tail_hint;
 /// OpenTelemetry `ah.session` / `ah.turn` / `ah.command_exec` spans and the
 /// turn hand-off to the request capture
 /// (`specs/OpenTelemetry-Observability-Export.md`).

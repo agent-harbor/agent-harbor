@@ -624,18 +624,22 @@ mod live {
         );
         assert_eq!(
             outcome.call.code,
-            Some(130),
+            Some(119),
             "the tool call reports the synthetic exit code: {}",
             outcome.diagnostics()
         );
         assert!(
-            outcome.call.text.contains("[AH-ANTI-HALT] Process moved to background"),
+            outcome
+                .call
+                .text
+                .contains("[AH-ANTI-HALT] Command detached - still running, not a failure"),
             "the model is shown the block: {}",
             outcome.diagnostics()
         );
         assert!(
-            outcome.call.text.contains("Exit code: 130 (synthetic - process backgrounded)")
-                && outcome.call.text.contains("CLASSIFICATION: ")
+            outcome.call.text.contains(
+                "Exit code: 119 (detached - still running, not a failure; do not re-run)"
+            ) && outcome.call.text.contains("CLASSIFICATION: ")
                 && outcome.call.text.contains("ah agent pty-snapshot ")
                 && outcome.call.text.contains("ah agent send-keys ")
                 && outcome.call.text.contains("ah agent kill "),

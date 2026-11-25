@@ -41,9 +41,10 @@
 # fail and nothing listens (a later stage, see the milestone). The load balancer is nginx in its
 # `runtime` mode: it knows neither the domain nor the certificate, and reads
 # the certificate from the TLS slot `ah-hub-tls-slot.service` fills for the
-# selected mode. The PostgreSQL-profile configuration
-# (nix/ah-oss-hub-images.nix) is the retired build-time path and keeps
-# `runtimeSelection.enable` off.
+# selected mode. The appliance is the only image (the separate PostgreSQL
+# image variant was retired by the selection spec); the hub module's
+# build-time path (`runtimeSelection.enable = false`) remains for hosts that
+# are not this appliance.
 
 {
   config,
@@ -140,7 +141,7 @@ in
     # could not reach the hub, so it is only the fallback.
     gatewayUrl = lib.mkDefault "https://127.0.0.1:${fleetPort}";
     # The launcher's `hub-launcher.env` decides the TLS mode and the database
-    # at boot. `mkDefault`: the build-time PostgreSQL profile turns it off.
+    # at boot. `mkDefault`: a host that imports the appliance can turn it off.
     runtimeSelection.enable = lib.mkDefault true;
   };
 
@@ -340,9 +341,14 @@ in
     "hv_vmbus"
     "sd_mod"
   ];
+  # The kernel makes the LAST `console=` parameter /dev/console, the device
+  # systemd's `journal+console` output goes to. The serial port must therefore
+  # come last (as on Ubuntu's cloud images): with it first, the selection unit's
+  # refusal reached the virtual terminal only and no cloud's console log showed
+  # it (real image boot, milestone M6 REAL IMAGE BOOT, DECISION A).
   boot.kernelParams = [
-    (if isAarch64 then "console=ttyAMA0,115200n8" else "console=ttyS0,115200n8")
     "console=tty0"
+    (if isAarch64 then "console=ttyAMA0,115200n8" else "console=ttyS0,115200n8")
   ];
   boot.loader.timeout = lib.mkDefault 1;
   # The ESP (`disk-image.nix` mounts it at /boot by label, vfat) is mounted

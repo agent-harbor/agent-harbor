@@ -2725,6 +2725,18 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=webui-term/playwright.config.ts "$@"
 
+# M12c (WPAR-AREQ3, WPAR-AREQ4) against a real hub: the WebUI's account switch
+# in a real browser, with the in-process hub, the real remote LLM proxy with two
+# enrolled accounts, the replay provider and the WebUI sidecar that the Rust
+# launcher starts (crates/ah-cli/tests/remote_llm_proxy_e2e.rs,
+# webui_account_switch_real_hub). The launcher runs the browser child
+# (webui/e2e-tests/tests/status-row-parity-account-switch.real-hub.spec.ts) and
+# asserts on the credentials the replay provider saw; it stops every process it
+# started. Builds the proxy and its probe agent first.
+webui-account-switch-real-hub:
+    cargo build --locked -p llm-api-proxy --bins
+    "{{ root-dir }}/scripts/run-test-suite.sh" cargo nextest run --locked --profile single -p ah-cli --test remote_llm_proxy_e2e webui_account_switch_real_hub --run-ignored only
+
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
 test-cloud-automation-chat-mock:
@@ -5091,6 +5103,18 @@ test-nfpm-package-relations:
 test-nfpm-desktop-integration:
     @python3 "{{root-dir}}/tests/nfpm_desktop_integration_test.py"
 
+# scripts/stage-nfpm-electron-tree.sh, which makes the app's copies of the CLI
+# links to the nFPM payload's bin/ (BPP-M2p size follow-up). No packaging tools.
+test-stage-nfpm-electron-tree:
+    @python3 "{{root-dir}}/tests/stage_nfpm_electron_tree_test.py"
+
+# The nFPM agent-harbor app starts under its AppArmor profile in an Ubuntu
+# 24.04 Incus VM with kernel.apparmor_restrict_unprivileged_userns=1, and does
+# not without it (BPP-M2p). Needs Incus with KVM and the three .deb files of a
+# build that carries the real Electron app in `dir`; creates and deletes its VM.
+test-nfpm-apparmor-userns-incus dir:
+    @AH_NFPM_APPARMOR_INCUS_TEST=1 AH_NFPM_APPARMOR_INCUS_PACKAGES="{{dir}}" python3 "{{root-dir}}/tests/nfpm_apparmor_userns_incus_test.py"
+
 # Install agent-harbor without recommended packages in debian:12 and
 # fedora:41 and check that ah works without the desktop stack and names what
 # browser automation is missing: sway, then a deleted Electron library
@@ -5127,6 +5151,14 @@ check-tarball-ah-channel channel +tarballs:
 # each defect it exists for put into the directory (IS-M9).
 test-check-nfpm-packages:
     @python3 "{{root-dir}}/tests/check_nfpm_packages_test.py"
+
+# The packages scripts/verify-electron-linux.sh mounts into its containers are
+# readable by a container user that is not the file owner, and the guests of
+# it and verify-{deb,rpm,arch,alpine}-install.sh refuse a package they cannot
+# read instead of passing an unexpanded glob on (dry runs 45320467851 and
+# 45414257822).
+test-verify-electron-linux-staging:
+    @python3 -I "{{root-dir}}/tests/verify_electron_linux_staging_test.py"
 
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
@@ -9713,6 +9745,19 @@ bench-ah-ci *args:
 ci-benchmark-build:
     cargo build --release -p ah-cli
     cargo build --release -p llm-api-proxy
+
+# The hub hot-path harness in CI (HHP-M1, HPA-AREQ3): release binaries, the
+# gate's tests, and the gated scaled-down run (bench/hub-hot-paths/ci.sh).
+hub-hot-paths-build:
+    # Two builds: `--bin ah` would filter ah-hub-loadgen's binary out too.
+    cargo build --release -p ah-cli --bin ah
+    cargo build --release -p ah-hub-loadgen
+
+test-hub-hot-paths-gate:
+    cd "{{root-dir}}" && python3 -I bench/hub-hot-paths/test_ci_gate.py
+
+hub-hot-paths-ci *args:
+    "{{root-dir}}/bench/hub-hot-paths/ci.sh" {{args}}
 
 # Preserve the release-mode throughput contract while entering through the shared
 # test resource guard used by every canonical test target.

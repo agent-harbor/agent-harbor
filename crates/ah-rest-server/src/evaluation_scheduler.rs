@@ -1342,7 +1342,13 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         // iteration, woken by the answer, cancels the item. When the inbox
         // cannot be read nothing fires: the timers hold a snapshot that may
         // list items already answered, and the read is retried.
-        let read = match crate::inbox::default_inbox_items(&state).await {
+        // HHP-M1: each read of the inbox is timed as `evaluation_scheduler`.
+        let read = match ah_hub_metrics::time_job(
+            ah_hub_metrics::Job::EvaluationScheduler,
+            crate::inbox::default_inbox_items(&state),
+        )
+        .await
+        {
             Ok((items, read_at)) => {
                 // An item that left the inbox ends its claim: the operator's
                 // answer ends the item and the claim with it. Only the items

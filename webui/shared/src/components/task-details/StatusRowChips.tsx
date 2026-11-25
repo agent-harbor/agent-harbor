@@ -671,6 +671,11 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && (popupRef?.contains(target) || anchor()?.contains(target))) return;
+      // The Switch Account picker is a modal, drawn on the body (Modal's portal), so
+      // its backdrop is not inside the popup's element: a click in it is not outside.
+      if (props.account?.picker && target instanceof Element) {
+        if (target.closest('[data-testid="account-picker-backdrop"]')) return;
+      }
       close(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {

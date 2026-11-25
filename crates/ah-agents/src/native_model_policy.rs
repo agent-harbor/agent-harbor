@@ -53,10 +53,15 @@ pub fn opencode_model_for_provider(config: &AgentLaunchConfig, provider: &str) -
 /// key is filed under, and the pay-as-you-go `zai`) take the GLM default of
 /// the `zai` family, which both serve on models.dev
 /// (specs/3rd-Party-Agents/Zai-ZCode.md § "OpenCode provider-mapping path").
+/// The MiniMax providers (`minimax`, the member a sealed Token Plan key is
+/// filed under, its `-coding-plan` and China `-cn` variants) take the
+/// `minimax` family's default, which all four serve on models.dev
+/// (specs/3rd-Party-Agents/MiniMax-Code.md § "OpenCode provider-mapping path").
 fn opencode_policy_model_for_provider(provider: &str) -> Option<String> {
     let family = match provider {
         "openai" | "anthropic" | "google" | "xai" => provider,
         "zai-coding-plan" | "zai" => "zai",
+        "minimax" | "minimax-coding-plan" | "minimax-cn" | "minimax-cn-coding-plan" => "minimax",
         _ => return None,
     };
     Some(format!(

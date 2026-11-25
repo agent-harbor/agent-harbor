@@ -10,8 +10,8 @@
  *     `EnhancedUsagePage` from the platform submodule via the
  *     `@agent-harbor/platform-contract/usage` seam — seat + executor charts,
  *     per-machine-class / per-project / per-member breakdowns, and CSV export.
- *     The shell injects the `apiClient` + the org id resolved from the platform
- *     context; all usage logic (parallel load, chart geometry, CSV/export
+ *     The shell supplies the usage calls (`usePortalPlatformServices`) + the org
+ *     id resolved from the platform context (pages/portal/UsagePageView); all usage logic (parallel load, chart geometry, CSV/export
  *     formatting) lives in the commercial component + its viewmodel.
  *
  *   - LOCAL / OSS (no billing capability): renders the existing CORE usage view
@@ -25,60 +25,23 @@
  * UpgradeCTA, because basic usage IS available in local mode.
  */
 
-import { Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { EnhancedUsagePage } from '@agent-harbor/platform-contract/usage';
-import { PortalUsageChart } from '~/components/portal';
-import { apiClient } from '~/lib/api';
+
 import { usePlatform } from '~/contexts/PlatformContext';
-import { HostedOnlyRoute } from '~/components/platform/HostedOnlyRoute';
-
-/** Local/OSS core usage view: quota progress bars + stat cards. */
-function CoreUsageView() {
-  return (
-    <div class="space-y-6" data-testid="core-usage-view">
-      <div>
-        <h2 class="text-xl font-semibold text-heading">Usage Statistics</h2>
-        <p class="mt-1 text-sm text-secondary">
-          Monitor your resource usage and quota consumption.
-        </p>
-      </div>
-      <PortalUsageChart />
-    </div>
-  );
-}
-
-/** Commercial enhanced page: injects apiClient + resolved org via the seam. */
-function EnhancedUsageContent() {
-  const { user } = usePlatform();
-  const orgId = () => user()?.orgId ?? '';
-
-  return (
-    <Show
-      when={orgId()}
-      fallback={
-        <div class="max-w-2xl" data-testid="usage-no-org">
-          <h2 class="text-xl font-semibold text-heading">Usage Statistics</h2>
-          <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
-        </div>
-      }
-    >
-      <EnhancedUsagePage api={apiClient} orgId={orgId()} />
-    </Show>
-  );
-}
+import { UsagePageView } from '~/pages/portal/UsagePageView';
+import { usePortalPlatformServices } from '~/pages/portal/platform-services-context';
+import { createUsagePageVM } from '~/pages/portal/usage-page-vm';
 
 export default function PortalUsagePage() {
-  const { capabilities } = usePlatform();
-
+  const { user, capabilities } = usePlatform();
+  const vm = createUsagePageVM(usePortalPlatformServices().usage, {
+    orgId: () => user()?.orgId ?? '',
+    billing: () => capabilities().billing === true,
+  });
   return (
-    <HostedOnlyRoute areaLabel="Usage statistics">
-      <>
-        <Title>Usage - Agent Harbor Portal</Title>
-        <Show when={capabilities().billing === true} fallback={<CoreUsageView />}>
-          <EnhancedUsageContent />
-        </Show>
-      </>
-    </HostedOnlyRoute>
+    <>
+      <Title>Usage - Agent Harbor Portal</Title>
+      <UsagePageView vm={vm} />
+    </>
   );
 }

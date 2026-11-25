@@ -286,6 +286,18 @@ Precedence: for ordinary resolution the standard layer precedence applies (CLI/`
 
 **Subsystem Config Type**: `ExecutionProfileBody` (map entries of `[execution-profiles]`)
 
+### 4f. Intents (☐ not implemented yet; the plan's M9c)
+
+**Primary Crates**: `ah-config-types` and the intents resolver, read by `ah-url-handler`, `ah open` and the Electron app
+
+- `intents.from-links.session-popup` (string: `"open"` or `"ask"`, default `"open"`;
+  **security-critical**, `Ladder(["open", "ask"])`) - Whether a
+  `agent-harbor://session/<id>/popup/<popup>` link from the operating system's URL handler
+  or `ah open` asks before it opens the popup. Its layer is the user's own file; the system
+  and managed files may set or pin it; a lower-trust layer may only make it `"ask"`
+  - **CLI**: `ah config set intents.from-links.session-popup ask`
+  - **Sources**: Intents.md ("Open a session popup", INT-AREQ4)
+
 ### 5. Logging/Debug Configuration (ah-logging crate)
 
 **Primary Crate**: `ah-logging`
@@ -458,6 +470,19 @@ Configuration keys (re-read on every scheduler tick):
   - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
 
 **Subsystem Config Type**: `AccountLimitsConfig`
+
+### 6b-cloud. Cloud-Session Registry (ah-config-types, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`cloud::CloudConfig`); read by `ah-cli`'s
+`cloud::registry` (`configured_registry_server`)
+
+- `cloud.registry-server` (string, default empty) - The `[servers.<name>]` whose cloud-session
+  registry (`/api/v1/cloud-sessions`) this device shares its records with; empty is local only.
+  User configuration only; a catalog name, never a URL
+  - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
+    §"Registry (CLD-AREQ1)"
+
+**Subsystem Config Type**: `CloudConfig`
 
 ### 6c. Breakage Reports (ah-config-types, ah-breakage-report crates)
 
@@ -654,6 +679,31 @@ off (logged with the key) and the rest of the daemon runs.
 
 **Subsystem Config Type**: `RepositoryFetcherConfig` → `RepositoryFetcherSettings` →
 `ah_repository_fetcher::FetcherConfig` (`ServerConfig::repository_fetcher`)
+
+### 6h. Periodic badge merge detector (ah-config-types, ah-rest-server, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`BadgesConfig`, its `validate`, `resolve_badges`, over the
+shared machine-wide reader `host_section`); applied to
+`ah_rest_server::badge_periodic_merge::DetectorSettings` by `with_badges_settings`, which the REST
+server's TOML file (`[badges]`, unknown keys refused) and the daemon's own configuration
+(`ah-cli` `badges_config`) both use (badge milestone M6, D7; approval pending)
+
+Configuration keys (both security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
+proposal; the daemon and `ah server start` read the section only from the system, managed and user
+files):
+
+- `badges.merge-detector-interval` (duration, default `1m`, at least `10s`) - Cadence of the
+  detector's full pass, candidate refresh and delivery retries
+- `badges.merge-detector-lookback` (duration, default `90d`, positive, at most `90d`) - The oldest
+  request watched, by when a session first opened it
+  - **Sources** (both keys): Configuration.md §"`[badges]` Section", Public-Telemetry-Badges.md §1
+    item 5 "Periodic detection"
+
+A malformed or out-of-range value stops the standalone REST server; in the daemon and `ah server
+start` it turns only the detector off (logged with the key).
+
+**Subsystem Config Type**: `BadgesConfig` → `BadgesSettings` → `DetectorSettings`
+(`ServerConfig::badge_merge_detector`)
 
 ### Fleet Configuration
 

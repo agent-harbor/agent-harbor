@@ -3307,6 +3307,18 @@ impl NativeTuiHarness {
                      agy has no endpoint-override environment or flag"
                 );
             }
+            AgentType::MinimaxCode => {
+                // MiniMax Code native TUI in the per-test HOME: the data dir's
+                // config.yaml (written by the production adapter's
+                // `config_yaml`) routes an anthropic-messages custom provider
+                // to the mock proxy and bypasses approvals, as Grok's
+                // `--always-approve` does.
+                let data_dir = self.prepare_minimax_code_home()?;
+                cmd.env("HOME", &self.working_dir);
+                cmd.env("USERPROFILE", &self.working_dir);
+                cmd.env("MINIMAX_DATA_DIR", &data_dir);
+                cmd.env("AH_AGENT_WORKING_DIR", &self.working_dir);
+            }
             AgentType::MockAgent => {
                 // MockAgent doesn't have a native TUI mode
                 anyhow::bail!("MockAgent does not support native TUI mode");
@@ -3815,6 +3827,21 @@ impl NativeTuiHarness {
                     esc(ah_bin.to_string_lossy().into_owned()),
                     esc(backend),
                 ))
+            }
+            AgentType::MinimaxCode => {
+                let data_dir = self.prepare_minimax_code_home()?;
+                let home_str = self.working_dir.to_string_lossy().to_string();
+                let env_prefix = [
+                    ("HOME", home_str.clone()),
+                    ("USERPROFILE", home_str.clone()),
+                    ("MINIMAX_DATA_DIR", data_dir.to_string_lossy().into_owned()),
+                    ("AH_AGENT_WORKING_DIR", home_str.clone()),
+                ]
+                .into_iter()
+                .map(|(key, value)| format!("{key}={}", shell_escape::escape(value.into())))
+                .collect::<Vec<_>>()
+                .join(" ");
+                Ok(format!("{} {}", env_prefix, self.agent_type.binary_name()))
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support native TUI mode")
@@ -4708,6 +4735,28 @@ impl NativeTuiHarness {
         Ok(())
     }
 
+    /// Write the MiniMax Code data dir (`<home>/.minimax`) a native launch
+    /// uses: the production adapter's `config.yaml`, routing to the mock proxy
+    /// with approvals bypassed. Returns the data dir.
+    fn prepare_minimax_code_home(&self) -> Result<PathBuf> {
+        use ah_agents::minimax_code::{CONFIG_FILE, MinimaxCodeAgent};
+        let base_url = format!("http://localhost:{}", self.effective_proxy_port());
+        let model = ah_domain_types::model_defaults::provider_model("minimax");
+        let yaml = MinimaxCodeAgent::config_yaml(
+            None,
+            Some((&base_url, "agent-harbor-placeholder", &model)),
+            true,
+        )
+        .map_err(|e| anyhow::anyhow!("MiniMax Code config.yaml: {e}"))?;
+        let config_path = self.working_dir.join(CONFIG_FILE);
+        if let Some(parent) = config_path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        fs::write(&config_path, serde_yaml::to_string(&yaml)?)
+            .with_context(|| format!("write {}", config_path.display()))?;
+        Ok(self.working_dir.join(".minimax"))
+    }
+
     fn prepare_grok_home(&self) -> Result<PathBuf> {
         let grok_home = self.working_dir.join(".grok");
         fs::create_dir_all(&grok_home)
@@ -4968,6 +5017,13 @@ impl NativeTuiHarness {
                 dirs
             }
             AgentType::Grok => {
+                let mut dirs = Vec::new();
+                collect_session_search_dirs(session_dir, &mut dirs);
+                dirs
+            }
+            // MiniMax Code nests each session four levels below the sessions
+            // root (date, then the session directory).
+            AgentType::MinimaxCode => {
                 let mut dirs = Vec::new();
                 collect_session_search_dirs(session_dir, &mut dirs);
                 dirs
@@ -5621,6 +5677,7 @@ impl NativeTuiHarness {
             AgentType::AntiGravity => {
                 ah_agents::agy_session::source::is_transcript_file_name(&file_name)
             }
+            AgentType::MinimaxCode => file_name == "messages.jsonl",
             AgentType::MockAgent => false,
         }
     }
@@ -5750,6 +5807,9 @@ impl NativeTuiHarness {
             AgentType::AntiGravity => {
                 self.working_dir.join(".ah-home/agents/agy/.gemini/antigravity-cli/brain")
             }
+            // MiniMax Code: <data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<time>-session_<b64>/
+            // (`ah_agents::session_watchers::minimax_code`).
+            AgentType::MinimaxCode => self.working_dir.join(".minimax/v2/sessions"),
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not have a session directory");
             }
