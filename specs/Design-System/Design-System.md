@@ -334,6 +334,15 @@ speed I guess".
   `ease-in|out|in-out` the eases, and `animate-spin|ping|pulse|bounce` run on
   `cycle` (webui/app/src/\_\_tests\_\_/motion-tokens.test.ts).
 
+- **The guard** (webui/app/src/\_\_tests\_\_/motion-guard.test.ts) scans
+  webui/app/src and webui/shared/src (stories excluded) and fails on a
+  `'smooth'` scroll outside `lib/motion.ts`, a numeric or arbitrary Tailwind
+  duration (`duration-200`, `[animation-duration:3s]`), a raw `ms`/`s` in an
+  inline `transition`/`animation` style, and a raw `ms`/`s` in CSS anywhere
+  but a `--motion-duration-*` definition or a `0s` in a `[data-motion='off']`
+  rule. A longer loop is a multiple of a token
+  (`calc(var(--motion-duration-cycle) * 1.4)`), never a new number.
+
 - **Off means off everywhere.** Under `[data-motion='off']` the tokens are
   0, and one rule sets every element's animation and transition to zero
   length, one iteration, no delay, and `scroll-behavior: auto`: an animation
