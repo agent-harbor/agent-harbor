@@ -1971,6 +1971,50 @@ fn name_direct_route_daemon(daemon_pid_file: &Path, daemon_observed: bool) {
     }
 }
 
+/// The directories of the task-manager sockets a sandboxed launch hands its
+/// workload, which the Linux sandbox carries across read-only
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1, "Agent Harbor
+/// endpoint directories are read-only"), each once and only when it exists:
+///
+/// * `recorder_socket`, the recorder's socket, which the workload is handed as
+///   `AH_TASK_MANAGER_SOCKET`;
+/// * `agent_socket`, the agent's own `--task-manager-socket`
+///   ([`ah_agents::AgentLaunchConfig::task_manager_socket`]). It is the
+///   recorder's, except on the "Direct to the daemon's own socket" route
+///   ([`RecordedAcpEventRoute::DirectToDaemonSocket`]), where the Harbor ACP
+///   wrapper is handed the daemon's own socket in its place. That socket's
+///   directory is the daemon's (a dev-mode worktree's `ah-dev/<checkout>/`,
+///   or `$AH_HOME`), not the recorder's (a local `ah task create`'s socket
+///   directory). Before both were carried, only the recorder's was, so the
+///   wrapper could not reach the socket it was handed and waited its whole
+///   connect budget for it (`specs/ACP.md` § "Which daemon a recorded launch
+///   reports to").
+///
+/// Requesting a directory does not guarantee it is carried: the sandbox
+/// refuses one that contains a path it keeps writable or hidden. `$AH_HOME`
+/// is such a directory, since it holds the agent's managed home
+/// (`$AH_HOME/agents/<agent>`), so a daemon under `AH_HOME` stays unreachable
+/// from the sandbox; the sandbox logs "endpoint directory not carried".
+///
+/// Nothing else of the daemon's state directory is carried: inside a carried
+/// endpoint directory the sandbox hides the subdirectories that are not this
+/// launch's own, and the daemon's sensitive entries stay hidden on their own.
+#[cfg(any(target_os = "linux", test))]
+fn sandbox_task_manager_socket_dirs(
+    recorder_socket: Option<&Path>,
+    agent_socket: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for socket in [recorder_socket, agent_socket].into_iter().flatten() {
+        if let Some(dir) = socket.parent().filter(|dir| dir.exists()) {
+            if !dirs.iter().any(|known| known == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    }
+    dirs
+}
+
 async fn resolve_devcontainer_starting_point_image_with<T, S, SFut, E, EFut, V, VFut, M, MFut>(
     from_snapshot: Option<&str>,
     starting_point: Option<&StartingPointMode>,
@@ -11094,25 +11138,29 @@ impl AgentStartArgs {
                 // place for an unsandboxed client to reach
                 // (specs/Sandboxing/Local-Sandboxing-on-Linux.md §5.4.1).
                 //
-                // The task-manager socket path can come from either:
+                // The recorder's task-manager socket path can come from either:
                 // - CLI argument: --task-manager-socket
                 // - Environment variable: AH_TASK_MANAGER_SOCKET (set by ah agent record)
+                //
+                // The agent's own `--task-manager-socket` (`config`) is carried
+                // too: on the direct route to the daemon's own socket it is
+                // the daemon's, in another directory
+                // (`sandbox_task_manager_socket_dirs`).
                 let mut ipc_endpoint_dirs: Vec<PathBuf> =
                     crate::sandbox::ah_endpoint_dirs_from_env();
                 let socket_path_opt = self
                     .task_manager_socket
                     .clone()
                     .or_else(|| std::env::var("AH_TASK_MANAGER_SOCKET").ok().map(PathBuf::from));
-                if let Some(ref socket_path) = socket_path_opt {
-                    if let Some(socket_dir) = socket_path.parent() {
-                        if socket_dir.exists() {
-                            tracing::info!(
-                                socket_dir = %socket_dir.display(),
-                                "Linux sandbox: carrying the task manager socket directory read-only"
-                            );
-                            ipc_endpoint_dirs.push(socket_dir.to_path_buf());
-                        }
-                    }
+                for socket_dir in sandbox_task_manager_socket_dirs(
+                    socket_path_opt.as_deref(),
+                    config.task_manager_socket.as_deref(),
+                ) {
+                    tracing::info!(
+                        socket_dir = %socket_dir.display(),
+                        "Linux sandbox: carrying the task manager socket directory read-only"
+                    );
+                    ipc_endpoint_dirs.push(socket_dir);
                 }
                 if let Some(out_dir) = prepared_request_capture_output_dir(&cmd, capture_wrapped)? {
                     extended_mount_rw.push(out_dir);

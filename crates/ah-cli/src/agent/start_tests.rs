@@ -9631,6 +9631,74 @@ fn recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves_i
     }
 }
 
+/// The Linux sandbox carries the directory of the task-manager socket the
+/// agent is handed, not only the recorder's. On the direct route to the
+/// daemon's own socket the Harbor ACP wrapper's `--task-manager-socket` is the
+/// daemon's (in dev mode `<runtime>/ah-dev/<checkout>/task-manager.sock`)
+/// while the recorder's is a local `ah task create`'s, in another directory;
+/// carrying only the recorder's left the wrapper unable to reach the socket
+/// it was handed, and it waited its whole connect budget (issue
+/// `2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed`).
+/// The first assertion failed on that code.
+///
+/// Real directories, no mocks: the helper's only input from the world is
+/// whether each directory exists.
+///
+/// @tag acp
+/// @tag sandbox
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+/// @spec specs/Sandboxing/Local-Sandboxing-on-Linux.md
+#[test]
+fn the_linux_sandbox_carries_the_directory_of_the_socket_the_agent_is_handed() {
+    let log = create_test_log("sandbox-carries-handed-task-manager-socket-dir");
+    let root = tempfile::tempdir().expect("scratch directory");
+    let recorder_dir = root.path().join("ah-task-create");
+    let daemon_dir = root.path().join("ah-dev").join("checkout");
+    std::fs::create_dir_all(&recorder_dir).expect("recorder socket directory");
+    std::fs::create_dir_all(&daemon_dir).expect("daemon socket directory");
+    let recorder_socket = recorder_dir.join("tm-4242-0.sock");
+    let daemon_socket = daemon_dir.join("task-manager.sock");
+    let mut lines = Vec::new();
+    let mut carried = |recorder: Option<&Path>, agent: Option<&Path>| {
+        let dirs = sandbox_task_manager_socket_dirs(recorder, agent);
+        lines.push(format!("recorder={recorder:?} agent={agent:?} -> {dirs:?}"));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        dirs
+    };
+
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&daemon_socket)),
+        vec![recorder_dir.clone(), daemon_dir.clone()],
+        "the direct route to the daemon's own socket: both the recorder's socket directory \
+         (AH_TASK_MANAGER_SOCKET) and the daemon's, which the wrapper connects to; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&recorder_socket)),
+        vec![recorder_dir.clone()],
+        "the agent handed the recorder's own socket: its directory, once; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        carried(None, Some(&daemon_socket)),
+        vec![daemon_dir.clone()],
+        "no recorder socket: the agent's; log: {}",
+        log.display()
+    );
+    let gone = root.path().join("never-created").join("task-manager.sock");
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&gone)),
+        vec![recorder_dir],
+        "a directory that does not exist is not carried (nothing to bind); log: {}",
+        log.display()
+    );
+    assert!(
+        carried(None, None).is_empty(),
+        "no socket, nothing carried; log: {}",
+        log.display()
+    );
+}
+
 /// The daemon sockets a recorded ACP launch weighs come from the daemon that
 /// will serve it: a running daemon that published its PID file owns only the
 /// socket it advertises, while with no daemon, a stale PID file or a daemon

@@ -57,3 +57,49 @@
   - Not reproduced: no test runs a local =ah task create= under the Linux
     sandbox with a daemon whose task-manager socket is outside the
     recorder's socket directory.
+
+* 2026-11-25: dev-mode case fixed
+
+** Reproduction
+
+   - A focused unit test of the directory set the Linux sandbox arm
+     requests, with real temporary directories: a recorder socket in one
+     directory and the daemon's own socket in another. Before the fix only
+     the recorder's directory was requested (FAIL on m3); after it both
+     are (PASS on m3, 3/3 on Linux).
+   - A real Linux run: a dev-mode daemon (socket under
+     =<runtime>/ah-dev/<checkout>/=) serving a sandboxed local
+     =ah task create= on the "Direct to the daemon's own socket" route.
+     Before the fix the run exited rc=1 after about 121 s (the wrapper's
+     whole connect budget); after it, rc=0 in about 2 s.
+
+** What the fix does
+
+   =sandbox_task_manager_socket_dirs= in =crates/ah-cli/src/agent/start.rs=
+   returns the existing parent directories of both the recorder's socket
+   (=--task-manager-socket= or =AH_TASK_MANAGER_SOCKET=) and the agent
+   config's =task_manager_socket= (the socket the wrapper is handed),
+   deduplicated in order. The Linux sandbox arm requests each as an Agent
+   Harbor endpoint directory, so the daemon's own socket directory is
+   carried across read-only as =specs/Sandboxing/Local-Sandboxing-on-Linux.md=
+   §5.4.1 requires. Test:
+   =the_linux_sandbox_carries_the_directory_of_the_socket_the_agent_is_handed=.
+
+** What remains (keep open)
+
+   - A daemon under =AH_HOME=: both direct routes still stall for 120 s.
+     Requesting =$AH_HOME= is not enough: sandbox-core refuses to carry it,
+     because it contains the agent's writable managed home
+     (=$AH_HOME/agents/<agent>=), and logs "Agent Harbor endpoint directory
+     not carried into the sandbox: it would re-expose or seal a protected
+     path". Options, under operator decision:
+     a. move the =AH_HOME= daemon's socket into its own endpoint
+        subdirectory, which can be carried without touching the home;
+     b. let sandbox-core carry a directory that contains a writable mount
+        (carry the socket directory without sealing the writable home
+        inside it);
+     c. do not choose the direct route when the sandbox cannot carry the
+        daemon's socket directory (fall back to the recorder's socket).
+   - macOS fails differently: Seatbelt denies the unix-socket connect
+     (=Operation not permitted=) rather than the socket being hidden. That
+     is tracked in its own issue (to be filed).
