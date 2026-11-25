@@ -1090,6 +1090,13 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
+        // `Store::on_pty` runs the real `ah` on an openpty pair as its stdin,
+        // stderr and controlling terminal, to type at the secret prompts
+        // (CRED-AREQ11).
+        path: "crates/ah-cli/tests/credentials_secret_prompts.rs",
+        filter_fragments: &["package(ah-cli)", "binary(credentials_secret_prompts)"],
+    },
+    CoveredPtySource {
         // `run_on_terminal` runs the traced `ah` under a native PTY. Moved out
         // of the `command-trace-e2e` group (which the broad PTY override
         // follows, so it would otherwise win) into the PTY pool, with the same
@@ -1266,6 +1273,18 @@ const UNCONSTRAINED_PTY_SOURCES: &[UnconstrainedPtySource] = &[
          there is nothing for a resource group to serialize. The same shape as the \
          run_sessions.rs entry above.",
         markers: &[("openpty(", 1)],
+    },
+    UnconstrainedPtySource {
+        path: "crates/ah-secret-prompt/src/lib.rs",
+        justification: "The `terminal_tests` unit tests open one `nix::pty::openpty` pair each \
+         and run the secret prompt in process on the slave side, on a thread of the test \
+         process, while the test writes the typed bytes to the master side and reads the \
+         terminal's flags back. No program is attached to the terminal, nothing is spawned, \
+         no signal is sent (the Ctrl-C case calls the handler directly), no port, daemon or \
+         fixed path is used, and the five tests serialize among themselves on a mutex because \
+         the prompt's signal state is process-wide. There is nothing another test could \
+         contend for, so a serializing group would only record a false claim.",
+        markers: &[("openpty(", 5)],
     },
 ];
 
