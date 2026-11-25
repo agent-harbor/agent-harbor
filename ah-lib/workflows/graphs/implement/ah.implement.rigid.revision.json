@@ -2,11 +2,11 @@
   "contractVersion": 1,
   "name": "ah.implement.rigid",
   "revision": "1",
-  "definitionDigest": "sha256:67ff2e9d6cd83548dfdfd38ef9bca6a4c18907971f34634efce95bcc64f56a52",
+  "definitionDigest": "sha256:56153635d744f43787ff28e3501fbbf2f1171a7899d8ba16af1f0e8a34380c42",
   "definition": {
     "assets": [
       {
-        "digest": "sha256:f2ee5c8821f02a87ae9fff0c9a9102a8cd547f2768b2ed6fb87c3066421e710d",
+        "digest": "sha256:f8c09aa7be5fdbde20b6189245df2dc568af783c5dea071316d8de17abd14932",
         "path": "implement-steps.mjs"
       }
     ],
