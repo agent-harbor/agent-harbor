@@ -2030,8 +2030,14 @@ launching process:
     session's diff.
   - Commits the agent made before its ref tips were read count as existing
     history, so they are not attributed to the session.
-  - Such a capture takes no blobs from the user's index, which the agent can
-    already write; it re-reads every file.
+  - The agent can already write the user's index, so such a capture takes
+    blobs from it only when the index file last changed (its inode change
+    time, which a process cannot set back) at least a second before the
+    launch let the agent start, and is unchanged once listed. Otherwise it
+    re-reads every file. A capture that re-read every file made the
+    first minutes of a launch in a workspace of hundreds of repositories,
+    where finding them alone outlasts the wait, re-hash every file
+    (349 k files and about three minutes of CPU on bare-004, 2026-11-25).
   - Repositories captured within the wait are not affected.
 - **Logging.** The launch logs that it stopped waiting. The capture's summary
   counts the repositories captured after launch.

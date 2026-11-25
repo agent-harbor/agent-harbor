@@ -704,17 +704,86 @@ fn index_matches(entry: &IndexEntry, metadata: &fs::Metadata, written: (i64, i64
 /// generation left behind would make every newer file look racy. When Git
 /// writes a split index it smudges a racy entry whose content changed, so an
 /// entry that came from the shared part is as safe as any other.
-fn index_written(index: &Path) -> Option<(i64, i64)> {
+/// What the user's index file looked like when a capture read it: when it was
+/// written (the bound [`index_matches`] holds entries to) and when its inode
+/// last changed. A capture compares two stamps to tell that the index was not
+/// rewritten while it listed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IndexStamp {
+    written: (i64, i64),
+    changed: (i64, i64),
+    ino: u64,
+    size: u64,
+}
+
+impl IndexStamp {
+    /// The index was last changed at least [`AGENT_START_MARGIN`] before
+    /// `agent_start`, so nothing the agent did is in it. The inode change
+    /// time is set by the kernel on every write, rename and `utimensat`, and
+    /// an unprivileged process cannot set it back, unlike the modification
+    /// time. The margin covers the kernel's coarse clock, which can stamp a
+    /// write slightly earlier than the moment the launch read.
+    fn predates(&self, agent_start: std::time::SystemTime) -> bool {
+        let (Ok(seconds), Ok(nanos)) =
+            (u64::try_from(self.changed.0), u32::try_from(self.changed.1))
+        else {
+            return false;
+        };
+        let changed = std::time::UNIX_EPOCH + std::time::Duration::new(seconds, nanos);
+        changed + AGENT_START_MARGIN <= agent_start
+    }
+}
+
+/// How long before the agent may start an index must have last changed for an
+/// after-launch capture to trust it ([`IndexStamp::predates`]).
+const AGENT_START_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn index_stamp(index: &Path) -> Option<IndexStamp> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let metadata = fs::metadata(index).ok()?;
-        Some((metadata.mtime(), metadata.mtime_nsec()))
+        Some(IndexStamp {
+            written: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            ino: metadata.ino(),
+            size: metadata.len(),
+        })
     }
     #[cfg(not(unix))]
     {
         let _ = index;
         None
+    }
+}
+
+/// When a launch stopped waiting for its baseline and let the agent start
+/// (`specs/CLI/session.md` § "Capture cost", "After launch"). Unset while the
+/// launch still waits: the agent cannot be running yet.
+#[derive(Debug, Default)]
+pub(crate) struct Launch(std::sync::OnceLock<std::time::SystemTime>);
+
+impl Launch {
+    /// The agent may start from now on. Marked before the agent is started,
+    /// so whatever the agent writes is later than this moment.
+    fn start(&self) {
+        let _ = self.0.set(std::time::SystemTime::now());
+    }
+
+    /// A launch whose agent may have started at `at`.
+    #[cfg(test)]
+    fn started_at(at: std::time::SystemTime) -> Self {
+        let launch = Self::default();
+        let _ = launch.0.set(at);
+        launch
+    }
+
+    fn started(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    fn agent_start(&self) -> Option<std::time::SystemTime> {
+        self.0.get().copied()
     }
 }
 
@@ -1188,11 +1257,7 @@ fn in_parallel<R: Send>(count: usize, work: impl Fn(usize) -> R + Sync) -> Vec<R
 /// Production launches go through [`capture_launch_until`] with their own flag.
 #[cfg(test)]
 fn capture_start(workspace: &Path, session_id: &str) -> Result<Inspection> {
-    capture_launch(
-        workspace,
-        session_id,
-        &std::sync::atomic::AtomicBool::new(false),
-    )
+    capture_launch(workspace, session_id, &Launch::default())
 }
 
 /// [`capture_start`], for a launch that may stop waiting for it: once
@@ -1200,11 +1265,7 @@ fn capture_start(workspace: &Path, session_id: &str) -> Result<Inspection> {
 /// capture finishes from then on is marked [`Repository::after_launch`].
 /// Launches go through [`capture_launch_until`]; tests call this.
 #[cfg(test)]
-fn capture_launch(
-    workspace: &Path,
-    session_id: &str,
-    launched: &std::sync::atomic::AtomicBool,
-) -> Result<Inspection> {
+fn capture_launch(workspace: &Path, session_id: &str, launched: &Launch) -> Result<Inspection> {
     capture_launch_until(workspace, session_id, launched, Abandon::default())
 }
 
@@ -1213,7 +1274,7 @@ fn capture_launch(
 fn capture_launch_until(
     workspace: &Path,
     session_id: &str,
-    launched: &std::sync::atomic::AtomicBool,
+    launched: &Launch,
     abandon: Abandon,
 ) -> Result<Inspection> {
     let workspace = dunce::canonicalize(workspace)?;
@@ -1236,7 +1297,7 @@ fn capture_launch_until(
         let path = &paths[index];
         // Read after the agent may have started, the launch HEAD and ref tips
         // can already hold the agent's commits.
-        let after_launch = launched.load(std::sync::atomic::Ordering::SeqCst);
+        let after_launch = launched.started();
         let relative = path.strip_prefix(&workspace)?.to_path_buf();
         if repo_path(&workspace, &relative).is_err() {
             return Ok(None);
@@ -1302,7 +1363,7 @@ fn capture_launch_until(
 fn capture_baseline(
     mut inspection: Inspection,
     interval: std::time::Duration,
-    launched: &std::sync::atomic::AtomicBool,
+    launched: &Launch,
 ) -> Result<Inspection> {
     let total = inspection.repositories.len();
     let started = std::time::Instant::now();
@@ -1370,11 +1431,11 @@ fn capture_baseline(
                     .fetch_max(progress.running.len(), std::sync::atomic::Ordering::SeqCst);
             }
             // Once the agent may be running, the user's index is
-            // agent-writable and is not trusted for this repository either.
-            let trust_index = !launched.load(std::sync::atomic::Ordering::SeqCst);
+            // agent-writable: it is trusted only if it predates the agent.
+            let agent_start = launched.agent_start();
             let result =
-                shared.abandon.check().and_then(|()| shared.capture_with(index, trust_index));
-            let after_launch = launched.load(std::sync::atomic::Ordering::SeqCst);
+                shared.abandon.check().and_then(|()| shared.capture_with(index, agent_start));
+            let after_launch = launched.started();
             let mut progress = lock();
             progress.running.remove(&index);
             progress.captured += 1;
@@ -1710,13 +1771,23 @@ impl Inspection {
     /// are: this process's recent captures, the fingerprints recorded with the
     /// launch baseline, or, at launch only, the user's index stat data.
     fn capture(&self, index: usize) -> Result<Captured> {
-        self.capture_with(index, true)
+        self.capture_with(index, None)
     }
 
-    /// [`Self::capture`]; `trust_index` false keeps even a launch capture from
-    /// taking blobs from the user's index (the agent may already be writing
-    /// it), so it re-reads every file.
-    fn capture_with(&self, index: usize, trust_index: bool) -> Result<Captured> {
+    /// [`Self::capture`] for a launch whose agent may have started at
+    /// `agent_start`. The user's index is then agent-writable, so a launch
+    /// capture takes blobs from it only when the index file last changed
+    /// before the agent could start, and did not change while it was listed
+    /// ([`IndexStamp::predates`]); otherwise it re-reads every file. Before
+    /// AH-IDLE-CPU every after-launch capture re-read every file, which on a
+    /// workspace of hundreds of repositories (where discovery alone outlasts
+    /// the launch wait) re-hashed all 349 k files and kept the wrapper busy
+    /// for minutes after the agent's first reply.
+    fn capture_with(
+        &self,
+        index: usize,
+        agent_start: Option<std::time::SystemTime>,
+    ) -> Result<Captured> {
         use std::io::{Read, Seek, Write};
         use std::process::Stdio;
 
@@ -1818,8 +1889,9 @@ impl Inspection {
         // concurrent `git status` refresh) is never older than this stamp,
         // while a later stamp could trust an entry the listed version had
         // not yet smudged.
-        let written = if launch && trust_index && index_exists {
-            index_written(&real_index)
+        let stamp = if launch && index_exists {
+            index_stamp(&real_index)
+                .filter(|stamp| agent_start.is_none_or(|start| stamp.predates(start)))
         } else {
             None
         };
@@ -1832,6 +1904,12 @@ impl Inspection {
         if let Some(hook) = INDEX_LISTED.with(std::cell::Cell::get) {
             hook(&real_index);
         }
+        // Once the agent may be running it can rewrite the index while it is
+        // listed: the listing is trusted only if the index is still the one
+        // stamped before it.
+        let written = stamp
+            .filter(|stamp| agent_start.is_none() || index_stamp(&real_index) == Some(*stamp))
+            .map(|stamp| stamp.written);
         let (index_modes, index_entries) = if index_exists {
             parse_index_listing(&listing)
         } else {
@@ -2569,7 +2647,7 @@ pub async fn record_start(
         store,
         workspace.to_path_buf(),
         session_id.to_owned(),
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::sync::Arc::new(Launch::default()),
         None,
         Abandon::default(),
     )
@@ -2601,7 +2679,7 @@ async fn publish_start(
     store: &(impl ah_local_db::session_git_state::Store + ?Sized),
     workspace: PathBuf,
     session_id: String,
-    launched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    launched: std::sync::Arc<Launch>,
     expected: Option<String>,
     abandon: Abandon,
 ) -> Result<()> {
@@ -2818,7 +2896,7 @@ where
     }
     let store: std::sync::Arc<dyn ah_local_db::session_git_state::Store> =
         std::sync::Arc::new(store);
-    let launched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let launched = std::sync::Arc::new(Launch::default());
     let abandon = Abandon::default();
     let mut task = tokio::spawn(
         {
@@ -2847,7 +2925,7 @@ where
         Err(_) => {
             // Set before the agent can start, so a repository finished after
             // this point is never taken for one captured before the agent ran.
-            launched.store(true, std::sync::atomic::Ordering::SeqCst);
+            launched.start();
             tracing::info!(
                 session_id,
                 wait_ms = wait.as_millis() as u64,
@@ -3589,7 +3667,7 @@ mod tests {
         let saved = capture_baseline(
             inspection,
             std::time::Duration::from_millis(1),
-            &std::sync::atomic::AtomicBool::new(false),
+            &Launch::default(),
         )
         .unwrap();
         INDEX_LISTED.with(|hook| hook.set(None));
@@ -4053,25 +4131,86 @@ mod tests {
     }
 
     /// Once the agent may be running, a launch capture re-reads every file
-    /// instead of taking blobs from the (now agent-writable) user's index.
+    /// of a repository whose index changed after the agent could start,
+    /// instead of taking blobs from an index the agent may have written.
     #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn session_git_launch_capture_after_the_agent_started_does_not_trust_the_index() {
+    async fn session_git_launch_capture_after_the_agent_started_does_not_trust_an_index_it_wrote() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
         committed_files(&repo, 20).await;
+        let launch = Launch::default();
+        launch.start();
+        // The agent stages a file: Git rewrites the index after the start.
+        fs::write(repo.join("tracked-0"), "agent 0\n").unwrap();
+        git(&repo, &["add", "--", "tracked-0"]).unwrap();
         new_process();
-        let saved = capture_launch(
-            f.directory.path(),
-            &f.session,
-            &std::sync::atomic::AtomicBool::new(true),
-        )
-        .unwrap();
+        let saved = capture_launch(f.directory.path(), &f.session, &launch).unwrap();
         assert!(saved.repositories[0].after_launch);
         assert_eq!(
             HASHED_FILES.with(std::cell::Cell::get),
             21,
-            "the capture reused blobs from the user's index"
+            "the capture reused blobs from an index written after the agent could start"
+        );
+    }
+
+    /// AH-IDLE-CPU: a repository captured after the agent may have started
+    /// still takes its unchanged files from an index last written before the
+    /// agent could start, as a capture within the launch wait does. Before,
+    /// every after-launch capture re-hashed every file.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_capture_after_the_agent_started_trusts_an_index_older_than_it() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        committed_files(&repo, 20).await;
+        new_process();
+        let within_wait =
+            capture_launch(f.directory.path(), &f.session, &Launch::default()).unwrap();
+        let reused_within_wait = HASHED_FILES.with(std::cell::Cell::get);
+        new_process();
+        // committed_files waited 2 s after writing the index.
+        let launch = Launch::started_at(std::time::SystemTime::now());
+        let saved = capture_launch(f.directory.path(), &f.session, &launch).unwrap();
+        assert!(saved.repositories[0].after_launch);
+        assert_eq!(
+            HASHED_FILES.with(std::cell::Cell::get),
+            reused_within_wait,
+            "the after-launch capture re-hashed files an index older than the agent describes"
+        );
+        assert!(
+            reused_within_wait < 21,
+            "the fixture's index was not reused at all"
+        );
+        assert_eq!(
+            saved.repositories[0].start,
+            within_wait.repositories[0].start
+        );
+    }
+
+    /// An index rewritten while an after-launch capture lists it is not
+    /// trusted, even though it predated the agent when it was first stamped.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_capture_does_not_trust_an_index_rewritten_while_listed() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        committed_files(&repo, 20).await;
+        new_process();
+        fn rewrite(index: &Path) {
+            let repo = index.parent().and_then(Path::parent).unwrap();
+            fs::write(repo.join("tracked-1"), "agent 1\n").unwrap();
+            git(repo, &["add", "--", "tracked-1"]).unwrap();
+        }
+        INDEX_LISTED.with(|hook| hook.set(Some(rewrite)));
+        let launch = Launch::started_at(std::time::SystemTime::now());
+        let saved = capture_launch(f.directory.path(), &f.session, &launch);
+        INDEX_LISTED.with(|hook| hook.set(None));
+        assert!(saved.unwrap().repositories[0].after_launch);
+        assert_eq!(
+            HASHED_FILES.with(std::cell::Cell::get),
+            21,
+            "the capture reused blobs from an index rewritten while it was listed"
         );
     }
 

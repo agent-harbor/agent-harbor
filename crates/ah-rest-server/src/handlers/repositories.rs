@@ -155,6 +155,9 @@ pub async fn autocomplete(
             query.include_hidden,
             query.current_path.as_deref(),
             limit,
+            // A single-user server completes its own user's filesystem
+            // (outside the repository, `~`); a shared one stays in the root.
+            state.config.deployment_mode == crate::config::DeploymentMode::SingleUser,
         )
         .await?;
 

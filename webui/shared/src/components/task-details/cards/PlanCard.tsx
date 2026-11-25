@@ -180,7 +180,7 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
         px-3 py-2 rounded-md
         border border-bdr
         ${priorityBg()}
-        transition-all duration-300
+        transition-all duration-slow
         ${props.entry.status === 'in_progress' ? 'bg-brand-primary/5 border-brand-primary/30' : 'bg-surface-page/30'}
       `}
       data-testid={`plan-entry-${props.index}`}
@@ -256,7 +256,7 @@ function ProgressBar(props: { completed: number; total: number }): JSX.Element {
         <div
           class={`
             h-full rounded-full
-            transition-all duration-500 ease-out
+            transition-all duration-slow ease-out
             ${percentage() === 100 ? 'bg-status-success' : 'bg-brand-primary'}
           `}
           style={{ width: `${percentage()}%` }}

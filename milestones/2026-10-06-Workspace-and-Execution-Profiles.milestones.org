@@ -999,7 +999,7 @@
     - [ ] =ah snapshot= has a local form (G1-4, A4). With no REST target, =create --workspace-path= captures through the shared selection (=provider_for_kind=, honouring =--fs-snapshots= and the =fs-snapshots= key). It records the snapshot, with the branch it was taken of, where =--from-snapshot= resolves it (=workspace.rs:1643=). =create --branch=, =list=, =show= and =delete= work locally on the same records. The REST forms are unchanged.
     - [ ] =ah sandbox='s =auto= composes the shared selection (G1-1, A7). The =FsProviderArg::Auto= arm (=sandbox.rs:5084-5200=) is replaced by the shared resolution plus the existing explicit arm for the chosen kind, with no private cascade. A failure reports the probed providers' notes.
     - [ ] macOS ZFS is opt-in only (Q2), and the tie order is ZFS, Btrfs, AgentHarborFS, Git (Q3), in =ah_fs_snapshots= (=probe_providers=, =crates/ah-fs-snapshots/src/lib.rs:165=; =select_best_provider_index=, =:219=) and in the comments that state the order (=workspace.rs:1887-1889=).
-    - [ ] Branch trees with genesis parentage (A1/A3, D1).
+    - [-] Branch trees with genesis parentage (A1/A3, D1). Done (2026-11-25, Linux): the parent and creating session recorded in =branch_workspaces= and =resource_branches= (migration =20261125000900_branch_parentage=); the AgentHarborFS core's =parent_branch= / =source_branch= (persisted) and orphan snapshots released with their last dependent; =branch_list= and the wire =BranchInfo= report the parent; =ah branch list= tree, subtree inside a branch, =parent <id> (deleted)= and =created by session <id>=, =--json= =parent_branch_id= / =parent_deleted= / =created_by_session=; D5 for =exec=, =enter= and =delete=; Btrfs reports a failed subvolume delete. Open: the ZFS promote (daemon =Promote=, guid tracking), the parent of a =--from-snapshot= branch (needs the local snapshot records of G1-4), =created_within= in the persistent store (the daemon keeps it in memory), =show='s =parent_branch_id= / =children=, the snapshot list's orphan flag on the wire, and the hosted-session reclaim, which HC1 settled as none: an orphan is closed through the cleanup obligation (Task-Resource-Management.md § 6, BO1, whose candidate computation is open in =issues/2026-11-25-cleanup-candidates-miss-catalog-only-and-orphaned-branches.org=).
       - =ah branch create= records a parent: the enclosing branch (confirmed branch context) when run inside one without =--from-snapshot=, else the branch the snapshot was taken of, else none. The ledger obligation row (=resource_branches.parent_branch_id=) is committed with the obligation; =branch_workspaces.parent_branch_id= mirrors it. Neither column has a foreign key or =ON DELETE SET NULL= (that would erase genesis); "deleted" is read from the parent's tombstone.
       - The AgentHarborFS core records =parent_branch= (genesis, persisted, =persist.rs:261-309=) and =created_within= on branches and =source_branch= and =created_within= on snapshots, in memory and in the persistent store (=AgentHarborFS-Persistence.md=). =branch_list= reports the parent even when the snapshot is implicit (=vfs.rs:7244-7265= hides it today).
       - =ah branch list= prints a tree, =--json= gains =parent_branch_id= and =parent_deleted=, and inside a branch it lists that branch's subtree. A child whose parent was deleted is listed as a root marked =parent <id> (deleted)=. =show= adds =parent_branch_id= and =children=.
@@ -1075,7 +1075,7 @@
     - test_name: a2_a_parent_may_delete_its_child_but_not_the_reverse
       description: Bound in B, deleting child C succeeds, and C's own children stay with C as their recorded parent (D1). Bound in C, deleting B fails with =outside_branch_scope=; deleting C itself fails with =own_branch_immutable=.
       file: crates/agentharborfs-daemon/tests/bound_connections.rs
-      status: passing (Linux, 2026-11-25), checking that C's children stay; the recorded-parent check comes with D1; macOS not run
+      status: passing (Linux, 2026-11-25), including D's recorded parent after C is deleted; macOS not run
     - test_name: a2_permission_identity_comes_from_the_kernel
       description: A client whose handshake claims another uid and gid creates a file owned by its kernel-attested uid and gid. Red before: the claimed uid decided permission (the create was refused in the session's own lower directory).
       file: crates/agentharborfs-daemon/tests/bound_connections.rs
@@ -1123,11 +1123,11 @@
     - test_name: tree_nested_create_records_the_parent
       description: Linux ZFS, Btrfs, AgentHarborFS FUSE and interpose; macOS interpose. Inside =ah branch exec B=, =ah branch create --json= makes a branch whose =parent_branch_id= is B, holding B's content at that moment. B's later writes do not reach it.
       file: crates/ah-cli/tests/branch_tree.rs
-      status: pending
+      status: passing for Git (Linux, 2026-11-25; the branch holds B's committed content, which is what the git provider branches); the ZFS, Btrfs and AgentHarborFS shapes are not written yet; macOS not run
     - test_name: tree_list_shows_children_under_their_parent
       description: =ah branch list= indents a child under B, =--json= lists B before it with =parent_branch_id=, and inside B =list= shows only B's subtree.
       file: crates/ah-cli/tests/branch_tree.rs
-      status: pending
+      status: passing (Linux, Git, 2026-11-25); macOS not run
     - test_name: tree_deleting_a_parent_keeps_its_children_zfs
       description: Linux ZFS (real pool). B; children C1 (from B@s1) and C2 (from B@s2, newer); grandchild D of C1. =ah branch delete B= exits 0; C1, C2, D keep their content and stay writable; =zfs list -o origin= shows C2 promoted and C1 now a clone of C2's snapshot; =list --json= shows C1 and C2 with =parent_branch_id= = B and =parent_deleted= true; then =delete C2= promotes C1 and succeeds; finally =delete C1=, =delete D= leave no =ah_*= dataset or snapshot. Red today: "has dependent clones".
       file: crates/ah-cli/tests/branch_tree.rs
@@ -1136,19 +1136,23 @@
     - test_name: tree_deleting_a_parent_keeps_its_children_btrfs
       description: Linux Btrfs (loop device). Same shape; children readable and writable after =delete B=; no nested subvolume; a failing =subvolume delete= is reported, not swallowed.
       file: crates/ah-cli/tests/branch_tree.rs
-      status: pending
+      status: pending (partial: the "a failing subvolume delete is reported, not swallowed" clause passes as =cleanup_failure_tests::a_subvolume_the_daemon_cannot_delete_fails_the_cleanup= (=crates/ah-fs-snapshots/src/btrfs.rs=, Linux, 2026-11-25); the loop-device cell is not written, as the Btrfs test filesystem was not ready on the implementing host)
     - test_name: tree_deleting_a_parent_keeps_its_children_agentharborfs
       description: Linux FUSE and interpose, macOS interpose; Persistent and InMemory. Same shape inside one daemon; after =delete B=, B's snapshot that C was made from is listed as orphaned and =snapshot.delete= of it is =EBUSY= until C is deleted, then succeeds; the persistent store reclaims every blob once all are deleted (blob count back to the baseline's).
       file: crates/ah-cli/tests/branch_tree.rs
-      status: pending
+      status: pending (partial: the core shape: genesis parent kept, orphan snapshot EBUSY until its last dependent goes, every blob reclaimed, Persistent, passes as =a_branch_keeps_its_genesis_parent_and_its_orphan_snapshot= (=crates/agentharborfs-core/src/tests/persistence.rs=, Linux, 2026-11-25); the CLI cell over FUSE and interpose is not written)
     - test_name: tree_deleting_a_parent_keeps_its_children_git
       description: Linux, macOS. Same shape with worktrees; children's HEADs and files unchanged after =delete B=.
       file: crates/ah-cli/tests/branch_tree.rs
-      status: pending
+      status: passing (Linux, 2026-11-25); macOS not run
     - test_name: tree_parent_is_genesis
       description: Linux AgentHarborFS. =parent_branch_id= of C is unchanged after B is deleted and after the daemon restarts (Persistent).
       file: crates/ah-cli/tests/branch_tree.rs
-      status: pending
+      status: passing at the core (=a_branch_keeps_its_genesis_parent_and_its_orphan_snapshot=, Persistent, across a reopen; Linux, 2026-11-25); through the daemon by =a2_a_parent_may_delete_its_child_but_not_the_reverse=
+    - test_name: tree_delete_inside_a_branch_reaches_only_its_descendants
+      description: Linux, Git. Inside =ah branch exec B=, =ah branch delete= of B itself and of a sibling root exits 1 naming B; deleting B's child C succeeds (D5).
+      file: crates/ah-cli/tests/branch_tree.rs
+      status: passing (Linux, 2026-11-25); macOS not run
     - test_name: tree_deleting_a_branch_in_use_refuses_only_that_branch
       description: Linux interpose. With a process bound to C, =delete B= succeeds and =delete C= exits 1 naming C.
       file: crates/ah-cli/tests/branch_tree.rs
@@ -1316,6 +1320,16 @@
       sections: § 1.1; § 1.2 refusals; § 2.1 drive-letter aliases; § 5.1; § 5.8 (device map, defaults, T8); § 10.2; High-level flow step 2; § 21 metrics; Interpose / FD forwarding control-plane; T8
       summary: (A6, D3.) The Windows interpose transport mounts no WinFsp volume and installs no device map; its one line of defence is hook coverage; T8 declines fail closed on every platform. Each section carries an implementation-status line until WA3d, which also removes the T8 decline on Windows.
       commits: 055c60cc498
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Workspace-Repositories.md
+      sections: Preparing a session view — step 2 (the session's branch tree)
+      summary: (HC1, bpp-answers-2026-11-25.md Part 5.) A branch a session creates records the session and its parent; after the instance is gone it is listed as `parent <id> (deleted)` and is a cleanup obligation of its own (Task-Resource-Management.md § 1, § 6), closed by the user or a managing agent acting on the level-triggered cleanup candidates, never reclaimed with the session; a session running in it is supervised like any other (Agent-Session-Supervision.md SS-2, SS-6, § 4). No automatic reclaim and no cascade.
+      commits: this slice (WA3b D1)
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Task-Resource-Management.md
+      sections: § 6, Cleanup candidates as level-triggered inbox notifications
+      summary: (BO1, bpp-answers-2026-11-25.md Part 7.) Every live branch, ledger or catalog-only, is an abandoned-branch candidate on the same threshold; a candidate names its creating session and genesis parent, marked (deleted); an orphan is idle from the later of its own activity and its creating session's end; parentage never makes a branch reclaimable. Not yet implemented: issues/2026-11-25-cleanup-candidates-miss-catalog-only-and-orphaned-branches.org (owner: the Task-Resource-Management plan).
+      commits: this slice (WA3b D1)
       approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr)
     - spec: specs/Workspace-Repositories.md, specs/Named-Starting-Points.md, specs/Session-Starting-Points.md, specs/Credentials-Management.md, specs/Manager-Agent.md, specs/Workspaces.md, specs/Glossary.md
       sections: every workspace-sense "session view"; the section anchor; the T1 heading and lead of "Preparing a session subset"; a new Glossary entry

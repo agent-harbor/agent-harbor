@@ -5038,12 +5038,21 @@ are updated.
     and is synced by clients exactly as `theme` is. Until it is added, a
     hub drops it from a `PUT` and never returns it, and clients keep the
     setting on the device. The account mirror below covers it too.
+  - ☐ `motion_speed` (planned; operator, 2026-11-25: "We can also have a
+    knob for animation speed I guess"; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
+    when set, is the user's `ui.motionSpeed` setting as an account
+    preference: `slow` (×1.5), `normal` (×1) or `fast` (×0.6), the factor
+    every motion duration is multiplied by while motion is on. It is a
+    field of `ah_rest_api_contract::UserPreferences`
+    (`motion_speed: Option<String>`, merged like `theme`) and is synced by
+    clients exactly as `theme` is; until it is added, clients keep it on
+    the device. The account mirror below covers it too.
   - ☐ **Account mirror of `theme`** (planned; Themes.md THM-8a). On a local
     single-user server the document above belongs to the machine, so a
     theme chosen there would not reach the user's other machines or the
     hosted app. When the local server holds a platform session (`ah login`,
     the onboarding wizard's Connect Account step), it mirrors the `theme`
-    field (and `motion` once it exists; only those fields) with the signed-in account's preferences on the
+    field (and `motion` and `motion_speed` once they exist; only those fields) with the signed-in account's preferences on the
     platform hub (`GET`/`PUT {platform}/api/v1/user/preferences` with the
     session's credential):
     - `GET` answers with the account's `theme` when the platform answers
@@ -7087,18 +7096,19 @@ Accepted event types (minimum set):
   4. Substring matches in full path
   5. Fuzzy character sequence matches (lowest score)
 
-  Status (audited 2026-11-24 against `crates/ah-rest-server/src/services.rs`
-  `RepositoryService::autocomplete`): `files` lists the VCS-tracked files
-  ranked by fixed tiers (exact, prefix, basename prefix, basename substring,
-  path substring, in-order fuzzy), not Nucleo and with no basename bonus, and
-  ignores `include_hidden`; `workflows` reads only `*.yaml`/`*.yml` under
-  `.agents/workflows/` (the workflow runtime's script and `.txt` workflows are
-  missed); `workspace-terms` returns no `context` and no ghost parts; `paths`
-  answers `404` for a directory outside the repository root and for `~`;
-  `commands` has no shell builtins and no descriptions. `types` is matched by
-  substring. This route stays for repository browsing; composers use
-  [Composer Autocomplete](#composer-autocomplete), which supersedes it for
-  prompt completion and whose ranking each type here must share.
+  Status (2026-11-25, branch `ux-gaps`): built as described, with the
+  composers' shared matcher (`crates/ah-composer-complete`, also the TUI
+  dashboard's): `files` lists the tracked files and their directories,
+  ranked by the Nucleo fuzzy match with the basename bonus, and
+  `include_hidden: false` leaves out every path with a dot segment;
+  `workflows` lists every workflow file of `.agents/workflows/` (scripts,
+  `.txt`, `.yaml`/`.yml`) with its description; `workspace-terms` carries
+  `context: "workspace term"` and the response's `workspaceTermsGhost`
+  (`{shared, shortest}`); `commands` adds the shell builtins, each with its
+  description; on a single-user server `paths` completes any directory and
+  `~` (a shared server keeps the repository-root rule). `types` is still
+  matched by substring. This route stays for repository browsing; composers
+  use [Composer Autocomplete](#composer-autocomplete).
 
   Results within each category are sorted by `relevanceScore` in descending order. This endpoint is optimized for low latency (target: sub-50ms response time) to support real-time autocomplete.
 
@@ -7110,7 +7120,7 @@ Accepted event types (minimum set):
 
 #### Composer Autocomplete
 
-☐ Proposed (operator, 2026-11-24: "It's quite possible that the auto-complete
+Built (2026-11-25, branch `ux-gaps`; operator, 2026-11-24: "It's quite possible that the auto-complete
 is more developed in the TUI dashboard. Most of its logic shuold exists in the
 server. The REST API related to it must be feature complete"). The completion
 of every prompt composer (the WebUI's, the TUI's in remote mode, the editor
@@ -7234,14 +7244,24 @@ needle, tokenStart: Option<u32>, tokenEnd: Option<u32>, mode, items,
 ghost: Option<ComposerGhostText>, indexing: bool }`. The TypeScript mirror
   is `js-libs/rest-client/src/types.ts` (`ComposerAutocomplete*`).
 
-- Status: not served yet. Until it is, the WebUI asks
-  [Repository Autocomplete](#repository-autocomplete) for the context's
-  repository (WAC-AREQ6), which cannot offer a session's workspace, the
-  agent's commands or the ghost parts.
+- Status: served (`crates/ah-rest-server/src/handlers/composer.rs`, tests
+  `crates/ah-rest-server/tests/composer_autocomplete.rs`). Where it departs
+  from the text above:
+  - `branch` is accepted, and the files are those of the repository's
+    current checkout;
+  - `workspace_id` completes against the repository of the caller's newest
+    session that names one of the scope's repositories, else the newest
+    registered repository (no workspace-to-repository mapping exists yet);
+  - the file index is built on request and kept 5 s, so `indexing` is
+    `false` for files; for terms it says whether the term index is still
+    being built;
+  - the agent's commands come from a table of each harness's slash commands
+    (`ah-composer-complete` `agent_commands`; Claude Code, Codex, Gemini and
+    Qwen, OpenCode, Copilot), not from the agent itself.
 
 #### Prompt History
 
-☐ Proposed (operator, 2026-11-24, as above). The operator's earlier prompts
+Built (2026-11-25, branch `ux-gaps`; operator, 2026-11-24, as above). The operator's earlier prompts
 where a composer sends, for ↑ in an empty composer (Task-Entry-TUI-PRD §3.1
 `keys:history-prev`; WebUI-PRD WAC-AREQ4).
 
@@ -7256,7 +7276,11 @@ where a composer sends, for ↑ in an empty composer (Task-Entry-TUI-PRD §3.1
 - Contract types: `PromptHistoryQuery { mode?, repositoryId?, sessionId?,
 workspaceId?, limit? }`, `PromptHistoryItem { text, at, sessionId? }`,
   `PromptHistoryResponse { items }`.
-- Status: not served yet; without it ↑ moves the caret only.
+- Status: served (`handlers/composer.rs` `prompt_history`). A session's
+  messages are its `user_input` events of type `text` (the caller's, when
+  the event names a user); "the caller's" task prompts are the sessions
+  whose task the caller created, and every session on a single-user server,
+  which records no user. A `workspace_id` does not narrow the list yet.
 
 #### Starting Points
 
@@ -7472,8 +7496,8 @@ fail closed with a server error; they are never projected as empty-agent drafts.
   - `GET /api/v1/repositories/{id}/branches` → List branches for a specific repository. Returns branch information including names, default branch status, and last commit info.
   - `GET /api/v1/repositories/{id}/files` → List files tracked by VCS for a specific repository. Returns file paths and metadata.
   - `GET /api/v1/repositories/{id}/autocomplete?q=<query>&types=<types>&limit=<n>` → Autocomplete for files, workflows, workspace terms, absolute paths, and shell commands of one repository.
-  - `GET /api/v1/autocomplete?trigger=&needle=&mode=&repository_id=|session_id=|workspace_id=` → The composers' completion by mode ([Composer Autocomplete](#composer-autocomplete), proposed).
-  - `GET /api/v1/prompt-history` → The caller's earlier prompts where a composer sends ([Prompt History](#prompt-history), proposed).
+  - `GET /api/v1/autocomplete?trigger=&needle=&mode=&repository_id=|session_id=|workspace_id=` → The composers' completion by mode ([Composer Autocomplete](#composer-autocomplete)).
+  - `GET /api/v1/prompt-history` → The caller's earlier prompts where a composer sends ([Prompt History](#prompt-history)).
   - `GET /api/v1/workspaces` → The workspace catalog of the caller's team (see [Workspaces](#workspaces)).
   - `GET /api/v1/workspaces/{id}` → One catalog workspace with its enrollment.
 
