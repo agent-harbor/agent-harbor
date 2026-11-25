@@ -5,7 +5,7 @@
 
 import { Show, createEffect, onCleanup, onMount } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
-import type { RepositoryCatalog } from '../../state/repository-catalog';
+import type { RepositoryCatalog } from '@agent-harbor/webui-shared/state/repository-catalog';
 
 import { useFocus } from '../../contexts/FocusContext';
 import { useSession } from '../../contexts/SessionContext';

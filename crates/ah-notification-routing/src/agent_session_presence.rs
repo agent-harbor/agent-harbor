@@ -114,6 +114,9 @@ impl MonitorPresence {
             .read_only(true)
             .create_if_missing(false)
             .busy_timeout(Duration::from_secs(2));
+        // The process's connect hook keys the daemon's encrypted file (SDS3),
+        // as it does for `NotificationStore::open_at_url`.
+        let options = crate::store::apply_sqlite_connect_hook(database, options);
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
         Ok(Self {
             pool,

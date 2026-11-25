@@ -1657,7 +1657,13 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         // The merged inbox: this server's items and every connected
         // server's ("Sessions on other servers").
         let mut degraded = Vec::new();
-        let read = match crate::inbox::scheduler_inbox_items(&state).await {
+        // HHP-M1: each read of the inbox is timed as `evaluation_scheduler`.
+        let read = match ah_hub_metrics::time_job(
+            ah_hub_metrics::Job::EvaluationScheduler,
+            crate::inbox::scheduler_inbox_items(&state),
+        )
+        .await
+        {
             Ok(inbox) => {
                 tracing::debug!(
                     items = inbox.items.len(),

@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-09
+last_updated: 2026-11-24
 ---
 
 # Remedies
@@ -8,7 +8,9 @@ last_updated: 2026-11-09
 > **Status:** ☐ Proposed, 2026-11-09. Serves
 > [FBAL-AREQ3](Fleet-Balance.md#fbal-areq3-an-inference-deficit-can-be-remedied-with-automated-help),
 > [FBAL-AREQ4](Fleet-Balance.md#fbal-areq4-a-compute-deficit-can-be-remedied-with-automated-help) and
-> [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help).
+> [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help),
+> and (☐ amended, proposed 2026-11-24)
+> [FBAL-AREQ13](Fleet-Balance.md#fbal-areq13-an-operator-deficit-is-remedied-by-dreaming-and-an-interview-that-codifies-policy).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 
 ## Summary
@@ -25,14 +27,18 @@ resource:
 - [Inference-Remedies.md](Inference-Remedies.md)
 - [Compute-Remedies.md](Compute-Remedies.md)
 - [Backlog-Remedies.md](Backlog-Remedies.md)
+- [Operator-Remedies.md](Operator-Remedies.md) (_amended 2026-11-24_):
+  delegating answers, preferring work that needs the operator least,
+  dreaming sessions, the operator interview, and codifying its answers
 
 ## The remedy record
 
 ```text
 Remedy
   id            rem_<ulid>
-  kind          inference | compute | backlog | release
-  action        catalog name, e.g. inference.upgrade_plan, compute.rent_managed, backlog.hunt
+  kind          inference | compute | backlog | operator | release
+  action        catalog name, e.g. inference.upgrade_plan, compute.rent_managed, backlog.hunt,
+                operator.interview
   pool          the capacity pool it serves (Balance-Model.md § Capacity pools)
   condition     correlation id of the deficit or perishable surplus it answers,
                 e.g. balance:deficit:any:backlog
@@ -88,7 +94,8 @@ stateDiagram-v2
 - **Verification.** A remedy is `verified` when its artifact exists and the
   pool's supply has grown by at least half the chosen option's `effect_sessions`
   within `fleet.balance.verify-window` (default 2 hours, or 24 hours for
-  campaigns). The artifact is an account in rotation, an executor that has run a
+  campaigns, or 7 days for operator remedies, whose effect shows only as new
+  sessions meet the codified policies). The artifact is an account in rotation, an executor that has run a
   session, or ready work that has been counted. Otherwise it ends `unverified`.
   Unverified remedies lower the ranking of their action for that pool until the
   next success, so an action that does not help stops being offered first.
@@ -169,7 +176,10 @@ example, "adds about 3 sessions; backlog binds after that".
 Open remedies of all kinds are ranked by, in order:
 
 1. **Cost class.** Free with no decision, then free with a decision, then
-   costing money.
+   costing money. _Amended 2026-11-24:_ while the operator binds, a remedy
+   that needs the operator's time (an interview, `backlog.unblock`) ranks
+   after the free ones that do not, because the operator's attention is the
+   resource in deficit.
 2. **Perishability.** Remedies that use perishable surplus before its deadline.
 3. **Throughput gained.** `min(effect_sessions, deficit)`.
 4. **Time to effect.** Shorter first.

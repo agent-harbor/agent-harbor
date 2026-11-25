@@ -440,6 +440,43 @@ pub async fn implicit_choice_may_bind(
     limits: &dyn LimitSnapshotSource,
     launch_class: LaunchClass,
 ) -> Result<bool> {
+    Ok(implicit_choice_refusal(
+        config,
+        agent,
+        account,
+        live_session_counts,
+        limits,
+        launch_class,
+    )
+    .await?
+    .is_none())
+}
+
+/// Why an implicit choice may not bind a new session to an account
+/// ([`implicit_choice_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImplicitChoiceRefusal {
+    /// The admission stage refused the account (`MAS-INV2`).
+    Refused,
+    /// The account is at its concurrency bound
+    /// ([`ah_credentials::new_binding_bound`]).
+    AtBound,
+}
+
+/// [`implicit_choice_may_bind`] saying why not: `None` when the choice may
+/// bind `account`, otherwise whether the admission stage refused it or it is
+/// at its concurrency bound (a refusal is reported first). A continuation
+/// re-binding a session that is no longer live logs the reason it leaves its
+/// persisted account
+/// ([`crate::agent::session_affinity::LaunchAccountAffinity::rebind_continuation`]).
+pub async fn implicit_choice_refusal(
+    config: &CredentialsConfig,
+    agent: &AgentSoftware,
+    account: &Account,
+    live_session_counts: &LiveSessionCounts,
+    limits: &dyn LimitSnapshotSource,
+    launch_class: LaunchClass,
+) -> Result<Option<ImplicitChoiceRefusal>> {
     let run = ScoredRun::new(
         config,
         agent,
@@ -451,7 +488,7 @@ pub async fn implicit_choice_may_bind(
         launch_class,
     )
     .await?;
-    Ok(run.may_bind(account))
+    Ok(run.refusal(account))
 }
 
 /// The accounts of the best `preferred-accounts` tier present in `accounts`
@@ -616,8 +653,19 @@ impl ScoredRun {
     /// ([`ah_credentials::within_new_binding_bound`], the bound the scored
     /// selection applies).
     fn may_bind(&self, account: &Account) -> bool {
-        !self.refused(&account.name)
-            && self.all_candidates.iter().find(|c| c.account.name == account.name).is_some_and(
+        self.refusal(account).is_none()
+    }
+
+    /// Why a new session may not be bound to `account` without an override
+    /// (`None` when [`Self::may_bind`]): the gate refused it, or it is at its
+    /// concurrency bound (an account outside the run has no bound to be
+    /// below).
+    fn refusal(&self, account: &Account) -> Option<ImplicitChoiceRefusal> {
+        if self.refused(&account.name) {
+            return Some(ImplicitChoiceRefusal::Refused);
+        }
+        let within_bound =
+            self.all_candidates.iter().find(|c| c.account.name == account.name).is_some_and(
                 |candidate| {
                     ah_credentials::within_new_binding_bound(
                         candidate,
@@ -626,7 +674,8 @@ impl ScoredRun {
                         self.now,
                     )
                 },
-            )
+            );
+        (!within_bound).then_some(ImplicitChoiceRefusal::AtBound)
     }
 }
 

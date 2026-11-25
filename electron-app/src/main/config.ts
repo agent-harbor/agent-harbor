@@ -13,6 +13,8 @@
 
 import Store from 'electron-store';
 
+import { parseWindowFrameSetting, type WindowFrameSetting } from './window-controls';
+
 // ============================================================================
 // Configuration Schema Types
 // ============================================================================
@@ -162,6 +164,18 @@ export interface GuiConfig {
    * @default []
    */
   pinnedAccounts: string[];
+
+  /**
+   * The main window's frame (Agent-Harbor-GUI.md § Window Management):
+   * `auto` draws the whole window with the OS window controls over its top
+   * bar (the Window Controls Overlay), except on a Linux tiling window
+   * manager, where it keeps the native frame; `overlay` always does;
+   * `native` keeps the OS title bar and controls. Read when the window is
+   * created (a change applies at the next start). Another value reads as
+   * `auto`.
+   * @default 'auto'
+   */
+  windowFrame: WindowFrameSetting;
 }
 
 /**
@@ -218,10 +232,11 @@ export const DEFAULT_DAEMON_CONFIG: DaemonConfig = {
   lastCheckTime: undefined,
 };
 
-/** Default `gui` section: account limits notifications off, nothing pinned. */
+/** Default `gui` section: account limits notifications off, nothing pinned, the `auto` frame. */
 export const DEFAULT_GUI_CONFIG: GuiConfig = {
   accountLimitsNotifications: false,
   pinnedAccounts: [],
+  windowFrame: 'auto',
 };
 
 /**
@@ -585,6 +600,7 @@ export function getGuiConfig(): GuiConfig {
     pinnedAccounts: Array.isArray(pinned)
       ? pinned.filter((id): id is string => typeof id === 'string' && id.length > 0)
       : [...DEFAULT_GUI_CONFIG.pinnedAccounts],
+    windowFrame: parseWindowFrameSetting(stored.windowFrame),
   };
 }
 

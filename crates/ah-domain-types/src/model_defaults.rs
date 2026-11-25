@@ -30,6 +30,11 @@ pub const QWEN: &str = "qwen3.7-max";
 /// the provider file it writes only when it must name a model for an
 /// endpoint it routes ZCode to (specs/3rd-Party-Agents/Zai-ZCode.md).
 pub const ZAI: &str = "glm-5.3";
+/// MiniMax's current flagship coding model, MiniMax Code 0.7.x's default
+/// (`MiniMax-M3`). Agent Harbor names it only in the `config.yaml` custom
+/// provider it writes when it routes MiniMax Code to an endpoint without a
+/// requested model (specs/3rd-Party-Agents/MiniMax-Code.md).
+pub const MINIMAX: &str = "MiniMax-M3";
 
 /// The smallest current Claude model, for the one-token requests Agent
 /// Harbor sends only to learn something about a Claude credential: the
@@ -54,6 +59,7 @@ pub fn provider_model(provider: &str) -> String {
         "xai" | "grok" => ("XAI", XAI),
         "qwen" => ("QWEN", QWEN),
         "zai" | "zcode" => ("ZAI", ZAI),
+        "minimax" | "minimax-code" => ("MINIMAX", MINIMAX),
         "github" | "copilot" => ("GITHUB", OPENAI),
         "cursor" => ("CURSOR", OPENAI),
         "openrouter" => ("OPENROUTER", OPENAI),
@@ -84,6 +90,7 @@ pub fn agent_model(agent: AgentSoftware) -> Option<String> {
         AgentSoftware::AntiGravity => "antigravity",
         AgentSoftware::Grok => "xai",
         AgentSoftware::Zcode => "zai",
+        AgentSoftware::MinimaxCode => "minimax",
         AgentSoftware::Copilot => "github",
         AgentSoftware::Cursor | AgentSoftware::CursorCli => "cursor",
         AgentSoftware::Opencode => "openrouter",
@@ -108,6 +115,7 @@ pub fn acp_agent(command: &crate::AcpLaunchCommand) -> Option<AgentSoftware> {
         "opencode" | "opencode-local" => AgentSoftware::Opencode,
         "goose" => AgentSoftware::Goose,
         "grok" => AgentSoftware::Grok,
+        "mcode" => AgentSoftware::MinimaxCode,
         "qwen" => AgentSoftware::Qwen,
         "copilot" => AgentSoftware::Copilot,
         "cursor-cli" => AgentSoftware::CursorCli,

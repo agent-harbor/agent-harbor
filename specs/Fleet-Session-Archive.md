@@ -1196,7 +1196,7 @@ stores, searches and excerpts entries).
     `501`. The design is in
     [Encrypted-Chat-History-Database.md § Tenant-scoped history](Encrypted-Chat-History-Database.md#-tenant-scoped-history-fsa12),
     and moving a tenant's data between deployments in
-    [Tenant-Data-Moves.md](Tenant-Data-Moves.md) (draft).
+    [Tenant-Data-Moves.md](Tenant-Data-Moves.md) (approved 2026-11-24).
 
 - **`GET /api/v1/search/sessions?q=&limit=&agent=&stream=`:** the server side
   of Federated-Session-Search.md §3.3, item 1, returning its §5 hit schema

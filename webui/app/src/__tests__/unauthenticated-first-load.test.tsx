@@ -9,7 +9,7 @@
  *
  * These cases assemble the real thing — the real provider stack from `app.tsx`,
  * the real `(app)` layout with its hosted auth gate, the real dashboard route
- * (`index.csr`, the variant `scripts/build-csr.sh` promotes for the deployed
+ * (`dashboard.csr`, the variant `scripts/build-csr.sh` promotes for the deployed
  * static bundle), the real API client — and vary only the ambient `fetch`. The
  * invariant asserted in each: an unauthenticated first load sends the browser to
  * the sign-in route and renders NO crash state.
@@ -32,7 +32,7 @@ import { ToastProvider } from '../contexts/ToastContext';
 import { TokenUsageProvider } from '../contexts/TokenUsageContext';
 import { LOGIN_ROUTE, resetLoginRedirectLatch } from '../lib/auth-redirect';
 import AppLayout from '../routes/(app)';
-import Dashboard from '../routes/(app)/index.csr';
+import Dashboard from '../routes/(app)/dashboard.csr';
 
 /** The hosted deployment's own description of itself: authentication required. */
 const HOSTED_CAPABILITIES = {

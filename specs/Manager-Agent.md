@@ -134,6 +134,12 @@ carries the same block on `POST /api/v1/sessions`. Both are stored with the
 session and enforced the same way. So an interactive session can let the
 manager answer its questions and permission requests while it stays open
 (operator decision, 2026-11-24). A session with no consent gets drafts only.
+A session launched directly (`ah <agent>`, `ah agent start`) gives the block
+with `--auto-answer` and `--auto-answer-timing` or their configuration layers
+([CLI/direct-launchers.md](CLI/direct-launchers.md)). The launch records it
+on the session's row, and the machine's daemon sends it with the session's
+registration to each server it registers the session with, so a manager on
+another machine sees the same consent.
 
 ### FM-AREQ9: The inbox models the operator's memory of a session
 

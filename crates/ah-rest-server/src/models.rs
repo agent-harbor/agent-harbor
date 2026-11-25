@@ -552,9 +552,11 @@ const PERSISTED_LLM_PROVIDER_KEY: &str = "llm_provider_endpoint";
 /// handle under ([`InternalSession::provisioned_workspace_cleanup`]).
 const PERSISTED_WORKSPACE_CLEANUP_KEY: &str = "provisioned_workspace_cleanup";
 
-/// The key the persisted record stores the task's Manager settings under
-/// ([`InternalSession::manager_request`]).
-pub(crate) const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
+/// The key the persisted record stores the session's Manager settings under
+/// ([`InternalSession::manager_request`]): a task's, a `POST /api/v1/sessions`
+/// session's, and a direct launch's, which the CLI writes on the row it
+/// registers (`specs/Manager-Agent.md` FM-AREQ8).
+pub const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
 
 /// A session's LLM provider as the persisted record stores it: its endpoint,
 /// API style, model and placeholder marker, never a configured credential.
@@ -1662,6 +1664,13 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         None
     }
 
+    /// The in-memory topics of this store's active sessions
+    /// ([`crate::active_session`], HHP-M4). `None` (the default): the store
+    /// keeps none.
+    fn active_sessions(&self) -> Option<Arc<crate::active_session::ActiveSessions>> {
+        None
+    }
+
     /// Optional subscription for live session events (used by mock implementations).
     async fn subscribe_session_events(
         &self,
@@ -2496,6 +2505,9 @@ pub struct DatabaseSessionStore {
     /// publisher instead of treating its in-progress reservation as success.
     delivery_projection_publications: Arc<DeliveryProjectionRegistry>,
     broadcasters: Arc<tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
+    /// The in-memory topics of the active sessions (Hub Hot-Path Performance,
+    /// HHP-M4), shared with the background store, as the broadcasters are.
+    active_sessions: Arc<crate::active_session::ActiveSessions>,
     /// In-memory storage for observed event timelines (for session forking support).
     ///
     /// Note: Currently stored in-memory; future iterations may persist to database.
@@ -2865,6 +2877,7 @@ impl DatabaseSessionStore {
             event_observers: SessionEventObservers::default(),
             lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -2926,6 +2939,7 @@ impl DatabaseSessionStore {
             event_observers: SessionEventObservers::default(),
             lifecycle: Default::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            active_sessions: Arc::new(crate::active_session::ActiveSessions::default()),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -2964,6 +2978,7 @@ impl DatabaseSessionStore {
             event_observers: self.event_observers.clone(),
             lifecycle: self.lifecycle.clone(),
             broadcasters: Arc::clone(&self.broadcasters),
+            active_sessions: Arc::clone(&self.active_sessions),
             observed_timelines: Arc::clone(&self.observed_timelines),
             sessions: Arc::clone(&self.sessions),
             deleted_sessions: Arc::clone(&self.deleted_sessions),
@@ -3641,6 +3656,13 @@ impl DatabaseSessionStore {
         // cache: the row's copy is the current one.
         if persisted.session.description.is_some() {
             cached.session.description = persisted.session.description;
+        }
+        // The Manager's consent is written to the row by whoever registered
+        // the session (a direct launch, or its daemon re-registering it with
+        // this server), so the row's copy is the one the evaluation scheduler
+        // enforces (`specs/Manager-Agent.md` FM-AREQ8).
+        if persisted.manager_request.is_some() {
+            cached.manager_request = persisted.manager_request;
         }
         // The handle is the store's (its own table), never the cache's.
         if persisted.session.handle.is_some() {
@@ -4957,6 +4979,10 @@ impl SessionStore for DatabaseSessionStore {
 
     fn session_lifecycle(&self) -> Option<crate::session_lifecycle::SessionLifecycleJournal> {
         Some(self.lifecycle.clone())
+    }
+
+    fn active_sessions(&self) -> Option<Arc<crate::active_session::ActiveSessions>> {
+        Some(Arc::clone(&self.active_sessions))
     }
 
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
@@ -8042,6 +8068,47 @@ mod tests {
         assert_eq!(cached.session.status, SessionStatus::Completed);
         assert_eq!(cached.session.ended_at, Some(ended_at));
 
+        Ok(())
+    }
+
+    /// A session's Manager consent written to its row after the server cached
+    /// it (a direct launch's daemon registering it again, BRM6) is the one
+    /// the store answers, which is what the evaluation scheduler enforces
+    /// (`specs/Manager-Agent.md` FM-AREQ8).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn database_store_get_session_reads_the_rows_manager_consent_over_the_cache()
+    -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        store
+            .sessions
+            .write()
+            .await
+            .get_mut(&session_id)
+            .expect("cached")
+            .manager_request = None;
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let mut record = db_store.get(&session_id).await?.expect("session record");
+        let mut config: serde_json::Value =
+            serde_json::from_str(record.runtime_config.as_deref().unwrap_or("{}"))?;
+        config[PERSISTED_MANAGER_REQUEST_KEY] = serde_json::json!({ "autoAnswer": ["questions"] });
+        record.runtime_config = Some(config.to_string());
+        db_store.update(&record).await?;
+
+        let loaded = store.get_session(&session_id).await?.expect("session should be readable");
+        assert_eq!(
+            loaded.manager_request,
+            Some(ah_rest_api_contract::ManagerRequest {
+                auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+                question_automation: None,
+                auto_answer_timing: None,
+            })
+        );
         Ok(())
     }
 

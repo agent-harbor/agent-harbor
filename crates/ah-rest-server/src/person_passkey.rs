@@ -80,7 +80,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ah_local_db::{LoginRequestRecord, PersonPasskeys, Registered, TenantContext};
+use ah_local_db::{LoginRequestRecord, PersonPasskey, PersonPasskeys, Registered, TenantContext};
 use ah_rest_api_contract::{
     ApprovalActorKind, PersonPasskeyAssertion, PersonPasskeyAssertionOptionsRequest,
     PersonPasskeyConfirmation, PersonPasskeyOptions, PersonPasskeyPurpose, PersonPasskeyRegistered,
@@ -971,82 +971,56 @@ pub async fn assertion(
     };
     let record = record.as_ref();
 
-    let mut tx = state
-        .db
-        .begin_tenant_tx(&person.org)
-        .await
-        .map_err(|error| ServerError::Internal(error.to_string()))?;
-    let stored = PersonPasskeys::find(tx.as_mut(), &person.org, &person.user, &body.credential.id)
-        .await?
-        .filter(|passkey| passkey.is_active());
-    let Some(stored) = stored else {
-        drop(tx);
-        return Err(refuse(
-            &state,
-            &tenant,
-            &person,
-            record,
-            WHAT,
-            "the passkey is not one this person registered, or it is disabled",
-        )
-        .await);
-    };
-    let checked = StoredPasskey {
-        credential_id: stored.credential_id.clone(),
-        public_key: stored.public_key.clone(),
-        sign_count: stored.sign_count,
-        nickname: stored.nickname.clone(),
-        created_at: 0,
-        disabled: false,
-    };
-    let count = match crate::webui_passkey::verify_assertion(
-        &rp,
-        &challenge,
-        &checked,
-        &client_data,
-        &authenticator_data,
-        &signature,
-    ) {
-        Ok(count) => count,
-        Err(error) => {
-            if error == PasskeyError::CounterRegressed {
-                PersonPasskeys::disable(tx.as_mut(), &person.org, &stored.credential_id).await?;
-                tx.commit().await.map_err(|error| ServerError::Internal(error.to_string()))?;
+    let outcome = check_and_record_assertion(
+        state.db.as_ref(),
+        &person.org,
+        &person.user,
+        &body.credential.id,
+        |stored| {
+            let checked = StoredPasskey {
+                credential_id: stored.credential_id.clone(),
+                public_key: stored.public_key.clone(),
+                sign_count: stored.sign_count,
+                nickname: stored.nickname.clone(),
+                created_at: 0,
+                disabled: false,
+            };
+            crate::webui_passkey::verify_assertion(
+                &rp,
+                &challenge,
+                &checked,
+                &client_data,
+                &authenticator_data,
+                &signature,
+            )
+        },
+    )
+    .await?;
+    let refusal = match outcome {
+        AssertionOutcome::Accepted => None,
+        AssertionOutcome::Unknown => {
+            Some("the passkey is not one this person registered, or it is disabled".to_string())
+        }
+        AssertionOutcome::Refused { error, disabled } => {
+            if disabled {
                 tracing::warn!(
                     target: "ah_audit",
                     event = "person_passkey_disabled",
                     org = %person.org,
                     actor = %person.caller.id,
-                    credential_id = %stored.credential_id,
+                    credential_id = %body.credential.id,
                     "a passkey's signature counter went backwards; it is disabled"
                 );
-            } else {
-                drop(tx);
             }
-            return Err(refuse(&state, &tenant, &person, record, WHAT, &error.to_string()).await);
+            Some(error.to_string())
+        }
+        AssertionOutcome::Raced => {
+            Some("another assertion of this passkey was accepted at the same time".to_string())
         }
     };
-    if !PersonPasskeys::record_assertion(
-        tx.as_mut(),
-        &person.org,
-        &stored.credential_id,
-        stored.sign_count,
-        count,
-    )
-    .await?
-    {
-        drop(tx);
-        return Err(refuse(
-            &state,
-            &tenant,
-            &person,
-            record,
-            WHAT,
-            "another assertion of this passkey was accepted at the same time",
-        )
-        .await);
+    if let Some(why) = refusal {
+        return Err(refuse(&state, &tenant, &person, record, WHAT, &why).await);
     }
-    tx.commit().await.map_err(|error| ServerError::Internal(error.to_string()))?;
 
     let (request_id, expires_at) = match (purpose, record) {
         (PersonPasskeyPurpose::ApprovalRequest, Some(record)) => {
@@ -1075,7 +1049,7 @@ pub async fn assertion(
         purpose = purpose_tag(purpose),
         request_id = request_id.as_deref().unwrap_or_default(),
         credential = %person.credential.short(),
-        credential_id = %stored.credential_id,
+        credential_id = %body.credential.id,
         "a passkey assertion with user verification confirmed the person"
     );
     Ok(Json(PersonPasskeyConfirmation {
@@ -1233,4 +1207,179 @@ mod tests {
         assert!(is_browser_session(&cookie));
         assert!(!is_browser_session(&bearer));
     }
+
+    /// An assertion recorded while another connection holds SQLite's write
+    /// lock waits for it, instead of failing "database is locked": the passkey
+    /// is read in its own transaction and the counter written in one that
+    /// writes first. Before that split, the hosted relying-party test failed
+    /// in about half of its runs.
+    #[tokio::test]
+    async fn an_assertion_waits_for_a_concurrent_sqlite_writer() {
+        let temp = tempfile::tempdir().expect("a database directory");
+        let url = format!("sqlite:{}", temp.path().join("state.db").display());
+        let db = ah_local_db::Database::open(
+            &url,
+            &ah_local_db::PoolConfig {
+                min_connections: 1,
+                max_connections: 3,
+                ..ah_local_db::PoolConfig::default()
+            },
+        )
+        .await
+        .expect("a file-backed SQLite database");
+        let org = ah_local_db::DEFAULT_TENANT_ID;
+        {
+            let mut tx = db.begin_tenant_tx(org).await.expect("tx");
+            PersonPasskeys::register(tx.as_mut(), org, "person-1", "cred-1", "key", 3, "laptop")
+                .await
+                .expect("register the passkey");
+            PersonPasskeys::register(tx.as_mut(), org, "person-2", "cred-2", "key", 0, "phone")
+                .await
+                .expect("register another person's passkey");
+            tx.commit().await.expect("commit");
+        }
+
+        // Another connection holds the write lock with a write staged, and
+        // commits it only after the assertion has read the passkey.
+        let mut blocker = db.pool().acquire().await.expect("a writer connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *blocker)
+            .await
+            .expect("take the write lock");
+        sqlx::query(
+            "UPDATE person_passkeys SET nickname = 'renamed' WHERE credential_id = 'cred-2'",
+        )
+        .execute(&mut *blocker)
+        .await
+        .expect("stage a write");
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel::<()>();
+        let release = async move {
+            read_rx.await.expect("the assertion read the passkey");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            sqlx::query("COMMIT").execute(&mut *blocker).await.expect("commit the writer");
+        };
+        let mut read_tx = Some(read_tx);
+        let assertion = check_and_record_assertion(&db, org, "person-1", "cred-1", |stored| {
+            if let Some(signal) = read_tx.take() {
+                let _ = signal.send(());
+            }
+            Ok(stored.sign_count + 1)
+        });
+        let (outcome, ()) = tokio::join!(assertion, release);
+        assert_eq!(
+            outcome.expect("the assertion waits for the writer instead of failing"),
+            AssertionOutcome::Accepted
+        );
+        let mut tx = db.begin_tenant_tx(org).await.expect("tx");
+        let stored = PersonPasskeys::find(tx.as_mut(), org, "person-1", "cred-1")
+            .await
+            .expect("read")
+            .expect("the passkey");
+        assert_eq!(
+            stored.sign_count, 4,
+            "the counter moved to the asserted value"
+        );
+    }
+}
+
+/// What an assertion did to the passkey's record.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AssertionOutcome {
+    /// Verified, and its counter recorded.
+    Accepted,
+    /// No active passkey of this person has that credential id.
+    Unknown,
+    /// The verification refused it; `disabled` when its counter went
+    /// backwards and the passkey is now disabled.
+    Refused { error: PasskeyError, disabled: bool },
+    /// Another assertion against the same counter was recorded first.
+    Raced,
+}
+
+/// Read person `user`'s active passkey `credential_id` of `org`, check an
+/// assertion with `verify` (which answers the new counter), and record it.
+///
+/// The passkey is read in a transaction of its own, and the counter written in
+/// another that writes first. Held across the verification, a read-then-write
+/// transaction on SQLite is refused at once ("database is locked") when
+/// another connection writes in between, instead of waiting for the lock
+/// (SQLite returns `SQLITE_BUSY` at once when a reader's upgrade to writer
+/// could deadlock: <https://www.sqlite.org/lang_transaction.html>).
+/// The write is a compare-and-swap on the counter read here, so of two
+/// assertions verified against the same counter only one is recorded.
+pub(crate) async fn check_and_record_assertion(
+    db: &ah_local_db::Database,
+    org: &str,
+    user: &str,
+    credential_id: &str,
+    verify: impl FnOnce(&PersonPasskey) -> Result<u32, PasskeyError>,
+) -> ServerResult<AssertionOutcome> {
+    let mut read = db
+        .begin_tenant_tx(org)
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))?;
+    let stored = PersonPasskeys::find(read.as_mut(), org, user, credential_id)
+        .await?
+        .filter(|passkey| passkey.is_active());
+    read.commit().await.map_err(|error| ServerError::Internal(error.to_string()))?;
+    let Some(stored) = stored else {
+        return Ok(AssertionOutcome::Unknown);
+    };
+    match verify(&stored) {
+        Ok(count) => {
+            let mut tx = begin_passkey_write(db, org, &stored.credential_id).await?;
+            let recorded = PersonPasskeys::record_assertion(
+                tx.as_mut(),
+                org,
+                &stored.credential_id,
+                stored.sign_count,
+                count,
+            )
+            .await?;
+            tx.commit().await.map_err(|error| ServerError::Internal(error.to_string()))?;
+            Ok(if recorded {
+                AssertionOutcome::Accepted
+            } else {
+                AssertionOutcome::Raced
+            })
+        }
+        Err(error) => {
+            let disabled = if error == PasskeyError::CounterRegressed {
+                let mut tx = begin_passkey_write(db, org, &stored.credential_id).await?;
+                let disabled =
+                    PersonPasskeys::disable(tx.as_mut(), org, &stored.credential_id).await?;
+                tx.commit().await.map_err(|error| ServerError::Internal(error.to_string()))?;
+                disabled
+            } else {
+                false
+            };
+            Ok(AssertionOutcome::Refused { error, disabled })
+        }
+    }
+}
+
+/// A transaction that writes the passkey row `credential_id` first, so on
+/// SQLite it takes the write lock (waiting for it, within the pool's busy
+/// timeout) before anything is read, and a write that lands between its
+/// statements cannot make it fail.
+async fn begin_passkey_write<'a>(
+    db: &'a ah_local_db::Database,
+    org: &str,
+    credential_id: &str,
+) -> ServerResult<sqlx::Transaction<'a, sqlx::Any>> {
+    let mut tx = db
+        .begin_tenant_tx(org)
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))?;
+    let lock = ah_local_db::dialect::portable_conn(
+        tx.as_mut(),
+        "UPDATE person_passkeys SET sign_count = sign_count WHERE org_id = ? AND credential_id = ?",
+    );
+    sqlx::query(&lock)
+        .bind(org)
+        .bind(credential_id)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|error| ServerError::Internal(error.to_string()))?;
+    Ok(tx)
 }

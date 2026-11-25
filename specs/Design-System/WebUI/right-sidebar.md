@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs Shiki gutters cardless ux-home codereviewpanel contextfilespanel diffviewer filediff memorybrowser modifiedfiles semanticsearchpanel snapshotbrowser specsuggestionspanel taskdetails taskdiffsummary -->
+<!-- cspell:words AREQ AREQs Shiki gutters cardless ux-home codereviewpanel contextfilespanel diffviewer filediff memorybrowser modifiedfiles semanticsearchpanel snapshotbrowser specsuggestionspanel taskdetails taskdiffsummary braket precisel autohide -->
 
 # Right sidebar (the changes sidebar) — design brief
 
@@ -22,7 +22,7 @@ Column of [WebUI-PRD.md → Task Details Page](../../WebUI-PRD.md#task-details-p
 [WHOME-AREQ9](../../WebUI-PRD.md#whome-areq9-the-sidebar-filter-box-speaks-the-filter-language-and-says-how-to-get-help),
 [TDP-AREQ10](../../WebUI-Task-Details-Page.md#tdp-areq10-opening-a-sidebar-resizes-the-terminal-and-hides-none-of-it),
 [TDP-AREQ16](../../WebUI-Task-Details-Page.md#tdp-areq16-switching-the-center-view-leaves-the-sidebars-alone),
-[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)
+[TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)
 (one background, quiet scrollbars), and the filter language of
 [Encrypted-Chat-History-Database.md → shortcuts](../../Encrypted-Chat-History-Database.md#filter-language-shortcuts).
 
@@ -68,17 +68,48 @@ Top workflows, each of which must be fast and obvious from a screenshot:
 
 - **RSB-1** The sidebar has exactly two fixed rows above its scroll area: the
   tab bar, then the filter box. Nothing else sits above the tabs (no
-  "Files"/"Changes" level, no grouping dropdown, no title row; RS-AREQ9,
-  RS-AREQ19).
+  "Files"/"Changes" level, no grouping dropdown, no title row, and no notice:
+  "Changes unavailable" sits under the filter box; RS-AREQ9, RS-AREQ19). The
+  tab bar is exactly `--spacing-sidebar-header` tall (42 px, app.css), the
+  one token the left sidebar's header band uses too, so the two filter boxes
+  sit at the same y on every page and at every width (LSB-52, LSB-53).
+  Decided (operator, 2026-11-24, verbatim, typo kept): "Previously, I've
+  requested the tab bar of the right sidebar to have a height that precisel
+  matches the height of the indicator and the + New button area, so the
+  positions of the filter boxes in both sidebars can be vertically aligned.
+  This has been broken."
+- **RSB-1a** On narrow windows the right sidebar follows the shell
+  (WUI-SH-12): below 808 px it shows beside the centre only while the left
+  sidebar is hidden (opening one hides the other), and below 584 px its toggle
+  opens it as a full-screen overlay named "Changes" (the page's side panel
+  elsewhere) with a close button, Escape closing it and the focus kept inside
+  it (the operator, 2026-11-24: "When the screen becomes narrow enough, the
+  sidebars should autohide as they do now, but then the their buttons should
+  start switching to their full screen version (so they hide the content below
+  them when toggled)").
 - **RSB-2** The five tabs read, in order, **Requirements**, **Specs**,
   **Implementation Details**, **Tests**, **Code** (RS-AREQ9). Labels are
   exactly these words in both themes and at every width where they fit.
-- **RSB-3** The tab bar is one row at every captured size, never wrapped to a
-  second line. Where the sidebar is narrower than the five full labels need
-  (in practice below ~420 px, e.g. at the 900 size), the tabs switch to short
-  labels (`Reqs`, `Specs`, `Impl.`, `Tests`, `Code`) with the full name as
-  the tooltip and accessible name, or the bar scrolls horizontally with an
-  edge fade. A wrapped tab bar fails (today `flex-wrap` allows it).
+- **RSB-3** The tab bar is one row at every width, never wrapped and never
+  scrolled sideways, in three forms by the room it has: from a 560 px bar
+  the tabs with their full labels; narrower, the same tabs with short labels
+  (`Reqs`, `Specs`, `Impl.`, `Tests`, `Code`) with the full name as the
+  tooltip and accessible name; and where even the short labels do not fit
+  (a sidebar near its 220 px minimum, e.g. both sidebars open at 900), a
+  compact select: the current category's full name, its count badge and a
+  chevron, a 28 px control with the interactive boundary, which opens a
+  listbox of every category with its count (the shared `.popup-surface` and
+  `.popup-item` rows, placed by the anchored-popup helper, POP-11) with a ✓
+  and `aria-selected` on the current one. Decided (operator, 2026-11-24,
+  verbatim): "I like how the current tab bar switches to shorter names as I
+  make the sidebar smaller, but I don't like how it becomes horizontally
+  scrollable in the end. It can switch to a combo-box perhaps." Keyboard and
+  screen readers: the tabs are a `tablist` (`aria-selected`, roving
+  `tabindex`; ←/→ wrap, Home, End select and focus a tab) over a `tabpanel`
+  (the scroll area, labelled by its tab); the compact form is a button with
+  `aria-haspopup="listbox"` and `aria-expanded` (↓/↑ or a click open it),
+  its listbox takes ↑/↓, Home, End, Enter/Space (choose), Escape (close,
+  focus back on the button) and Tab (close).
 - **RSB-4** The selected tab is identified by at least two cues: a 2 px
   underline in `--brand-primary` spanning the label, and heading-coloured
   medium-weight text; unselected tabs are `--text-secondary` regular. The
@@ -95,11 +126,10 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   "Filter specs…", "Filter implementation details…", "Filter tests…",
   "Filter code…"); the placeholder is not truncated at any captured size
   (shorten the noun before truncating "Type ? for help").
-- **RSB-7** The filter box's boundary is recognizable as an input: either a
-  1 px boundary at ≥ 3:1 against the sidebar background, or a fill that
-  differs perceptibly plus a leading search glyph. Today both its border
-  (`--border-subtle`, 1.08:1 dark) and its fill (1.04:1 dark) are
-  invisible; the box is identifiable only by its placeholder. Fails.
+- **RSB-7** The filter box's boundary is recognizable as an input: the
+  1 px control edge (`--border-interactive`, ≥ 3:1 against the sidebar
+  background), the left sidebar's `.input` frame. It ends the header: no
+  rule runs under it.
 - **RSB-8** The filter box's right end holds the advanced-panel toggle
   (sliders glyph), ≥ 24 × 24 px hit area, with hover, pressed
   (`aria-expanded`) and focus-visible states distinct from rest.
@@ -140,10 +170,12 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   origin line (11 px italic, 1 line), a stage chip `proposed`, and the
   footer: **Approve** (primary, filled or brand-outlined), **Reject**
   (secondary), **Comment** (tertiary), and `more ▾` right-aligned when the
-  text is clamped. The proposed card's border is brand-tinted so a pending
-  card is spotted in a column of cards; that border reaches ≥ 3:1 against
-  the sidebar background or the card carries a second cue (left accent bar
-  or the chip).
+  text is clamped. A pending card is spotted in a column of cards by its
+  `proposed` stage chip at the top of the card, never by a left-edge accent
+  bar (the operator, 2026-11-24: "I don't quite like the braket-like left
+  border highlight on the Areqs cards in the right sidebar … Can we avoid
+  it?"); its frame is every card's structural hairline, not a brand-tinted
+  border (Design-System.md, "Borders", rule 7).
 - **RSB-15** **Proposed, expanded:** the whole text, soft-wrapped paragraphs
   (no hard line breaks from the spec file), line measure 45–75 ch at every
   width (the `prose-card-grid` with `--card-min: 40ch` and a ≤ 80 ch
@@ -201,6 +233,12 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   as small chips with their change kind. Wide-blast-radius files sort
   first. Below: the "Changed files" diffs of the scope groups (2.4), with a
   "Wide blast radius" notice band at the top of each affected group.
+  ☐ Amended 2026-11-24
+  ([Specialized-Spec-Renderers.md](../../Specialized-Spec-Renderers.md)
+  SSR-AREQ2, SSR-AREQ4): a card is one **document** (a feature catalog's
+  files are one card), carries its kind as a brand chip when a specialized
+  renderer exists, and opens the document — its renderer, its Diff, its
+  Source — in place of the card list, with "← Specs" back.
 - **RSB-25** **Implementation Details:** one card per milestone: id (mono,
   muted), title, status; the milestone's text as written (pre-wrapped,
   12 px / 1.6, measure 45–75 ch); a "Key source files" sub-heading
@@ -212,8 +250,9 @@ Top workflows, each of which must be fast and obvious from a screenshot:
   status dot **and** the status word (never the dot alone), the name, an
   `added` chip where the changes add it, the description (11 px) and the
   file link. Failing entries have the error tone on the dot and the word;
-  the card of a milestone with a failing entry is spotted at a glance
-  (e.g. an error-tinted left rule).
+  the card of a milestone with a failing entry is spotted at a glance by a
+  failure chip (count and icon) in its header, never a left-edge rule
+  (Design-System.md, "Borders", rule 7).
 - **RSB-27** Cards of these tabs reflow by the sidebar's own width: one
   column below 440 px, then columns of ≥ 40 ch (prose) or the
   `@xl/@4xl/@7xl` grid (tests), with equal gutters (8 px) and no orphan
@@ -247,8 +286,9 @@ running`, `● waiting for review`, `● landing`, each with the word and a
   a visible hover; disabled Previous/Next (first/last file) are visibly
   disabled but still legible (≥ 3:1).
 - **RSB-32** **Diff body:** unified diff, monospace 12–13 px, line height
-  1.5–1.6, Shiki dual-theme syntax highlighting (`github-dark` /
-  `github-light`) in both themes; word diff marks changed spans inside
+  1.5–1.6, Shiki syntax highlighting in the theme's own syntax colours
+  ([Themes.md THM-4](../Themes.md), `--syntax-token-*`, each >= 4.5:1 on
+  the diff rows); word diff marks changed spans inside
   changed lines with a stronger tint of the line's tint.
 - **RSB-33** **Gutters:** line numbers are legible (≥ 4.5:1; today
   `text-white/25` is 2.25:1 in dark and invisible in light, fails), right
@@ -256,8 +296,7 @@ running`, `● waiting for review`, `● landing`, each with the word and a
   shows the old and the new line number (GitHub style); narrower, one
   column (new number; old for deletions) is acceptable. A `+`/`−` marker
   column (or equivalent glyph) makes added and removed lines identifiable
-  without colour (WCAG 1.4.1); the 4 px coloured left rail alone is not
-  enough.
+  without colour (WCAG 1.4.1); the line tint alone is not enough.
 - **RSB-34** **Line tints are theme tokens:** addition and deletion line
   backgrounds, their intra-line highlights and the rails come from tokens
   defined per theme. Today they are hard-coded dark hex (`#193223`,
@@ -358,9 +397,12 @@ running`, `● waiting for review`, `● landing`, each with the word and a
 ## 3. Layout and density
 
 - **RSB-56** Horizontal rhythm: content inset 8 px from the sidebar edges
-  (the tab bar 8 px, the filter 8 px, the scroll area 8 px), card padding
-  8–10 px, gutter between cards 8 px. Card left edges, block headings and
-  empty messages share one left edge.
+  (the tab bar, the filter and the scroll area alike: the `inset-panel`
+  token), card padding 10 px (`inset-card`), gutter between cards 8 px
+  (`gutter-grid`). The "In this scope" rows use the approval cards' grid
+  (`prose-card-grid`) and gutter, so their columns line up, and are tonal
+  rows (`bg-surface-elevated`) without a frame. Card left edges, block
+  headings and empty messages share one left edge.
 - **RSB-57** Vertical economy budgets (at 12 px body):
   - tab bar: 40–44 px, filter row 50 px including its padding, so the two
     fixed rows take ≤ 96 px;
@@ -372,8 +414,8 @@ running`, `● waiting for review`, `● landing`, each with the word and a
     path fits on one line.
 - **RSB-58** **Alignment with the left sidebar** (`sidebars` group): the top
   edge of the right filter box equals the left filter box's top edge
-  (±0 px at 1280 and 1920, ±1 px elsewhere); their heights are equal; the
-  bottom borders of the two header blocks are on one y.
+  (±0 px at 1280 and 1920, ±1 px elsewhere); their heights are equal;
+  neither header has a rule under its filter box (LSB-52).
 - **RSB-59** Per size (the page stories, left sidebar at default):
   - **900:** right sidebar ≈ 220–260 px: tabs one row (RSB-3), cards one
     column, file headers wrapped (RSB-37), nothing clipped.
@@ -609,30 +651,21 @@ side with the left-sidebar captures of [left-sidebar.md](left-sidebar.md)
 
 ### Review-adjacent panels (`components` group, family check)
 
-These panels are not mounted in the sidebar today (`CodeReviewPanel`,
-`MemoryBrowser`, `SemanticSearchPanel` are story-only; `SnapshotBrowser`
-is the Recorded-changes modal; `SpecSuggestionsPanel` lives in the
+These panels are not in the sidebar (`SnapshotBrowser` is the
+Recorded-changes modal; `SpecSuggestionsPanel` lives in the
 Instructions Card), but they show review content and must look like the
 sidebar's card family (RSB-12, RSB-14, RSB-61, RSB-65): one capture each at
 1600, dark and light:
-`task-details-codereviewpanel--with-findings`,
-`task-details-codereviewpanel--mixed-results`,
-`task-details-codereviewpanel--pending-review`,
-`components-taskdetails-memorybrowser--with-files`,
-`components-taskdetails-memorybrowser--single-file-open`,
-`components-taskdetails-memorybrowser--empty`,
-`components-taskdetails-semanticsearchpanel--with-results`,
-`components-taskdetails-semanticsearchpanel--searching`,
-`components-taskdetails-semanticsearchpanel--error`,
-`components-taskdetails-semanticsearchpanel--no-index`,
 `task-details-snapshotbrowser--default`,
 `task-details-snapshotbrowser--empty`,
 `task-details-snapshotbrowser--large-history`,
 `components-specsuggestionspanel--mixed-results`,
 `components-specsuggestionspanel--collapsed`,
 `components-specsuggestionspanel--error-state`. They fail if they use
-`gray-*`/`white/x` utilities (all but CodeReviewPanel and MemoryBrowser
-do today), sub-10 px text, or a card style unlike RSB-14.
+`gray-*`/`white/x` utilities, sub-10 px text, or a card style unlike
+RSB-14. (The story-only `CodeReviewPanel`, `MemoryBrowser` and
+`SemanticSearchPanel` were removed, 2026-11-24: review findings are the
+changes sidebar's, and no spec places the other two.)
 
 ### Missing stories (needed for this brief)
 

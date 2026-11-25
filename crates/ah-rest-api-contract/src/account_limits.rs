@@ -430,6 +430,17 @@ pub struct AccountLimits {
     /// and by a server that predates it, which a client reads as `unknown`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub five_hour_limit: Option<AccountFiveHourLimit>,
+    /// The latest decision by which a new session was bound to the account,
+    /// as a proxy host reported it in a batch's
+    /// [`AccountLimitObservationsBatch::bindings`] (milestone EWS10;
+    /// `specs/Account-Limits-Dashboard.md` § REST API, "`latest_binding`
+    /// (EWS10 …)", and `specs/REST-Service/API.md` § Account Limits). The
+    /// WebUI shows "ordering decided this binding" and the reason beside the
+    /// weekly reset and the unspent share. Omitted for an account never bound
+    /// through a proxy and by a hub that predates it, which a client reads as
+    /// "nothing to show"; never serialized as `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_binding: Option<AccountLatestBinding>,
     /// The plan tier after the 2026-10-30 rename (milestone AL48): Pro, Max
     /// or Ultra. Served for `anthropic` accounts; omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,6 +464,32 @@ pub struct AccountLimits {
     /// list leaves it to the list's `view`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<AccountLimitsView>,
+}
+
+/// An account's latest binding as the account-limits answer serves it
+/// ([`AccountLimits::latest_binding`]; milestone EWS10,
+/// `specs/Account-Limits-Dashboard.md` § REST API, "`latest_binding`
+/// (EWS10 …)"): the decision reason and whether the weekly reset ordering
+/// decided it (`specs/Credentials-Management.md` § Expiry-weighted ordering,
+/// MAS-AREQ7).
+///
+/// The wire twin of `ah_account_limits::LatestBinding`, which the proxy host
+/// records in its own store (`ah_credentials::account_bindings`). The contract
+/// crate depends on no model crate, so it defines its own type with the same
+/// three members; a crate that depends on both copies them field by field (the
+/// orphan rule allows no `From` between them outside their own crates).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLatestBinding {
+    /// The decision reason (`policy`, `load_fallback`, `only_account`, …), as
+    /// the proxy host's selection named it.
+    pub reason: String,
+    /// Whether the weekly reset ordering decided the binding (MAS-AREQ7): the
+    /// account was bound because its weekly window resets soonest.
+    pub reset_ordering_decided: bool,
+    /// When the binding was made, on the proxy host's clock (Unix
+    /// milliseconds).
+    pub at_ms: i64,
 }
 
 /// The scope of an account's banked-reset row among its `windows` (a
@@ -2231,7 +2268,8 @@ pub const ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH: &str = "/account-limits/observa
 /// `POST /account-limits/observations:batch`: window observations from a
 /// device or a proxy, in its `local_seq` order (milestone AL15), and from a
 /// device daemon or an executor its credential facts, and from a device
-/// daemon its roster and device status (milestone AL39).
+/// daemon its roster and device status (milestone AL39), and from a proxy its
+/// latest binding decisions (milestone EWS10).
 ///
 /// The device that observed them is taken from the request's credential,
 /// never from the payload, so an element has no `device_id`.
@@ -2278,13 +2316,28 @@ pub struct AccountLimitObservationsBatch {
     /// sends one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_status: Option<AccountLimitsDeviceStatus>,
+    /// The latest binding decision per account that the sending proxy host
+    /// recorded since the hub last acknowledged its bindings (milestone EWS10;
+    /// `specs/Account-Limits-Dashboard.md` § "Push: every collection point to
+    /// the hub", "Bindings (EWS10 …)"; `specs/REST-Service/API.md` § Account
+    /// Limits). Accepted **only** from a proxy credential: a batch from a
+    /// device, an executor or any other sender that carries one is refused,
+    /// the mirror image of `facts`. At most one element per account
+    /// ([`Self::repeated_binding_account`]); the hub keeps one row per account
+    /// and the newest `at_ms` wins against the stored row. At most
+    /// [`ACCOUNT_LIMIT_BINDINGS_MAX_BATCH`]. A batch may carry bindings and
+    /// no observations. Empty, and left out, otherwise, so a
+    /// batch without bindings keeps the shape an older hub reads; an older hub
+    /// ignores the member (the batch has no `deny_unknown_fields`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<AccountBindingUpload>,
 }
 
 impl AccountLimitObservationsBatch {
-    /// The optional members (milestone AL39) this batch carries, in the
-    /// spelling of [`AccountLimitObservationsAck::accepted`]. An empty
-    /// `facts` list is not carried; an empty roster or status is (it states
-    /// that the device has no accounts, or nothing running).
+    /// The optional members (milestones AL39 and EWS10) this batch carries,
+    /// in the spelling of [`AccountLimitObservationsAck::accepted`]. An empty
+    /// `facts` or `bindings` list is not carried; an empty roster or status
+    /// is (it states that the device has no accounts, or nothing running).
     pub fn carried_members(&self) -> Vec<&'static str> {
         let mut members = Vec::new();
         if !self.facts.is_empty() {
@@ -2296,12 +2349,72 @@ impl AccountLimitObservationsBatch {
         if self.device_status.is_some() {
             members.push(batch_member::DEVICE_STATUS);
         }
+        if !self.bindings.is_empty() {
+            members.push(batch_member::BINDINGS);
+        }
         members
+    }
+
+    /// The first account named by more than one element of
+    /// [`Self::bindings`], or `None` when each account appears at most once
+    /// (milestone EWS10).
+    ///
+    /// The specs allow "at most one element per account"
+    /// (`specs/Account-Limits-Dashboard.md` § "Push: every collection point
+    /// to the hub", "Bindings (EWS10 …)"), so a batch for which this returns
+    /// `Some` is malformed and the hub refuses it whole, storing nothing,
+    /// rather than picking one of the two: the sender keeps only its latest
+    /// record per account, so a repeat is a sender defect to surface, not a
+    /// conflict to settle. "The newest `at_ms` wins" applies between a valid
+    /// element and the row the hub already stores.
+    pub fn repeated_binding_account(&self) -> Option<&str> {
+        let mut seen = std::collections::HashSet::with_capacity(self.bindings.len());
+        self.bindings
+            .iter()
+            .map(|binding| binding.account_id.as_str())
+            .find(|account_id| !seen.insert(*account_id))
+    }
+}
+
+/// One element of [`AccountLimitObservationsBatch::bindings`] (milestone
+/// EWS10; `specs/Account-Limits-Dashboard.md` § "Push: every collection point
+/// to the hub", "Bindings (EWS10 …)"): an account id and the three members of
+/// its latest binding, on the wire as
+/// `{account_id, reason, reset_ordering_decided, at_ms}`. The account id is
+/// the one the hub already holds; no account name or credential is sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountBindingUpload {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// [`AccountLatestBinding::reason`].
+    pub reason: String,
+    /// [`AccountLatestBinding::reset_ordering_decided`].
+    pub reset_ordering_decided: bool,
+    /// [`AccountLatestBinding::at_ms`], on the proxy host's clock.
+    pub at_ms: i64,
+}
+
+impl AccountBindingUpload {
+    /// The binding without its account id, as the account-limits answer
+    /// serves it in [`AccountLimits::latest_binding`].
+    pub fn binding(&self) -> AccountLatestBinding {
+        AccountLatestBinding {
+            reason: self.reason.clone(),
+            reset_ordering_decided: self.reset_ordering_decided,
+            at_ms: self.at_ms,
+        }
     }
 }
 
 /// The most credential-facts rows one batch may carry (milestone AL39).
 pub const ACCOUNT_LIMIT_FACTS_MAX_BATCH: usize = 500;
+
+/// The most binding elements one batch may carry (milestone EWS10), as many
+/// as [`ACCOUNT_LIMIT_FACTS_MAX_BATCH`]: a proxy host with more unacknowledged
+/// bindings sends them over several batches. A larger batch is refused `400`
+/// and stores nothing.
+pub const ACCOUNT_LIMIT_BINDINGS_MAX_BATCH: usize = 500;
 
 /// The most accounts one roster may name (milestone AL39).
 pub const ACCOUNT_LIMITS_ROSTER_MAX_ACCOUNTS: usize = 2_000;
@@ -2312,7 +2425,8 @@ pub const ACCOUNT_LIMITS_ROSTER_MAX_ACCOUNTS: usize = 2_000;
 pub const ACCOUNT_LIMITS_DEVICE_STATUS_MAX_ENTRIES: usize = 10_000;
 
 /// The names of the optional batch members, as
-/// [`AccountLimitObservationsAck::accepted`] spells them (milestone AL39).
+/// [`AccountLimitObservationsAck::accepted`] spells them (milestones AL39 and
+/// EWS10).
 pub mod batch_member {
     /// [`super::AccountLimitObservationsBatch::facts`].
     pub const FACTS: &str = "facts";
@@ -2320,6 +2434,8 @@ pub mod batch_member {
     pub const ROSTER: &str = "roster";
     /// [`super::AccountLimitObservationsBatch::device_status`].
     pub const DEVICE_STATUS: &str = "device_status";
+    /// [`super::AccountLimitObservationsBatch::bindings`] (milestone EWS10).
+    pub const BINDINGS: &str = "bindings";
 }
 
 /// One credential-facts row of a batch (milestone AL39): the fields of
@@ -2541,10 +2657,12 @@ pub struct AccountLimitObservationsAck {
     /// clock minus sender clock, smoothed, in milliseconds).
     pub clock_skew_ms: i64,
     /// The optional members of the batch the hub stored ([`batch_member`]:
-    /// `facts`, `roster`, `device_status`; milestone AL39). A hub older than
-    /// AL39 ignores the members and names none, which a device reports as
-    /// `sync_status.reason` `hub_partial`. Empty, and left out, for a batch
-    /// that carried none.
+    /// `facts`, `roster`, `device_status`, milestone AL39; `bindings`,
+    /// milestone EWS10). A hub older than AL39 ignores the members and names
+    /// none, which a device reports as `sync_status.reason` `hub_partial`; a
+    /// hub older than EWS10 does not name `bindings`, so a proxy host keeps
+    /// them and sends them again. Empty, and left out, for a batch that
+    /// carried none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted: Vec<String>,
 }
@@ -2584,3 +2702,64 @@ pub const ACCOUNT_LIMITS_INGEST_URL_ENV: &str = "AH_ACCOUNT_LIMITS_INGEST_URL";
 /// AL2c). Never on a command line; the wrapper removes it from its agent's
 /// environment.
 pub const ACCOUNT_LIMITS_INGEST_TOKEN_ENV: &str = "AH_ACCOUNT_LIMITS_INGEST_TOKEN";
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    fn upload(account_id: &str, at_ms: i64) -> AccountBindingUpload {
+        AccountBindingUpload {
+            account_id: account_id.to_string(),
+            reason: "policy".to_string(),
+            reset_ordering_decided: true,
+            at_ms,
+        }
+    }
+
+    fn batch(bindings: Vec<AccountBindingUpload>) -> AccountLimitObservationsBatch {
+        AccountLimitObservationsBatch {
+            sent_at_ms: 1,
+            observations: Vec::new(),
+            refreshed: Vec::new(),
+            facts: Vec::new(),
+            roster: None,
+            device_status: None,
+            bindings,
+        }
+    }
+
+    /// EWS10: at most one element per account. A repeat is found whatever its
+    /// position; distinct accounts, and an empty list, pass.
+    #[test]
+    fn a_repeated_account_in_bindings_is_found() {
+        assert_eq!(batch(Vec::new()).repeated_binding_account(), None);
+        assert_eq!(
+            batch(vec![
+                upload("claude:account-A", 1),
+                upload("claude:account-B", 2)
+            ])
+            .repeated_binding_account(),
+            None
+        );
+        assert_eq!(
+            batch(vec![
+                upload("claude:account-A", 1),
+                upload("claude:account-B", 2),
+                upload("claude:account-A", 3),
+            ])
+            .repeated_binding_account(),
+            Some("claude:account-A")
+        );
+    }
+
+    /// EWS10: a batch names `bindings` among its carried members only when it
+    /// holds at least one, so the ack acknowledges exactly what was sent.
+    #[test]
+    fn bindings_are_a_carried_member_only_when_present() {
+        assert!(batch(Vec::new()).carried_members().is_empty());
+        assert_eq!(
+            batch(vec![upload("claude:account-A", 1)]).carried_members(),
+            [batch_member::BINDINGS]
+        );
+    }
+}

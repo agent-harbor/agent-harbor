@@ -15,6 +15,7 @@
  */
 
 import type { MilestoneProgressResponse, MilestoneFileProgress, MilestoneDetail } from '../api.js';
+import { progressPercent, progressText as bothRatios, type PlanProgress } from './milestone-vm.js';
 
 // =============================================================================
 // Pure helper functions
@@ -94,6 +95,20 @@ export const formatVerificationCounts = (
   return parts.join(', ');
 };
 
+/**
+ * A milestones file's progress (`GET /api/v1/tasks/{id}/milestones`): its
+ * summary's milestone counts and its milestones' deliverable counts summed
+ * (absent when no milestone lists a deliverable).
+ */
+export const fileProgress = (file: MilestoneFileProgress): PlanProgress => {
+  const done = file.milestones.reduce((n, m) => n + m.deliverables.done, 0);
+  const total = file.milestones.reduce((n, m) => n + m.deliverables.total, 0);
+  return {
+    milestones: { done: file.summary.completedMilestones, total: file.summary.totalMilestones },
+    ...(total > 0 ? { deliverables: { done, total } } : {}),
+  };
+};
+
 // =============================================================================
 // Milestone Item Interface (output from VM)
 // =============================================================================
@@ -155,11 +170,19 @@ export class MilestoneProgressVM {
     return activeFiles.length > 0 ? activeFiles : files;
   }
 
-  /** Overall progress percentage (0-100). */
-  get progressPercent(): number {
+  /** The primary file's progress (milestones and deliverables), or null without one. */
+  get planProgress(): PlanProgress | null {
     const file = this.primaryFile;
-    if (!file) return 0;
-    return file.summary.progressPercent;
+    return file ? fileProgress(file) : null;
+  }
+
+  /**
+   * Overall progress percentage (0-100): the deliverables checked, or the
+   * milestones completed when no deliverable is listed (`progressPercent`).
+   */
+  get progressPercent(): number {
+    const progress = this.planProgress;
+    return progress ? progressPercent(progress) : 0;
   }
 
   /** The bar's state: blocked when a milestone is, done at 100 %, else active. */
@@ -171,12 +194,24 @@ export class MilestoneProgressVM {
   }
 
   /**
-   * Progress text like "2/5 milestones".
+   * The compact count beside a card's bar, of what the bar draws: "9/19
+   * deliverables", or "2/5 milestones" when no deliverable is listed.
    */
   get progressText(): string {
-    const file = this.primaryFile;
-    if (!file) return '0/0 milestones';
-    return `${file.summary.completedMilestones}/${file.summary.totalMilestones} milestones`;
+    const progress = this.planProgress;
+    if (!progress) return '0/0 milestones';
+    const d = progress.deliverables;
+    if (d && d.total > 0) return `${d.done}/${d.total} deliverables`;
+    return `${progress.milestones.done}/${progress.milestones.total} milestones`;
+  }
+
+  /**
+   * Both ratios, for tooltips and the detail view: "9 of 19 deliverables · 0
+   * of 3 milestones" (milestone-vm's `progressText`).
+   */
+  get progressSummary(): string {
+    const progress = this.planProgress;
+    return progress ? bothRatios(progress) : '0 of 0 milestones';
   }
 
   /**

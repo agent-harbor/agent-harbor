@@ -54,6 +54,9 @@ pub fn question_agent_of(software: AgentSoftware) -> Option<QuestionAgent> {
         // ZCode's (its `AskUserQuestion` tool and `--mode plan`) joins
         // `QuestionAgent` with its campaign's M12.
         AgentSoftware::Zcode => return None,
+        // MiniMax Code's (its `ask_user` tool and Plan Mode) joins
+        // `QuestionAgent` with its campaign's M12.
+        AgentSoftware::MinimaxCode => return None,
     })
 }
 

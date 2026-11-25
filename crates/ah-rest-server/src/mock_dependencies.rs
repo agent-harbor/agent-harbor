@@ -569,6 +569,9 @@ impl MockServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
+            capability_registry: std::sync::Arc::new(
+                ah_rest_api_contract::CapabilityRegistry::default(),
+            ),
         };
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.
@@ -2498,6 +2501,9 @@ impl RealAgentDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
+            capability_registry: std::sync::Arc::new(
+                ah_rest_api_contract::CapabilityRegistry::default(),
+            ),
         };
         // The recording summaries the session list reads, kept as a server
         // keeps them; the backfill task ends with the test's runtime.

@@ -28,7 +28,10 @@ import type {
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
-import { toLimitsSummaryModel, type LimitTone } from '../../viewmodel/account-limits-vm';
+import {
+  toLimitsSummaryModel,
+  type LimitTone,
+} from '@agent-harbor/webui-shared/viewmodel/account-limits-vm';
 import {
   toCredentialRenderModel,
   toFactorRenderModel,
@@ -36,7 +39,7 @@ import {
   migratabilityLabel,
   isSessionMigratable,
   type UrgencySeverity,
-} from '../../viewmodel/credentials-vm';
+} from '@agent-harbor/webui-shared/viewmodel/credentials-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================

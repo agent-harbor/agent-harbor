@@ -1591,7 +1591,9 @@ direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the r
    [Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets))
    follow the same rule. Like every implicit choice, none of them binds a new session to an account
    at its concurrency bound or one the admission stage refused ([§ Five-hour admission](#mas-admission),
-   "Every binding path"): the launch then continues to the next step.
+   "Every binding path"): the launch then continues to the next step (a continuation to its fallback,
+   chosen through the admission stage). A continuation of a session still `Live` on its account binds
+   no new session and keeps it at any load (`MAS-INV5`).
 3. **Only `--account` overrides.** An account the user names for this launch is used even when it
    is known to be at a limit (the remote proxy's named account likewise, step 1), with a `warn`
    saying until when.
@@ -3731,7 +3733,8 @@ and every implicit choice of the local launcher: each selection strategy (`balan
 `round-robin`, `highest-limit`) with its single-account shortcut, its fallbacks and its
 every-account-at-its-limit choice, and the account resolution ahead of them (the single-active-account
 shortcut, a task's account hint and the configured default account, which are preferences like the
-proxy's hints: § Accounts known to be at a limit, rule 2). None of them binds an account at its bound,
+proxy's hints: § Accounts known to be at a limit, rule 2), and a local continuation's re-binding of a
+session that is not `Live` (its persisted account, and its fallback inside the persisted policy). None of them binds an account at its bound,
 and none binds an account this stage refused (`MAS-INV2`, `MAS-INV32`); a hint, task hint or configured
 default that would is not honoured and the launch spills to the selection. A strategy other than
 `balanced` orders only the accounts with room; with none, the launch ends as the scored selection's
@@ -3741,6 +3744,11 @@ computes from the same gate decision the scored selection takes (`new_binding_bo
 (`MAS-INV7`). A session that is already live on an account is no new binding and is never refused by
 the bound: the affinity record of an AH session that still has a capture session live on its account
 (a relay reopening it, crash restore, `switch-os`), and a runtime switch, which moves a live session.
+The local launcher has no capture session to read, so there a continuation is live on its account
+while the session's row is `running` (`session_affinity::session_is_live`): its agent holds a slot.
+A row in any other status starts a new agent and is a new binding: a `Dormant` session (`paused`,
+`stopped`, or `interrupted` after a crash, whose process is gone), one `Session::deliver` has just
+reserved as `Resuming`, and a forked or provisioning row.
 A named account stays outside the bound (`MAS-INV5`), and so does the account the person picks at the
 interactive "Select account" prompt, which is their choice as `--account` is. The only way past the
 bound for a new session is the reasoned interactive override below.
@@ -3753,11 +3761,22 @@ selects as an interactive launch, so there a lone account at its bound takes `ca
 WARN and a hint or default at its bound spills; a scheduled caller that selects directly waits
 (`concurrency_cap`). Assumption pending approval (EWS9 S2b): the account the person picks at the
 interactive "Select account" prompt is their explicit choice and stays outside the bound, as
-`--account` does. 🚧 Not yet at a local continuation's re-binding
-(`session_affinity::rebind_continuation`): the persisted account of a session that is no longer live
-(a `Dormant` session woken by `Session::deliver`) is resolved as the launch's explicit account, with
-no bound and no admission stage, and its permitted fallback (`select_permitted_fallback`) ranks with
-the shipped weights and no admission stage
+`--account` does. Implemented at the local continuation's re-binding too
+(EWS9 S2c, `session_affinity::rebind_continuation`): a session that is not `Live` keeps its persisted
+account only below its bound when the gate does not refuse it; otherwise it chooses among the
+accounts its persisted policy permits through the admission-aware scored selection
+(`select_credential_with_admission`, `balanced`), the persisted account included, so an account with
+room is taken first and, with none, the gate's override or the logged `cap_override` applies, which
+may keep the persisted account. Assumptions pending approval (EWS9 S2c): the continuation selects as
+an interactive launch, as the launcher's account resolution does (it has no launch class, so a
+continuation never waits); and at the launcher only a `running` row is live, so a crash-restored
+session, whose row is `interrupted`, is a new binding there. 🚧 Not yet at two local paths that make
+an implicit choice and hand it to the child launch as `--account`, which that launch then treats as a
+named account outside the bound: the `ah review codebase` fan-out
+(`review::invocation::fan_out_accounts_via_policy`, `select_assignments` with no live sessions
+counted, the shipped weights and no admission stage), and the Manager's manifest-only triage launch
+(the first account `[manager_agent.llm-policy]` permits for the agent,
+`session_policy::bind_account`, passed by `manager.rs`)
 ([issue](../issues/2026-11-17-the-fail-safe-cap-of-25-is-not-enforced-on-the-proxys-own-binding-paths.org)).
 
 **Several slots.** `select_assignments` for $N$ slots (and concurrent openings, which the proxy
@@ -6407,9 +6426,12 @@ _Serves: `RAR-AREQ3`, `RAR-AREQ6`_
 > - **Resume (item 2).** `ah_local_db::resume_session_account_affinity` moves
 >   a `Dormant` session (`paused`, or `stopped` after a daemon/host crash) to
 >   `Resuming`, re-binds its persisted account whenever the registry still
->   holds it and the persisted policy permits it, and otherwise falls back
->   through `ah_credentials::select_permitted_fallback` strictly inside the
->   persisted policy, recording
+>   holds it and the persisted policy permits it (and, for a session that is
+>   not `Live`, it is below its concurrency bound and the admission stage
+>   does not refuse it), and otherwise falls back strictly inside the
+>   persisted policy (the launcher chooses through the admission-aware
+>   selection, `credential_selection::select_credential_with_admission`),
+>   recording
 >   `SessionAccountSwitched(reason = "resume_account_unavailable")`;
 >   `mark_resumed_session_live` completes `Resuming` → `Live`. `ah agent start`
 >   runs it for every continuation it launches (the REST resume of
@@ -6468,9 +6490,13 @@ The `associated_account` MUST be preserved across all three session-continuity o
      `SessionRecord.associated_account` and re-bind the resumed agent process and proxy session to
      that exact account.
    - It MUST NOT re-run `SelectionStrategy::Auto` or round-robin from scratch on resume. Only if the
-     persisted `associated_account` has been revoked/removed or is in a rate-limit window where the
-     5-hour wait-out rule (below) selects a switch may the resume path rotate to a policy-permitted
-     alternate and emit `SessionAccountSwitched`.
+     persisted `associated_account` has been revoked/removed, is in a rate-limit window where the
+     5-hour wait-out rule (below) selects a switch, or — for a session that is not `Live`, whose resume
+     is a new binding — is at its concurrency bound or refused by the admission stage
+     ([§ Five-hour admission](#mas-admission), "Every binding path") may the resume path rotate to a
+     policy-permitted alternate and emit `SessionAccountSwitched`. The alternate is chosen through the
+     admission stage; with none that has room, the outcome of `OD-25` applies and may keep the
+     persisted account.
 3. **Executor Migration (`ah agent command switch-os`)**:
    - When session leadership migrates to another executor
      ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)), the handoff metadata

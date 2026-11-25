@@ -39,7 +39,7 @@ const PLAIN_LANGUAGES = new Set(['', 'text', 'plain', 'plaintext', 'txt', 'outpu
 /**
  * Sanitize Shiki's output before inserting it. Shiki escapes the code it
  * highlights, so this is defence in depth; inline `style` is kept because the
- * dual-theme colours are carried as CSS custom properties.
+ * theme's syntax colours are carried as CSS custom properties.
  */
 function sanitizeHighlighted(html: string): string | null {
   if (typeof window === 'undefined') return null;

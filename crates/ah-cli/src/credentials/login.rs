@@ -416,7 +416,7 @@ fn resolve_password(args: &LoginArgs) -> Result<Option<Zeroizing<String>>> {
             .read_line(&mut buf)
             .context("read the password from standard input")?;
         buf
-    } else if let Ok(value) = std::env::var(PASSWORD_ENV) {
+    } else if let Ok(value) = ah_proc_contain::server_secrets::var(PASSWORD_ENV) {
         Zeroizing::new(value)
     } else {
         bail!(

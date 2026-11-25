@@ -13,8 +13,11 @@ import { Title } from '@solidjs/meta';
 import { For, Show, createEffect, on, onCleanup, type JSX } from 'solid-js';
 import { createStickToBottom } from '@agent-harbor/webui-shared/lib/stick-to-bottom';
 
-import { InstructionsCard } from '../../components/task-details/InstructionsCard';
-import { LaunchOptionsModal } from '../../components/task-feed/draft/LaunchOptionsModal';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
+import {
+  LaunchOptionsModal,
+  CODING_TASK_SEND_TO,
+} from '@agent-harbor/webui-shared/components/task-feed/draft/LaunchOptionsModal';
 
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sidebar/ChangesSidebar';
@@ -28,17 +31,141 @@ import {
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
-} from '../../components/task-details/TaskDetailsShell';
+} from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
+import { OpenQuestions } from '../../components/task-details/OpenQuestions';
 import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
-import type { Turn as TurnRecord } from './types';
+import type { Conversation, Turn as TurnRecord } from './types';
 
 const AUTHOR_LABEL: Record<TurnRecord['author'], string> = {
   operator: 'You',
   manager: 'Manager',
   system: 'System',
 };
+
+/**
+ * What Ctrl+Enter (⌘+Enter) fired from the new-conversation page
+ * (WHOME-AREQ10): one row per message, newest first, each saying it is
+ * starting, linking to the conversation it started, or showing why it failed
+ * with Retry. A polite live region, so a screen reader hears each outcome.
+ */
+function FiredList(props: { vm: HomePageVM }) {
+  const vm = props.vm;
+  const started = () => vm.fired().filter(f => f.state === 'started').length;
+  return (
+    <Show when={vm.fired().length > 0}>
+      <section
+        class="mt-3 rounded-lg border border-bdr-subtle bg-surface-overlay"
+        aria-label="Sent from this page"
+        data-testid="home-fired"
+      >
+        <header class="flex items-center gap-2 border-b border-bdr-subtle px-3 py-1.5 text-xs text-secondary">
+          <span class="font-medium text-heading">Sent from this page</span>
+          <span class="tabular-nums">{vm.fired().length}</span>
+          <Show when={started() > 0}>
+            <button
+              type="button"
+              class="ml-auto rounded px-1.5 py-0.5 text-xs text-secondary hover:bg-surface-hover hover:text-primary"
+              data-testid="home-fired-clear"
+              onClick={() => vm.clearFired()}
+            >
+              Clear started
+            </button>
+          </Show>
+        </header>
+        <ul class="max-h-48 divide-y divide-bdr-subtle overflow-y-auto" aria-live="polite">
+          <For each={vm.fired()}>
+            {item => (
+              <li
+                class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 px-3 py-1.5 text-xs"
+                data-testid="home-fired-row"
+                data-state={item.state}
+              >
+                <span class="flex h-4 w-4 flex-none items-center justify-center" aria-hidden="true">
+                  <Show when={item.state === 'sending'}>
+                    <span class="h-3 w-3 animate-spin rounded-full border-2 border-brand border-t-transparent motion-reduce:animate-none" />
+                  </Show>
+                  <Show when={item.state === 'started'}>
+                    <span class="text-status-success">✓</span>
+                  </Show>
+                  <Show when={item.state === 'failed'}>
+                    <span class="text-status-error">!</span>
+                  </Show>
+                </span>
+                <Show
+                  when={item.state === 'started' && item.href}
+                  fallback={
+                    <span class="min-w-0 flex-1 truncate text-primary" title={item.text}>
+                      {item.title}
+                    </span>
+                  }
+                >
+                  {href => (
+                    <a
+                      href={href()}
+                      class="min-w-0 flex-1 truncate text-brand hover:underline"
+                      title={item.text}
+                      data-testid="home-fired-link"
+                      onClick={event => {
+                        if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0)
+                          return;
+                        event.preventDefault();
+                        vm.openPath(href());
+                      }}
+                    >
+                      {item.title}
+                    </a>
+                  )}
+                </Show>
+                <span class="flex-none text-secondary" data-testid="home-fired-state">
+                  {item.state === 'sending'
+                    ? 'Starting…'
+                    : item.state === 'failed'
+                      ? 'Not sent'
+                      : item.kind === 'conversation'
+                        ? 'Conversation started'
+                        : item.kind === 'scheduled-task'
+                          ? 'Task scheduled'
+                          : 'Task started'}
+                </span>
+                <Show when={item.state === 'failed'}>
+                  <button
+                    type="button"
+                    class="flex-none rounded px-1.5 py-0.5 text-xs text-brand hover:bg-surface-hover"
+                    data-testid="home-fired-retry"
+                    onClick={() => vm.retryFired(item.key)}
+                  >
+                    Retry
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  class="flex h-5 w-5 flex-none items-center justify-center rounded text-muted hover:bg-surface-hover hover:text-primary"
+                  aria-label={`Dismiss ${item.title}`}
+                  data-testid="home-fired-dismiss"
+                  onClick={() => vm.dismissFired(item.key)}
+                >
+                  ✕
+                </button>
+                {/* The reason, on its own line under the title (HOME-48). */}
+                <Show when={item.state === 'failed'}>
+                  <span
+                    class="order-last min-w-0 basis-full truncate pl-6 text-status-error-text"
+                    title={item.error}
+                    data-testid="home-fired-error"
+                  >
+                    {item.error}
+                  </span>
+                </Show>
+              </li>
+            )}
+          </For>
+        </ul>
+      </section>
+    </Show>
+  );
+}
 
 /** A Manager conversation's turn: the task page's chat turn, with the fork that served it. */
 function Turn(props: { turn: TurnRecord; index: number }) {
@@ -70,6 +197,66 @@ function Turn(props: { turn: TurnRecord; index: number }) {
         }
       />
     </div>
+  );
+}
+
+/**
+ * The event a conversation was started on (HOME-22): the first row of the
+ * feed, a system row with the event glyph, naming the event and linking to
+ * its source. A server that sends only `originReason` is shown that sentence.
+ */
+function OriginEventRow(props: { conversation: Conversation }) {
+  const event = () => props.conversation.originEvent ?? null;
+  const text = () => event()?.title ?? props.conversation.originReason ?? '';
+  return (
+    <Show when={props.conversation.origin !== 'operator' && text()}>
+      <div
+        class="flex items-start gap-2 px-3 py-2 text-[13px] text-secondary"
+        role="note"
+        data-testid="home-origin-event"
+        data-origin={props.conversation.origin}
+      >
+        <svg
+          class="mt-0.5 h-4 w-4 flex-none text-status-waiting-text"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <Show
+            when={props.conversation.origin === 'schedule'}
+            fallback={<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />}
+          >
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 7v5l3 2" />
+          </Show>
+        </svg>
+        <span class="min-w-0">
+          <span class="text-muted">
+            {props.conversation.origin === 'schedule' ? 'Scheduled' : 'Event'} ·{' '}
+          </span>
+          <Show when={event()?.url} fallback={<span class="text-primary">{text()}</span>}>
+            {url => (
+              <a
+                class="text-primary underline decoration-bdr underline-offset-2 hover:text-heading"
+                href={url()}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="home-origin-event-link"
+              >
+                {text()}
+              </a>
+            )}
+          </Show>
+          <Show when={event() && props.conversation.originReason}>
+            <span class="block text-xs text-secondary">{props.conversation.originReason}</span>
+          </Show>
+        </span>
+      </div>
+    </Show>
   );
 }
 
@@ -338,11 +525,12 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         class="min-h-0 flex-1"
         layout={vm.layout()}
         testId="home-page"
-        taskListAlwaysVisible
-        filesAlwaysVisible
         resizable
         expanded={vm.fullWidth()}
         onExpandedChange={vm.setFullWidth}
+        onSidebarHide={vm.hideSidebar}
+        onSidebarsFit={vm.sidebarsFit}
+        sidebarLabels={{ right: 'Changes' }}
         taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={
           <section
@@ -365,6 +553,36 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             <Show when={vm.error()}>
               {error => <PageNotice tone="error" role="alert" text={error()} />}
             </Show>
+            {/* FB-8 / HOME-21: the conversation's open questions, at the top of
+                the column as the task page shows a session's. */}
+            <Show when={vm.conversationId() && !vm.missing()}>
+              <div class="relative flex-none" data-testid="home-questions">
+                <OpenQuestions
+                  questions={vm.questions()}
+                  openId={vm.openQuestionId()}
+                  onOpen={vm.setOpenQuestionId}
+                  asker={vm.questionAsker}
+                  error={vm.questionError()}
+                  retrying={vm.questionRetrying()}
+                  onRetry={vm.retryQuestion}
+                  onRespond={vm.answerQuestion}
+                />
+                <Show
+                  when={
+                    vm.questions().length === 0 &&
+                    vm.questionsUnavailable() &&
+                    (vm.conversation()?.waiting.feedbackRequests ?? 0) > 0
+                  }
+                >
+                  <PageNotice
+                    tone="warning"
+                    role="note"
+                    text={`${vm.conversation()!.waiting.feedbackRequests} question${vm.conversation()!.waiting.feedbackRequests === 1 ? '' : 's'} wait${vm.conversation()!.waiting.feedbackRequests === 1 ? 's' : ''} in this conversation, but they cannot be shown here: ${vm.questionsUnavailable()} Answer from the inbox.`}
+                    testId="home-questions-unavailable"
+                  />
+                </Show>
+              </div>
+            </Show>
 
             <div
               ref={element => onCleanup(stick.attach(element))}
@@ -378,6 +596,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                 {/* The turns as the task page's feed rows: one background, no
                     cards (WHOME-AREQ7, the operator 2026-11-19). */}
                 <div class="flex w-full flex-col">
+                  <Show when={vm.conversation()}>{c => <OriginEventRow conversation={c()} />}</Show>
                   <For each={vm.turns()}>
                     {(turn, index) => <Turn turn={turn} index={index()} />}
                   </For>
@@ -422,6 +641,22 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                       <span>
                         Send to: {sendToLabel(target())}
                         {vm.sendToModel() ? ` · ${vm.sendToModel()}` : ''}
+                        <Show when={target() === CODING_TASK_SEND_TO && vm.codingTask()}>
+                          {task => (
+                            <>
+                              {` · ${task().agent}`}
+                              {task().repository !== 'none'
+                                ? ` · ${vm.launch?.catalog()?.source.repositories.find(r => r.id === task().repository)?.name ?? task().repository}${task().branch ? `@${task().branch}` : ''}`
+                                : ''}
+                              {vm.launchOptions()?.fleetServer
+                                ? ` · on ${vm.launchOptions()!.fleetServer}`
+                                : ''}
+                            </>
+                          )}
+                        </Show>
+                        <Show when={target() === CODING_TASK_SEND_TO && vm.schedule()}>
+                          {state => ` · scheduled ${state().cronExpression} ${state().timezone}`}
+                        </Show>
                       </span>
                       <button
                         type="button"
@@ -446,12 +681,16 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                       flush
                       initialText={draft.text}
                       onSubmit={text => vm.send(text)}
+                      // Ctrl+Enter (⌘+Enter) sends and stays (WHOME-AREQ10);
+                      // Enter sends and opens the conversation.
+                      {...(vm.conversationId()
+                        ? {}
+                        : { onSubmitAndStay: (text: string) => vm.sendAndStay(text) })}
+                      {...(vm.autocomplete ? { autocomplete: vm.autocomplete } : {})}
                       showModelSelector={false}
                       onOptionsClick={() => vm.openSettings()}
                       placeholder={
-                        vm.conversationId()
-                          ? 'Reply to the Manager… (Ctrl+Enter)'
-                          : 'Message the Manager… (Ctrl+Enter)'
+                        vm.conversationId() ? 'Reply to the Manager…' : 'Message the Manager…'
                       }
                       disabled={vm.sending()}
                       registerPromptTextarea={el => {
@@ -461,6 +700,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
                       }}
                     />
                   )}
+                </Show>
+                <Show when={!vm.conversationId()}>
+                  <FiredList vm={vm} />
                 </Show>
               </div>
             </Show>
@@ -481,7 +723,21 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
           sendTo={{
             choices: SEND_TO_CHOICES,
             initial: vm.sendTo() ?? 'auto',
+            // WHOME-AREQ4: a coding task's agent, repository and branch.
+            ...(vm.launch?.catalog() ? { codingTask: vm.launch.catalog()!.source } : {}),
+            ...(vm.codingTask() ? { initialCodingTask: vm.codingTask()! } : {}),
           }}
+          // POP-29: Account (from the coding task's agent), Fleet and Scheduling
+          // apply to a coding task; Schedule only records the choice, the next
+          // message is what is scheduled.
+          {...(vm.launch?.fleet() ? { fleet: vm.launch.fleet()! } : {})}
+          {...(vm.schedulingVM
+            ? {
+                schedulingVM: vm.schedulingVM,
+                onSchedule: (options: Parameters<typeof vm.applySettings>[0]) =>
+                  vm.applySettings(options),
+              }
+            : {})}
         />
       </Show>
     </div>

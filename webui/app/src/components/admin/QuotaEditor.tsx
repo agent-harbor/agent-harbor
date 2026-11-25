@@ -13,8 +13,9 @@
 
 import { createSignal, Show, onMount } from 'solid-js';
 import type { Quotas, QuotasRequest } from '~/services/admin/types';
-import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { AdminApiError } from '~/services/admin/api';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { useAdminApi } from '~/services/admin/context';
 
 export interface QuotaEditorProps {
   /** Tenant ID */
@@ -71,6 +72,7 @@ function parseStorageValue(value: string): number | null {
 }
 
 export function QuotaEditor(props: QuotaEditorProps) {
+  const api = useAdminApi();
   const [quotas, setQuotas] = createSignal<Quotas | null>(props.initialData ?? null);
   const [loading, setLoading] = createSignal(!props.initialData);
   const [saving, setSaving] = createSignal(false);
@@ -97,7 +99,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
     setError(null);
 
     try {
-      const data = await adminApiClient.getQuotas(props.tenantId);
+      const data = await api.getQuotas(props.tenantId);
       setQuotas(data);
       initializeForm(data);
     } catch (err) {
@@ -224,7 +226,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
         request.max_executors = parseInt(maxExecutors(), 10);
       }
 
-      const updated = await adminApiClient.updateQuotas(props.tenantId, request);
+      const updated = await api.updateQuotas(props.tenantId, request);
       setQuotas(updated);
       setSuccess(true);
       props.onUpdate?.(updated);

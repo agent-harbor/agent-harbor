@@ -71,6 +71,7 @@ const mockDraftValue = {
   drafts: () => [] as never[],
   availableExtras: () => [],
   fleetServers: () => [],
+  fleetServersError: () => undefined,
   fleetLaunches: () => [],
   recordFleetLaunches: () => {},
   setInitialDrafts: () => {},

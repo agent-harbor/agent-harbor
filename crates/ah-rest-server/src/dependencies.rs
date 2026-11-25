@@ -231,7 +231,7 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 40] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 41] = [
     "agents",
     "runtimes",
     "operations",
@@ -253,6 +253,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 40] = [
     "account_limit_sync_devices",
     "account_limit_device_rosters",
     "account_limit_device_status",
+    "account_limit_latest_bindings",
     "account_standings",
     "cache_gap_samples",
     "direct_sessions",
@@ -690,6 +691,19 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no recorder is reachable for session {session_id}")
     }
 
+    /// Deliver a person's answer to the question `session_id`'s recorder has
+    /// parked (a native TUI's question, AQA-AREQ1): the recorder's question
+    /// pipe recognizes the question on screen, drives `answer` (an option's
+    /// label, or the text) into it, marks the session attended and resumes it
+    /// as `Human`. A successful return means the recorder received the frame,
+    /// not that the agent took the answer.
+    ///
+    /// The default errors: a controller with no recorder must not report a
+    /// delivery it did not make.
+    async fn deliver_question_answer(&self, session_id: &str, _answer: &str) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder is available to take an answer for session {session_id}")
+    }
+
     /// Snapshot whether a dedicated structured-prompt consumer is registered.
     /// [`Self::send_prompt`] revalidates this at the write boundary.
     async fn structured_prompt_ready(&self, _session_id: &str) -> bool {
@@ -967,6 +981,10 @@ impl TaskController for TaskExecutor {
         answer: &str,
     ) -> anyhow::Result<()> {
         TaskExecutor::deliver_manager_question_answer(self, session_id, answer).await
+    }
+
+    async fn deliver_question_answer(&self, session_id: &str, answer: &str) -> anyhow::Result<()> {
+        TaskExecutor::deliver_question_answer(self, session_id, answer).await
     }
 
     async fn structured_prompt_ready(&self, session_id: &str) -> bool {
@@ -4948,7 +4966,15 @@ impl DefaultServerDependencies {
             } else {
                 format!("sqlite:{}", config.database_path)
             };
-            Arc::new(Database::open(&db_url, &Default::default()).await?)
+            // HHP-M1: opening the database, its migrations included, is timed
+            // as the `migration` job (logged when over 1 s).
+            Arc::new(
+                ah_hub_metrics::time_job(
+                    ah_hub_metrics::Job::Migration,
+                    Database::open(&db_url, &Default::default()),
+                )
+                .await?,
+            )
         };
         if real_hosted {
             let names = config
@@ -6194,6 +6220,9 @@ impl DefaultServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
+            capability_registry: std::sync::Arc::new(
+                ah_rest_api_contract::CapabilityRegistry::default(),
+            ),
         };
 
         // Best-effort: pick up adapter manifests from

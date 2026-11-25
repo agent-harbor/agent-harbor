@@ -18,7 +18,7 @@ import { createEffect, onCleanup } from 'solid-js';
 
 import { usePlatform } from '~/contexts/PlatformContext';
 import { apiClient } from '~/lib/api.js';
-import { createRepositoryCatalog } from '~/state/repository-catalog';
+import { createRepositoryCatalog } from '@agent-harbor/webui-shared/state/repository-catalog';
 
 import { dashboardLogger as logger } from './logger';
 import { subscribeToSession } from '~/lib/sse-manager.js';
@@ -94,7 +94,7 @@ function draftParams(tenantId: string | undefined, projectId: string | undefined
   return params;
 }
 
-/** `routes/(app)/index.tsx`: client reads, the plugin inbox, no team switcher. */
+/** `routes/(app)/dashboard.tsx`: client reads, the plugin inbox, no team switcher. */
 export function createDefaultDashboardServices(): DashboardServices {
   const { capabilities, user } = usePlatform();
   const [searchParams] = useSearchParams();
@@ -177,7 +177,7 @@ export function createDefaultDashboardServices(): DashboardServices {
 }
 
 /**
- * `routes/(app)/index.csr.tsx`, which `scripts/build-csr.sh` promotes for the
+ * `routes/(app)/dashboard.csr.tsx`, which `scripts/build-csr.sh` promotes for the
  * Electron bundle: client reads scoped by the selected team, and a team switcher
  * over the platform's live memberships, with no "All teams" state.
  */
@@ -261,7 +261,7 @@ export function createCsrDashboardServices(): DashboardServices {
 }
 
 /**
- * `routes/(app)/index.ssr.tsx`: server functions whose results are pre-rendered
+ * `routes/(app)/dashboard.ssr.tsx`: server functions whose results are pre-rendered
  * (`deferStream: false` blocks the render until they are ready), the team in the
  * URL, and a switcher that includes "All teams". No agents, no catalog.
  */

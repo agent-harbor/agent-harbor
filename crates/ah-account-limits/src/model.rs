@@ -545,6 +545,9 @@ pub fn limit_provider_for(agent: AgentSoftware, shape: Option<CredentialShape>) 
         AgentSoftware::Amp
         | AgentSoftware::Muse
         | AgentSoftware::Zcode
+        // MiniMax Code's (Token Plan remains) is not wired until MiniMax Code
+        // accounts are held (MiniMax Code campaign M18).
+        | AgentSoftware::MinimaxCode
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot

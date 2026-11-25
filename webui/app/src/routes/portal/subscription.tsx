@@ -7,8 +7,9 @@
  * Gates on the `billing` platform capability (UpgradeCTA in local/non-platform
  * mode) and, in commercial mode, renders the real `SubscriptionPage` from the
  * platform submodule via the `@agent-harbor/platform-contract/subscription` seam.
- * The shell injects the `apiClient`, the org id resolved from the platform
- * context, and a Stripe loader built from the capabilities' publishable key; all
+ * (pages/portal/SubscriptionPageView). The shell supplies the subscription
+ * calls (`usePortalPlatformServices`), the org id resolved from the platform
+ * context, and the capabilities' publishable key for the Stripe loader; all
  * subscription logic (load, plan-change routing, proration, Stripe-Elements
  * add-card flow) lives in the commercial component + its viewmodel.
  *
@@ -18,53 +19,23 @@
  * the Stripe SDK directly.
  */
 
-import { Show, createMemo } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { SubscriptionPage } from '@agent-harbor/platform-contract/subscription';
-import { apiClient } from '~/lib/api';
-import { makeStripeLoader } from '~/lib/stripe';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
+
 import { usePlatform } from '~/contexts/PlatformContext';
-
-function SubscriptionContent() {
-  const { user, capabilities } = usePlatform();
-  const orgId = () => user()?.orgId ?? '';
-  // Build the Stripe loader once from the publishable key the access point
-  // surfaces in the capabilities payload. Undefined when Stripe is unconfigured.
-  const stripeLoader = createMemo(() =>
-    makeStripeLoader(capabilities().stripePublishableKey ?? undefined),
-  );
-  // Only forward `stripeLoader` when one is available — the prop is optional and
-  // the app compiles with `exactOptionalPropertyTypes`, so an explicit
-  // `undefined` is not assignable. Absent → the page hides the add-card button
-  // and uses the Stripe Customer Portal instead.
-  const loaderProp = createMemo(() => {
-    const loader = stripeLoader();
-    return loader ? { stripeLoader: loader } : {};
-  });
-
-  return (
-    <Show
-      when={orgId()}
-      fallback={
-        <div class="mx-auto max-w-5xl px-4 py-8">
-          <h1 class="text-xl font-semibold text-heading">Subscription Management</h1>
-          <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
-        </div>
-      }
-    >
-      <SubscriptionPage api={apiClient} orgId={orgId()} {...loaderProp()} />
-    </Show>
-  );
-}
+import { SubscriptionPageView } from '~/pages/portal/SubscriptionPageView';
+import { createSubscriptionPageVM } from '~/pages/portal/subscription-page-vm';
+import { usePortalPlatformServices } from '~/pages/portal/platform-services-context';
 
 export default function SubscriptionRoute() {
+  const { user, capabilities } = usePlatform();
+  const vm = createSubscriptionPageVM(usePortalPlatformServices(), {
+    orgId: () => user()?.orgId ?? '',
+    stripePublishableKey: () => capabilities().stripePublishableKey ?? undefined,
+  });
   return (
     <>
       <Title>Subscription Management - Agent Harbor</Title>
-      <PlatformOnly feature="billing" featureLabel="Subscription Management">
-        <SubscriptionContent />
-      </PlatformOnly>
+      <SubscriptionPageView vm={vm} />
     </>
   );
 }

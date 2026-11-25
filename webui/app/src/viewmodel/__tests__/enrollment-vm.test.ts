@@ -10,7 +10,10 @@
 
 import { describe, expect, it } from 'vitest';
 import type { LoginEnrollmentStatusResponse } from '@agent-harbor/rest-client';
-import { shouldPollEnrollment, toEnrollmentRenderModel } from '../enrollment-vm';
+import {
+  shouldPollEnrollment,
+  toEnrollmentRenderModel,
+} from '@agent-harbor/webui-shared/viewmodel/enrollment-vm';
 
 const ID = '018f2b6c-3d4e-7a10-9b2c-0123456789ab';
 
