@@ -16,6 +16,8 @@ regression of more than the threshold (25 %).
   is scheduler jitter.
 - Requests that failed are a regression of their own: a path whose error
   rate rises above `--max-error-rate` fails.
+- So are requests still open when the run's drain ended (the report's
+  `incomplete`): a gated path with any fails.
 
 The baseline is `<baseline-dir>/<host>.json`, one per CI host since hosts
 differ. With no baseline the run is stored as one and the gate passes;
@@ -55,6 +57,7 @@ class PathSummary:
     p99_ms: float
     samples: int
     errors: int
+    incomplete: int = 0
 
     @property
     def error_rate(self) -> float:
@@ -76,6 +79,7 @@ def summarize(reports: list[dict]) -> dict[str, PathSummary]:
             p99_ms=statistics.median(float(row["p99_ms"]) for row in present),
             samples=min(int(row["count"]) if row else 0 for row in rows),
             errors=sum(int(row.get("errors", 0)) for row in present),
+            incomplete=sum(int(row.get("incomplete", 0)) for row in present),
         )
     return out
 
@@ -86,7 +90,8 @@ class Verdict:
     baseline_ms: float | None
     current_ms: float
     ratio: float | None
-    status: str  # "ok", "REGRESSED", "ERRORS", "new", "thin"
+    status: str  # "ok", "REGRESSED", "ERRORS", "INCOMPLETE", "new", "thin"
+    incomplete: int = 0
 
 
 def compare(
@@ -106,35 +111,45 @@ def compare(
             status = "ERRORS"
         elif path.samples < min_samples:
             status = "thin"
+        elif path.incomplete > 0:
+            status = "INCOMPLETE"
         elif base_ms is None:
             status = "new"
         elif path.p99_ms > base_ms * threshold and path.p99_ms - base_ms > floor_ms:
             status = "REGRESSED"
         else:
             status = "ok"
-        verdicts.append(Verdict(name, base_ms, path.p99_ms, ratio, status))
+        verdicts.append(Verdict(name, base_ms, path.p99_ms, ratio, status, path.incomplete))
     return verdicts
 
 
+FAILING = ("REGRESSED", "ERRORS", "INCOMPLETE")
+
+
 def failed(verdicts: list[Verdict]) -> bool:
-    return any(v.status in ("REGRESSED", "ERRORS") for v in verdicts)
+    return any(v.status in FAILING for v in verdicts)
 
 
 def table(verdicts: list[Verdict]) -> str:
-    lines = [f"{'path':<28} {'baseline p99':>13} {'p99':>10} {'ratio':>7}  status"]
+    lines = [f"{'path':<28} {'baseline p99':>13} {'p99':>10} {'ratio':>7} {'incomplete':>10}  status"]
     for v in verdicts:
         base = f"{v.baseline_ms:.2f} ms" if v.baseline_ms is not None else "-"
         ratio = f"{v.ratio:.2f}" if v.ratio is not None else "-"
-        lines.append(f"{v.name:<28} {base:>13} {v.current_ms:>7.2f} ms {ratio:>7}  {v.status}")
+        lines.append(f"{v.name:<28} {base:>13} {v.current_ms:>7.2f} ms {ratio:>7} {v.incomplete:>10}  {v.status}")
     return "\n".join(lines)
 
 
 def markdown(verdicts: list[Verdict], heading: str) -> str:
-    lines = [f"### {heading}", "", "| path | baseline p99 | p99 | ratio | status |", "|---|---:|---:|---:|---|"]
+    lines = [
+        f"### {heading}",
+        "",
+        "| path | baseline p99 | p99 | ratio | incomplete | status |",
+        "|---|---:|---:|---:|---:|---|",
+    ]
     for v in verdicts:
         base = f"{v.baseline_ms:.2f} ms" if v.baseline_ms is not None else "-"
         ratio = f"{v.ratio:.2f}" if v.ratio is not None else "-"
-        lines.append(f"| {v.name} | {base} | {v.current_ms:.2f} ms | {ratio} | {v.status} |")
+        lines.append(f"| {v.name} | {base} | {v.current_ms:.2f} ms | {ratio} | {v.incomplete} | {v.status} |")
     return "\n".join(lines) + "\n"
 
 
@@ -206,7 +221,7 @@ def gate(args, verdicts, baseline, baseline_path, current, reports) -> str:
     """Stores the baseline when due; returns "ok", "stored" or why it failed."""
     if baseline is None or args.update:
         if failed(verdicts) and baseline is None:
-            return "requests failed, so the run was not stored as the baseline"
+            return "requests failed or were left incomplete, so the run was not stored as the baseline"
         args.baseline_dir.mkdir(parents=True, exist_ok=True)
         tmp = baseline_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(baseline_document(current, reports, args.commit), indent=2) + "\n")
@@ -214,10 +229,11 @@ def gate(args, verdicts, baseline, baseline_path, current, reports) -> str:
         print(f"stored as the baseline of {args.host}: {baseline_path}")
         return "stored"
     if failed(verdicts):
-        bad = ", ".join(f"{v.name} ({v.status})" for v in verdicts if v.status in ("REGRESSED", "ERRORS"))
+        bad = ", ".join(f"{v.name} ({v.status})" for v in verdicts if v.status in FAILING)
         return (
             f"hub hot paths regressed: p99 over {args.threshold:.2f}x the baseline "
-            f"(and {args.floor_ms} ms), or errors above {args.max_error_rate:.1%}: {bad}"
+            f"(and {args.floor_ms} ms), errors above {args.max_error_rate:.1%}, "
+            f"or requests left incomplete: {bad}"
         )
     return "ok"
 

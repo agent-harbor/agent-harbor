@@ -16,11 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_gate  # noqa: E402
 
 
-def report(**paths: tuple[float, int] | tuple[float, int, int]) -> dict:
+def report(**paths: tuple[float, ...]) -> dict:
+    """Paths as (p99_ms, count[, errors[, incomplete]])."""
     rows = []
     for name, values in paths.items():
         p99, count, *rest = values
-        rows.append({"name": name, "p99_ms": p99, "count": count, "errors": rest[0] if rest else 0})
+        errors, incomplete = (list(rest) + [0, 0])[:2]
+        rows.append({"name": name, "p99_ms": p99, "count": count, "errors": errors, "incomplete": incomplete})
     return {"workload": {"scale": 0.05}, "paths": rows}
 
 
@@ -57,6 +59,14 @@ class CompareTests(unittest.TestCase):
 
     def test_errors_fail(self) -> None:
         self.assertEqual(self.verdict(report(inbox=(1.0, 500, 50)), {"inbox": {"p99_ms": 1.0}}), "ERRORS")
+
+    def test_incomplete_requests_on_a_gated_path_fail(self) -> None:
+        self.assertEqual(self.verdict(report(inbox=(1.0, 500, 0, 1)), {"inbox": {"p99_ms": 1.0}}), "INCOMPLETE")
+        self.assertEqual(self.verdict(report(fanout=(1.0, 500, 0, 2)), {}), "INCOMPLETE", "a new path too")
+
+    def test_incomplete_requests_are_summed_over_repeats(self) -> None:
+        summary = ci_gate.summarize([report(inbox=(1.0, 500, 0, 1)), report(inbox=(1.0, 500, 0, 2))])
+        self.assertEqual(summary["inbox"].incomplete, 3)
 
     def test_a_new_path_passes(self) -> None:
         self.assertEqual(self.verdict(report(fanout=(3.0, 500)), {}), "new")
@@ -106,6 +116,7 @@ class MainTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             self.assertEqual(self.run_gate(d, report(inbox=(1.0, 500, 100))), 1)
+            self.assertEqual(self.run_gate(d, report(inbox=(1.0, 500, 0, 1))), 1)
             self.assertFalse((d / "baselines" / "ci-1.json").exists())
 
 
@@ -133,7 +144,7 @@ class ReportOnlyTests(unittest.TestCase):
             self.gate(d, report(inbox=(30.0, 500)), "--summary", str(summary))
             text = summary.read_text()
             self.assertIn("report mode", text)
-            self.assertIn("| inbox | 10.00 ms | 30.00 ms | 3.00 | REGRESSED |", text)
+            self.assertIn("| inbox | 10.00 ms | 30.00 ms | 3.00 | 0 | REGRESSED |", text)
 
 
 if __name__ == "__main__":
