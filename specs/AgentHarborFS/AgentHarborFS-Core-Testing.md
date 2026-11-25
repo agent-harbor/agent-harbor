@@ -16,7 +16,7 @@
 **T5. Snapshot paths:** With ramdisk native snapshots, snapshot latency ≤ 300 ms for ≤5k active upper files; with copy-active fallback ≤ 2 s.
 **T6. Windows reparse (experimental):** When enabled, open returns NTFS handle; throughput near native; verify path-level ops still enforced via control plane and document forbidden sequences.
 **T7. Interpose RO first, then writer:** Open RO via interpose, then open RW via interpose and write. The RO reader must observe new data (reads/mmap) without reopening.
-**T8. Large file no-reflink:** Interpose open on big file where no reflink exists → `FORWARDING_UNAVAILABLE`; same app can still open via mount and read; later writer creates upper; subsequent interpose opens (on same path) now succeed (size no longer matters).
+**T8. Large file no-reflink:** Interpose open on big file where no reflink exists → `FORWARDING_UNAVAILABLE`; the open fails with an error naming the limit; nothing is read from the host; after a writer creates the upper entry, interpose opens succeed.
 
 > **Implementing T4 and T8 (Windows).** Both live in
 > `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs` as
@@ -44,6 +44,15 @@
 > `AGENTHARBORFS_DISABLE_REFLINK=1` and
 > `AGENTHARBORFS_INTERPOSE_MAX_COPY_BYTES=<bytes>`. Both announce themselves,
 > so a run altered by the environment says so.
+>
+> Implementation status: until
+> [WA3d](../../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org),
+> the Windows interpose launcher still mounts a WinFsp volume as the
+> `Local-Sandboxing-on-Windows.md` § 5.8 device-map target and the T8
+> fallback, and the Windows T8 test above pins that fallback. WA3d removes
+> the mount and, on Windows, the decline itself (an open that may write is
+> copied up in the daemon with no size limit), so the Windows T8 case
+> becomes `e2e_windows_interpose_opens_a_large_lower_file_without_winfsp`.
 
 ### Step-by-step test plans (normative)
 

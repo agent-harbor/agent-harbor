@@ -1327,6 +1327,25 @@ fn manager_feed_cli_args_in(
     Ok(args)
 }
 
+/// The variables a Manager baseline's launch configuration adds to its
+/// agent's environment (`specs/Manager-Agent.md` § "The seed script", "One
+/// launch configuration"), empty for every other launch. Placed before the
+/// variables the launch sets itself, so those win. Validated with the
+/// setting, which only the Manager's own launches may carry
+/// ([`manager_feed_cli_args`] refuses it on any other).
+fn manager_feed_launch_env(session: &Session) -> anyhow::Result<Vec<(String, String)>> {
+    let Some(launch) = ah_domain_types::manager_feed_launch::ManagerFeedLaunch::from_settings(
+        &session.agent.settings,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(launch
+        .launch_env()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect())
+}
+
 /// The words that resume Claude Code conversation `conversation`, as an
 /// `ah claude` launcher hands them to the agent after `--`: the passthrough
 /// rendering of the resume recipe of Claude Code's native CLI entry in
@@ -6737,6 +6756,13 @@ impl TaskExecutor {
             extra_cli_args.push(mcp_config.to_string_lossy().into_owned());
         }
         let mut env_vars = self.agent_env_overrides.clone();
+        // A Manager launched from the command line: the variables of its
+        // launch configuration (`manager_feed_launch_env`), before every
+        // variable this launch sets itself, which therefore wins.
+        env_vars.extend(
+            manager_feed_launch_env(&internal_session.session)
+                .with_context(|| format!("refusing to launch session {session_id}"))?,
+        );
         // Department SaaS Connectors M7d: the task's credentialed connectors,
         // handed to the launcher, which starts the session's egress broker for
         // them and gives their servers (in the `--mcp-config` above) its proxy

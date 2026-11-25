@@ -1656,6 +1656,19 @@ refuses it unless the session's execution contract was admitted for the caller
 (`POST /api/v1/sessions`). A sub-session never inherits the setting: the SDK
 removes it from an agent it copies.
 
+**A baseline launched from the command line** (`FM-AREQ4`, `FM-AREQ33`, approved
+by the operator 2026-11-24) names a launch configuration in its `managerFeed`
+setting, `launchConfig`, and every start, feed and fork of it carries the same one.
+It holds `workdir` (the launch's own directory, used instead of the fixed one; it may
+be inside a git repository, § The seed script), `env` (variables added to the
+agent's environment ahead of those the launch sets itself, which win),
+`appendSystemPromptFile` (passed as Claude Code's `--append-system-prompt-file`
+after its own arguments) and `pinnedExecutor` (the executor every process runs on,
+without executor selection: a resume or a fork finds the baseline's transcript only
+on the host and in the directory that wrote it). Each part is optional. A malformed
+one fails the launch, naming the part
+(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`).
+
 Every launch of one baseline uses the same fixed directory, `in_place`, the
 same account and the same MCP servers (`FM-AREQ38`): the executor adds
 `--strict-mcp-config` after the setting's arguments (`manager_feed_cli_args`),
@@ -1778,7 +1791,9 @@ description?, timeout?}`. The calls of one step run in parallel and their result
   ◐ Version 1: the proxy refuses a script that lists watches (the launch fails
   before the agent starts, so no list is dropped silently). The launcher keeps
   `watches` empty, and arms them through the operator's fork's first message, which
-  names each watch's command for the model to start with its stream-watching tool.
+  names each watch's command for the model to start with its stream-watching tool,
+  and says to re-arm each one at its expiry notice (Claude Code's `Monitor` ends a
+  stream after 30 minutes).
   ☐ Next: the operator fork's proxy plays the list as that fork's first turn, folded
   as the bootstrap folds its call.
 - **Tool-use ids** are not in the script. The proxy derives them from position
@@ -1847,7 +1862,18 @@ and a `[manager_agent.seed]` table:
 system-prompt-path = ".ah/manager/system-prompt.md"   # optional
 watches = [ { name = "fleet-events", command = "ah agent monitor" } ]  # description optional
 inherit-env = []   # beyond PATH and SSH_AUTH_SOCK, which are always inherited
+operator-env = ["TMUX", "TMUX_PANE"]   # the operator's fork only
 ```
+
+`operator-env` names variables that only the **operator's** fork inherits, such as a
+terminal multiplexer's. The launcher adds them to its own fork and never to the
+launch configuration, which S and the event forks share, so a fork that runs
+unwatched never has them (bridge-behaviour, 2026-11-25: panes for root or
+credential steps belong to the watched conversation only). Every process also
+learns its part from `AH_MANAGER_FORK_ROLE`: `baseline` for S, `event` for a fork
+the host starts, `operator` for the fork the terminal is attached to. Environment
+variables are not part of the agent's prompt, so none of this changes the cached
+prefix.
 
 Only the variables named are inherited from the launching environment (`PATH`,
 `SSH_AUTH_SOCK` and `inherit-env`), so a credential in the operator's shell reaches

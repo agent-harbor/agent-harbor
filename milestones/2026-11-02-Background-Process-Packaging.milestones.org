@@ -2028,7 +2028,7 @@
           needs its own stance row in specs/Packaging.md, awaiting the
           operator, and verify_hot_upgrade_component_stance_is_complete fails
           on it until then.
-    - [ ] Size follow-ups (approved with the milestone):
+    - [X] Size follow-ups (approved with the milestone):
           - the Electron tree's copy of the CLI in the nFPM package
             (resources/cli/{ah,llm-api-proxy,ah-fs-snapshots-daemon}) becomes a
             relative symlink to the payload's bin/; the AppImage, DMG and MSI
@@ -2039,10 +2039,17 @@
             shipped UI languages.
           The reflink copy and electronLanguages (en-US only) are done
           (8ccf510c582). The symlinked CLI copies and the stripped ah are
-          open: the Electron tree's content digest that build-linux checks
-          against the electron-linux-x64-app manifest (BPP-M2m) counts those
-          files, so the symlinks need verify-unified to resolve them against
-          the payload first.
+          done (bpp-m2p-size): scripts/stage-nfpm-electron-tree.sh links every
+          one of the package's own bin/ payloads the app carries (ah,
+          ah-fs-snapshots-daemon, llm-api-proxy, and oq and ah-mcp-connector,
+          which the app has carried since the approval) to
+          ../../../../../bin/<name> in a copy of the tree;
+          electron-linux-app-artifact.py verify-unified reads a link that
+          leaves the app as the package file it resolves to, so the content
+          digest keeps its meaning; nix/packages.nix strips ah-portable and
+          ah-portable-release (no debug artifact: the spec asks for none, and
+          ah-musl-release rebuilds the unstripped binary); release.yml runs
+          check_nfpm_packages.py --stripped-ah.
     - [ ] Specs as approved; docs (Migration-Guide-Lightweight-Packages.md,
           Installing-And-Upgrading.md, Ask-Expert-Command.md,
           Release-Checklist.md, install/README.md); the collect-size and
@@ -2151,8 +2158,21 @@
         ran from the activated payload with the namespace sandbox, and Ubuntu's
         apparmor_parser accepted the profile. The containers run with
         seccomp=unconfined: under Docker's default profile neither Chromium
-        sandbox can start. The Incus VM case with
-        apparmor_restrict_unprivileged_userns=1 and the release run are open
+        sandbox can start. The Incus VM case passes (2026-11-25):
+        tests/nfpm_apparmor_userns_incus_test.py (just
+        test-nfpm-apparmor-userns-incus <dir>, opt-in) boots Ubuntu 24.04
+        (kernel 6.8.0-149) in an Incus VM with
+        kernel.apparmor_restrict_unprivileged_userns=1, where an ordinary
+        unconfined user cannot create a user namespace; the bpp-m2p-size .deb
+        set built from v0.6.17's real payloads installs, the profile is loaded
+        as `agent-harbor (unconfined)`, chrome-sandbox is 0755, and the app
+        started by an ordinary user runs under the profile with three
+        processes (zygote, renderer) in their own user namespace. Negative
+        control: with the profile unloaded the same start exits 133
+        ("The SUID sandbox helper binary was found, but is not configured
+        correctly"). The VM is driven over SSH with a NoCloud seed, because
+        home-pc's incusd has no incus-agent. Open: ah browser reaching the
+        automation host in that VM, and the release run
     - test_name: installer --variant retirement
       file: tests/install-script-rerun-test, tests/install-script-native-routes-test
       description:
@@ -2179,9 +2199,24 @@
         bin/ah, and an unstripped ah; the activation test asserts a reflink-capable
         copy still yields an independent versions/<v>/; the Electron tree has
         only the configured locales.
-      status: pending (2026-11-23): tests/nfpm_activation_copy_test.py
-        (the reflink case failed first) and ElectronLocalesCheckTest pass;
-        the symlink and stripped-ah checks are open with their deliverable
+      status: passing (2026-11-25): tests/nfpm_activation_copy_test.py
+        (the reflink case failed first) and ElectronLocalesCheckTest pass.
+        The links and the stripped ah, test first: on the unchanged scripts
+        ElectronCliLinksCheckTest and StrippedAhCheckTest
+        (tests/check_nfpm_packages_test.py) had 4 failures and 8 errors,
+        LinkedCliPackageTest (tests/electron_linux_app_artifact_test.py,
+        verify-unified following the links) 5 failures and 1 error, and
+        tests/stage_nfpm_electron_tree_test.py 8 failures without its script;
+        all pass now (check 39, artifact 21, staging 6). On packages built
+        from v0.6.17's real payloads and linux-unpacked tree (locales pruned
+        to en-US in both): the .deb 345,730,264 bytes and 1,083,793,408
+        installed before, 242,524,016 bytes and 753,646,736 installed after
+        (ah 251,397,704 to 225,478,888 bytes; 304 MB of CLI copies become
+        three links). The real nix build of ah-portable from this tree gives a
+        stripped ah of 267,163,808 bytes from ah-musl's 297,889,144;
+        check_nfpm_packages.py --stripped-ah
+        --electron-libraries accepts the four real formats (and refuses
+        v0.6.17's ah, which reports channel dev, issues/2026-11-13-...).
     - test_name: release.yml dry run on agents (BPP-M2p)
       description: no electron-builder .deb/.rpm and no agent-harbor-cli in any
         artifact; the name guard passes; check_nfpm_packages passes on the twelve

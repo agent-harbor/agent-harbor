@@ -1149,6 +1149,17 @@ Not done (open; the report lists them as deviations):
 
 Deliverable boxes stay unchecked: none is fully satisfied by the above.
 
+Coordination note (2026-11-18, AQ7): GA7 has had no owner since 2026-11-04.
+The D6 work (approved 2026-11-12) is carried by AQ7 of
+[[file:2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org][Agent-Driven-Acquisition-Gaps]]
+(entry "AQ7: macOS desktop control from tmux (DMI-AREQ1)"): the macOS launchd
+start of the daemon in =ensure_daemon_running=, the hand-over of a CLI-child
+daemon to a launchd-started successor before a desktop request, the removal of
+=daemon-not-eligible=, and the NEEDS-LIVE checks below. Status, tests and the
+live runbook are recorded there, not here. With D6 the deliverables above that
+name =daemon-not-eligible= no longer apply as written (no such code or state
+exists); the other GA7 gaps listed above stay open.
+
 *** Verification
 
 Hermetic checklist (no Mac, no grant, no display). Run on Linux 2026-11-03:

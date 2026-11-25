@@ -221,6 +221,52 @@ pub fn unconfigured_launcher() -> Arc<dyn VmSessionLauncher> {
     Arc::new(UnconfiguredVmSessionLauncher)
 }
 
+/// A launcher still being set up in the background
+/// ([`crate::deferred_capability`]): an image started by an in-place
+/// hand-over answers before its VM launchers are probed (`tart --version` can
+/// take its full 15 s). Each call waits for the launcher (the VM capability
+/// only), then delegates; when the setup ended without one, the call answers
+/// as the unconfigured launcher does.
+pub struct DeferredVmSessionLauncher {
+    launcher: crate::deferred_capability::Deferred<Arc<dyn VmSessionLauncher>>,
+}
+
+impl DeferredVmSessionLauncher {
+    /// Wrap the launcher `launcher` will hold, as a shared launcher.
+    pub fn shared(
+        launcher: crate::deferred_capability::Deferred<Arc<dyn VmSessionLauncher>>,
+    ) -> Arc<dyn VmSessionLauncher> {
+        Arc::new(Self { launcher })
+    }
+
+    async fn resolved(&self) -> Arc<dyn VmSessionLauncher> {
+        self.launcher.get().await.unwrap_or_else(unconfigured_launcher)
+    }
+}
+
+#[async_trait]
+impl VmSessionLauncher for DeferredVmSessionLauncher {
+    async fn launch(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        self.resolved().await.launch(spec).await
+    }
+
+    async fn reserve_instance_lease(&self, spec: &VmLaunchSpec) -> Result<Option<String>, String> {
+        self.resolved().await.reserve_instance_lease(spec).await
+    }
+
+    async fn on_enrolled(
+        &self,
+        spec: &VmLaunchSpec,
+        executor_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.resolved().await.on_enrolled(spec, executor_id).await
+    }
+
+    async fn teardown(&self, spec: &VmLaunchSpec) -> Result<(), String> {
+        self.resolved().await.teardown(spec).await
+    }
+}
+
 // =============================================================================
 // Test stub
 // =============================================================================
