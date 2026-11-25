@@ -392,8 +392,8 @@ Top workflows:
   opens, Shift+Enter on the toggle maximizes; the filter box's keys as
   RSB-72.
 - **LSB-48** Motion: chevron and count state ≤ 150 ms; maximize ≤ 150 ms;
-  the running pie's 2.8 s cycle; all stop under `prefers-reduced-motion:
-reduce`. No motion when the order recomputes (at most once a minute) —
+  the running pie's 2.8 s cycle; all stop with
+  motion off (Design-System.md § Motion). No motion when the order recomputes (at most once a minute) —
   rows jump without animation or cross-fade ≤ 150 ms, and never under the
   pointer.
 

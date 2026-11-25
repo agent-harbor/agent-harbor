@@ -253,8 +253,8 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   (POP-54). Opening and closing animate the row's height only (0 to its
   content, `grid-template-rows` 0fr → 1fr) at the motion tokens
   (`--motion-duration-base`, 180 ms, `--motion-ease-standard`, ease-out); the
-  header never moves. With motion off (the motion setting, or
-  `prefers-reduced-motion`) the row opens and closes at once.
+  header never moves. With motion off (`ui.motion` Off, or System on an OS
+  that asks for reduced motion) the row opens and closes at once.
 - **FB-28** The open form is as tall as its content up to the top of the
   column's bottom dock (the composer and the request cards, which it never
   covers): at full height the grown strip's bottom edge lies on the dock's
@@ -348,7 +348,7 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   does not scroll; arrow keys do not reach the page's own shortcuts.
 - **FB-52** Motion: the open row grows and shrinks in height (FB-27) at the
   motion tokens (180 ms ease-out); the lightbox fades ≤ 150 ms; with motion
-  off (the motion setting, or `prefers-reduced-motion`) both appear without
+  off (`ui.motion` Off, or System on an OS that asks for reduced motion) both appear without
   animation. No pulse on rows (no infinite or attention animation,
   [PLB-AREQ9](../../WebUI-Task-Page-Load-Budget.md#plb-areq9-no-infinite-animation-runs-on-an-idle-page)).
 - **FB-53** Disabled states (‹ at page 1, Submit without a choice) are
