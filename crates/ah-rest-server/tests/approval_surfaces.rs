@@ -72,9 +72,8 @@ use ah_rest_server::handlers::approvals::{
     create_approval_request, decide_approval_request, get_approval_request,
     withdraw_approval_request,
 };
-use ah_rest_server::handlers::session_capabilities::{
-    create_capability_grants, put_capability_policy,
-};
+use ah_rest_server::handlers::capability_policy::put_capability_policy;
+use ah_rest_server::handlers::session_capabilities::create_capability_grants;
 use ah_rest_server::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use ah_rest_server::models::SessionStore;
 use ah_rest_server::payment_methods::{PaymentMethods, VaultPaymentMethods};
@@ -820,8 +819,9 @@ impl Harness {
             None,
             State(self.state.clone()),
             Path(scope.to_string()),
+            axum::extract::Query(Default::default()),
             self.headers(&Caller::Person("operator")),
-            Json(body),
+            Json(ah_rest_api_contract::CapabilityPolicyUpdate::from(body)),
         )
         .await
         .expect("set the policy");

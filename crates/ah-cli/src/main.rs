@@ -272,8 +272,9 @@ fn main() -> Result<()> {
         ah_proc_contain::server_secrets::take_at_server_start();
     }
     let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
+        // Named workers (`ah-worker-N`) and blocking threads (`ah-blocking-N`),
+        // and a bounded blocking pool (HHP-M1, audit X4).
+        let runtime = ah_hub_metrics::runtime::multi_thread_builder(None)
             .build()
             .map_err(|error| anyhow::anyhow!("build the ah tokio runtime: {error}"))?;
         let result = runtime.block_on(async_main());
@@ -624,6 +625,7 @@ async fn run() -> Result<()> {
         | Some(Commands::GrokAgent(_))
         | Some(Commands::MuseAgent(_))
         | Some(Commands::ZcodeAgent(_))
+        | Some(Commands::MinimaxCodeAgent(_))
         | Some(Commands::AmpAgent(_))
         | Some(Commands::Cursor(_))
         | Some(Commands::CursorAgent(_))
@@ -683,6 +685,9 @@ async fn run() -> Result<()> {
         ah_server::primary_state_guard::check_daemon_under_test(Some(&log_file), pid_file)
             .map_err(anyhow::Error::msg)?;
     }
+    // A server's request, job and stall timing lines go to stderr as well as
+    // its log file, so a service manager's journal carries them (HHP-M1).
+    ah_logging::hub_perf::copy_perf_lines_to_stderr(is_access_point);
     let _logging_guard =
         logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
 
@@ -1376,6 +1381,7 @@ async fn run() -> Result<()> {
         Some(Commands::System { subcommand }) => subcommand.run().await,
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,
         Some(Commands::Grants(args)) => args.run(&config_result.config).await,
+        Some(Commands::Capabilities(args)) => args.run(&config_result.config).await,
         Some(Commands::Profile(args)) => args.run(&config_result.config).await,
         Some(Commands::Vm(args)) => args.run(),
         Some(Commands::Voice(ref args)) => {
@@ -1544,6 +1550,7 @@ async fn run() -> Result<()> {
         Some(Commands::GrokAgent(args)) => args.run(cli.json).await,
         Some(Commands::MuseAgent(args)) => args.run(cli.json).await,
         Some(Commands::ZcodeAgent(args)) => args.run(cli.json).await,
+        Some(Commands::MinimaxCodeAgent(args)) => args.run(cli.json).await,
         Some(Commands::AmpAgent(args)) => args.run(cli.json).await,
         Some(Commands::Cursor(args)) => args.run(cli.json).await,
         Some(Commands::CursorAgent(args)) => args.run(cli.json).await,

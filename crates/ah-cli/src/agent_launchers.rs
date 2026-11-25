@@ -552,6 +552,10 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
         // variables and reads only ZCODE_HTTP_PROXY / ZCODE_AGENT_CA_CERT
         // (specs/3rd-Party-Agents/Zai-ZCode.md § Credential switching).
         AgentSoftware::Zcode => &["AH_ZCODE_BINARY", "ZCODE_HTTP_PROXY", "ZCODE_AGENT_CA_CERT"],
+        // MiniMax Code's data dir is rebuilt by its adapter inside the
+        // recorded child; only the Token Plan key its built-in provider reads
+        // and the binary override come from the caller's environment.
+        AgentSoftware::MinimaxCode => &["MCODE_PROVIDER_API_KEY", "AH_MCODE_BINARY"],
         _ => &[],
     };
 
@@ -4659,6 +4663,12 @@ define_agent_launcher!(MuseArgs, AgentSoftware::Muse, "Launch Muse Code agent");
 define_agent_launcher!(ZcodeArgs, AgentSoftware::Zcode, "Launch ZCode (Z.ai) agent");
 
 define_agent_launcher!(
+    MinimaxCodeArgs,
+    AgentSoftware::MinimaxCode,
+    "Launch MiniMax Code agent"
+);
+
+define_agent_launcher!(
     AntigravityGuiArgs,
     AgentSoftware::Antigravity,
     "Launch the Antigravity GUI on the branch workspace"
@@ -5312,6 +5322,7 @@ mod tests {
             "grok" => GrokArgs, AgentSoftware::Grok;
             "muse" => MuseArgs, AgentSoftware::Muse;
             "zcode" => ZcodeArgs, AgentSoftware::Zcode;
+            "minimax-code" => MinimaxCodeArgs, AgentSoftware::MinimaxCode;
             "antigravity" => AntigravityGuiArgs, AgentSoftware::Antigravity;
             "agy" => AntiGravityArgs, AgentSoftware::AntiGravity;
         };
@@ -5433,6 +5444,7 @@ mod tests {
             "grok" => GrokArgs, AgentSoftware::Grok;
             "muse" => MuseArgs, AgentSoftware::Muse;
             "zcode" => ZcodeArgs, AgentSoftware::Zcode;
+            "minimax-code" => MinimaxCodeArgs, AgentSoftware::MinimaxCode;
             "antigravity" => AntigravityGuiArgs, AgentSoftware::Antigravity;
             "agy" => AntiGravityArgs, AgentSoftware::AntiGravity;
             "session new" => crate::session_cmd::SessionNewArgs, AgentSoftware::Claude;
@@ -6286,6 +6298,7 @@ mod tests {
             .collect();
         assert!(launched.contains(&AgentSoftware::Muse));
         assert!(launched.contains(&AgentSoftware::Zcode));
+        assert!(launched.contains(&AgentSoftware::MinimaxCode));
         for agent in launched {
             assert!(
                 subcommands.iter().any(|name| name == agent.cli_arg()),
@@ -6343,6 +6356,29 @@ mod tests {
                 || value.starts_with("ZHIPU_")
                 || value.starts_with("OPENAI_")),
             "ZCode's recorded child must not be handed a secret or a provider key: {env_vars:?}"
+        );
+    }
+
+    /// MiniMax Code campaign M6: the recorded `ah minimax-code` child gets the
+    /// Token Plan key and the binary override, and no other provider's key.
+    #[test]
+    #[serial_test::serial(env)]
+    fn minimax_code_recording_forwards_key_and_binary_override_only() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _key = EnvGuard::set("MCODE_PROVIDER_API_KEY", "invented-minimax-key");
+        let _binary = EnvGuard::set("AH_MCODE_BINARY", "/opt/invented/mcode");
+        let _openai = EnvGuard::set("OPENAI_API_KEY", "invented-openai-key");
+        let _anthropic = EnvGuard::set("ANTHROPIC_API_KEY", "invented-anthropic-key");
+
+        let env_vars = recording_env_vars_for_agent(AgentSoftware::MinimaxCode);
+
+        assert!(env_vars.contains(&"MCODE_PROVIDER_API_KEY=invented-minimax-key".to_string()));
+        assert!(env_vars.contains(&"AH_MCODE_BINARY=/opt/invented/mcode".to_string()));
+        assert!(
+            !env_vars
+                .iter()
+                .any(|value| value.starts_with("OPENAI_") || value.starts_with("ANTHROPIC_")),
+            "MiniMax Code's recorded child must not be handed another provider's key: {env_vars:?}"
         );
     }
 

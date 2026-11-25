@@ -761,6 +761,18 @@ pub(crate) async fn decide(context: &CaptchaContext, params: &Value) -> CaptchaD
     use ah_rest_server::handlers::session_capabilities::CaptchaCover;
     let grant_id = match cover {
         CaptchaCover::Covered { grant_id } => grant_id,
+        // The workspace policy settled it: its record carries the use and
+        // the solve's audit (APR-AREQ9).
+        CaptchaCover::CoveredByPolicy { policy_id, .. } => policy_id,
+        CaptchaCover::Denied { reason } => {
+            return refuse(
+                context,
+                &site,
+                &attempt_id,
+                HandOffReason::NoCapability,
+                reason,
+            );
+        }
         CaptchaCover::NotGranted => {
             return refuse(
                 context,
@@ -780,8 +792,8 @@ pub(crate) async fn decide(context: &CaptchaContext, params: &Value) -> CaptchaD
                 &attempt_id,
                 HandOffReason::CancelWindow,
                 format!(
-                    "the session's captcha grant {grant_id} has a cancel window of \
-                     {window_seconds} s, which a captcha cannot wait for"
+                    "the capability that covers the session's captcha ({grant_id}) has a cancel \
+                     window of {window_seconds} s, which a captcha cannot wait for"
                 ),
             );
         }

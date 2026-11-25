@@ -1144,6 +1144,10 @@ fn authorize_session_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerE
         "/result" => allow_method(method, &[Method::POST]),
         "/pause" | "/resume" | "/stop" => allow_method(method, &[Method::POST]),
         "/branch" => allow_method(method, &[Method::POST]),
+        // The session's own effective capability policy (APR-AREQ11), for
+        // the agent and the Connector Tool Gateway acting for it; the handler
+        // also refuses a token minted for another session of the task.
+        "/capability-policy" => allow_method(method, &[Method::GET]),
         _ => Err(sdk_forbidden()),
     }
 }

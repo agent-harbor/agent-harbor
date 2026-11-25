@@ -370,6 +370,7 @@ pub async fn launch(
             gate.admit(ah_local_db::OperationClass::NewWork),
             ah_local_db::AdmissionDecision::Shed
         ) {
+            crate::perf::count_admission_shed("new_work");
             return err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "admission_shed",
