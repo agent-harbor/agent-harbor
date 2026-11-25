@@ -476,7 +476,9 @@ class QueueTests(Harness, unittest.TestCase):
             daemon_socket=self.daemon_socket,
             notify=fallback,
             remote_notify=remote,
-            notify_timeout=10,
+            # Generous: on a host at load ~40 a fake's Python start alone has
+            # taken over 10 s, which read as a hub timeout (2026-11-25).
+            notify_timeout=30,
             poll_seconds=0,
             git_timeout=60,
             instance=name,
@@ -816,6 +818,7 @@ class QueueTests(Harness, unittest.TestCase):
         q = self.make_queue()
         q.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q.step()
+        q.step()  # b waited behind a (§3.2), and now conflicts with agents
         calls = self.ah_calls("host-b:b@mgr")
         self.assertEqual(len(calls), 1, calls)
         self.assertEqual(calls[0]["operation_id"], lq.notice_operation_id("bounced", bsha, calls[0]["message"]))
@@ -849,9 +852,10 @@ class QueueTests(Harness, unittest.TestCase):
         q1 = self.make_queue("q1")
         q1.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q1.step()
+        q1.step()  # b waited behind a (§3.2), and now conflicts with agents
         self.assertEqual(len(self.ah_calls("host-b:b@mgr")), 1)
         q2 = self.make_queue("q2", state_dir=self.tmp / "q2-state")
-        bounce = lq.Bounce(branch="b", snapshot=bsha, reason=lq.CONFLICT, detail="README.md", tried_against=self.base, session="host-b:b@mgr", at="later")
+        bounce = lq.Bounce(branch="b", snapshot=bsha, reason=lq.CONFLICT, detail="README.md", tried_against=self.agents(), session="host-b:b@mgr", at="later")
         q2.publish_bounces([bounce])
         self.assertEqual(q2.metrics.get(f'landing_bounces_total{{reason="{lq.CONFLICT}"}}', 0), 0)
         self.assertEqual(len(self.ah_calls("host-b:b@mgr")), 1)
@@ -1427,21 +1431,64 @@ class QueueTests(Harness, unittest.TestCase):
 
     # -- bounces (§2, §3.2, §5) -----------------------------------------------
 
-    def test_a_conflict_bounces_naming_the_paths_and_messages_the_session(self) -> None:
+    def test_a_conflict_with_the_target_bounces_naming_the_paths_and_messages_the_session(self) -> None:
+        b = self.session("b")
+        a = self.session("a")
+        self.push(a, ("README.md", "from a\n"))
+        q = self.make_queue()
+        q.step()
+        landed = self.agents()
+        self.assertNotEqual(landed, self.base)
+        bsha = self.push(b, ("README.md", "from b\n"))  # still on the old base
+        q.step()
+        record = self.bounce("b", bsha)
+        self.assertEqual(record["reason"], lq.CONFLICT)
+        self.assertIn("README.md", record["detail"])
+        self.assertEqual(record["tried_against"], landed, "the tip it conflicts with")
+        self.assertIn("host-b:b@mgr landing queue: b @", self.messages.read_text())
+        self.assertEveryTipGated()
+
+    def test_a_conflict_only_with_a_batch_mate_waits_for_the_next_batch(self) -> None:
+        """2026-11-24: hub-perf-quick@1ee88d7ed386 was bounced for a conflict
+        "against" 07a39e882aae, onto which it merges cleanly: it conflicted
+        with a candidate merged before it in the same batch. Its driver could
+        not reproduce the conflict by merging agents."""
+
         a = self.session("a")
         b = self.session("b")
         self.push(a, ("README.md", "from a\n"))
         bsha = self.push(b, ("README.md", "from b\n"))
         q = self.make_queue()
+        logged: list[str] = []
+        q.log = logged.append
         q.state["seen"] = {"a": {"sha": self.out(a, "rev-parse", "HEAD"), "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
         q.step()
+        self.assertIsNone(self.bounce("b", bsha), "b merges cleanly onto the target it was tried against")
+        self.assertEqual(len(self.landed_snapshots(self.base)), 1, "a landed alone")
+        self.assertEqual(q.metrics["landing_deferred_total"], 1)
+        self.assertTrue(any("waits for the next batch" in line for line in logged), logged)
+        self.assertEqual(self.sent("host-b:b@mgr"), [], "nothing to tell b yet")
+        landed = self.agents()
+        q.step()
         record = self.bounce("b", bsha)
-        self.assertEqual(record["reason"], lq.CONFLICT)
+        self.assertEqual(record["reason"], lq.CONFLICT, "now it conflicts with the target itself")
+        self.assertEqual(record["tried_against"], landed)
         self.assertIn("README.md", record["detail"])
-        self.assertEqual(record["tried_against"], self.base)
-        self.assertIn("host-b:b@mgr landing queue: b @", self.messages.read_text())
-        self.assertEqual(len(self.landed_snapshots(self.base)), 1)
         self.assertEveryTipGated()
+
+    def test_a_candidate_that_waited_lands_when_its_batch_mate_does_not(self) -> None:
+        a = self.session("a")
+        b = self.session("b")
+        asha = self.push(a, ("README.md", "LINT from a\n"))
+        bsha = self.push(b, ("README.md", "from b\n"))
+        q = self.make_queue()
+        q.state["seen"] = {"a": {"sha": asha, "first_seen": 1}, "b": {"sha": bsha, "first_seen": 2}}
+        q.step()
+        self.assertEqual(self.bounce("a", asha)["reason"], lq.RED)
+        self.assertIsNone(self.bounce("b", bsha))
+        q.step()
+        self.assertIn(bsha, self.landed_snapshots(self.base), "b lands once a is out of the way")
+        self.assertIsNone(self.bounce("b", bsha))
 
     def test_R1_a_rewritten_branch_bounces(self) -> None:
         s = self.session("feat")
@@ -1620,6 +1667,33 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNone(self.manager_store.registration("reg"))
         self.assertIn("host-x:x@mgr", self.register_said)
         self.assertIn("--unverified", self.register_said, "the refusal names the way past it")
+
+    def fake_tmux(self, *windows: str) -> str:
+        tmux = self.tmp / "fake-tmux"
+        tmux.write_text("#!/bin/sh\n" + "".join(f"echo '{w}'\n" for w in windows))
+        tmux.chmod(0o755)
+        return str(tmux)
+
+    def test_register_takes_a_tmux_window_on_its_own_host_the_hub_does_not_know(self) -> None:
+        """2026-11-24: hub-perf-quick, mgr-seed-proxy and hub-perf-lead were
+        live tmux sessions with no hub session behind them: their handles were
+        right, and only a tmux route reaches them."""
+
+        (self.control / "unknown").write_text("*")
+        tmux = self.fake_tmux("zsh", "x@mgr")
+        self.assertEqual(self.register_cli("--session", "Host-X.lan:x@mgr", "--hub", "test-hub", "--host", "host-x",
+                                           "--tmux", tmux), 0)
+        self.assertEqual(self.manager_store.registration("reg").session, "Host-X.lan:x@mgr")
+        self.assertIn("--remote-notify", self.register_said, "it says which route reaches it")
+
+    def test_register_refuses_an_unknown_handle_with_no_such_window_here(self) -> None:
+        (self.control / "unknown").write_text("*")
+        tmux = self.fake_tmux("x@other-mgr", "x")
+        self.assertNotEqual(self.register_cli("--session", "host-x:x@mgr", "--hub", "test-hub", "--host", "host-x",
+                                              "--tmux", tmux), 0, "the window name must match exactly")
+        self.assertNotEqual(self.register_cli("--session", "host-y:x@mgr", "--hub", "test-hub", "--host", "host-x",
+                                              "--tmux", self.fake_tmux("x@mgr")), 0, "a window on another host is not checked")
+        self.assertIsNone(self.manager_store.registration("reg"))
 
     def test_register_refuses_a_manager_the_hub_does_not_know(self) -> None:
         (self.control / "unknown").write_text("host-boss:boss")

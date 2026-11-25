@@ -447,12 +447,28 @@ def unknown_handle(ah: Sequence[str], hub: str, handle: str, timeout: float = 60
     return True if "(HTTP 404)" in (done.stdout + done.stderr) else None
 
 
-def _verify_handles(ah: Sequence[str], hub: str | None, handles: dict[str, str]) -> str | None:
+def local_tmux_window(tmux: Sequence[str], window: str, timeout: float = 10) -> bool:
+    """Whether a tmux window named exactly ``window`` exists on this host, in any session."""
+
+    try:
+        listed = subprocess.run([*tmux, "list-windows", "-a", "-F", "#W"], capture_output=True, text=True,
+                                timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return listed.returncode == 0 and window in listed.stdout.splitlines()
+
+
+def _verify_handles(ah: Sequence[str], hub: str | None, handles: dict[str, str], host: str = "",
+                    tmux: Sequence[str] = ("tmux",)) -> str | None:
     """Checks a registration's handles with the hub: a refusal to print, or None.
 
     Warns on stderr and lets the registration through when the hub cannot
-    answer, so a registration never depends on the hub being up; refuses
-    one the hub answers 404 for, whose notices would go nowhere.
+    answer, so a registration never depends on the hub being up. A handle
+    the hub answers 404 for is refused, since its notices would go nowhere,
+    except one that names a tmux window on this host (``host``): most fleet
+    sessions run in tmux with no hub session behind them (2026-11-24), and
+    the queue's ``--remote-notify`` route reaches such a window by its
+    handle. That one registers with a warning saying so.
     """
 
     if not hub:
@@ -465,6 +481,12 @@ def _verify_handles(ah: Sequence[str], hub: str | None, handles: dict[str, str])
         if unknown is None:
             print(f"land-queue: {what} {handle} not verified: the hub {hub} did not answer", file=sys.stderr)
         elif unknown:
+            qualifier, _, window = handle.split()[0].partition(":")
+            if host and window and _same_host(qualifier, host) and local_tmux_window(tmux, window):
+                print(f"land-queue: the hub {hub} knows no session {handle.split()[0]} (the {what}); it is a tmux "
+                      f"window on this host, so the queue's notices reach it only through its --remote-notify "
+                      f"route (fleet-campaign send), not the hub", file=sys.stderr)
+                continue
             return (f"the hub {hub} knows no session {handle.split()[0]} (the {what}), so the queue's notices could "
                     f"not reach it. Give the handle `ah session show --server {hub} <handle>` finds, "
                     f"or pass --unverified to register a session that does not exist yet.")
@@ -922,6 +944,7 @@ class Queue:
             "landing_lease_reclaims_total": 0,
             "landing_notify_failures_total": 0,
             "landing_notify_remote_fallbacks_total": 0,
+            "landing_deferred_total": 0,
             "landing_queue_errors_total": 0,
             "landing_interval_raises_total": 0,
             "landing_interval_relaxes_total": 0,
@@ -1276,6 +1299,15 @@ class Queue:
                 conflicts = self._out("diff", "--name-only", "--diff-filter=U").splitlines()
                 self._git("merge", "--abort", check=False)
                 self._git("reset", "-q", "--hard", before)
+                if before != base and self._merges_cleanly(base, cand.sha):
+                    # It conflicts only with a candidate merged before it in
+                    # this batch. A bounce would name a conflict its driver
+                    # cannot reproduce by merging the target (§3.2), so it
+                    # waits: the next batch tries it on the tip that results.
+                    self.metrics["landing_deferred_total"] += 1
+                    self.log(f"{cand.short()} conflicts only with a candidate before it in this batch "
+                             f"({', '.join(conflicts) or 'no paths'}); it waits for the next batch")
+                    continue
                 detail = "Conflicting paths:\n" + "\n".join(f"  {p}" for p in conflicts) if conflicts else result.stderr.strip()
                 bounces.append(self._bounce(cand, CONFLICT, detail, base))
                 continue
@@ -1289,6 +1321,17 @@ class Queue:
                     continue
             merged.append(Merged(cand, self._out("rev-parse", "HEAD")))
         return merged, bounces
+
+    def _merges_cleanly(self, base: str, sha: str) -> bool:
+        """Whether ``sha`` merges onto ``base`` with no conflict, without touching the checkout.
+
+        ``git merge-tree --write-tree`` (git 2.38+) exits 0 for a clean
+        merge and 1 for a conflicted one
+        (https://git-scm.com/docs/git-merge-tree). Anything else, an error
+        included, counts as not clean, so the candidate bounces as before.
+        """
+
+        return self._git("merge-tree", "--write-tree", "--quiet", base, sha, check=False).returncode == 0
 
     # -- gate (§3.3) and land (§3.4) -------------------------------------------
 
@@ -2452,6 +2495,9 @@ def main(argv: list[str] | None = None) -> int:
                            help="the `ah` server-catalog name of the fleet hub the handles are checked with")
             p.add_argument("--ah", default="ah", help="the ah executable (split on spaces)")
             p.add_argument("--unverified", action="store_true", help="register without checking the handles with the hub")
+            p.add_argument("--host", default=socket.gethostname(),
+                           help="this host's name as handles qualify it, for a handle naming a tmux window here")
+            p.add_argument("--tmux", default="tmux", help="the tmux executable (split on spaces)")
     run = sub.add_parser("run")
     run.add_argument("--checkout", type=Path, required=True)
     run.add_argument("--store", type=Path)
@@ -2500,7 +2546,8 @@ def main(argv: list[str] | None = None) -> int:
         store = Store(args.store or _default_store(), args.repo)
         if args.command == "register":
             if not args.unverified:
-                refusal = _verify_handles(args.ah.split(), args.hub, {"session": args.session, "manager": args.manager})
+                refusal = _verify_handles(args.ah.split(), args.hub, {"session": args.session, "manager": args.manager},
+                                          host=args.host, tmux=args.tmux.split())
                 if refusal:
                     print(f"land-queue: not registered: {refusal}", file=sys.stderr)
                     return 1
