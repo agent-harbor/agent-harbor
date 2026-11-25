@@ -296,7 +296,7 @@ can participate in interruption-free daemon upgrades.
   terminal resize, stop signals, and follower attach.
 - Let UI and API clients reconnect after a bounded, explicit drain signal.
 - Support Linux, macOS, Windows, Nix installs, native package managers,
-  Homebrew, app-bundle installs, and Windows NSIS/MSI installers.
+  Homebrew, app-bundle installs, and the Windows MSI.
 - Make rollback possible until the new daemon has committed the generation.
 - Keep the protocol testable with fake listeners, fake session runners, and
   deterministic fault injection.
@@ -1996,7 +1996,7 @@ Recommended layout:
 
 For per-user installs, the activation store may live under
 `%LOCALAPPDATA%\Agent Harbor\versions\<version>\` instead. The stable launcher
-reads `current.json` and starts the selected version. MSI/NSIS updates install
+reads `current.json` and starts the selected version. MSI updates install
 or update the package source, activate the new version directory, update
 `current.json` atomically, then ask the old daemon to hot-upgrade.
 
@@ -2008,7 +2008,7 @@ do not require reboot.
 The hot-upgrade guarantee on Windows starts after runners are launched from the
 activation store. Packages that launch `ah agent record` directly from
 installer-owned `resources\cli\ah.exe` are not hot-upgrade capable because
-MSI/NSIS may attempt to replace or remove that file.
+the MSI may attempt to replace or remove that file.
 
 Named pipe reconnect is the default Windows transport strategy. TCP REST socket
 sharing through `WSADuplicateSocket` is optional and must be capability-gated;
@@ -2163,7 +2163,7 @@ Expose metrics:
   while live runner references exist.
 - Package-test macOS install script behavior to prove it does not remove the
   existing app bundle before activation succeeds.
-- Package-test Windows NSIS/MSI behavior to prove runners execute from the
+- Package-test Windows MSI behavior to prove runners execute from the
   activation store, not installer-owned `resources\cli`.
 - Fault-inject new daemon crash before listener handoff, during listener
   handoff, during session adoption, and after commit.

@@ -36,7 +36,7 @@ This enables integration into scripts, pipelines, and agent workflows where expe
 
 The ask-expert command runs in the browser automation host of the Agent Harbor app (Electron), which
 every Agent Harbor package carries: `agent-harbor` on Linux, `Agent Harbor.app` (the DMG or the
-Homebrew cask) on macOS, and the MSI or NSIS installer on Windows. On a Linux host with neither
+Homebrew cask) on macOS, and the MSI on Windows. On a Linux host with neither
 `WAYLAND_DISPLAY` nor `DISPLAY` the host runs in a headless `sway` session, so `sway` must be
 installed (it is a recommended dependency of `agent-harbor`).
 

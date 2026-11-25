@@ -1487,10 +1487,11 @@ jobs:
           rm -rf -- "${roots:?}"
 
   # --------------------------------------------------------------------------
-  # Windows Electron installers (.exe NSIS + .msi)
+  # Windows Electron installer (.msi)
   #
   # Builds the Windows desktop app via the DIY toolchain (no Nix), producing
-  # the NSIS one-click-disabled installer and the MSI. The bundled CLI
+  # the MSI, the only Windows installer (MSI1 (b), Zahary Karadjov,
+  # 2026-11-25; specs/Packaging.md § Windows Packaging). The bundled CLI
   # payload (ah.exe, llm-api-proxy.exe, agentharborfs-winfsp-host.exe,
   # ah_sandbox_interpose_shim.dll) is built by `just build-cli-windows-x64`,
   # which `build-electron-windows-x64` depends on.
@@ -1515,7 +1516,8 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Without this the job gets GitHub's default 360 minutes, and the 0.6.2 dry
     # run (37703648951) used all of them on an uncached build: 2h40 for
-    # `yarn install` alone, then 3h in the NSIS/MSI build when it was cut off.
+    # `yarn install` alone, then 3h in the NSIS/MSI build when it was cut off
+    # (it built both installers then).
     # 1080, not 720: v0.6.12 attempt 1 (run 38876245798) spent 2h21m in
     # `yarn install` and was cut off after 9h20m in the NSIS/MSI build, which
     # took 4h12m in v0.6.11 and 6h06m in v0.6.10.
@@ -1604,7 +1606,7 @@ jobs:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
         with:
           env-flavor: reprobuild
           repro-version: v0.2.10
@@ -1688,7 +1690,7 @@ jobs:
           dev-exec which nmake || echo "nmake not in PATH"
           dev-exec which link.exe || echo "link.exe not in PATH"
 
-      - name: Build Windows Electron installers (NSIS + MSI)
+      - name: Build the Windows Electron installer (MSI)
         shell: bash
         run: dev-exec just build-electron-windows-x64
 
@@ -1701,17 +1703,18 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-embedded.ps1 -AhBin target\x86_64-pc-windows-msvc\release\ah.exe
 
-      # Stronger packaging proof: install the generated NSIS package into a
+      # Stronger packaging proof: install the generated MSI (per user) into a
       # temporary directory, then smoke the installed resources\cli\ah.exe. This
       # catches installer extraction/layout regressions that the direct build
       # output smoke above cannot.
-      - name: Verify Windows NSIS install serves the embedded WebUI
+      - name: Verify the Windows MSI install serves the embedded WebUI
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-installed-windows.ps1
 
       # Post-build Authenticode signing. `sign-windows-local.sh` auto-selects
       # Azure Artifact Signing mode when AZURE_CODE_SIGNING_ENDPOINT is set
-      # (it signs the already-built .exe/.msi via signtool + the Azure dlib).
+      # (it signs the already-built .msi and executables via signtool + the
+      # Azure dlib).
       # Skipped on dry-runs and forks where the secret is absent — the
       # installers are still produced, just unsigned.
       - name: Sign Windows installers (Azure Artifact Signing)
@@ -1833,7 +1836,7 @@ jobs:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
         with:
           env-flavor: reprobuild
           repro-version: v0.2.10
@@ -1923,7 +1926,7 @@ jobs:
           dev-exec which nmake || echo "nmake not in PATH"
           dev-exec which link.exe || echo "link.exe not in PATH"
 
-      - name: Build Windows Electron installers (NSIS + MSI)
+      - name: Build the Windows Electron installer (MSI)
         shell: bash
         run: dev-exec just build-electron-windows-arm64
 
@@ -1932,8 +1935,8 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-embedded.ps1 -AhBin target\aarch64-pc-windows-msvc\release\ah.exe
 
-      # Verify NSIS installation on Windows ARM64.
-      - name: Verify Windows NSIS install serves the embedded WebUI
+      # Verify the MSI installation on Windows ARM64.
+      - name: Verify the Windows MSI install serves the embedded WebUI
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-ah-webui-installed-windows.ps1
 
