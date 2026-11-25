@@ -124,12 +124,28 @@ DESCRIPTION
 
 Activate a complete installed Agent Harbor version and make it current for new
 daemon/session processes. If the current daemon PID file names a live old
-daemon, the command starts the new version's daemon binary with the hot-upgrade
+daemon, on Linux and other platforms the command starts the new version's daemon binary with the hot-upgrade
 handoff flags and passes through the advertised sockets from the PID file. The
 current pointer is published after the successor daemon has taken over the PID
 file; if the successor fails before takeover, activation fails and the previous
 current pointer remains in place. If no daemon is running, activation succeeds
 after publishing the current version.
+
+On macOS (operator decision 2026-11-20) the command starts no daemon: the live
+daemon, launchd's job, drains and execs the new build in place under the same
+pid, keeping its listening sockets
+([Daemon-Hot-Upgrades.md § In-place hand-over (macOS)](../Daemon-Hot-Upgrades.md#in-place-hand-over-macos)).
+When the live daemon runs the signed app bundle's own daemon binary,
+`--daemon-bin` must be that binary, `<App>.app/Contents/Resources/cli/ah`,
+updated in place; a binary in the activation store or the Nix store is then
+refused with the operator action (install or update the signed app bundle, then
+rerun). A live daemon of another build (a Mac without the app bundle) is handed
+over in place to whatever `--daemon-bin` names (operator decision 2026-11-21,
+"never displace the bundle",
+[Computer-Use.md](../Computer-Use/Computer-Use.md)). The pointer is published before
+the exec and restored when the hand-over is refused or the new build cannot
+become ready (the daemon then runs the previous build again in place, and the
+command fails saying so).
 
 This command is intended for package activation hooks, Home Manager activation
 scripts, Homebrew post-install/upgrade hooks, app first-launch activation, and
@@ -195,6 +211,15 @@ ah server activate-installed-version \
   --storage-mode external-immutable \
   --runtime-channel portable-linux \
   --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
+
+# macOS: the app bundle was updated in place; the daemon execs its new binary.
+ah server activate-installed-version \
+  --installed-version-dir "/Applications/Agent Harbor.app/Contents/Resources/cli" \
+  --daemon-bin "/Applications/Agent Harbor.app/Contents/Resources/cli/ah" \
+  --storage-mode external-immutable \
+  --runtime-channel macos-app \
+  --activation-store "$HOME/Library/Application Support/Agent Harbor/activation-store"
+
 ```
 
 Package integrations must not call this command before their installed-version

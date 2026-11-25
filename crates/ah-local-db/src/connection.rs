@@ -926,13 +926,17 @@ async fn sqlite_file_is_current(url: &str, key: Option<&DatabaseKey>) -> bool {
         if !journal_mode.eq_ignore_ascii_case("wal") {
             return Some(false);
         }
-        ah_db_migrations::sqlite_migrations_are_current(
+        let current = ah_db_migrations::sqlite_migrations_are_current(
             &mut connection,
             &SQLITE_MIGRATOR,
             &crate::migrations::MIGRATION_CONFIG,
         )
         .await
-        .ok()
+        .ok()?;
+        if current && deferred_migrations::test_extra_migration_enabled() {
+            return deferred_migrations::test_extra_migration_applied(&mut connection).await;
+        }
+        Some(current)
     }
     .await
     .unwrap_or(false);
@@ -1013,6 +1017,162 @@ fn sqlite_migration_connect_options(url: &str) -> crate::Result<SqliteConnectOpt
         .pragma("synchronous", "FULL")
         .pragma("fullfsync", "ON")
         .pragma("wal_autocheckpoint", "100"))
+}
+
+/// Migrations held back until an in-place hand-over commits
+/// (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)", step 6,
+/// "The database"; DBISO-AREQ1).
+///
+/// The image an in-place exec starts as the new build may still be replaced
+/// by the previous build until it commits; a migration it applied before that
+/// would leave the previous build a database it refuses. So such an image
+/// calls [`defer`] first: every open then leaves the schema as it finds it
+/// (it still opens the file, converts a plaintext file under the daemon key
+/// and sets WAL, none of which the previous build refuses) and records what it
+/// owes. At the commit point the image calls [`apply`], which runs them.
+pub mod deferred_migrations {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use sqlx::postgres::PgConnectOptions;
+
+    use super::{DatabaseKey, PoolConfig};
+
+    static DEFERRING: AtomicBool = AtomicBool::new(false);
+    static TEST_EXTRA_MIGRATION: AtomicBool = AtomicBool::new(false);
+
+    /// The table the test-only extra migration creates
+    /// ([`enable_test_extra_migration`]).
+    pub const TEST_EXTRA_MIGRATION_TABLE: &str = "ah_test_exec_handover_extra_migration";
+
+    enum Owed {
+        Sqlite {
+            url: String,
+            config: PoolConfig,
+            key: Option<DatabaseKey>,
+        },
+        Postgres {
+            options: Box<PgConnectOptions>,
+            connect_timeout: Duration,
+        },
+    }
+
+    static OWED: Mutex<Vec<Owed>> = Mutex::new(Vec::new());
+
+    /// Hold back every migration of this process until [`apply`].
+    pub fn defer() {
+        DEFERRING.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether migrations are held back now.
+    pub fn deferring() -> bool {
+        DEFERRING.load(Ordering::SeqCst)
+    }
+
+    /// Test hook: make every SQLite database of this process owe one more
+    /// migration, which creates [`TEST_EXTRA_MIGRATION_TABLE`], as a build
+    /// that adds a migration does. Only a test of the in-place hand-over turns
+    /// it on, and only in the image started as the new build.
+    pub fn enable_test_extra_migration() {
+        TEST_EXTRA_MIGRATION.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn test_extra_migration_enabled() -> bool {
+        TEST_EXTRA_MIGRATION.load(Ordering::SeqCst)
+    }
+
+    pub(super) async fn test_extra_migration_applied(
+        connection: &mut sqlx::SqliteConnection,
+    ) -> Option<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(TEST_EXTRA_MIGRATION_TABLE)
+        .fetch_one(connection)
+        .await
+        .ok()?;
+        Some(count > 0)
+    }
+
+    pub(super) async fn apply_test_extra_migration(
+        connection: &mut sqlx::SqliteConnection,
+    ) -> crate::Result<()> {
+        if !test_extra_migration_enabled() {
+            return Ok(());
+        }
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS {TEST_EXTRA_MIGRATION_TABLE} (applied_at INTEGER)"
+        ))
+        .execute(connection)
+        .await
+        .map_err(|e| crate::Error::generic(format!("the test extra migration failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Record the migrations of the SQLite file at `url` as owed when they
+    /// are held back; `false` (migrate now) otherwise.
+    pub(super) fn defer_sqlite(url: &str, config: &PoolConfig, key: Option<&DatabaseKey>) -> bool {
+        if !deferring() {
+            return false;
+        }
+        let mut owed = OWED.lock().unwrap_or_else(|p| p.into_inner());
+        if !owed.iter().any(|o| matches!(o, Owed::Sqlite { url: u, .. } if u == url)) {
+            owed.push(Owed::Sqlite {
+                url: url.to_string(),
+                config: config.clone(),
+                key: key.cloned(),
+            });
+        }
+        true
+    }
+
+    /// [`defer_sqlite`] for a PostgreSQL database.
+    pub(super) fn defer_postgres(options: &PgConnectOptions, connect_timeout: Duration) -> bool {
+        if !deferring() {
+            return false;
+        }
+        OWED.lock().unwrap_or_else(|p| p.into_inner()).push(Owed::Postgres {
+            options: Box::new(options.clone()),
+            connect_timeout,
+        });
+        true
+    }
+
+    /// Stop holding migrations back, and run every one owed, each under its
+    /// database's migration lock as an open does.
+    ///
+    /// # Errors
+    /// A migration fails.
+    pub async fn apply() -> crate::Result<()> {
+        DEFERRING.store(false, Ordering::SeqCst);
+        let owed = std::mem::take(&mut *OWED.lock().unwrap_or_else(|p| p.into_inner()));
+        for owed in owed {
+            match owed {
+                Owed::Sqlite { url, config, key } => {
+                    let _lock = super::acquire_sqlite_migration_lock(&url, None).await?;
+                    let pool =
+                        super::connect_sqlite_migration_pool(&url, &config, key.as_ref()).await?;
+                    {
+                        let mut connection = pool.acquire().await.map_err(|e| {
+                            crate::Error::generic(format!(
+                                "Failed to acquire SQLite migration connection: {e}"
+                            ))
+                        })?;
+                        super::run_sqlite_migrations(&mut connection, &super::SQLITE_MIGRATOR)
+                            .await?;
+                        apply_test_extra_migration(&mut connection).await?;
+                    }
+                    pool.close().await;
+                }
+                Owed::Postgres {
+                    options,
+                    connect_timeout,
+                } => super::recreate_and_migrate_postgres(*options, connect_timeout).await?,
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Open the single-connection pool the SQLite open path migrates through.
@@ -2110,6 +2270,14 @@ impl Database {
             let already_current = backend == DatabaseBackend::Sqlite
                 && !is_in_memory
                 && sqlite_file_is_current(&migration_url, key.as_ref()).await;
+            // Only an existing file's migrations can be held back: a new file
+            // is no build's state yet, and needs its schema to be used at all.
+            let file_existed = backend == DatabaseBackend::Sqlite
+                && !is_in_memory
+                && sqlite_file_path_from_url(&migration_url)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|path| path.is_file());
 
             let _sqlite_migration_lock =
                 if backend == DatabaseBackend::Sqlite && !is_in_memory && !already_current {
@@ -2152,13 +2320,24 @@ impl Database {
                     ensure_sqlite_file_uses_wal(&sqlite_pool).await?;
                 }
 
+                // An image started by an in-place hand-over migrates only
+                // once the hand-over is committed (`deferred_migrations`).
+                if file_existed
+                    && deferred_migrations::defer_sqlite(&migration_url, config, key.as_ref())
                 {
+                    tracing::info!(
+                        url = %migration_url,
+                        "the migrations of this database are deferred until the in-place \
+                         hand-over commits"
+                    );
+                } else {
                     let mut connection = sqlite_pool.acquire().await.map_err(|e| {
                         crate::Error::generic(format!(
                             "Failed to acquire SQLite migration connection: {e}"
                         ))
                     })?;
                     run_sqlite_migrations(&mut connection, &SQLITE_MIGRATOR).await?;
+                    deferred_migrations::apply_test_extra_migration(&mut connection).await?;
                 }
 
                 // For in-memory databases, keep the pool alive to maintain the shared memory database
@@ -2178,11 +2357,10 @@ impl Database {
                 // rejects); the portable set lives in `./migrations/postgres`.
                 let pg_options = PgConnectOptions::from_str(url)
                     .map_err(|e| crate::Error::generic(format!("Invalid PostgreSQL URL: {}", e)))?;
-                recreate_and_migrate_postgres(
-                    pg_options,
-                    Duration::from_secs(config.connect_timeout),
-                )
-                .await?;
+                let connect_timeout = Duration::from_secs(config.connect_timeout);
+                if !deferred_migrations::defer_postgres(&pg_options, connect_timeout) {
+                    recreate_and_migrate_postgres(pg_options, connect_timeout).await?;
+                }
                 None
             };
 
@@ -3988,6 +4166,60 @@ mod tests {
             .expect("open the migration lock");
         lock.lock_exclusive().expect("hold the migration lock");
         lock
+    }
+
+    /// Migrations held back for an in-place hand-over
+    /// ([`deferred_migrations`]): while deferring, an open of an existing
+    /// file that owes a migration (here the test-only extra one) leaves its
+    /// schema as it was; [`deferred_migrations::apply`] runs it. A new file is
+    /// migrated at once, deferring or not. This test changes the process-wide
+    /// state, which nextest gives each test a process of its own for.
+    ///
+    /// @tag database
+    #[tokio::test]
+    async fn deferred_migrations_leave_an_existing_schema_until_applied() {
+        let mut log = TestLog::new("sqlite-deferred-migrations");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("daemon.sqlite");
+        Database::open_sqlite_path(&db, &PoolConfig::default())
+            .await
+            .expect("create and migrate the database")
+            .close()
+            .await;
+        let has_extra = |path: std::path::PathBuf| async move {
+            let options = sqlite_connect_options(&sqlite_url_from_path(&path).unwrap())
+                .unwrap()
+                .read_only(true);
+            let mut connection = sqlx::ConnectOptions::connect(&options).await.unwrap();
+            let applied = deferred_migrations::test_extra_migration_applied(&mut connection)
+                .await
+                .unwrap();
+            let _ = sqlx::Connection::close(connection).await;
+            applied
+        };
+        deferred_migrations::enable_test_extra_migration();
+        deferred_migrations::defer();
+        let fresh = dir.path().join("fresh.sqlite");
+        for path in [&db, &fresh] {
+            Database::open_sqlite_path(path, &PoolConfig::default())
+                .await
+                .expect("open while deferring")
+                .close()
+                .await;
+        }
+        let before = (has_extra(db.clone()).await, has_extra(fresh.clone()).await);
+        deferred_migrations::apply().await.expect("apply the deferred migrations");
+        let after = has_extra(db.clone()).await;
+        log.record(format!(
+            "existing/fresh before apply: {before:?}; existing after: {after}"
+        ));
+        assert_eq!(
+            before,
+            (false, true),
+            "an existing file keeps its schema while deferring; a new file is migrated"
+        );
+        assert!(after, "apply runs the held-back migration");
+        assert!(!deferred_migrations::deferring());
     }
 
     /// An open of a file this build already migrated takes no migration lock,

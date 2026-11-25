@@ -2160,6 +2160,9 @@ fn zcode_native() -> RecoveryCapability {
 fn minimax_code_native() -> RecoveryCapability {
     let software = AgentSoftware::MinimaxCode;
     let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
+    // r2 (2026-11-25, MiniMax Code M19): the credential is declared
+    // (`MCODE_PROVIDER_API_KEY`, the REST executor's environment handoff).
+    entry.revision = 2;
     let store = "~/.minimax/v2/sessions/";
     entry.identity.discovery = DiscoveryMethod::NativeStore { location: s(store) };
     entry.materialization = Materialization::NativeStore { location: s(store) };
@@ -2178,6 +2181,10 @@ fn minimax_code_native() -> RecoveryCapability {
         },
     };
     entry.prompt_transport = PromptTransport::TerminalInput;
+    entry.credentials = declared(
+        "MCODE_PROVIDER_API_KEY (llm_credentials.rs MINIMAX_CODE_API_KEY_ROLE); an endpoint \
+         launch's key is written into config.yaml",
+    );
     entry.probe = version_probe("mcode");
     entry.sources = vec![
         s(

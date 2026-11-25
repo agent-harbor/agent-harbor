@@ -3472,7 +3472,7 @@ impl AgentHarborFsProvider {
         // its processes name (it is bound over the workspace).
         let backstore_exec_path = match harness.branch_view_root() {
             Some(_) => None,
-            None => harness.backstore_root(),
+            None => harness.scratch_upper(),
         };
         let mut client = harness
             .connect()
@@ -6916,19 +6916,30 @@ mod runtime {
             Ok(self.inner.workspace_path.clone())
         }
 
-        /// HostFs backstore upper-layer root, as reported by the
-        /// supervisor at session-mount time.  `Some` for harnesses
-        /// created by `start()` against a supervisor that surfaces
-        /// `backstore_root` in its status; `None` when connected to a
-        /// pre-existing daemon (`connect_to_socket` /
+        /// The daemon's backstore root (its `--backstore-root`), as
+        /// reported by the supervisor at session-mount time.  `Some` for
+        /// harnesses created by `start()` against a supervisor that
+        /// surfaces `backstore_root` in its status; `None` when connected
+        /// to a pre-existing daemon (`connect_to_socket` /
         /// `connect_to_active_socket`) that hasn't been re-queried,
         /// or when the daemon ran in a mode without a HostFs
-        /// backstore.  Returned as the `exec_path` of the prepared
-        /// workspace so the sandbox triggers its bind-mount over the
-        /// application's workspace path (see AgentHarborFS.md §"Interpose
-        /// Mode Critical Requirements" for the isolation contract).
+        /// backstore.  Processes name its path-mirrored upper, never the
+        /// root itself: see [`Self::scratch_upper`].
         pub fn backstore_root(&self) -> Option<PathBuf> {
             self.inner.backstore_root.lock().ok().and_then(|g| g.clone())
+        }
+
+        /// The path-mirrored upper of a scratch (HostFs) session, under
+        /// [`Self::backstore_root`] beside the content blobs
+        /// (`agentharborfs_core::storage::path_mirrored_upper`). Returned
+        /// as the `exec_path` of the prepared workspace so the sandbox
+        /// triggers its bind-mount over the application's workspace path
+        /// (see AgentHarborFS.md §"Interpose Mode Critical Requirements"
+        /// for the isolation contract), and named to the shim as
+        /// `AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT`.
+        pub fn scratch_upper(&self) -> Option<PathBuf> {
+            self.backstore_root()
+                .map(|root| agentharborfs_core::storage::path_mirrored_upper(&root))
         }
 
         /// The directory the sandbox binds over the workspace for `branch`:
@@ -6940,7 +6951,7 @@ mod runtime {
         pub fn exec_root_for_branch(&self, branch: &str) -> Option<PathBuf> {
             match self.branch_view_root() {
                 Some(view) => Some(view.join("branches").join(branch)),
-                None => self.backstore_root(),
+                None => self.scratch_upper(),
             }
         }
 

@@ -809,7 +809,7 @@ async fn ensure_local_daemon_rest_base_url(
     mode: LocalDaemonEnsureMode,
 ) -> Result<String> {
     let opts = local_daemon_ensure_options(mode)?;
-    let stream = ah_server::ensure_daemon_running(opts)
+    let stream = crate::daemon::launchd_start::ensure_daemon_running(opts)
         .await
         .context("ensuring local daemon REST endpoint is available")?;
     drop(stream);
@@ -822,7 +822,7 @@ async fn ensure_local_daemon_rest_base_url(
         ah_server::client::daemon_discovery_timeout(),
         || async move {
             let opts = local_daemon_ensure_options(mode)?;
-            let stream = ah_server::ensure_daemon_running(opts)
+            let stream = crate::daemon::launchd_start::ensure_daemon_running(opts)
                 .await
                 .context("ensuring restarted local daemon REST endpoint is available")?;
             drop(stream);
@@ -1455,6 +1455,7 @@ fn local_daemon_ensure_options_with(
         expected_version: Some(payload_version),
         version_match,
         overall_timeout: ah_server::client::daemon_discovery_timeout(),
+        launchd_registration: None,
     }
 }
 

@@ -3356,6 +3356,9 @@ impl Server {
                 // Breakage Ingestion BI5b: the device daemon's outbox (local
                 // routes; `breakage_reports_routes`).
                 .merge(breakage_reports_routes())
+                // The cloud-session registry (CLD-AREQ1): open server only,
+                // like the account standings (`cloud_session_routes`).
+                .merge(cloud_session_routes())
         } else {
             api_routes
         };
@@ -5081,6 +5084,27 @@ fn telemetry_badge_routes() -> Router<AppState> {
         .route(
             "/user/badge-observations",
             post(handlers::badges::post_badge_observations),
+        )
+}
+
+/// The cloud-session registry's routes, relative to `/api/v1`
+/// (`specs/3rd-Party-Agents/Claude-Code-Web.md` § "Registry (CLD-AREQ1)":
+/// the hub store). They take the server's normal authentication (the tenant
+/// middleware's [`ah_local_db::TenantContext`]), not a data-endpoint
+/// credential. Open server only: `cloud_sessions` is one of the real-hosted
+/// posture's unserved tenant tables
+/// (`dependencies::REAL_HOSTED_UNSERVED_TENANT_TABLES`).
+#[inline(never)]
+fn cloud_session_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/cloud-sessions",
+            get(handlers::cloud_sessions::list_cloud_sessions)
+                .post(handlers::cloud_sessions::exchange_cloud_sessions),
+        )
+        .route(
+            "/cloud-sessions/:id",
+            get(handlers::cloud_sessions::get_cloud_session),
         )
 }
 

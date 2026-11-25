@@ -368,7 +368,7 @@ async fn authorized_branch_file_route(
         return local_access.map(|()| None);
     }
     if local_access.is_ok()
-        || crate::handlers::sessions::require_tenant_session(state, tenant_ctx, branch_id)
+        || crate::handlers::sessions::require_tenant_session_row(state, tenant_ctx, branch_id)
             .await
             .is_ok()
     {

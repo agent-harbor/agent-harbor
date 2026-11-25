@@ -1,0 +1,37 @@
+#+TITLE: Six federated_session_sync and session_routing tests of ah-server fail on macOS at origin/agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: an Apple Silicon macOS host under heavy load (load average 15 to 35), clean worktree of origin/agents ee6edcef36, `just test-rust-package-focused ah-server --no-fail-fast --test federated_session_sync --test session_routing`
+  :area: crates/ah-server/tests/federated_session_sync.rs, crates/ah-server/tests/session_routing.rs
+  :END:
+
+* Observed
+
+  Found while landing AQ7 (Agent-Driven Acquisition Gaps). On a clean
+  worktree of =origin/agents= ee6edcef36 these six fail; the same six fail
+  the same way with the AQ7 change applied, which touches neither file nor
+  the code they drive:
+
+  - =federated_session_sync=:
+    =lifecycle_sync_resyncs_from_the_session_list_after_a_server_restart=,
+    =test_coarse_lifecycle_sync_receives_new_remote_sessions=.
+  - =session_routing=:
+    =a_local_session_is_answered_local_and_never_proxied=,
+    =an_index_miss_is_found_on_an_online_server_and_added_to_the_index=,
+    =an_offline_server_answers_with_its_status_without_a_connection_attempt=,
+    =control_socket_routes_every_session_operation_over_the_pooled_connection=.
+
+  The other three tests of the two files pass on the same run (9 run, 3
+  passed). An earlier run on =origin/agents= e18208f97c on the same host
+  showed the same six failures, and an earlier run of the AQ7 tree showed
+  only one failure per file, so the count varies from run to run.
+
+* Next step
+
+  Run one test of each file alone with its log kept and read where it waits:
+  whether the test's own budget is shorter than a daemon start on a loaded
+  host (see the related daemon startup issue of the same date), or the
+  routing or resync itself misbehaves.

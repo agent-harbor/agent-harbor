@@ -108,6 +108,14 @@ pub enum ManagerCommands {
         #[command(flatten)]
         rest: RestTargetArgs,
     },
+    /// Launch the Manager as an interactive TUI in the current directory,
+    /// seeded from its workspace (`specs/Manager-Agent.md` § "The seed
+    /// script"). The current directory supplies the tools and environment;
+    /// `--workspace` supplies the Manager's state.
+    Tui(ManagerTuiArgs),
+    /// Print the Manager Journal's current window, with its cut stated: the
+    /// seeded start's journal step, and a way to re-read it.
+    Journal(ManagerJournalArgs),
     /// Trigger an on-demand heartbeat check.
     ///
     /// When `--remote-server` is provided the heartbeat reviews the active
@@ -117,6 +125,84 @@ pub enum ManagerCommands {
     /// `ah feedback respond`. Without `--remote-server`, a basic system-health
     /// check is reported to the configured communication channels.
     Heartbeat(ManagerHeartbeatArgs),
+}
+
+/// `ah manager tui`.
+#[derive(Args, Debug)]
+pub struct ManagerTuiArgs {
+    /// The workspace root whose journal, Workspace Index and Behavior Files
+    /// the Manager is seeded from (configured in its `.agents/config.toml`).
+    #[arg(long)]
+    pub workspace: PathBuf,
+    /// Print the assembled seed (script, system prompt, allowed tools,
+    /// watches and the names of the inherited variables) as JSON, and launch
+    /// nothing.
+    #[arg(long)]
+    pub print_seed: bool,
+}
+
+/// `ah manager journal`.
+#[derive(Args, Debug)]
+pub struct ManagerJournalArgs {
+    /// The workspace root.
+    #[arg(long)]
+    pub workspace: PathBuf,
+    /// The window in estimated tokens (default: the workspace's
+    /// `manager-journal-window-tokens`).
+    #[arg(long)]
+    pub window_tokens: Option<usize>,
+}
+
+fn absolute_workspace(workspace: &Path) -> anyhow::Result<PathBuf> {
+    dunce::canonicalize(workspace)
+        .map_err(|error| anyhow::anyhow!("workspace {}: {error}", workspace.display()))
+}
+
+impl ManagerTuiArgs {
+    fn run(&self, ah_lib: &AhLib) -> anyhow::Result<()> {
+        use crate::manager_seed_assembly as assembly;
+        let workspace = absolute_workspace(&self.workspace)?;
+        let config = assembly::read_workspace_config(&workspace)?;
+        let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
+        let role_prompt = ah_lib.agent_prompt("Manager-Agent")?;
+        let env = |name: &str| std::env::var(name).ok();
+        let ctx = assembly::LaunchContext {
+            workspace: &workspace,
+            home: &home,
+            role_prompt: &role_prompt,
+            env: &env,
+        };
+        let seed = assembly::assemble(&config, &ctx)?;
+        if self.print_seed {
+            // Variable names only: their values may be private.
+            print_json_value(serde_json::json!({
+                "script": seed.script,
+                "systemPrompt": seed.system_prompt,
+                "allowedTools": seed.allowed_tools,
+                "watches": seed.watches,
+                "inheritedEnv": seed.env.keys().collect::<Vec<_>>(),
+                "operatorEnv": seed.operator_env.keys().collect::<Vec<_>>(),
+            }))?;
+            return Ok(());
+        }
+        anyhow::bail!(
+            "the seeded launch needs the proxy's seed support (FM20), which this build \
+             does not have yet; use --print-seed to check the workspace's seed"
+        )
+    }
+}
+
+impl ManagerJournalArgs {
+    fn run(&self) -> anyhow::Result<()> {
+        use crate::manager_seed_assembly as assembly;
+        let workspace = absolute_workspace(&self.workspace)?;
+        let config = assembly::read_workspace_config(&workspace)?;
+        let window = self.window_tokens.unwrap_or(
+            usize::try_from(config.campaign.manager_journal_window_tokens).unwrap_or(usize::MAX),
+        );
+        print!("{}", assembly::journal_window(&workspace, &config, window)?);
+        Ok(())
+    }
 }
 
 /// The `evaluation` line of `ah manager status`: whether the evaluation
@@ -752,6 +838,8 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     match &args.command {
         ManagerCommands::Run(run_args) => run_args.run(workspace_root, ah_lib).await?,
+        ManagerCommands::Tui(tui_args) => tui_args.run(ah_lib)?,
+        ManagerCommands::Journal(journal_args) => journal_args.run()?,
         ManagerCommands::Status(status_args) => {
             let target = status_args.rest.client(config)?;
             let response: serde_json::Value = target.get_json("/api/v1/manager/status").await?;
