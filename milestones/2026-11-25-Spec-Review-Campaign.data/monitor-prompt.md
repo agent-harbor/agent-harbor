@@ -1,0 +1,27 @@
+# Monitor job prompt
+
+Recreate with CronCreate (`cron: 7,27,47 * * * *`, recurring) using this prompt.
+Last created 2026-11-25 as job 217cd4ab.
+
+SPEC-REVIEW CAMPAIGN MONITOR (manager window `spec-review`). Read-only check;
+launch no new work. The plan is
+`milestones/2026-11-25-Spec-Review-Campaign.milestones.org` in the worktree
+`~/ah/dev/agent-harbor-wt-spec-review` (branch `campaign/spec-review-fleet`),
+resume protocol in the sibling `.data/README.md`.
+
+1. Progress: `git log --oneline -5` and `git status --short` in the worktree.
+   Uncommitted campaign work older than 30 minutes is at risk: commit it
+   path-limited (see the friction log for how the hooks run; never `--no-verify`
+   except for a docs-only commit whose hook truly cannot run, and say so).
+2. Sessions the manager spawned: sub-agents, and fleet windows tagged
+   `@manager spec-review` (`fleet-campaign status`). Judge liveness by process,
+   never by file mtimes. Answer a waiting session only if the plan or specs
+   settle it; otherwise note it for the operator.
+3. Host health: `df -h /nix` against the 42 GiB floor, and any `nix develop` or
+   `ah` process the manager started, by PID.
+4. Online reviews (from M4 on): a review with no saved raw answer, or an answer
+   under 400 characters.
+
+Report to the operator only when something needs them; otherwise one line:
+`monitor: no change` plus the current milestone. Append anything notable to the
+friction log and commit it.

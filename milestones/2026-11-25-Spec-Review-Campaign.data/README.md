@@ -18,6 +18,20 @@ has lost its context can resume from the repository alone.
 6. Do not trust a previous session's claim that something ran. Check the
    artifact (bundle file, raw review answer, issue record) exists.
 
+## Manager window and monitoring
+
+- The manager session runs in tmux window `spec-review` (options `@role=manager`,
+  `@manager_session=<host>:claude:<id>`, `automatic-rename off`). Cite it as
+  `<host>:spec-review`. A restarted manager re-applies the same name and options.
+- A **session-only cron job** (every 20 minutes, at :07, :27 and :47) checks
+  commits, uncommitted work, spawned sessions (by process liveness), disk
+  against the 42 GiB floor, and saved review answers. It does not survive the
+  session and expires after 7 days. **Recreate it after every restart** with the
+  prompt recorded in `monitor-prompt.md`.
+- Every session the manager spawns on another host is a window named
+  `<topic>@spec-review`, launched with `fleet-campaign launch`, and is covered by
+  the same check.
+
 ## Contents
 
 | Path              | What                                                                                                                                                                                                                                                     |
