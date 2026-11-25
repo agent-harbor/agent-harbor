@@ -24,7 +24,6 @@ import {
   type JSX,
 } from 'solid-js';
 import { useLazyLoad, useLazyLoadBatch } from '../../hooks/useLazyLoad.js';
-import { useReducedMotion } from '../../hooks/useAccessibility.js';
 import { type HighlightRange } from '../../viewmodel/diff-viewer-vm.js';
 import { highlightLines, languageFromPath } from '../../lib/syntax-highlighter.js';
 
@@ -287,7 +286,7 @@ function renderLineContent(
   }
 
   // If we have Shiki HTML and no intra-line ranges, use it directly
-  // The "shiki" class is needed so the CSS rule `:root .shiki span { color: var(--shiki-dark) }` applies
+  // The "shiki" class keeps the transparent background app.css gives Shiki output
   if (highlightedHtml && (!highlightRanges || highlightRanges.length === 0)) {
     return (
       <span
@@ -502,8 +501,6 @@ function HunkExpander(): JSX.Element {
 // =============================================================================
 
 function DiffPlaceholder(props: { lineCount: number }): JSX.Element {
-  const { prefersReducedMotion } = useReducedMotion();
-
   return (
     <div
       class="flex flex-col gap-1 p-4 bg-surface-elevated rounded"
@@ -513,7 +510,7 @@ function DiffPlaceholder(props: { lineCount: number }): JSX.Element {
       <For each={Array.from({ length: Math.min(5, props.lineCount) })}>
         {() => (
           <div
-            class={`h-5 bg-default rounded ${prefersReducedMotion() ? '' : 'animate-pulse'}`}
+            class="h-5 animate-pulse rounded bg-surface-skeleton"
             style={{ width: `${60 + Math.random() * 30}%` }}
           />
         )}

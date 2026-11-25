@@ -72,7 +72,7 @@ use async_trait::async_trait;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// The executable name, and the variable that pins another binary (the
 /// convention every Agent Harbor adapter uses, e.g. `AH_GROK_BINARY`).
@@ -337,14 +337,62 @@ impl ZcodeAgent {
         Ok(serde_json::Value::Object(map))
     }
 
+    /// Agent Harbor's hooks for a launch, as ZCode's `hooks.events` map
+    /// (`docs/usage/09-hooks.md`; schema `packages/contracts/src/hooks`), or
+    /// `None` when the launch asked for none.
+    ///
+    /// - `snapshot_cmd` runs after every `Bash`, `Write` and `Edit` call. ZCode
+    ///   runs exactly one of `PostToolUse` and `PostToolUseFailure` per call,
+    ///   and a failed `Bash` may still have changed files, so both events get
+    ///   it.
+    /// - `activity_cmd` reports the turn boundaries: `Stop` (awaiting input)
+    ///   and `UserPromptSubmit` (resumed). ZCode has no `SubagentStop` event,
+    ///   so sub-agent boundaries are not reported.
+    ///
+    /// Each is a shell `command` hook whose failure is ignored (`|| true`), as
+    /// Claude Code's are (`claude::snapshot_hook_settings`).
+    pub fn hook_events_json(
+        activity_cmd: Option<&str>,
+        snapshot_cmd: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        let hook = |command: String, timeout_ms: u64| serde_json::json!({"type": "command", "command": command, "timeoutMs": timeout_ms});
+        let mut events = serde_json::Map::new();
+        if let Some(activity) = activity_cmd {
+            for (event, state) in [("Stop", "awaiting-input"), ("UserPromptSubmit", "resumed")] {
+                events.insert(
+                    event.into(),
+                    serde_json::json!([{
+                        "hooks": [hook(format!("{activity} --activity {state} || true"), 10_000)]
+                    }]),
+                );
+            }
+        }
+        if let Some(snapshot) = snapshot_cmd {
+            // A `|`-separated list of names is matched exactly, not as a regex.
+            let entry = serde_json::json!([{
+                "matcher": "Bash|Write|Edit",
+                "hooks": [hook(format!("{snapshot} || true"), 30_000)]
+            }]);
+            events.insert("PostToolUse".into(), entry.clone());
+            events.insert("PostToolUseFailure".into(), entry);
+        }
+        (!events.is_empty()).then_some(serde_json::Value::Object(events))
+    }
+
     /// The runtime config an isolated launch home gets: `existing` (a
     /// prepared or imported home keeps its own settings) with the launch's
     /// MCP servers merged into `mcp.servers` and `features.mcp` switched on
-    /// when there are any, and the UI locale pinned to English unless the
-    /// home already chose one (the output matcher reads English text).
+    /// when there are any, Agent Harbor's `hooks` (from [`Self::hook_events_json`])
+    /// appended to each event's list with `hooks.enabled` switched on, and the
+    /// UI locale pinned to English unless the home already chose one (the
+    /// output matcher reads English text).
+    ///
+    /// Hooks in this user-scope file need no workspace trust; project hooks
+    /// would (`zcode hooks trust`).
     pub fn runtime_config_json(
         existing: Option<serde_json::Value>,
         servers: &[McpServerConfig],
+        hook_events: Option<serde_json::Value>,
     ) -> AgentResult<serde_json::Value> {
         let mut root = match existing {
             Some(serde_json::Value::Object(map)) => map,
@@ -363,6 +411,23 @@ impl ZcodeAgent {
             };
             object_member(&mut root, "features").insert("mcp".into(), true.into());
             object_member(object_member(&mut root, "mcp"), "servers").extend(entries);
+        }
+        if let Some(serde_json::Value::Object(events)) = hook_events {
+            let hooks = object_member(&mut root, "hooks");
+            hooks.insert("enabled".into(), true.into());
+            let configured = object_member(hooks, "events");
+            for (event, entries) in events {
+                let serde_json::Value::Array(entries) = entries else {
+                    continue;
+                };
+                match configured.get_mut(&event) {
+                    // The home's own hooks for the event stay, ours follow.
+                    Some(serde_json::Value::Array(existing)) => existing.extend(entries),
+                    _ => {
+                        configured.insert(event, serde_json::Value::Array(entries));
+                    }
+                }
+            }
         }
         Ok(serde_json::Value::Object(root))
     }
@@ -383,6 +448,24 @@ impl ZcodeAgent {
             .filter(|m| !m.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("zai"))
+    }
+
+    /// A requested model (`--zcode-model` / `--model`) reaches ZCode only
+    /// through the provider file the adapter writes for an endpoint: ZCode has
+    /// no model flag, and the providers of the home it runs with otherwise
+    /// (the caller's `~/.zcode`, or a home without a projected account until
+    /// campaign M18) are not Agent Harbor's to rewrite. Such a launch still
+    /// runs, on ZCode's own default model, and says so rather than dropping
+    /// the request silently.
+    fn warn_unapplied_model(config: &AgentLaunchConfig) {
+        if let Some(model) = config.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            warn!(
+                requested_model = %model,
+                "ZCode selects its model only in its provider file, which Agent Harbor writes \
+                 for an --llm-api endpoint; this launch has none, so ZCode runs its own default \
+                 model"
+            );
+        }
     }
 
     /// Write `contents` to `path` with owner-only permissions (the provider
@@ -432,10 +515,25 @@ impl ZcodeAgent {
                         .to_string(),
                 ));
             }
+            if config.snapshot_cmd.is_some() || config.activity_cmd.is_some() {
+                // ZCode reads hooks only from its config files and has no
+                // per-process settings flag; a hook written into the caller's
+                // own ~/.zcode would fire in every later ZCode session on the
+                // host. So none is installed.
+                warn!(
+                    "ZCode launch uses your own home: Agent Harbor's snapshot and activity \
+                     hooks are not installed (ZCode reads hooks only from ~/.zcode); launch it \
+                     with an isolated home for continuous snapshots"
+                );
+            }
             debug!("ZCode launch uses the caller's own home; ~/.zcode is left alone");
+            Self::warn_unapplied_model(config);
             return Ok(());
         }
         let home = &config.home_dir;
+        if Self::base_url(config).is_none() {
+            Self::warn_unapplied_model(config);
+        }
         if let Some(url) = Self::base_url(config) {
             let key = config
                 .api_key
@@ -459,7 +557,10 @@ impl ZcodeAgent {
                 )));
             }
         };
-        let runtime = Self::runtime_config_json(existing, &config.mcp_servers)?;
+        let activity = config.activity_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
+        let snapshot = config.snapshot_cmd.as_deref().map(crate::snapshot::build_snapshot_command);
+        let hooks = Self::hook_events_json(activity.as_deref(), snapshot.as_deref());
+        let runtime = Self::runtime_config_json(existing, &config.mcp_servers, hooks)?;
         Self::write_private(&runtime_path, runtime.to_string().as_bytes()).await
     }
 
@@ -790,34 +891,25 @@ impl ZcodeAgent {
     }
 }
 
-/// Unit and real-binary tests.
-///
-/// Mocks: the real-binary test answers ZCode's model request with
-/// [`tests::AnthropicSseResponder`], a minimal in-test Anthropic Messages
-/// server that replies with one fixed text block — it stands in for the LLM
-/// API proxy, which the M2 scenario tests use instead. The output fixtures
-/// below are trimmed copies of what the 0.18.0 CLI (ZCode v4.0.0) printed
-/// against that responder. When no binary is available (`AH_ZCODE_BINARY`
-/// unset and no `zcode` on `PATH`) the real-binary test records a tracked
-/// skip (`ci_skip_tracker`) with the reason. Every run uses a throwaway
-/// HOME; no real credential file is read and no key is printed.
+/// Test helpers shared by the adapter's tests and the session writer's
+/// (`crate::zcode_session`): a per-test log, a minimal Anthropic Messages
+/// responder standing in for the model, the real binary's location, and a
+/// headless launch configuration.
 #[cfg(all(test, feature = "zcode"))]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
-    use ah_domain_types::{AgentOutputConfig, AgentUiStyle};
-    use std::collections::HashMap;
+    use ah_domain_types::AgentOutputConfig;
+    use ah_domain_types::AgentUiStyle;
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-    use std::time::Duration;
-    use tempfile::TempDir;
 
     /// A per-test log file holding the full output; a failure names it
     /// instead of printing it.
-    struct TestLog {
-        path: PathBuf,
+    pub(crate) struct TestLog {
+        pub(crate) path: PathBuf,
     }
 
     impl TestLog {
-        fn new(test: &str) -> Self {
+        pub(crate) fn new(test: &str) -> Self {
             let dir = std::env::temp_dir().join("ah-agents-zcode-test-logs");
             std::fs::create_dir_all(&dir).expect("create the test log directory");
             let path = dir.join(format!("{test}-{}.log", std::process::id()));
@@ -825,21 +917,21 @@ mod tests {
             Self { path }
         }
 
-        fn record(&self, section: &str, text: &str) {
+        pub(crate) fn record(&self, section: &str, text: &str) {
             let mut file =
                 std::fs::OpenOptions::new().append(true).open(&self.path).expect("open the log");
             let _ = writeln!(file, "── {section} ──\n{text}");
         }
 
         #[track_caller]
-        fn check(&self, condition: bool, message: &str) {
+        pub(crate) fn check(&self, condition: bool, message: &str) {
             if !condition {
                 self.fail(message);
             }
         }
 
         #[track_caller]
-        fn fail(&self, message: &str) -> ! {
+        pub(crate) fn fail(&self, message: &str) -> ! {
             self.record("FAILURE", message);
             let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
             panic!(
@@ -849,7 +941,7 @@ mod tests {
         }
     }
 
-    fn base_config(home: &Path, work: &Path) -> AgentLaunchConfig {
+    pub(crate) fn base_config(home: &Path, work: &Path) -> AgentLaunchConfig {
         AgentLaunchConfig::new(home)
             .working_dir(work)
             .copy_credentials(false)
@@ -861,6 +953,113 @@ mod tests {
                 non_interactive: true,
             })
     }
+
+    /// A minimal Anthropic Messages server: every POST is recorded (path and
+    /// body) and answered with one SSE text block, "hello from zcode test".
+    pub(crate) struct AnthropicSseResponder {
+        pub(crate) url: String,
+        pub(crate) requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl AnthropicSseResponder {
+        pub(crate) fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let seen = seen.clone();
+                    std::thread::spawn(move || Self::serve(stream, &seen));
+                }
+            });
+            Self { url, requests }
+        }
+
+        fn serve(stream: std::net::TcpStream, seen: &std::sync::Mutex<Vec<(String, String)>>) {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                return;
+            }
+            let path = request_line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let mut length = 0usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            seen.lock().unwrap().push((path, String::from_utf8_lossy(&body).into_owned()));
+            let event =
+                |name: &str, data: serde_json::Value| format!("event: {name}\ndata: {data}\n\n");
+            let mut sse = String::new();
+            sse += &event(
+                "message_start",
+                serde_json::json!({"type":"message_start","message":{"id":"msg_t","type":"message","role":"assistant","model":"glm-5.3","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
+            );
+            sse += &event(
+                "content_block_start",
+                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            );
+            sse += &event(
+                "content_block_delta",
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello from zcode test"}}),
+            );
+            sse += &event(
+                "content_block_stop",
+                serde_json::json!({"type":"content_block_stop","index":0}),
+            );
+            sse += &event(
+                "message_delta",
+                serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}),
+            );
+            sse += &event("message_stop", serde_json::json!({"type":"message_stop"}));
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+        }
+    }
+
+    /// The real `zcode` and whether the operator pinned it: `AH_ZCODE_BINARY`
+    /// when set (pinned), otherwise the first `zcode` on `PATH`.
+    pub(crate) fn zcode_binary() -> Option<(PathBuf, bool)> {
+        match std::env::var_os(ZCODE_BINARY_OVERRIDE_ENV) {
+            Some(pinned) if !pinned.is_empty() => Some((pinned.into(), true)),
+            _ => which::which(ZCODE_BINARY).ok().map(|found| (found, false)),
+        }
+    }
+}
+
+/// Unit and real-binary tests.
+///
+/// Mocks: the real-binary test answers ZCode's model request with
+/// [`test_support::AnthropicSseResponder`], a minimal in-test Anthropic Messages
+/// server that replies with one fixed text block — it stands in for the LLM
+/// API proxy, which the M2 scenario tests use instead. The output fixtures
+/// below are trimmed copies of what the 0.18.0 CLI (ZCode v4.0.0) printed
+/// against that responder. When no binary is available (`AH_ZCODE_BINARY`
+/// unset and no `zcode` on `PATH`) the real-binary test records a tracked
+/// skip (`ci_skip_tracker`) with the reason. Every run uses a throwaway
+/// HOME; no real credential file is read and no key is printed.
+#[cfg(all(test, feature = "zcode"))]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use ah_domain_types::{AgentOutputConfig, AgentUiStyle};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tempfile::TempDir;
 
     fn tui_config(home: &Path, work: &Path) -> AgentLaunchConfig {
         base_config(home, work).interactive(true).output_config(AgentOutputConfig {
@@ -1254,8 +1453,8 @@ mod tests {
             "mcp": { "servers": { "kept": { "type": "stdio", "command": "x" } } },
             "hooks": { "enabled": false }
         });
-        let runtime =
-            ZcodeAgent::runtime_config_json(Some(existing), &[stdio, http, sse]).expect("merge");
+        let runtime = ZcodeAgent::runtime_config_json(Some(existing), &[stdio, http, sse], None)
+            .expect("merge");
         log.record("runtime", &runtime.to_string());
         log.check(
             runtime.pointer("/ui/locale") == Some(&serde_json::json!("zh-CN")),
@@ -1301,7 +1500,7 @@ mod tests {
             "a stdio server without a command is refused",
         );
         log.check(
-            ZcodeAgent::runtime_config_json(Some(serde_json::json!([1])), &[]).is_err(),
+            ZcodeAgent::runtime_config_json(Some(serde_json::json!([1])), &[], None).is_err(),
             "a non-object runtime config is refused",
         );
     }
@@ -1421,92 +1620,6 @@ mod tests {
         );
     }
 
-    /// A minimal Anthropic Messages server: every POST is recorded (path and
-    /// body) and answered with one SSE text block, "hello from zcode test".
-    struct AnthropicSseResponder {
-        url: String,
-        requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    }
-
-    impl AnthropicSseResponder {
-        fn start() -> Self {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let seen = requests.clone();
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let seen = seen.clone();
-                    std::thread::spawn(move || Self::serve(stream, &seen));
-                }
-            });
-            Self { url, requests }
-        }
-
-        fn serve(stream: std::net::TcpStream, seen: &std::sync::Mutex<Vec<(String, String)>>) {
-            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).is_err() {
-                return;
-            }
-            let path = request_line.split_whitespace().nth(1).unwrap_or("").to_string();
-            let mut length = 0usize;
-            loop {
-                let mut header = String::new();
-                if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
-                    break;
-                }
-                if let Some((name, value)) = header.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        length = value.trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-            let mut body = vec![0u8; length];
-            let _ = reader.read_exact(&mut body);
-            seen.lock().unwrap().push((path, String::from_utf8_lossy(&body).into_owned()));
-            let event =
-                |name: &str, data: serde_json::Value| format!("event: {name}\ndata: {data}\n\n");
-            let mut sse = String::new();
-            sse += &event(
-                "message_start",
-                serde_json::json!({"type":"message_start","message":{"id":"msg_t","type":"message","role":"assistant","model":"glm-5.3","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
-            );
-            sse += &event(
-                "content_block_start",
-                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-            );
-            sse += &event(
-                "content_block_delta",
-                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello from zcode test"}}),
-            );
-            sse += &event(
-                "content_block_stop",
-                serde_json::json!({"type":"content_block_stop","index":0}),
-            );
-            sse += &event(
-                "message_delta",
-                serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}),
-            );
-            sse += &event("message_stop", serde_json::json!({"type":"message_stop"}));
-            let mut stream = stream;
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
-                sse.len()
-            );
-        }
-    }
-
-    /// The real `zcode` and whether the operator pinned it: `AH_ZCODE_BINARY`
-    /// when set (pinned), otherwise the first `zcode` on `PATH`.
-    fn zcode_binary() -> Option<(PathBuf, bool)> {
-        match std::env::var_os(ZCODE_BINARY_OVERRIDE_ENV) {
-            Some(pinned) if !pinned.is_empty() => Some((pinned.into(), true)),
-            _ => which::which(ZCODE_BINARY).ok().map(|found| (found, false)),
-        }
-    }
-
     /// The real binary, launched through the adapter, runs a headless turn
     /// against the endpoint it was given, in a synthetic home, with no
     /// onboarding: the first model request reaches `/v1/messages` with the
@@ -1579,6 +1692,88 @@ mod tests {
         log.check(
             home.path().join(".zcode/cli/db/db.sqlite").is_file(),
             "the session store lands in the synthetic home",
+        );
+    }
+
+    /// The ZCode M10 hook deliverable: an isolated launch home gets Agent
+    /// Harbor's snapshot hook (after `Bash`, `Write` and `Edit`, on success
+    /// and failure) and turn-boundary hooks at user scope, with `hooks.enabled`
+    /// on, after the home's own hooks; a launch that asks for none gets no
+    /// `hooks` key; the caller's own home is never written.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn zcode_snapshot_and_activity_hooks_go_into_the_user_runtime_config() {
+        let log = TestLog::new("zcode_snapshot_and_activity_hooks_go_into_the_user_runtime_config");
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        // The home already has a hook of its own.
+        let runtime_path = home.path().join(RUNTIME_CONFIG);
+        std::fs::create_dir_all(runtime_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &runtime_path,
+            serde_json::json!({"hooks": {"events": {"Stop": [{"hooks": [
+                {"type": "command", "command": "own-stop"}]}]}}})
+            .to_string(),
+        )
+        .unwrap();
+        // SAFETY: serial(env) — no other test reads the variable meanwhile.
+        unsafe { std::env::remove_var("AH_RECORDER_IPC_SOCKET") };
+        let agent = ZcodeAgent::with_binary("zcode");
+        agent
+            .prepare_launch(
+                base_config(home.path(), work.path())
+                    .prompt("hi")
+                    .snapshot_cmd("ah agent fs snapshot")
+                    .activity_cmd("ah agent notify"),
+            )
+            .await
+            .expect("prepare");
+        let runtime: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&runtime_path).unwrap()).unwrap();
+        log.record("runtime", &serde_json::to_string_pretty(&runtime).unwrap());
+        let hooks = &runtime["hooks"];
+        log.check(hooks["enabled"] == true, "hooks are enabled");
+        for event in ["PostToolUse", "PostToolUseFailure"] {
+            let entry = &hooks["events"][event][0];
+            log.check(
+                entry["matcher"] == "Bash|Write|Edit",
+                &format!("{event} matcher"),
+            );
+            log.check(
+                entry["hooks"][0]["command"] == "ah agent fs snapshot || true"
+                    && entry["hooks"][0]["type"] == "command",
+                &format!("{event} runs the snapshot command"),
+            );
+        }
+        let stop = hooks["events"]["Stop"].as_array().cloned().unwrap_or_default();
+        log.check(
+            stop.len() == 2
+                && stop[0]["hooks"][0]["command"] == "own-stop"
+                && stop[1]["hooks"][0]["command"]
+                    == "ah agent notify --activity awaiting-input || true",
+            "the home's own Stop hook stays, ours follows",
+        );
+        log.check(
+            hooks["events"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+                == "ah agent notify --activity resumed || true",
+            "UserPromptSubmit reports the resumed turn",
+        );
+
+        let plain = TempDir::new().unwrap();
+        agent
+            .prepare_launch(base_config(plain.path(), work.path()).prompt("hi"))
+            .await
+            .expect("prepare without hooks");
+        let runtime: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(plain.path().join(RUNTIME_CONFIG)).unwrap())
+                .unwrap();
+        log.check(
+            runtime.get("hooks").is_none(),
+            "no hooks without a hook command",
+        );
+        log.check(
+            ZcodeAgent::hook_events_json(None, None).is_none(),
+            "no events at all",
         );
     }
 }

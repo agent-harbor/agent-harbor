@@ -14,7 +14,8 @@ Top-level `ah` subcommands relevant to agent-driven work:
 - `ah implement` — execute a `.milestones.org` file end-to-end.
 - `ah review` — run code-review agents over a diff.
 - `ah branch` — create / enter / list / delete filesystem branches.
-- `ah claude`, `ah codex`, `ah goose`, `ah grok`, `ah muse`, `ah opencode` —
+- `ah claude`, `ah codex`, `ah goose`, `ah grok`, `ah minimax-code`, `ah muse`, `ah opencode`,
+  `ah zcode` —
   launch a coding agent with AHR session recording enabled.
 - `ah tui` — open the dashboard TUI.
 
@@ -52,8 +53,9 @@ set and others — 22 in total) that 0.1.3 and earlier do not provide under
 those names. Native Windows recipes use whatever `repro` is on your `PATH`, so
 an older one fails at _parse_ time with a message that names only the first
 missing import and never mentions versions at all. (The Nix dev shell pins its
-own `repro` through the `repro-pin` flake input, which the Reprobuild project
-materializer's tests use; it needs 0.2.13 or newer.)
+own `repro` at the organisation's Reprobuild pin, metacraft-github-actions
+`pins/reprobuild.json`, which the Reprobuild project materializer's tests use;
+it needs 0.2.13 or newer.)
 
 ```text
 repro.nim(88, 33) Error: cannot open file: repro_dsl_stdlib/packages/prek
@@ -166,9 +168,22 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
 `policies/agents-landing-queue.md`.
 
 - **Registered branch (the landing queue).** Your launcher or manager ran
-  `python3 scripts/land_queue.py register --branch <b> --session <host>:<window>`.
+  `python3 scripts/land_queue.py register --branch <b> --session <handle> --hub macbook-2012 [--manager <handle>]`.
+  Notices go to the handle's first word, verbatim, through the hub, which
+  resolves a session's full Name as `ah session show --server <hub> <handle>`
+  prints it (`<host>:<window>` for a fleet session) or its session id, never
+  a bare `<window>@<manager>`. Registering checks each handle that way and
+  refuses one the hub does not know, except a tmux window on the registering
+  host with no hub session behind it, which only the queue's `--remote-notify`
+  route reaches (it warns). With no hub named it refuses; `--unverified`
+  skips the check. A manager handle gets a copy of any notice the session
+  certainly missed.
   You `git push origin <b>`, which runs only the changed-file checks, never the
-  whole-workspace lint. Each push of a registered branch asks the queue to land
+  whole-workspace lint. The push reads the registration from the record store
+  above the checkout, or above its main checkout for a `git worktree add`
+  elsewhere; with neither, it stops before the lint and asks you to name one
+  (`AH_LANDING_STORE=<path>`, or `AH_LANDING_STORE=none` for an unregistered
+  branch, which is then linted whole). Each push of a registered branch asks the queue to land
   that tip, so push work in progress to an unregistered `<b>-wip` instead (it
   is gated like any unregistered push). The queue merges it into `agents` with
   other branches (up to 4), gates the merged tree once with the full pre-push

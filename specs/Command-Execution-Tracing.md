@@ -1,10 +1,10 @@
 ---
 title: Command Execution Tracing Design Rationale
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-24
 ---
 
-<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload toybox -->
+<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload toybox ISFIFO pipefs vmsplice PIPESTATUS -->
 
 # Command Execution Tracing Design Rationale
 
@@ -35,6 +35,234 @@ macOS 26.5.1 with SIP enabled, including the REST executor's launch shape (an MC
 with `/bin/bash -c 'exec …'` is released at its first JSON-RPC message) and the ACP agent the
 REST shape launches through `/bin/sh -c 'exec "$0" "$@"'`. Mechanism: § 7, "Drop-in replacements
 for the protected system binaries".
+
+<a id="pipeline-byte-counts"></a>
+
+### Pipeline byte counts (CET-AREQ2 – CET-AREQ7): the gap
+
+Operator requirement (2026-11-24), verbatim: "You should build the gaps that were identified."
+
+The gap these six requirements close: the WebUI draws a shell pipeline's stages with each
+stage's exit status and the bytes on each pipe
+([Activity-Feed-Presentation.md AFP-AREQ7](Activity-Feed-Presentation.md#afp-areq7-a-pipeline-reads-as-a-shell-line-its-stages-and-pipes-expand);
+`webui/shared/src/lib/activity-feed/feed-items.ts` `pipelineOf`), read from the
+`pipeline_stages` field of the command's `tool_result` event
+(`SessionToolResultEvent.pipeline_stages_json` in `crates/ah-rest-api-contract/src/types.rs`).
+Nothing in production fills that field. Observed (2026-11-24, from the code): the only
+constructor that sets it, `SessionEvent::tool_result_with_metrics`, is called by contract and
+e2e tests only; every production `tool_result` (`ah-agents` `recorder_ingest.rs`,
+`ah-tui` `record.rs`, `ah-rest-server` `acp_bridge.rs`, `executor.rs`) is built with
+`SessionEvent::tool_result`, which leaves it `None`. The tracer reports process starts
+(`CommandStart`), process ends (`CommandEnd`: exit code and signal), every write a process makes
+to its stdout or stderr (`CommandChunk`, sent from the `write`, `writev` and `sendmsg` hooks for
+descriptors the shim's fd table maps to stdout/stderr) and file writes (`FileWrite`). It does not
+say which pipe a descriptor is, does not count reads, and does not group processes into a
+pipeline. The `REC_PIPELINE_*` records [ah-agent-record.md](ah-agent-record.md) § "Pipeline
+capture" describes do not exist in the code. So the feed falls back to the stages it parses
+from the command text, with no byte counts and only the last stage's exit code (FST-28).
+
+The six requirements are owned here because the counts can only be taken by the tracer (the
+shim inside each stage's process); the consumers are named in each. They apply on Linux and
+macOS. On Windows the shim (`crates/ah-command-trace-shim/src/platform/windows.rs`) hooks
+`CreateProcessW` and the write paths but not the pipe handles a shell hands its children, so a
+Windows command carries no `pipeline_stages` (CET-AREQ7) until a Windows requirement is added.
+
+<a id="cet-areq2"></a>
+
+### CET-AREQ2: The tracer counts the bytes through each pipe of a shell pipeline, and each stage's exit `[status:proposed]`
+
+Stated as an outcome: for a command an agent runs whose shell script is one pipeline of two or
+more stages (`a | b | c`), the recorder knows, for each stage in pipeline order: the bytes the
+stage wrote to its stdout (for every stage but the last, the bytes written into the pipe after
+it), the bytes it read from its stdin pipe (every stage but the first), and how it ended (its
+exit code, or the signal that killed it).
+
+- **Stages.** The _pipeline's shell_ is the shell process the command's script runs in (the
+  tool call's `bash -c …` / `sh -c …`, or the shell an agent's wrapper `exec`s or `eval`s the
+  script in). Its stages are its direct children whose stdout and stdin are linked by pipes: the
+  stdout pipe of stage _k_ is the stdin pipe of stage _k + 1_. The chain is ordered by those
+  links, first stage being the one whose stdin is not a pipe of the chain. Children of the shell
+  that are not on the chain (a `$(…)` substitution, a command before `&&`) are not stages. A
+  process a stage starts (`xargs grep …`, `sh -c` inside a stage) is not a stage; what it writes
+  into the stage's pipe counts for the stage (counts are per pipe, see below). A script that
+  runs no chain of two or more stages, or more than one chain (`a | b && c | d`, `a | b; c | d`),
+  produces no stages in this requirement (CET-AREQ7).
+- **Pipe identity.** Each shim, when it self-reports (§ 1, after exec, outside the fork-to-exec
+  window), `fstat`s descriptors 0 and 1 and, for each that is a FIFO (`S_ISFIFO`), reports the
+  pipe's identity `(st_dev, st_ino)` in a new message `CommandStdio { command_id, stdin_pipe:
+Option<PipeId>, stdout_pipe: Option<PipeId> }`, appended last to the `Request` union of
+  `crates/ah-command-trace-proto/src/messages.rs` so every existing selector keeps its index.
+  - Linux: an anonymous pipe is an inode of `pipefs`; both ends `fstat` to the same
+    `(st_dev, st_ino)` for the pipe's lifetime.
+  - macOS: both ends of a `pipe(2)` pipe `fstat` to the same `st_ino`. This is relied on only
+    once `pipe_ends_share_an_identity` (below) passes on the macOS CI host; if it does not, the
+    pipeline's shell is the source instead: a new `pipe`/`pipe2` hook in it records each pipe's
+    two descriptors, and the `posix_spawn_file_actions_adddup2` and `dup2` hooks it already has
+    record which child got which end on 0 and 1 (a fork child's `dup2` record is a fixed-size
+    write on the connection the `fork` hook opened, as § 1 requires).
+  - The shim's fd table keeps each descriptor's pipe identity, cached at first use and updated
+    by the `dup*`, `close`, `close_range`, `closefrom` and `fcntl(F_DUPFD*)` hooks it already has,
+    so a `2>&1 |` stage's stderr writes into the pipe count as the pipe's.
+- **Bytes written** into a pipe are the sum of the successful writes any traced process makes to
+  a descriptor of that pipe: `write`, `writev`, `sendmsg` (hooked today), and on Linux `splice`,
+  `vmsplice`, `tee` and `sendfile` whose destination is the pipe (new hooks that count the
+  returned length only). Writes to fd 1 and 2 already travel as `CommandChunk`, one per write;
+  a write to a pipe on any other descriptor, and a Linux zero-copy write, is counted in the
+  `PipeIo` message below. The last stage's stdout is usually not a pipe of the chain (it is the
+  tool's capture); its count is the stdout writes of its process and the processes it starts,
+  from their `CommandChunk`s.
+- **Bytes read** out of a pipe are the sum of the successful reads any traced process makes from
+  a descriptor of that pipe: `read`, `readv`, `recvmsg`, and on Linux `splice` and `tee` whose
+  source is the pipe (new hooks).
+- **`PipeIo`.** The shim sends counts that do not travel as `CommandChunk` in a new message
+  `PipeIo { command_id, pipe: PipeId, direction: Read | Write, bytes, last: bool, timestamp_ns }`
+  (appended last to `Request`), a fixed-size frame built on the stack like `CommandEnd`'s
+  (§ 9: a read may happen in a signal handler). `bytes` is the delta since the previous frame for
+  that descriptor. Frames are coalesced to at most one per 50 ms per descriptor while I/O keeps
+  arriving; the `close`, `close_range`, `closefrom`, `exit` and `_exit` hooks flush them with
+  `last: true`. A process that ends without a `last` frame for a pipe it used (killed by a
+  signal) may have lost up to 50 ms of counts, so the recorder reports the counts that needed it
+  as unknown (CET-AREQ7); it never guesses.
+- **Exit.** A stage's exit is the `CommandEnd` of its process (the stage's pid; a stage that
+  `exec`s keeps its pid). A stage killed by a signal has `exit_code` `128 + signal` (what the
+  shell's `$PIPESTATUS` holds, so SIGPIPE under `| head` reads `141`) and `signal` set.
+- **Unobservable stages.** A stage whose image did not load the shim (a statically linked
+  binary, a protected binary with no drop-in replacement, § 7), or that the image judge
+  (`crates/ah-command-trace-shim/src/image_judge.rs`) finds makes its own system calls (a Go
+  binary), cannot be counted. Its pipe's counts from the other end still are (the writer's
+  count of pipe _k_ does not need the reader). A count that needed the unobservable process is
+  unknown.
+
+Observed by: `crates/ah-command-trace-e2e-tests` tests, each run on Linux and macOS:
+`pipeline_counts_bytes_on_each_pipe` (`head -c 10 /dev/zero | tr '\0' a | wc -c`: stage 1
+writes 10, stage 2 reads 10 and writes 10, stage 3 reads 10 and writes 3 (`10` and a newline); all
+exit 0); `pipeline_stage_killed_by_sigpipe` (`yes | head -c 5`: stage 2 writes 5 and
+reads at least 5, stage 1 has `exit_code` 141 and `signal` 13 and an `output_bytes` of at least
+stage 2's `input_bytes`); `pipeline_counts_a_stages_children_and_2_to_1`
+(`(echo a; sh -c 'echo b' >&2) 2>&1 | cat`: the pipe carries 4 bytes); and
+`pipe_ends_share_an_identity` (the two ends of one `pipe(2)` report one `PipeId`, two pipes report
+two).
+
+<a id="cet-areq3"></a>
+
+### CET-AREQ3: The command's result event carries the counts as `pipeline_stages` `[status:proposed]`
+
+Stated as an outcome: the `tool_result` session event of an agent's shell tool call whose
+command ran a pipeline (CET-AREQ2) carries `pipeline_stages`, one element per stage in pipeline
+order, in the shape of the contract type `PipelineStage`
+(`crates/ah-rest-api-contract/src/types.rs`, mirrored in `js-libs/rest-client/src/types.ts`):
+
+| Field          | Type                  | Meaning                                                                                                                                              |
+| -------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `command`      | string                | The basename of the program the stage's process last `exec`ed (`grep`); for a stage that ran in a forked shell without `exec`, the shell's (`bash`). |
+| `exit_code`    | integer, omitted      | The stage's exit code (`128 + signal` when killed). Omitted (Rust `None`, TS `null`/absent) while the stage has not ended, or when `skipped`.        |
+| `output_bytes` | integer (bytes)       | Bytes the stage wrote to its stdout: for every stage but the last, the bytes written into the pipe after it (CET-AREQ2).                             |
+| `skipped`      | boolean               | `false` for every stage of a pipeline (every stage of `a \| b` runs). Kept for the `&&`/`\|\|` chains a later requirement may cover.                 |
+| `input_bytes`  | integer (bytes), opt. | **New, optional.** Bytes the stage read from its stdin pipe. Omitted for the first stage and when unknown.                                           |
+| `signal`       | integer, opt.         | **New, optional.** The signal number that killed the stage. Omitted when it exited.                                                                  |
+
+`command`, `exit_code`, `output_bytes` and `skipped` are the existing fields, unchanged in name,
+type and unit. `input_bytes` and `signal` are approved by the operator (2026-11-25, verbatim: "Add
+both"); the producer that fills them is not built yet. They are additive: added to the Rust `PipelineStage` with
+`#[serde(default, skip_serializing_if = "Option::is_none")]` and to the TS interface as optional
+fields; a reader that does not know them ignores them (neither type denies unknown fields, and
+`feed-items.ts` reads only the fields it knows). The element is carried as the event's
+`pipeline_stages_json` bytes, built by `SessionEvent::tool_result_with_metrics`. The event's own
+`exit_code` stays the command's exit (the shell's), as today.
+
+- **Who joins them.** The recorder (`ah agent record`, `crates/ah-tui/src/record.rs`, which runs
+  the `CommandTraceBridge`) matches the tool call to its pipeline's shell by the tool call's
+  `command` argument, as Proxy-Driven-Command-Routing's allowlist does
+  (`ah_cmdtrace_allowlist::Allowlist::take_match`: the normalized command is a substring of the
+  shell's normalized argv), taking the first unmatched shell started after the `tool_use`. It
+  builds the `tool_result` with `tool_result_with_metrics` when the stages are known. The join is
+  one more correlation of the event-fusion buffer ([AHR-Event-Fusion.md](AHR-Event-Fusion.md),
+  `crates/ah-recorder/src/event_fusion.rs`, keyed by `tool_use_id`): a `tool_result` waits for its
+  pipeline's last `CommandEnd` at most 500 ms, then is written without the field (CET-AREQ7).
+  It is written once; no later event amends it.
+
+Observed by: `pipeline_tool_result_carries_pipeline_stages` in
+`tests/e2e-tests/acp-client-runs-scenario` (a scenario whose agent runs the first command of
+CET-AREQ2's test: the `tool_result` in the recording's AHR has three `pipeline_stages` with the
+counts and exit codes above, `command`s `head`/`tr`/`wc`), and a contract round-trip test
+`pipeline_stage_optional_fields_round_trip` (an element without `input_bytes`/`signal`
+serializes without them and parses back equal; one with them keeps them).
+
+<a id="cet-areq4"></a>
+
+### CET-AREQ4: The ACP bridge forwards `pipeline_stages` unchanged `[status:proposed]`
+
+Stated as an outcome: a tool result that crosses ACP keeps its `pipeline_stages` byte for byte.
+
+- When Harbor is the ACP agent (§ "ACP server mode"), the `tool_call_update` that completes a
+  shell tool call carries the stages as `_meta["agent.harbor"].pipelineStages`: the same JSON
+  array as the session event's `pipeline_stages`, its elements' field names unchanged
+  (snake_case, as the contract type serializes them; not re-cased into the camelCase of the
+  `pipelineStep` structure of [ACP.extensions.md](ACP.extensions.md)).
+- The REST server's ACP bridge (`crates/ah-rest-server/src/acp_bridge.rs`: the JSON
+  `tool_call_update` arm and the typed `acp::ToolCallUpdate` arm, both of which call
+  `SessionEvent::tool_result` today) builds the `tool_result` with
+  `tool_result_with_metrics`, passing that array through as `pipeline_stages` without parsing it
+  into fewer fields; an update without it gives an event without the field.
+
+Observed by: `acp_bridge_forwards_pipeline_stages` (an update with a two-stage
+`_meta["agent.harbor"].pipelineStages`, including an unknown extra field, becomes a `tool_result`
+whose `pipeline_stages` JSON equals the input array; an update without it has no
+`pipeline_stages` key).
+
+<a id="cet-areq5"></a>
+
+### CET-AREQ5: REST serves `pipeline_stages` on the live event and in the session's history `[status:proposed]`
+
+Stated as an outcome: the `tool_result` event carries `pipeline_stages` on the session's SSE
+stream (`GET /api/v1/sessions/{id}/events`), in its filtered history
+(`…/events?type=tool_result`), and in the paginated history
+(`GET /api/v1/sessions/{id}/events/history`), the same array in each, including after a server
+restart (the event is stored with the field and replayed from the store). See
+[REST-Service/API.md § Logs and Events](REST-Service/API.md#logs-and-events).
+
+Observed by: `session_history_keeps_pipeline_stages` in `crates/ah-rest-server/tests` (an event
+added with two stages is returned with them by the SSE stream and both history endpoints, before
+and after the server is restarted on the same store).
+
+<a id="cet-areq6"></a>
+
+### CET-AREQ6: The fixture converter carries `pipeline_stages` from a recording into the WebUI fixtures `[status:proposed]`
+
+Stated as an outcome: `scripts/ahr-to-webui-fixtures.py`'s `feed_events` copies the
+`tool_result`'s `pipeline_stages`, when it is a non-empty list, onto the `tool_execution` it
+builds from the `tool_use` + `tool_result` pair, every element and field as recorded; only the
+`command` strings go through the `Scrubber`. It never makes stages up: a result without the field
+gives a `tool_execution` without it. The docstring's mapping table says so.
+
+Observed by: a recorded fixture run (`scripts/record-webui-fixtures.sh`) whose scenario runs a
+pipeline yields a `tool_execution` with `pipeline_stages` in the generated feed, and the feed
+story of that recording shows the byte counters (AFP-AREQ7's component test, on recorded data);
+a unit test of `feed_events` over a hand-written wire (one result with stages, one without)
+checks both cases.
+
+<a id="cet-areq7"></a>
+
+### CET-AREQ7: Counts that are not known are absent, never zeros `[status:proposed]`
+
+Stated as an outcome: a reader can tell "not measured" from "nothing flowed".
+
+- A `tool_result` has no `pipeline_stages` key at all when: the command was not a pipeline of
+  two or more stages (CET-AREQ2 "Stages"); the session ran without the shim, or with a tracer
+  older than CET-AREQ2 (no `CommandStdio`); the platform is Windows; the join timed out
+  (CET-AREQ3); or any stage's `output_bytes` is unknown (an unobservable writer,
+  CET-AREQ2). `output_bytes` is a required field, so a stage whose count is unknown cannot be
+  sent as `0`; the whole field is left out and the WebUI shows its parsed stages with `stage
+results not recorded` (AFP-AREQ7).
+- Within a sent element, an unknown `input_bytes` is omitted, not `0`; `exit_code` is omitted
+  only for a stage that has not ended.
+- An empty array is never sent.
+
+Observed by: `pipeline_stages_absent_without_counts` (a non-pipeline command, a session without
+the shim, and a pipeline whose middle stage is a statically linked binary each give a
+`tool_result` with no `pipeline_stages` key, and no element anywhere has `output_bytes: 0`
+unless the stage wrote nothing: `true | cat` has stage 1 `output_bytes: 0` with stage 2
+`input_bytes: 0`).
 
 ## Passthrough Recorder Mode (New)
 

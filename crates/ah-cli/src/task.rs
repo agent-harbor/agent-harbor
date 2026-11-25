@@ -113,12 +113,15 @@ impl Drop for DetachedRemoteSession {
             // not keep the remote daemon's idle clock paused: release the
             // hold so the idle timeout still bounds the remote side.
             session.release_hold();
-            // Detach: keep the forwards alive for the detached agent. The
-            // `ssh -N -L` children survive this process's exit (they are
-            // separate processes); the remote daemon's idle-timeout reaps only
-            // the remote side. We `forget` rather than `drop` so
-            // `RemoteSession`'s own Drop (which tears the forwards down) does
-            // not run. Agent-exit supervision must own eventual local cleanup.
+            // Detach: keep the forwards alive for the detached agent. Their
+            // listeners live in the backgrounded ControlMaster (the
+            // `ssh -N -L` clients exit once they hand them over), which
+            // survives this process's exit and persists at least as long as
+            // the daemon's idle timeout (`RemoteSession::open`); the remote
+            // daemon's idle-timeout reaps only the remote side. We `forget`
+            // rather than `drop` so `RemoteSession`'s own Drop (which tears
+            // the forwards down) does not run. Agent-exit supervision must
+            // own eventual local cleanup.
             std::mem::forget(session);
             tracing::debug!(
                 "Detached remote session; forwards left alive for the detached agent, \
@@ -1464,6 +1467,17 @@ impl TaskCreateArgs {
     /// reached when the caller asked for the server route without naming a
     /// server.
     async fn local_rest_base_url(&self) -> Result<String> {
+        // On macOS the daemon is started by launchd only (DMI-AREQ1 decision
+        // D6): use the per-user daemon, started through launchd, and its REST
+        // endpoint. Elsewhere the port-based start is unchanged.
+        if ah_core::resident::launchd_route_applies_here() {
+            crate::rest_cli::ensure_local_daemon_started()
+                .await
+                .context("Failed to start the local daemon for --execution server")?;
+            return crate::rest_cli::local_daemon_rest_base_url_from_pid_file(
+                &crate::daemon::resolve_active_pid_file_path(),
+            );
+        }
         let server_port = ah_core::server_lifecycle::ensure_server_running(None)
             .await
             .context("Failed to start local REST server for --execution server")?;
@@ -1565,6 +1579,7 @@ impl TaskCreateArgs {
             priority: Some(detach_priority),
             description: None,
             name: None,
+            manager: None,
         };
         crate::detach::run_detachable(
             work,
@@ -2557,7 +2572,7 @@ impl TaskCreateArgs {
         use crate::remote;
 
         let defaults = remote::RemoteConfigDefaults::from_config_json(config_json);
-        let password_from_env = std::env::var("AH_REMOTE_PASSWORD").ok();
+        let password_from_env = ah_proc_contain::server_secrets::var("AH_REMOTE_PASSWORD").ok();
         let resolved = remote::resolve_remote_session(
             self.remote.transport,
             &self.remote,
@@ -2595,7 +2610,7 @@ impl TaskCreateArgs {
         use ah_remote_session::ServerMode;
 
         let defaults = remote::RemoteConfigDefaults::from_config_json(config_json);
-        let password_from_env = std::env::var("AH_REMOTE_PASSWORD").ok();
+        let password_from_env = ah_proc_contain::server_secrets::var("AH_REMOTE_PASSWORD").ok();
         // Funnel both `ah ssh` and the `ah task --remote` alias through one
         // resolver so the resolved config (transport + host/auth + backend mode)
         // is identical for identical inputs (SSH-Remote-Sessions §1.3). The
@@ -5635,7 +5650,7 @@ kind = "fixture"
             (
                 "stripe-finance",
                 "categories = [\"saas-connector\"]\n[connector_policy]\ndepartment = \"finance\"\n\
-                 allowed_egress_hosts = [\"api.stripe.com\"]\nread_only_tools = [\"stripe.balance.get\"]\n",
+                 allowed_egress_hosts = [\"api.stripe.com\"]\nread_only_tools = [{ tool = \"stripe.balance.get\", capability = \"payments.read\" }]\n",
             ),
             (
                 "finance-suite",

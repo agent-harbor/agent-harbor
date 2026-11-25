@@ -1,0 +1,437 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The fleet pulse (specs/Fleet-Balance/Fleet-Summary.md § WebUI
+ * presentation): the production sidebar with its top row (the strip and
+ * + New) and the production fleet dialog, driven by the production ViewModel
+ * over the stand-in services (`stand-ins/fleet-pulse.ts`, WTA-AREQ10). A story is a
+ * scenario, a sidebar width, or the dialog open on a view.
+ *
+ * Scenarios: on target and limited by backlog (the approved popup's example);
+ * above the target and limited by compute; below the target and limited by
+ * inference; "today" (what a server serves now: the activity stream and the
+ * account limits, every other read a gap); no activity stream; loading. The
+ * numbers are synthetic and appear only here: the live services never invent
+ * one.
+ */
+
+import { For, onMount } from 'solid-js';
+import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
+
+import { StorybookProviders } from '../../stories/MockProviders';
+import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
+import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
+import { createWorkspaceSidebarVM } from '../sidebar/workspace-sidebar-vm';
+import type { DialogView, Indicator } from './fleet-pulse-vm';
+import { createFleetPulseVM } from './fleet-pulse-vm';
+import { FleetPulseStrip, NewConversationButton, TOP_ROW_HEIGHT } from './FleetPulseStrip';
+import { stripOverflows } from './strip-fit';
+import { createSimFleetPulseServices, type SimScenario } from '../../stand-ins/fleet-sim';
+import {
+  createStandInFleetPulseServices,
+  type StandInBalanceShape,
+  type StandInCpu,
+  type StandInFleetOptions,
+  type StandInScenario,
+} from '../../stand-ins/fleet-pulse';
+
+const meta = {
+  title: 'Components/FleetPulse',
+  component: FleetPulseStrip,
+  parameters: { layout: 'fullscreen' },
+} satisfies Meta<typeof FleetPulseStrip>;
+
+export default meta;
+type Story = StoryObj<typeof meta>;
+
+/** The sidebar at `width` px over the fleet stand-in's `scenario`, its dialog open on `open`. */
+function sidebar(
+  scenario: StandInScenario,
+  options: {
+    width?: number;
+    open?: DialogView;
+    /** The indicator in focus when the dialog opens (the tile that was clicked). */
+    focus?: Indicator;
+    live?: boolean;
+    cpu?: StandInCpu;
+    noResponseTimes?: boolean;
+    balance?: StandInBalanceShape;
+  } = {},
+) {
+  const vm = createWorkspaceSidebarVM(
+    createStandInWorkspaceSidebarServices({
+      fleet: {
+        scenario,
+        ...(options.live ? { live: true, now: () => Date.now() } : {}),
+        ...(options.cpu ? { cpu: options.cpu } : {}),
+        ...(options.noResponseTimes ? { noResponseTimes: true } : {}),
+        ...(options.balance ? { balance: options.balance } : {}),
+      },
+    }),
+    { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
+  );
+  if (options.open) onMount(() => vm.fleet?.open(options.open, options.focus ?? null));
+  return (
+    <StorybookProviders>
+      <div
+        class="flex h-screen flex-col border-r border-bdr-subtle bg-surface-section"
+        style={{ width: `${options.width ?? 288}px` }}
+      >
+        <WorkspaceSidebar vm={vm} />
+      </div>
+    </StorybookProviders>
+  );
+}
+
+// ---- The sidebar's top row, in every state --------------------------------
+
+/** Burning near the target (87 %), limited by backlog: the normal glance. */
+export const SidebarOnTarget: Story = { render: () => sidebar('onTarget') };
+
+/** Burning over the target (▲, blue), limited by compute. */
+export const SidebarAboveTarget: Story = { render: () => sidebar('above') };
+
+/** Burning under the target (▼, amber), limited by inference. */
+export const SidebarBelowTarget: Story = { render: () => sidebar('below') };
+
+/** Nothing has answered yet: skeleton cells (no motion under reduced motion). */
+export const SidebarLoading: Story = { render: () => sidebar('loading') };
+
+/**
+ * What a server serves today: live activity (its series starts when the page
+ * opened, as there is no server history yet) and no balance ("Balance –"
+ * over dashed tracks).
+ */
+export const SidebarToday: Story = { render: () => sidebar('today') };
+
+/** A server with no activity stream (`501`): the designed unavailable strip. */
+export const SidebarUnavailable: Story = { render: () => sidebar('unavailable') };
+
+/** The 220 px minimum: the strip keeps active sessions and the burn. */
+export const SidebarNarrow: Story = { render: () => sidebar('above', { width: 220 }) };
+
+/** A widened sidebar: the strip adds "on you" (waiting on you). */
+export const SidebarWide: Story = { render: () => sidebar('onTarget', { width: 640 }) };
+
+/** The stand-in streaming a frame every 2 s against the real clock. */
+export const SidebarLive: Story = { render: () => sidebar('onTarget', { live: true }) };
+
+/** The sidebar over a simulated fleet streaming in real time (`stand-ins/fleet-sim.ts`). */
+function simSidebar(
+  scenario: SimScenario,
+  speed: number,
+  width = 288,
+  dialog?: { focus?: Indicator; today?: boolean },
+) {
+  const vm = createWorkspaceSidebarVM(
+    createStandInWorkspaceSidebarServices({
+      fleetServices: createSimFleetPulseServices({
+        scenario,
+        speed,
+        seed: 7,
+        ...(dialog?.today ? { today: true } : {}),
+      }),
+    }),
+    { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
+  );
+  if (dialog) onMount(() => vm.fleet?.open('overview', dialog.focus ?? null));
+  return (
+    <StorybookProviders>
+      <div
+        class="flex h-screen flex-col border-r border-bdr-subtle bg-surface-section"
+        style={{ width: `${width}px` }}
+      >
+        <WorkspaceSidebar vm={vm} />
+      </div>
+    </StorybookProviders>
+  );
+}
+
+type SimArgs = { scenario: SimScenario; speed: 1 | 10 };
+
+/**
+ * A simulated fleet driving the strip in real time through the same service
+ * interface the live SSE feeds: sessions start, wait and finish, the operator
+ * answers (or is away), the burn follows the sessions with bursts, machines'
+ * CPU varies and one drops offline now and then. Controls: the scenario and
+ * the speed (1× is real time).
+ */
+export const SidebarSimulated: StoryObj<SimArgs> = {
+  args: { scenario: 'busy', speed: 1 },
+  argTypes: {
+    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away', 'limit'] },
+    speed: { control: 'inline-radio', options: [1, 10] },
+  },
+  render: args => simSidebar(args.scenario, args.speed),
+};
+
+/** For the CPU measurement (scripts/measure-fleet-pulse-cpu.mjs): the strip live at 1×. */
+export const PerfLive: Story = { render: () => simSidebar('busy', 1) };
+
+/** The measurement's baseline: the same sidebar, its strip drawn once and still. */
+export const PerfStill: Story = { render: () => sidebar('onTarget') };
+
+// ---- The fleet CPU profile (the strip's third cell) ------------------------
+
+/** A healthy fleet: a straight line on the ideal; one machine offline (the dotted right end). */
+export const CpuHealthy: Story = {
+  render: () => sidebar('onTarget', { cpu: 'healthy', width: 360 }),
+};
+
+/** Under-used: half the machines idle, the line dipping below the ideal towards the right. */
+export const CpuUnderUsed: Story = {
+  render: () => sidebar('onTarget', { cpu: 'under', width: 360 }),
+};
+
+/** Overloaded: the line above the ideal at the left, its excess shaded toward red. */
+export const CpuOverloaded: Story = {
+  render: () => sidebar('above', { cpu: 'overloaded', width: 360 }),
+};
+
+/** 500 machines: each pixel column averages several, an overload dot where one is hot; a tenth offline, their share the dotted right end. */
+export const CpuManyMachines: Story = {
+  render: () => sidebar('onTarget', { cpu: 'many', width: 360 }),
+};
+
+/** 3 machines, none offline: three points. */
+export const CpuFewMachines: Story = {
+  render: () => sidebar('onTarget', { cpu: 'few', width: 360 }),
+};
+
+/** Every machine offline: no line, the box a dotted baseline, "0/6". */
+export const CpuAllOffline: Story = {
+  render: () => sidebar('onTarget', { cpu: 'allOffline', width: 360 }),
+};
+
+/** The server reports no CPU: the dashed ideal alone, "CPU –". */
+export const CpuUnavailable: Story = {
+  render: () => sidebar('onTarget', { cpu: 'unavailable', width: 360 }),
+};
+
+/** No answer times recorded yet: the strip shows the longest wait now (⧗). */
+export const SidebarOldestWait: Story = {
+  render: () => sidebar('onTarget', { noResponseTimes: true, width: 360 }),
+};
+
+// ---- The dialog -----------------------------------------------------------
+
+/** The overview: vital signs, balance, remedies, fleet rows. */
+export const DialogOnTarget: Story = { render: () => sidebar('onTarget', { open: 'overview' }) };
+
+/** Above target, compute-bound: rent and reclaim remedies. */
+export const DialogAboveTarget: Story = { render: () => sidebar('above', { open: 'overview' }) };
+
+/** Below target, inference-bound: sign-in and upgrade remedies. */
+export const DialogBelowTarget: Story = { render: () => sidebar('below', { open: 'overview' }) };
+
+/**
+ * What a server serves today: the vital signs and the accounts row are real;
+ * the balance and remedies say what the server must add, and the factors stay
+ * clickable.
+ */
+export const DialogToday: Story = { render: () => sidebar('today', { open: 'overview' }) };
+
+/** No activity stream either. */
+export const DialogUnavailable: Story = {
+  render: () => sidebar('unavailable', { open: 'overview' }),
+};
+
+/** Every read still in flight. */
+export const DialogLoading: Story = { render: () => sidebar('loading', { open: 'overview' }) };
+
+// ---- The drill-downs ------------------------------------------------------
+
+/** Compute on a 500-machine fleet: the profile averages several machines a pixel. */
+export const DrillComputeMany: Story = {
+  render: () => sidebar('onTarget', { open: 'compute', cpu: 'many' }),
+};
+
+/** Compute on a healthy 6-machine fleet. */
+export const DrillComputeHealthy: Story = {
+  render: () => sidebar('onTarget', { open: 'compute', cpu: 'healthy' }),
+};
+
+/** Compute: the CPU profile, supply and throughput, executor CPU, CPU-induced inference loss, sessions per machine. */
+export const DrillCompute: Story = { render: () => sidebar('above', { open: 'compute' }) };
+
+/** Inference: supply, compute idle for want of accounts, the account windows. */
+export const DrillInference: Story = { render: () => sidebar('below', { open: 'inference' }) };
+
+/** Backlog: supply, ready and running work, starved capacity, waiting on you. */
+export const DrillBacklog: Story = { render: () => sidebar('onTarget', { open: 'backlog' }) };
+
+/** Compute on a server of today: CPU history is a gap; sessions per machine are live. */
+export const DrillComputeToday: Story = { render: () => sidebar('today', { open: 'compute' }) };
+
+/** Inference on a server of today: the account windows are served, the balance history is not. */
+export const DrillInferenceToday: Story = { render: () => sidebar('today', { open: 'inference' }) };
+
+/** Backlog on a server of today. */
+export const DrillBacklogToday: Story = { render: () => sidebar('today', { open: 'backlog' }) };
+
+/** The strip opens the dialog; a factor opens its drill-down; back returns. */
+export const OpenAndDrill: Story = {
+  render: () => sidebar('above'),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
+    await userEvent.click(await canvas.findByTestId('fleet-pulse-strip'));
+    await userEvent.click(await body.findByTestId('fleet-factor-compute'));
+    await expect(await body.findByTestId('fleet-chart-compute-supply')).toBeVisible();
+    await userEvent.click(body.getByTestId('fleet-back'));
+    await expect(await body.findByTestId('fleet-balance')).toBeVisible();
+  },
+};
+
+// ---- Nothing truncates --------------------------------------------------------
+
+/** Every strip state, for the fit check. */
+const FIT_STATES: Array<[string, StandInFleetOptions]> = [
+  ['on target', { scenario: 'onTarget' }],
+  ['above target', { scenario: 'above' }],
+  ['below target', { scenario: 'below' }],
+  ['today', { scenario: 'today' }],
+  ['no stream', { scenario: 'unavailable' }],
+  ['loading', { scenario: 'loading' }],
+  ['longest wait', { scenario: 'onTarget', noResponseTimes: true }],
+  ['12 waiting', { scenario: 'below', waitingOnYou: 12 }],
+  ['cpu healthy', { scenario: 'onTarget', cpu: 'healthy' }],
+  ['cpu under-used', { scenario: 'onTarget', cpu: 'under' }],
+  ['cpu overloaded', { scenario: 'above', cpu: 'overloaded' }],
+  ['cpu 500', { scenario: 'onTarget', cpu: 'many' }],
+  ['cpu 3', { scenario: 'onTarget', cpu: 'few' }],
+  ['cpu all offline', { scenario: 'onTarget', cpu: 'allOffline' }],
+  ['cpu unavailable', { scenario: 'onTarget', cpu: 'unavailable' }],
+];
+
+/**
+ * The sidebar's top row (its header's 8 px insets taken off) at the default
+ * 288 px sidebar and the 220 px minimum.
+ */
+const FIT_ROWS: Array<[string, number]> = [
+  ['288', 288 - 16],
+  // The narrowest row that shows three cells: the tightest third.
+  ['266', 266 - 16],
+  ['220', 220 - 16],
+];
+
+/**
+ * Every strip state at the default and the minimum sidebar width. Its play
+ * function fails when any text overflows its box or any cell runs past the
+ * strip (Fleet-Summary.md § The top row → Widths).
+ */
+export const StripFits: Story = {
+  render: () => (
+    <StorybookProviders>
+      <div class="flex gap-6 bg-surface-section p-4" data-testid="strip-fits">
+        <For each={FIT_ROWS}>
+          {([label, width]) => (
+            <div class="space-y-2">
+              <div class="text-[11px] text-secondary">{label} px sidebar</div>
+              <For each={FIT_STATES}>
+                {([state, options]) => {
+                  const vm = createFleetPulseVM(createStandInFleetPulseServices(options));
+                  return (
+                    <div>
+                      <div class="text-[10px] text-muted">{state}</div>
+                      <div
+                        class={`@container/pulse flex ${TOP_ROW_HEIGHT} items-stretch gap-pulse`}
+                        style={{ width: `${width}px` }}
+                        data-fit-row={`${label}/${state}`}
+                      >
+                        <FleetPulseStrip vm={vm} />
+                        <NewConversationButton onClick={() => {}} selected={false} />
+                      </div>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          )}
+        </For>
+      </div>
+    </StorybookProviders>
+  ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByTestId('strip-fits');
+    // Let the stand-ins answer and the container queries settle.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    await expect(stripOverflows(canvasElement)).toEqual([]);
+  },
+};
+
+// ---- The bottleneck in the dialog ---------------------------------------------
+
+/** Balanced: "There is no bottleneck", every capacity bar on the rule. */
+export const BottleneckBalanced: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', balance: 'balanced' }),
+};
+
+/** Your answers are the bottleneck. */
+export const BottleneckOperator: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', balance: 'operatorBound' }),
+};
+
+/** Two bottlenecks at once (ready work and machines). */
+export const BottleneckTwo: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', balance: 'twoBinding' }),
+};
+
+/** The operator not measured: the bottleneck is not known. */
+export const BottleneckUnknown: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', balance: 'unknownOperator' }),
+};
+
+/** No ready work: nothing can run. */
+export const BottleneckZero: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', balance: 'zero' }),
+};
+
+// ---- The dialog opened from a tile ---------------------------------------------
+
+/** Clicking the sessions tile: the sessions indicator in focus at the top. */
+export const DialogFromSessions: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', focus: 'sessions' }),
+};
+
+/** Clicking the tok/s tile. */
+export const DialogFromBurn: Story = {
+  render: () => sidebar('above', { open: 'overview', focus: 'burn' }),
+};
+
+/** Clicking the cpu tile, on an overloaded fleet. */
+export const DialogFromCpu: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', focus: 'cpu', cpu: 'overloaded' }),
+};
+
+/** The dialog over the simulated fleet, live; controls: the scenario and the speed. */
+export const DialogSimulated: StoryObj<SimArgs> = {
+  args: { scenario: 'busy', speed: 10 },
+  argTypes: {
+    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away', 'limit'] },
+    speed: { control: 'inline-radio', options: [1, 10] },
+  },
+  render: args => simSidebar(args.scenario, Number(args.speed), 288, { focus: 'cpu' }),
+};
+
+/**
+ * Near the practical limit: your answers are the bottleneck, but the manager
+ * already resolves most blocked sessions and you have put in long hours, so
+ * the dialog reassures instead of asking you to answer faster.
+ */
+export const DialogNearLimit: Story = {
+  render: () => simSidebar('limit', 10, 288, {}),
+};
+
+/** The simulated busy fleet on a server of today: every gap's designed state, the indicators since the page opened. */
+export const DialogSimulatedToday: Story = {
+  render: () => simSidebar('busy', 10, 288, { today: true }),
+};
+
+/** The operator's drill-down: supply, response latency, waiting, capacity waiting on you, who answered. */
+export const DrillOperator: Story = {
+  render: () => sidebar('onTarget', { open: 'operator', balance: 'operatorBound' }),
+};

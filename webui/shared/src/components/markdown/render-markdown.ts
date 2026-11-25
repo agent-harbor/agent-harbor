@@ -37,6 +37,12 @@ export interface RenderMarkdownOptions {
    * distinct prefix to keep ids and `#fragment` links unique.
    */
   idPrefix?: string;
+  /**
+   * Reflow paragraphs: a single line break is a space (CommonMark), for
+   * text written hard-wrapped in a source file (a plan's Implementation
+   * Details). Default false: line breaks are kept, as a typed prompt has them.
+   */
+  reflow?: boolean;
 }
 
 /** Tags the sanitizer keeps. Everything else (img, svg, iframe, form, style, script…) is dropped. */
@@ -75,6 +81,7 @@ const ALLOWED_TAGS = [
   'thead',
   'tr',
   'ul',
+  'wbr',
 ];
 
 const ALLOWED_ATTR = [
@@ -158,6 +165,9 @@ function isCitationMarker(text: string): boolean {
   return /^\s*\[?\s*(?:\d{1,3}|[†‡*])\s*\]?\s*$/.test(text);
 }
 
+/** Inline code up to this many characters is kept on one line. */
+const INLINE_CODE_NOWRAP_MAX = 24;
+
 function createRenderer(): Partial<Renderer> & ThisType<Renderer> {
   const defaults = new Renderer();
   return {
@@ -199,6 +209,16 @@ function createRenderer(): Partial<Renderer> & ThisType<Renderer> {
         `<span class="md-image-badge">Image</span> <span class="md-image-alt">${label}</span> ` +
         `<span class="md-image-domain">${escapeHtml(domain)}</span></a>`
       );
+    },
+
+    // Inline code keeps an identifier whole (markdown.css `.md-code-token`):
+    // a short token never wraps; a long one (a path, a long branch name) may
+    // break after its path separators first, anywhere only as a last resort.
+    codespan(token: Tokens.Codespan): string {
+      const html = defaults.codespan.call(this, token);
+      return token.text.length <= INLINE_CODE_NOWRAP_MAX
+        ? html.replace('<code>', '<code class="md-code-token">')
+        : html.replace(/([/\\])(?=[^<]*<\/code>)/g, '$1<wbr>');
     },
 
     code({ text, lang }: Tokens.Code): string {
@@ -261,24 +281,26 @@ export function renderMarkdownToSafeHtml(
   options: RenderMarkdownOptions = {},
 ): string {
   const idPrefix = (options.idPrefix ?? 'md-').replace(/[^\w-]/g, '');
-  const key = typeof source === 'string' ? source : '';
+  const text = typeof source === 'string' ? source : '';
+  const breaks = !options.reflow;
+  const key = breaks ? text : `reflow:${text}`;
   // Without a sanitizer (server-side rendering): escaped plain text, uncached.
-  if (!getPurifier()) return renderPlainText(stripProviderMarkers(key));
+  if (!getPurifier()) return renderPlainText(stripProviderMarkers(text));
   let html = cache.get(key);
   if (html === undefined) {
-    html = renderUncached(key, CACHE_PREFIX);
+    html = renderUncached(text, CACHE_PREFIX, breaks);
     if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value!);
     cache.set(key, html);
   }
   return html.split(CACHE_PREFIX).join(idPrefix);
 }
 
-function renderUncached(source: string, idPrefix: string): string {
+function renderUncached(source: string, idPrefix: string, breaks: boolean): string {
   const text = stripProviderMarkers(typeof source === 'string' ? source : '');
   const purify = getPurifier();
   if (!purify) return renderPlainText(text);
 
-  const marked = new Marked({ gfm: true, breaks: true, async: false });
+  const marked = new Marked({ gfm: true, breaks, async: false });
   marked.use(
     markedFootnote({
       prefixId: `${idPrefix}fn-`,

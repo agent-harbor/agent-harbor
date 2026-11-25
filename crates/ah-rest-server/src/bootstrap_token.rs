@@ -227,7 +227,9 @@ impl BootstrapState {
     /// `None` when the hub state directory is not configured (the hub is then
     /// not a bootstrap-token hub).
     pub fn from_process_env() -> Result<Option<Self>, BootstrapError> {
-        let nonempty = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let nonempty = |name: &str| {
+            ah_proc_contain::server_secrets::var(name).ok().filter(|v| !v.trim().is_empty())
+        };
         let Some(state_dir) = nonempty(STATE_DIR_ENV) else {
             return Ok(None);
         };

@@ -1,0 +1,57 @@
+#+TITLE: A session naming an agent its cloud guest lacks fails late, with a bare execvp error
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =agents= at =e728e5b8ba9=, by reading the code (not observed on a guest)
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (=resolve_agent_binary=, =execute_agent=, =agent_failure_stderr=), crates/ah-cli/src/server/drop_privs_exec.rs
+  :END:
+
+* Observed
+
+  On a cloud session guest (the AWS session image or the plain-base
+  fallback), =ExecuteAgent= for an agent whose CLI is not installed:
+
+  - =resolve_agent_binary= finds no =/usr/local/bin/<agent>= and returns the
+    bare name;
+  - the spawn goes through the sudoers bridge to
+    =ah server drop-privs-exec ... -- <agent> <args>=, whose =execvp= fails
+    with =ENOENT=, so the helper bails with
+    =execvp of '<agent>' failed: "ENOENT: No such file or directory"=
+    (the errno's message, formatted with ={:?}=, so in quotes) and =ah=
+    exits 1;
+  - the session's stderr becomes
+    =agent '<agent>' exited with status 1; PTY output tail:= followed by
+    =Error: execvp of '<agent>' failed: "ENOENT: No such file or directory"=.
+
+  So the failure names the binary but not that the guest carries no such
+  agent CLI, reads like an internal error (the quoted errno), and arrives only
+  after the instance was launched, provisioned and enrolled: the launch's
+  cost is spent first. Nothing checks, before =RunInstances=, that the
+  session's agent is one the image carries.
+
+* Expected
+
+  Not specified. Proposed: the session fails with a diagnostic that says the
+  guest has no CLI for that agent and lists the agents it carries; and, where
+  the launcher can know it (the session image's pins,
+  specs/Cloud-VM-Base-Images.md §3.0 "Agent CLIs"), a launch whose agent the
+  target cannot run is refused before =RunInstances=, as CVA-AREQ2 refuses
+  credentials it cannot carry (specs/Cloud-VM-Adapters.md). The current
+  behaviour is stated in specs/Cloud-VM-Adapters.md, "Running a session on a
+  plain base instance (CVA-AREQ3)", "The agent CLI: none is installed".
+
+* Evidence
+
+  Inferred from the code at =e728e5b8ba9=: =resolve_agent_binary= (canonical
+  path, else the bare name), the drop-target branch of =execute_agent=
+  (=sudo -n -E -- ah ... drop-privs-exec=), =DropPrivsExec='s =execvp= and
+  its =bail!=, and =agent_failure_stderr=. Not run: reproducing it needs a
+  guest with the sudoers bridge (the NSP10 local VM test,
+  =tests/nsp10-session-guest/run.sh=, with an agent name the VM lacks).
+
+* Related
+
+  - [[file:2026-11-24-the-in-vm-executor-passes-an-opencode-sessions-prompt-as-the-project-directory.org]]
+  - milestones/2026-11-13-Named-Starting-Points.milestones.org, NSP11

@@ -11,7 +11,11 @@ use ah_lib_loader::AhLib;
 use anyhow::Context as _;
 
 /// `ah review milestone <ID> [FILE]`: run the integrity + completion gate for a
-/// milestone and, on pass, close it (flip `:status:` to `completed`).
+/// milestone and, on pass, close it (flip `:status:` to `completed`) and
+/// record the passed review as `:review: passed <date> by <who>`, from which
+/// the AREQ ledger computes the `reviewed` stage separately from
+/// `implemented` (`specs/Manager-Agent.md` FM-AREQ42; operator decision,
+/// 2026-11-24).
 ///
 /// This delegates to the same `ah milestone complete` check-then-close logic so
 /// the gate lives in exactly one place; `ah review` is the outer loop's single
@@ -57,9 +61,63 @@ pub(crate) async fn review_milestone(
             args.id
         )
     })?;
+    let plan = crate::milestone::resolve_milestone_file(args.file.as_deref(), &repo_root)?;
+    let record = review_record(
+        chrono::Utc::now().date_naive(),
+        &reviewer(args.reviewer.as_deref()),
+    );
+    crate::milestone::set_milestone_property_on_disk(&plan, &args.id, "review", &record)
+        .with_context(|| {
+            format!(
+                "milestone {} closed, but its passed review could not be recorded",
+                args.id
+            )
+        })?;
     println!(
-        "\nReview passed: milestone {} closed via the completion gate.",
+        "\nReview passed: milestone {} closed via the completion gate (:review: {record}).",
         args.id
     );
     Ok(())
+}
+
+/// The `:review:` value of a review that passed on `date`, by `who`.
+fn review_record(date: chrono::NaiveDate, who: &str) -> String {
+    format!("passed {} by {who}", date.format("%Y-%m-%d"))
+}
+
+/// Who reviewed: `flag` when given, else the running session
+/// (`AH_SESSION_ID`), else the operating-system user, else `unknown`. Blank
+/// values are skipped; whitespace inside one is kept to one line.
+fn reviewer(flag: Option<&str>) -> String {
+    let from_env = |name: &str| std::env::var(name).ok();
+    [
+        flag.map(str::to_string),
+        from_env("AH_SESSION_ID"),
+        from_env("USER"),
+        from_env("USERNAME"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|who| who.split_whitespace().collect::<Vec<_>>().join(" "))
+    .find(|who| !who.is_empty())
+    .unwrap_or_else(|| "unknown".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_passed_review_is_recorded_with_its_date_and_reviewer() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 24).expect("a date");
+        assert_eq!(
+            review_record(date, "reviewer-1"),
+            "passed 2026-11-24 by reviewer-1"
+        );
+    }
+
+    #[test]
+    fn the_reviewer_flag_wins_and_is_kept_to_one_line() {
+        assert_eq!(reviewer(Some("  an  operator\n")), "an operator");
+    }
 }

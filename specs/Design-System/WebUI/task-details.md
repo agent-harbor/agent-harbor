@@ -228,7 +228,7 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 ## 5. Colour and contrast (across regions)
 
 - **TDP-32** One calm background for the four regions
-  ([TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-chat-feed-on-one-background)),
+  ([TDP-AREQ23](../../WebUI-Task-Details-Page.md#tdp-areq23-the-central-column-is-a-cardless-activity-feed-on-one-background)),
   separated by one 1 px border token that is visible (≥ 1.15:1) but quiet
   (≤ 1.6:1); tonal separation of a whole region is allowed only if the
   master brief adopts it for every page.
@@ -256,7 +256,7 @@ Measured on `pages-taskdetails--default` (viewport height 1000):
 - **TDP-38** Page shortcuts (Next `Alt+]`, priority keys, `Ctrl+K`) do not
   fire while typing in an input or the terminal.
 - **TDP-39** Sidebar toggle, maximize and restore animate width ≤ 150 ms
-  (WHOME-AREQ3), instantly under `prefers-reduced-motion`; no infinite
+  (WHOME-AREQ3), instantly with motion off (Design-System.md § Motion); no infinite
   animation on an idle page or under the terminal
   ([PLB-AREQ9](../../WebUI-Task-Page-Load-Budget.md#plb-areq9-no-infinite-animation-runs-on-an-idle-page),
   [TDP-AREQ15](../../WebUI-Task-Details-Page.md#tdp-areq15-no-infinite-animation-runs-while-the-terminal-is-shown)).

@@ -9836,6 +9836,23 @@ pub struct AutocompleteResponse {
     /// Matching commands (present when `"commands"` type requested)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<AutocompleteCommand>>,
+    /// The workspace terms' ghost text: what every term shares after the
+    /// query, then the rest of the shortest (present with `workspace-terms`).
+    #[serde(
+        rename = "workspaceTermsGhost",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_terms_ghost: Option<AutocompleteGhost>,
+}
+
+/// The two parts of a completion's ghost text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AutocompleteGhost {
+    pub shared: String,
+    pub shortest: String,
 }
 
 /// A workspace in the catalog (`specs/Workspace-Repositories.md` "Identity").
@@ -11808,6 +11825,15 @@ pub struct CreateSessionRequest {
     /// record, marked superseded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replace: bool,
+
+    /// The Manager's consent for this session: which waiting items it may
+    /// answer and when it evaluates them. The same block as
+    /// [`CreateTaskRequest::manager`], stored with the session and enforced
+    /// the same way (`specs/Manager-Agent.md` FM-AREQ8). An interactive
+    /// session that carries it lets the Manager answer its questions and
+    /// permission requests mid-session. Omitted, the Manager drafts only.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub manager: Option<ManagerRequest>,
 }
 
 /// Response body for session creation.

@@ -17,7 +17,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
-import { InstructionsCard } from '../InstructionsCard';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
 
 describe('M0.6: InstructionsCard Component Tests', () => {
   afterEach(() => {
@@ -297,7 +297,7 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
       const indicator = screen.getByTestId('fork-indicator');
       expect(indicator).toBeTruthy();
-      expect(indicator.textContent).toContain('Fork Point');
+      expect(indicator.textContent).toContain('Fork Instructions');
     });
 
     it('does not show fork indicator when not in fork mode', () => {
@@ -307,11 +307,60 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(indicator).toBeFalsy();
     });
 
-    it('applies yellow accent border in fork mode', () => {
+    it('keeps its normal edge in fork mode (the operator, 2026-11-25: no yellow borders)', () => {
       render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
 
       const card = screen.getByTestId('instructions-card');
-      expect(card.classList.contains('border-status-waiting/50')).toBe(true);
+      expect(card.className).not.toMatch(/status-waiting/);
+      expect(card.classList.contains('border-bdr-interactive')).toBe(true);
+      expect(screen.getByTestId('fork-indicator').className).not.toMatch(/border/);
+    });
+
+    it("the label's × cancels the fork; without a handler there is no ×", () => {
+      const onCancelFork = vi.fn();
+      render(() => (
+        <InstructionsCard onSubmit={() => {}} isForkMode={true} onCancelFork={onCancelFork} />
+      ));
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel the fork' }));
+      expect(onCancelFork).toHaveBeenCalledTimes(1);
+      cleanup();
+      render(() => <InstructionsCard onSubmit={() => {}} isForkMode={true} />);
+      expect(screen.queryByRole('button', { name: 'Cancel the fork' })).toBeNull();
+    });
+
+    it('Esc in the field cancels the fork and is marked handled', () => {
+      const onCancelFork = vi.fn();
+      const onPromptKeyDown = vi.fn();
+      render(() => (
+        <InstructionsCard
+          onSubmit={() => {}}
+          isForkMode={true}
+          onCancelFork={onCancelFork}
+          onPromptKeyDown={onPromptKeyDown}
+        />
+      ));
+      const escape = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      screen.getByTestId('instructions-input').dispatchEvent(escape);
+      expect(onCancelFork).toHaveBeenCalledTimes(1);
+      expect(escape.defaultPrevented).toBe(true);
+      expect(onPromptKeyDown).not.toHaveBeenCalled();
+    });
+
+    it('Esc outside fork mode is left to the page', () => {
+      const onCancelFork = vi.fn();
+      render(() => <InstructionsCard onSubmit={() => {}} onCancelFork={onCancelFork} />);
+      const escape = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      screen.getByTestId('instructions-input').dispatchEvent(escape);
+      expect(onCancelFork).not.toHaveBeenCalled();
+      expect(escape.defaultPrevented).toBe(false);
     });
   });
 
@@ -363,16 +412,18 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(onSubmit).toHaveBeenCalledWith('Test text');
     });
 
-    it('does not submit on Enter without modifier', async () => {
+    it('submits on Enter and leaves Shift+Enter to the text area (CARD-31)', async () => {
       const onSubmit = vi.fn();
 
       render(() => <InstructionsCard onSubmit={onSubmit} />);
 
       const input = screen.getByTestId('instructions-input');
       await fireEvent.input(input, { target: { value: 'Test text' } });
+      await fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+      expect(onSubmit).not.toHaveBeenCalled();
       await fireEvent.keyDown(input, { key: 'Enter' });
 
-      expect(onSubmit).not.toHaveBeenCalled();
+      expect(onSubmit).toHaveBeenCalledWith('Test text');
     });
   });
 

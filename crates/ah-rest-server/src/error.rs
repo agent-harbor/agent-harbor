@@ -47,6 +47,12 @@ pub enum ServerError {
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
+    /// The capability policy denies the step (`specs/Interactive-Login-Requests.md`
+    /// APR-AREQ7, APR-AREQ11): `403` with problem type `capability-denied`,
+    /// naming the capability and the key. No request was raised.
+    #[error("Capability denied: {0}")]
+    CapabilityDenied(String),
+
     #[error("Not found: {0}")]
     NotFound(String),
 
@@ -520,6 +526,13 @@ impl ServerError {
             ServerError::Forbidden(msg) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/forbidden".to_string(),
                 title: "Forbidden".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::CapabilityDenied(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/capability-denied".to_string(),
+                title: "Capability Denied".to_string(),
                 status: Some(StatusCode::FORBIDDEN.as_u16()),
                 detail: msg.clone(),
                 errors: Default::default(),

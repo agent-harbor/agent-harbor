@@ -21,7 +21,7 @@
 #      A `vinxi dev` startup therefore wipes the bundle a concurrent
 #      `vinxi build` has just produced.
 #   2. `build-csr.sh` swaps tracked sources in place for the duration of the CSR
-#      build (`src/routes/(app)/index.tsx` and `src/entry-client.tsx` are moved
+#      build (`src/routes/(app)/dashboard.tsx` and `src/entry-client.tsx` are moved
 #      aside and replaced with their `.csr` variants). A dev server watching the
 #      same tree would hot-reload the half-swapped sources.
 #

@@ -13,7 +13,9 @@
 import { createSignal, For, Show, onMount } from 'solid-js';
 import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
 import type { ApiKey, ApiKeyListResponse, CreateApiKeyResponse } from '~/services/admin/types';
-import { adminApiClient, AdminApiError } from '~/services/admin/api';
+import { AdminApiError } from '~/services/admin/api';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { useAdminApi } from '~/services/admin/context';
 
 export interface ApiKeyManagerProps {
   /** Tenant ID */
@@ -23,6 +25,7 @@ export interface ApiKeyManagerProps {
 }
 
 export function ApiKeyManager(props: ApiKeyManagerProps) {
+  const api = useAdminApi();
   const [keys, setKeys] = createSignal<ApiKey[]>(props.initialData?.keys ?? []);
   const [loading, setLoading] = createSignal(!props.initialData);
   const [error, setError] = createSignal<string | null>(null);
@@ -49,7 +52,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
     setError(null);
 
     try {
-      const response = await adminApiClient.listApiKeys(props.tenantId);
+      const response = await api.listApiKeys(props.tenantId);
       setKeys(response.keys);
     } catch (err) {
       console.error('Failed to fetch API keys:', err);
@@ -77,7 +80,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
 
     try {
       // Build request object, only including defined values to satisfy exactOptionalPropertyTypes
-      const request: Parameters<typeof adminApiClient.createApiKey>[1] = {};
+      const request: Parameters<typeof api.createApiKey>[1] = {};
       const desc = description();
       const exp = expiresAt();
       if (desc) {
@@ -87,7 +90,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
         request.expires_at = exp;
       }
 
-      const response = await adminApiClient.createApiKey(props.tenantId, request);
+      const response = await api.createApiKey(props.tenantId, request);
 
       // Show the new key (only shown once!)
       setNewKey(response);
@@ -152,7 +155,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
     setError(null);
 
     try {
-      await adminApiClient.revokeApiKey(props.tenantId, keyId);
+      await api.revokeApiKey(props.tenantId, keyId);
 
       // Refresh the keys list
       void fetchKeys();
@@ -426,7 +429,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
 
       {/* Keys List */}
       <Show when={!loading() && keys().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-bdr-subtle bg-surface-overlay">
+        <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE}`}>
           <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>
@@ -480,23 +483,13 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                     <td class="whitespace-nowrap px-6 py-4">
                       <Show
                         when={key.is_active}
-                        fallback={
-                          <span class="inline-flex rounded-full bg-status-error-bg px-2 py-1 text-xs font-semibold text-status-error-text">
-                            Revoked
-                          </span>
-                        }
+                        fallback={<span class="chip chip-error">Revoked</span>}
                       >
                         <Show
                           when={!isExpired(key.expires_at)}
-                          fallback={
-                            <span class="inline-flex rounded-full bg-status-waiting-bg px-2 py-1 text-xs font-semibold text-status-waiting-text">
-                              Expired
-                            </span>
-                          }
+                          fallback={<span class="chip chip-warning">Expired</span>}
                         >
-                          <span class="inline-flex rounded-full bg-status-success-bg px-2 py-1 text-xs font-semibold text-status-success-text">
-                            Active
-                          </span>
+                          <span class="chip chip-success">Active</span>
                         </Show>
                       </Show>
                     </td>
@@ -510,7 +503,8 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                       <Show when={key.is_active}>
                         <button
                           onClick={() => setKeyToRevoke(key.id)}
-                          class="text-status-error-text hover:opacity-80"
+                          type="button"
+                          class="btn btn-danger btn-sm"
                         >
                           Revoke
                         </button>

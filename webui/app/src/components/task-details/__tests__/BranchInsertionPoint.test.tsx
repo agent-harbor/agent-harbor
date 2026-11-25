@@ -14,7 +14,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent, waitFor } from '@solidjs/testing-library';
 
-import { BranchInsertionPoint } from '../BranchInsertionPoint';
+import { BranchInsertionPoint } from '@agent-harbor/webui-shared/components/task-details/BranchInsertionPoint';
 
 describe('M14: BranchInsertionPoint Component Tests', () => {
   afterEach(() => {
@@ -140,6 +140,26 @@ describe('M14: BranchInsertionPoint Component Tests', () => {
       const button = screen.getByTestId('branch-insertion-button');
       expect(button.classList.contains('cursor-not-allowed')).toBe(true);
       expect(button.classList.contains('opacity-50')).toBe(true);
+    });
+  });
+
+  describe('Pending fork marker (TDP-AREQ7)', () => {
+    it('shows "Fork starts here" instead of the hover indicator', () => {
+      render(() => <BranchInsertionPoint position={2} onBranch={() => {}} pending />);
+      const marker = screen.getByTestId('fork-marker');
+      expect(marker.textContent).toContain('Fork starts here');
+      expect(screen.queryByTestId('branch-insertion-point')).toBeNull();
+      // A divider, not an edge accent.
+      expect(marker.className).not.toMatch(/border-l/);
+    });
+
+    it('its × (named "Cancel the fork") cancels the fork', () => {
+      const onCancel = vi.fn();
+      render(() => (
+        <BranchInsertionPoint position={2} onBranch={() => {}} pending onCancel={onCancel} />
+      ));
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel the fork' }));
+      expect(onCancel).toHaveBeenCalledTimes(1);
     });
   });
 

@@ -42,7 +42,7 @@ use crate::ahr_events::is_safe_session_id_component;
 use crate::error::ServerError;
 use crate::executor_routing::{DispatchDecision, ExecutorRoute, resolve_executor_dispatch};
 use crate::handlers::sessions::{
-    executor_unreachable_response, map_pull_error, require_tenant_session,
+    executor_unreachable_response, map_pull_error, require_tenant_session_row,
 };
 use crate::state::AppState;
 use ah_local_db::{RecordingsIndexStore, TenantContext};
@@ -97,11 +97,11 @@ async fn recording_redaction_policy(
                 crate::handlers::sharing::resolve_share_view_policy(state, session_id, token)
                     .await?;
             // Authorize session membership under the grant's owning tenant.
-            require_tenant_session(state, &grant_tenant, session_id).await?;
+            require_tenant_session_row(state, &grant_tenant, session_id).await?;
             Ok((grant_tenant, policy))
         }
         None => {
-            require_tenant_session(state, tenant_ctx, session_id).await?;
+            require_tenant_session_row(state, tenant_ctx, session_id).await?;
             Ok((tenant_ctx.clone(), RedactionPolicy::None))
         }
     }
@@ -736,7 +736,7 @@ pub async fn recording_history(
     AxumPath(session_id): AxumPath<String>,
     Query(query): Query<RecordingHistoryQuery>,
 ) -> ServerResult<Response> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let local = load_local_recording(&state, &session_id)?;
 
     if !answer_from_local_aggregate(&state, &session_id, &local).await {
@@ -1622,7 +1622,7 @@ pub async fn recording_keyframes(
     AxumPath(session_id): AxumPath<String>,
     Query(query): Query<RecordingKeyframesQuery>,
 ) -> ServerResult<Response> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let Some(path) = session_recording_on(&state, &session_id)? else {
         return Err(recording_not_held(&session_id));
     };

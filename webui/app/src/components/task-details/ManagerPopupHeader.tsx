@@ -11,8 +11,8 @@
  */
 
 import type { JSX } from 'solid-js';
-import { AgentAvatar } from './AgentAvatar';
-import type { ActiveAgent } from './agent-roles';
+import { AgentAvatar } from '@agent-harbor/webui-shared/components/task-details/AgentAvatar';
+import type { ActiveAgent } from '@agent-harbor/webui-shared/components/task-details/agent-roles';
 
 export interface ManagerPopupHeaderProps {
   managerAgent: ActiveAgent;

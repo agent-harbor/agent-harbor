@@ -2034,6 +2034,10 @@ impl RecordingAggregator {
             // Carried only on the remote-session daemon's command-exec
             // channel, to the recorder that reads it.
             | TaskManagerMessage::PtyExitSignal(_)
+            // Session-socket acknowledgements travel between a recorder and
+            // its followers only.
+            | TaskManagerMessage::SessionControlAckRequest(_)
+            | TaskManagerMessage::SessionControlAck(_)
             | TaskManagerMessage::ScreenBacklogRequest(_) => {
                 debug!(
                     session_id = %session_id,
@@ -2051,6 +2055,7 @@ impl RecordingAggregator {
             | TaskManagerMessage::PromptSubscriberReady(_)
             | TaskManagerMessage::TerminalStatusPublished(_)
             | TaskManagerMessage::DeliverQuestionAnswer(_)
+            | TaskManagerMessage::DeliverManagerQuestionAnswer(_)
             | TaskManagerMessage::PrepareUpgrade(_) => {
                 warn!(
                     session_id = %session_id,
@@ -2517,6 +2522,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PassthroughPing(_) => "PassthroughPing",
         TaskManagerMessage::PassthroughPong(_) => "PassthroughPong",
         TaskManagerMessage::DeliverQuestionAnswer(_) => "DeliverQuestionAnswer",
+        TaskManagerMessage::DeliverManagerQuestionAnswer(_) => "DeliverManagerQuestionAnswer",
         TaskManagerMessage::BacklogFloor(_) => "BacklogFloor",
         TaskManagerMessage::RegisterPromptSubscriber(_) => "RegisterPromptSubscriber",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
@@ -2532,6 +2538,8 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
         TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
+        TaskManagerMessage::SessionControlAckRequest(_) => "SessionControlAckRequest",
+        TaskManagerMessage::SessionControlAck(_) => "SessionControlAck",
     }
 }
 
@@ -2897,6 +2905,7 @@ impl DaemonSessionClient {
             expected_version: None,
             version_match: crate::client::PayloadVersionMatch::Exact,
             overall_timeout: self.overall_timeout,
+            launchd_registration: None,
         };
 
         let result: Result<()> = match &self.spawn_policy {
@@ -3113,6 +3122,7 @@ pub async fn connect_recorder_to_daemon(
         // busy host starves the daemon's init, and a transient init crash is
         // respawned inside `ensure_daemon_running`. 5s was too short under load.
         overall_timeout: crate::client::daemon_discovery_timeout(),
+        launchd_registration: None,
     };
     let control = crate::client::ensure_daemon_running(opts).await?;
     drop(control);
@@ -3161,6 +3171,7 @@ where
         expected_version: None,
         version_match: crate::client::PayloadVersionMatch::Exact,
         overall_timeout: Duration::from_secs(5),
+        launchd_registration: None,
     };
     let control = crate::client::ensure_daemon_running_for_tests(opts, inproc_daemon).await?;
     drop(control);

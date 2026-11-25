@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open; cause found (the RunAsNode Electron fuse is disabled); awaiting an operator decision
   :recorded: 2026-11-24
   :observed_in: release dry run 45320467851, job "Build macOS app" on m3-agent-harbor-001, agents @ b83510f108c; first CI run to execute the check (it landed in 9a513d39e26 on 2026-11-23 21:44, after the previous run's commit)
   :area: scripts/check-macos-claude-code-acp.sh, .github/workflows/release.yml (build-macos, "Check bundled claude-code-acp (app)"), the app's signing and entitlements
@@ -61,3 +61,77 @@
   (=log show --last 2m --predicate 'process == "amfid" OR eventMessage CONTAINS "AMFI"'=).
   The unsigned-bundle fixture of tests/macos_claude_code_acp_contract.py cannot
   show it, which is why this failure only appears in a real signed run.
+
+* Second run and cause (2026-11-24)
+
+  Release dry run 45414257822 (job "Build macOS app" on m3-agent-harbor-002,
+  agents @ 29b9d93a1a7) failed the same way: "Killed: 9", exit status 137
+  after 5 s, empty stdout and stderr. It happened on a second runner, so it
+  does not depend on the runner.
+
+  The cause is in the build, not in signing. The launcher depends on Electron's
+  =ELECTRON_RUN_AS_NODE=, and the packaged app has that switch fused off:
+
+  - =electron-app/build-resources/afterPack.cjs:53-64= calls
+    =flipHardenedFuses= on every platform, before signing.
+  - =electron-app/build-resources/fuses.config.cjs:46-47= sets
+    =RunAsNode: false=. =SPEC_REQUIRED= (line 59) asserts this, citing
+    specs/Sensitive-Store-Key-Custody.md § Tier 1, "Client hardening": "fuses
+    with =RunAsNode= and the Node inspector off". The same spec's threat table
+    names =ELECTRON_RUN_AS_NODE=1= as "turning a signed runtime into an
+    interpreter". The fuse was disabled on purpose (bd442f4bee9, SDS21,
+    2026-10-31), three weeks before K1 (a) (9a513d39e26, 2026-11-23).
+  - On macOS, =@electron/fuses= writes the wire into
+    =Contents/Frameworks/Electron Framework.framework/Electron Framework=
+    (=pathToFuseFile= in =@electron/fuses= 1.8.0, =dist/index.js:54-58=).
+  - With the fuse disabled, Electron ignores =ELECTRON_RUN_AS_NODE=
+    (https://www.electronjs.org/docs/latest/tutorial/fuses#runasnode). So
+    =claude-code-acp= starts the GUI app with =launch.mjs --version= as
+    arguments, under =env -i= on a headless runner, and the process is
+    killed. Which process kills it after 5 s is not known; that matters less,
+    because Node.js never runs.
+
+  The check's own timeout did not kill it: that bound is 300 s
+  (=scripts/check-macos-claude-code-acp.sh=, AH_CLAUDE_CODE_ACP_CHECK_MAX_SECS),
+  and the "5s" in the log is the elapsed time it reported. The tests missed
+  the cause because the contract test's fixture app has no fuse wire, and its
+  stand-in executable honours =ELECTRON_RUN_AS_NODE=. The 2026-11-18 evidence in
+  specs/Packaging.md (=ELECTRON_RUN_AS_NODE=1= printing =v24.18.0 true=) came
+  from an app assembled by =scripts/assemble-macos-app.py=, which does not
+  flip fuses.
+
+  This blocks more than claude-code-acp. The same fuse also blocks every other
+  use of the packaged app as Node.js that the specs describe: the automatic
+  Node.js choice that selects the app for =ah exec= and =ah review=
+  (specs/Packaging.md, the 2026-11-18 =require(esm)= decision), PKG-AREQ8's
+  "Observed by" (=ELECTRON_RUN_AS_NODE=1= with the app's executable), and
+  Appium in specs/Computer-Use/Computer-Use.md § Electron Node.js Runtime.
+  Each works only on a build that does not flip the fuses.
+
+* Decision needed
+
+  K1 (a) conflicts with the approved Client hardening requirement. The
+  operator must choose one of:
+
+  1. Re-enable =RunAsNode= on macOS, which amends Sensitive-Store-Key-Custody.md.
+     Any process can then run the signed app as a general Node.js, with its
+     Developer ID identity and entitlements. That is the threat the requirement
+     closes.
+  2. Keep the fuse and replace K1 (a). For example, bundle a separate, signed
+     Node.js runtime (or a single-file executable) for the adapter, and revise
+     the other Electron-as-Node uses listed above in the same way.
+
+  Until then the release job's "Check bundled claude-code-acp (app)" step fails.
+  The fleet signing job's verification will fail too.
+
+* Diagnostics added (2026-11-24)
+
+  =scripts/check-macos-claude-code-acp.sh= now reads the app's fuse wire before
+  it starts anything. It fails at once with a message that names the fuse, the
+  file that sets it and both specs. Each command's report now also gives the
+  signal that killed it and every process it ran as or started (a GUI app shows
+  its helper processes there). =tests/macos_claude_code_acp_contract.py= holds
+  the check to this: an app whose fuse is disabled must fail before the launcher
+  starts, an app whose fuse is enabled must pass, a killed command must report
+  =SIGKILL= and its child processes, and the 300 s bound must stay at least
+  twice the slowest measured first launch (46 s).

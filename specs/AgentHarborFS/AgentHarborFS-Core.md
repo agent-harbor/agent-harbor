@@ -45,8 +45,8 @@ On first mutation (`create`, `write`, `setattr`, etc.), core:
 > None of it ranks that transport against the mounted-adapter (KBP) transport —
 > on Windows the mounted WinFsp transport is the one that ships to end users,
 > and interpose is a measurement instrument and parity vehicle. In particular
-> the "fallback to KBP" below is a **per-file** decision, not a transport
-> switch. See
+> interpose never uses a mounted volume, not even for one file: a declined
+> forward fails closed (T8). See
 > [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md)
 > § 1.1.
 
@@ -61,7 +61,7 @@ Core provides `fd_open(req)` which **always materializes an upper entry** for in
 - Returns a **transferable upper handle** descriptor:
   - Unix: sent via `SCM_RIGHTS` to shim.
   - Windows: duplicated via `DuplicateHandle` to shim process.
-- **Per-file fallback (KBP only, never real syscalls)**: When forwarding is declined for **one particular file** — the bounded case above, and the only case — the shim falls back to the **mounted AgentHarborFS volume (KBP)** for that file (see [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) T8). This is a per-open decision _inside_ interpose mode; it is **not** a statement that the mounted-adapter transport is a fallback for the interpose transport, nor a ranking of the two. On Windows the mounted (WinFsp) transport is the one intended for end users — see [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1. Either way the file still routes through AgentHarborFS and maintains sandbox semantics. **Critical:** The shim must **never** fall back to real (unhooked) syscalls, as this would break sandbox isolation. If the AgentHarborFS server is unreachable, the shim must fail the operation with an error (e.g., `EIO`), not bypass to the real filesystem. See [AgentHarborFS.md: Interpose Mode Critical Requirements](AgentHarborFS.md#interpose-mode-critical-requirements) for the full invariants.
+- **A declined forward fails closed (never real syscalls)**: When forwarding is declined for **one particular file** — the bounded case above, and the only case — the open fails closed with `FORWARDING_UNAVAILABLE` surfaced as `EFBIG`/`ERROR_NOT_SUPPORTED`; interpose mounts no volume (see [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) T8). On Windows the mounted (WinFsp) transport is a separate transport, the one intended for end users — see [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.1. **Critical:** The shim must **never** fall back to real (unhooked) syscalls, as this would break sandbox isolation. If the AgentHarborFS server is unreachable, the shim must fail the operation with an error (e.g., `EIO`), not bypass to the real filesystem. See [AgentHarborFS.md: Interpose Mode Critical Requirements](AgentHarborFS.md#interpose-mode-critical-requirements) for the full invariants.
   Core maintains path ↔ handle bookkeeping for snapshots/branch isolation and validates path ops (`rename/unlink/chmod/...`) via control messages.
 - **Windows file attributes live on the upper entry (2026-10-06).** On Windows the upper entry an interposed open materializes is a host file in the session backstore, and the branch keeps the object's `FILE_ATTRIBUTE_*` bits (read-only, hidden, system, archive, temporary, not-content-indexed, …) on it, as it keeps the object's data and times: the transferable handle is on that file, so the program reads and sets them there and the backstore's file system enforces them (a read-only entry refuses a data-write open). The copy-up gives the entry the lower object's attributes — clone and bounded copy alike, and a parent directory materialized on the way (`FsCore::copy_lower_attributes_to_upper`) — and an entry an open creates gets the ones the open names (`FsCore::fd_open_windows_resolve_target_with_attributes`; a read-only file's once its creating open has it, `WindowsOpenTarget::created`). Path queries and listings report the entry's, or the lower object's while nothing has copied it up (`FsCore::interposed_file_attributes`, `FsCore::listing_file_attributes`). There is no second record of them in the node, which would have to be kept in step with every change made through the handle. [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 5.8 "File attributes".
 
@@ -72,17 +72,22 @@ Core provides `fd_open(req)` which **always materializes an upper entry** for in
 > — a budget on copied _bytes_ — must not gate it), then bounded copy, then
 > decline. The decline is `FsError::ForwardingUnavailable`, distinct from
 > `FsError::Unsupported`, and travels on its own wire errno
-> (`agentharborfs_proto::FORWARDING_UNAVAILABLE_ERRNO`) so the shim can tell
-> "open this one file through the mount" from "fail the call". On Windows the
-> shim reaches the mount by letting the _original_ path through to the unhooked
-> API: with the §5.8 device map installed that path resolves through `\??\<drive>`
-> into the AgentHarborFS branch, so the call is unhooked but the namespace is
-> AgentHarborFS's, never the host's. That fallback is gated on a positive,
-> in-child `QueryDosDeviceW` check that the redirect is live and **fails closed**
-> otherwise — see `agentharborfs-interpose-shim`'s `windows::kbp_fallback`.
-> [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) **T8 is now
-> implemented** as
-> `e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount`.
+> (`agentharborfs_proto::FORWARDING_UNAVAILABLE_ERRNO`), so the shim reports
+> the decline as such: the open fails, naming the limit, and nothing is read
+> from the host ([AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md)
+> T8).
+>
+> Implementation status: until [WA3d](../../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org), the Windows interpose launcher
+> still mounts a WinFsp volume as the
+> [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md)
+> § 5.8 device-map target and the T8 fallback: the shim lets the _original_
+> path through to the unhooked API, gated on an in-child `QueryDosDeviceW`
+> check that the redirect is live (`windows::kbp_fallback`, pinned by
+> `e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount`).
+> WA3d removes the fallback, and with it the decline on Windows: a read-only
+> open of a lower-only file is forwarded a read-only handle to the lower file,
+> and an open that may write is copied up in the daemon (block clone, or a
+> streamed copy) with no size limit.
 >
 > The reflink rung was also unreachable on Windows for an independent reason
 > that is now fixed: the backstore root was always placed on the user-profile
@@ -464,7 +469,7 @@ pub struct LockRange { pub offset: u64, pub len: u64, pub kind: LockKind }
 ### Branching and Branch Directory Model
 
 ```rust
-pub struct BranchInfo { pub id: BranchId, pub parent: Option<SnapshotId>, pub name: Option<String> }
+pub struct BranchInfo { pub id: BranchId, pub parent: Option<SnapshotId>, pub parent_branch: Option<BranchId>, pub name: Option<String> }
 
 pub trait BranchManager: Send + Sync {
     fn create_branch(&self, from: impl Into<SnapshotRef>, name: Option<&str>) -> FsResult<BranchId>;

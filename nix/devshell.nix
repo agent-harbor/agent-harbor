@@ -271,13 +271,15 @@
           inputs'.guiassert.packages.guiassert
           inputs'.guiassert.packages.guiassert-fixture
 
-          # `repro` — Reprobuild, at the revision the `repro-pin` flake input
-          # pins (see the comment there). The Reprobuild project materializer
-          # (`crates/ah-reprobuild-materializer`, WA2b) runs it, and its tests
-          # use this one: `ws projects resolve --at`, `ws restore` and the
-          # clone-object policies need 0.2.13 or newer, and the `repro` on a
-          # developer's PATH is whatever they installed.
-          inputs.repro-pin.inputs.reprobuild.packages.${system}.default
+          # `repro` — Reprobuild, at the organisation's pin
+          # (metacraft-github-actions `pins/reprobuild.json`; see the
+          # `metacraft-github-actions` input). The Reprobuild project
+          # materializer (`crates/ah-reprobuild-materializer`, WA2b) runs it,
+          # and its tests use this one: `ws projects resolve --at`, `ws
+          # restore` and the clone-object policies need 0.2.13 or newer, and
+          # the `repro` on a developer's PATH is whatever they installed.
+          (builtins.getFlake inputs.metacraft-github-actions.pins.reprobuild.flakeRef)
+          .packages.${system}.${inputs.metacraft-github-actions.pins.reprobuild.attrs.repro}
 
           # Server management utilities for test orchestration
           pkgs.netcat # For port checking (nc command)

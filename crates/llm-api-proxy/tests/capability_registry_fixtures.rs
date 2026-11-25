@@ -470,8 +470,9 @@ fn test_capability_model_consistent_with_captured_fixtures() {
 const MUSE_CAPTURE_PROMPT: &str = "Reply with the single word OK";
 
 /// Object keys that carry credentials or identify an account. A request body,
-/// tool schema or catalog row with one of these keys is not a fixture.
-const MUSE_FORBIDDEN_KEYS: &[&str] = &[
+/// tool schema or catalog row with one of these keys is not a fixture (Muse
+/// and ZCode captures alike).
+const CAPTURE_FORBIDDEN_KEYS: &[&str] = &[
     "authorization",
     "proxy-authorization",
     "cookie",
@@ -529,32 +530,11 @@ fn keys_and_strings<'a>(value: &'a JsonValue, keys: &mut Vec<&'a str>, strings: 
     }
 }
 
-/// The Muse M1 verification test `test_muse_agent_request_fixtures_are_redacted`.
-///
-/// Every file under `agent-requests/muse/` parses as JSON and carries no bearer
-/// token, cookie, e-mail address, account identifier or absolute home/temp
-/// path; the request's only user text is the invented capture prompt; and
-/// `tools.json` is exactly the canonical tool set of the committed
-/// `request.json`, so the two cannot come from different captures.
-///
-/// @tag agent-question
-/// @spec specs/3rd-Party-Agents/Muse.md
-#[test]
-fn test_muse_agent_request_fixtures_are_redacted() {
+/// Every file in `files` (a captured agent's fixtures) parses as JSON and
+/// carries no bearer token, cookie, e-mail address, credential or account
+/// key, or absolute home/temp path of the capturing machine.
+fn assert_capture_files_redacted(files: &[PathBuf]) {
     use regex::Regex;
-
-    let muse_root = fixtures_root().join("muse");
-    let files = files_below(&muse_root);
-    for required in [
-        "1.4.8/tools.json",
-        "1.4.8/request.json",
-        "1.4.8/models.json",
-    ] {
-        assert!(
-            files.contains(&muse_root.join(required)),
-            "agent-requests/muse/{required} is missing (found {files:?})"
-        );
-    }
 
     let bearer = Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}").expect("regex");
     let jwt = Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}").expect("regex");
@@ -581,7 +561,7 @@ fn test_muse_agent_request_fixtures_are_redacted() {
         }
     }
 
-    for file in &files {
+    for file in files {
         let shown = file.strip_prefix(repo_root()).unwrap_or(file).display().to_string();
         let contents =
             std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{shown}: cannot read: {e}"));
@@ -598,7 +578,7 @@ fn test_muse_agent_request_fixtures_are_redacted() {
         keys_and_strings(&value, &mut keys, &mut strings);
         for key in keys {
             assert!(
-                !MUSE_FORBIDDEN_KEYS.contains(&key.to_ascii_lowercase().as_str()),
+                !CAPTURE_FORBIDDEN_KEYS.contains(&key.to_ascii_lowercase().as_str()),
                 "{shown}: carries a credential/account key `{key}`"
             );
         }
@@ -622,6 +602,34 @@ fn test_muse_agent_request_fixtures_are_redacted() {
             }
         }
     }
+}
+
+/// The Muse M1 verification test `test_muse_agent_request_fixtures_are_redacted`.
+///
+/// Every file under `agent-requests/muse/` parses as JSON and carries no bearer
+/// token, cookie, e-mail address, account identifier or absolute home/temp
+/// path; the request's only user text is the invented capture prompt; and
+/// `tools.json` is exactly the canonical tool set of the committed
+/// `request.json`, so the two cannot come from different captures.
+///
+/// @tag agent-question
+/// @spec specs/3rd-Party-Agents/Muse.md
+#[test]
+fn test_muse_agent_request_fixtures_are_redacted() {
+    let muse_root = fixtures_root().join("muse");
+    let files = files_below(&muse_root);
+    for required in [
+        "1.4.8/tools.json",
+        "1.4.8/request.json",
+        "1.4.8/models.json",
+    ] {
+        assert!(
+            files.contains(&muse_root.join(required)),
+            "agent-requests/muse/{required} is missing (found {files:?})"
+        );
+    }
+
+    assert_capture_files_redacted(&files);
 
     // The request's user text is the invented capture prompt and nothing else.
     let request: JsonValue = serde_json::from_str(
@@ -651,5 +659,73 @@ fn test_muse_agent_request_fixtures_are_redacted() {
     assert!(
         fixture_declares_question_tool(&tools, "request_user_input"),
         "the 1.4.8 capture (exec --user-input-auto-resolve) declares request_user_input"
+    );
+}
+
+// ── ZCode (Zai-ZCode-Integration M6) ────────────────────────────────────────
+//
+// `agent-requests/zcode/` is not surveyed by the registry tests above yet:
+// `QuestionAgent::Zcode` arrives with the campaign's question-automation
+// milestone. The capture was taken from the real `zcode` 0.18.0 (tag v4.0.0)
+// against a local Anthropic responder in a throwaway home, and normalized
+// (home `/home/user`, working directory `/workspace`, no `metadata`).
+
+/// The ZCode version the committed capture comes from.
+const ZCODE_FIXTURE_VERSION: &str = "0.18.0";
+
+/// The ZCode M6 fixture test `test_zcode_agent_request_fixture_matches_tool_profile`.
+///
+/// The committed `tools.json` and the corpus `request.json` it was
+/// canonicalized from carry nothing from the capturing machine; `tools.json`
+/// is exactly the canonical tool set of that request; it declares ZCode's
+/// genuine `AskUserQuestion`; and the scenario tool profile's ZCode tool set
+/// ([`llm_api_proxy::scenario::tool_profiles::ZCODE_TOOLS`]) is exactly the
+/// first-party (non-MCP) tools of the capture, so a ZCode upgrade that adds,
+/// renames or drops a tool fails here until the profile follows.
+///
+/// @spec specs/3rd-Party-Agents/Zai-ZCode.md
+#[test]
+fn test_zcode_agent_request_fixture_matches_tool_profile() {
+    let tools_path = fixtures_root().join("zcode").join(ZCODE_FIXTURE_VERSION).join("tools.json");
+    let request_path = repo_root()
+        .join("crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/zcode")
+        .join(ZCODE_FIXTURE_VERSION)
+        .join("request.json");
+    assert_capture_files_redacted(&[tools_path.clone(), request_path.clone()]);
+
+    let read = |path: &Path| -> JsonValue {
+        serde_json::from_str(
+            &std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("{}: cannot read: {e}", path.display())),
+        )
+        .unwrap_or_else(|e| panic!("{}: not valid JSON: {e}", path.display()))
+    };
+    let tools = read(&tools_path);
+    let request = read(&request_path);
+    assert_eq!(
+        Some(&tools),
+        canonical_tool_definitions(&request).as_ref(),
+        "agent-requests/zcode/{ZCODE_FIXTURE_VERSION}/tools.json is not the canonical tool set \
+         of its corpus request.json; regenerate it with \
+         `just record-agent-archive zcode {ZCODE_FIXTURE_VERSION}`"
+    );
+    assert!(
+        fixture_declares_question_tool(&tools, "AskUserQuestion"),
+        "ZCode {ZCODE_FIXTURE_VERSION} declares AskUserQuestion"
+    );
+
+    let mut declared: Vec<&str> = tools
+        .as_array()
+        .expect("tools.json is an array")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("every tool has a name"))
+        .filter(|name| !name.starts_with("mcp__"))
+        .collect();
+    declared.sort_unstable();
+    let mut profile = llm_api_proxy::scenario::tool_profiles::ZCODE_TOOLS.to_vec();
+    profile.sort_unstable();
+    assert_eq!(
+        profile, declared,
+        "the ZCode tool profile must list exactly the capture's first-party tools"
     );
 }

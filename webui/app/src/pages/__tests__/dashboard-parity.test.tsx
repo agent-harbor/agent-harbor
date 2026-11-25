@@ -9,7 +9,7 @@
  * differ again.
  *
  * Both are rendered for real against the same fixture. (a) is the production
- * route component (`index.csr`, the variant the deployed CSR build serves),
+ * route component (`dashboard.csr`, the variant the deployed CSR build serves),
  * supplied the fake services through its provider. (b) is the `Default` story's
  * own render function. Each page's feed is reduced to a structural signature
  * (test id, role, label, landmark, hidden and inert state; no text, class or
@@ -27,12 +27,9 @@ import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import type { JSX } from 'solid-js';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import DashboardRoute from '../../routes/(app)/index.csr';
+import DashboardRoute from '../../routes/(app)/dashboard.csr';
 import { StorybookProviders } from '../../stories/MockProviders';
-import {
-  createMockDashboardServices,
-  defaultDashboardFixture,
-} from '../../stories/pages/dashboard-mock-services';
+import { createMockDashboardServices, defaultDashboardFixture } from '../../stand-ins/dashboard';
 import { Default, Empty } from '../../stories/pages/Dashboard.stories';
 import { DashboardServicesProvider } from '../dashboard/services-context';
 import { firstDifference, structuralSignature } from '../structural-signature';

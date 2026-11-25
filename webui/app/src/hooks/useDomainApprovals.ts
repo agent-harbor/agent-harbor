@@ -24,7 +24,7 @@ import {
   type BackedOffPoll,
 } from '../lib/backed-off-poll';
 import { apiClient } from '~/lib/api';
-import { DomainApprovalVM } from '~/viewmodel/domain-approval-vm';
+import { DomainApprovalVM } from '@agent-harbor/webui-shared/viewmodel/domain-approval-vm';
 import type { DomainApproval, ResolveDomainApprovalRequest } from '@agent-harbor/rest-client';
 
 export interface UseDomainApprovalsOptions {

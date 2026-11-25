@@ -56,7 +56,7 @@ ICNS_BLOCKS = (
     (b"ic10", 1024),  # 512 pt @2x
 )
 ICNS_SIZES = tuple(sorted({px for _, px in ICNS_BLOCKS}))
-# electron-builder's Windows sizes (and the NSIS installer's).
+# electron-builder's Windows sizes (the app and the MSI).
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 # Favicon sizes the shipped favicons carried, kept so no browser or OS
 # surface loses the size it picked before.
@@ -81,7 +81,7 @@ ASSETS: tuple[Asset, ...] = (
           consumer="electron-builder mac, nix/macos-app.nix, scripts/assemble-macos-app.py, "
                    "the background-app recipe (ah-background bundle)"),
     Asset("electron-app/assets/icon.ico", "ico", ICO_SIZES,
-          consumer="electron-builder Windows, NSIS installer and uninstaller"),
+          consumer="electron-builder Windows: the app and the MSI (ARPPRODUCTICON)"),
     Asset("electron-app/assets/icon.png", "png", (512,), consumer="electron-builder"),
     *(Asset(f"electron-app/assets/icons/{n}x{n}.png", "png", (n,),
             consumer="electron-builder Linux") for n in LINUX_SIZES),

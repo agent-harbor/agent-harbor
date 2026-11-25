@@ -20,7 +20,7 @@ import {
   LEADERBOARD_CATEGORIES,
   ELO_K_FACTOR,
   INITIAL_ELO,
-} from '../leaderboard-vm';
+} from '@agent-harbor/webui-shared/viewmodel/leaderboard-vm';
 
 // =============================================================================
 // ELO Calculation Tests

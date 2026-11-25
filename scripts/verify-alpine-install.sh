@@ -329,7 +329,18 @@ test_combined_package() {
       echo ""
 
       echo "[2/11] Installing agent-harbor.apk..."
-      components=$(ls /pkg/components/* 2>/dev/null || true)
+      # The two components the host mounted (agent_harbor_component_mounts),
+      # each readable here: an unreadable /pkg/components would leave the glob
+      # literal, and an empty list would install agent-harbor without them.
+      components=""
+      for component in /pkg/components/*; do
+        if [ ! -f "$component" ] || [ ! -r "$component" ]; then
+          ls -la /pkg/components >&2 || true
+          echo "      FAILED: component package $component is not readable by uid $(id -u) in the container" >&2
+          exit 1
+        fi
+        components="$components $component"
+      done
       apk add --allow-untrusted $components /pkg/agent-harbor.apk
       echo "      Package installed successfully."
       echo ""

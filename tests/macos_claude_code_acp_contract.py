@@ -46,7 +46,16 @@ This contract checks:
    `ELECTRON_RUN_AS_NODE` before the adapter runs, forwards its arguments,
    works through a symlink, and fails outside an app bundle. The release
    check script passes on that app and fails without the bundled `claude`
-   or with an executable that ignores `ELECTRON_RUN_AS_NODE`.
+   or with an executable that ignores `ELECTRON_RUN_AS_NODE`. It reads the
+   app's Electron fuse wire before it starts anything: an app whose
+   `RunAsNode` fuse is disabled (as electron-builder's afterPack flips it,
+   build-resources/fuses.config.cjs) fails at once with a message naming the
+   fuse, because Electron then ignores `ELECTRON_RUN_AS_NODE` and the
+   launcher starts the GUI app (release dry runs 45320467851 and
+   45414257822: SIGKILL after 5 s, no output). An app whose executable is
+   killed names the signal and the processes it had started. Its per-command
+   bound covers a first launch of a freshly signed executable (up to 46 s
+   observed) with margin.
 4. With `--stage-host`, the same on the real flake: it builds this host's
    `ai-coding-agents`, stages it, and runs the real adapter through the
    launcher with the host's Node.js standing in for Electron: `--version`
@@ -109,6 +118,18 @@ UPSTREAM_CLAUDE_ENTITLEMENTS = {
 }
 SCOPED_ENTITLEMENTS = f'--entitlements-xml-file "{CLAUDE_REL}:{CLAUDE_ENTITLEMENTS}"'
 HASHED_STORE = rb"/[0-9a-df-np-sv-z]{32}-"
+# @electron/fuses V1: the sentinel, the wire version, the wire length, then
+# one byte per fuse ('0' disabled, '1' enabled); RunAsNode is fuse 0. On macOS
+# the wire is in the framework, not in Contents/MacOS.
+# <https://github.com/electron/fuses/blob/main/src/constants.ts>,
+# <https://github.com/electron/fuses/blob/main/src/index.ts> (pathToFuseFile)
+FUSE_SENTINEL = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"
+FUSE_FILE = "Contents/Frameworks/Electron Framework.framework/Electron Framework"
+# The slowest first launch of a freshly signed, not yet notarized executable
+# measured on the macOS release runners (runs 45043650560, 45140727924 and
+# 45219458527: 46 s, 35 s and 36 s; issues/2026-11-22-*notar*). The check's
+# default per-command bound must leave at least twice that.
+SLOWEST_FIRST_LAUNCH_SECS = 46
 
 
 # --- 1. static wiring --------------------------------------------------------
@@ -201,6 +222,17 @@ def static_violations(builder: dict, workflow: dict, justfile: str, fleet_source
     if not prepare or not ("CLAUDE_CODE_REL" in prepare.group(0) or f"{RUNTIME}/claude" in prepare.group(0)):
         found.append(f"{FLEET_SCRIPT}: prepare_app does not run fix-macos-nix-refs.sh over {RUNTIME}/claude")
     return found
+
+
+def check_script_violations(source: str) -> list[str]:
+    """The check script's default per-command bound covers a slow first launch."""
+    match = re.search(r"AH_CLAUDE_CODE_ACP_CHECK_MAX_SECS:-([0-9]+)\}", source)
+    if not match:
+        return [f"{CHECK_SCRIPT}: no default for AH_CLAUDE_CODE_ACP_CHECK_MAX_SECS"]
+    if int(match.group(1)) < 2 * SLOWEST_FIRST_LAUNCH_SECS:
+        return [f"{CHECK_SCRIPT}: default bound {match.group(1)} s is under twice the slowest first launch "
+                f"({SLOWEST_FIRST_LAUNCH_SECS} s)"]
+    return []
 
 
 def static_mutations(builder: dict, workflow: dict, justfile: str, fleet_source: str, entitlements: bytes):
@@ -425,16 +457,29 @@ def staged_violations(cli: Path, expected_claude: bytes | None) -> list[str]:
     return found
 
 
-def make_app(root: Path, node: str, executable: str = "Fixture App", honours_run_as_node: bool = True) -> Path:
-    """A fixture app bundle whose executable behaves like Electron's for ELECTRON_RUN_AS_NODE."""
+def make_app(root: Path, node: str, executable: str = "Fixture App", honours_run_as_node: bool = True,
+             run_as_node_fuse: bool | None = None, body: str | None = None) -> Path:
+    """A fixture app bundle whose executable behaves like Electron's for ELECTRON_RUN_AS_NODE.
+
+    With `run_as_node_fuse`, the bundle also has an Electron framework whose
+    fuse wire has RunAsNode in that state; `body` replaces the executable's
+    script after its shebang.
+    """
     contents = root / "Fixture.app/Contents"
     (contents / "MacOS").mkdir(parents=True)
     (contents / "Resources/cli").mkdir(parents=True)
     (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": executable, "CFBundleName": "Fixture"}))
     exe = contents / "MacOS" / executable
     gate = '[ "${ELECTRON_RUN_AS_NODE:-}" = 1 ] || { echo "started as the GUI app" >&2; exit 97; }\n'
-    exe.write_text("#!/bin/sh\n" + (gate if honours_run_as_node else "exit 97\n") + f'exec "{node}" "$@"\n')
+    if body is None:
+        body = (gate if honours_run_as_node else "exit 97\n") + f'exec "{node}" "$@"\n'
+    exe.write_text("#!/bin/sh\n" + body)
     exe.chmod(0o755)
+    if run_as_node_fuse is not None:
+        fuse_file = contents.parent / FUSE_FILE
+        fuse_file.parent.mkdir(parents=True)
+        wire = (b"1" if run_as_node_fuse else b"0") + b"10011"
+        fuse_file.write_bytes(b"\0" * 64 + FUSE_SENTINEL + bytes([1, len(wire)]) + wire + b"\0" * 64)
     return contents.parent
 
 
@@ -551,6 +596,39 @@ def launcher_violations(node: str) -> list[str]:
         check_gui = [*check[:3], str(gui)]
         if subprocess.run(check_gui, capture_output=True, text=True, check=False, env=check_env).returncode == 0:
             found.append(f"{CHECK_SCRIPT} accepted an app executable that ignores ELECTRON_RUN_AS_NODE")
+
+        def app_with(name: str, **kwargs) -> Path:
+            other = make_app(tmp_path / name, node, **kwargs)
+            shutil.rmtree(other / "Contents/Resources/cli")
+            shutil.copytree(cli, other / "Contents/Resources/cli", symlinks=True)
+            return other
+
+        # The fuse electron-builder's afterPack disables: the check must name
+        # it before it starts anything, because the real executable then
+        # starts the GUI and is killed without a word (run 45414257822).
+        fused = app_with("fused", run_as_node_fuse=False)
+        run = subprocess.run([*check[:3], str(fused)], capture_output=True, text=True, check=False, env=check_env)
+        said = run.stdout + run.stderr
+        if run.returncode == 0:
+            found.append(f"{CHECK_SCRIPT} accepted an app whose RunAsNode fuse is disabled")
+        elif "RunAsNode" not in said or " took " in said:
+            found.append(f"{CHECK_SCRIPT} did not refuse a disabled RunAsNode fuse before starting the launcher: "
+                         f"{said.strip()[-800:]}")
+        unfused = app_with("unfused", run_as_node_fuse=True)
+        run = subprocess.run([*check[:3], str(unfused)], capture_output=True, text=True, check=False, env=check_env)
+        if run.returncode != 0:
+            found.append(f"{CHECK_SCRIPT} rejected an app whose RunAsNode fuse is enabled ({run.returncode}): "
+                         f"{(run.stdout + run.stderr).strip()[-800:]}")
+
+        # An executable that is killed: the check names the signal and the
+        # processes the command started (a GUI app's helpers, on a Mac).
+        sleep = shutil.which("sleep") or "/bin/sleep"
+        killed = app_with("killed", body=f'"{sleep}" 3 &\n"{sleep}" 2\nkill -9 $$\n')
+        run = subprocess.run([*check[:3], str(killed)], capture_output=True, text=True, check=False, env=check_env)
+        said = run.stdout + run.stderr
+        if run.returncode == 0 or "SIGKILL" not in said or "sleep" not in said:
+            found.append(f"{CHECK_SCRIPT} did not name the signal and the started processes of a killed command: "
+                         f"{said.strip()[-800:]}")
     return found
 
 
@@ -642,6 +720,10 @@ def main(argv: list[str]) -> int:
     ent_path = ROOT / CLAUDE_ENTITLEMENTS
     entitlements = ent_path.read_bytes() if ent_path.is_file() else b""
     failures = static_violations(builder, workflow, justfile, fleet_source, entitlements)
+    check_source = (ROOT / CHECK_SCRIPT).read_text()
+    failures.extend(check_script_violations(check_source))
+    if not check_script_violations(re.sub(r"(CHECK_MAX_SECS:-)[0-9]+", r"\g<1>5", check_source)):
+        failures.append("mutation not rejected: a 5 s default bound in the check script")
     for name, *inputs in static_mutations(builder, workflow, justfile, fleet_source, entitlements):
         if not static_violations(*inputs):
             failures.append(f"mutation not rejected: {name}")

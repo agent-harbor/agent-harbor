@@ -68,10 +68,14 @@ import {
   planActivityLinkSpansHydration,
   sessionEventTimestampOrderKey,
   type SSEConnectionState,
-} from '../../hooks/useActivityTimeline';
+} from '@agent-harbor/webui-shared/hooks/useActivityTimeline';
 import { AgentQuestionLifecycle } from '@agent-harbor/webui-shared/components/task-details/cards/agent-question-lifecycle';
-import { ActivityTimelineVM, type ActivityCard } from '../../viewmodel/activity-timeline-vm';
-import { HeroCardVM } from '../../viewmodel/hero-card-vm';
+import {
+  ActivityTimelineVM,
+  calculateDimmedCardIds,
+  type ActivityCard,
+} from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
+import { HeroCardVM } from '@agent-harbor/webui-shared/viewmodel/hero-card-vm';
 import { subscribeToSession } from '../../lib/sse-manager.js';
 import type { SessionEventSubscriber } from '@agent-harbor/webui-shared/lib/sse-manager';
 // Import the runtime guard from the package directly (not the app's `lib/api`
@@ -79,6 +83,7 @@ import type { SessionEventSubscriber } from '@agent-harbor/webui-shared/lib/sse-
 import { isLinkSpansEvent, type LinkSpansEvent } from '@agent-harbor/rest-client';
 import type { AgentQuestionAnswer, SessionEvent, SessionStatus } from '../../lib/api';
 import { SPAN_ACTIVITY } from '@agent-harbor/webui-shared/lib/hit-test';
+import { scrollBehavior } from '@agent-harbor/webui-shared/lib/motion';
 
 export interface ActivityFeedProps {
   /** The agent's display name (the session's model, else its agent). */
@@ -101,6 +106,14 @@ export interface ActivityFeedProps {
   onSessionTerminal?: (status: SessionStatus) => void;
   /** A branch insertion point was chosen. */
   onBranch?: (position: number, momentId?: string) => void;
+  /**
+   * The pending fork (TDP-AREQ7), owned by the host: the card it follows. The
+   * feed marks the fork after that card ("Fork starts here") and
+   * dims the rows past it; null or absent: no pending fork.
+   */
+  forkCardId?: string | null | undefined;
+  /** The fork marker's dismiss: cancels the pending fork. */
+  onCancelFork?: () => void;
   /** A human answered an inline agent question (AQA M6). */
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>;
   /** A detected file-path link in a card's text was clicked. */
@@ -553,13 +566,11 @@ export function ActivityFeed(props: ActivityFeedProps) {
   };
 
   const handleBranch = (position: number, momentId?: string) => {
-    const forkPosition = Math.max(0, position - 1);
-    timelineVM.setForkPosition(forkPosition);
-    triggerUpdate();
-
     // BranchInsertionPoint only reports its position. Recover the durable
     // timeline moment from the selected card so route-level branching never
     // loses the snapshot identity when the shared view invokes this adapter.
+    // The host owns the pending fork and hands it back as `forkCardId`.
+    const forkPosition = Math.max(0, position - 1);
     props.onBranch?.(position, momentId ?? timelineVM.cards[forkPosition]?.id);
   };
 
@@ -680,11 +691,20 @@ export function ActivityFeed(props: ActivityFeedProps) {
     return spans?.length && typeof text === 'string' ? { text, spans } : undefined;
   };
 
-  // The fork point (M8): rows after it are dimmed; a branch insertion point
-  // sits between top-level rows, at the position of the row's first card.
+  // The fork point (M8, TDP-AREQ7): the host's pending fork follows a card;
+  // the rows after it are dimmed and the marker stands where the fork starts.
+  // A branch insertion point sits between top-level rows, at the position of
+  // the row's first card.
+  const forkIndex = createMemo(() => {
+    void updateTrigger();
+    const id = props.forkCardId;
+    if (!id) return null;
+    const index = timeline().cards.findIndex(c => c.id === id);
+    return index < 0 ? null : index;
+  });
   const dimmed = createMemo(() => {
     void updateTrigger();
-    return timeline().dimmedCardIds;
+    return calculateDimmedCardIds(timeline().cards, forkIndex());
   });
   const isDimmedCard = (cardId: string) => dimmed().has(cardId);
   const cardPosition = (item: FeedItem): number | undefined => {
@@ -697,7 +717,14 @@ export function ActivityFeed(props: ActivityFeedProps) {
     if (props.readOnly || !props.onBranch) return null;
     const position = cardPosition(item);
     if (position === undefined) return null;
-    return <BranchInsertionPoint position={position} onBranch={handleBranch} />;
+    return (
+      <BranchInsertionPoint
+        position={position}
+        onBranch={handleBranch}
+        pending={forkIndex() === position - 1}
+        {...(props.onCancelFork ? { onCancel: props.onCancelFork } : {})}
+      />
+    );
   };
   const isDimmed = (item: FeedItem) => {
     const card = cardOf(item);
@@ -731,8 +758,19 @@ export function ActivityFeed(props: ActivityFeedProps) {
   );
   const jumpToLatest = () => {
     handleJumpToLatest();
-    stick.resume('smooth');
+    stick.resume(scrollBehavior());
   };
+  // The events that arrived since following stopped: the count on Jump to latest.
+  const [eventsWhenPaused, setEventsWhenPaused] = createSignal(0);
+  createRenderEffect(
+    on(isAutoFollowPaused, paused => {
+      if (paused) setEventsWhenPaused(untrack(presentedEvents).length);
+    }),
+  );
+  const unseenEventCount = () =>
+    isAutoFollowPaused() ? Math.max(0, presentedEvents().length - eventsWhenPaused()) : 0;
+  const jumpLabel = () =>
+    unseenEventCount() > 0 ? `Jump to latest (${unseenEventCount()} new)` : 'Jump to latest';
 
   // `?at=<ms>` and the activity strip's seek (TDP-AREQ7): the view brings the
   // first top-level row at or after the moment to the top, outlined briefly.
@@ -899,13 +937,33 @@ export function ActivityFeed(props: ActivityFeedProps) {
         )}
       </Show>
       <Show when={isAutoFollowPaused() && !empty()}>
+        {/* Small and in the corner (the operator, 2026-11-23: "The Jump to
+            latest button is currently too long and obscrures too much of the
+            content"): the arrow and the unseen count; the words are its
+            tooltip and accessible name (FEED-51). */}
         <button
           type="button"
           class="af-jump"
           data-testid="jump-to-latest-button"
+          title={jumpLabel()}
+          aria-label={jumpLabel()}
           onClick={jumpToLatest}
         >
-          Jump to latest ↓
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <path
+              d="M8 3v10M3.5 8.5 8 13l4.5-4.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <Show when={unseenEventCount() > 0}>
+            <span class="af-jump-count" aria-hidden="true" data-testid="unseen-event-count">
+              {unseenEventCount() > 99 ? '99+' : unseenEventCount()}
+            </span>
+          </Show>
         </button>
       </Show>
       <div

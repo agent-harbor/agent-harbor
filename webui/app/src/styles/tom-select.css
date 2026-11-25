@@ -23,8 +23,8 @@
   background-color: var(--surface-input);
   color: var(--text-primary);
   transition:
-    border-color 0.2s,
-    box-shadow 0.2s;
+    border-color var(--motion-duration-fast),
+    box-shadow var(--motion-duration-fast);
 }
 
 .ts-wrapper .ts-control::placeholder {
@@ -66,7 +66,7 @@
   font-size: 0.875rem;
   color: var(--text-primary);
   cursor: pointer;
-  transition: background-color 0.15s;
+  transition: background-color var(--motion-duration-fast);
 }
 
 .ts-dropdown .option:hover {
@@ -82,33 +82,6 @@
   background-color: color-mix(in oklab, var(--brand-primary) 10%, var(--surface-popup));
   color: var(--text-heading);
   font-weight: 600;
-}
-
-/* Selected items (tags/pills): a neutral chip, primary text, in both themes */
-.ts-wrapper.multi .ts-control > div {
-  background-color: var(--surface-hover);
-  color: var(--text-primary);
-  border: 1px solid var(--border-interactive);
-  border-radius: 0.375rem;
-  padding: 0.125rem 0.5rem;
-  font-size: 0.75rem;
-}
-
-.ts-wrapper.multi .ts-control > div.active {
-  background-color: color-mix(in oklab, var(--brand-primary) 16%, var(--surface-input));
-  border-color: var(--brand-primary);
-  color: var(--text-heading);
-}
-
-/* Remove button styling */
-.ts-wrapper.multi .ts-control > div .remove {
-  color: var(--text-secondary);
-  border-left-color: var(--border-interactive);
-}
-
-.ts-wrapper.multi .ts-control > div .remove:hover {
-  color: var(--status-error);
-  background-color: color-mix(in oklab, var(--status-error) 12%, transparent);
 }
 
 /* Dropdown header/footer if used */
@@ -181,13 +154,6 @@
   font-size: 0.75rem;
 }
 
-/* Compact selected items — single line, no wrapping */
-.h-7 .ts-wrapper.multi .ts-control > div {
-  padding: 0 0.25rem;
-  font-size: 0.6875rem;
-  margin: 0.0625rem;
-}
-
 /* Auto-height model selector — allow badges to wrap vertically */
 .min-w-0 .ts-wrapper .ts-control {
   min-height: 1.5rem;
@@ -217,4 +183,29 @@
 .min-w-0 .ts-dropdown .option {
   padding: 0.375rem 0.5rem;
   font-size: 0.75rem;
+}
+
+/* The launcher's compact selects (Repository, Branch): the box hugs the chosen
+   value, so the chevron sits right after the label (operator border pass,
+   2026-11-24). Tom Select gives its search input a 7rem minimum width, which
+   pushed the chevron to the far end; at rest the input takes no room, and it
+   widens only while the reader types. */
+.draft-compact-select .ts-control {
+  flex-wrap: nowrap;
+  padding-right: 1.75rem;
+}
+/* With a value chosen and not typing: the input takes no room. Empty, it
+   shows its placeholder at the placeholder's width. */
+.draft-compact-select .ts-wrapper.has-items:not(.focus) .ts-control > input {
+  min-width: 0 !important;
+  width: 0 !important;
+  flex: 0 0 auto !important;
+}
+.draft-compact-select .ts-wrapper:not(.has-items) .ts-control > input {
+  min-width: 0 !important;
+  width: 9ch !important;
+}
+.draft-compact-select .ts-wrapper.focus .ts-control > input {
+  min-width: 4rem !important;
+  width: auto !important;
 }

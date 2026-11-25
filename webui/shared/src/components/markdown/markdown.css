@@ -165,10 +165,19 @@
 
 .ah-markdown :not(pre) > code {
   padding: 0.1em 0.35em;
+  /* A subtle inset in both themes (one rule): a faint tint of the text
+     colour over whatever the row's background is, with a hairline edge;
+     never a block darker than the page (the dark --surface-inset is). */
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
-  background: var(--surface-inset);
+  background: color-mix(in oklab, var(--text-primary) 7%, transparent);
+  /* Long tokens break after their path separators (<wbr>, render-markdown.ts),
+     anywhere only when a segment still does not fit. */
   overflow-wrap: anywhere;
+}
+
+.ah-markdown :not(pre) > code.md-code-token {
+  white-space: nowrap;
 }
 
 /* Fenced code blocks: scroll horizontally inside the turn. */

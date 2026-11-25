@@ -83,7 +83,9 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 use crate::error::{ServerError, ServerResult};
-use crate::handlers::sessions::{load_session_events, require_tenant_session};
+use crate::handlers::sessions::{
+    load_session_events, require_tenant_session, require_tenant_session_row,
+};
 use crate::middleware::tenant::RequestPrincipal;
 use crate::session_delivery::{
     PreframedSuggestionRequest, deliver_preframed_suggestion, deliver_to_session_as,
@@ -927,7 +929,7 @@ pub async fn submit_suggestion(
         req.display_name.as_deref(),
     )
     .await?;
-    require_tenant_session(&state, &suggester.grant_tenant, &session_id).await?;
+    require_tenant_session_row(&state, &suggester.grant_tenant, &session_id).await?;
 
     // Auto-approval: the answering-policy / autonomy-curve dial. An
     // under-granted / unbound suggester is always held; a role holding the grant
@@ -1043,7 +1045,7 @@ pub async fn list_suggestions(
     Path(session_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> ServerResult<Json<ListSuggestionsResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     // Default to the pending queue; `?status=all` returns every proposal.
     let status = match params.get("status").map(String::as_str) {
         None | Some("pending") => Some("pending"),
@@ -1376,7 +1378,7 @@ pub async fn approve_suggestion(
     headers: HeaderMap,
     body: Option<Json<ApproveSuggestionRequest>>,
 ) -> ServerResult<Json<ResolveSuggestionResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let edited = body
         .and_then(|Json(b)| b.edited_body)
         .map(|s| s.trim().to_string())
@@ -1414,7 +1416,7 @@ pub async fn dismiss_suggestion(
     headers: HeaderMap,
     body: Option<Json<DismissSuggestionRequest>>,
 ) -> ServerResult<Json<ResolveSuggestionResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let reason = body.and_then(|Json(b)| b.reason);
     let (approver_id, _) = approver_identity(&principal, &headers);
 
@@ -1444,7 +1446,7 @@ pub async fn approve_suggestions_batch(
     headers: HeaderMap,
     Json(req): Json<BatchResolveRequest>,
 ) -> ServerResult<Json<BatchResolveResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let (approver_id, approver_name) = approver_identity(&principal, &headers);
 
     let mut resolved = Vec::new();
@@ -1483,7 +1485,7 @@ pub async fn dismiss_suggestions_batch(
     headers: HeaderMap,
     Json(req): Json<BatchResolveRequest>,
 ) -> ServerResult<Json<BatchResolveResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let (approver_id, _) = approver_identity(&principal, &headers);
     let mut resolved = Vec::new();
     let mut failed = Vec::new();

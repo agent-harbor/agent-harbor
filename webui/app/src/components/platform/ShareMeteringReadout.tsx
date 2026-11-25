@@ -21,6 +21,7 @@
 
 import { Show, type JSX } from 'solid-js';
 import { PlatformOnly } from './PlatformOnly';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface ShareMeteringReadoutProps {
   /** Current concurrent external viewers, as reported by the hosted meter. */
@@ -35,7 +36,7 @@ export function ShareMeteringReadout(props: ShareMeteringReadoutProps): JSX.Elem
   return (
     <PlatformOnly feature="sessionSharingPolicy" featureLabel="Share metering">
       <div
-        class="rounded-lg border border-bdr bg-surface-card p-3"
+        class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
         data-testid="share-metering-readout"
       >
         <div class="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted">

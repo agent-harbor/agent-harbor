@@ -10,8 +10,10 @@
  * start (12 px in), right at a drawn avatar's float (--af-sticky-reserve: the
  * 24 px avatar + 8 px gap, FST-B-34/36), the avatar at the x of every
  * drawn avatar.
- * Below the band an opaque 8 px strip and a 12 px fade mask the row
- * scrolling under it. Tokens only.
+ * Below the band an opaque 12 px strip and an 8 px fade mask the row
+ * scrolling under it: a clipped line's descenders fall in the opaque part,
+ * not in a half-transparent fade (StickyMessage's MASK_OPAQUE; a jump puts a
+ * row's top under the strip). Tokens only.
  */
 
 .af-sticky-anchor {
@@ -41,7 +43,7 @@
   font-size: 13px;
   text-align: left;
   cursor: pointer;
-  animation: af-sticky-in var(--af-d-fade, 120ms) ease-out;
+  animation: af-sticky-in var(--af-d-fade, var(--motion-duration-fast)) var(--motion-ease-out);
 }
 
 /* The collapsed bubble: the band minus 2 px above and below. */
@@ -54,12 +56,12 @@
   background: color-mix(in oklch, var(--af-author) 8%, var(--surface-section));
   border: 1px solid color-mix(in oklch, var(--af-author) 32%, transparent);
   box-shadow: 0 2px 6px -2px color-mix(in oklch, var(--surface-page) 70%, transparent);
-  transition: background-color var(--af-d-fade, 120ms) ease-out;
+  transition: background-color var(--af-d-fade, var(--motion-duration-fast)) var(--motion-ease-out);
 }
 
 /*
  * The row scrolling under the band is masked, not peeking as a half line:
- * an opaque 8 px strip of the surface, then a 12 px fade to transparent.
+ * an opaque 12 px strip of the surface, then a short 8 px fade.
  */
 .af-sticky-bar::after {
   content: '';
@@ -68,7 +70,7 @@
   left: 0;
   right: 0;
   height: 20px;
-  background: linear-gradient(var(--surface-section) 8px, transparent);
+  background: linear-gradient(var(--surface-section) 12px, transparent);
   pointer-events: none;
 }
 
@@ -91,7 +93,8 @@
 
 .af-sticky-bar[data-leaving] {
   pointer-events: none;
-  animation: af-sticky-out var(--af-d-fade, 120ms) ease-out forwards;
+  animation: af-sticky-out var(--af-d-fade, var(--motion-duration-fast)) var(--motion-ease-out)
+    forwards;
 }
 
 /* The avatar column: the feed's 12 px padding in from the right, 24 px wide. */
@@ -126,20 +129,5 @@
 @keyframes af-sticky-out {
   to {
     opacity: 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-sticky-bar,
-  .af-sticky-bar[data-leaving] {
-    animation: none;
-  }
-
-  .af-sticky-bar[data-leaving] {
-    display: none;
-  }
-
-  .af-sticky-bar::before {
-    transition: none;
   }
 }

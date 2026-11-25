@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { Component, Index, Show, For, createMemo, createSignal } from 'solid-js';
 import {
   FeedbackAnnotationVM,
@@ -14,7 +14,6 @@ import {
   requestMockupDisclaimer,
   type MockupDisclaimer,
 } from '@agent-harbor/webui-shared/viewmodel/mockup-disclaimer-vm';
-import { feedbackRequestKindLabel } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import {
   feedbackPresentedItems,
   resolveFeedbackContentSrc,
@@ -35,9 +34,8 @@ interface FeedbackResponseProps {
   feedbackId: string;
   taskId?: string;
   feedbackType: 'confirmation' | 'options' | 'question' | 'information' | 'custom_form';
+  /** The question: the full-screen viewer's title (the open row shows it). */
   question: string;
-  /** Who asks (the session or agent name), shown after the kind in the form's header. */
-  asker?: string;
   options?: FeedbackOption[];
   attachments?: FeedbackAttachment[];
   context?: unknown;
@@ -327,23 +325,17 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
 
   return (
     <div
-      class="px-4 pt-4"
+      class="px-2"
       classList={{
-        'pb-4': !hostActions(),
+        'pb-3': !hostActions(),
         // The agent's form shrinks to the room the open form has, so its own
         // submit row stays in view (FeedbackFormFrame, FB-28).
         'flex min-h-0 flex-col items-start': feedbackType() === 'custom_form',
       }}
     >
-      {/* "Question" ("Notice"), who asks, then the title (TDP-AREQ22, amended
-          2026-11-19, later): the user's side of a feedback request. */}
-      <p class="m-0 text-xs text-secondary" data-testid="feedback-response-kind">
-        <span class="font-semibold text-question-fg">
-          {feedbackRequestKindLabel(props.feedbackType)}
-        </span>
-        <Show when={props.asker}>{asker => <span> · {asker()}</span>}</Show>
-      </p>
-      <p class="mb-0 mt-1 text-base font-semibold leading-[1.35] text-heading">{props.question}</p>
+      {/* No header of its own: the form opens inside its question's row,
+          and the row (the kind chip, who asks, the question) is its header
+          (FB-26). */}
       <Show
         when={!disclaimerRefusal()}
         fallback={
@@ -496,11 +488,11 @@ export const FeedbackResponse: Component<FeedbackResponseProps> = props => {
           </div>
         </Show>
       </Show>
-      {/* The host's actions, in a row that stays at the overlay's bottom
+      {/* The host's actions, in a row that stays at the open row's bottom
           edge while a long form scrolls under it (FB-28): one primary. */}
       <Show when={hostActions()}>
         <div
-          class="sticky bottom-0 -mx-4 mt-4 flex items-center justify-end gap-2 border-t border-bdr-subtle bg-surface-popup px-4 py-2.5"
+          class="sticky bottom-0 -mx-2 mt-3 flex items-center justify-end gap-2 border-t border-bdr-subtle bg-surface-popup px-2 py-2"
           data-testid="feedback-response-actions"
         >
           <Show when={feedbackType() === 'confirmation'}>

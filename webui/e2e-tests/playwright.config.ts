@@ -194,6 +194,9 @@ export default defineConfig({
         // popup, Switch Account and the account picker with its confirm step, with the account
         // routes served by the mock control API and the switch bodies read from the mock's log.
         '**/status-row-parity-account-switch.spec.ts',
+        // M12c against a real hub: run only by the Rust launcher, which sets
+        // REAL_HUB_LOGIN_CODE (the spec skips otherwise).
+        '**/status-row-parity-account-switch.real-hub.spec.ts',
         // New Task form: no validation messages until an edit or a launch attempt.
         '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',

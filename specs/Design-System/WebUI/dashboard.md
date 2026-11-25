@@ -24,15 +24,15 @@ Surfaces covered:
   `LiveSessionCard` for sessions and `CardFrame` (the session card's frame
   around sidebar rows) for conversations, branches and History entries.
 - The card's parts and phase panels: `TaskCard` tiers (hero / expanded /
-  compact), `TaskPhaseIndicator`, the research-threads, feature-catalog and
-  milestone-timeline panels, `MilestoneProgressBar`, `MilestoneTracker`,
-  `MilestonesViewer`, `TaskProgressViewer` (opened from a card's progress),
+  compact) with their phase badge, the research-threads, feature-catalog and
+  milestone-timeline panels, `MilestoneTracker`, `ProgressDot` and
+  `TaskProgressViewer` (opened from a card's progress),
   `FeatureCatalog`, `HeroCard` (the feed's active-action wrapper; its feed
   context is [activity-feed.md](activity-feed.md), its timer and stop styling
   are judged here with the cards).
 - Dashboard-family views: `TaskFeedHeader` (the filter bar),
-  `ExecutorSummary` (fleet badge and its dropdown), `Views/OrgChartView`
-  (`/org-chart`), the Promotion Monitor plugin panel, inbox items and TUI band
+  `ExecutorSummary` (fleet badge and its dropdown), `Pages/Org Chart`
+  (`/org-chart`, in the app frame), the Promotion Monitor plugin panel, inbox items and TUI band
   stories (panels on the Analytics/dashboard panel grid,
   [Plugin-Framework.md → PF-AREQ1](../../Plugin-Framework.md#pf-areq1-a-panel-can-ask-for-the-whole-row)).
 
@@ -74,7 +74,9 @@ Users: a professional developer supervising 3–50 concurrent agent sessions.
   of the shell.
 - **DASH-2** Order inside the scroll area, top to bottom: fleet launch notices
   (only when present), draft card(s) (full width, never gridded), the filter
-  bar, the task cards grid, then the session cards grid, then the paging line
+  bar 16 px under the draft card (a section gap: its frame and the filter
+  selects' edges were 4 px apart), the task cards grid, then the session
+  cards grid, then the paging line
   ([Filter Bar](../../WebUI-PRD.md#filter-bar),
   [Sessions beside tasks](../../WebUI-PRD.md#sessions-beside-tasks)).
 - **DASH-3** Page padding 16 px at 900/1280, 24 px at ≥ 1600; the content
@@ -153,8 +155,8 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   identifiable in greyscale (chip text + glyph).
 - **DASH-18** **Completed / merged:** a compact two-line card (glyph · title ·
   actions / repo · branch · agent · time · change summary), dimmed surface,
-  title still ≥ 4.5:1. **Failed:** compact with a 2 px red left accent and the
-  failure reason in text.
+  title still ≥ 4.5:1. **Failed:** compact with the failed status pill and
+  the failure reason in text, no left-edge accent (Design-System.md, "Borders", rule 7).
 - **DASH-19** **Actions** (Share, Stop, Cancel; Stop only while running):
   ≥ 24 px tall, ≥ 12 px label, one shared icon-button/ghost-button style;
   Stop's destructive hover is red; focus ring visible.
@@ -227,7 +229,7 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   width.
 - **DASH-36** Maximizing animates the width in ≤ 150 ms and the reflow
   produces no intermediate frame with overlapping cards; the URL is unchanged
-  (WHOME-AREQ3). Under `prefers-reduced-motion` the change is instant.
+  (WHOME-AREQ3). With motion off (Design-System.md § Motion) the change is instant.
 - **DASH-37** The selected (route's) session card shows the selected style of
   DASH-24 in the grid as well; the nested-selected case highlights the
   ancestor card and expands it to show the row.
@@ -240,7 +242,8 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   executors" in `--text-muted` (fixed to ≥ 4.5:1). Today it uses `gray-300/
 400/500` and `gray-800` hover — replace with tokens (light theme fails
   otherwise).
-- **DASH-39** **OrgChartView**: page heading 24 px bold, summary `<dl>` on
+- **DASH-39** **OrgChartPageView**: in the app frame (title "Org & Heartbeat" in
+  the top bar as the `h1`), content heading 24 px bold `h2`, summary `<dl>` on
   one wrapped line, topology graph, escalation highlight, spend/breaker gauge,
   heartbeat timeline, inspection drawer. States: live, zero-human unobserved,
   tripped breaker (red gauge + text "tripped"), escalation highlighted
@@ -255,12 +258,14 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   hub unreachable, overflow. Inbox items reuse the inbox row style of
   [status-bar.md](status-bar.md); the TUI band is judged for parity of content
   only.
-- **DASH-41** **TaskPhaseIndicator**: Research → Planning → Implementation →
+- **DASH-41** **The card's phase badge** (`TaskCard`; the separate
+  `TaskPhaseIndicator` was removed, 2026-11-24): Research → Planning → Implementation →
   Review → Complete, current phase highlighted with label, completed filled,
   future outlined; hidden for simple tasks. Readable at 900 px (labels may
   collapse to icons with tooltips below 360 px of container).
-- **DASH-42** **MilestoneProgressBar / MilestoneTracker / MilestonesViewer /
-  FeatureCatalog**: blocked milestone uses red/amber **and** a ⚠ glyph;
+- **DASH-42** **MilestoneTracker / TaskProgressViewer / FeatureCatalog**
+  (`MilestoneProgressBar` and `MilestonesViewer` were removed, 2026-11-24:
+  a card's progress opens `TaskProgressViewer`): blocked milestone uses red/amber **and** a ⚠ glyph;
   "detail" variants list milestones with ≥ 24 px rows; FeatureCatalog's graph
   nodes ≥ 32 px tall, priority badge draggable with a grab cursor and visible
   focus, the detail sidebar divider ≥ 4 px hit area
@@ -294,6 +299,15 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   text's start, 20 px), as today's `pl-5`; the glyph hangs in the gutter.
 - **DASH-48** The filter bar's left edge aligns with the grid's left edge and
   the draft card's; its height 28–32 px.
+- **DASH-81 The launcher is an input.** The draft card (the launcher) is the
+  page's main input, drawn as the task page's composer is: the input fill
+  and the ≥ 3:1 control edge, brand while typing or selected (CARD-1). Its
+  repository and branch selects, the agent picker, Arena at rest and the
+  options button are ghost controls (a hover fill and a focus ring, no edge
+  of their own); the one rule between the prompt and its toolbar stays.
+  The repository and branch selects hug their value (or placeholder), so
+  each chevron sits right after its label; the box widens only while the
+  reader types to filter (at most 9 rem).
 - **DASH-49** No text clipping or overlap at 900 px in any card state;
   long branch/repo names truncate with ellipsis and keep a `title`.
 
@@ -327,12 +341,18 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   including the agent name (today `text-white/40` ≈ 3.2:1 — fails), the
   timestamp (`zinc-400`), and `--text-muted` (dark `#475c85` is 2.6:1 —
   fails until the token is fixed by the WebUI brief).
-- **DASH-56** Card boundaries, filter control boundaries, progress fill vs
-  track, and the blocked amber border: ≥ 3:1 against adjacent colours in both
-  themes.
-- **DASH-57** Colour semantics, one meaning each: green/emerald running or
-  done (with glyph), amber blocked/paused, cyan feedback, red failed, blue
-  progress, violet research. A colour is never the only carrier: every state
+- **DASH-56** Filter control boundaries, progress fill vs track, and the
+  status pills and "Needs input" banner that carry the waiting, failed and
+  paused states (no left-edge accents (Design-System.md, "Borders", rule 7)): ≥ 3:1 against adjacent
+  colours in both themes.
+  Card boundaries are the structural hairline (`--border-default`,
+  1.2–1.7:1; Design-System.md, "Borders"): a card is identified by its
+  raised fill, its title and its hairline, and its bordered buttons stay
+  the only strong edges inside it.
+- **DASH-57** Colour semantics, one meaning each, from the status tokens
+  (Design-System.md § Status, through `status-tone.ts`): running blue
+  (`--status-active`), queued or starting violet, waiting or blocked amber,
+  paused slate, stalled orange, failed red, done green (with glyph). A colour is never the only carrier: every state
   has text or a glyph.
 - **DASH-58** Status pill text on its tinted fill ≥ 4.5:1 (e.g. `emerald-300`
   on `emerald-500/10` over the dark card passes; in light it must switch to
@@ -358,16 +378,15 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 - **DASH-64** Motion: running dots pulse at the slower period of
   [WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count);
   activity rows scroll up in ≤ 200 ms; at most one pulsing element per card;
-  under `prefers-reduced-motion` nothing pulses, shimmers or slides.
+  with motion off (Design-System.md § Motion) nothing pulses, shimmers or slides.
 
 ## 7. Themes
 
 - **DASH-65** Dark: cards distinguishable from the page by a border at ≥ 3:1
   or a tonal step; selected glow, if any, uses `--brand-glow` only.
-- **DASH-66** Light: white page, cards on `--surface-card` `#f3f3f3` or white
-  with `#e2e8f0`-class border that still meets 3:1 (it does not today: the
-  light `--border-default` is ~1.2:1 — the boundary must come from the tonal
-  step or a darker border token); no glow; status pills use darker text
+- **DASH-66** Light: white page, cards on `--surface-elevated` with the
+  structural hairline (`--border-default` `#d9dfe8`, ≥ 1.2:1 on the card
+  fill); no glow; status pills use darker text
   shades; amber blocked border uses `--status-warning` `#ca8a04`.
 - **DASH-67** Every story in §9 is captured in both themes; a defect seen in
   one theme only is still a fail.
@@ -430,12 +449,8 @@ Session card states side by side with the task card and the sidebar's cards:
 `--waiting-out-a-rate-limit-after-a-switch` (1280); with
 `task-feed-taskcard--compact-running` and
 `components-workspacesidebar--width-960` for DASH-20/33. Parts:
-`common-taskphaseindicator--all-phases`, `--simple`;
-`components-taskdetails-milestoneprogressbar--partial-progress`,
-`--blocked-milestone`, `--fully-completed`, `--empty`,
-`--detail-partial-progress`, `--detail-blocked-milestone`;
 `task-details-milestonetracker--in-progress`, `--with-blocked-milestones`,
-`--all-completed`, `--early-stage`; `task-details-milestonesviewer--open`;
+`--all-completed`, `--early-stage`;
 `task-details-taskprogressviewer--milestones-view`;
 `task-details-featurecatalog--early-research`, `--prioritized`,
 `--in-progress`, `--interactive`, `--empty`;
@@ -456,7 +471,7 @@ Session card states side by side with the task card and the sidebar's cards:
 
 ### `secondary-pages` (dashboard-family views)
 
-`views-orgchartview--department-owner-live`, `--zero-human-unobserved`,
+`pages-org-chart--department-owner-live`, `--zero-human-unobserved`,
 `--tripped-breaker`, `--escalation-highlighted`, `--no-workspaces`,
 `--load-error` (1280, 1920);
 `promotion-monitor-web-panel--real-snapshot`, `--real-filtered-pr-red`,

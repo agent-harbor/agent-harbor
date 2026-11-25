@@ -12,9 +12,10 @@
 
 import { createResource, Show, Suspense } from 'solid-js';
 import { A } from '@solidjs/router';
-import { portalApiClient } from '~/services/portal/api';
 import type { PortalDashboardSummary } from '~/services/portal/types';
 import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { usePortalApi } from '~/services/portal/context';
 
 export interface PortalDashboardProps {
   /** Initial dashboard data (for SSR) */
@@ -56,7 +57,7 @@ function StatCard(props: {
   color: string;
 }) {
   return (
-    <div class="overflow-hidden rounded-lg bg-surface-overlay px-4 py-5 hover:bg-surface-hover/30 transition-all duration-200 sm:p-6">
+    <div class={`overflow-hidden rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-5 sm:p-6`}>
       <div class="flex items-center">
         <div class={`flex-shrink-0 rounded-md p-3 ${props.color}`}>
           <svg class="h-6 w-6 text-heading" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -86,7 +87,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class="group relative flex items-center space-x-3 rounded-lg border border-bdr-subtle bg-surface-overlay px-6 py-5 hover:border-bdr hover:bg-surface-hover/30 transition-all duration-200"
+      class={`group relative flex items-center space-x-3 rounded-lg border ${SESSION_CARD_SURFACE} px-6 py-5 transition-all duration-base hover:bg-surface-hover`}
     >
       <div class="flex-shrink-0">
         <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/15 text-brand group-hover:bg-brand/25">
@@ -122,15 +123,15 @@ function QuotaProgressBar(props: { label: string; used: number; limit: number | 
           {isUnlimited() && <span class="ml-1 text-xs">(Unlimited)</span>}
         </span>
       </div>
-      <div class="h-2 w-full overflow-hidden rounded-full bg-surface-hover">
+      <div class="h-2 w-full overflow-hidden rounded-full bg-[var(--ring-track)]">
         <Show when={!isUnlimited()}>
           <div
-            class={`h-full rounded-full transition-all duration-300 ${colorClass()}`}
+            class={`h-full rounded-full transition-all duration-slow ${colorClass()}`}
             style={{ width: `${percentage()}%` }}
           />
         </Show>
         <Show when={isUnlimited()}>
-          <div class="h-full w-full bg-surface-hover" />
+          <div class="h-full w-full bg-[var(--ring-track)]" />
         </Show>
       </div>
     </div>
@@ -138,12 +139,13 @@ function QuotaProgressBar(props: { label: string; used: number; limit: number | 
 }
 
 export function PortalDashboard(props: PortalDashboardProps) {
+  const api = usePortalApi();
   /**
    * Fetch dashboard summary data.
    */
   async function fetchDashboardData() {
     try {
-      return await portalApiClient.getDashboardSummary();
+      return await api.getDashboardSummary();
     } catch (err) {
       console.error('Failed to fetch dashboard data:', err);
       throw err;
@@ -162,7 +164,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
     <div class="space-y-6">
       {/* Page Header */}
       <div>
-        <h1 class="text-xl font-semibold text-heading">Dashboard</h1>
+        <h2 class="text-xl font-semibold text-heading">Tenant overview</h2>
         <p class="mt-1 text-sm text-secondary">Welcome to your Agent Harbor tenant portal.</p>
       </div>
 
@@ -236,7 +238,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
                 </div>
 
                 {/* Quota Usage Summary */}
-                <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
+                <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
                   <h3 class="mb-4 text-sm font-medium text-heading">Quota Usage</h3>
                   <div class="space-y-4">
                     <QuotaProgressBar

@@ -1,14 +1,18 @@
 ---
 status: Draft
-last_updated: 2026-11-09
+last_updated: 2026-11-24
 ---
+
+<!-- cspell:ignore autonous -- the operator's verbatim quote keeps its typo -->
 
 # Remedies
 
 > **Status:** ☐ Proposed, 2026-11-09. Serves
 > [FBAL-AREQ3](Fleet-Balance.md#fbal-areq3-an-inference-deficit-can-be-remedied-with-automated-help),
 > [FBAL-AREQ4](Fleet-Balance.md#fbal-areq4-a-compute-deficit-can-be-remedied-with-automated-help) and
-> [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help).
+> [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help),
+> and (☐ amended, proposed 2026-11-24)
+> [FBAL-AREQ13](Fleet-Balance.md#fbal-areq13-an-operator-deficit-is-remedied-by-dreaming-and-an-interview-that-codifies-policy).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 
 ## Summary
@@ -25,14 +29,18 @@ resource:
 - [Inference-Remedies.md](Inference-Remedies.md)
 - [Compute-Remedies.md](Compute-Remedies.md)
 - [Backlog-Remedies.md](Backlog-Remedies.md)
+- [Operator-Remedies.md](Operator-Remedies.md) (_amended 2026-11-24_):
+  delegating answers, preferring work that needs the operator least,
+  dreaming sessions, the operator interview, and codifying its answers
 
 ## The remedy record
 
 ```text
 Remedy
   id            rem_<ulid>
-  kind          inference | compute | backlog | release
-  action        catalog name, e.g. inference.upgrade_plan, compute.rent_managed, backlog.hunt
+  kind          inference | compute | backlog | operator | release
+  action        catalog name, e.g. inference.upgrade_plan, compute.rent_managed, backlog.hunt,
+                operator.interview
   pool          the capacity pool it serves (Balance-Model.md § Capacity pools)
   condition     correlation id of the deficit or perishable surplus it answers,
                 e.g. balance:deficit:any:backlog
@@ -56,6 +64,86 @@ retiring. They are generated from perishable surplus and from
 such as buying a machine, likewise come from an
 [acquisition review](Fleet-Economics.md#acquisition-reviews) of the history
 (`compute.acquire`), never from a single deficit.
+
+## The summary line
+
+Every offered remedy carries a **`summary`**: one line, rendered by the
+server in the operator's words, that the fleet summary's presentations list
+under the bottleneck ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog)).
+The operator, 2026-11-25 (verbatim): "The remedies should also be described
+in a different language such as "Make agent harbor more autonous by ..."".
+So a summary names **the outcome the operator wants first, then the
+action**:
+
+```text
+summary = <outcome> " by " <what Agent Harbor or the operator does, as a gerund phrase>
+```
+
+One outcome per kind (and `backlog.unblock`, whose outcome is the sessions it
+frees), so a glance at the list says what each line buys:
+
+| Remedies                      | Outcome                           | Example                                                                                    |
+| ----------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------ |
+| `operator.*`                  | Make Agent Harbor more autonomous | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts |
+| `backlog.unblock`             | Get _n_ sessions moving again     | Get 13 sessions moving again by answering them                                             |
+| the other `backlog.*`         | Keep the fleet busy               | Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan       |
+| `inference.*`                 | Get more quota                    | Get more quota by signing in to review-pool again                                          |
+| `compute.*` (adding machines) | Get more throughput               | Get more throughput by renting a managed executor (16 cores) for 4 h                       |
+| `compute.acquisition_review`  | Decide how to grow the fleet      | Decide how to grow the fleet by reviewing the last month's compute-bound hours             |
+| `release.*`                   | Stop paying for idle capacity     | Stop paying for idle capacity by stopping rent-01, idle 1.4 h                              |
+
+The rules: no price in the line (prices stay on the remedy's page,
+[§ Prices](#prices)); at most about 100 characters; the action's own numbers
+where they say what it buys ("about 4 more sessions"); the same words in
+every presentation, because the server renders them. The phrases of the
+operator's own actions are in
+[Operator-Remedies.md → Catalogue](Operator-Remedies.md#catalogue).
+
+## Near the practical limit
+
+The operator, 2026-11-25 (verbatim): "I guess the autonomy metric
+("resolved without you") can also inform how we frame the remedies that we
+suggest. If this metric is already very high, and the operator attention
+seem to be the limiting factor and the operator is already putting in a lot
+of hours, etc, we can say something reassuring that the fleet is already
+operating near what's practically possible".
+
+A pool is **near the practical limit** when, over the operator's activity
+span ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog), the last
+7 days by default), all three hold:
+
+1. **The operator binds** the pool `any` (alone or with another capacity).
+2. **Resolved without you is high**: the blocked items answered by the
+   fleet manager or an automatic answer are at least
+   `fleet.balance.operator.near-limit-autonomy` (default `0.8`) of all
+   answered items, over at least 20 of them
+   ([Fleet-Summary.md → The operator's numbers](Fleet-Summary.md#the-operators-numbers)).
+3. **The operator already puts in a full load**: their active time is at
+   least `fleet.balance.operator.healthy-active-hours` (default `25` per 7
+   days, scaled to the span; at the prior 40 active minutes per present
+   hour of [Balance-Model.md → Operator supply](Balance-Model.md#operator-supply-o)
+   that is about 37 present hours a week).
+
+Then the fleet runs close to what is practically possible: more of the
+operator's time is not a remedy, and the manager already handles most of
+what reaches it. The state is `near-practical-limit` (else `normal`), and
+the presentations:
+
+- **Reassure** instead of naming a deficit: "The fleet is running close to
+  what's practically possible: the manager already resolves _s_% of blocked
+  sessions on its own, and you've been active _h_ h over _the span_.", then
+  the bottleneck sentence in the secondary text and "That is expected at
+  this level of autonomy."
+- **Do not ask the operator to answer faster**: `backlog.unblock` is not
+  offered, and the remaining remedies (the operator's own, which make Agent
+  Harbor more autonomous, and any other capacity's) are listed after "If
+  you have time", none highlighted. With none: "Nothing to do: this is a
+  healthy load."
+
+The server computes the state with the snapshot (the operator block's
+`verdict` gains `near_limit`, ☐ with G2) and ranks remedies accordingly; until
+it does, the presentations compute it from G7 and G8
+(`practicalLimit` in `webui/shared/src/lib/fleet-summary/operator-numbers.ts`).
 
 ## Lifecycle
 
@@ -88,7 +176,8 @@ stateDiagram-v2
 - **Verification.** A remedy is `verified` when its artifact exists and the
   pool's supply has grown by at least half the chosen option's `effect_sessions`
   within `fleet.balance.verify-window` (default 2 hours, or 24 hours for
-  campaigns). The artifact is an account in rotation, an executor that has run a
+  campaigns, or 7 days for operator remedies, whose effect shows only as new
+  sessions meet the codified policies). The artifact is an account in rotation, an executor that has run a
   session, or ready work that has been counted. Otherwise it ends `unverified`.
   Unverified remedies lower the ranking of their action for that pool until the
   next success, so an action that does not help stops being offered first.
@@ -169,7 +258,10 @@ example, "adds about 3 sessions; backlog binds after that".
 Open remedies of all kinds are ranked by, in order:
 
 1. **Cost class.** Free with no decision, then free with a decision, then
-   costing money.
+   costing money. _Amended 2026-11-24:_ while the operator binds, a remedy
+   that needs the operator's time (an interview, `backlog.unblock`) ranks
+   after the free ones that do not, because the operator's attention is the
+   resource in deficit.
 2. **Perishability.** Remedies that use perishable surplus before its deadline.
 3. **Throughput gained.** `min(effect_sessions, deficit)`.
 4. **Time to effect.** Shorter first.

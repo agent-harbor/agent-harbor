@@ -8,8 +8,10 @@
  *
  * Features (all optional, controlled by props):
  * - Text area for user input with auto-save indicator
- * - TomSelect-based repository and branch selectors
- * - ModelMultiSelect with instance counters
+ * - Autocomplete (`autocomplete`: the shared `AutocompleteVM`, whose mode
+ *   decides the triggers; the one `AutocompleteMenu` and ghost text)
+ * - Enter sends; Ctrl+Enter / ⌘+Enter sends and stays (`onSubmitAndStay`)
+ * - ModelsDropdown (the one agent picker) with instance counters
  * - Arena mode toggle
  * - Validation error badges
  * - Spec suggestions panel
@@ -22,6 +24,8 @@
 
 import { children, createSignal, createUniqueId, Show, For, type JSX } from 'solid-js';
 
+import type { AutocompleteVM } from '../../viewmodel/autocomplete-vm.js';
+import { COMPOSER_PROSE, ComposerField } from './ComposerField.js';
 import { ModelsDropdown, type ModelEntry } from '../common/ModelsDropdown.js';
 import { barIconButtonClass } from './bar-icon-button.js';
 import { SaveStatus, type SaveStatusType } from '../task-feed/draft/SaveStatus.js';
@@ -38,8 +42,20 @@ import { LaunchOptionsModal } from '../task-feed/draft/LaunchOptionsModal.js';
 export type SubmissionState = 'idle' | 'submitting' | 'unconfirmed' | 'confirmed';
 
 export interface InstructionsCardProps {
-  /** Callback when instructions are submitted */
+  /** Enter (or Go): send the instructions. */
   onSubmit: (text: string) => void;
+  /**
+   * Ctrl+Enter (⌘+Enter on macOS): send and stay, the composer cleared for
+   * the next one (WHOME-AREQ10, the new-conversation page's rapid fire).
+   * Absent: Ctrl+Enter sends as Enter does.
+   */
+  onSubmitAndStay?: (text: string) => void;
+  /**
+   * The composer's autocomplete (WAC-AREQ1): the page's `AutocompleteVM`,
+   * whose mode (a new task or a running session) decides what it offers.
+   * Absent: no completion.
+   */
+  autocomplete?: AutocompleteVM;
   /** Callback when stop button is clicked */
   onStop?: () => void;
   /** Whether an agent is currently processing */
@@ -50,6 +66,11 @@ export interface InstructionsCardProps {
   contextUsagePercent?: number;
   /** Whether in fork mode (positioned at a fork point) */
   isForkMode?: boolean;
+  /**
+   * Cancels the pending fork (TDP-AREQ7): the "Fork Instructions" label's ×
+   * and Esc in the field while in fork mode. The card returns to normal.
+   */
+  onCancelFork?: () => void;
   /** Placeholder text for the input */
   placeholder?: string;
   /** Initial text value */
@@ -181,7 +202,7 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
           stroke-linecap="round"
           stroke-dasharray={String(circumference)}
           stroke-dashoffset={strokeDashoffset()}
-          class={`${getColor()} transition-all duration-300`}
+          class={`${getColor()} transition-all duration-slow`}
         />
       </svg>
       <span class="font-mono text-[11px] tabular-nums text-secondary">{props.percent}%</span>
@@ -204,7 +225,6 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   const collapsedControls = children(() => props.collapsedControls);
   const [text, setText] = createSignal(props.initialText ?? '');
   const [showOptions, setShowOptions] = createSignal(false);
-
   const isDisabled = () =>
     props.disabled ||
     props.submissionState === 'submitting' ||
@@ -212,25 +232,13 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
   const canSubmit = () => text().trim().length > 0 && !isDisabled();
 
-  const handleSubmit = () => {
+  const handleSubmit = (stay = false) => {
     if (!canSubmit()) return;
-    props.onSubmit(text().trim());
-    if (props.submissionState !== 'submitting') {
-      setText('');
-    }
-  };
-
-  const handleKeyDown = (e: KeyboardEvent) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault();
-      handleSubmit();
-    }
-    props.onPromptKeyDown?.(e);
-  };
-
-  const handleInput = (value: string) => {
-    setText(value);
-    props.onPromptInput?.(value);
+    const value = text().trim();
+    if (stay && props.onSubmitAndStay) props.onSubmitAndStay(value);
+    else props.onSubmit(value);
+    // Sending and staying clears at once, for the next one (WHOME-AREQ10).
+    if (props.submissionState !== 'submitting' || stay) setText('');
   };
 
   const isSending = () =>
@@ -249,30 +257,51 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   const validationId = `instructions-validation-${createUniqueId()}`;
   const disabledId = `instructions-disabled-${createUniqueId()}`;
 
+  // Esc in fork mode cancels the fork (TDP-AREQ7). A completion popup takes
+  // Esc first (ComposerField); a handled Esc is marked so the page does not
+  // also treat it as "leave the page".
+  const handlePromptKeyDown = (event: KeyboardEvent) => {
+    if (
+      event.key === 'Escape' &&
+      !event.defaultPrevented &&
+      props.isForkMode &&
+      props.onCancelFork
+    ) {
+      event.preventDefault();
+      props.onCancelFork();
+      return;
+    }
+    props.onPromptKeyDown?.(event);
+  };
+
   const submitButtonTitle = () => {
     if (props.isProcessing) return 'Stop the agent';
     if (isSending()) return 'Sending…';
     if (!canSubmit()) return props.disabled ? 'The input is disabled' : 'Type an instruction first';
-    return 'Send (Ctrl+Enter)';
+    return props.onSubmitAndStay
+      ? 'Send and open (Enter) · Send and stay here (Ctrl+Enter / ⌘+Enter)'
+      : 'Send (Enter)';
   };
 
   return (
     <div
       class={`
         @container relative
-        ${props.flush ? 'bg-transparent' : 'bg-surface-overlay border rounded-lg'}
+        ${props.flush ? 'bg-transparent' : 'bg-surface-input border rounded-lg'}
         text-xs leading-relaxed
-        transition-all duration-200
+        transition-all duration-base
         ${
-          props.isForkMode
-            ? props.flush
-              ? 'ring-1 ring-inset ring-status-waiting/40'
-              : 'border-status-waiting/50 ring-1 ring-status-waiting/20'
-            : props.flush
-              ? ''
-              : // The card frame: the >= 3:1 boundary of the session cards, in
-                // both themes (border-bdr vanished on the dark surface).
-                'border-bdr-interactive'
+          // Fork mode keeps the normal edge (the operator, 2026-11-25: no
+          // yellow borders): the "Fork Instructions" chip says it.
+          props.flush
+            ? ''
+            : // The card is the input (one frame, Design-System.md "Borders"):
+              // the >= 3:1 control edge, brand while typing, the error edge
+              // with a validation error; the field and the picker inside it
+              // draw no edge of their own.
+              hasValidationErrors()
+              ? 'border-status-error'
+              : 'border-bdr-interactive focus-within:border-brand focus-within:ring-1 focus-within:ring-brand'
         }
       `}
       data-testid="instructions-card"
@@ -280,21 +309,52 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       data-submission-state={props.submissionState ?? 'idle'}
       data-fork-mode={props.isForkMode ?? false}
     >
-      {/* Fork mode indicator */}
+      {/* Fork mode indicator (TDP-AREQ7): the card's header line, an
+          edgeless "Fork Instructions" chip with a × that cancels the fork
+          when the host can. In flow, so it never covers the row above. */}
       <Show when={props.isForkMode}>
-        <div
-          class="absolute -top-3 left-4 z-10 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-surface-overlay border border-status-waiting/50 text-xs font-medium text-status-waiting-text"
-          data-testid="fork-indicator"
-        >
-          <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="2"
-              d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"
-            />
-          </svg>
-          <span>Fork Point</span>
+        <div class="flex px-3 pt-2">
+          <div
+            class={`inline-flex min-h-6 items-center gap-1.5 rounded-full bg-surface-elevated text-xs font-medium text-primary ${
+              props.onCancelFork ? 'pl-2.5 pr-0.5' : 'px-2.5'
+            }`}
+            data-testid="fork-indicator"
+          >
+            <svg
+              class="w-3 h-3 text-status-waiting-text"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"
+              />
+            </svg>
+            <span>Fork Instructions</span>
+            <Show when={props.onCancelFork}>
+              <button
+                type="button"
+                class="inline-flex h-6 w-6 items-center justify-center rounded-full text-secondary hover:bg-surface-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-brand-primary"
+                aria-label="Cancel the fork"
+                title="Cancel the fork (Esc)"
+                data-testid="fork-indicator-dismiss"
+                onClick={() => props.onCancelFork?.()}
+              >
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                  <path
+                    d="M3 3l6 6M9 3l-6 6"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </button>
+            </Show>
+          </div>
         </div>
       </Show>
 
@@ -304,29 +364,40 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             its content up to 40 % of the viewport, then scrolls (CARD-3). */}
         <div class="relative px-3 pt-2 pb-2">
           <div
-            class={`rounded-md border bg-surface-input px-2.5 py-1.5 transition-colors focus-within:border-brand focus-within:ring-1 focus-within:ring-brand ${
-              hasValidationErrors() ? 'border-status-error' : 'border-bdr-interactive'
+            class={`rounded-md px-2.5 py-1.5 transition-colors ${
+              props.flush
+                ? `border bg-surface-input focus-within:border-brand focus-within:ring-1 focus-within:ring-brand ${
+                    hasValidationErrors() ? 'border-status-error' : 'border-bdr-interactive'
+                  }`
+                : ''
             } ${isDisabled() ? 'cursor-not-allowed opacity-60' : ''}`}
             data-testid="instructions-field"
           >
-            <textarea
+            <ComposerField
               ref={props.registerPromptTextarea}
               value={text()}
-              onInput={e => handleInput(e.currentTarget.value)}
-              onFocus={() => props.onPromptFocus?.()}
-              onKeyDown={handleKeyDown}
+              onValue={value => {
+                setText(value);
+                props.onPromptInput?.(value);
+              }}
+              onSend={stay => handleSubmit(stay)}
+              autocomplete={props.autocomplete}
+              onKeyDown={handlePromptKeyDown}
+              onFocus={props.onPromptFocus}
               placeholder={props.placeholder ?? 'Enter your instructions...'}
               disabled={isDisabled()}
               rows={2}
               class={`
-            block w-full bg-transparent text-primary font-manrope text-(length:--content-prose-size) leading-(--content-prose-line)
+            block w-full bg-transparent text-primary ${COMPOSER_PROSE}
             placeholder:text-muted resize-none outline-none [field-sizing:content] min-h-[2lh] max-h-[40vh] overflow-y-auto
             ${isDisabled() ? 'cursor-not-allowed' : ''}
           `}
-              data-testid="instructions-input"
-              aria-label="Instructions input"
-              aria-invalid={hasValidationErrors() ? 'true' : undefined}
-              aria-describedby={
+              ghostClass={COMPOSER_PROSE}
+              testId="instructions-input"
+              sendAndStay={Boolean(props.onSubmitAndStay)}
+              ariaLabel="Instructions input"
+              ariaInvalid={hasValidationErrors()}
+              ariaDescribedBy={
                 [
                   hasValidationErrors() ? validationId : '',
                   props.disabled && props.disabledReason ? disabledId : '',
@@ -561,7 +632,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                   if (props.isProcessing) {
                     props.onStop?.();
                   } else {
-                    handleSubmit();
+                    handleSubmit(false);
                   }
                 }}
                 disabled={!props.isProcessing && !canSubmit()}

@@ -1,0 +1,59 @@
+{
+  "at": "2026-11-24T11:30:00Z",
+  "executors": [
+    {
+      "executor": "build-01",
+      "cores": 16,
+      "cpu_util": 0.565,
+      "load1": 9,
+      "psi_cpu_some": 0,
+      "steal": null,
+      "online": true
+    },
+    {
+      "executor": "build-02",
+      "cores": 16,
+      "cpu_util": 0.426,
+      "load1": 6.8,
+      "psi_cpu_some": 0,
+      "steal": null,
+      "online": true
+    },
+    {
+      "executor": "build-03",
+      "cores": 16,
+      "cpu_util": 0.435,
+      "load1": 7,
+      "psi_cpu_some": 0,
+      "steal": null,
+      "online": true
+    },
+    {
+      "executor": "mac-01",
+      "cores": 10,
+      "cpu_util": 0.478,
+      "load1": 4.8,
+      "psi_cpu_some": null,
+      "steal": null,
+      "online": true
+    },
+    {
+      "executor": "gpu-01",
+      "cores": 32,
+      "cpu_util": 0.439,
+      "load1": 14,
+      "psi_cpu_some": 0,
+      "steal": null,
+      "online": true
+    },
+    {
+      "executor": "rent-01",
+      "cores": 8,
+      "cpu_util": 0.553,
+      "load1": 4.4,
+      "psi_cpu_some": 0,
+      "steal": null,
+      "online": true
+    }
+  ]
+}

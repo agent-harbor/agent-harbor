@@ -5,7 +5,7 @@
  * The shared building blocks of the feed styles' round 3 (activity-feed-gui.md
  * §0, FST-21..28): the time slot and the disclosure (the details panel,
  * the raw event and the stage table left with the document style, round 4;
- * command lines are the shared CommandLine, FST-B-32). Tokens only, both themes. A style restyles
+ * command lines are the shared CommandLine, FST-B-32). Tokens only, one definition for every theme. A style restyles
  * them by overriding the `--af-d-*` variables on its scroller
  * (`[data-feed-style="feed"] { --af-d-radius: 10px; }`) or by wrapping them.
  *
@@ -46,19 +46,6 @@
   --af-d-border: var(--border-subtle);
   --af-d-border-strong: var(--border-default);
   --af-d-focus: var(--brand-primary);
-  --af-d-ok: var(--status-success);
-  --af-d-fail: var(--status-error);
-  --af-d-running: var(--status-active);
-  --af-d-skipped: var(--text-muted);
-  --af-d-unknown: var(--text-secondary);
-  --af-d-pipe: oklch(0.72 0.12 300);
-  --af-d-stderr: var(--status-error);
-  --af-d-stderr-bg: color-mix(in oklch, var(--status-error) 8%, transparent);
-  --af-d-json-key: oklch(0.78 0.1 250);
-  --af-d-json-string: oklch(0.8 0.11 150);
-  --af-d-json-number: oklch(0.8 0.11 70);
-  --af-d-json-literal: oklch(0.76 0.12 320);
-  --af-d-json-punct: var(--text-muted);
 
   /* Block hooks (flat by default; a style may re-add a surface) */
   --af-d-block-surface: transparent;
@@ -77,15 +64,7 @@
   --af-d-details-max: 320px;
   --af-d-raw-max: 420px;
   --af-d-disclosure-size: 24px;
-  --af-d-fade: 120ms;
-}
-
-:root.light [data-activity-feed] {
-  --af-d-pipe: oklch(0.48 0.15 300);
-  --af-d-json-key: oklch(0.45 0.13 250);
-  --af-d-json-string: oklch(0.45 0.13 150);
-  --af-d-json-number: oklch(0.5 0.13 60);
-  --af-d-json-literal: oklch(0.45 0.15 320);
+  --af-d-fade: var(--motion-duration-fast);
 }
 
 /* ---- Time (FST-21/22): a fixed slot, faded until hover / focus ---------- */
@@ -97,7 +76,7 @@
   color: var(--af-d-time-fg);
   white-space: nowrap;
   opacity: 0;
-  transition: opacity var(--af-d-fade) ease-out;
+  transition: opacity var(--af-d-fade) var(--motion-ease-out);
   user-select: none;
 }
 
@@ -113,12 +92,6 @@
 /* A nested row's hover reveals its own time, not its parent's. */
 [data-feed-row]:hover [data-feed-row]:not(:hover):not(:focus-within) .af-d-time:not([data-newest]) {
   opacity: 0;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-d-time {
-    transition: none;
-  }
 }
 
 /* ---- Disclosure (FST-24) ------------------------------------------------ */
@@ -150,7 +123,7 @@
 }
 
 .af-d-disclosure svg {
-  transition: transform var(--af-d-fade) ease-out;
+  transition: transform var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af-d-disclosure[data-level='1'] svg {

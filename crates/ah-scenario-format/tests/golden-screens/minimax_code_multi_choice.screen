@@ -1,0 +1,24 @@
+  ├──────────────────────────────────────────────────────────────────────────┤
+  │ What's new · /changelog for history                                      │
+  │ › Fixed ←/→ in /model only moving the search cursor after you typed a s… │
+  │ › Fixed a time limit such as mcode exec --timeout carrying over to late… │
+  │ › After you send three messages without the agent updating its todo lis… │
+  ╰──────────────────────────────────────────────────────────────────────────╯
+
+   › ask me a question
+
+
+
+  ╭─ Ask ─────────────────────────────────────────────────────────── 1 of 1 ─╮
+  │ Features                                                                 │
+  │ Which features should the first release include?                         │
+  │                                                                          │
+  │ → ○ 1  Login                                                             │
+  │   ○ 2  Search                                                            │
+  │   ○ 3  Export                                                            │
+  │     o  Other…                                                            │
+  ├──────────────────────────────────────────────────────────────────────────┤
+  │ ↑↓ move · Space toggle · Enter send · Esc cancel                         │
+  ╰──────────────────────────────────────────────────────────────────────────╯
+
+  work │ ◇ ask me a … │ Full access │ ✦ poc-model │ Context 100% left

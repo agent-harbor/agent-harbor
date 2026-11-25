@@ -191,6 +191,13 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
   the approval-queue composer for `suggest`, attributed steering for `drive`; see
   [Session Sharing §"CLI/TUI — ah session join"](Session-Sharing.md#clitui--ah-session-join))
   — not only a browser open; `ah open agent-harbor://shared/…` routes here.
+  When the token resolves to a `drive` grant, a link from this handler (or
+  from `ah open`) does not join at once: the joiner first shows a
+  confirmation in Agent Harbor's own UI that names the session and the
+  grant, and joins only when the user confirms it; cancelling joins nothing
+  ([Intents.md § Joining a shared session to drive it](Intents.md#joining-a-shared-session-to-drive-it),
+  decided by the operator on 2026-11-25, ☐ not implemented yet). A `view` or
+  `suggest` link joins as before.
 - `agent-harbor://account-limits` → Open the account limits dashboard
   (`/portal/account-limits`, [Account Limits Dashboard](Account-Limits-Dashboard.md)
   § Electron app). It takes no path, query or fragment; the Tier-1 tray's "Account limits" entry
@@ -201,6 +208,15 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
   [Portal pages and target surfaces](#portal-pages-and-target-surfaces-statusproposed).
 
 All URLs should be purely declarative; don’t embed secrets. Reject unknown hosts/components.
+
+[Intents.md](Intents.md) (approved by the operator on 2026-11-25; ☐ not
+implemented yet) specifies the layer above these forms: every
+`agent-harbor://` intent carries its origin (an Agent Harbor surface, an
+Extension, or this URL handler). From this handler only today's open-a-page
+forms run unconfirmed, and opening a session popup does too while
+`intents.from-links.session-popup` is `open`, its default. Any other form asks
+in Agent Harbor's own UI first, and so does a `shared/` link whose grant
+resolves to `drive` (below).
 
 > **Session-share tokens.** The `st` capability token in a shared-session link is
 > an opaque, revocable handle the server resolves; it is not a secret credential
@@ -822,8 +838,10 @@ xdg-open "http://127.0.0.1:8787/tasks/1234" >/dev/null 2>&1 &
     optional `host=<origin>` names the origin to reach a **cross-machine** share at
     (defaulting to the local WebUI when omitted); the action maps to **`ah session
 join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
-    joiner rather than only a browser. Optional `owner=` / `scope=` hints are
-    carried through to the viewer banner. The session-id validity rule below is
+    joiner rather than only a browser; a token that resolves to `drive` asks
+    first ([Intents.md § Joining a shared session to drive it](Intents.md#joining-a-shared-session-to-drive-it)).
+    Optional `owner=` / `scope=` hints are carried through to the viewer
+    banner; they never decide whether the join asks. The session-id validity rule below is
     unchanged; the `host=` value is validated as an absolute origin.
   - `agent-harbor://account-limits` → open the WebUI account limits dashboard (`/portal/account-limits`); a URL with a path, a query or a fragment after `account-limits` is rejected
   - `agent-harbor://create?spec=<payload>` → optional fast path to create and queue a task from a payload

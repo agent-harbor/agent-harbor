@@ -113,8 +113,10 @@ $AhInstallerDefinitions = {
     }
 
     # The uninstall entries named Agent Harbor, per user and per machine, in
-    # both registry views. The NSIS installer's DisplayName carries the
-    # version ("Agent Harbor 0.6.17"); the MSI's is "Agent Harbor".
+    # both registry views. The MSI's DisplayName is "Agent Harbor". The NSIS
+    # installer that earlier releases also built (per machine only; the MSI is
+    # the only Windows installer since 2026-11-25) named itself with the
+    # version ("Agent Harbor 0.6.17"), so such an installation is still found.
     function Get-AhInstalledProducts {
         $roots = @(
             @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'; Scope = 'User' }
@@ -562,8 +564,8 @@ $AhInstallerDefinitions = {
     }
 
     # What to do about an existing installation: fresh, current, upgrade,
-    # newer, machine (per machine: NSIS, or an MSI an administrator pushed)
-    # or other (per user, but not by the MSI).
+    # newer, machine (per machine: an MSI installed for all users, or the
+    # legacy NSIS installer) or other (per user, but not by the MSI).
     function Get-AhExistingDecision {
         param($Products, [string] $TargetVersion)
         $all = @($Products | Where-Object { $null -ne $_ })
@@ -835,7 +837,7 @@ $AhInstallerDefinitions = {
         $what = "Agent Harbor $installed is installed"
         switch ($decision.Action) {
             'machine' {
-                $how = if ($decision.Installed.WindowsInstaller) { 'by an MSI installed for all users' } else { 'for all users, by the Agent Harbor Setup (NSIS) installer' }
+                $how = if ($decision.Installed.WindowsInstaller) { 'by an MSI installed for all users' } else { 'for all users, by the Agent Harbor Setup (NSIS) installer of an earlier release' }
                 Stop-AhInstall -Code 1 -Message "$what $how. Uninstall it from Settings > Apps > Installed apps first: a per-user installation beside it would be a second installation with its own activation store. Nothing was installed."
             }
             'other' { Stop-AhInstall -Code 1 -Message "$what by another installer than the MSI. Uninstall it from Settings > Apps > Installed apps first. Nothing was installed." }

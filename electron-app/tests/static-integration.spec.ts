@@ -97,20 +97,25 @@ test.describe('Static WebUI Integration', () => {
     await expect(appDiv).not.toBeEmpty({ timeout: 10000 });
   });
 
-  test('should render the dashboard', async () => {
-    // Asserted on dashboard CONTENT rather than on `#app` being non-empty.
-    // `#app` holds only the notifications region (a 94-character
-    // `role="region"` div) — the routed page renders as a sibling — so
-    // `expect(#app).not.toBeEmpty()` passes whether or not the dashboard
-    // mounted, and cannot tell a rendered feed from a blank window.
-    await expect(window.locator('nav[aria-label="Primary"]')).toBeVisible({ timeout: 10000 });
-    await expect(window.locator('h1')).toHaveText('Agent Harbor');
-    await expect(window.getByTestId('task-feed')).toBeVisible({ timeout: 10000 });
+  test('should open on the new-conversation page', async () => {
+    // The app opens on `/`, the new-conversation page (WHOME-AREQ1): its top
+    // bar, the chat column and the left tree sidebar. Asserted on page CONTENT
+    // rather than on `#app` being non-empty: `#app` holds only the
+    // notifications region (a 94-character `role="region"` div) — the routed
+    // page renders as a sibling — so a non-empty `#app` cannot tell a rendered
+    // page from a blank window.
+    await expect(window.getByTestId('home-top-bar')).toBeVisible({ timeout: 10000 });
+    await expect(window.getByTestId('home-chat')).toBeVisible({ timeout: 10000 });
+    await expect(window.getByTestId('task-details-task-list-panel')).toBeVisible();
   });
 
   test('should fetch data from the mock API without console errors', async () => {
-    // The API-backed surface, waited for rather than slept on: the feed only
-    // renders once the sessions request resolves.
+    // The API-backed surface, waited for rather than slept on: the dashboard's
+    // feed only renders once the sessions request resolves.
+    await window.evaluate(() => {
+      window.history.pushState({}, '', '/dashboard');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
     await expect(window.getByTestId('task-feed')).toBeVisible({ timeout: 10000 });
 
     // 404s stay filtered out — the static mock does not implement every route,

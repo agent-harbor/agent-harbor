@@ -638,10 +638,11 @@ impl AgentHarborFsCommands {
             // the AgentHarborFS provider rejects the snapshot request with
             // "Unknown workspace cleanup token". Falling back to "test:inplace:…"
             // only works for providers that auto-detect the workspace path.
-            request.cleanup_token = std::env::var("AH_SNAPSHOT_CLEANUP_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| Some(format!("test:inplace:{}", snapshot_path.display())));
+            request.cleanup_token =
+                ah_proc_contain::server_secrets::var("AH_SNAPSHOT_CLEANUP_TOKEN")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some(format!("test:inplace:{}", snapshot_path.display())));
         }
 
         if let Some(socket) = opts.recorder_socket {
@@ -710,10 +711,37 @@ impl AgentHarborFsCommands {
         }
 
         let transport = ControlTransport::new(mount_point.clone())?;
-        let request = build_snapshot_list_request();
+        // Version 2 adds each snapshot's source branch and orphan flag
+        // (`AgentHarborFS-Control-Messages.md` § Versioning). A host that
+        // predates it answers version 1, or refuses the version; then the
+        // listing has no genesis facts.
+        let mut response =
+            send_control_request(transport.clone(), Request::snapshot_list_with_genesis()).await;
+        if matches!(&response, Ok(Response::Error(err)) if String::from_utf8_lossy(&err.error).contains("version"))
+        {
+            response = send_control_request(transport, build_snapshot_list_request()).await;
+        }
+        let response = response.map(|response| match response {
+            Response::SnapshotListWithGenesis(list) => Response::SnapshotListWithGenesis(list),
+            Response::SnapshotList(list) => Response::SnapshotListWithGenesis(
+                agentharborfs_proto::SnapshotListWithGenesisResponse {
+                    snapshots: list
+                        .snapshots
+                        .into_iter()
+                        .map(|s| agentharborfs_proto::SnapshotGenesisInfo {
+                            id: s.id,
+                            name: s.name,
+                            source_branch: Vec::new(),
+                            orphaned: false,
+                        })
+                        .collect(),
+                },
+            ),
+            other => other,
+        });
 
-        match send_control_request(transport, request).await {
-            Ok(Response::SnapshotList(list)) => {
+        match response {
+            Ok(Response::SnapshotListWithGenesis(list)) => {
                 if opts.json {
                     // JSON output
                     let snapshots: Vec<serde_json::Value> = list
@@ -723,9 +751,13 @@ impl AgentHarborFsCommands {
                             let id = String::from_utf8_lossy(&s.id).into_owned();
                             let name =
                                 s.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned());
+                            let source_branch = (!s.source_branch.is_empty())
+                                .then(|| String::from_utf8_lossy(&s.source_branch).into_owned());
                             serde_json::json!({
                                 "id": id,
-                                "name": name
+                                "name": name,
+                                "source_branch": source_branch,
+                                "orphaned": s.orphaned
                             })
                         })
                         .collect();
@@ -746,7 +778,8 @@ impl AgentHarborFsCommands {
                                 .as_ref()
                                 .map(|n| String::from_utf8_lossy(n).into_owned())
                                 .unwrap_or_else(|| "-".to_string());
-                            tracing::info!(target: "ah-cli", "  SNAPSHOT\t{}\t{}", id, name);
+                            let orphan = if snapshot.orphaned { "\torphaned" } else { "" };
+                            tracing::info!(target: "ah-cli", "  SNAPSHOT\t{}\t{}{}", id, name, orphan);
                         }
                     }
                 }

@@ -385,7 +385,8 @@ pub async fn mint_ed25519_keypair(private_key: &Path, comment: &str) -> Result<S
 }
 
 fn ssh_keygen_program() -> OsString {
-    std::env::var_os("AH_SSH_KEYGEN_BINARY").unwrap_or_else(|| OsString::from("ssh-keygen"))
+    ah_proc_contain::server_secrets::var_os("AH_SSH_KEYGEN_BINARY")
+        .unwrap_or_else(|| OsString::from("ssh-keygen"))
 }
 
 #[cfg(test)]

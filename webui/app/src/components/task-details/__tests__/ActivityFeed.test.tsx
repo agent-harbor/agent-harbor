@@ -13,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ActivityFeed } from '../ActivityFeed';
 import type { SessionEvent } from '~/lib/api';
-import { ActivityTimelineVM } from '~/viewmodel/activity-timeline-vm';
+import { ActivityTimelineVM } from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 
 function writeTestLog(name: string, body: string): string {
   const logDir = resolve(process.cwd(), '../../target/test-logs/webui');
@@ -1296,6 +1296,63 @@ describe('ActivityFeed WebUI wrapper', () => {
       `selected_card_id=${firstCardId}`,
       `branch_callback=${JSON.stringify(onBranch.mock.calls[0])}`,
     ]);
+  });
+
+  it('draws the host-owned pending fork: the marker after its card, the rows past it dimmed, none once cleared', async () => {
+    const [forkCardId, setForkCardId] = createSignal<string | null>(null);
+    const onCancelFork = vi.fn(() => setForkCardId(null));
+    const call = (command: string, second: number) =>
+      ({
+        type: 'tool_execution',
+        sessionId: 'session-fork-marker',
+        tool_name: 'bash',
+        tool_args: { command },
+        ts: `2026-07-13T20:00:0${second}.000Z`,
+      }) as SessionEvent;
+
+    render(() => (
+      <ActivityFeed
+        sessionId="session-fork-marker"
+        sessionStatus="completed"
+        initialEvents={[call('printf one', 1), call('printf two', 2), call('printf three', 3)]}
+        subscribeToSessionEvents={() => vi.fn()}
+        verbosity={2}
+        onBranch={() => {}}
+        forkCardId={forkCardId()}
+        onCancelFork={onCancelFork}
+      />
+    ));
+
+    let ids: string[] = [];
+    await waitFor(() => {
+      ids = [...document.querySelectorAll<HTMLElement>('[data-card-id]')].map(
+        card => card.dataset['cardId'] ?? '',
+      );
+      expect(ids).toHaveLength(3);
+    });
+    const marker = () => document.querySelector<HTMLElement>('[data-testid="fork-marker"]');
+    const dimmedCount = () => document.querySelectorAll('[data-dimmed]').length;
+    expect(marker()).toBeNull();
+    expect(dimmedCount()).toBe(0);
+
+    // After the first card: two rows past it.
+    setForkCardId(ids[0]!);
+    await waitFor(() => expect(marker()).not.toBeNull());
+    expect(dimmedCount()).toBe(2);
+    expect(
+      document.querySelector('[data-testid="branch-insertion-point"][data-position="1"]'),
+    ).toBeNull();
+
+    // Moved after the second: one marker, one row past it.
+    setForkCardId(ids[1]!);
+    await waitFor(() => expect(dimmedCount()).toBe(1));
+    expect(document.querySelectorAll('[data-testid="fork-marker"]')).toHaveLength(1);
+
+    // Its × reports the cancel; the host clears it and the feed is normal.
+    fireEvent.click(marker()!.querySelector('button')!);
+    expect(onCancelFork).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(marker()).toBeNull());
+    expect(dimmedCount()).toBe(0);
   });
 
   it('starts route-owned timeline hydration and SSE subscriptions from client render effects', () => {

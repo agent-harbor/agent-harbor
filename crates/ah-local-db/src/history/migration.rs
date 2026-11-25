@@ -50,8 +50,10 @@ pub const DAEMON_DB_KEYCHAIN_ACCOUNT: &str = "daemon-key-v1";
 
 /// The Linux key file of the daemon key, beside `daemon.sqlite`, used under
 /// the same conditions as the chat-history key file (`[history] key-storage =
-/// "file"`, or no Secret Service).
-pub const DAEMON_DB_KEY_FILE_NAME: &str = "daemon-db.key";
+/// "file"`, or no Secret Service). Every sandbox hides it
+/// (`ah_domain_types::agent_harbor_state`, which owns the name).
+pub const DAEMON_DB_KEY_FILE_NAME: &str =
+    ah_domain_types::agent_harbor_state::DAEMON_DB_KEY_FILE_NAME;
 
 /// The loader of the daemon key for the database at `daemon_database`: the
 /// chat-history key's storage policy (SDS1: the OS store first, a `0600` file

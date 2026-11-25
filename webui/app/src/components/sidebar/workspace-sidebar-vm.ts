@@ -57,10 +57,11 @@ import {
   HistoryReadRefused,
   type ChatHistorySessionItemDto,
 } from '../../pages/task-details/history-types';
-import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm';
+import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import { staleMessage } from '../../viewmodel/session-list-state-vm';
 import type { ConversationSummary, Initiative, TreeSession } from '../../pages/home/types';
 import type { SessionCardServicesOverride } from '../../contexts/SessionCardServicesContext';
+import { createFleetPulseVM } from '../fleet-pulse/fleet-pulse-vm';
 import type { ProgressTarget, WorkspaceSidebarServices } from './workspace-sidebar-services';
 import {
   flattenSessions,
@@ -171,6 +172,8 @@ export function createWorkspaceSidebarVM(
   const [notice, setNotice] = createSignal<{ kind: 'success' | 'error'; message: string } | null>(
     null,
   );
+  /** The fleet pulse (the top row's strip and its dialog), when the page wires it. */
+  const fleet = services.fleet ? createFleetPulseVM(services.fleet) : undefined;
   const cardServices: SessionCardServicesOverride = {
     subscribe: services.cards.events,
     diffSession: services.cards.diffSession,
@@ -405,8 +408,6 @@ export function createWorkspaceSidebarVM(
     loaded,
     /** A tree read failed: the last good tree stays. */
     error,
-    /** The tree's reads a fixture serves. */
-    mocked: () => services.mocked?.() ?? [],
     /** Re-reads the tree now. */
     refresh,
 
@@ -474,6 +475,7 @@ export function createWorkspaceSidebarVM(
     notify: (kind: 'success' | 'error', text: string) => setNotice({ kind, message: text }),
     dismissNotice: () => setNotice(null),
 
+    fleet,
     newConversation: () => services.navigate(withQuery(HOME_PATH)),
     openConversation: (id: string) => services.navigate(withQuery(conversationPath(id))),
     openSession: (id: string) => {

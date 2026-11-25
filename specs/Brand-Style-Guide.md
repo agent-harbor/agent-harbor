@@ -118,7 +118,7 @@ asset is generated from them by `python3 -m scripts.app_icon.generate`
 | Asset                                                                              | Consumer                                                               |
 | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | `electron-app/assets/icon.icns` (16 to 1024 px, 1x and 2x)                         | macOS: electron-builder, `nix/macos-app.nix`, the ah-background bundle |
-| `electron-app/assets/icon.ico`                                                     | Windows app, NSIS installer and uninstaller                            |
+| `electron-app/assets/icon.ico`                                                     | Windows app and the MSI (its Add or Remove Programs icon)              |
 | `electron-app/assets/icon.png`, `icons/<n>x<n>.png`                                | electron-builder; Linux AppImage, deb, rpm and `.desktop`              |
 | `electron-app/assets/icon.svg`                                                     | the vector form                                                        |
 | `assets/icon.{png,icns,ico}`                                                       | repository-level copies                                                |

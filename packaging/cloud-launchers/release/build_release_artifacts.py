@@ -59,8 +59,13 @@ HERE = Path(__file__).resolve().parent
 LAUNCHERS = HERE.parent
 
 # The image each launcher resolves, per provider and architecture. This table
-# mirrors LAUNCHER_IMAGES in crates/ah-cloud-bootstrap/src/launcher.rs and the
-# validation test compares the two; "kind" says how the cloud resolves the ref.
+# mirrors LAUNCHER_IMAGES in crates/ah-cloud-bootstrap/src/launcher.rs. The two
+# cannot drift silently: the committed image-manifest.json must equal this
+# script's output, and `check_image_manifest` in
+# crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs requires that
+# manifest to hold exactly the LAUNCHER_IMAGES rows (provider, arch, machine
+# type, ref). Changing a row in only one place fails that test. "kind" says how
+# the cloud resolves the ref and exists only here.
 IMAGES = [
     ("aws", "x86_64", "ssm-parameter", "t3.medium", "/agent-harbor/oss-hub/ami/x86_64/latest"),
     ("aws", "arm64", "ssm-parameter", "t4g.medium", "/agent-harbor/oss-hub/ami/arm64/latest"),

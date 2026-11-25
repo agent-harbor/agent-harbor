@@ -293,8 +293,15 @@ mod platform {
         /// session, or a candidate or retiring one still being cleaned up.
         /// Both are live work for the idle-exit predicate.
         pub async fn has_live_session(&self) -> bool {
+            self.live_session_count().await > 0
+        }
+
+        /// How many supervisors are registered (0 to 2: the committed one
+        /// and a candidate or retiring one), for the reports that name what
+        /// holds a replacement.
+        pub async fn live_session_count(&self) -> usize {
             let state = self.state.lock().await;
-            state.current.is_some() || state.pending.is_some()
+            usize::from(state.current.is_some()) + usize::from(state.pending.is_some())
         }
 
         pub async fn status(&self) -> AgentHarborFsInterposeStatusData {
@@ -1913,6 +1920,11 @@ mod platform {
         /// No supervisor can exist on unsupported platforms.
         pub async fn has_live_session(&self) -> bool {
             false
+        }
+
+        /// No supervisor can exist on unsupported platforms.
+        pub async fn live_session_count(&self) -> usize {
+            0
         }
 
         pub async fn unmount(&self) -> Result<(), InterposeError> {
