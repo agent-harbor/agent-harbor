@@ -15,7 +15,11 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@solidjs/testing-library';
 
-import { FileIcon, getFileType, getFileTypeColor } from '../FileIcon';
+import {
+  FileIcon,
+  getFileType,
+  getFileTypeColor,
+} from '@agent-harbor/webui-shared/components/common/FileIcon/FileIcon';
 
 describe('M14: FileIcon Component Tests', () => {
   afterEach(() => {
@@ -188,19 +192,19 @@ describe('M14: FileIcon Component Tests', () => {
 
   describe('File Type Colors (getFileTypeColor)', () => {
     it('returns correct color for TypeScript', () => {
-      expect(getFileTypeColor('typescript')).toBe('text-blue-400');
+      expect(getFileTypeColor('typescript')).toBe('text-[var(--lane-5)]');
     });
 
     it('returns correct color for JavaScript', () => {
-      expect(getFileTypeColor('javascript')).toBe('text-yellow-400');
+      expect(getFileTypeColor('javascript')).toBe('text-[var(--lane-3)]');
     });
 
     it('returns correct color for Rust', () => {
-      expect(getFileTypeColor('rust')).toBe('text-orange-400');
+      expect(getFileTypeColor('rust')).toBe('text-cmd-var');
     });
 
     it('returns correct color for Python', () => {
-      expect(getFileTypeColor('python')).toBe('text-green-400');
+      expect(getFileTypeColor('python')).toBe('text-[var(--lane-4)]');
     });
 
     it('returns gray for unknown types', () => {
@@ -229,14 +233,14 @@ describe('M14: FileIcon Component Tests', () => {
       render(() => <FileIcon path="app.ts" />);
 
       const icon = document.querySelector('svg');
-      expect(icon?.classList.contains('text-blue-400')).toBe(true);
+      expect(icon?.classList.contains('text-[var(--lane-5)]')).toBe(true);
     });
 
     it('applies correct color class for Rust', () => {
       render(() => <FileIcon path="main.rs" />);
 
       const icon = document.querySelector('svg');
-      expect(icon?.classList.contains('text-orange-400')).toBe(true);
+      expect(icon?.classList.contains('text-cmd-var')).toBe(true);
     });
 
     it('applies custom class', () => {

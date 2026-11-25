@@ -148,7 +148,15 @@ pub fn provider_endpoint_env_vars(agent: AgentSoftware) -> &'static [&'static st
         // Muse has no base-URL variable: its endpoint moves only with
         // `--base-url` or `-c endpoint_transport.base_url=…`
         // (specs/3rd-Party-Agents/Muse.md, "Monitoring transport policy").
+        // ZCode has none either: its model endpoint is the `baseUrl` of a
+        // provider in `~/.zcode/v2/provider_config.json`
+        // (specs/3rd-Party-Agents/Zai-ZCode.md § Credentials).
+        // MiniMax Code reads its endpoint from a `config.yaml` custom
+        // provider's `options.baseURL`, not a variable
+        // (specs/3rd-Party-Agents/MiniMax-Code.md § Credentials).
         AgentSoftware::Muse
+        | AgentSoftware::Zcode
+        | AgentSoftware::MinimaxCode
         | AgentSoftware::Cursor
         | AgentSoftware::Antigravity
         | AgentSoftware::Acp

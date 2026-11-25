@@ -150,7 +150,7 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
 
             return (
               <div
-                class="mb-3 rounded-lg border border-amber-500/40 bg-amber-950/20 px-4 py-3"
+                class="mb-3 rounded-lg border border-question-border bg-question-bg px-4 py-3"
                 data-testid="login-required-item"
                 data-request-id={request.id}
                 data-status={request.status}
@@ -158,12 +158,12 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
                 {/* Header — LOGIN REQUIRED, blocked amber treatment */}
                 <div class="mb-2 flex items-center gap-2">
                   <span
-                    class="h-2 w-2 flex-shrink-0 rounded-full bg-amber-400"
+                    class="h-2 w-2 flex-shrink-0 rounded-full bg-status-waiting"
                     classList={{ 'animate-pulse': !completed() }}
                     aria-hidden="true"
                   />
                   <span
-                    class="text-xs font-bold tracking-wider text-amber-300 uppercase"
+                    class="text-xs font-bold tracking-wider text-question-fg uppercase"
                     data-testid="login-required-label"
                   >
                     LOGIN REQUIRED
@@ -184,14 +184,14 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
                     <>
                       {/* Blocked banner — the agent is STOPPED, waiting on login */}
                       <div
-                        class="mb-3 flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2"
+                        class="mb-3 flex items-center gap-2 rounded-lg border border-status-waiting/30 bg-status-waiting/10 px-3 py-2"
                         data-testid="login-required-blocked-banner"
                       >
                         <span
-                          class="h-2 w-2 animate-pulse rounded-full bg-amber-400"
+                          class="h-2 w-2 animate-pulse rounded-full bg-status-waiting"
                           aria-hidden="true"
                         />
-                        <span class="text-xs font-medium text-amber-400">
+                        <span class="text-xs font-medium text-status-waiting-text">
                           Agent has stopped and is waiting for you to sign in
                         </span>
                       </div>
@@ -218,7 +218,10 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
 
                       {/* Inline carry / cancel error (kept Pending) */}
                       <Show when={error()}>
-                        <p class="mb-2 text-xs text-red-400" data-testid="login-required-error">
+                        <p
+                          class="mb-2 text-xs text-status-error"
+                          data-testid="login-required-error"
+                        >
                           {error()}
                         </p>
                       </Show>
@@ -229,9 +232,9 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
                           type="button"
                           disabled={!canCancel()}
                           onClick={() => void cancel(request.id)}
-                          class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-200 focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:outline-none ${
+                          class={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-all duration-200 focus-visible:ring-2 focus-visible:ring-status-error focus-visible:outline-none ${
                             canCancel()
-                              ? 'cursor-pointer border-red-500/40 bg-red-500/20 text-red-300 hover:bg-red-500/30'
+                              ? 'cursor-pointer border-status-error/40 bg-status-error/20 text-status-error-text hover:bg-status-error/30'
                               : 'cursor-not-allowed border-bdr bg-surface-hover text-muted'
                           }`}
                           data-testid="login-required-cancel"
@@ -243,14 +246,16 @@ export function LoginRequiredCard(props: LoginRequiredCardProps): JSX.Element {
                   }
                 >
                   <div
-                    class="rounded-lg border border-green-700/40 bg-green-950/20 px-4 py-4 text-center"
+                    class="rounded-lg border border-status-success/25 bg-status-success/5 px-4 py-4 text-center"
                     data-testid="login-required-success"
                   >
-                    <p class="text-sm font-medium text-green-400">{loginSuccessMessage(request)}</p>
+                    <p class="text-sm font-medium text-status-success">
+                      {loginSuccessMessage(request)}
+                    </p>
                     <button
                       type="button"
                       onClick={() => resolve(request.id)}
-                      class="mt-3 cursor-pointer rounded-lg border border-green-500/40 bg-green-500/20 px-4 py-1.5 text-sm font-medium text-green-300 transition-colors hover:bg-green-500/30"
+                      class="mt-3 cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-4 py-1.5 text-sm font-medium text-status-success-text transition-colors hover:bg-status-success/30"
                       data-testid="login-required-success-continue"
                     >
                       Continue
@@ -303,7 +308,7 @@ function LocalDesktopHandoff(props: { request: LoginRequest }): JSX.Element {
             href={url()}
             target="_blank"
             rel="noreferrer"
-            class="text-xs text-cyan-400 hover:text-cyan-300"
+            class="text-xs text-brand hover:text-brand-hover"
             data-testid="login-required-local-desktop-link"
           >
             Bring the login window to the front →

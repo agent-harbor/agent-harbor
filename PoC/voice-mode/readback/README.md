@@ -54,3 +54,49 @@ full stop ("Not option B. Option A.") that the parser calls ambiguous.
 
 Tests (standard library and pytest only):
 `python3 -m pytest -c tests/pytest.ini tests/`.
+
+## Closing phrases (VUC-R6)
+
+<!-- cspell:ignore prereg -->
+
+The closing-phrase detector of
+[Voice-Read-Back.md § Closing phrases](../../../specs/Voice-Read-Back.md#closing-phrases)
+and its pause × hold sweep, milestone VUC-R6.
+
+- `closing_phrases.py`: `decide_stream(holds, pauses, words_for, config)` and
+  `decide(words, pauses, holds, config)` return the kind (`end`,
+  `go_ahead_now`, `confirm_first` or `none`), the decision time, the phrase
+  and the text without it, from the STT's timed words and the silences a
+  VAD measured. `Config.load(table)` reads `[voice.readback]` and refuses a
+  phrase in two lists. The decisions the spec leaves open are in its
+  docstring.
+- `r6_corpus.py`: 70 dictations written fresh (30 closing, 30 with the
+  phrases' words in the text, 10 longest-match traps) with scripted pauses,
+  and the pre-registration (sweep, threshold, metrics, pick order).
+  [corpus/r6-manifest.json](corpus/r6-manifest.json) freezes them and was
+  committed before any run; the WAVs (`say -o`) are in
+  `~/vuc-work.noindex/r6/wavs` (`VUC_R6_WAVS`; `--restore` re-makes them).
+- `r6_bench.py`: feeds each dictation in real time to the conductor's
+  TurnDetector, one per swept value, sends the audio so far to voice-stt
+  (T1's STT) at each pause, and replays every (pause, hold) pair through the
+  detector. Run on m1-mini with the conductor venv, under the load guard.
+- `check_closing_phrase_results.py`: recomputes every count, the
+  determinism table and the pick from an export's stored VAD events and STT
+  words, verifies the corpus against the committed manifest and the
+  pre-registration commit, and applies the threshold (exit 0: PASS; 2:
+  valid, no pair passes; 1: invalid).
+
+```sh
+python3 r6_corpus.py --check
+python3 r6_bench.py run --stamp <stamp> --repeat 2          # m1-mini, conductor venv
+python3 r6_bench.py export --stamp <stamp> --prereg-commit <sha> --export results/<date>-m1-mini-r6-closing-phrases
+python3 check_closing_phrase_results.py results/<date>-m1-mini-r6-closing-phrases.json
+```
+
+**Result (2026-11-24, m1-mini, voice-stt on gpu-server-002):** the pick is
+pause 200 ms, hold 1200 ms: 0 of 40 false ends, 0 of 30 missed, no wrong
+kind, extra wait 1.25 s median (p10 1.23, p90 1.27): **PASS**
+([results/2026-11-24-m1-mini-r6-closing-phrases.md](results/2026-11-24-m1-mini-r6-closing-phrases.md)).
+Two runs, identical decisions. The spec's 400 / 800 ms fails (2 false ends,
+8 missed). The conductor's VAD counts its 0.2 s speech-onset latency as
+silence, so a hold of 800 ms ends on pauses of about 650 ms.

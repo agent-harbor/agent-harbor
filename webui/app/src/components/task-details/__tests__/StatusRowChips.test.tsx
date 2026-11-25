@@ -119,7 +119,8 @@ describe('StatusRowChips', () => {
     expect(screen.getByTestId('cost-popup-figure-api-equivalent').textContent).toContain('$0.61');
     expect(screen.getByTestId('cost-popup-rate').textContent).toContain('~$1.80/h');
     expect(screen.getByTestId('cost-popup-sparkline').getAttribute('role')).toBe('img');
-    expect(document.activeElement).toBe(screen.getByTestId('show-real-cost-checkbox'));
+    // The popup itself takes the focus: no ring on its first setting.
+    expect(document.activeElement).toBe(popup);
   });
 
   it('the rate chip opens the same cost popup; the context chip opens the usage rows', async () => {
@@ -183,7 +184,8 @@ describe('StatusRowChips', () => {
     await fireEvent.click(screen.getByTestId('status-chip-cost'));
     await tick();
     const checkbox = screen.getByTestId('show-real-cost-checkbox');
-    expect(document.activeElement).toBe(checkbox);
+    expect(document.activeElement).toBe(screen.getByTestId('cost-popup'));
+    checkbox.focus();
     // The checkbox is the popup's only control: Tab and Shift+Tab stay on it.
     const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
     checkbox.dispatchEvent(tab);

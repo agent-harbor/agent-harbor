@@ -1,0 +1,237 @@
+#+TITLE: VCS Activity Metrics Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: VAM-M0: the operator reviews specs/VCS-Activity-Metrics.md (committed 2026-11-24 on vcs-activity-metrics-spec, not pushed), answers its open questions (Q1 edited lines, Q2 generated/vendored files, Q5 forge credentials, Q6 reachable state, Q8 registry location and Q10 defaults first), and approves or amends the counting rules, series, labels and keys. Nothing is built before that approval. Then VAM-M1 (counting engine, deduplication reuse, file types, ah vcs-activity), VAM-M2 (OTLP export and Grafana recipes), VAM-M3 (author registry from local features), VAM-M4 (forge import), VAM-M5 (Prometheus scrape, after FOBS-M8).
+  :last_updated: 2026-11-24
+  :current_milestone: VAM-M0
+  :executive_summary: Proposed, not started. The daemon counts, from the repository state fetcher's mirrors, every author's commits and lines added, removed and edited per file type per repository, over 7d/30d/90d windows of authored dates, deduplicated across branches, rebases and forks with the badges' patch-id and message-digest rules. The counts are gauges built for one max and one sum in Grafana, exported over the daemon's OTLP exporter (and later the FOBS-M8 Prometheus surface), off by default, never public.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The operator's request of 2026-11-24: "Extend the current campaign with new metrics exports derived from the VCS synchronization. Agent Harbor already exports metrics for easy consumption in Prometheus/Grafana. Offer VCS stats per author: commits per repo, added/removed/edited lines per file type per repo. Designed so aggregation is very easy and cheap in Grafana. Aggregating dozens of metrics is probably cheap enough; most developers won't work on hundreds of repositories; we adjust after experience."
+  :related_specs: [[file:../specs/VCS-Activity-Metrics.md][VCS-Activity-Metrics.md]], [[file:../specs/Repository-State-Fetcher.md][Repository-State-Fetcher.md]], [[file:../specs/Public-Telemetry-Badges.md][Public-Telemetry-Badges.md]], [[file:../specs/OpenTelemetry-Observability-Export.md][OpenTelemetry-Observability-Export.md]], [[file:../specs/Fleet-Observability.md][Fleet-Observability.md]], [[file:../specs/Remote-LLM-Proxy-Usage-Metrics.md][Remote-LLM-Proxy-Usage-Metrics.md]], [[file:../specs/Configuration.md][Configuration.md]]
+  :END:
+
+  The operator's answers of 2026-11-24 to the design questions, recorded in
+  the spec's § Decisions as direction (decided 2026-11-24 by operator); the
+  spec text built on them is a proposal, approval pending:
+  - Time model: authored-date rolling windows exported as gauges (7d, 30d,
+    90d like the badge windows), not observation counters (VAM-1).
+  - Branches: all fetched branches, deduplicated, reusing the badges'
+    deduplication machinery; Agent Harbor should control the agents' VCS
+    setup so patch ids deduplicate (VAM-2; the setup itself is spec Q9).
+  - Identity: a mapping from features (email addresses, PGP keys, …) to
+    authors; one author recognized by several features; forge data imported
+    automatically (VAM-3).
+  - Surface: the operator asked whether the daemon already has metrics. The
+    proposal (VAM-4, pending) is OTLP through the daemon's existing host
+    exporter from VAM-M2, the Prometheus scrape through FOBS-M8's surface,
+    and the node-exporter textfile as an alternative.
+
+  Ownership check (2026-11-24): no spec or milestone owns per-author VCS
+  statistics or an author identity mapping. Searched =specs/=, =milestones/=
+  and =issues/= for "mailmap", "per-author", "per author", "author
+  registry" and "author identity": the hits are unrelated (Git's "Author
+  identity unknown" message in Credentials-Management.md, wording in
+  Spec-Writing.md). Public-Telemetry-Badges counts only Agent Harbor
+  session commits of the badge owner (its Core Invariant), and the workspace
+  feed reports commits, not per-author aggregates.
+
+  External dependencies:
+  - RSF-M1 (=milestones/2026-11-19-Repository-State-Fetcher.milestones.org=):
+    the mirrors, the model, =RemoteChanged=, =MirrorReader= with
+    =patch_ids= and lazy blob reads. Its stage 4 tests are written but not
+    yet run.
+  - Public-Telemetry-Badges (=milestones/2026-10-22-Public-Telemetry-Badges.milestones.org=):
+    the patch-id digest, the message digest and the commits-without-patch-id
+    rule (=fold_message_duplicates=, =BADGE_MESSAGE_MATCH_WINDOW_SECS=), and
+    the M6 periodic detector as the consumer pattern.
+  - OpenTelemetry-Observability-Export (=milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org=):
+    the daemon's host exporter (=DaemonTelemetry=) and the metrics store.
+  - FOBS-M8 (=milestones/2026-11-04-Fleet-Observability.milestones.org=):
+    =[observability.metrics]= and the daemon's Prometheus surface; VAM-M5
+    depends on it.
+  - CKS (=milestones/2026-11-24-Configuration-Key-Scopes.milestones.org=):
+    the =host= scope of the =[vcs-activity-metrics]= keys; until CKS-M1 the
+    keys are read as =[repository-fetcher]= is.
+
+* Milestones
+
+** VAM-M0: Spec and plan committed, approval pending
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+   Drafted and committed 2026-11-24 on branch =vcs-activity-metrics-spec=
+   (not pushed, not merged). The milestone is complete when the operator has
+   reviewed the spec and the approval is recorded here with the approver's
+   name.
+
+*** Deliverables
+    - [X] =specs/VCS-Activity-Metrics.md= (Proposed): VAM-AREQ1 to VAM-AREQ9 (=[status:proposed]=), the decisions list, counting rules, deduplication by reference to the badges, line and file-type rules, author identity and registry, forge import, series and cardinality, Grafana recipes, computation and cost, export surfaces, privacy, configuration, open questions Q1 to Q12, planned implementation and tests.
+    - [X] Cross-references (one line each, planned): Repository-State-Fetcher.md § Consumers "Later consumers" and § Cross-references; Fleet-Observability.md §5.
+    - [X] This plan file.
+    - [ ] Operator review: open questions answered; counting rules, series, labels and keys approved or amended; approval recorded with the approver's name.
+
+*** Verification
+    - test_name: milestone-lint and markdown hooks on the changed files
+      description: The pre-commit hooks (milestone linter, markdownlint, prettier, cspell) pass on the new spec, the two amended specs and this plan.
+      status: pending
+
+*** Spec Changes
+    - spec: specs/VCS-Activity-Metrics.md (new)
+      sections: whole document
+      summary: Per-author VCS activity metrics computed by a repository-state-fetcher consumer in the daemon: commits, merges and lines (added, removed, edited from zero-context hunks) per repository, author and file type (57-value versioned map, generated/vendored/lockfile classes) over 7d/30d/90d authored-date windows, as gauges; the counted set is the commits reachable from every mirrored branch, deduplicated per family of remotes by the badges' patch id and message-digest rules with the author date as the timestamp; authors resolved from features (email after .mailmap, signing keys parsed not verified, forge accounts) through a local registry with configuration, self, CLI and forge sources; series bounded by max-series with whole pairs dropped deterministically; OTLP through DaemonTelemetry, Prometheus through FOBS-M8; off by default, host-scope keys, never public. Direction behind it: VAM-1 to VAM-3 decided 2026-11-24 by operator; VAM-4 is a proposal answering the operator's question; the text itself awaits approval.
+      commits: the commit "docs(specs): propose VCS activity metrics per author" on vcs-activity-metrics-spec
+      approval: pending
+    - spec: specs/Repository-State-Fetcher.md, specs/Fleet-Observability.md
+      sections: RSF § Consumers "Later consumers (not in the first milestones)" and § Cross-references; FOBS §5 (a note after the table)
+      summary: One planned line each pointing at the new consumer and its relation to the FOBS naming and surfaces.
+      commits: the same commit
+      approval: pending
+
+** VAM-M1: Counting engine, deduplication and file types, local only
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VAM-M0
+   :external_prereqs: RSF-M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Crate =crates/ah-vcs-activity=: the walk over the counted remotes' branch tips (=rev-list --since=, author-date filter), families by shared root commits, changes and representatives, the zero-context hunk parser, the file-type map (version 1) with the vendored, generated and lockfile classes (=check-attr --source=), =.mailmap= from the default-branch tip, windows via =BadgeWindow=.
+    - [ ] =fold_message_duplicates= generalized over a trait in =ah-domain-types=; the badge rollup unchanged and its tests unchanged.
+    - [ ] =MirrorReader= lists =check-attr= as a read-only command.
+    - [ ] Commit cache tables in =ah-local-db= (SQLite and PostgreSQL migrations, hosted posture like the fetcher's tables).
+    - [ ] The consumer in =ah-rest-server=, started beside the badge detector on a single-tenant daemon or server; refused on a multi-tenant server.
+    - [ ] =[vcs-activity-metrics]= keys in =ah-config-types= and Configuration.md (=enabled=, include/exclude globs, =max-commits-per-pass=, =min-pass-interval=), read from host files only.
+    - [ ] =ah vcs-activity show [--window] [--by] [--format text|json|prometheus]= and =ah vcs-activity status= (backlog, skips, blob disk per mirror).
+
+*** Verification
+    - test_name: vam_counts_commits_and_lines_per_author_repo_and_file_type
+      file: crates/ah-vcs-activity/tests/counting.rs
+      description: Two authors, two local bare remotes, Rust, Markdown and binary files; values equal the fixture's git diff -U0; binary, rename and submodule rules.
+      status: pending
+    - test_name: vam_edited_lines_follow_zero_context_hunks
+      file: crates/ah-vcs-activity/tests/counting.rs
+      description: A 3-for-5 replacement is 3 edited and 2 added; added + edited equals --numstat.
+      status: pending
+    - test_name: vam_rebased_and_cherry_picked_changes_count_once
+      file: crates/ah-vcs-activity/tests/dedup.rs
+      description: Rebase, cherry-pick and fork copies count once, under the upstream; an empty commit re-created within 14 days counts once.
+      status: pending
+    - test_name: vam_amended_predecessor_is_not_counted
+      file: crates/ah-vcs-activity/tests/dedup.rs
+      description: After a force-push of an amended commit only the new commit counts.
+      status: pending
+    - test_name: vam_windows_slide_with_the_clock
+      file: crates/ah-vcs-activity/tests/windows.rs
+      description: The test clock moves a commit out of 7d and keeps it in 30d; a future author date is skipped and reported.
+      status: pending
+    - test_name: vam_generated_vendored_and_lock_files_are_classified
+      file: crates/ah-vcs-activity/tests/file_types.rs
+      description: linguist-generated read at the commit, vendor/ paths and Cargo.lock take their classes.
+      status: pending
+    - test_name: vam_runs_no_git_network_command_of_its_own
+      file: crates/ah-rest-server/tests/vcs_activity_consumer.rs
+      description: A Git wrapper recording argv shows every network command is the fetcher's or a MirrorReader lazy blob read.
+      status: pending
+    - test_name: vam_reads_a_blobless_mirror_and_a_reprobuild_pool_without_writing_it
+      file: crates/ah-rest-server/tests/vcs_activity_consumer.rs
+      description: Correct counts from a blob-less daemon mirror and a fixture pool; the pool's configuration and refs byte-identical after the pass.
+      status: pending
+
+*** Spec Changes
+    - spec: specs/Configuration.md
+      sections: new "[vcs-activity-metrics] Section"
+      summary: The section's keys, as the spec's § Configuration lists them, host scope.
+      commits: none yet
+      approval: pending
+
+** VAM-M2: OTLP export and Grafana recipes
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VAM-M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The instruments of the spec's § Series recorded through the daemon's =DaemonTelemetry= emitter (never a session's table), re-recorded every =refresh-interval=; zeros and retirement as specified.
+    - [ ] =ah-otel=: =service.instance.id= on the resource (a stable per-daemon id), and a per-producer series budget so =max-series= does not share =max_queue_size=.
+    - [ ] =max-series= with deterministic whole-pair drops and =ah_vcs_activity_series_dropped=; =unresolved-authors=, =include-authors= and =exclude-authors=; =export = ["otlp"]=.
+    - [ ] A Grafana dashboard JSON and the recording rules of the spec's § Grafana recipes, in =docs/= (public documentation, no private spec link).
+
+*** Verification
+    - test_name: vam_exports_nothing_by_default_and_never_feeds_the_badge_ledger
+      file: crates/ah-rest-server/tests/vcs_activity_export.rs
+      description: Default configuration records no instrument; with export on the badge tables are unchanged.
+      status: pending
+    - test_name: vam_otlp_series_match_the_local_report
+      file: crates/ah-rest-server/tests/vcs_activity_export.rs
+      description: The in-process OTLP collector receives the series of ah vcs-activity show --format json, re-sent every refresh-interval, with service.instance.id set.
+      status: pending
+    - test_name: vam_series_bound_drops_the_least_active_pairs_and_counts_them
+      file: crates/ah-vcs-activity/tests/bound.rs
+      description: With a small max-series, whole pairs are dropped in rank order and series_dropped equals the missing series.
+      status: pending
+    - test_name: vam_recording_rules_dedupe_two_machines
+      file: tests/vcs-activity/recording_rules_test.yaml
+      description: promtool test rules over two instances' expositions of one repository.
+      status: pending
+
+** VAM-M3: Author registry from local features
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VAM-M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Registry tables (=vcs_authors=, =vcs_author_features=) and resolution in the spec's order (SSH key, OpenPGP key, forge account, email), conflicts counted and listed.
+    - [ ] Features: email after =.mailmap=, GitHub and GitLab no-reply addresses, OpenPGP issuer fingerprint or key id and SSH signing-key fingerprint parsed from the commit (no gpg or ssh-keygen run).
+    - [ ] Sources: =[vcs-activity-metrics.authors.<key>]= in host files, the user's own global =user.email= and =user.signingkey=, =ah vcs-activity authors add|link|unlink|list|conflicts=.
+
+*** Verification
+    - test_name: vam_registry_merges_an_authors_features
+      file: crates/ah-vcs-activity/tests/registry.rs
+      description: Three emails, SSH- and OpenPGP-signed commits and a no-reply address resolve to one configured author; a conflicting feature is counted; .mailmap applies.
+      status: pending
+
+** VAM-M4: Forge import of author features
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VAM-M3
+   :complexity: medium
+   :END:
+
+   Blocked on the spec's Q5 (credential and scope) and Q4 (verification).
+
+*** Deliverables
+    - [ ] GitHub and GitLab import of commit-author accounts, public signing keys and the user's own verified emails, daily and on unknown emails, bounded per run and by rate-limit headers, behind =forge-import = true=.
+
+*** Verification
+    - test_name: vam_forge_import_adds_login_and_keys
+      file: crates/ah-vcs-activity/tests/forge_import.rs
+      description: Against a local server replaying recorded API responses (the justified fake: offline, no live account), an unknown email gains its account and keys; rate-limit headers stop the run.
+      status: pending
+
+** VAM-M5: Prometheus scrape through the FOBS-M8 surface
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VAM-M2
+   :external_prereqs: FOBS-M8
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The FOBS renderer gains the =ah_vcs_*= families when =export= includes =prometheus=, through =ah daemon metrics= and =prometheus.listen=; same names and label names as the OTLP path.
+
+*** Verification
+    - test_name: vam_same_value_through_every_surface
+      file: crates/ah-cli/tests/vcs_activity_surfaces.rs
+      description: One value read through OTLP, ah daemon metrics and the Prometheus listener.
+      status: pending

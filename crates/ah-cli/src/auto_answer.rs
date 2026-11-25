@@ -70,6 +70,50 @@ pub const TASK_COMMAND_DEFAULT_ENGINE: TaskExecutorEngine = TaskExecutorEngine::
 /// none`, unless `--task-executor` is given.
 pub const AGENT_LAUNCHER_DEFAULT_ENGINE: TaskExecutorEngine = TaskExecutorEngine::Native;
 
+// ── The Manager block of a launched session ─────────────────────────────────────
+
+/// The Manager block a direct launch (`ah <agent>`, `ah agent start`) records
+/// on its session: the same block a task carries (`autoAnswer`,
+/// `autoAnswerTiming`), stored and enforced the same way
+/// (`specs/Manager-Agent.md` FM-AREQ8; operator decision 2026-11-24).
+///
+/// `auto_answer` is the resolved `--auto-answer` set ([`resolve_auto_answer`])
+/// and `timing` the resolved `--auto-answer-timing`. A set that grants nothing
+/// (empty, or only `none`) is **no consent**, and the session gets no block at
+/// all, as it did before the launchers carried one: the Manager then drafts
+/// only. The timing is sent only when it differs from the default `elapsed`,
+/// which is what an absent value reads as.
+#[must_use]
+pub fn launch_manager_request(
+    auto_answer: Vec<AutoAnswerCategory>,
+    timing: ah_domain_types::AutoAnswerTiming,
+) -> Option<ah_rest_api_contract::ManagerRequest> {
+    if auto_answer.iter().all(|category| *category == AutoAnswerCategory::None) {
+        return None;
+    }
+    Some(ah_rest_api_contract::ManagerRequest {
+        auto_answer,
+        question_automation: None,
+        auto_answer_timing: (timing != ah_domain_types::AutoAnswerTiming::default())
+            .then_some(timing),
+    })
+}
+
+/// [`launch_manager_request`] for a launch whose flags are `auto_answer` and
+/// `timing`, resolved against `config` (`AH_AUTO_ANSWER`,
+/// `AH_AUTO_ANSWER_TIMING` and the `[manager]` file layers) and the launch's
+/// execution `engine`, whose default set is `none` for `native`.
+pub fn resolve_launch_manager_request(
+    auto_answer: Option<Vec<AutoAnswerCategory>>,
+    timing: Option<ah_domain_types::AutoAnswerTiming>,
+    engine: TaskExecutorEngine,
+    config: &crate::config::ConfigResult,
+) -> anyhow::Result<Option<ah_rest_api_contract::ManagerRequest>> {
+    let set = resolve_auto_answer(auto_answer.or_else(|| config.config.auto_answer()), engine);
+    let timing = crate::auto_answer_timing::resolve_auto_answer_timing_from_config(timing, config)?;
+    Ok(launch_manager_request(set, timing))
+}
+
 // ── Question routing under `question_automation.mode` ───────────────────────────
 //
 // `--auto-answer` decides WHETHER a category may be answered without a human;
@@ -323,5 +367,42 @@ mod tests {
         );
         assert!(read(&json!({ "question_automation": { "mode": "telepathy" } })).is_err());
         assert!(read(&json!({ "question_automation": { "mode": 3 } })).is_err());
+    }
+
+    /// A direct launch's Manager block (BRM6, FM-AREQ8): a set that grants
+    /// something becomes the task's block, with the timing only when it is
+    /// not the default; a set that grants nothing records no block at all.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_launch_records_a_manager_block_only_when_it_consents() {
+        use AutoAnswerCategory as C;
+        use ah_domain_types::AutoAnswerTiming as T;
+        let block = launch_manager_request(vec![C::Questions], T::Earliest)
+            .expect("a launch that grants questions consents");
+        assert_eq!(block.auto_answer, vec![C::Questions]);
+        assert_eq!(block.auto_answer_timing, Some(T::Earliest));
+        assert_eq!(block.question_automation, None);
+        assert_eq!(
+            serde_json::to_value(&block).unwrap(),
+            serde_json::json!({ "autoAnswer": ["questions"], "autoAnswerTiming": "earliest" }),
+            "the same JSON as a task's and POST /api/v1/sessions' block"
+        );
+        let block = launch_manager_request(vec![C::All], T::Elapsed).expect("all consents");
+        assert_eq!(
+            block.auto_answer_timing, None,
+            "the default timing is left out, as a task sends it"
+        );
+        // The direct launchers' default (`native` → `none`), an explicit
+        // `none`, and an empty set grant nothing.
+        let default = resolve_auto_answer(None, AGENT_LAUNCHER_DEFAULT_ENGINE);
+        assert_eq!(launch_manager_request(default, T::Earliest), None);
+        assert_eq!(launch_manager_request(vec![C::None], T::Elapsed), None);
+        assert_eq!(launch_manager_request(vec![], T::Elapsed), None);
+        // `--task-executor agent-harbor` defaults to `all`, as for a task.
+        let orchestrated = resolve_auto_answer(None, TaskExecutorEngine::AgentHarbor);
+        assert_eq!(
+            launch_manager_request(orchestrated, T::Elapsed).map(|block| block.auto_answer),
+            Some(vec![C::All])
+        );
     }
 }

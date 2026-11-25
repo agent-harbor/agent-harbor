@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The `[GUI [E]]` control (activity-feed-gui.md FST-B-25, FST-B-43): the
- * view switch's GUI choice reads "GUI" (which switches views) followed by a
+ * The `[[E] GUI]` control (activity-feed-gui.md FST-B-25, FST-B-43): the
+ * view switch's GUI choice reads, in front of "GUI" (which switches views), a
  * nested, smaller frameless box on a slightly different background
  * (`[data-gui-style-button]`) holding the GUI style's initial: E Executive,
  * C Compact, D Detailed, F Full. The box opens the style popup on the shared
@@ -87,7 +87,9 @@ export function GuiStyleMenuButton(props: VerbosityMenuButtonProps) {
         >
           <div class="flex items-center justify-between px-3 pb-1 pt-0.5 text-[11px] uppercase tracking-wide text-muted">
             <span>GUI style</span>
-            <kbd class="font-mono normal-case">{verbosityKeyLabel()} cycles</kbd>
+            <span class="flex items-center gap-1 normal-case tracking-normal">
+              <kbd class="kbd">{verbosityKeyLabel()}</kbd> cycles
+            </span>
           </div>
           <For each={GUI_STYLE_IDS}>
             {id => {

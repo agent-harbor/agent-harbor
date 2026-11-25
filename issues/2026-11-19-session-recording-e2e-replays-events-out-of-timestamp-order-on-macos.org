@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: duplicate of [[file:2026-11-20-session-events-dated-in-seconds-sort-ahead-of-every-millisecond-event-in-the-history.org]]; handed to Spend-Circuit-Breakers on 2026-11-24 with branch =session-migration-replay-handover=
   :recorded: 2026-11-19
   :observed_in: agent-harbor =agents= (=7663610eb51=, with and without the 5 s supervisor grace) on m3 (macOS), load average about 70 on 16 cores
   :area: =tests/e2e-tests/acp-client-runs-scenario/tests/session_recording_e2e.rs=
@@ -25,3 +25,34 @@
   non-decreasing =timestamp= values, as they had when they were recorded.
   Either the replay or the recording breaks that, or the check reads the
   wrong field.
+
+* Duplicate (2026-11-24)
+
+  Same defect as
+  [[file:2026-11-20-session-events-dated-in-seconds-sort-ahead-of-every-millisecond-event-in-the-history.org]],
+  which Spend-Circuit-Breakers owns; the fix is theirs.
+
+  Cause: =chronological_keys= (=crates/ah-rest-server/src/handlers/sessions.rs=)
+  keys every non-budget event by its raw =timestamp()=. A
+  =SessionRepoInventorySample=, written at session finalization, carries
+  whole seconds (=ah_badge_attribution::unix_now()=), so it sorts before every
+  millisecond event of the session, while =public_session_event_json= serves
+  it in milliseconds (=event_timestamp_to_ms=). The served history then goes
+  backwards in time after it. The test reads the right field, replay and
+  recording reorder nothing, and no =timestamp= is missing.
+
+  Evidence, a run on m3 of the unchanged server code (=RUST_MIN_STACK= at
+  8 MiB, see
+  [[file:2026-11-24-the-session-recording-e2e-tests-overflow-the-test-thread-stack.org]]),
+  with an ordering check that lists each event:
+
+  #+begin_example
+  #1 status Some(1795495388382) follows #0 session_repo_inventory_sample Some(1795495389000):
+    #0 session_repo_inventory_sample Some(1795495389000)
+    #1 status Some(1795495388382)
+    #2 workspace Some(1795495389076)
+  #+end_example
+
+  The branch =session-migration-replay-handover= carries a failing unit test
+  that shows it, the e2e ordering helper, and a reference-only fix that
+  conflicts with the round E approval rule and must not land as is.

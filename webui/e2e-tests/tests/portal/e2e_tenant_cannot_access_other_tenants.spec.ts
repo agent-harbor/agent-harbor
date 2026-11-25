@@ -39,29 +39,37 @@ test.describe('Tenant Cannot Access Other Tenants', () => {
   // UI-Level Access Control Tests
   // =========================================================================
 
-  test('portal sidebar should not show admin-only links', async ({ page }) => {
+  test('portal section tabs should not show admin-only links', async ({ page }) => {
     await navigateToPortal(page);
 
-    // Verify admin-only links are NOT present in portal sidebar
-    await expect(page.locator('aside a[href="/admin"]')).not.toBeVisible();
-    await expect(page.locator('aside a[href="/admin/tenants"]')).not.toBeVisible();
-    await expect(page.locator('aside a[href="/admin/audit"]')).not.toBeVisible();
-    await expect(page.locator('aside a[href="/admin/settings"]')).not.toBeVisible();
+    // Verify admin-only links are NOT present in the portal's section tabs
+    await expect(page.locator('[data-testid="section-tabs"]')).toBeVisible();
+    await expect(page.locator('[data-testid="section-tabs"] a[href="/admin"]')).not.toBeVisible();
+    await expect(
+      page.locator('[data-testid="section-tabs"] a[href="/admin/tenants"]'),
+    ).not.toBeVisible();
+    await expect(
+      page.locator('[data-testid="section-tabs"] a[href="/admin/audit"]'),
+    ).not.toBeVisible();
   });
 
   test('portal should only show tenant-scoped navigation', async ({ page }) => {
     await navigateToPortal(page);
 
-    // Verify portal navigation items are present.
-    //
-    // Scoped to the sidebar's `nav`: the sidebar logo also links to /portal
-    // (see webui/app/src/routes/portal.tsx), so `aside a[href="/portal"]`
-    // resolves to two elements and fails Playwright's strict mode.
-    await expect(page.locator('aside nav a[href="/portal"]')).toBeVisible();
-    await expect(page.locator('aside nav a[href="/portal/api-keys"]')).toBeVisible();
-    await expect(page.locator('aside nav a[href="/portal/usage"]')).toBeVisible();
-    await expect(page.locator('aside nav a[href="/portal/docs"]')).toBeVisible();
-    await expect(page.locator('aside nav a[href="/portal/support"]')).toBeVisible();
+    // Verify portal navigation items are present, scoped to the portal's
+    // section tabs (webui/app/src/routes/portal.tsx): the app menu in the top
+    // bar links portal pages too.
+    await expect(page.locator('[data-testid="section-tabs"] a[href="/portal"]')).toBeVisible();
+    await expect(
+      page.locator('[data-testid="section-tabs"] a[href="/portal/api-keys"]'),
+    ).toBeVisible();
+    await expect(
+      page.locator('[data-testid="section-tabs"] a[href="/portal/usage"]'),
+    ).toBeVisible();
+    await expect(page.locator('[data-testid="section-tabs"] a[href="/portal/docs"]')).toBeVisible();
+    await expect(
+      page.locator('[data-testid="section-tabs"] a[href="/portal/support"]'),
+    ).toBeVisible();
     // Billing is NOT asserted here: it is a capability-gated nav item
     // (`requires: 'billing'` on the Billing entry of PORTAL_CORE_SECTION in
     // webui/app/src/lib/nav-registry.ts), so it is absent on a deployment
@@ -225,13 +233,9 @@ test.describe('Tenant Cannot Access Other Tenants', () => {
     await page.goto('/portal');
     await page.waitForLoadState('networkidle');
 
-    // Check portal uses teal color scheme
-    const portalLogo = page.locator('aside svg.text-teal-600').first();
-    await expect(portalLogo).toBeVisible();
-
-    // Check header says "Portal" not "Admin"
-    await expect(page.locator('aside >> text=Portal')).toBeVisible();
-    await expect(page.locator('aside >> text=Admin')).not.toBeVisible();
+    // The section header names the area "Portal", not "Admin"
+    await expect(page.getByRole('navigation', { name: 'Portal sections' })).toBeVisible();
+    await expect(page.getByRole('navigation', { name: 'Admin sections' })).toHaveCount(0);
   });
 
   test('portal should show tenant-specific context', async ({ page }) => {
@@ -247,17 +251,16 @@ test.describe('Tenant Cannot Access Other Tenants', () => {
   // Navigation Security Tests
   // =========================================================================
 
-  test('back to Agent Harbor link should not go to admin', async ({ page }) => {
+  test('the way back to Agent Harbor should not go to admin', async ({ page }) => {
     await navigateToPortal(page);
 
-    // Find the "Back to Agent Harbor" link
-    const backLink = page.locator('a:has-text("Back to Agent Harbor")');
-    await expect(backLink).toBeVisible();
-
-    // Get the href attribute
-    const href = await backLink.getAttribute('href');
+    // The portal is in the app frame: the top bar's app menu leads home.
+    await page.getByTestId('nav-hamburger-menu').click();
+    const home = page.getByTestId('nav-menu-dashboard');
+    await expect(home).toBeVisible();
 
     // Should go to root, not to admin
+    const href = await home.getAttribute('href');
     expect(href).toBe('/');
     expect(href).not.toContain('/admin');
   });

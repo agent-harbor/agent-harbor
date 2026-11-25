@@ -2998,10 +2998,21 @@ thread_local! {
     static PROCESS_TABLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Count one read of the process table (tests only).
-fn note_process_table_read() {
+/// One read of the process table: counted for tests, and timed into
+/// `ah_hub_process_walks_total` and `ah_hub_process_walk_duration_seconds`
+/// (HHP audit X2).
+fn process_table_read<T>(walk: impl FnOnce() -> T) -> T {
     #[cfg(test)]
     PROCESS_TABLE_READS.with(|reads| reads.set(reads.get() + 1));
+    let started = std::time::Instant::now();
+    let result = walk();
+    let metrics = ah_hub_metrics::hub();
+    metrics.process_walks_total.with(&[]).inc();
+    metrics
+        .process_walk_duration_seconds
+        .with(&[])
+        .observe_duration(started.elapsed());
+    result
 }
 
 fn session_has_live_agent_record_process(session_id: &str) -> bool {
@@ -3009,8 +3020,7 @@ fn session_has_live_agent_record_process(session_id: &str) -> bool {
         return false;
     }
 
-    note_process_table_read();
-    session_has_live_agent_record_process_impl(session_id)
+    process_table_read(|| session_has_live_agent_record_process_impl(session_id))
 }
 
 fn live_agent_record_out_file(session_id: &str) -> Option<PathBuf> {
@@ -3018,13 +3028,11 @@ fn live_agent_record_out_file(session_id: &str) -> Option<PathBuf> {
         return None;
     }
 
-    note_process_table_read();
-    live_agent_record_out_file_impl(session_id)
+    process_table_read(|| live_agent_record_out_file_impl(session_id))
 }
 
 fn live_agent_record_session_ids() -> HashSet<String> {
-    note_process_table_read();
-    live_agent_record_session_ids_impl()
+    process_table_read(live_agent_record_session_ids_impl)
 }
 
 fn live_codex_session_file_for_session(
@@ -3706,11 +3714,12 @@ async fn load_session_events_from(
     recordings_dir: Option<&FsPath>,
     session_id: &str,
 ) -> LoadedSessionEvents {
-    count_history_load();
+    count_history_load("session_events");
     let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
     let loaded_ahr = load_ahr_session_events(recordings_dir, session_id).await;
     let ahr_events = loaded_ahr.events;
     let ahr_event_count = ahr_events.len();
+    count_history_load_events(sql_events.len() + ahr_event_count);
     LoadedSessionEvents {
         events: merge_session_event_sources(sql_events, ahr_events),
         ahr_event_count,
@@ -3730,9 +3739,21 @@ pub fn history_loads() -> u64 {
     HISTORY_LOADS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Count one read of a session's whole history ([`HISTORY_LOADS`]).
-pub(crate) fn count_history_load() {
+/// Count one read of a session's whole history ([`HISTORY_LOADS`]), and
+/// export it as `ah_hub_history_loads_total{source}` (HHP audit X1).
+/// `source` names the reader: `session_events`, `wait_state`.
+pub(crate) fn count_history_load(source: &'static str) {
     HISTORY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ah_hub_metrics::hub().history_loads_total.with(&[source]).inc();
+}
+
+/// Count the events a whole-history read decoded
+/// (`ah_hub_history_load_events_total`).
+pub(crate) fn count_history_load_events(events: usize) {
+    ah_hub_metrics::hub()
+        .history_load_events_total
+        .with(&[])
+        .add(u64::try_from(events).unwrap_or(u64::MAX));
 }
 
 /// [`load_session_events_from`]'s events alone, for the cache-warmth
@@ -4732,6 +4753,20 @@ pub async fn create_session(
                     json!(true),
                 );
             }
+            // The Manager's consent, under the key a task's is persisted
+            // under, so a restarted server reads it back the same way
+            // (Manager-Agent.md FM-AREQ8).
+            if let Some(manager) = request.manager.as_ref() {
+                let value = serde_json::to_value(manager).map_err(|err| {
+                    ServerError::Internal(format!(
+                        "failed to serialize the Manager settings of session {session_id}: {err}"
+                    ))
+                })?;
+                map.insert(
+                    crate::models::PERSISTED_MANAGER_REQUEST_KEY.to_string(),
+                    value,
+                );
+            }
         }
         Some(config.to_string())
     };
@@ -4870,7 +4905,8 @@ pub async fn create_session(
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
         extras_request: None,
-        manager_request: None,
+        // The consent the evaluation scheduler enforces, as for a task.
+        manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
             cost: None,
@@ -12249,6 +12285,7 @@ mod session_logs_tests {
             continues_from: None,
             name: None,
             replace: false,
+            manager: None,
         }
     }
 
@@ -22707,7 +22744,12 @@ mod tests {
             let state = hub.state.clone();
             let org = org.clone();
             async move {
-                let store = crate::session_index::index_store(&state).await.expect("index store");
+                let store = crate::session_index::index_store_when_ready(
+                    &state,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .expect("index store");
                 let mut tx = state.db.begin_tenant_tx(&org).await.expect("tx");
                 let entry = store.session_index_entry(tx.as_mut(), &org, id).await.expect("entry");
                 tx.commit().await.expect("commit");

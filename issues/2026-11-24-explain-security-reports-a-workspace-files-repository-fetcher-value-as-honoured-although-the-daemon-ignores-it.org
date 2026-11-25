@@ -1,0 +1,115 @@
+#+TITLE: explain-security reports a workspace file's [repository-fetcher] value as honoured although the daemon ignores it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor badges-launchers 6b258cd045 (code reading; not run)
+  :area: =crates/ah-cli/src/config_commands.rs= (=explain_security=); =crates/ah-config-types/src/policy_floor.rs= (=TrustedScopesOnly=); =crates/ah-config-types/src/repository_fetcher.rs= (=DAEMON_SCOPE_TAGS=); =specs/Configuration.md= § "Security-critical keys and the monotonic policy floor"
+  :END:
+
+* Observed
+
+  Take a checkout of an enrolled workspace whose workspace file, at its
+  enrolled revision, sets:
+
+  #+begin_src toml
+  [repository-fetcher]
+  interval = "1m"
+  #+end_src
+
+  and a user file that does not set the key. Run
+  =ah config --explain-security= in that checkout. By the code below it
+  prints, for the key:
+
+  #+begin_example
+  repository-fetcher.interval:
+    requested value: "1m"
+    requesting scope: workspace-file
+    constrained effective value: "1m"
+    effective value: "1m"
+    introducing scope: workspace-file
+    scope permitted to set it: yes
+  #+end_example
+
+  The daemon runs the fetcher at its built-in 5 minutes. Its log says
+  nothing about the workspace file's value. It reads the section from
+  =load_host_config=, which loads no workspace layer, so the value never
+  reaches its "ignoring [repository-fetcher] values from a layer the daemon
+  does not take them from" warning.
+
+  So the one audit surface for security-critical keys reports a value as
+  honoured that its only reader never applies.
+
+* Expected
+
+  Repository-State-Fetcher.md § "Configuration": "Repository and workspace
+  scopes may not set it", and, as amended in RSF-M1 stage 4: "The daemon
+  reads the section only from the system file, the account's managed file
+  and the user's own file. A value in any other layer (…, a workspace file
+  even at its enrolled revision, …) is ignored and logged with its scope".
+
+  Configuration.md § "Security-critical keys and the monotonic policy
+  floor": =--explain-security= prints "the effective constrained value after
+  the monotonic lattice and any System/org/grant floor are applied — so a
+  would-be downgrade is visible, auditable, and testable".
+
+  So the report should show the workspace file's value as ignored, with the
+  effective value the daemon uses (unset here, so the daemon's default). The
+  daemon's log should say the workspace file's value was ignored, as the spec
+  says.
+
+* Evidence
+
+  From reading the code at 6b258cd045, not from a run:
+
+  - =explain_security= resolves with =load_config= at the discovered
+    repository (=crates/ah-cli/src/config_commands.rs:201-209=, =:985=).
+    That detects the workspace from the repository path
+    (=crates/ah-cli/src/config.rs:655-667=) and merges its workspace file.
+  - The loaded workspace file layer carries the =Configured= tier when it is
+    the enrolled revision (=crates/config-core/src/provenance.rs:411-413=;
+    Configuration.md: "untrusted unless the loaded file is the enrolled
+    revision of the enrolled source").
+  - Every =[repository-fetcher]= key is =Monotonicity::TrustedScopesOnly=
+    (=crates/ah-config-types/src/policy_floor.rs:1459-1470= and the entries
+    after it). =apply_trusted_scopes_only_floor= honours the winner whenever
+    its tier is not =Untrusted= (=policy_floor.rs:2525-2531=).
+  - The renderer prints =scope permitted to set it: yes= for any winner
+    whose loaded tier is not =Untrusted= (=config_commands.rs:1236-1247=).
+  - The daemon takes the section from =load_host_config=
+    (=crates/ah-cli/src/repository_fetcher_config.rs:94-99=; =config.rs:675-677=),
+    then filters the layers it has by =DAEMON_SCOPE_TAGS= (system, managed,
+    user; =crates/ah-config-types/src/repository_fetcher.rs:52=, =:434-457=).
+    A workspace layer is never loaded there. The "ignored and logged with its
+    scope" line can only name the environment (inferred: the host
+    resolution keeps the environment layer).
+
+  A minor point found in the same reading. The =IGNORED= note the renderer
+  prints for a repository's =[repository-fetcher]= value says "may not set
+  this routing attribute" (=crates/ah-cli/src/security_floor.rs:877-887=).
+  That wording was written for =repo.llm-policy= routing keys.
+
+* Suggested direction
+
+  The direction approved 2026-11-24 by operator (relayed by fm-mgr) is to
+  declare a scope for every configuration key, refuse daemon-wide keys from
+  workspace and repository layers, and have =--explain-security= read the
+  same declarations as the daemon. The proposal is
+  =specs/Configuration.md= § "Key scopes: daemon-wide and task-scoped keys"
+  (approval pending). Its milestone CKS-M1 fixes this defect: the
+  =[repository-fetcher]= keys become =host= keys, removed from a workspace
+  layer at load and reported as refused, and the report shows the host
+  value. Its test =explain_security_reports_the_value_the_daemon_uses= is
+  this issue's reproduction.
+
+  A narrower interim fix is possible: =--explain-security= could apply
+  =DAEMON_SCOPE_TAGS= to the =[repository-fetcher]= rows. That is a second
+  copy of the rule, the kind of divergence the direction removes, so it is
+  not recommended.
+
+* Related
+
+  - Plan: =milestones/2026-11-24-Configuration-Key-Scopes.milestones.org= (CKS-M1).
+  - =milestones/2026-11-19-Repository-State-Fetcher.milestones.org=, RSF-M1 Spec Changes, amendments 27 and 34.
+  - =specs/Repository-State-Fetcher.md= § "Configuration"; =specs/Configuration.md= § "[repository-fetcher] Section".

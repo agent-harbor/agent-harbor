@@ -5,8 +5,8 @@
 
 import type { Meta } from 'storybook-solidjs-vite';
 
-import { Icon, type IconProps } from './Icon';
-import { icon_variants } from './iconManifest';
+import { Icon, type IconProps } from '@agent-harbor/webui-shared/components/common/Icon/Icon';
+import { icon_variants } from '@agent-harbor/webui-shared/components/common/Icon/iconManifest';
 
 export default {
   title: 'Components/Icon',
@@ -50,8 +50,6 @@ export default {
     },
   },
 } satisfies Meta<typeof Icon>;
-
-// TODO: Fix colors and sizes after icons are ready
 
 export const Default = {};
 
@@ -99,8 +97,7 @@ export const AllSizes = {
 export const AsButton = {
   args: {
     as: 'button',
-    wrapperSize: 'md',
-    wrapperClass: 'bg-gray-200',
+    'aria-label': 'Add',
   },
 };
 
@@ -109,7 +106,7 @@ export const AsDiv = {
     variant: 'models',
     as: 'div',
     wrapperSize: 'md',
-    wrapperClass: 'bg-gray-100',
+    wrapperClass: 'text-secondary',
   },
 };
 

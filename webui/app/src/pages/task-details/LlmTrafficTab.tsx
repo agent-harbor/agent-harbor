@@ -62,7 +62,7 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
       {/* A span, not a disabled <button>: a disabled button receives no
           click or focus, and the click is what shows the explanation. */}
       <span
-        class="relative inline-flex cursor-not-allowed items-center gap-1 rounded px-2.5 py-1 text-xs font-medium text-muted/70"
+        class="segmented-item relative"
         role="link"
         aria-disabled="true"
         tabIndex={0}
@@ -86,7 +86,7 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
           id={tooltipId()}
           role="tooltip"
           hidden={!tooltipOpen()}
-          class="absolute left-0 top-full z-20 mt-1 w-72 whitespace-normal rounded border border-bdr bg-surface-card p-2 text-left text-xs font-normal text-primary opacity-100 shadow"
+          class="popup-surface absolute left-0 top-full z-50 mt-1 w-72 whitespace-normal px-2 py-1.5 text-left text-xs font-normal leading-[1.4] text-primary"
         >
           {state().tooltip}
         </span>

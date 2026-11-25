@@ -29,7 +29,10 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, cleanup } from '@solidjs/testing-library';
 import { Show, createMemo } from 'solid-js';
 import type { OrgRole, PromptFeedPayload } from '@agent-harbor/rest-client';
-import { buildPromptFeedView, canReviewPromptFeed } from '../../viewmodel/prompt-feed-view-vm';
+import {
+  buildPromptFeedView,
+  canReviewPromptFeed,
+} from '@agent-harbor/webui-shared/viewmodel/prompt-feed-view-vm';
 import { PromptFeedSection } from '@agent-harbor/webui-shared/components/analytics/PromptFeedSection';
 
 afterEach(cleanup);

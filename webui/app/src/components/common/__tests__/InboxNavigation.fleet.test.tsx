@@ -19,7 +19,7 @@ import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { InboxProvider } from '../../../contexts/InboxContext';
-import { InboxNavigation, StatusBarInbox } from '../InboxNavigation';
+import { StatusBarInbox } from '../InboxNavigation';
 
 const inboxResponse = vi.hoisted(() => ({ current: {} as Record<string, unknown> }));
 
@@ -45,7 +45,7 @@ function item(id: string, position: number, server?: string) {
 
 async function openList(
   response: { items: unknown[]; degraded?: unknown[] },
-  Nav: () => ReturnType<typeof InboxNavigation> = () => <InboxNavigation />,
+  Nav: () => ReturnType<typeof StatusBarInbox> = () => <StatusBarInbox />,
 ) {
   inboxResponse.current = { generatedAt: new Date().toISOString(), ...response };
   const history = createMemoryHistory();

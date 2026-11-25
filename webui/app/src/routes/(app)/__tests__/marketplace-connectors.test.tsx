@@ -40,6 +40,8 @@ import {
   PENDING_REFUND,
   PRESETS,
   REJECTED_BY_WEBUI,
+  STRIPE_FROM_AN_OLDER_SERVER,
+  STRIPE_WRITE_KEY_MISSING,
 } from '~/test/fixtures/department-connectors';
 
 /** The server's reason for refusing a decision whose WebUI cookie it did not accept (an expired session). */
@@ -190,7 +192,7 @@ describe('renders department connectors catalog and write-gated proposal approva
         within(docusign).getByTestId('credential-badge-docusign-pandadoc-legal').textContent,
       ).toBe('Needs Setup'),
     );
-    expect(docusign.textContent).toContain('docusign-oauth (oauth_subscription): missing');
+    expect(docusign.textContent).toContain('docusign-oauth (oauth_subscription, session): missing');
     expect(docusign.textContent).toContain('not sealed in the vault');
 
     // No badge: nothing declared, a locked vault, and a connector with no status (404).
@@ -248,7 +250,10 @@ describe('renders department connectors catalog and write-gated proposal approva
     expect(
       within(executor).getByTestId('wizard-step-stripe-finance-stripe-write-key-status')
         .textContent,
-    ).toContain('status not reported by the server');
+    ).toContain('ready');
+    expect(within(stripe).getByTestId('credential-health-stripe-finance').textContent).toContain(
+      'stripe-write-key (api_key, executor): sealed',
+    );
     expect(executor.textContent).toContain('refunds:write');
     // The page asks for no secret.
     expect(wizard.querySelector('input, textarea')).toBeNull();
@@ -269,7 +274,13 @@ describe('renders department connectors catalog and write-gated proposal approva
       return {
         ...CREDENTIAL_STATUSES[name]!,
         credentials: [
-          { name: 'stripe-restricted-key', kind: 'api_key', state: 'missing' as const },
+          {
+            name: 'stripe-restricted-key',
+            role: 'session' as const,
+            kind: 'api_key',
+            state: 'missing' as const,
+          },
+          STRIPE_WRITE_KEY_MISSING.credentials[1]!,
         ],
       };
     });
@@ -285,25 +296,78 @@ describe('renders department connectors catalog and write-gated proposal approva
       within(session).getByTestId('wizard-step-stripe-finance-stripe-restricted-key-status')
         .textContent,
     ).toContain('not sealed in the vault');
+    expect(
+      within(executor).getByTestId('wizard-step-stripe-finance-stripe-write-key-status')
+        .textContent,
+    ).toContain('not sealed in the vault');
 
     fireEvent.click(within(wizard).getByRole('button', { name: 'Close' }));
     expect(within(stripe).queryByTestId('configure-credentials-stripe-finance')).toBeNull();
   });
 
-  it('gives QuickBooks its executor step instead of "nothing to set up"', async () => {
+  it('badges a card Needs Setup for a missing executor credential', async () => {
+    getExtensionCredentialStatus.mockImplementation(async (name: string) =>
+      name === 'stripe-finance' ? STRIPE_WRITE_KEY_MISSING : CREDENTIAL_STATUSES[name]!,
+    );
+    await openConnectorsTab();
+    const health = screen.getByTestId('credential-health-stripe-finance');
+    await waitFor(() =>
+      expect(within(health).getByTestId('credential-badge-stripe-finance').textContent).toBe(
+        'Needs Setup',
+      ),
+    );
+    expect(health.textContent).toContain('stripe-restricted-key (api_key, session): sealed');
+    expect(health.textContent).toContain('stripe-write-key (api_key, executor): missing');
+  });
+
+  it('says a server from before `role` does not report the executor credentials', async () => {
+    getExtensionCredentialStatus.mockImplementation(async (name: string) => {
+      if (name === 'stripe-finance') return STRIPE_FROM_AN_OLDER_SERVER;
+      if (name === 'quickbooks-accounting') {
+        return { name, vault: 'readable', credentials: [] };
+      }
+      return CREDENTIAL_STATUSES[name]!;
+    });
+    await openConnectorsTab();
+    await waitFor(() =>
+      expect(screen.getByTestId('credential-badge-stripe-finance').textContent).toBe('Connected'),
+    );
+    const stripe = screen.getByTestId('credential-health-stripe-finance');
+    expect(stripe.textContent).toContain('stripe-restricted-key (api_key, session): sealed');
+    expect(
+      within(stripe).getByTestId('credential-executor-unreported-stripe-finance').textContent,
+    ).toContain('stripe-write-key');
+    const quickbooks = screen.getByTestId('connector-card-quickbooks-accounting');
+    await waitFor(() =>
+      expect(
+        within(quickbooks).getByTestId('credential-executor-only-quickbooks-accounting'),
+      ).toBeTruthy(),
+    );
+    expect(quickbooks.textContent).not.toContain('No credentials needed');
+  });
+
+  it('gives QuickBooks its executor step and Needs Setup instead of "nothing to set up"', async () => {
     await openConnectorsTab();
     const card = screen.getByTestId('connector-card-quickbooks-accounting');
     await waitFor(() =>
-      expect(
-        within(card).getByTestId('credential-executor-only-quickbooks-accounting'),
-      ).toBeTruthy(),
+      expect(within(card).getByTestId('credential-badge-quickbooks-accounting').textContent).toBe(
+        'Needs Setup',
+      ),
     );
     expect(card.textContent).not.toContain('No credentials needed');
+    expect(
+      within(card).getByTestId('credential-health-quickbooks-accounting').textContent,
+    ).toContain('qbo-write-oauth (oauth_subscription, executor): missing');
     fireEvent.click(within(card).getByRole('button', { name: 'Configure Credentials' }));
     const wizard = within(card).getByTestId('configure-credentials-quickbooks-accounting');
     expect(
       within(wizard).getByTestId('configure-credentials-summary-quickbooks-accounting').textContent,
-    ).toBe('no session credentials; 1 executor credential (status not reported).');
+    ).toBe('no session credentials; 0 of 1 executor credential ready.');
+    expect(
+      within(wizard).getByTestId('wizard-step-quickbooks-accounting-qbo-write-oauth-status')
+        .textContent,
+    ).toContain('not sealed in the vault');
+    expect(wizard.textContent).not.toContain('not reported');
     expect(
       within(wizard).getByTestId('wizard-step-quickbooks-accounting-qbo-write-oauth-command')
         .textContent,

@@ -1,0 +1,53 @@
+#+TITLE: The hosted passkey relying-party test intermittently answers 500 "database is locked"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor @ fc0ed2e9ed (home-pc, during AQ11)
+  :area: =crates/ah-rest-server/tests/approval_person_passkey.rs= (hosted SQLite server), =crates/ah-local-db/src/connection.rs= (tenant transactions on SQLite)
+  :END:
+
+* Observed
+
+  =hosted_assertion_refuses_each_failed_relying_party_check= fails in about
+  half of its runs on an unchanged tree: a request the person makes after
+  signing in (registering the passkey, confirming the request, or deciding
+  it) answers =500= with
+
+  #+begin_example
+  Database operation failed: Database error: error returned from database: (code: 5) database is locked
+  #+end_example
+
+  (once =code: 517=, =SQLITE_BUSY_SNAPSHOT=). The failure comes after about
+  3 s, well inside the pool's =busy_timeout= of 60 s, so the busy handler did
+  not wait: the failing transaction is a deferred one that read before it
+  wrote while another connection wrote (SQLite returns =SQLITE_BUSY= at once
+  when a reader's upgrade to writer could deadlock, and =SQLITE_BUSY_SNAPSHOT=
+  in WAL when its snapshot is stale).
+
+* Expected
+
+  A hosted server answers each request of a single signed-in person without a
+  database error; a write that needs the lock waits for it.
+
+* Evidence
+
+  - On =fc0ed2e9ed= (no AQ11 change), six consecutive runs of
+    =just test-rust-package-focused ah-rest-server --test approval_person_passkey -E 'test(hosted_assertion_refuses_each_failed_relying_party_check)'=:
+    3 passed, 3 failed with the error above at
+    =approval_person_passkey.rs:890=.
+  - The same test on the AQ11 branch fails at a similar rate (at the
+    decision, line 894), including with the AQ11 policy lookups switched off.
+  - The hosted test server is =DeploymentMode::MultiTenant= over a SQLite file
+    with a tenant transaction context, so each tenant transaction is signed
+    with a write of its own.
+  - Related: =issues/2026-11-09-a-workspace-delete-racing-another-sqlite-writer-answers-500-database-is-locked.org=,
+    =issues/2026-11-14-live-session-index-appends-and-svid-renewals-fail-with-database-is-locked.org=.
+
+* Next step
+
+  Find the concurrent writer during the test (a server background task, or a
+  spawned follow-up of the previous request), and open write transactions on
+  SQLite with =BEGIN IMMEDIATE= so they take the write lock (and wait for it)
+  before they read.

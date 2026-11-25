@@ -7,17 +7,9 @@
  * and delivery settings.
  */
 
-import {
-  Show,
-  For,
-  createEffect,
-  createMemo,
-  createResource,
-  createSignal,
-  createUniqueId,
-  onCleanup,
-} from 'solid-js';
+import { Show, For, createMemo, createResource, createSignal, onCleanup } from 'solid-js';
 
+import { FieldRow, INPUT_BASE, SECTION_LABEL, SELECT, TEXT_INPUT } from './FieldRow.js';
 import { SchedulingSubSection } from './SchedulingSubSection.js';
 import type { SchedulingVM } from '../../../viewmodel/scheduling-vm.js';
 import {
@@ -26,6 +18,8 @@ import {
   type AccountPickerChoice,
 } from '../../../viewmodel/account-picker-vm.js';
 import { AccountPickerDialog } from '../../common/AccountPickerDialog.js';
+import { Modal } from '../../common/Modal.js';
+import { Switch } from '../../common/Switch.js';
 import { buildOptionsForm } from '@agent-harbor/rest-client';
 import type {
   AccountPickerItems,
@@ -45,6 +39,11 @@ import type {
 export interface LaunchFleetSource {
   servers: FleetServer[];
   loadExecutors: (server: string) => Promise<FleetExecutor[]>;
+  /**
+   * Why the connected servers could not be read (POP-29's designed error
+   * state); absent when they were. The section still offers this machine.
+   */
+  error?: string;
 }
 
 /**
@@ -137,7 +136,7 @@ export interface LaunchOptionsModalProps {
    * is enabled.  Bound to the scheduled-tasks creation REST path; falls back
    * to =onApply= for the standard launch path.
    */
-  onSchedule?: (options: LaunchOptions) => void;
+  onSchedule?: (options: LaunchOptions) => void | Promise<void>;
   /**
    * Session-affecting Extras offered as per-task toggles (EX13/EX17). Absent /
    * empty degrades gracefully — the Extras section is simply not rendered. The
@@ -156,19 +155,29 @@ export interface LaunchOptionsModalProps {
    */
   accounts?: LaunchAccountSource;
   /**
-   * The **Send to** choice of the Advanced Launch Task dialog
+   * The **Send to** choice of the Advanced Launch dialog
    * (specs/WebUI-PRD.md, WHOME-AREQ4): where the home page's next message
    * goes. Absent: no Send to section (the dashboard's draft cards).
    */
   sendTo?: LaunchSendToSource;
-  /** The dialog's title; "Advanced Launch Options" when absent. */
-  title?: string;
+}
+
+/**
+ * The Scheduling section of a launch (POP-29; specs/WebUI-PRD.md § Scheduling
+ * sub-section): its ViewModel and what **Schedule** does. A rejected promise
+ * keeps the dialog open with the reason under the section.
+ */
+export interface LaunchSchedulingSource {
+  vm: SchedulingVM;
+  onSchedule: (options: LaunchOptions) => void | Promise<void>;
 }
 
 /** One destination the Send to section offers. */
 export interface LaunchSendToChoice {
   value: string;
   label: string;
+  /** The segment's text when the label is long ("Auto"); the label is its tooltip. */
+  short?: string;
 }
 
 export interface LaunchSendToSource {
@@ -179,6 +188,48 @@ export interface LaunchSendToSource {
   models?: string[];
   /** The model selected when the dialog opens; empty for the default. */
   initialModel?: string;
+  /**
+   * What a **Coding task** needs (WHOME-AREQ4: "the agents, repository and
+   * branch of a coding task"). Absent: the dialog says a coding task cannot be
+   * launched from here.
+   */
+  codingTask?: LaunchCodingTaskSource;
+  /** The coding task chosen earlier, when the dialog is opened again. */
+  initialCodingTask?: LaunchCodingTaskChoice;
+}
+
+/** The Send to value that is a coding task: Account, Fleet and Scheduling apply to it. */
+export const CODING_TASK_SEND_TO = 'coding-task';
+
+/** A repository a coding task may run in; `id` `none` is a task with no repository. */
+export interface LaunchRepositoryChoice {
+  id: string;
+  name: string;
+  /** The Git URL the task request carries; absent for `none`. */
+  url?: string;
+  /** Offered as the branch when the operator types none. */
+  defaultBranch?: string;
+}
+
+/** The repository id of a task that runs in no repository. */
+export const NO_REPOSITORY_ID = 'none';
+
+export interface LaunchCodingTaskSource {
+  /** The agent types offered, the catalog's order (the first is the default). */
+  agents: string[];
+  /** The repositories offered; "No repository" is always offered first. */
+  repositories: LaunchRepositoryChoice[];
+  /** The account picker's items for `agent` in `repoUrl` (WPAR-AREQ4); absent: no Account row. */
+  loadAccounts?: (agent: string, repoUrl?: string) => Promise<AccountPickerItems>;
+}
+
+/** The coding task the dialog chose. */
+export interface LaunchCodingTaskChoice {
+  agent: string;
+  /** A {@link LaunchRepositoryChoice} id. */
+  repository: string;
+  /** Empty: the repository's default branch. */
+  branch: string;
 }
 
 export interface LaunchOptions {
@@ -215,6 +266,8 @@ export interface LaunchOptions {
   sendTo?: string;
   /** The model chosen for the message; empty for the default. */
   sendToModel?: string;
+  /** The coding task's agent, repository and branch, when Send to is a coding task. */
+  codingTask?: LaunchCodingTaskChoice;
 }
 
 const DEFAULT_OPTIONS: LaunchOptions = {
@@ -301,6 +354,25 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   const [sendTo, setSendTo] = createSignal(props.sendTo?.initial ?? '');
   const [sendToModel, setSendToModel] = createSignal(props.sendTo?.initialModel ?? '');
 
+  // WHOME-AREQ4: the coding task's agent, repository and branch.
+  const codingSource = () => props.sendTo?.codingTask;
+  const [codingAgent, setCodingAgent] = createSignal(
+    props.sendTo?.initialCodingTask?.agent ?? props.sendTo?.codingTask?.agents[0] ?? '',
+  );
+  const [codingRepository, setCodingRepository] = createSignal(
+    props.sendTo?.initialCodingTask?.repository ?? NO_REPOSITORY_ID,
+  );
+  const [codingBranch, setCodingBranch] = createSignal(
+    props.sendTo?.initialCodingTask?.branch ?? '',
+  );
+  const codingRepositories = (): LaunchRepositoryChoice[] => [
+    { id: NO_REPOSITORY_ID, name: 'No repository' },
+    ...(codingSource()?.repositories ?? []).filter(repo => repo.id !== NO_REPOSITORY_ID),
+  ];
+  const chosenRepository = () => codingRepositories().find(repo => repo.id === codingRepository());
+  /** Account, Fleet and Scheduling apply to a task: the dashboard's draft, or Send to a coding task. */
+  const appliesToTask = () => !props.sendTo || sendTo() === CODING_TASK_SEND_TO;
+
   const updateOption = <K extends keyof LaunchOptions>(key: K, value: LaunchOptions[K]) => {
     setOptions(prev => ({ ...prev, [key]: value }));
   };
@@ -352,7 +424,19 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
 
   // WPAR-AREQ4: one Account row per agent of the draft. A choice is kept while
   // the agent at its position is unchanged; otherwise the row is on its default.
-  const accountAgents = () => props.accounts?.agents ?? [];
+  const accountAgents = (): string[] => {
+    if (props.accounts) return props.accounts.agents;
+    // On the home page the coding task's one agent has the one Account row.
+    if (props.sendTo && sendTo() === CODING_TASK_SEND_TO && codingSource()?.loadAccounts) {
+      return codingAgent() ? [codingAgent()] : [];
+    }
+    return [];
+  };
+  const loadAccountItems = (agent: string): Promise<AccountPickerItems> | undefined => {
+    if (props.accounts) return props.accounts.load(agent);
+    const load = codingSource()?.loadAccounts;
+    return load?.(agent, chosenRepository()?.url);
+  };
   const [storedAccountChoices, setStoredAccountChoices] = createSignal<LaunchAccountChoice[]>([]);
   const accountChoices = createMemo((): LaunchAccountChoice[] =>
     accountAgents().map((agent, index) => {
@@ -377,9 +461,8 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   };
 
   const openAccountPicker = (row: number) => {
-    const source = props.accounts;
     const entry = accountChoices()[row];
-    if (!source || !entry) return;
+    if (!entry) return;
     const generation = ++accountPickerGeneration;
     const vm = new AccountPickerVM({
       agent: entry.agent,
@@ -395,7 +478,9 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
       onClose: () => closeAccountPicker(row),
     });
     setAccountPicker({ row, vm });
-    source.load(entry.agent).then(
+    const pending = loadAccountItems(entry.agent);
+    if (!pending) return;
+    pending.then(
       items => {
         if (generation === accountPickerGeneration) vm.setItems(items);
       },
@@ -412,29 +497,16 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     props.schedulingVM?.enabled ?? false,
   );
   if (props.schedulingVM) {
+    // The VM outlives the dialog (the draft card keeps it), so the dialog
+    // unsubscribes when it is disposed.
     const unsubscribe = props.schedulingVM.subscribe(state => setSchedulingEnabled(state.enabled));
-    // SolidJS components keep their effect graph alive until the parent
-    // disposes them; the modal mounts/unmounts via <Show>, so the unsubscribe
-    // happens implicitly when the closure drops.  Stash on a stable handle for
-    // future cleanup wiring.
-    void unsubscribe;
+    onCleanup(unsubscribe);
   }
 
-  // A modal dialog: Escape closes it without applying. Listened for on the
-  // document (focus may be on the page behind), in the bubble phase so a
-  // picker opened inside it handles its own Escape first, and consumed so a
-  // page-level handler does not act on the same press.
-  const titleId = createUniqueId();
-  createEffect(() => {
-    if (!props.isOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
-      e.preventDefault();
-      props.onClose();
-    };
-    document.addEventListener('keydown', onKey);
-    onCleanup(() => document.removeEventListener('keydown', onKey));
-  });
+  const scheduling = () => schedulingEnabled() && appliesToTask();
+
+  const [scheduleError, setScheduleError] = createSignal<string>();
+  const [scheduleBusy, setScheduleBusy] = createSignal(false);
 
   const handleApply = () => {
     // Fold the per-task Extras toggle state into the structured `extras` request
@@ -445,9 +517,36 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
       fleetRequires: options().fleetServer ? parseRequiredFeatures(requiresText()) : [],
       accountChoices: accountChoices(),
       ...(props.sendTo ? { sendTo: sendTo(), sendToModel: sendToModel() } : {}),
+      ...(props.sendTo && sendTo() === CODING_TASK_SEND_TO && codingSource()
+        ? {
+            codingTask: {
+              agent: codingAgent(),
+              repository: codingRepository(),
+              branch: codingBranch().trim(),
+            },
+          }
+        : {}),
     };
-    if (schedulingEnabled() && props.onSchedule) {
-      props.onSchedule(current);
+    if (scheduling() && props.onSchedule) {
+      if (scheduleBusy()) return;
+      setScheduleError(undefined);
+      const pending = props.onSchedule(current);
+      if (pending instanceof Promise) {
+        // The dialog stays open until the server keeps the scheduled task, and
+        // says why when it does not.
+        setScheduleBusy(true);
+        pending.then(
+          () => {
+            setScheduleBusy(false);
+            props.onClose();
+          },
+          (error: unknown) => {
+            setScheduleBusy(false);
+            setScheduleError(error instanceof Error ? error.message : String(error));
+          },
+        );
+        return;
+      }
     } else {
       props.onApply(current);
     }
@@ -456,380 +555,447 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
 
   return (
     <Show when={props.isOpen}>
-      <div
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
-        onClick={() => props.onClose()}
-      >
-        <div
-          class="popup-surface w-full max-w-2xl rounded-xl"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby={titleId}
-          onClick={e => e.stopPropagation()}
-        >
-          {/* Header */}
-          <div class="flex items-center justify-between border-b border-bdr px-6 py-4">
-            <h2 id={titleId} class="text-lg font-bold text-heading">
-              {props.title ?? 'Advanced Launch Options'}
-            </h2>
-            <button
-              onClick={() => props.onClose()}
-              class="text-secondary hover:text-heading transition-colors"
-              aria-label="Close"
-            >
-              ✕
+      <Modal
+        title="Advanced Launch Options"
+        onClose={() => props.onClose()}
+        size="md"
+        bodyClass="grid grid-cols-1 gap-6 p-5 md:grid-cols-[minmax(0,1fr)_13rem]"
+        footerStart={
+          <>
+            <kbd class="kbd">Enter</kbd> Apply
+            <span class="mx-2">•</span>
+            <kbd class="kbd">Esc</kbd> Cancel
+            <span class="mx-2">•</span>
+            <kbd class="kbd">Space</kbd> Edit Value
+          </>
+        }
+        footer={
+          <>
+            <button type="button" class="btn btn-secondary" onClick={() => props.onClose()}>
+              Cancel
             </button>
-          </div>
-
-          {/* Body - 2 column layout */}
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-6 p-6">
-            {/* Left column - Options */}
-            <div class="space-y-6">
-              <Show when={props.sendTo}>
-                {source => (
-                  <OptionSection title="Send to">
-                    <div class="space-y-3" data-testid="launch-send-to-section">
-                      <SelectOption
-                        label="Destination"
-                        value={sendTo()}
-                        options={source().choices.map(c => c.value)}
-                        labels={source().choices.map(c => c.label)}
-                        onChange={setSendTo}
-                        testId="launch-send-to"
-                      />
-                      <Show when={(source().models ?? []).length > 0}>
-                        <SelectOption
-                          label="Model"
-                          value={sendToModel()}
-                          options={['', ...(source().models ?? [])]}
-                          labels={['Default', ...(source().models ?? [])]}
-                          onChange={setSendToModel}
-                          testId="launch-send-to-model"
-                        />
-                      </Show>
-                    </div>
-                  </OptionSection>
-                )}
-              </Show>
-              <OptionSection title="Sandbox & Environment">
-                <SelectOption
-                  label="Sandbox Profile"
-                  value={options().sandboxProfile}
-                  options={['docker', 'copy-on-write', 'none']}
-                  labels={['Docker', 'Copy-on-Write', 'None']}
-                  onChange={v => updateOption('sandboxProfile', v)}
-                />
-                <SelectOption
-                  label="Working Copy Mode"
-                  value={options().workingCopyMode}
-                  options={['copy', 'in-place']}
-                  labels={['Isolated Copy', 'In-Place']}
-                  onChange={v => updateOption('workingCopyMode', v)}
-                />
-                <ToggleOption
-                  label="FS Snapshots"
-                  checked={options().fsSnapshots}
-                  onChange={v => updateOption('fsSnapshots', v)}
-                />
-              </OptionSection>
-
-              <OptionSection title="Agent Configuration">
-                <ToggleOption
-                  label="Interactive Mode"
-                  checked={options().interactiveMode}
-                  onChange={v => updateOption('interactiveMode', v)}
-                />
-              </OptionSection>
-
-              <OptionSection title="Desktop">
-                <ToggleOption
-                  label="Enable Desktop"
-                  checked={options().withDesktop}
-                  onChange={v => updateOption('withDesktop', v)}
-                />
-                <Show when={options().withDesktop}>
-                  <div class="flex items-center justify-between">
-                    <span class="text-sm text-primary">Session Name (blank for auto)</span>
-                    <input
-                      type="text"
-                      value={options().withDesktopName}
-                      onInput={e => updateOption('withDesktopName', e.currentTarget.value)}
-                      placeholder="auto"
-                      class="w-36 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-                    />
-                  </div>
-                  <ToggleOption
-                    label="Allow Shared Session"
-                    checked={options().allowDesktopSharing}
-                    onChange={v => updateOption('allowDesktopSharing', v)}
-                  />
-                </Show>
-              </OptionSection>
-
-              <Show when={accountAgents().length > 0}>
-                {/* WPAR-AREQ4 / ACCP-AREQ2: one Account row per agent of the draft. */}
-                <OptionSection title="Account">
-                  <div class="space-y-3" data-testid="launch-account-section">
-                    <For each={accountChoices()}>
-                      {(entry, index) => (
-                        <div class="flex items-center justify-between gap-3">
-                          <span class="text-sm text-primary">{accountLabels()[index()]}</span>
-                          <button
-                            type="button"
-                            ref={element => {
-                              accountRowButtons[index()] = element;
-                            }}
-                            data-testid={`launch-account-row-${index()}`}
-                            aria-haspopup="dialog"
-                            aria-label={`${accountLabels()[index()]}: ${accountChoiceLabel(entry.choice)}`}
-                            onClick={() => openAccountPicker(index())}
-                            class="w-44 truncate rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-left text-sm text-primary hover:border-brand/50 focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-                          >
-                            {accountChoiceLabel(entry.choice)}
-                          </button>
-                        </div>
+            <button
+              type="button"
+              class="btn btn-primary"
+              data-testid="launch-options-apply"
+              disabled={scheduleBusy()}
+              aria-busy={scheduleBusy() ? 'true' : undefined}
+              onClick={() => handleApply()}
+            >
+              {scheduling() ? 'Schedule' : 'Apply'}
+            </button>
+          </>
+        }
+        after={<Show when={accountPicker()}>{open => <AccountPickerDialog vm={open().vm} />}</Show>}
+      >
+        {/* Left column - Options */}
+        <div class="space-y-6">
+          <Show when={props.sendTo}>
+            {source => (
+              <OptionSection title="Send to">
+                <div class="space-y-3" data-testid="launch-send-to-section">
+                  {/* The destinations side by side, the shared segmented
+                      control (POP-29), the section's full width. */}
+                  <div
+                    class="segmented flex w-full"
+                    role="radiogroup"
+                    aria-label="Send to"
+                    data-testid="launch-send-to"
+                  >
+                    <For each={source().choices}>
+                      {choice => (
+                        <button
+                          type="button"
+                          role="radio"
+                          class="segmented-item"
+                          aria-checked={sendTo() === choice.value}
+                          title={choice.label}
+                          data-testid={`launch-send-to-${choice.value}`}
+                          onClick={() => setSendTo(choice.value)}
+                        >
+                          {choice.short ?? choice.label}
+                        </button>
                       )}
                     </For>
                   </div>
-                </OptionSection>
-              </Show>
-
-              <Show when={fleetServers().length > 0}>
-                {/* Self-Hosted-Fleet M14: launch on a connected server. */}
-                <OptionSection title="Fleet">
-                  <div class="space-y-3" data-testid="launch-fleet-section">
-                    <div class="flex items-center justify-between">
-                      <span class="text-sm text-primary">Run on</span>
-                      <select
-                        data-testid="launch-fleet-server"
-                        aria-label="Run on"
-                        value={options().fleetServer}
-                        onChange={e => chooseFleetServer(e.currentTarget.value)}
-                        class="w-44 appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-                      >
-                        <option value="">This machine</option>
-                        <For each={fleetServers()}>
-                          {server => (
-                            <option value={server.name}>
-                              {server.state === 'online'
-                                ? server.name
-                                : `${server.name} (${server.state})`}
-                            </option>
-                          )}
-                        </For>
-                      </select>
-                    </div>
-                    <Show when={options().fleetServer}>
-                      <div class="flex items-center justify-between">
-                        <span class="text-sm text-primary">Executor</span>
-                        <select
-                          data-testid="launch-fleet-executor"
-                          aria-label="Executor"
-                          value={options().fleetExecutor}
-                          onChange={e => updateOption('fleetExecutor', e.currentTarget.value)}
-                          class="w-44 appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                  <Show when={(source().models ?? []).length > 0}>
+                    <SelectOption
+                      label="Model"
+                      value={sendToModel()}
+                      options={['', ...(source().models ?? [])]}
+                      labels={['Default', ...(source().models ?? [])]}
+                      onChange={setSendToModel}
+                      testId="launch-send-to-model"
+                    />
+                  </Show>
+                  <Show when={sendTo() === CODING_TASK_SEND_TO}>
+                    <Show
+                      when={source().codingTask}
+                      fallback={
+                        <p
+                          class="text-xs text-secondary"
+                          data-testid="launch-coding-task-unavailable"
                         >
-                          <option value="">Server's choice</option>
-                          <For each={fleetExecutors() ?? []}>
-                            {executor => (
-                              <option value={executor.id}>
-                                {(executor.capabilities?.os ?? executor.os)
-                                  ? `${executor.id} (${executor.capabilities?.os ?? executor.os})`
-                                  : executor.id}
-                              </option>
-                            )}
-                          </For>
-                        </select>
-                      </div>
-                      <div class="flex items-center justify-between">
-                        <span class="text-sm text-primary">Required features</span>
-                        <input
-                          type="text"
-                          data-testid="launch-fleet-requires"
-                          aria-label="Required features"
-                          value={requiresText()}
-                          onInput={e => setRequiresText(e.currentTarget.value)}
-                          placeholder="os.linux, gpu.cuda"
-                          class="w-44 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-                        />
-                      </div>
-                    </Show>
-                  </div>
-                </OptionSection>
-              </Show>
-
-              <OptionSection title="Task Management">
-                <SelectOption
-                  label="Delivery Method"
-                  value={options().deliveryMethod}
-                  options={['pr', 'branch', 'patch']}
-                  labels={['Pull Request', 'Branch', 'Patch']}
-                  onChange={v => updateOption('deliveryMethod', v)}
-                />
-              </OptionSection>
-
-              <Show when={offeredExtras().length > 0}>
-                {/* EX13/EX17: per-task session-affecting Extras toggles. */}
-                <OptionSection title="Extras (this task)">
-                  <div class="space-y-3" data-testid="launch-extras-section">
-                    <For each={offeredExtras()}>
-                      {extra => (
-                        <div class="space-y-2">
-                          <div class="flex items-center justify-between">
-                            <span class="text-sm text-primary">{extra.title ?? extra.name}</span>
-                            <div
-                              data-testid={`extra-toggle-${extra.name}`}
-                              role="switch"
-                              aria-checked={extraEnabled(extra)}
-                              aria-label={extra.title ?? extra.name}
-                              class={`flex h-5 w-9 cursor-pointer items-center rounded-full px-0.5 transition-colors ${extraEnabled(extra) ? 'bg-brand/60' : 'bg-surface-hover'}`}
-                              onClick={() => setExtraEnabled(extra, !extraEnabled(extra))}
-                            >
-                              <div
-                                class={`h-4 w-4 rounded-full transition-transform ${extraEnabled(extra) ? 'translate-x-4 bg-brand' : 'translate-x-0 bg-secondary'}`}
-                              />
-                            </div>
-                          </div>
-                          {/* EX13 schema-driven per-task option overrides, shown
-                              only while the Extra is enabled for this task. */}
+                          A coding task cannot be launched from this page: no agent catalog was
+                          read. Use the dashboard's task card.
+                        </p>
+                      }
+                    >
+                      {coding => (
+                        <div class="space-y-3" data-testid="launch-coding-task">
                           <Show
-                            when={extraEnabled(extra) && (extra.optionsSchema?.length ?? 0) > 0}
+                            when={coding().agents.length > 0}
+                            fallback={
+                              <p
+                                class="text-xs text-secondary"
+                                data-testid="launch-coding-task-no-agents"
+                              >
+                                No agent is configured on this server, so a coding task cannot
+                                start.
+                              </p>
+                            }
                           >
-                            <div class="space-y-2 border-l border-bdr pl-3">
-                              <For each={buildOptionsForm(extra.optionsSchema ?? [])}>
-                                {field => (
-                                  <div class="flex items-center justify-between gap-2">
-                                    <span class="text-xs text-secondary">{field.label}</span>
-                                    <Show
-                                      when={field.control === 'select'}
-                                      fallback={
-                                        <input
-                                          type={field.control === 'number' ? 'number' : 'text'}
-                                          data-testid={`extra-option-${extra.name}-${field.key}`}
-                                          value={extraOptionValue(extra, field.key)}
-                                          placeholder={
-                                            extra.storedOptions?.[field.key] ?? field.default ?? ''
-                                          }
-                                          onInput={e =>
-                                            setExtraOption(extra, field.key, e.currentTarget.value)
-                                          }
-                                          class="w-36 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-                                        />
-                                      }
-                                    >
-                                      <select
-                                        data-testid={`extra-option-${extra.name}-${field.key}`}
-                                        value={
-                                          extraOptionValue(extra, field.key) ||
-                                          extra.storedOptions?.[field.key] ||
-                                          field.default ||
-                                          ''
-                                        }
-                                        onChange={e =>
-                                          setExtraOption(extra, field.key, e.currentTarget.value)
-                                        }
-                                        class="w-36 appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-                                      >
-                                        <For each={field.choices ?? []}>
-                                          {choice => <option value={choice}>{choice}</option>}
-                                        </For>
-                                      </select>
-                                    </Show>
-                                  </div>
-                                )}
-                              </For>
-                            </div>
+                            <SelectOption
+                              label="Agent"
+                              value={codingAgent()}
+                              options={coding().agents}
+                              labels={coding().agents}
+                              onChange={setCodingAgent}
+                              testId="launch-coding-agent"
+                            />
+                          </Show>
+                          <SelectOption
+                            label="Repository"
+                            value={codingRepository()}
+                            options={codingRepositories().map(repo => repo.id)}
+                            labels={codingRepositories().map(repo => repo.name)}
+                            onChange={setCodingRepository}
+                            testId="launch-coding-repository"
+                          />
+                          <Show when={codingRepository() !== NO_REPOSITORY_ID}>
+                            <FieldRow label="Branch">
+                              <input
+                                type="text"
+                                aria-label="Branch"
+                                data-testid="launch-coding-branch"
+                                value={codingBranch()}
+                                onInput={e => setCodingBranch(e.currentTarget.value)}
+                                placeholder={chosenRepository()?.defaultBranch ?? 'main'}
+                                class={TEXT_INPUT}
+                              />
+                            </FieldRow>
                           </Show>
                         </div>
                       )}
+                    </Show>
+                  </Show>
+                </div>
+              </OptionSection>
+            )}
+          </Show>
+          <OptionSection title="Sandbox & Environment">
+            <SelectOption
+              label="Sandbox Profile"
+              value={options().sandboxProfile}
+              options={['docker', 'copy-on-write', 'none']}
+              labels={['Docker', 'Copy-on-Write', 'None']}
+              onChange={v => updateOption('sandboxProfile', v)}
+            />
+            <SelectOption
+              label="Working Copy Mode"
+              value={options().workingCopyMode}
+              options={['copy', 'in-place']}
+              labels={['Isolated Copy', 'In-Place']}
+              onChange={v => updateOption('workingCopyMode', v)}
+            />
+            <ToggleOption
+              label="FS Snapshots"
+              checked={options().fsSnapshots}
+              onChange={v => updateOption('fsSnapshots', v)}
+            />
+          </OptionSection>
+
+          <OptionSection title="Agent Configuration">
+            <ToggleOption
+              label="Interactive Mode"
+              checked={options().interactiveMode}
+              onChange={v => updateOption('interactiveMode', v)}
+            />
+          </OptionSection>
+
+          <OptionSection title="Desktop">
+            <ToggleOption
+              label="Enable Desktop"
+              checked={options().withDesktop}
+              onChange={v => updateOption('withDesktop', v)}
+            />
+            <Show when={options().withDesktop}>
+              <FieldRow label="Session name">
+                <input
+                  type="text"
+                  aria-label="Session name"
+                  value={options().withDesktopName}
+                  onInput={e => updateOption('withDesktopName', e.currentTarget.value)}
+                  placeholder="auto (leave blank)"
+                  class={TEXT_INPUT}
+                />
+              </FieldRow>
+              <ToggleOption
+                label="Allow Shared Session"
+                checked={options().allowDesktopSharing}
+                onChange={v => updateOption('allowDesktopSharing', v)}
+              />
+            </Show>
+          </OptionSection>
+
+          <Show when={appliesToTask() && accountAgents().length > 0}>
+            {/* WPAR-AREQ4 / ACCP-AREQ2: one Account row per agent of the draft. */}
+            <OptionSection title="Account">
+              <div class="space-y-3" data-testid="launch-account-section">
+                <For each={accountChoices()}>
+                  {(entry, index) => (
+                    <FieldRow label={accountLabels()[index()] ?? ''}>
+                      <button
+                        type="button"
+                        ref={element => {
+                          accountRowButtons[index()] = element;
+                        }}
+                        data-testid={`launch-account-row-${index()}`}
+                        aria-haspopup="dialog"
+                        aria-label={`${accountLabels()[index()]}: ${accountChoiceLabel(entry.choice)}`}
+                        onClick={() => openAccountPicker(index())}
+                        class={`${TEXT_INPUT} truncate text-left hover:border-brand/50`}
+                      >
+                        {accountChoiceLabel(entry.choice)}
+                      </button>
+                    </FieldRow>
+                  )}
+                </For>
+              </div>
+            </OptionSection>
+          </Show>
+
+          <Show when={appliesToTask() && props.fleet}>
+            {/* Self-Hosted-Fleet M14: launch on a connected server. With none
+                connected (or the list unreadable) the section still says where
+                the task runs (POP-29's designed states). */}
+            <OptionSection title="Fleet">
+              <div class="space-y-3" data-testid="launch-fleet-section">
+                <FieldRow label="Run on">
+                  <select
+                    data-testid="launch-fleet-server"
+                    aria-label="Run on"
+                    value={options().fleetServer}
+                    onChange={e => chooseFleetServer(e.currentTarget.value)}
+                    disabled={fleetServers().length === 0}
+                    class={SELECT}
+                  >
+                    <option value="">This machine</option>
+                    <For each={fleetServers()}>
+                      {server => (
+                        <option value={server.name}>
+                          {server.state === 'online'
+                            ? server.name
+                            : `${server.name} (${server.state})`}
+                        </option>
+                      )}
                     </For>
-                  </div>
-                </OptionSection>
-              </Show>
+                  </select>
+                </FieldRow>
+                <Show when={props.fleet?.error}>
+                  {error => (
+                    <p
+                      class="text-xs text-status-error-text"
+                      role="alert"
+                      data-testid="launch-fleet-error"
+                    >
+                      The connected servers could not be read: {error()}. The task runs on this
+                      machine.
+                    </p>
+                  )}
+                </Show>
+                <Show when={!props.fleet?.error && fleetServers().length === 0}>
+                  <p class="text-xs text-secondary" data-testid="launch-fleet-none">
+                    No server is connected to this machine, so the task runs here.
+                  </p>
+                </Show>
+                <Show when={options().fleetServer}>
+                  <FieldRow label="Executor">
+                    <select
+                      data-testid="launch-fleet-executor"
+                      aria-label="Executor"
+                      value={options().fleetExecutor}
+                      onChange={e => updateOption('fleetExecutor', e.currentTarget.value)}
+                      class={SELECT}
+                    >
+                      <option value="">Server's choice</option>
+                      <For each={fleetExecutors() ?? []}>
+                        {executor => (
+                          <option value={executor.id}>
+                            {(executor.capabilities?.os ?? executor.os)
+                              ? `${executor.id} (${executor.capabilities?.os ?? executor.os})`
+                              : executor.id}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                  </FieldRow>
+                  <FieldRow label="Required features">
+                    <input
+                      type="text"
+                      data-testid="launch-fleet-requires"
+                      aria-label="Required features"
+                      value={requiresText()}
+                      onInput={e => setRequiresText(e.currentTarget.value)}
+                      placeholder="os.linux, gpu.cuda"
+                      class={TEXT_INPUT}
+                    />
+                  </FieldRow>
+                </Show>
+              </div>
+            </OptionSection>
+          </Show>
 
-              <Show when={props.schedulingVM}>
-                {/* Phase S.8: cron + debounced /validate-schedule preview. */}
-                <SchedulingSubSection vm={props.schedulingVM!} />
-              </Show>
-            </div>
+          <OptionSection title="Task Management">
+            <SelectOption
+              label="Delivery Method"
+              value={options().deliveryMethod}
+              options={['pr', 'branch', 'patch']}
+              labels={['Pull Request', 'Branch', 'Patch']}
+              onChange={v => updateOption('deliveryMethod', v)}
+            />
+          </OptionSection>
 
-            {/* Right column - Launch shortcuts */}
-            <div class="space-y-4">
-              <h3 class="text-sm font-bold text-secondary uppercase tracking-wide">
-                Launch Shortcuts
-              </h3>
-              <div class="space-y-2">
-                <For
-                  each={[
-                    { key: 't', label: 'Launch in new tab' },
-                    { key: 's', label: 'Launch in split' },
-                    { key: 'h', label: 'Horizontal split' },
-                    { key: 'v', label: 'Vertical split' },
-                  ]}
+          <Show when={appliesToTask() && props.schedulingVM}>
+            {/* Phase S.8: cron + debounced /validate-schedule preview; POP-29
+                puts it after Task Management. */}
+            <SchedulingSubSection vm={props.schedulingVM!} />
+            <Show when={scheduleError()}>
+              {error => (
+                <p
+                  class="mt-2 text-xs text-status-error-text"
+                  role="alert"
+                  data-testid="launch-schedule-error"
                 >
-                  {shortcut => (
-                    <div class="flex items-center justify-between rounded-lg border border-bdr bg-surface-hover/50 px-3 py-2">
-                      <span class="text-sm text-primary">{shortcut.label}</span>
-                      <kbd class="rounded border border-bdr bg-surface-hover px-2 py-0.5 font-mono text-xs text-secondary">
-                        {shortcut.key}
-                      </kbd>
+                  Not scheduled: {error()}
+                </p>
+              )}
+            </Show>
+          </Show>
+
+          <Show when={offeredExtras().length > 0}>
+            {/* EX13/EX17: per-task session-affecting Extras toggles. */}
+            <OptionSection title="Extras (this task)">
+              <div class="space-y-3" data-testid="launch-extras-section">
+                <For each={offeredExtras()}>
+                  {extra => (
+                    <div class="space-y-2">
+                      <FieldRow label={extra.title ?? extra.name}>
+                        <Switch
+                          testId={`extra-toggle-${extra.name}`}
+                          checked={extraEnabled(extra)}
+                          label={extra.title ?? extra.name}
+                          onChange={on => setExtraEnabled(extra, on)}
+                        />
+                      </FieldRow>
+                      {/* EX13 schema-driven per-task option overrides, shown
+                              only while the Extra is enabled for this task. */}
+                      <Show when={extraEnabled(extra) && (extra.optionsSchema?.length ?? 0) > 0}>
+                        <div class="space-y-2 border-l border-bdr pl-3">
+                          <For each={buildOptionsForm(extra.optionsSchema ?? [])}>
+                            {field => (
+                              <div class="flex items-center justify-between gap-2">
+                                <span class="text-xs text-secondary">{field.label}</span>
+                                <Show
+                                  when={field.control === 'select'}
+                                  fallback={
+                                    <input
+                                      type={field.control === 'number' ? 'number' : 'text'}
+                                      data-testid={`extra-option-${extra.name}-${field.key}`}
+                                      value={extraOptionValue(extra, field.key)}
+                                      placeholder={
+                                        extra.storedOptions?.[field.key] ?? field.default ?? ''
+                                      }
+                                      onInput={e =>
+                                        setExtraOption(extra, field.key, e.currentTarget.value)
+                                      }
+                                      class={`w-36 ${INPUT_BASE}`}
+                                    />
+                                  }
+                                >
+                                  <select
+                                    data-testid={`extra-option-${extra.name}-${field.key}`}
+                                    value={
+                                      extraOptionValue(extra, field.key) ||
+                                      extra.storedOptions?.[field.key] ||
+                                      field.default ||
+                                      ''
+                                    }
+                                    onChange={e =>
+                                      setExtraOption(extra, field.key, e.currentTarget.value)
+                                    }
+                                    class="w-36 py-1.5 pl-3 text-sm"
+                                  >
+                                    <For each={field.choices ?? []}>
+                                      {choice => <option value={choice}>{choice}</option>}
+                                    </For>
+                                  </select>
+                                </Show>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
                     </div>
                   )}
                 </For>
               </div>
-              <div class="mt-4 border-t border-bdr pt-4">
-                <h4 class="text-xs font-bold text-muted uppercase mb-2">Focus variants</h4>
-                <div class="space-y-2">
-                  <For
-                    each={[
-                      { key: 'T', label: 'New tab + focus' },
-                      { key: 'S', label: 'Split + focus' },
-                      { key: 'H', label: 'Horizontal + focus' },
-                      { key: 'V', label: 'Vertical + focus' },
-                    ]}
-                  >
-                    {shortcut => (
-                      <div class="flex items-center justify-between rounded-lg border border-bdr bg-surface-hover/50 px-3 py-2">
-                        <span class="text-sm text-primary">{shortcut.label}</span>
-                        <kbd class="rounded border border-bdr bg-surface-hover px-2 py-0.5 font-mono text-xs text-secondary">
-                          {shortcut.key}
-                        </kbd>
-                      </div>
-                    )}
-                  </For>
-                </div>
-              </div>
-            </div>
-          </div>
+            </OptionSection>
+          </Show>
+        </div>
 
-          {/* Footer */}
-          <div class="flex items-center justify-between border-t border-bdr px-6 py-4">
-            <div class="text-xs text-muted">
-              <kbd class="text-secondary font-bold">Enter</kbd> Apply
-              <span class="mx-2">•</span>
-              <kbd class="text-secondary font-bold">Esc</kbd> Cancel
-              <span class="mx-2">•</span>
-              <kbd class="text-secondary font-bold">Space</kbd> Edit Value
-            </div>
-            <div class="flex gap-2">
-              <button
-                onClick={() => props.onClose()}
-                class="rounded-lg border border-bdr bg-surface-hover px-4 py-2 text-sm text-primary hover:bg-surface-overlay transition-colors"
+        {/* Right column - Launch shortcuts */}
+        <div class="space-y-4">
+          <h3 class={SECTION_LABEL}>Launch Shortcuts</h3>
+          <div class="space-y-1">
+            <For
+              each={[
+                { key: 't', label: 'Launch in new tab' },
+                { key: 's', label: 'Launch in split' },
+                { key: 'h', label: 'Horizontal split' },
+                { key: 'v', label: 'Vertical split' },
+              ]}
+            >
+              {shortcut => (
+                <div class="flex items-center justify-between py-1">
+                  <span class="text-sm text-primary">{shortcut.label}</span>
+                  <kbd class="kbd">{shortcut.key}</kbd>
+                </div>
+              )}
+            </For>
+          </div>
+          <div class="mt-4 border-t border-bdr pt-4">
+            <h4 class={`${SECTION_LABEL} mb-2`}>Focus variants</h4>
+            <div class="space-y-1">
+              <For
+                each={[
+                  { key: 'T', label: 'New tab + focus' },
+                  { key: 'S', label: 'Split + focus' },
+                  { key: 'H', label: 'Horizontal + focus' },
+                  { key: 'V', label: 'Vertical + focus' },
+                ]}
               >
-                Cancel
-              </button>
-              <button
-                data-testid="launch-options-apply"
-                onClick={() => handleApply()}
-                class="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-black shadow-[0_0_15px_rgba(0,255,247,0.3)] hover:bg-brand-hover hover:shadow-[0_0_20px_rgba(0,255,247,0.4)] transition-all"
-              >
-                {schedulingEnabled() ? 'Schedule' : 'Apply'}
-              </button>
+                {shortcut => (
+                  <div class="flex items-center justify-between py-1">
+                    <span class="text-sm text-primary">{shortcut.label}</span>
+                    <kbd class="kbd">{shortcut.key}</kbd>
+                  </div>
+                )}
+              </For>
             </div>
           </div>
         </div>
-        <Show when={accountPicker()}>{open => <AccountPickerDialog vm={open().vm} />}</Show>
-      </div>
+      </Modal>
     </Show>
   );
 }
@@ -837,7 +1003,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
 function OptionSection(props: { title: string; children: any }) {
   return (
     <div>
-      <h3 class="mb-3 text-sm font-bold text-secondary uppercase tracking-wide">{props.title}</h3>
+      <h3 class={`${SECTION_LABEL} mb-3`}>{props.title}</h3>
       <div class="space-y-3">{props.children}</div>
     </div>
   );
@@ -852,51 +1018,26 @@ function SelectOption(props: {
   testId?: string;
 }) {
   return (
-    <div class="flex items-center justify-between">
-      <span class="text-sm text-primary">{props.label}</span>
-      <div class="relative">
-        <select
-          aria-label={props.label}
-          data-testid={props.testId}
-          value={props.value}
-          onChange={e => props.onChange(e.currentTarget.value)}
-          class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer"
-        >
-          <For each={props.options}>
-            {(opt, i) => <option value={opt}>{props.labels[i()]}</option>}
-          </For>
-        </select>
-        <svg
-          class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-          aria-hidden="true"
-        >
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            stroke-width="2"
-            d="M19 9l-7 7-7-7"
-          />
-        </svg>
-      </div>
-    </div>
+    <FieldRow label={props.label}>
+      <select
+        aria-label={props.label}
+        data-testid={props.testId}
+        value={props.value}
+        onChange={e => props.onChange(e.currentTarget.value)}
+        class={SELECT}
+      >
+        <For each={props.options}>
+          {(opt, i) => <option value={opt}>{props.labels[i()]}</option>}
+        </For>
+      </select>
+    </FieldRow>
   );
 }
 
 function ToggleOption(props: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
   return (
-    <div class="flex items-center justify-between">
-      <span class="text-sm text-primary">{props.label}</span>
-      <div
-        class={`flex h-5 w-9 cursor-pointer items-center rounded-full px-0.5 transition-colors ${props.checked ? 'bg-brand/60' : 'bg-surface-hover'}`}
-        onClick={() => props.onChange(!props.checked)}
-      >
-        <div
-          class={`h-4 w-4 rounded-full transition-transform ${props.checked ? 'translate-x-4 bg-brand' : 'translate-x-0 bg-secondary'}`}
-        />
-      </div>
-    </div>
+    <FieldRow label={props.label}>
+      <Switch checked={props.checked} label={props.label} onChange={props.onChange} />
+    </FieldRow>
   );
 }

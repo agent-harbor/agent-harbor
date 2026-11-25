@@ -1449,8 +1449,10 @@ pub(crate) async fn run_inline_access_point(idle_timeout: u64) -> Result<()> {
 }
 
 pub(crate) fn rest_auth_from_env() -> AuthConfig {
-    let api_key = std::env::var("AH_API_KEY").ok();
-    let bearer = std::env::var("AH_JWT").ok().or_else(|| std::env::var("AH_BEARER").ok());
+    let api_key = ah_proc_contain::server_secrets::var("AH_API_KEY").ok();
+    let bearer = ah_proc_contain::server_secrets::var("AH_JWT")
+        .ok()
+        .or_else(|| ah_proc_contain::server_secrets::var("AH_BEARER").ok());
     if let Some(key) = api_key {
         AuthConfig {
             method: AuthMethod::api_key(key),

@@ -11,7 +11,11 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { TaskDiffSummaryVM, formatDiffSummary, formatLineCount } from '../task-diff-summary-vm';
+import {
+  TaskDiffSummaryVM,
+  formatDiffSummary,
+  formatLineCount,
+} from '@agent-harbor/webui-shared/viewmodel/task-diff-summary-vm';
 import type { TaskDiffResponse } from '~/lib/api';
 
 // =============================================================================

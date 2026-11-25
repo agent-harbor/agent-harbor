@@ -1,0 +1,51 @@
+#+TITLE: The review-loop guard's tripwire counts the daemon catalog's =claude --version= probe as a reviewer launch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor @ 11e4ec01ef2 (=agents=) plus the ZCode M5 change, on nixos-ci-bare-002
+  :area: crates/ah-cli/tests/review_is_a_workflow.rs (=behavioural_violations=), crates/ah-core/src/agent_binary.rs (=probe_runnable_version=)
+  :END:
+
+* Observed
+
+  =test_no_rust_review_loop_body_remains= fails with one behavioural
+  violation: "an agent ran although the loop spawned no session: the Rust
+  side launched a reviewer itself".
+
+  The test points =AH_CLAUDE_BINARY= at a tripwire script that touches a
+  marker whenever it runs, installs a project review loop that spawns no
+  session, and treats an existing marker as a reviewer launched from Rust.
+  With the tripwire changed (locally, not committed) to record its argv and
+  parent, the one invocation was:
+
+  #+begin_example
+  argv=--version ppid=869460 parent=<target>/debug/ah --log-file <home>/daemon.log daemon serve --daemon-child --acp-sock <home>/acp.sock
+  #+end_example
+
+  That is the private daemon building its agent catalog: =AgentBinary=
+  resolution probes =claude --version= (=probe_runnable_version=, present
+  since 120e426b4cc and bounded since ecee4ab81b4) to decide whether the
+  Claude binary is runnable. It is not a reviewer launch, and the change
+  under test (ZCode M5: a =Zcode= refusal arm in =review/invocation.rs=, a
+  =Zcode= arm in =agent_binary.rs= that never runs =claude=) does not touch
+  that path.
+
+  Seen twice on 002 on 2026-11-24, once through =just
+  test-rust-package-focused ah-cli= and once with =--test
+  review_is_a_workflow=, both after =just build-loop-driver=.
+
+* Expected
+
+  The guard fails only when a reviewer is launched. A version probe of the
+  configured agent binary is not one.
+
+* Suggested fix
+
+  Make the tripwire ignore =--version= (answer it, as a real agent binary
+  would, without touching the marker), and keep the marker for every other
+  invocation. Prove it by restoring the old tripwire and watching the test
+  fail on the probe, and by a launch path that does start a reviewer still
+  tripping it. Alternatively, start the test's private daemon with a catalog
+  that does not probe, if the daemon has such a switch.

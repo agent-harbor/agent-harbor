@@ -332,5 +332,62 @@ class ElectronLocalesCheckTest(unittest.TestCase):
         (problem,) = check_nfpm_packages.locale_problems(package, listing, {"en-US"})
         self.assertIn("locales electron-builder.yml's electronLanguages does not keep: de, zh-CN", problem)
 
+
+class ElectronModesCheckTest(unittest.TestCase):
+    """The Electron app's files must be readable by an ordinary user.
+
+    nFPM packages a tree with its source's modes, and the unpacked app arrives
+    with `resources/app.asar` at 0600. Only root can open that, so the app,
+    started by anyone else, exits with status 1 (release dry run 45219458527,
+    "Verify Linux packages in containers": FILE_ERROR_ACCESS_DENIED opening
+    app.asar). check_nfpm_packages.py refuses such a package; the staging in
+    scripts/build-lightweight-packages.sh makes the tree readable first.
+
+    No mocks and no packaging tools: electron_mode_problems reads the mode
+    strings files() returns (`ls -l` layout, `l` for a link), so the test hands
+    it those strings for the paths of the real layout.
+    """
+
+    ROOT_OF_APP = "usr/lib/agent-harbor/pkg/0.6.17/opt/agent-harbor/electron/"
+    PACKAGE = Path("agent-harbor_0.6.17_amd64.deb")
+
+    def problems(self, listing: dict[str, str]) -> list[str]:
+        return check_nfpm_packages.electron_mode_problems(self.PACKAGE, listing)
+
+    def test_a_readable_tree_passes(self) -> None:
+        listing = {
+            f"{self.ROOT_OF_APP}agent-harbor-gui": "-rwxr-xr-x",
+            f"{self.ROOT_OF_APP}resources/app.asar": "-rw-r--r--",
+            f"{self.ROOT_OF_APP}resources/icudtl.dat": "-r--r--r--",
+        }
+        self.assertEqual(self.problems(listing), [])
+
+    def test_an_owner_only_app_asar_is_refused_and_named(self) -> None:
+        listing = {
+            f"{self.ROOT_OF_APP}agent-harbor-gui": "-rwxr-xr-x",
+            f"{self.ROOT_OF_APP}resources/app.asar": "-rw-------",
+        }
+        (problem,) = self.problems(listing)
+        self.assertIn("1 Electron file(s) are not readable by other users", problem)
+        self.assertIn("app.asar (-rw-------)", problem)
+
+    def test_group_read_alone_is_not_enough(self) -> None:
+        # The user that runs the app is neither root nor in root's group.
+        self.assertEqual(len(self.problems({f"{self.ROOT_OF_APP}resources/app.asar": "-rw-r-----"})), 1)
+
+    def test_every_unreadable_file_is_counted(self) -> None:
+        listing = {f"{self.ROOT_OF_APP}resources/file{index}": "-rw-------" for index in range(5)}
+        (problem,) = self.problems(listing)
+        self.assertIn("5 Electron file(s)", problem)
+
+    def test_a_symbolic_link_and_files_outside_the_app_are_ignored(self) -> None:
+        listing = {
+            f"{self.ROOT_OF_APP}libGLESv2.so": "l",
+            "usr/lib/agent-harbor/pkg/0.6.17/bin/ah": "-rwx------",
+            "etc/agent-harbor/config": "-rw-------",
+        }
+        self.assertEqual(self.problems(listing), [])
+
+
 if __name__ == "__main__":
     unittest.main()
