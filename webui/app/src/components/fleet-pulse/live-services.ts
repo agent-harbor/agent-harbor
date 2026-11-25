@@ -41,6 +41,7 @@ import {
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import type { CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 
 import { useInbox } from '../../contexts/InboxContext';
 import { usePlatform } from '../../contexts/PlatformContext';
@@ -232,6 +233,29 @@ export function acceptExecutorCpu(body: unknown): ExecutorCpu[] | null {
         psi_cpu_some: num(e['psi_cpu_some']),
         steal: num(e['steal']),
         online: e['online'] !== false,
+      },
+    ];
+  });
+}
+
+/** Accepts the fleet's CPU over time (Fleet-Summary.md § Data sources, G4). */
+export function acceptCpuHistory(body: unknown): CpuStat[] | null {
+  if (!isObject(body) || !Array.isArray(body['steps'])) return null;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return (body['steps'] as unknown[]).filter(isObject).flatMap(s => {
+    const t = ms(s['at']);
+    const online = num(s['online']);
+    const total = num(s['total']);
+    if (!Number.isFinite(t) || online === null || total === null) return [];
+    return [
+      {
+        t,
+        online,
+        total,
+        mean: num(s['mean']),
+        min: num(s['min']),
+        max: num(s['max']),
+        overloaded: num(s['overloaded']) ?? 0,
       },
     ];
   });
@@ -474,6 +498,13 @@ export function createLiveFleetPulseServices(
     },
     executorCpu: () =>
       readJson(fetchImpl, '/api/v1/fleet/executors/cpu', 'executor-cpu', acceptExecutorCpu),
+    executorCpuHistory: (from, to) =>
+      readJson(
+        fetchImpl,
+        `/api/v1/fleet/executors/cpu/history?${new URLSearchParams({ from: iso(from), to: iso(to), step: '60s' })}`,
+        'executor-cpu-history',
+        acceptCpuHistory,
+      ),
     navigate,
     pollMs: FLEET_POLL_MS,
   };

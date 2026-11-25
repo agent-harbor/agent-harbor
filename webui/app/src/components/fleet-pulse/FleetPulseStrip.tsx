@@ -22,11 +22,11 @@
  * - **tok/s**: the burn rate against its target, drawn as a thin solid line
  *   at two thirds of the height, and a glyph that says below, on or above
  *   the target without colour;
- * - **cpu**: "N/M" executors (the executor summary) over the fleet CPU
- *   profile, a line like the other two plots: the executors along x, the most
- *   loaded in the centre, each one's demand over the ideal as y, the ideal a
- *   thin reference line, excess above it shaded warning to error, offline
- *   machines a dotted baseline at the ends; from a row width of 250 px.
+ * - **cpu** (the operator, 2026-11-25): the average CPU load of the online
+ *   executors and their status (a green count when all are online, else the
+ *   red offline count), over the last hour's average, highest and lowest
+ *   load as lines against the ideal, anything above it shaded warning to
+ *   error; from a row width of 250 px.
  *
  * The three tiles are equal thirds of the strip at every width (the
  * operator, 2026-11-24), and nothing in them truncates: each value has a
@@ -39,7 +39,8 @@
 
 import { Match, Show, Switch, type JSX } from 'solid-js';
 
-import { CpuProfile } from '@agent-harbor/webui-shared/components/charts/CpuProfile';
+import { CpuLoadChart } from '@agent-harbor/webui-shared/components/charts/CpuLoadChart';
+import { fmtLoad } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 import { Sparkline } from '@agent-harbor/webui-shared/components/charts/Sparkline';
 import { STATUS_TEXT_CLASS } from '@agent-harbor/webui-shared/components/common/status-tone';
 
@@ -292,75 +293,121 @@ export function FleetPulseStrip(props: { vm: FleetPulseVM }): JSX.Element {
             {...opens('compute')}
             class={CPU_TILE}
             data-cell="cpu"
-            aria-label={`${
-              vm.cpu()
-                ? `Fleet CPU: ${vm.executorLabel() ?? `${vm.cpu()!.online} machines`}, ${vm.cpu()!.overloaded} overloaded`
-                : 'Fleet CPU not reported'
-            }. Show the compute details`}
+            aria-label={`${cpuStatusWords(vm)}; ${vm.cpuWords()}. Show the compute details`}
           >
-            {/* "N/M executors" above the box (the operator, 2026-11-24: it was the top bar's label). */}
-            <span
-              class="flex items-baseline gap-px whitespace-nowrap leading-[13px]"
-              data-testid="fleet-pulse-executors"
-            >
-              <Show
-                when={vm.executorLabel()}
-                fallback={
-                  <span class="text-[11px] text-secondary">
-                    CPU <span class="text-muted">–</span>
-                  </span>
-                }
-              >
-                {/* "5/6", and "5/6 executors" where a third has room (from a 560 px
-                    row); the full words are always in the name. */}
-                <span class="text-[10px] tabular-nums text-secondary">
-                  {vm.executorCounts()
-                    ? `${vm.executorCounts()!.online}/${vm.executorCounts()!.total}`
-                    : ''}
-                  <span class="hidden @min-[560px]/pulse:inline">
-                    {vm.executorLabel()?.replace(/^\d+\/\d+/, '')}
-                  </span>
-                </span>
-              </Show>
-              <Show when={vm.cpu()}>
-                {c => (
-                  <>
-                    <span class="ml-auto hidden flex-none text-[10px] font-semibold tabular-nums text-heading @min-[420px]/pulse:inline">
-                      {Math.round(c().meanUtil * 100)}%
-                    </span>
-                    {/* The overload badge: "▲" alone in a narrow row, "▲37" from 320 px. */}
-                    <Show when={c().overloaded > 0}>
-                      <span
-                        class="ml-auto flex-none text-[10px] font-semibold tabular-nums text-status-error-text @min-[420px]/pulse:ml-0"
-                        data-testid="fleet-pulse-overloaded"
-                      >
-                        ▲<span class="hidden @min-[320px]/pulse:inline">{c().overloaded}</span>
-                      </span>
-                    </Show>
-                  </>
-                )}
-              </Show>
-            </span>
-            <span class={GRAPHIC_SLOT}>
-              <CpuProfile
-                class="absolute inset-0"
-                executors={(() => {
-                  const f = vm.executorCpu();
-                  return f.state === 'ready' ? f.value : null;
-                })()}
-                counts={vm.executorCounts()}
-                label={
-                  vm.cpu()
-                    ? `Fleet CPU profile: ${vm.cpu()!.online} machines sorted by load, ${vm.cpu()!.overloaded} overloaded, ${vm.cpu()!.underused} under-used, ${vm.cpu()!.offline} offline`
-                    : 'Fleet CPU not reported'
-                }
-                testId="fleet-pulse-cpu-profile"
-              />
-            </span>
+            <CpuTileBody vm={vm} />
           </button>
         </Match>
       </Switch>
     </div>
+  );
+}
+
+/** The executors in words: "6 executors, all online", "5 of 6 executors online, 1 offline". */
+export function cpuStatusWords(vm: FleetPulseVM): string {
+  const n = vm.executorCounts();
+  if (!n) return 'Executors not reported';
+  if (n.online === n.total) return `${n.total} executor${n.total === 1 ? '' : 's'}, all online`;
+  return `${n.online} of ${n.total} executors online, ${n.total - n.online} offline`;
+}
+
+/** The dashed circle of an offline executor (offline is dotted everywhere in the summary). */
+function OfflineIcon(): JSX.Element {
+  return (
+    <svg
+      class="mr-px inline-block h-2 w-2 align-[-0.5px]"
+      viewBox="0 0 8 8"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.3"
+      stroke-dasharray="1.6 1.2"
+      aria-hidden="true"
+    >
+      <circle cx="4" cy="4" r="3.1" />
+    </svg>
+  );
+}
+
+/**
+ * The cpu tile's content (Fleet-Summary.md § The top row → cpu): the average
+ * load at the left, the executors' status at the right (a green count when
+ * all are online, else the offline count in red after a dashed circle),
+ * over the last hour's average, highest and lowest loads against the ideal.
+ */
+export function CpuTileBody(props: {
+  vm: FleetPulseVM;
+  /**
+   * The alternatives the temporary comparison story shows (lines are
+   * chosen: the operator's three lines, and a band floods the 10 px slot
+   * when the spread is wide; the red count is chosen: "M/N" overflows the
+   * tile from a few hundred executors). Removed with that story.
+   */
+  spread?: 'lines' | 'band';
+  status?: 'offline' | 'ratio';
+}): JSX.Element {
+  const vm = props.vm;
+  const counts = () => vm.executorCounts();
+  const mean = () => vm.cpuNow()?.mean ?? null;
+  return (
+    <>
+      <span class="flex items-baseline gap-0.5 whitespace-nowrap leading-[13px]">
+        <Show
+          when={mean() !== null}
+          fallback={
+            <span class="text-[11px] text-secondary" data-testid="fleet-pulse-cpu-none">
+              CPU <span class="text-muted">–</span>
+            </span>
+          }
+        >
+          <span
+            class="text-xs font-semibold tabular-nums text-heading"
+            data-testid="fleet-pulse-cpu-mean"
+          >
+            {fmtLoad(mean()!)}
+          </span>
+        </Show>
+        <Show when={counts()}>
+          {n => (
+            <span
+              class="ml-auto flex-none text-[10px] font-semibold tabular-nums"
+              data-testid="fleet-pulse-executors"
+              title={cpuStatusWords(vm)}
+              data-status={n().online === n().total ? 'all-online' : 'offline'}
+            >
+              <Show
+                when={n().online !== n().total}
+                fallback={<span class="text-status-success-text">{n().total}</span>}
+              >
+                <Show
+                  when={(props.status ?? 'offline') === 'offline'}
+                  fallback={
+                    <span class="font-normal text-secondary">
+                      {n().online}/{n().total}
+                    </span>
+                  }
+                >
+                  <span class="text-status-error-text">
+                    <OfflineIcon />
+                    {n().total - n().online}
+                  </span>
+                </Show>
+              </Show>
+            </span>
+          )}
+        </Show>
+      </span>
+      <span class={GRAPHIC_SLOT}>
+        <CpuLoadChart
+          class={`${SPARK} text-brand-primary`}
+          stats={vm.cpuStats()}
+          span={vm.span()}
+          maxGapMs={vm.cpuMaxGapMs}
+          spread={props.spread ?? 'lines'}
+          label={`Fleet CPU load over the last hour: ${vm.cpuWords()}; the ideal is the thin line`}
+          testId="fleet-pulse-cpu-chart"
+        />
+      </span>
+    </>
   );
 }
 

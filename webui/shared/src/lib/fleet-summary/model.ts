@@ -40,6 +40,8 @@ export type FleetGap =
   | 'activity'
   /** `GET /api/v1/fleet/executors/cpu`: each executor's latest CPU sample (G4). */
   | 'executor-cpu'
+  /** `GET /api/v1/fleet/executors/cpu/history`: the fleet's CPU over time (G4). */
+  | 'executor-cpu-history'
   /** `GET /api/v1/inbox/response-times`: how quickly the operator answers (G6). */
   | 'response-times'
   /** The operator response latency and who answered, over time (G7). */
@@ -410,6 +412,8 @@ export const GAP_NEEDS: Record<FleetGap, string> = {
   remedies: 'The server does not offer remedies yet (GET /api/v1/fleet/remedies).',
   'executor-cpu':
     'Executors do not report CPU use yet: the heartbeat carries load and free slots only (GET /api/v1/fleet/executors/cpu).',
+  'executor-cpu-history':
+    'CPU before this page opened needs the server to keep it (GET /api/v1/fleet/executors/cpu/history).',
   'operator-history':
     'Needs the server to keep the operator response latency and who answered over time (G7).',
   attention:

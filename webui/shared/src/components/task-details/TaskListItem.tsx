@@ -80,7 +80,7 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
       onClick={() => props.onClick?.(props.sessionId)}
       class={`
         w-full text-left px-3 py-2 rounded-lg
-        transition-colors duration-150 cursor-pointer
+        transition-colors duration-fast cursor-pointer
         ${
           props.isSelected
             ? 'bg-surface-hover border border-brand/30'
