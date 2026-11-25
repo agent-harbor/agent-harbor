@@ -373,10 +373,14 @@ speed I guess".
   and `normal`. The wizard's buttons use the motion tokens; the Health page's
   own stylesheet stops every transition and animation under
   `[data-motion='off']`. Neither reads `prefers-reduced-motion` itself. The
-  TUI and the tray popup: ☐ planned, and whether the operator's "everywhere"
-  covers them is an open question to the operator (see
+  rule covers every surface, the TUI and the tray popup too (the operator,
+  2026-11-25, asked whether "everywhere" includes them: it applies to all
+  surfaces). ☐ planned there: the TUI's animations (spinners, scroll
+  easing) and the tray popup's (Slint transitions) follow the same
+  `ui.motion` / `ui.motionSpeed` values (see
   [Themes.md THM-8j](Themes.md#thm-8-the-theme-is-an-account-preference) for
-  the TUI's own settings).
+  the TUI's own settings); owners: the TUI, the Rust/gaps agent; the tray,
+  the Slint fleet-popup session.
 
 ## Responsive Breakpoints
 
