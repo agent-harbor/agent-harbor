@@ -1,0 +1,55 @@
+#+TITLE: ah-hub-loadgen fails clippy on macOS with an unused import in its Linux-only test module
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-25
+  :observed_in: the pre-commit =clippy= hook (=prek run --files=) on macOS, in a tree whose =crates/ah-hub-loadgen= is identical to origin/agents 1a9441ba5b; the crate was linted only because it depends on =ah-ipc= / =ah-server=, which the change touched
+  :area: =crates/ah-hub-loadgen/src/proc_sample.rs= (test module, added in fafda52a71)
+  :END:
+
+* Observed
+
+  #+begin_example
+  error: unused import: `super::*`
+    --> crates/ah-hub-loadgen/src/proc_sample.rs:62:9
+     |
+  62 |     use super::*;
+     |         ^^^^^^^^
+     = note: `-D unused-imports` implied by `-D warnings`
+  error: could not compile `ah-hub-loadgen` (bin "ah-hub-loadgen" test) due to 1 previous error
+  #+end_example
+
+* Cause
+
+  The module is =#[cfg(test)] mod tests { use super::*; ... }= and its only
+  test, =samples_this_process=, is =#[cfg(target_os = "linux")]=. On any
+  other target the module is empty apart from the import, which is then
+  unused, and =-D warnings= turns that into an error. Every macOS commit
+  whose clippy scope reaches =ah-hub-loadgen= (anything under =ah-ipc=,
+  =ah-server= and their other dependencies), and the whole-workspace
+  pre-push lint on macOS, fail on it.
+
+  Not reproduced on a separate origin/agents checkout: the host's free disk
+  was below the campaign's build floor. The crate's files are identical to
+  origin/agents (=git diff --quiet origin/agents -- crates/ah-hub-loadgen=),
+  and the error lies within the crate, independent of its dependencies.
+
+* Fix
+
+  The test module is gated like its only test,
+  =#[cfg(all(test, target_os = "linux"))]=, and the test's own
+  =#[cfg(target_os = "linux")]= is dropped as redundant. Nothing changes on
+  Linux, where the module and its test compile and run as before; on other
+  targets the module, and with it the unused import, is gone.
+
+  origin/agents fixed it independently the same day (a9d52cb2ba, which
+  gates the =use super::*= itself); when that reached this branch, the
+  file was reset to the origin/agents version so only one of the two
+  gates remains.
+
+* Verification
+
+  =cargo clippy -p ah-hub-loadgen --all-targets -- -D warnings= on macOS:
+  clean (it stopped on the unused import before); the pre-commit =clippy=
+  hook passes on the AQ6 fix commits whose scope reaches this crate.

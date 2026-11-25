@@ -477,6 +477,7 @@
     - [X] Add the Linux AppImage side-by-side activation proof with a stable AppImage launcher, external immutable version roots, and a real AppImage artifact from the pinned Nix bundler. Retired 2026-11-18 (operator decision, BPP-M2n): the proof, its recipe and packaging/appimage/ah-launcher were removed.
     - [X] Add the Linux AppImage rollback fault-injection proof with the stable AppImage launcher, external immutable version roots, and the public activation command. Retired 2026-11-18 (operator decision, BPP-M2n): the proof, its recipe and packaging/appimage/ah-launcher were removed.
     - [X] Add the Linux AppImage post-takeover publication-failure rollback proof with the stable AppImage launcher, external immutable version roots, and the public activation command. Retired 2026-11-18 (operator decision, BPP-M2n): the proof, its recipe and packaging/appimage/ah-launcher were removed.
+    - [ ] Ordinary users run from the root-owned store: an ordinary user's =ah= reads =/var/lib/agent-harbor= with a shared lock and records its live references and pins in =users/<uid>/= of the store, and cleanup counts them. Delivered by BPP-M2q in milestones/2026-11-02-Background-Process-Packaging.milestones.org (operator decision AS5, Zahary Karadjov, 2026-11-25); its container test joins M6's matrix for .apk and pacman.
 
 *** Verification
     - test_name: native_linux_postinstall_stages_and_activates_installed_version
