@@ -2260,7 +2260,11 @@ the deliverables.
   nothing announces it there.
 - =hosted_assertion_refuses_each_failed_relying_party_check=
   (=approval_person_passkey.rs=) fails intermittently with "database is
-  locked" on the unchanged base =fc0ed2e9ed= too (3 of 6 runs); recorded in
-  =issues/2026-11-24-the-hosted-passkey-relying-party-test-intermittently-answers-500-database-is-locked.org=.
+  locked" on the unchanged base =fc0ed2e9ed= too (3 of 6 runs). Fixed on
+  =acq-gaps/aq11-followups=: the assertion reads the passkey in its own
+  transaction and records the counter in one that writes first
+  (=check_and_record_assertion=, regression test
+  =an_assertion_waits_for_a_concurrent_sqlite_writer=); the binary then
+  passed 6 of 6 runs.
   =test_ni_od6_a_deleted_session_is_not_searched_nor_indexed_again= has its
   own issue (2026-11-21).

@@ -1964,6 +1964,16 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   host, as `ah session new` resolves it.
 - `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
   that same `default-agents` entry; when it names none, the agent's own default.
+- `manager.executor`: **Flag** `--manager-executor`, **ENV** `AH_MANAGER_EXECUTOR`. The executor
+  (a name or id, as `ah task create --executor` names one) an unpinned Manager session runs on
+  (operator decision, 2026-11-24: "The user can start by designating an executor and the system
+  can use its standard algorithm to pick an executor when it's not specified.";
+  [Manager-Agent.md → FM-AREQ51](Manager-Agent.md#fm-areq51-the-manager-session-is-placed-like-any-session-on-any-server)).
+  Default: none, and the standard executor selection picks one, as for a task without
+  `--executor`. A Manager session whose launch configuration pins its executor (a baseline and
+  its forks) runs on the executor that started its baseline and ignores this key. A named
+  executor the server does not have is refused, as a task's is, and the Manager is reported as
+  unavailable with that reason in `GET /api/v1/manager/status`.
 - ☐ Proposed: `manager.account`: **ENV** `AH_MANAGER_ACCOUNT`. The account every launch of
   the Manager's sessions names, as `--account` names one: the provider's prompt cache is per
   account, so a Manager whose sessions share a cached prefix (a proxy-fed baseline and its

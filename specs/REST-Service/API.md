@@ -5592,7 +5592,7 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "lastTurn": { "seq": 4, "author": "manager", "preview": "First 200 chars...", "at": "..." },
   "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
   "summary": null,                      // written on expiry (FM-AREQ48), Markdown
-  "currentSessionId": null              // the live fork serving the current turn (null until delivery lands)
+  "currentSessionId": "s_01JD...",      // the session that answered the latest Manager turn, which takes the next message within conversation-stickiness-secs; null before one
 }
 ```
 

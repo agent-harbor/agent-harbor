@@ -40,10 +40,9 @@ pointers:
      consumes quota or compute?
 3. **Decide and Act (VCS-Backed Persistence)**:
    - Persist every strategic artifact in Git so there is a complete, auditable trail: - **File or re-prioritize issues** in `issues/<YYYY-MM-DD>-<slug>.md`. - **Propose or update specs / `AREQs` and milestones** on a branch (or start an initiative
-     pipeline per `FM-AREQ1`). - **Redirect or reorganize campaign managers** (`ah agent command message @<campaign>`,
-     `ah manager assign`). - **Halt or rewind invalidated work (`FM-AREQ31`)**: If an in-flight session is building on
-     an invalidated premise, run `ah session rewind <session-id> --to <checkpoint|commit>
---prompt "<updated premise citing spec/AREQ>"` rather than letting it waste tokens on a
+     pipeline per `FM-AREQ1`). - **Redirect or reorganize campaign managers** (`ah agent command message @<campaign>`). - **Halt or redirect invalidated work (`FM-AREQ31`)**: If an in-flight session is building on
+     an invalidated premise, run `ah session stop <ID>`, or
+     `ah session prompt <ID> "<updated premise citing spec/AREQ>"`, rather than letting it waste tokens on a
      dead branch.
    - Calibrate how far you go without waiting for human sign-off using `.ah/autonomy.md` (or
      `ah-lib/roles/default-autonomy.md`), `OPERATOR_RESPONSE_LATENCY`,

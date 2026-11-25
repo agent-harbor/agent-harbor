@@ -86,3 +86,7 @@
   =manager_full_loop_e2e= works around it for now at =966902b116=: it runs its
   body on =run_on_entrypoint_stack=, with a runtime whose workers get the same
   stack.
+
+  The three hosted tests of =crates/ah-rest-server/tests/approval_person_passkey.rs=
+  overflow the same way on =agents= (=8eaf371ac7=, 4 of 4 runs) and use the
+  same workaround (=on_entrypoint_stack= in that file) until the fix lands.

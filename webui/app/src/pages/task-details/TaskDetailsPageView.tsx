@@ -436,6 +436,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setShowSnapshotBrowser,
     setStreamTerminalSessionId,
     setTaskListVisible,
+    hideSidebar,
+    sidebarsFit,
     setTerminalGrid,
     setTerminalWatchOnly,
     sharingPolicy,
@@ -1382,6 +1384,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           resizable
           expanded={expandedSidebar()}
           onExpandedChange={setExpandedSidebar}
+          onSidebarHide={hideSidebar}
+          onSidebarsFit={sidebarsFit}
+          sidebarLabels={{ right: 'Changes' }}
           taskList={<WorkspaceSidebar vm={sidebar} />}
           center={
             <Show

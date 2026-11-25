@@ -3,7 +3,7 @@
 
 [package]
 name = "ah-areq-ledger"
-description = "The AREQ ledger: every operator requirement of the workspace and where it stands, computed level-triggered from spec files, milestones, branches, release tags and .ah/areqs records (specs/Manager-Agent.md FM-AREQ39..44)."
+description = "The AREQ ledger: every operator requirement of the workspace and where it stands, computed level-triggered from spec files, milestones, branches, release tags and the Manager Journal (specs/Manager-Agent.md FM-AREQ39..44)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,7 +16,6 @@ ah-rest-api-contract = { workspace = true }
 
 chrono = { workspace = true }
 
-fs2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -25,4 +24,5 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+ah-domain-types = { workspace = true }
 tempfile = { workspace = true }

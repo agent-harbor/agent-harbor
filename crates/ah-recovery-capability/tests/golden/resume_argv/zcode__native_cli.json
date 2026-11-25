@@ -145,7 +145,7 @@
   },
   "key": "zcode/native_cli@undeclared",
   "program": "zcode",
-  "revision_id": "zcode/native_cli@undeclared#r1+sha256:2e6003f6e7135e04b414c38793a213149e00b0744a4ba261933ed2627d5a9881",
+  "revision_id": "zcode/native_cli@undeclared#r1+sha256:999fa99315b906dab68d192f2ad2d69802a8e03535ed50d4dc083b14c35d2c83",
   "version_boundaries": {
     "any": {
       "refused": {
