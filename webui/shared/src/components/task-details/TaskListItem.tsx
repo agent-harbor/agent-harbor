@@ -124,6 +124,7 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
               class="flex-shrink-0 font-mono text-[10px] text-muted"
               data-testid={`task-list-item-cost-${props.sessionId}`}
               aria-label={chip().ariaLabel}
+              title={chip().title}
             >
               {chip().text}
             </span>

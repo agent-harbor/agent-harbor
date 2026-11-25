@@ -118,7 +118,7 @@ describe('the chips (WPAR-AREQ1, WPAR-AREQ2)', () => {
 
     await vm.setShowRealCost(false);
     // The API-equivalent figure is never approximate.
-    expect(texts(vm)).toEqual(['cost=$0.61', 'rate=$2.49/h', 'context=3% ctx']);
+    expect(texts(vm)).toEqual(['cost=$0.61 API', 'rate=$2.49/h API', 'context=3% ctx']);
   });
 
   it('shows no ~ when realApproximate is false (negative control)', async () => {
@@ -133,7 +133,7 @@ describe('the chips (WPAR-AREQ1, WPAR-AREQ2)', () => {
     expect(texts(vm).slice(0, 2)).toEqual(['cost=~$0.41', 'rate=~$1.80/h']);
 
     await vm.setShowRealCost(false);
-    expect(texts(vm).slice(0, 2)).toEqual(['cost=$0.61', 'rate=$2.49/h']);
+    expect(texts(vm).slice(0, 2)).toEqual(['cost=$0.61 API', 'rate=$2.49/h API']);
     expect(requests.preferenceWrites).toEqual([false]);
 
     await vm.toggleShowRealCost();
@@ -151,7 +151,7 @@ describe('the chips (WPAR-AREQ1, WPAR-AREQ2)', () => {
     const { vm } = await connected(false, planSessionSummary());
     await settle();
     expect(vm.state.showRealCost).toBe(false);
-    expect(texts(vm).slice(0, 2)).toEqual(['cost=$0.61', 'rate=$2.49/h']);
+    expect(texts(vm).slice(0, 2)).toEqual(['cost=$0.61 API', 'rate=$2.49/h API']);
   });
 
   it('a click made before the stored choice arrived is not overwritten by it', async () => {

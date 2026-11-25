@@ -1982,7 +1982,10 @@ chip of item 3.
    figure the Show real cost choice selects from the session's `cost`
    (`realMicroUsd` when `show_real_cost` is `true`, else
    `apiEquivalentMicroUsd`), with the `~` mark when the real figure is shown and
-   `realApproximate` is true, and no chip when the item has no `cost` (no usage
+   `realApproximate` is true. The API-equivalent figure is labelled wherever it
+   is shown ([WUI-AREQ1](#wui-areq1)): `$0.61 API`, with the API-rate tooltip
+   and "(API-rate equivalent)" in its accessible name, on the card's chip and
+   the task page's cost and rate chips alike; and no chip when the item has no `cost` (no usage
    source, or the caller may not read the usage records). A task card shows the
    chip of the session whose status it shows. The card's other lines and an
    inbox item show no money: the chip is the card's one cost figure (operator,

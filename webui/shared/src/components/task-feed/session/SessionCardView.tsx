@@ -592,6 +592,7 @@ export const SessionCardView = (props: SessionCardViewProps & SessionCardWatchVi
             data-testid="session-cost-chip"
             class="ml-auto whitespace-nowrap text-muted"
             aria-label={props.costChip!.ariaLabel}
+            title={props.costChip!.title}
           >
             {props.costChip!.text}
           </span>
