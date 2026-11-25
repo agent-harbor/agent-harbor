@@ -1,4 +1,4 @@
-<!-- cspell:words AREQ AREQs ux-home judgeable sessioncard sessiongraph taskdetails taskprogressviewer workspacesidebar -->
+<!-- cspell:words AREQ AREQs ux-home judgeable sessioncard sessiongraph taskdetails taskprogressviewer workspacesidebar autohide -->
 
 # Left sidebar (the tree sidebar) — design brief
 
@@ -64,9 +64,16 @@ since 2026-11-24, on every other page of the shell (LSB-58).
   On a page with no current branch or conversation no row is selected. The
   open or closed choice is the user's setting `ui.sidebar.left`, the same on
   every page (closing it on Settings keeps it closed on the task page). A
-  phone-sized window (< 768 px) starts with it hidden. Exceptions, pages with
-  no shell where the tree makes no sense: `/auth/*` (signed out: no workspace
-  to show), onboarding (no workspace yet) and the not-found page. The
+  window too narrow for both sidebars beside the centre (< 808 px) starts with
+  it hidden, and below 584 px its toggle opens it as a full-screen overlay
+  with its own close button (WUI-SH-12; the operator, 2026-11-24: "When the
+  screen becomes narrow enough, the sidebars should autohide as they do now,
+  but then the their buttons should start switching to their full screen
+  version (so they hide the content below them when toggled)"). The width
+  hides it without changing `ui.sidebar.left`: widening the window shows it
+  again if the user had it open (WUI-SH-12). Exceptions,
+  pages with no shell where the tree makes no sense: `/auth/*` (signed out: no
+  workspace to show), onboarding (no workspace yet) and the not-found page. The
   operator likes its current row spacing and size ("I like the spacing and size
   of the rows in the task details page", 2026-11-18): the campaign fixes its
   imperfections and does not redesign it. It should read like the explorer of
@@ -99,8 +106,9 @@ Top workflows:
   pulse strip's three tiles and + New, evenly spaced (the operator,
   2026-11-24;
   [FBAL-AREQ11](../../Fleet-Balance/Fleet-Balance.md#fbal-areq11-the-fleet-summary-is-specified-once-and-governs-the-tray-popup-and-the-webui)),
-  as tall as the right sidebar's tab bar (the shared sidebar header height,
-  34 px; LSB-45), the strip filling the width left of the button.
+  34 px tall: the sidebars' shared header band (`--spacing-sidebar-header`,
+  42 px, the right sidebar's tab bar) less its 8 px top inset (LSB-45,
+  LSB-52), the strip filling the width left of the button.
 - **LSB-1a** **The fleet pulse strip** is a row of three tiles, each its
   own button that opens the fleet dialog on its factor's drill-down
   (sessions on the operator, tok/s on inference, cpu on compute); a click
@@ -368,11 +376,10 @@ Top workflows:
 
 ## 6. Interaction states
 
-- **LSB-45** Targets: the top row (+ New and the strip's tiles) is the
-  sidebars' shared header height, 34 px, exactly as tall as the right
-  sidebar's tab bar so both sidebars' filter boxes align (the operator,
-  2026-11-24; `--sidebar-header-height` once the shared token lands, 34 px
-  until then); rows 32 px;
+- **LSB-45** Targets: the top row (+ New and the strip's tiles) is 34 px,
+  the sidebars' shared header band (`--spacing-sidebar-header`, 42 px, the
+  right sidebar's tab bar) less its 8 px top inset, so both sidebars' filter
+  boxes align (the operator, 2026-11-24; LSB-52); rows 32 px;
   pie, count, tags, dismiss and Retry ≥ 24 × 24 px hit areas, ≥ 4 px apart
   from neighbouring targets.
 - **LSB-46** Focus: the row's title button shows a 2 px `--border-active`
@@ -430,15 +437,22 @@ stories that render a fixed width (`width-*`) are captured at `1600`
 
 ### The `sidebars` group requirements
 
-- **LSB-52** **Header heights:** the left header block (the top row +
-  filter) and the right sidebar's tab bar + filter row end on the same y;
+- **LSB-52** **Header heights:** both sidebars open with a header band
+  exactly `--spacing-sidebar-header` tall (42 px, app.css, one token): the
+  left one is the top row (the fleet pulse strip and + New, the band less its
+  8 px top inset: 34 px), the right one its tab bar (RSB-1); each filter box
+  then starts 8 px (`inset-panel`) below its band. So the left header block
+  (the top row + filter) and the right sidebar's tab bar + filter row end on
+  the same y;
   neither header block has a rule under it: each ends at its filter box's
   bottom edge (one boundary per separation, Design-System.md "Borders"), and
   the two filter boxes' bottom edges are on one y. Both sidebars inset their
   top row, filter box, tab bar and lists by the one `inset-panel` token
   (8 px).
 - **LSB-53** **Filter boxes aligned:** the two filter boxes' top edges are
-  equal (±0 px at 1280 and 1920, ±1 px at 900 and 1600) and their heights,
+  equal (within 0.5 px at every width where both sidebars sit beside the
+  centre; the play function of the `Pages/TaskDetails` story `ReviewAreqs`
+  checks 1600, 1280, 1000 and 900 px) and their heights,
   radii, fills, borders, placeholder colours and advanced toggles are
   identical (RS-AREQ19, WHOME-AREQ9).
 - **LSB-54** **Row rhythm:** left rows are 32 px; the right sidebar's list
