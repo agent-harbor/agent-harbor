@@ -47,6 +47,7 @@ const KEYS = {
   'ui.motionSpeed': 'ah.ui.motionSpeed',
   'ui.sidebar.left': 'ah.ui.sidebar.left',
   'ui.sidebar.right': 'ah.ui.sidebar.right',
+  'ui.fleet.cpuView': 'ah.ui.fleet.cpuView',
 } as const;
 
 /**
@@ -69,6 +70,7 @@ const URL_PARAMS = {
   'ui.motionSpeed': 'motionSpeed',
   'ui.sidebar.left': 'leftSidebar',
   'ui.sidebar.right': 'rightSidebar',
+  'ui.fleet.cpuView': 'cpuView',
 } as const;
 
 type SettingName = keyof typeof KEYS;
@@ -118,6 +120,23 @@ export function readScrubSetting(): ScrubMode {
 /** Saves the user's `ui.timeline.scrub`. */
 export function saveScrubSetting(mode: ScrubMode): void {
   save('ui.timeline.scrub', mode);
+}
+
+/**
+ * `ui.fleet.cpuView`: the fleet dialog's CPU indicator shows the fleet over
+ * time (`series`, the default) or each machine now (`machines`)
+ * (specs/Fleet-Balance/Fleet-Summary.md § The dialog → Indicators).
+ */
+export type FleetCpuView = 'series' | 'machines';
+
+export function readFleetCpuViewSetting(): FleetCpuView {
+  const value = fromUrl('ui.fleet.cpuView') ?? stored('ui.fleet.cpuView');
+  return value === 'machines' ? 'machines' : 'series';
+}
+
+/** Saves the user's `ui.fleet.cpuView`. */
+export function saveFleetCpuViewSetting(view: FleetCpuView): void {
+  save('ui.fleet.cpuView', view);
 }
 
 /** A page's sidebar: the left one (the workspace tree) or the right one (its side panel). */

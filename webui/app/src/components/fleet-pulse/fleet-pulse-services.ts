@@ -26,7 +26,9 @@ import type {
   ExecutorCpuSeries,
   Feed,
   RemedySummary,
+  OperatorAttention,
   OperatorHistory,
+  PoliciesCodified,
   ResponseTimes,
   SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
@@ -63,6 +65,13 @@ export interface FleetPulseServices {
   executorHistory(range: SummaryRange): Promise<Feed<ExecutorCpuSeries[]>>;
   /** The operator response latency and who answered over the range (gap G7). */
   operatorHistory(range: SummaryRange): Promise<Feed<OperatorHistory>>;
+  /**
+   * The operator's attention per hour over `from`..`to`, by surface (the
+   * local daemon only: `GET /api/v1/operator/attention`, gap G8).
+   */
+  operatorAttention(from: number, to: number): Promise<Feed<OperatorAttention>>;
+  /** Policies codified from operator interviews over `from`..`to` (`GET /api/v1/operator/policies/codified`, gap G9). */
+  policiesCodified(from: number, to: number): Promise<Feed<PoliciesCodified>>;
   /** The Accounts row (`GET /api/v1/account-limits`). */
   accounts(): Promise<Feed<AccountsSummary>>;
   /** Each account's binding window over the range (`GET /api/v1/account-limits/{id}/history`). */

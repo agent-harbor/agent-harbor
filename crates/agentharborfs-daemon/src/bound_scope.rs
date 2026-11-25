@@ -19,12 +19,13 @@
 //! not in `B`'s scope, so a session cannot reach a later session forked from
 //! its history.
 //!
-//! The records live in the daemon's memory. After a daemon restart nothing
-//! is in any bound connection's scope but its own branch, which fails closed
-//! (bindings themselves do not survive a restart either).
+//! The records are the core's: each branch and snapshot carries the branch
+//! whose bound channel created it (`created_within`), in memory and in a
+//! persistent store with the object itself, so a daemon that reopens its
+//! store confines bound channels as before. Bindings themselves do not
+//! survive a restart; a launcher binds its processes again.
 
 use agentharborfs_core::{BranchId, SnapshotId};
-use std::collections::HashMap;
 
 /// `code` of every refusal: `EPERM`.
 pub const REFUSAL_CODE: u32 = 1;
@@ -76,49 +77,27 @@ impl BoundRefusal {
     }
 }
 
-/// Which bound branch's connection created each branch and snapshot. Objects
-/// created on unbound connections have no entry.
-#[derive(Debug, Default)]
-pub struct ScopeRecords {
-    branches: HashMap<BranchId, BranchId>,
-    snapshots: HashMap<SnapshotId, BranchId>,
+/// Whether `branch` is in the scope of a connection bound to `root`:
+/// `root` itself, or created within it (`created_within` answers, for a
+/// branch, the scopes it was created within, nearest first; empty for one
+/// created unbound). The chain is recorded whole at creation, so a branch
+/// stays in scope after a branch between it and `root` is deleted.
+pub fn branch_in_scope(
+    root: BranchId,
+    branch: BranchId,
+    created_within: impl Fn(BranchId) -> Vec<BranchId>,
+) -> bool {
+    branch == root || created_within(branch).contains(&root)
 }
 
-impl ScopeRecords {
-    /// Record that a connection bound to `within` created `branch`.
-    pub fn record_branch(&mut self, branch: BranchId, within: BranchId) {
-        self.branches.insert(branch, within);
-    }
-
-    /// Record that a connection bound to `within` created `snapshot`.
-    pub fn record_snapshot(&mut self, snapshot: SnapshotId, within: BranchId) {
-        self.snapshots.insert(snapshot, within);
-    }
-
-    /// Whether `branch` is in the scope of a connection bound to `root`.
-    pub fn branch_in_scope(&self, root: BranchId, branch: BranchId) -> bool {
-        // Each step moves to the branch whose connection created the current
-        // one; the chain ends at an object created unbound. Bounded, so a
-        // corrupt record cannot loop.
-        let mut current = branch;
-        for _ in 0..=self.branches.len() {
-            if current == root {
-                return true;
-            }
-            match self.branches.get(&current) {
-                Some(creator) => current = *creator,
-                None => return false,
-            }
-        }
-        false
-    }
-
-    /// Whether `snapshot` is in the scope of a connection bound to `root`.
-    pub fn snapshot_in_scope(&self, root: BranchId, snapshot: SnapshotId) -> bool {
-        self.snapshots
-            .get(&snapshot)
-            .is_some_and(|creator| self.branch_in_scope(root, *creator))
-    }
+/// Whether `snapshot` is in the scope of a connection bound to `root`:
+/// whether it was created within `root`'s scope.
+pub fn snapshot_in_scope(
+    root: BranchId,
+    snapshot: SnapshotId,
+    snapshot_created_within: impl Fn(SnapshotId) -> Vec<BranchId>,
+) -> bool {
+    snapshot_created_within(snapshot).contains(&root)
 }
 
 #[cfg(test)]
@@ -127,30 +106,34 @@ mod tests {
 
     #[test]
     fn scope_follows_the_creating_connection() {
+        use std::collections::HashMap;
         let session = BranchId::new();
         let sibling = BranchId::new();
-        let mut records = ScopeRecords::default();
+        let mut branches: HashMap<BranchId, Vec<BranchId>> = HashMap::new();
+        let mut snapshots: HashMap<SnapshotId, Vec<BranchId>> = HashMap::new();
 
         // The session snapshots itself and branches the snapshot; that
         // branch makes a grandchild.
         let own_snapshot = SnapshotId::new();
-        records.record_snapshot(own_snapshot, session);
+        snapshots.insert(own_snapshot, vec![session]);
         let child = BranchId::new();
-        records.record_branch(child, session);
+        branches.insert(child, vec![session]);
         let grandchild = BranchId::new();
-        records.record_branch(grandchild, child);
+        branches.insert(grandchild, vec![child, session]);
+        let branch = |b: BranchId| branches.get(&b).cloned().unwrap_or_default();
+        let snapshot = |s: SnapshotId| snapshots.get(&s).cloned().unwrap_or_default();
 
-        assert!(records.branch_in_scope(session, session));
-        assert!(records.branch_in_scope(session, child));
-        assert!(records.branch_in_scope(session, grandchild));
-        assert!(records.snapshot_in_scope(session, own_snapshot));
+        assert!(branch_in_scope(session, session, branch));
+        assert!(branch_in_scope(session, child, branch));
+        assert!(branch_in_scope(session, grandchild, branch));
+        assert!(snapshot_in_scope(session, own_snapshot, snapshot));
         // Below is not above: the child's scope excludes its parent.
-        assert!(!records.branch_in_scope(child, session));
-        assert!(!records.snapshot_in_scope(child, own_snapshot));
+        assert!(!branch_in_scope(child, session, branch));
+        assert!(!snapshot_in_scope(child, own_snapshot, snapshot));
         // Unbound creations and siblings are outside.
-        assert!(!records.branch_in_scope(session, sibling));
-        assert!(!records.branch_in_scope(session, BranchId::DEFAULT));
-        assert!(!records.snapshot_in_scope(session, SnapshotId::new()));
+        assert!(!branch_in_scope(session, sibling, branch));
+        assert!(!branch_in_scope(session, BranchId::DEFAULT, branch));
+        assert!(!snapshot_in_scope(session, SnapshotId::new(), snapshot));
     }
 
     #[test]
