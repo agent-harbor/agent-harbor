@@ -7,7 +7,8 @@
 # baseline by ci_gate.py (fails on a p99 regression over 25 %).
 #
 # Usage:
-#   bench/hub-hot-paths/ci.sh [--repeats N] [--update-baseline] [-- <ah-hub-loadgen args>]
+#   bench/hub-hot-paths/ci.sh [--repeats N] [--update-baseline] [--ah PATH]
+#                             [--loadgen PATH] [-- <ah-hub-loadgen args>]
 #
 # Needs the release binaries (`just hub-hot-paths-build`). The history is
 # seeded once; each repeat starts a fresh hub on it and measures for
@@ -27,11 +28,16 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repeats=3
 update=()
+bins=()
 extra=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --repeats)
     repeats="$2"
+    shift 2
+    ;;
+  --ah | --loadgen)
+    bins+=("$1" "$2")
     shift 2
     ;;
   --update-baseline)
@@ -71,11 +77,11 @@ fi
 common=(--scale 0.05 "${extra[@]}")
 
 echo "seeding (scale 0.05) in $work; gate mode: $mode; pinning: ${pin[*]:-none}" >&2
-"$here/run.sh" --work "$work" --keep "${pin[@]}" -- "${common[@]}" --seed-only
+"$here/run.sh" --work "$work" --keep "${bins[@]}" "${pin[@]}" -- "${common[@]}" --seed-only
 
 for i in $(seq 1 "$repeats"); do
   echo "run $i/$repeats: ${duration}s measured" >&2
-  "$here/run.sh" --work "$work" --keep "${pin[@]}" -- "${common[@]}" --skip-seed \
+  "$here/run.sh" --work "$work" --keep "${bins[@]}" "${pin[@]}" -- "${common[@]}" --skip-seed \
     --warmup-secs 10 --duration-secs "$duration"
 done
 
