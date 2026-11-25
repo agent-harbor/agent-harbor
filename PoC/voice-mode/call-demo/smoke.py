@@ -1,0 +1,194 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+"""The staged call's smoke run (VUC-D1.7, vuc_d1_smoke_gpu).
+
+Plays the operator's part through the page's own WebSocket
+(../conductor/call_server.py): stages an urgent call with the chosen talker,
+answers it, waits for the talker's opening, then asks each fixture question
+by streaming its WAV in real time (20 ms frames of 16 kHz PCM16, as the page
+sends the microphone), followed by silence, and waits for the reply. The last
+fixture says goodbye, and the call must end `user_requested`. Nothing is
+played; the talker's audio is counted, not heard.
+
+Fixtures: `say -o` (macOS) writes each question as a WAV at run time, the
+voice prototypes' convention (no recording of a person, nothing played), or
+WAVs given with --wav-dir (q1.wav, q2.wav, ...).
+
+    smoke.py --talker minicpm [--server ws://127.0.0.1:8790/call-demo/ws] [--out report.json]
+
+Exit 0 when every check passes, 2 when one fails (the report says which).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+from pathlib import Path
+
+FRAME_BYTES = 640  # 20 ms of 16 kHz PCM16
+TRAILING_SILENCE_FRAMES = 75  # 1.5 s after each question: the turn ends on its own
+
+# The brief's questions (demo_brief.py), one per delegation case, then the end.
+QUESTIONS = [
+    "Which job is it on?",  # answered by the brief (Expected questions)
+    "Has any check failed?",  # answered by the brief
+    "Why is the runner pool saturated?",  # not known: an acknowledgement, then the agent's finding if any
+    "Okay, goodbye.",  # ends the call
+]
+
+
+def say_wavs(questions, directory: Path) -> list[Path]:
+    """Write each question as a 16 kHz mono WAV with macOS `say -o` (nothing is played)."""
+    if not shutil.which("say"):
+        raise SystemExit("no `say` here: pass --wav-dir with q1.wav, q2.wav, ...")
+    paths = []
+    for i, text in enumerate(questions, 1):
+        path = directory / f"q{i}.wav"
+        subprocess.run(["say", "-v", "Samantha", "--file-format=WAVE", "--data-format=LEI16@16000",
+                        "-o", str(path), text], check=True)
+        paths.append(path)
+    return paths
+
+
+def read_pcm(path: Path) -> bytes:
+    with wave.open(str(path), "rb") as w:
+        if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (16000, 1, 2):
+            raise ValueError(f"{path}: not 16 kHz mono PCM16")
+        return w.readframes(w.getnframes())
+
+
+async def run_call(url, *, talker, fixtures, turn_timeout=60.0, end_timeout=30.0, opening_timeout=60.0):
+    """One staged call through the page's WebSocket; the report (see check())."""
+    import aiohttp
+
+    report = {"talker": talker, "started": time.time(), "opening": {"text": "", "secs": None}, "turns": [],
+              "timings": [], "findings": [], "ended": None, "audio_bytes": 0, "errors": []}
+    events: asyncio.Queue = asyncio.Queue()
+
+    async with aiohttp.ClientSession() as http, http.ws_connect(url) as ws:
+
+        async def pump():
+            async for msg in ws:
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    report["audio_bytes"] += len(msg.data)
+                elif msg.type == aiohttp.WSMsgType.TEXT:
+                    await events.put(json.loads(msg.data))
+            await events.put({"type": "closed"})
+
+        reader = asyncio.create_task(pump())
+
+        async def wait_for(pred, timeout):
+            async with asyncio.timeout(timeout):
+                while True:
+                    e = await events.get()
+                    if e["type"] == "timing":
+                        report["timings"].append(e)
+                        if e["what"] == "opening":
+                            report["opening"]["secs"] = e["secs"]
+                    elif e["type"] == "finding":
+                        report["findings"].append(e["text"])
+                    elif e["type"] == "error":
+                        report["errors"].append(e["message"])
+                    elif e["type"] == "ended":
+                        report["ended"] = e["reason"]
+                    if pred(e):
+                        return e
+
+        await wait_for(lambda e: e["type"] == "hello", 10)
+        await ws.send_json({"type": "stage", "kind": "urgent", "talker": talker})
+        ring = await wait_for(lambda e: e["type"] in ("ring", "error"), 30)
+        if ring["type"] != "ring":
+            raise RuntimeError(f"the call was not staged: {ring}")
+        await ws.send_json({"type": "answer", "call_id": ring["call_id"]})
+        opening = await wait_for(lambda e: e["type"] in ("transcript", "ended") and e.get("role") != "user",
+                                 opening_timeout)
+        report["opening"]["text"] = opening.get("text", "")
+        # Let the opening finish playing before the first question.
+        await wait_for(lambda e: e == {"type": "state", "state": "listening"} or e["type"] == "ended", opening_timeout)
+
+        silence = bytes(FRAME_BYTES)
+        for question, wav in fixtures:
+            turn = {"question": question, "user": "", "reply": ""}
+            report["turns"].append(turn)
+            pcm = read_pcm(Path(wav))
+            pcm += bytes(-len(pcm) % FRAME_BYTES)
+            t0 = asyncio.get_running_loop().time()
+            frames = [pcm[i:i + FRAME_BYTES] for i in range(0, len(pcm), FRAME_BYTES)]
+            frames += [silence] * TRAILING_SILENCE_FRAMES
+            for n, frame in enumerate(frames):  # real time, as a microphone delivers it
+                await ws.send_bytes(frame)
+                await asyncio.sleep(max(0.0, t0 + (n + 1) * 0.02 - asyncio.get_running_loop().time()))
+            try:
+                user = await wait_for(lambda e: (e["type"] == "transcript" and e["role"] == "user")
+                                      or e["type"] == "ended", turn_timeout)
+                turn["user"] = user.get("text", "")
+                if report["ended"]:
+                    break
+                reply = await wait_for(lambda e: (e["type"] == "transcript" and e["role"] == "assistant"
+                                                  and e.get("kind") == "reply") or e["type"] == "ended", turn_timeout)
+                turn["reply"] = reply.get("text", "")
+            except TimeoutError:
+                report["errors"].append(f"turn {question!r}: timed out")
+            if report["ended"]:
+                break
+            # Keep the line open (silence) until the reply has been heard, as a listener would.
+            try:
+                await wait_for(lambda e: e == {"type": "state", "state": "listening"} or e["type"] == "ended",
+                               turn_timeout)
+            except TimeoutError:
+                report["errors"].append(f"turn {question!r}: the reply never finished")
+        if report["ended"] is None:
+            try:
+                await wait_for(lambda e: e["type"] == "ended", end_timeout)
+            except TimeoutError:
+                report["errors"].append("the call did not end after the goodbye")
+                await ws.send_json({"type": "hangup"})
+                await wait_for(lambda e: e["type"] == "ended", 10)
+        reader.cancel()
+    report["problems"] = check(report)
+    return report
+
+
+def check(report) -> list[str]:
+    """What the smoke run requires (VUC-D1, vuc_d1_smoke_gpu); empty when it passes."""
+    problems = []
+    if not report["opening"]["text"] or report["opening"]["secs"] is None:
+        problems.append("no opening reply (or it was never heard)")
+    for turn in report["turns"][:-1]:  # the last says goodbye
+        if not turn["user"]:
+            problems.append(f"no transcript for {turn['question']!r}")
+        if not turn["reply"]:
+            problems.append(f"no reply to {turn['question']!r}")
+    if report["ended"] != "user_requested":
+        problems.append(f"the call did not end user_requested (it ended {report['ended']!r})")
+    return problems + list(report.get("errors", []))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--server", default="ws://127.0.0.1:8790/call-demo/ws")
+    ap.add_argument("--talker", choices=["minicpm", "cascade"], required=True)
+    ap.add_argument("--wav-dir", help="q1.wav, q2.wav, ... instead of say -o")
+    ap.add_argument("--out", help="write the report (JSON) here")
+    opts = ap.parse_args(argv)
+    with tempfile.TemporaryDirectory() as tmp:
+        wavs = ([Path(opts.wav_dir) / f"q{i}.wav" for i in range(1, len(QUESTIONS) + 1)] if opts.wav_dir
+                else say_wavs(QUESTIONS, Path(tmp)))
+        report = asyncio.run(run_call(opts.server, talker=opts.talker, fixtures=list(zip(QUESTIONS, wavs))))
+    text = json.dumps(report, indent=1)
+    if opts.out:
+        Path(opts.out).write_text(text)
+    print(text)
+    print("PASS" if not report["problems"] else f"FAIL: {report['problems']}", file=sys.stderr)
+    return 0 if not report["problems"] else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
