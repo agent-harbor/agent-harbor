@@ -13,20 +13,10 @@
  * wizard's runtime.
  */
 
-import { createRequire } from 'module';
-import { pathToFileURL } from 'url';
-import { defineConfig, type PluginOption } from 'vite';
+import tailwindcss from '@tailwindcss/vite';
+import { defineConfig } from 'vite';
 import solid from 'vite-plugin-solid';
 import path from 'path';
-
-// Tailwind is the WebUI's (webui/app declares it): the wizard compiles the
-// WebUI's own stylesheet, so it uses the WebUI's Tailwind, resolved from the
-// WebUI's workspace, rather than a second declaration whose lockfile change
-// would need a repin of the Nix WebUI dependency pins (`just repin-webui-deps`).
-const webuiRequire = createRequire(path.resolve(__dirname, '../webui/app/package.json'));
-const { default: tailwindcss } = (await import(
-  pathToFileURL(webuiRequire.resolve('@tailwindcss/vite')).href
-)) as { default: () => PluginOption };
 
 export default defineConfig({
   plugins: [tailwindcss(), solid()],

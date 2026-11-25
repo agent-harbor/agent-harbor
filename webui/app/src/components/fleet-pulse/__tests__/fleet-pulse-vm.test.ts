@@ -57,7 +57,9 @@ describe('the strip', () => {
   it('names the binding resource from the balance', async () => {
     const vm = await scenario('above');
     expect(vm.balanceWord()).toBe('Compute');
-    expect(vm.headline()).toBe('Limited by compute: 9 of 19 sessions');
+    expect(vm.headline()).toBe(
+      'The current bottleneck is machines: 9 sessions can run; 19 could without it.',
+    );
   });
 
   it('says a gap is a gap: today a server serves the activity, not the balance', async () => {
@@ -171,6 +173,24 @@ describe('waiting and CPU', () => {
     const vm = vmFor(createStandInFleetPulseServices({ scenario: 'onTarget', cpu: 'overloaded' }));
     await settle();
     expect(vm.cpu()).toMatchObject({ online: 6, offline: 0, overloaded: 4 });
+  });
+
+  it('keeps the fleet CPU over the hour: the server history, then one sample per read', async () => {
+    const vm = vmFor(createStandInFleetPulseServices({ scenario: 'onTarget', cpu: 'overloaded' }));
+    await settle();
+    const stats = vm.cpuStats();
+    // A sample a minute for the hour before the read, and the read's own at the end.
+    expect(stats.length).toBeGreaterThanOrEqual(60);
+    expect(stats[stats.length - 1]).toMatchObject({ online: 6, total: 6, overloaded: 4 });
+    expect(vm.cpuNow()!.max!).toBeGreaterThan(vm.cpuNow()!.mean!);
+    expect(vm.cpuWords()).toMatch(/^fleet CPU load \d+% on average, highest \d+%, lowest \d+%/);
+  });
+
+  it('starts the CPU at the first read when the server keeps no history', async () => {
+    const vm = vmFor(createStandInFleetPulseServices({ scenario: 'today' }));
+    await settle();
+    expect(vm.cpuStats()).toEqual([]);
+    expect(vm.cpuWords()).toBe('fleet CPU not reported');
   });
 });
 

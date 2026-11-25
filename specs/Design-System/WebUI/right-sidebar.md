@@ -364,7 +364,7 @@ running`, `● waiting for review`, `● landing`, each with the word and a
   in ≤ 150 ms, ease-out; content reflows (RSB-27, RSB-38); the URL does not
   change; the toggle shows its maximized state (`data-maximized`) in a way
   visible in a screenshot (filled glyph or brand tint). With
-  `prefers-reduced-motion: reduce` the width changes without animation.
+  motion off (Design-System.md § Motion) the width changes without animation.
 - **RSB-47** **Hidden / collapsed** (`pages-taskdetails--right-collapsed`):
   no remnant strip, no orphan border; the centre takes the room.
 - **RSB-48** Switching the centre view (GUI/TUI/LLM) leaves the sidebar's
@@ -519,7 +519,7 @@ radius`. In light, the tone text uses the 600-weight hues (≥ 4.5:1 on
   identified at rest.
 - **RSB-74** Motion: tab underline and chevron rotations ≤ 150 ms; the
   maximize width animation ≤ 150 ms; skeleton pulses and the ring
-  animations stop under `prefers-reduced-motion: reduce`. No motion on
+  animations stop with motion off (Design-System.md § Motion). No motion on
   poll refresh.
 - **RSB-75** Popups (file list, `?` menu, advanced panel, range-comment
   popover) close on Escape and outside click and return focus to their

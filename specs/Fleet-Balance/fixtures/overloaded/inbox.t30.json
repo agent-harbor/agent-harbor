@@ -1,0 +1,172 @@
+{
+  "items": [
+    {
+      "id": "inbox-sim-0035",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0035",
+        "title": "Port the parser to the new API",
+        "host": "build-03",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 1,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:21:06Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0102",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0102",
+        "title": "Tidy the release notes",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 2,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T11:23:28Z"
+    },
+    {
+      "id": "inbox-sim-0085",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0085",
+        "title": "Profile the slow dashboard query",
+        "host": "build-03",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 3,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:24:43Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0104",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0104",
+        "title": "Fix the flaky sync test",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 4,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:25:31Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0054",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0054",
+        "title": "Tidy the release notes",
+        "host": "mac-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 5,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T11:26:12Z"
+    },
+    {
+      "id": "inbox-sim-0101",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0101",
+        "title": "Profile the slow dashboard query",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 6,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:27:22Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0093",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0093",
+        "title": "Profile the slow dashboard query",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 7,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T11:28:11Z"
+    },
+    {
+      "id": "inbox-sim-0110",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0110",
+        "title": "Tidy the release notes",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 8,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:28:37Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0098",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0098",
+        "title": "Review the cache eviction plan",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 9,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:29:30Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0109",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0109",
+        "title": "Profile the slow dashboard query",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 10,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:29:47Z",
+      "question": "Which of the two approaches should I take?"
+    }
+  ],
+  "generatedAt": "2026-11-24T11:30:00Z"
+}

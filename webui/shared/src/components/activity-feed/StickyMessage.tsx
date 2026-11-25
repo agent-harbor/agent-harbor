@@ -13,7 +13,7 @@
  * part of the message itself is still visible below the band no copy is
  * shown; the next human message reaching the top replaces it (sticky
  * section headers). A click or Enter scrolls to the message (smooth unless
- * reduced motion) and opens it.
+ * motion is off) and opens it.
  *
  * It is an overlay: a zero-height `position: sticky` anchor at the top of
  * the scroller, so nothing reflows. The page's outstanding feedback rows
@@ -27,6 +27,7 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
 import { PersonMark, authorColor } from './marks.js';
+import { motionDuration, motionEnabled, scrollBehavior } from '../../lib/motion.js';
 import type { FeedItem } from '../../lib/activity-feed/feed-items.js';
 import type { Expansion } from './expansion.js';
 
@@ -52,9 +53,6 @@ export interface StickyMessageProps {
   /** Called before the jump (the harness leaves follow mode). */
   onJump?: () => void;
 }
-
-const reducedMotion = () =>
-  typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /** One line of a message: markdown markers and whitespace runs dropped. */
 function oneLine(text: string): string {
@@ -86,10 +84,10 @@ export function StickyMessage(props: StickyMessageProps) {
     const was = current();
     if (id === was) return;
     clearTimeout(leaveTimer);
-    if (was && !reducedMotion()) {
+    if (was && motionEnabled()) {
       // A swap cross-fades: the old copy fades out under the new one.
       setLeaving(was);
-      leaveTimer = setTimeout(() => setLeaving(undefined), FADE_MS);
+      leaveTimer = setTimeout(() => setLeaving(undefined), motionDuration(FADE_MS));
     } else setLeaving(undefined);
     setCurrent(id);
   };
@@ -150,7 +148,7 @@ export function StickyMessage(props: StickyMessageProps) {
     if (item && item.moreLines > 0 && expansion.level(id) === 0) expansion.setLevel(id, 1);
     // After the open has laid out: the row's top under the zone (scroll-padding-top).
     requestAnimationFrame(() => {
-      row.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'instant' : 'smooth' });
+      row.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
       const target =
         row.tabIndex >= 0
           ? row

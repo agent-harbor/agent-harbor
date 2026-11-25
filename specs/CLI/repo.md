@@ -743,6 +743,25 @@ fallback is on `PATH`). A command that needs the host fails with the same text.
 <!-- M2P-A2 (the `automation-host` check and its three issue ids):
 Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 
+**Snapshot daemon replacement (`snapshot-daemon`, added 2026-11-25, milestone
+IS-M6).** The privileged snapshot daemon keeps the state of a replacement it
+has not made yet in `/run/agentharborfsd/replacement-status.json`
+([Daemon-Hot-Upgrades.md § Under OpenRC: idle re-exec](../Daemon-Hot-Upgrades.md#under-openrc-idle-re-exec),
+"Deadline"; approved by Zahary Karadjov, 2026-11-25). This check reads that
+file and nothing else; it connects to no socket. A `pending` state is the
+`info` finding `snapshot-daemon.replacement-pending` and leaves the status
+`ok`; an `overdue` or `failed` state is the `error` finding
+`snapshot-daemon.replacement-overdue` or `snapshot-daemon.replacement-failed`
+and makes the status `failed`. Each summary names the running version and,
+when known, the activated one; the detail names the live work by kind and
+count, how long it has waited against its deadline (or the failure's reason),
+and `sudo rc-service ah-fs-snapshots-daemon restart` as the step that forces
+the replacement, stopping that work. There is no fix action: forcing it stops
+live work, which is the operator's decision. No file is `ok`; a host without
+`/run/agentharborfsd` (no system snapshot daemon, and every platform but
+Linux) is `not-applicable`; a file the user cannot read (not a member of
+`agent-harbor`) or cannot parse is `unknown`, with no finding.
+
 **Daemon resource pressure (`daemon.fd-pressure`, `daemon.udp-sockets`,
 `daemon.host-udp-pressure`).** The `daemon` check also reports whether the
 daemon is leaking descriptors, so a fleet check-in sees a leak days before it

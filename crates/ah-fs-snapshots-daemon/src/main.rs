@@ -118,6 +118,25 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     replace_via: Option<PathBuf>,
 
+    /// How long live work may hold a replacement requested through
+    /// --replace-via before it is overdue (24h by default). Takes the syntax
+    /// of --idle-exit-after.
+    ///
+    /// An overdue replacement is not forced: the daemon keeps serving on its
+    /// old binary and still replaces itself at its first moment without live
+    /// work. It logs `replacement_overdue` at error level, once a day while
+    /// overdue, and keeps the overdue state in replacement-status.json beside
+    /// its socket, where `ah health` and `rc-service ah-fs-snapshots-daemon
+    /// upgrade` read it (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle
+    /// re-exec", "Deadline").
+    #[arg(
+        long,
+        value_name = "DURATION",
+        value_parser = parse_idle_period,
+        default_value = "24h"
+    )]
+    replacement_deadline: std::time::Duration,
+
     #[command(flatten)]
     logging: ah_logging::CliLoggingArgs,
 }
@@ -133,7 +152,17 @@ impl PidFileGuard {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, std::process::id().to_string())?;
+        // Written under a temporary name and renamed into place, so a reader
+        // never sees an empty file and every image that starts, including
+        // one an idle re-exec started in the same process, gives the file a
+        // new inode. `rc-service ah-fs-snapshots-daemon upgrade` reads that
+        // change as "the daemon was replaced".
+        let temporary = path.with_extension(format!("pid.{}", std::process::id()));
+        std::fs::write(&temporary, std::process::id().to_string())?;
+        if let Err(error) = std::fs::rename(&temporary, &path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
         Ok(Self { path })
     }
 }
@@ -395,6 +424,7 @@ async fn main() -> Result<()> {
             runtime_version = std::env::var("AH_RUNTIME_VERSION").unwrap_or_default(),
             idle_exit_after_secs = args.idle_exit_after.map(|period| period.as_secs()),
             replace_via = args.replace_via.as_ref().map(|path| path.display().to_string()),
+            replacement_deadline_secs = args.replacement_deadline.as_secs(),
             "Running in socket mode"
         );
         run_socket_mode(
@@ -402,7 +432,10 @@ async fn main() -> Result<()> {
             daemon_state,
             signals,
             args.idle_exit_after,
-            args.replace_via,
+            ReplacementOptions {
+                replace_via: args.replace_via,
+                deadline: args.replacement_deadline,
+            },
         )
         .await?;
     }
@@ -491,9 +524,11 @@ fn notify_stopping() {
     }
 }
 
-/// Parse `--idle-exit-after`: whole seconds, or a whole number with an `s`,
-/// `m`/`min` or `h` suffix (`600`, `600s`, `10m`, `10min`, `1h`). Zero is
-/// refused, because it would exit before the first client could connect.
+/// Parse `--idle-exit-after` and `--replacement-deadline`: whole seconds, or
+/// a whole number with an `s`, `m`/`min` or `h` suffix (`600`, `600s`, `10m`,
+/// `10min`, `1h`). Zero is refused: an idle period of zero would exit before
+/// the first client could connect, and a deadline of zero would report every
+/// deferred replacement as overdue at once.
 ///
 /// Only the unix `Args` parser calls it; tests keep it on every platform.
 #[cfg(any(unix, test))]
@@ -516,7 +551,7 @@ fn parse_idle_period(value: &str) -> std::result::Result<std::time::Duration, St
     };
     let secs = amount.checked_mul(unit_secs).ok_or_else(|| format!("'{value}' is too long"))?;
     if secs == 0 {
-        return Err("the idle period must be longer than zero".to_string());
+        return Err("the duration must be longer than zero".to_string());
     }
     Ok(std::time::Duration::from_secs(secs))
 }
@@ -720,11 +755,7 @@ fn replace_image(
     };
     let version = env!("CARGO_PKG_VERSION");
     let runtime_version = std::env::var("AH_RUNTIME_VERSION").unwrap_or_default();
-    let replaced_version = if runtime_version.is_empty() {
-        version.to_string()
-    } else {
-        format!("{version}/{runtime_version}")
-    };
+    let replaced_version = replacement::running_version();
     let environment = replacement::reexec_environment(
         std::env::vars_os(),
         fd,
@@ -754,13 +785,21 @@ fn replace_image(
     (listener, reason)
 }
 
+/// How idle re-exec is configured: `--replace-via` and
+/// `--replacement-deadline`.
+#[cfg(unix)]
+struct ReplacementOptions {
+    replace_via: Option<PathBuf>,
+    deadline: std::time::Duration,
+}
+
 #[cfg(unix)]
 async fn run_socket_mode(
     socket_path: PathBuf,
     state: Arc<DaemonState>,
     mut signals: ShutdownSignals,
     idle_exit_after: Option<std::time::Duration>,
-    replace_via: Option<PathBuf>,
+    replacement_options: ReplacementOptions,
 ) -> Result<()> {
     debug!(operation = "server_init", socket_path = %socket_path.display(), "Initializing daemon server");
 
@@ -777,10 +816,28 @@ async fn run_socket_mode(
             "Replaced the previous image on its listening socket (idle re-exec)"
         );
     }
-    let launcher = trusted_replace_via(replace_via);
+    // This image is the one the launcher resolved, so any replacement state
+    // an earlier image kept (pending, overdue or failed) is settled: a new
+    // image runs (specs/Daemon-Hot-Upgrades.md, "Deadline": the state is
+    // removed once replaced).
+    let status_path = replacement::status_file_for(&socket_path);
+    if let Err(error) = replacement::remove_status(&status_path) {
+        tracing::warn!(
+            operation = "replacement_status_remove_failed",
+            path = %status_path.display(),
+            error = %error,
+            "Cannot remove the replacement status file of an earlier image"
+        );
+    }
+    let launcher = trusted_replace_via(replacement_options.replace_via);
     let mut server = server
         .with_idle_exit_after(idle_exit_after)
-        .with_replacement(launcher.as_ref().map(|_| replacement::ReplacementRequest::new()));
+        .with_replacement(launcher.as_ref().map(|_| replacement::ReplacementRequest::new()))
+        .with_replacement_reporter(replacement::ReplacementReporter::new(
+            replacement_options.deadline,
+            Some(status_path),
+            launcher.clone(),
+        ));
     let request = server.replacement_request().cloned();
     debug!(
         operation = "server_created",
@@ -816,6 +873,7 @@ async fn run_socket_mode(
             launcher = %launcher.display(),
             "The daemon's image was not replaced; the running version keeps serving"
         );
+        server.report_replacement_failed(&reason);
         if let Some(request) = &request {
             request.clear();
         }

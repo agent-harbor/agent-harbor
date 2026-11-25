@@ -772,6 +772,8 @@ impl SnapshotRecord {
 pub struct BranchRecord {
     pub id: String,
     pub parent: Option<String>,
+    /// The branch's genesis parent, when it has one; it may be deleted.
+    pub parent_branch: Option<String>,
     pub name: Option<String>,
     pub cleanup_token: Option<String>,
 }
@@ -781,6 +783,7 @@ impl BranchRecord {
         Self {
             id: bytes_to_string(proto.id),
             parent: Some(bytes_to_string(proto.parent)).filter(|s| !s.is_empty()),
+            parent_branch: Some(bytes_to_string(proto.parent_branch)).filter(|s| !s.is_empty()),
             name: proto.name.map(bytes_to_string),
             cleanup_token: cleanup_token.map(bytes_to_string),
         }

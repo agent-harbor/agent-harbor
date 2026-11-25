@@ -7,7 +7,16 @@
 
 import { render } from 'solid-js/web';
 
+import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
+
+import { followWebuiMotion } from '../ui-motion';
 import { HealthPage } from './health-page';
+
+// The page follows the WebUI's `ui.motion` and `ui.motionSpeed`: the root's
+// `data-motion` (index.html's motion-off rule) and `--motion-scale`
+// (Design-System.md § Motion, "Other surfaces").
+startMotion();
+void followWebuiMotion(window.agentHarborHealth?.uiMotion?.bind(window.agentHarborHealth));
 
 const root = document.getElementById('root');
 if (root) {
