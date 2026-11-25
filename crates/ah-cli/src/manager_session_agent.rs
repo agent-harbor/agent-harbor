@@ -131,6 +131,47 @@ pub fn layered_manager_account(provenance: &Provenance) -> Result<Option<String>
         .map(|(_, ManagerAccount(name))| name))
 }
 
+/// The environment variable that sets `manager.executor`.
+pub const MANAGER_EXECUTOR_ENV_VAR: &str = "AH_MANAGER_EXECUTOR";
+
+const MANAGER_EXECUTOR_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_EXECUTOR_ENV_VAR,
+    env_key: "manager-executor",
+    env_label: "Manager executor",
+    file_key: "manager.executor",
+    file_label: "[manager] executor",
+    expected: "an executor name or id as --executor names one",
+};
+
+/// A `manager.executor` value: an executor name or id, as `ah task create
+/// --executor` takes it. A blank one is refused: it names no executor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManagerExecutor(String);
+
+impl std::str::FromStr for ManagerExecutor {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err("a Manager executor must name an executor".to_string());
+        }
+        Ok(Self(name.to_string()))
+    }
+}
+
+/// `manager.executor` as the precedence chain resolved it, read as
+/// `manager.account` is ([`layered_manager_account`]): the executor an
+/// unpinned Manager session runs on (`specs/Configuration.md` → `[manager]`
+/// Section; `specs/Manager-Agent.md` FM-AREQ51). `None` when no layer sets
+/// it. A blank value, or one that is not a string, is an error naming its
+/// layer.
+pub fn layered_manager_executor(provenance: &Provenance) -> Result<Option<String>> {
+    Ok(MANAGER_EXECUTOR_SETTING
+        .effective::<ManagerExecutor>(provenance)?
+        .map(|(_, ManagerExecutor(name))| name))
+}
+
 /// The environment variable that sets `manager.acp-command`.
 pub const MANAGER_ACP_COMMAND_ENV_VAR: &str = "AH_MANAGER_ACP_COMMAND";
 
@@ -704,6 +745,75 @@ mod tests {
             let error = account(dir, user, env).expect_err("refused");
             let message = format!("{error:#}");
             assert!(message.contains("account"), "{message}");
+            assert!(message.contains(layer), "{message}");
+        }
+    }
+
+    /// The executor's layers through the real loader: the user file's
+    /// `[manager]` body, and `AH_MANAGER_EXECUTOR`.
+    fn executor(dir: &Path, user: &str, env: Option<&str>) -> Result<Option<String>> {
+        let paths = config_core::paths::Paths {
+            system: write(dir, "system", &body(None, None)),
+            user: write(dir, "user", user),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        let _env = crate::test_env::EnvSnapshot::take();
+        match env {
+            Some(value) => unsafe { std::env::set_var(MANAGER_EXECUTOR_ENV_VAR, value) },
+            None => unsafe { std::env::remove_var(MANAGER_EXECUTOR_ENV_VAR) },
+        }
+        let resolved = config_core::load_all(&paths, None).expect("load layers");
+        assert!(
+            resolved.layer_errors.is_empty(),
+            "every layer must load with [manager] executor: {:?}",
+            resolved.layer_errors
+        );
+        layered_manager_executor(&resolved.provenance)
+    }
+
+    /// `manager.executor` is read from the files and the environment, the
+    /// environment above the user file; unset, no executor is named.
+    ///
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_the_manager_executor_follows_the_precedence_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        assert_eq!(executor(dir, &body(None, None), None).unwrap(), None);
+        assert_eq!(
+            executor(dir, "[manager]\nexecutor = \"box-1\"\n", None).unwrap().as_deref(),
+            Some("box-1"),
+            "the user file"
+        );
+        assert_eq!(
+            executor(dir, "[manager]\nexecutor = \"box-1\"\n", Some("box-2"))
+                .unwrap()
+                .as_deref(),
+            Some("box-2"),
+            "the environment beats the user file"
+        );
+    }
+
+    /// An executor that is not a string, or is blank, is refused, naming its
+    /// layer.
+    ///
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_malformed_manager_executor_names_its_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        for (user, env, layer) in [
+            ("[manager]\nexecutor = 3\n", None, "user"),
+            ("[manager]\nexecutor = \"  \"\n", None, "user"),
+            ("ui = \"tui\"\n", Some(""), "AH_MANAGER_EXECUTOR"),
+        ] {
+            let error = executor(dir, user, env).expect_err("refused");
+            let message = format!("{error:#}");
+            assert!(message.contains("executor"), "{message}");
             assert!(message.contains(layer), "{message}");
         }
     }

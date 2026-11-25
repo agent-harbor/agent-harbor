@@ -540,7 +540,7 @@ Manager decisions (fsa-mgr; reversible by the operator):
   step by step.
 - *(4) The history migration runs on the first history open*, not at
   daemon start, so a keychain prompt never blocks startup.
-- *(5) The coding-session index moves with the two-step backlog* (fsa-mgr
+- *(5, replaced 2026-11-25) The coding-session index moves with the two-step backlog* (fsa-mgr
   manager decision, 2026-11-18; reversible by the operator). Its entries go
   to =history.sqlite=; the backlog reads the sessions and recordings of
   =daemon.sqlite= with a keyset cursor in pages of about the requested
@@ -552,6 +552,15 @@ Manager decisions (fsa-mgr; reversible by the operator):
   PostgreSQL the index is unchanged.
 
 *** Decision (2026-11-24, operator)
+
+- *(5') One FTS index for coding sessions and chat history* (Zahary
+  Karadjov, 2026-11-25, relayed by fsa-mgr; replaces (5)). The coding-session
+  index leaves the per-session token rows (=chat_session_tokens=) for the
+  same FTS5 tables as the history on SQLite, and stemmed =tsvector= plus
+  =pg_trgm= on PostgreSQL; index features are a per-store setting, and
+  identifier parts are an extra token stream. Spec:
+  Encrypted-Chat-History-Database.md "The coding-session index moves onto
+  FTS5"; the measurement is FSA13's re-run (Fleet-Session-Archive).
 
 - *(3c') Any non-sandboxed process of the user loads the daemon key
   itself* (Zahary Karadjov, relayed by fsa-mgr; replaces (3c)). Any Agent

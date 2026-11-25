@@ -19,6 +19,7 @@ export const WelcomeScreen = (props: WelcomeScreenProps) => {
       {/* In the order the steps run (User-Onboarding.md § GUI Step 1). */}
       <ul>
         <li>Connecting your Agent Harbor account and syncing your credential vault</li>
+        <li>Choosing a theme</li>
         <li>Choosing how Agent Harbor runs on this computer</li>
         <li>Platform setup (macOS only)</li>
         <li>

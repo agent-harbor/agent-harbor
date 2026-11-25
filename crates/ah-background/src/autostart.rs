@@ -45,8 +45,13 @@ pub const WINDOWS_RUN_VALUE_NAME: &str = BACKGROUND_APP.display_name;
 /// and must stop at logout while that display still exists
 /// (specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
 /// AppImage", rule 4).
+///
+/// Relaunched after a crash on every platform that can be, throttled as the
+/// daemon's registration is (STL-M4, operator, 2026-11-18): the one definition
+/// is [`ah_core::resident::start_at_startup::background_spec`], which `ah
+/// server autostart` registers too.
 pub fn background_spec(binary_path: impl Into<PathBuf>) -> AutostartSpec {
-    AutostartSpec::new(BACKGROUND_APP, binary_path).with_graphical_session()
+    ah_core::resident::start_at_startup::background_spec(binary_path)
 }
 
 /// The argument that makes a packaged AppImage start the Background Process
@@ -92,6 +97,7 @@ pub fn appimage_background_spec(
         .with_environment(environment)
         .with_condition_file_is_executable(image)
         .with_graphical_session()
+        .with_keep_alive_after_failure(true)
 }
 
 /// The directory the AppImage runtime extracts `image` into under `base`:
@@ -254,7 +260,9 @@ pub fn install_report_line(status: &AutostartStatus) -> &'static str {
 
 /// The Tier-1 launcher's registration, pointing at the running executable.
 pub fn background_spec_for_current_exe() -> anyhow::Result<AutostartSpec> {
-    AutostartSpec::current_exe(BACKGROUND_APP)
+    Ok(background_spec(std::env::current_exe().map_err(|err| {
+        anyhow::anyhow!("failed to resolve the current executable: {err}")
+    })?))
 }
 
 /// An engine bound to the Tier-1 launcher on an explicit platform and path root.

@@ -33,7 +33,8 @@ test.describe('home: the conversation page', () => {
     await expect(page.getByLabel('Model selection')).toHaveCount(0);
     await expect(page.getByTestId('home-send-to-chip')).toHaveCount(0);
     await expect(page.getByTestId('home-changes-sidebar')).toBeVisible();
-    await expect(page.getByTestId('home-mock-badge')).toContainText('conversations');
+    // Production shows no fixture data, so there is no fixture banner (HOME-27).
+    await expect(page.getByTestId('home-mock-badge')).toHaveCount(0);
   });
 
   test("a double click on the sidebar toggle maximizes the left sidebar; Escape and the toggle's click restore it, its double click hides it", async ({

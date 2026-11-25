@@ -189,6 +189,7 @@ ah-rest-api-contract = { workspace = true }
 ah-session-view = { workspace = true }
 
 # HTTP client for internal calls
+ah-composer-complete = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-running-agent = { workspace = true }

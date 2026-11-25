@@ -438,16 +438,13 @@ fn collect_electron(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
         add_path_component(inventory, "Electron", source, &capture[1]);
     }
 
-    for marker in [
-        "build-resources/installer.nsh",
-        "build-resources/msiWinFsp.cjs",
-    ] {
-        if content.contains(marker) {
-            add_component(inventory, "Windows", source, marker);
-        }
+    // The MSI is the only Windows installer (MSI1 (b), 2026-11-25).
+    let marker = "build-resources/msiWinFsp.cjs";
+    if content.contains(marker) {
+        add_component(inventory, "Windows", source, marker);
     }
 
-    if content.contains("target: nsis") || content.contains("target: msi") {
+    if content.contains("target: msi") {
         add_component(inventory, "Windows", source, "windows-installer");
     }
     // The Linux AppImage is the Electron app's own release artifact. It is
@@ -697,7 +694,6 @@ fn collect_installers(root: &Path, inventory: &mut BTreeSet<InventoryItem>) {
     for source in [
         "install/install-native.sh",
         "install/install.sh",
-        "electron-app/build-resources/installer.nsh",
         "electron-app/build-resources/msiWinFsp.cjs",
     ] {
         if root.join(source).exists() {
@@ -987,12 +983,10 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
         | "packaging/nfpm/scripts/preremove.sh"
         | "packaging/homebrew/agent-harbor.rb"
         | "packaging/homebrew/agent-harbor.rb.cask"
-        | "build-resources/installer.nsh"
         | "build-resources/msiwinfsp.cjs"
         | "windows-installer"
         | "install/install-native.sh"
         | "install/install.sh"
-        | "electron-app/build-resources/installer.nsh"
         | "electron-app/build-resources/msiwinfsp.cjs" => ComponentRequirement {
             canonical: "Package hooks and installer scripts",
             aliases: &["package hooks and installer scripts"],
@@ -1056,7 +1050,7 @@ fn channel_is_documented(channel: &str, packaged_in: &str) -> bool {
         ("nFPM", &["nfpm", "native linux", "linux"][..]),
         ("Homebrew", &["homebrew", "cask", "macos"][..]),
         ("Electron", &["electron", "selected bundles", "windows"][..]),
-        ("Windows", &["windows", "nsis", "msi", "electron"][..]),
+        ("Windows", &["windows", "msi", "electron"][..]),
         ("Portable", &["portable", "tarball"][..]),
     ]);
 

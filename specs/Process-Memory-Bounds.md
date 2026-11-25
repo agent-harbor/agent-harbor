@@ -182,12 +182,12 @@ reported once, and the process is unguarded until it succeeds again.
 `AH_MEMORY_CAP_AGENT_LAUNCHER`, `AH_MEMORY_CAP_DAEMON`) sets one component's
 cap, `AH_MEMORY_CAP` every other's:
 
-| Value                               | Cap                                                   |
-| ----------------------------------- | ----------------------------------------------------- |
-| unset                               | the smaller of 25 % of the available memory and 8 GiB |
-| `<n>`, `<n>KiB`, `<n>MiB`, `<n>GiB` | that many bytes                                       |
-| `<p>%`                              | `p` % of the available memory                         |
-| `off`                               | no guard                                              |
+| Value                               | Cap                                                                       |
+| ----------------------------------- | ------------------------------------------------------------------------- |
+| unset                               | the smaller of 25 % of the available memory and 8 GiB (the daemon: 2 GiB) |
+| `<n>`, `<n>KiB`, `<n>MiB`, `<n>GiB` | that many bytes                                                           |
+| `<p>%`                              | `p` % of the available memory                                             |
+| `off`                               | no guard                                                                  |
 
 The available memory is the host's `MemTotal`, or the lowest `memory.max` of
 the process's cgroup (v2) and its ancestors when that is lower, so that a
@@ -195,6 +195,15 @@ process in a memory-limited unit or container is stopped by its guard before
 the cgroup's OOM killer. A value that does not parse is reported once and the
 default applies. The wrappers and the daemon measured on bare-004 run at
 0.1–0.8 GB, so the default leaves an order of magnitude of headroom.
+
+The daemon's default stops at 2 GiB rather than 8 GiB. One daemon serves the
+whole host, and its sessions need the memory: on a 30 GB workstation
+(xps-nixos, 2026-11-24) an 8 GiB default would have let a daemon growing at
+1.8 GB/h reach 7.5 GiB, a quarter of the host, and that daemon wedged the host
+for ten hours at 6.7 GB before the kernel killed it. A healthy daemon stays
+under 0.8 GB (0.5 GB after 3 h 22 min on bare-004, 2026-11-24), so 2 GiB is
+still more than twice its size, and a daemon stopped at its cap is started
+again by the next `ah` command that needs it.
 
 The cap is per process: it stops one runaway process, which is the failure
 seen in the field. It does not bound the sum of several guarded processes;

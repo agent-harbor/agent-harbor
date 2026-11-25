@@ -4953,6 +4953,15 @@ test-install-script-windows-served *ARGS:
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
 
+# Windows binaries are signed inside electron-builder (MSI4 (a)): the hook and
+# its wiring in electron-builder.yml and release.yml, its argument handling,
+# and the check that the update metadata hashes the signed installers. No
+# Windows host: signing itself is proved by the release job's checks.
+test-windows-signing:
+    @python3 "{{root-dir}}/tests/windows_signing_contract_test.py"
+    @python3 "{{root-dir}}/tests/check_windows_update_metadata_test.py"
+    @node --test "{{root-dir}}/tests/custom_sign_hook_test.cjs"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
@@ -5395,6 +5404,11 @@ test-private-submodule-checkout-contract:
 # job exports REPROBUILD_REPO_ROOT before its first repro step.
 test-workflow-reprobuild-paths-contract:
     @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
+
+# Validate that every workflow runs metacraft-github-actions at a full commit
+# SHA, and that setup-dev-env's pin names the ref it was taken from.
+test-workflow-action-pins-contract:
+    @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
 
 # Validate that the manual release publisher keeps least-privilege tokens,
 # env-only inputs and a fail-closed expected artifact set.
@@ -6212,8 +6226,8 @@ notarize-local *args:
     fi
     ./scripts/notarize-local.sh {{ args }}
 
-# Run the local Windows signing pipeline: build → sign → verify
-# Requires WIN_CSC_LINK (local dev) or AZURE_KEY_VAULT_URI (production).
+# Run the local Windows signing pipeline: build (signing inside electron-builder) → verify
+# Requires WIN_CSC_LINK (local dev) or AZURE_CODE_SIGNING_ENDPOINT (production).
 # Run `just user-setup` first to generate a self-signed certificate.
 sign-windows-local *args:
     #!/usr/bin/env bash
@@ -9148,7 +9162,8 @@ build-cli-windows-arm64:
 # Electron Windows Desktop Application
 # ============================================================================
 # Build Electron-based desktop application for Windows.
-# Produces NSIS (.exe) and MSI installers.
+# Produces the MSI installer, the only Windows installer (MSI1 (b), Zahary
+# Karadjov, 2026-11-25; specs/Packaging.md § Windows Packaging).
 #
 # The Electron app bundles:
 #   - ah.exe (for spawning `ah webui` subprocess; voice features compiled in)
@@ -9168,37 +9183,23 @@ provision-voice-models-windows:
     @echo "Provisioning bundled voice models for the Windows package..."
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile windows-package
 
-# electron-builder 26 takes the NSIS toolset and signtool from variables that
+# electron-builder 26 takes signtool from a variable that
 # scripts/electron-builder-windows-toolsets.sh sets from the realized
-# electron-builder-* packages of repro.nim (see the script for the mapping).
+# electron-builder-win-code-sign package of repro.nim (see the script).
 
-# Build Electron app for Windows x64 (NSIS + MSI)
+# Build Electron app for Windows x64 (the MSI)
 build-electron-windows-x64: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron app for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --x64
     @echo "Windows packages built in electron-app/release/"
 
-# Build Electron app for Windows arm64 (NSIS + MSI)
+# Build Electron app for Windows arm64 (the MSI)
 build-electron-windows-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron app for Windows arm64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --arm64
     @echo "Windows arm64 packages built in electron-app/release/"
-
-# Build Electron NSIS installer only for Windows x64
-build-electron-windows-nsis: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
-    @echo "Building Electron NSIS installer for Windows x64..."
-    cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --x64
-    @echo "NSIS installer built in electron-app/release/"
-
-# Build Electron NSIS installer only for Windows arm64
-build-electron-windows-nsis-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
-    @echo "Building Electron NSIS installer for Windows arm64..."
-    cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --arm64
-    @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows x64
 build-electron-windows-msi: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
