@@ -10,7 +10,7 @@
  * `data-motion` and `--motion-scale` (lib/motion-setting.ts). Motion driven
  * from script goes through this module instead:
  *
- *   el.scrollIntoView({ behavior: scrollBehavior() })   smooth only when on
+ *   scrollIntoView(el, { block: 'start' })             smooth only when on
  *   setTimeout(done, motionDuration(120))              0 when off, scaled by the speed
  *   if (motionEnabled()) startTween()                  a requestAnimationFrame tween
  *
@@ -81,6 +81,20 @@ export function motionDuration(ms: number): number {
 /** The `behavior` of a script scroll: `smooth` when motion is on, else `auto`. */
 export function scrollBehavior(): ScrollBehavior {
   return motionEnabled() ? 'smooth' : 'auto';
+}
+
+/**
+ * Scrolls `element` into view with the motion's behaviour (`scrollBehavior()`).
+ * A no-op when the element is missing or the environment has no
+ * `Element.scrollIntoView` (jsdom, some embedded views), so a scroll queued
+ * from an effect or a microtask cannot throw where nothing is laid out.
+ */
+export function scrollIntoView(
+  element: Element | null | undefined,
+  options: Omit<ScrollIntoViewOptions, 'behavior'> = {},
+): void {
+  if (!element || typeof element.scrollIntoView !== 'function') return;
+  element.scrollIntoView({ ...options, behavior: scrollBehavior() });
 }
 
 function show(): void {

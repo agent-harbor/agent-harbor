@@ -15,6 +15,7 @@ import {
   motionSetting,
   onMotionChoice,
   scrollBehavior,
+  scrollIntoView,
   setMotionSetting,
   setMotionSpeed,
   startMotion,
@@ -177,6 +178,23 @@ describe('the motion helper (lib/motion.ts)', () => {
     expect(scrollBehavior()).toBe('auto');
     expect(root.getAttribute('data-motion')).toBe('off');
     expect(items.get('ah.ui.motion')).toBe('off');
+  });
+
+  it("scrolls with the motion's behaviour, and skips where there is no scrollIntoView", () => {
+    stubPage({});
+    const calls: unknown[] = [];
+    const element = { scrollIntoView: (options: unknown) => calls.push(options) };
+    setMotionSetting('on');
+    scrollIntoView(element as unknown as Element, { block: 'center' });
+    setMotionSetting('off');
+    scrollIntoView(element as unknown as Element, { block: 'start' });
+    expect(calls).toEqual([
+      { block: 'center', behavior: 'smooth' },
+      { block: 'start', behavior: 'auto' },
+    ]);
+    // jsdom and other layout-less hosts: no method, no element.
+    expect(() => scrollIntoView({} as Element)).not.toThrow();
+    expect(() => scrollIntoView(null)).not.toThrow();
   });
 
   it('system follows the OS reduced-motion preference as it changes', () => {
