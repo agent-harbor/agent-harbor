@@ -4813,11 +4813,16 @@ dependencies = [
  "ah-domain-types",
  "ah-fs-snapshots",
  "ah-local-db",
+ "ah-proc-contain",
  "ah-recorder",
  "anyhow",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "which 7.0.3",
 ]
 
