@@ -71,6 +71,7 @@ import argparse
 import difflib
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -299,6 +300,31 @@ def main(argv: list[str] | None = None) -> int:
     manifests = [Path(m) for m in args.manifests] if args.manifests else [
         ROOT / relative for relative in DEFAULT_WORKSPACES
     ]
+
+    # Refuse before the first check when the cargo this gate drives is not on
+    # PATH, instead of dying inside `subprocess.run` with a FileNotFoundError
+    # traceback. The traceback is exit 1 with no `ok:` line, which is also what
+    # a genuinely unsatisfiable lock in the FIRST workspace looks like from
+    # outside -- so the two were indistinguishable to a caller that kept only
+    # the exit code. On 2026-11-22 that cost three days: two runs of this gate
+    # exited 1 because `nix develop` had been invoked from the WORKSPACE ROOT,
+    # whose dev shell carries python3 but no Rust toolchain, and `cd`-ing into
+    # this repo inside the shell does not change which shell is active. The
+    # repo's pure-Python hooks passed in the same runs, so the environment
+    # looked healthy and the lock looked guilty.
+    cargo_path = (args.cargo if Path(args.cargo).is_absolute()
+                  else shutil.which(args.cargo))
+    if not cargo_path:
+        print(
+            f"FAIL: cannot verify any Cargo lock because '{args.cargo}' is not on\n"
+            "    PATH. This gate drives cargo, so it must run inside this repo's\n"
+            "    dev shell. Note that `nix develop` activates the flake of the\n"
+            "    directory it is INVOKED from: run it with the cwd set to this\n"
+            "    repository, not the workspace root, and cd elsewhere only inside\n"
+            "    the shell.",
+            file=sys.stderr,
+        )
+        return 1
 
     failed = False
     for manifest in manifests:

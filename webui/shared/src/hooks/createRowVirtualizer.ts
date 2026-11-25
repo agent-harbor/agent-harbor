@@ -30,6 +30,12 @@ export interface RowVirtualizerOptions {
   estimate?: number;
   /** Pixels rendered beyond each edge of the viewport. Default 300. */
   overscanPx?: number;
+  /**
+   * A row that stays rendered wherever the viewport is (the window widens to
+   * reach it): the pending fork's row, whose sticky composer must not leave
+   * the DOM when its place scrolls far away (TDP-AREQ7).
+   */
+  keep?: Accessor<number | undefined>;
 }
 
 export interface RowVirtualizer {
@@ -121,8 +127,10 @@ export function createRowVirtualizer(options: RowVirtualizerOptions): RowVirtual
     // Before the container is laid out, a screenful from the top.
     const span = height > 0 ? height : 1000;
     const start = indexAtOffset(Math.max(0, top - overscan));
-    const end = indexAtOffset(Math.max(0, top + span + overscan));
-    return { start, end: Math.min(count - 1, end) };
+    const end = Math.min(count - 1, indexAtOffset(Math.max(0, top + span + overscan)));
+    const keep = options.keep?.();
+    if (keep === undefined || keep < 0 || keep >= count) return { start, end };
+    return { start: Math.min(start, keep), end: Math.max(end, keep) };
   });
 
   const totalHeight = createMemo(() => {

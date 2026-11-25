@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-25
 ---
 
 # Operator Capacity
@@ -216,6 +216,9 @@ signals, presence is inferred from responses alone. Presence history, by hour
 of the week over `fleet.balance.footprint-window`, gives the probability that
 the operator is present in each hour of the coming horizon. Quiet hours set in
 [Notification-Routing.md](../Notification-Routing.md) count as absent.
+Absences of two hours or more are **away windows**, in which unused compute
+and inference are measured and away-hours work runs
+([Away-Hours.md](Away-Hours.md#away-windows), proposed 2026-11-25).
 
 ## The verdict
 

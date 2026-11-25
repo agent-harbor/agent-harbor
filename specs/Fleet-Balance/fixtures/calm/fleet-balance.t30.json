@@ -6,13 +6,13 @@
     {
       "pool": "any",
       "label": "Any",
-      "compute": 34.2,
-      "inference": 24,
+      "compute": 13,
+      "inference": 15,
       "backlog": 7,
       "operator": 40,
       "throughput": 7,
       "state": "backlog",
-      "deficit_sessions": 17,
+      "deficit_sessions": 6,
       "waiting_on_operator": {
         "specs": 1,
         "plans": 0,
@@ -28,8 +28,8 @@
     }
   ],
   "total": {
-    "compute": 34.2,
-    "inference": 24,
+    "compute": 13,
+    "inference": 15,
     "backlog": 7,
     "operator": 40,
     "throughput": 7,
@@ -48,10 +48,10 @@
   "perishable": [
     {
       "kind": "quota_resetting_unused",
-      "account": "team-pool-b",
+      "account": "ci-pool",
       "window": "weekly",
-      "session_hours": 58.5,
-      "resets_at": "2026-11-25T07:00:00.000Z"
+      "session_hours": 31,
+      "resets_at": "2026-11-25T03:00:00.000Z"
     },
     {
       "kind": "rented_compute_idling",
@@ -61,6 +61,10 @@
       "auto_stop_at": "2026-11-24T14:06:00.000Z"
     }
   ],
+  "inference": {
+    "acquisition": "open",
+    "reason": null
+  },
   "operator": {
     "verdict": "ok",
     "basis": "measured",
@@ -69,12 +73,13 @@
     "present_latency_p50_seconds": 181,
     "target_response_seconds": 900,
     "oldest_wait_seconds": 128,
-    "capped": false
+    "capped": false,
+    "near_limit": "normal"
   },
   "fleet": {
     "machines": {
-      "room": 5,
-      "ok": 1,
+      "room": 6,
+      "ok": 0,
       "full": 0,
       "unknown": 0,
       "offline": 0,
@@ -93,7 +98,7 @@
         },
         {
           "name": "mac-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "gpu-01",

@@ -130,7 +130,9 @@ pub struct SealInputs<'a> {
     /// The contraction of a session started from a named starting point
     /// (`specs/Named-Starting-Points.md` § "A contracted session (NSP4)"),
     /// checked by [`contraction_refusals`] and recorded in the contract.
-    pub contraction: Option<ContractContraction>,
+    /// Boxed: admission runs on task-creation paths close to a debug
+    /// build's test stack size.
+    pub contraction: Option<Box<ContractContraction>>,
     /// The policy revision ([`policy_revision`]).
     pub policy_revision: String,
 }
@@ -366,6 +368,20 @@ pub fn contraction_refusals(
         }
         _ => {}
     }
+    // NSP5: admission's per-repository reasons name exactly the removed
+    // repositories, each with a reason.
+    if !contraction.removal_reasons.is_empty() {
+        let explained: Vec<&String> = contraction.removal_reasons.keys().collect();
+        let removed: Vec<&String> = contraction.removed_repositories.iter().collect();
+        if explained != removed {
+            problems.push(format!(
+                "its removal reasons name {explained:?}, not the removed repositories {removed:?}"
+            ));
+        }
+        if contraction.removal_reasons.values().any(|reason| reason.trim().is_empty()) {
+            problems.push("it gives an empty removal reason".to_string());
+        }
+    }
     let composable = contraction.cache_mode == "composable";
     if composable && !contraction.rebuilt_artifacts.is_empty() {
         problems.push("a composable contraction rebuilds no artifact".to_string());
@@ -564,7 +580,7 @@ pub fn seal(
         grants,
         launch_slot: inputs.launch_slot.clone(),
         llm_policy: contract.sealed_llm_policy(),
-        contraction: inputs.contraction.clone().map(Box::new),
+        contraction: inputs.contraction.clone(),
         policy_revision: inputs.policy_revision.clone(),
     };
     canonicalize(sealed).map_err(|diagnostic| vec![diagnostic])
@@ -1001,6 +1017,7 @@ mod tests {
                 Vec::new()
             },
             reason: removes.then(|| "not admissible on gamma".to_string()),
+            removal_reasons: Default::default(),
             focus: None,
         }
     }
@@ -1070,7 +1087,7 @@ mod tests {
         let sealed = seal(
             &contract,
             &SealInputs {
-                contraction: Some(enforced),
+                contraction: Some(Box::new(enforced)),
                 policy_revision: policy_revision([]),
                 ..SealInputs::default()
             },
@@ -1141,6 +1158,19 @@ mod tests {
         bad.push((wrong_rebuild, "rebuilds exactly"));
         bad.push((contraction("cargo", &["alpha"], &[]), "neither composable"));
         bad.push((contraction("composable", &[], &[]), "keeps no repository"));
+        // NSP5: admission's removal reasons name exactly the removed
+        // repositories, none empty.
+        let mut explained = contraction("composable", &["alpha", "beta"], &["gamma"]);
+        explained
+            .removal_reasons
+            .insert("gamma".into(), "permits no account of the agent".into());
+        assert!(contraction_refusals(&explained, Some(&alpha_beta)).is_empty());
+        let mut misexplained = explained.clone();
+        misexplained.removal_reasons.insert("beta".into(), "why".into());
+        bad.push((misexplained, "removal reasons name"));
+        let mut blank = explained.clone();
+        blank.removal_reasons.insert("gamma".into(), " ".into());
+        bad.push((blank, "empty removal reason"));
         bad.push((
             contraction("composable", &["alpha"], &["beta", "gamma"]),
             "does not keep",
@@ -1163,7 +1193,7 @@ mod tests {
             seal(
                 &contract,
                 &SealInputs {
-                    contraction: record,
+                    contraction: record.map(Box::new),
                     policy_revision: policy_revision([]),
                     ..SealInputs::default()
                 },

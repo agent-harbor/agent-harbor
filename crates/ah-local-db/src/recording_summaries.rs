@@ -52,6 +52,17 @@ pub struct RecordingSummaryRecord {
     pub first_prompt_title: Option<String>,
     /// The JSON of the rest of the fold.
     pub fold_state: String,
+    /// The JSON of the session's usage fold (its list cost, and the file
+    /// identity and offset it was folded to), as the maintainer encodes it;
+    /// `None` until the maintainer folds the recording's usage. Not part of
+    /// [`Self::fold_state`], whose shape is pinned to the fold version.
+    pub usage_fold: Option<String>,
+    /// The JSON of the session's recent usage request ids, at the position of
+    /// [`Self::usage_fold`]. Write-only here: an upsert with `Some` writes it
+    /// and one with `None` keeps the stored one (it changes only when a fold
+    /// counts a usage record). [`RecordingSummaries::get`] never reads it
+    /// (`None`); [`RecordingSummaries::usage_window`] does.
+    pub usage_window: Option<String>,
 }
 
 impl RecordingSummaryRecord {
@@ -75,9 +86,21 @@ pub struct RecordingSummaryPosition {
 /// The `recording_summaries` table.
 pub struct RecordingSummaries;
 
+/// A row's usage fold beside the position of the row's own fold
+/// ([`RecordingSummaries::usage_folds`]): the usage fold is current when it
+/// names the same file identity and offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingUsageFold {
+    pub session_id: String,
+    pub file_identity: String,
+    pub folded_offset: i64,
+    pub usage_fold: Option<String>,
+}
+
 const COLUMNS: &str = "session_id, fold_version, file_identity, head_bytes, boundary_bytes, \
      folded_offset, stalled, recording_len, recording_modified_ms, agent_event_count, status, \
-     status_at, started_at, latest_event_at, task_prompt, first_prompt_title, fold_state";
+     status_at, started_at, latest_event_at, task_prompt, first_prompt_title, fold_state, \
+     usage_fold";
 
 /// The listable rows: [`RecordingSummaryRecord::is_listable`].
 const LISTABLE: &str = "stalled = 0 AND agent_event_count > 0";
@@ -105,6 +128,8 @@ impl RecordingSummaries {
             task_prompt: row.try_get("task_prompt")?,
             first_prompt_title: row.try_get("first_prompt_title")?,
             fold_state: row.try_get("fold_state")?,
+            usage_fold: row.try_get("usage_fold")?,
+            usage_window: None,
         })
     }
 
@@ -231,8 +256,8 @@ impl RecordingSummaries {
         let sql = portable_conn(
             conn,
             &format!(
-                "INSERT INTO recording_summaries ({COLUMNS}, org_id, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                "INSERT INTO recording_summaries ({COLUMNS}, usage_window, org_id, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (session_id) DO UPDATE SET \
                  fold_version = excluded.fold_version, \
                  file_identity = excluded.file_identity, \
@@ -250,6 +275,8 @@ impl RecordingSummaries {
                  task_prompt = excluded.task_prompt, \
                  first_prompt_title = excluded.first_prompt_title, \
                  fold_state = excluded.fold_state, \
+                 usage_fold = excluded.usage_fold, \
+                 usage_window = COALESCE(excluded.usage_window, recording_summaries.usage_window), \
                  org_id = excluded.org_id, \
                  updated_at = excluded.updated_at"
             ),
@@ -272,6 +299,8 @@ impl RecordingSummaries {
             .bind(&record.task_prompt)
             .bind(&record.first_prompt_title)
             .bind(&record.fold_state)
+            .bind(&record.usage_fold)
+            .bind(&record.usage_window)
             .bind(org_id)
             .bind(&now)
             .execute(&mut *conn)
@@ -280,6 +309,58 @@ impl RecordingSummaries {
     }
 
     /// Remove the row of `session_id`, if any.
+    /// `session_id`'s usage window ([`RecordingSummaryRecord::usage_window`]):
+    /// read by a fold that resumes a session's usage without it in memory.
+    pub async fn usage_window(
+        pool: &sqlx::AnyPool,
+        session_id: &str,
+    ) -> crate::Result<Option<String>> {
+        let sql = portable(
+            pool,
+            "SELECT usage_window FROM recording_summaries WHERE session_id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
+        Ok(match row {
+            Some(row) => row.try_get("usage_window")?,
+            None => None,
+        })
+    }
+
+    /// The usage folds of `session_ids`' rows, with each row's own position,
+    /// in one statement per 500 ids: what a list page reads for its costs.
+    /// A session with no row is absent.
+    pub async fn usage_folds(
+        pool: &sqlx::AnyPool,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<RecordingUsageFold>> {
+        let mut folds = Vec::new();
+        for chunk in session_ids.chunks(IDS_PER_STATEMENT) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = portable(
+                pool,
+                &format!(
+                    "SELECT session_id, file_identity, folded_offset, usage_fold \
+                     FROM recording_summaries WHERE session_id IN ({placeholders})"
+                ),
+            )
+            .await?;
+            let mut query = sqlx::query(&sql);
+            for session_id in chunk {
+                query = query.bind(session_id);
+            }
+            for row in query.fetch_all(pool).await? {
+                folds.push(RecordingUsageFold {
+                    session_id: row.try_get("session_id")?,
+                    file_identity: row.try_get("file_identity")?,
+                    folded_offset: row.try_get("folded_offset")?,
+                    usage_fold: row.try_get("usage_fold")?,
+                });
+            }
+        }
+        Ok(folds)
+    }
+
     pub async fn delete(pool: &sqlx::AnyPool, session_id: &str) -> crate::Result<()> {
         let sql = portable(pool, "DELETE FROM recording_summaries WHERE session_id = ?").await?;
         sqlx::query(&sql).bind(session_id).execute(pool).await?;
@@ -320,6 +401,8 @@ mod tests {
             task_prompt: Some("fix the list".to_string()),
             first_prompt_title: Some("fix the list".to_string()),
             fold_state: "{}".to_string(),
+            usage_fold: None,
+            usage_window: None,
         }
     }
 
@@ -379,6 +462,65 @@ mod tests {
         assert_eq!(
             RecordingSummaries::positions(pool).await.expect("positions").len(),
             5
+        );
+
+        // The usage window is written with `Some` and kept by an upsert
+        // with `None`; `get` never reads it.
+        let windowed = RecordingSummaryRecord {
+            usage_window: Some(r#"[["req-1"]]"#.to_string()),
+            ..record("s-3", 2_000)
+        };
+        RecordingSummaries::upsert(pool, ORG, &windowed).await.expect("window");
+        RecordingSummaries::upsert(pool, ORG, &record("s-3", 2_500))
+            .await
+            .expect("keep");
+        assert_eq!(
+            RecordingSummaries::usage_window(pool, "s-3").await.expect("window"),
+            windowed.usage_window
+        );
+        assert_eq!(
+            RecordingSummaries::get(pool, "s-3")
+                .await
+                .expect("get")
+                .map(|row| row.usage_window),
+            Some(None)
+        );
+        RecordingSummaries::upsert(pool, ORG, &record("s-3", 2_000))
+            .await
+            .expect("restore");
+
+        // The usage fold round-trips, and the list's batched read pairs it
+        // with the row's own position.
+        let with_usage = RecordingSummaryRecord {
+            usage_fold: Some(r#"{"offset":120}"#.to_string()),
+            ..record("s-2", 3_000)
+        };
+        RecordingSummaries::upsert(pool, ORG, &with_usage).await.expect("usage");
+        assert_eq!(
+            RecordingSummaries::get(pool, "s-2").await.expect("get"),
+            Some(with_usage.clone())
+        );
+        let mut folds =
+            RecordingSummaries::usage_folds(pool, &["s-2", "s-3", "s-missing"].map(str::to_string))
+                .await
+                .expect("usage folds");
+        folds.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+        assert_eq!(
+            folds,
+            [
+                RecordingUsageFold {
+                    session_id: "s-2".to_string(),
+                    file_identity: "1:2".to_string(),
+                    folded_offset: 120,
+                    usage_fold: with_usage.usage_fold.clone(),
+                },
+                RecordingUsageFold {
+                    session_id: "s-3".to_string(),
+                    file_identity: "1:2".to_string(),
+                    folded_offset: 120,
+                    usage_fold: None,
+                },
+            ]
         );
 
         RecordingSummaries::delete(pool, "s-1").await.expect("delete");
