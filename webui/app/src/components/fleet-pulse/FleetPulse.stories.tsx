@@ -18,7 +18,7 @@
 
 import { For, onMount } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { expect, userEvent, within } from 'storybook/test';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import { StorybookProviders } from '../../stories/MockProviders';
 import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
@@ -54,6 +54,8 @@ function sidebar(
     open?: DialogView;
     /** The indicator in focus when the dialog opens (the tile that was clicked). */
     focus?: Indicator;
+    /** A path of the tree of details to open (a deep link). */
+    path?: string[];
     live?: boolean;
     cpu?: StandInCpu;
     noResponseTimes?: boolean;
@@ -72,7 +74,11 @@ function sidebar(
     }),
     { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
   );
-  if (options.open) onMount(() => vm.fleet?.open(options.open, options.focus ?? null));
+  if (options.open)
+    onMount(() => {
+      vm.fleet?.open(options.open, options.focus ?? null);
+      if (options.path) vm.fleet?.openPath(options.path);
+    });
   return (
     <StorybookProviders>
       <div
@@ -161,7 +167,10 @@ type SimArgs = { scenario: SimScenario; speed: 1 | 10 };
 export const SidebarSimulated: StoryObj<SimArgs> = {
   args: { scenario: 'busy', speed: 1 },
   argTypes: {
-    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away', 'limit'] },
+    scenario: {
+      control: 'select',
+      options: ['calm', 'busy', 'overloaded', 'away', 'remedies-left', 'limit', 'capped'],
+    },
     speed: { control: 'inline-radio', options: [1, 10] },
   },
   render: args => simSidebar(args.scenario, args.speed),
@@ -218,7 +227,31 @@ export const SidebarOldestWait: Story = {
 // ---- The dialog -----------------------------------------------------------
 
 /** The overview: vital signs, balance, remedies, fleet rows. */
-export const DialogOnTarget: Story = { render: () => sidebar('onTarget', { open: 'overview' }) };
+/**
+ * The dialog's root. Its play function checks the fold: the verdict's
+ * bottom edge is inside the dialog's visible body without scrolling
+ * (scripts/check-fleet-dialog-fold.mjs runs the same check at a 600 px tall
+ * viewport, the minimum supported).
+ */
+export const DialogOnTarget: Story = {
+  render: () => sidebar('onTarget', { open: 'overview' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const doc = canvasElement.ownerDocument;
+    const verdict = await waitFor(() => {
+      const el = doc.querySelector<HTMLElement>('[data-testid=fleet-headline]');
+      if (!el) throw new Error('no verdict yet');
+      return el;
+    });
+    let body: HTMLElement | null = verdict.parentElement;
+    while (body && !['auto', 'scroll'].includes(getComputedStyle(body).overflowY))
+      body = body.parentElement;
+    const visible = Math.min(
+      (body ?? doc.documentElement).getBoundingClientRect().bottom,
+      doc.defaultView!.innerHeight,
+    );
+    await expect(verdict.getBoundingClientRect().bottom).toBeLessThanOrEqual(visible);
+  },
+};
 
 /** Above target, compute-bound: rent and reclaim remedies. */
 export const DialogAboveTarget: Story = { render: () => sidebar('above', { open: 'overview' }) };
@@ -411,19 +444,61 @@ export const DialogFromCpu: Story = {
 export const DialogSimulated: StoryObj<SimArgs> = {
   args: { scenario: 'busy', speed: 10 },
   argTypes: {
-    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away', 'limit'] },
+    scenario: {
+      control: 'select',
+      options: ['calm', 'busy', 'overloaded', 'away', 'remedies-left', 'limit', 'capped'],
+    },
     speed: { control: 'inline-radio', options: [1, 10] },
   },
   render: args => simSidebar(args.scenario, Number(args.speed), 288, { focus: 'cpu' }),
 };
 
 /**
- * Near the practical limit: your answers are the bottleneck, but the manager
- * already resolves most blocked sessions and you have put in long hours, so
- * the dialog reassures instead of asking you to answer faster.
+ * Near the practical limit: your answers are the bottleneck, the manager
+ * already resolves most blocked sessions, you have put in long hours, and
+ * nothing reasonable is left (the manager runs away-hours work, the
+ * interview is taken), so the dialog reassures: "Nothing to do: this is a
+ * healthy load."
  */
 export const DialogNearLimit: Story = {
   render: () => simSidebar('limit', 10, 288, {}),
+};
+
+/**
+ * Remedies left: the same load and autonomy, but the away hours go unused
+ * and the interview is open, so the bottleneck stands and they follow
+ * "What's left before the practical limit", the away-hours remedy first.
+ */
+export const DialogRemediesLeft: Story = {
+  render: () => simSidebar('remedies-left', 10, 288, {}),
+};
+
+/**
+ * Inference capped by the workspace's policy: the bottleneck is "inference,
+ * at the workspace's limit" and no subscription is offered.
+ */
+export const DialogAcquisitionCapped: Story = {
+  render: () => simSidebar('capped', 10, 288, {}),
+};
+
+/** The tree of details: Commits open, a repository open below it (`agent-harbor://fleet/commits/repo:agent-harbor`). */
+export const DialogTreeCommits: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', path: ['commits', 'repo:agent-harbor'] }),
+};
+
+/** The tree: Token burn's details (per model, the API-rate equivalent) in place of your numbers. */
+export const DialogTreeBurn: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', focus: 'burn' }),
+};
+
+/** The tree: Fleet CPU's machines, one machine open below its row. */
+export const DialogTreeCpuHost: Story = {
+  render: () => sidebar('above', { open: 'overview', path: ['cpu', 'host:build-01'] }),
+};
+
+/** The operator away all week: the away-hours remedy first, with its evidence. */
+export const DialogAwayHours: Story = {
+  render: () => simSidebar('away', 10, 288, {}),
 };
 
 /** The simulated busy fleet on a server of today: every gap's designed state, the indicators since the page opened. */

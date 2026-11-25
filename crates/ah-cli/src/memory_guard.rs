@@ -63,25 +63,9 @@ pub fn guarded_component(command: Option<&Commands>) -> Option<&'static str> {
     }
 }
 
-/// The default cap's ceiling for `component` when no cap variable is set.
-///
-/// The daemon's is 2 GiB, a quarter of the 8 GiB other components get: a
-/// healthy daemon stays at 0.4-0.8 GB (nixos-ci-bare-004, 2026-11-23/24,
-/// 0.5 GB after 3 h 22 min), while the 8 GiB default let the daemon on a
-/// 30 GB workstation reach 6.7 GB and wedge it for ten hours before the kernel
-/// killed it (AH-MEM-CAP). At 2 GiB the same growth (1.8 GB/h) stops the
-/// daemon within the hour and leaves the host's memory to its sessions; a
-/// stopped daemon is started again by the next `ah` command that needs it
-/// (specs/Process-Memory-Bounds.md, PMB-AREQ2).
-pub fn default_cap_ceiling(component: &str) -> u64 {
-    match component {
-        "daemon" => DAEMON_DEFAULT_CAP_CEILING,
-        _ => ah_memory_guard::DEFAULT_CAP_CEILING,
-    }
-}
-
-/// The daemon's default cap ceiling ([`default_cap_ceiling`]).
-pub const DAEMON_DEFAULT_CAP_CEILING: u64 = 2 * 1024 * 1024 * 1024;
+// The ceilings live with the guard so the daemon's spawner, which places the
+// daemon in a unit of its own (PMB-AREQ4), resolves the same cap.
+pub use ah_memory_guard::{DAEMON_DEFAULT_CAP_CEILING, default_cap_ceiling};
 
 /// Start the memory guard `command` runs, if any, as `AH_MEMORY_CAP` (or the
 /// component's own variable) configures it. Over its cap the guard stops the

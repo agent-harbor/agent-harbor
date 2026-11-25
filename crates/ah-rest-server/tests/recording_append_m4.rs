@@ -62,19 +62,52 @@ impl Drop for TestLog {
 }
 
 async fn spawn_recording_server(recordings_dir: &Path) -> (String, Arc<Database>, JoinHandle<()>) {
+    spawn_recording_server_on(recordings_dir, None, false).await
+}
+
+/// A fixed chat-history master key, so a server that indexes uploads opens its
+/// session index without touching an OS credential store.
+#[derive(Debug)]
+struct FixedHistoryKey;
+
+impl ah_local_db::ChatHistoryKeySource for FixedHistoryKey {
+    fn load_master_key(
+        &self,
+    ) -> ah_local_db::chat_history::ChatHistoryResult<ah_local_db::SymmetricKey> {
+        Ok(ah_local_db::SymmetricKey::from_bytes([0x5a; 32]))
+    }
+}
+
+/// [`spawn_recording_server`] on the SQLite file `database_path` (so a
+/// second server can reopen what the first committed), or the default
+/// database when `None`; with `index`, the server adds uploads to its session
+/// index as production's does (`index_recordings_on_upload`, under
+/// [`FixedHistoryKey`]).
+async fn spawn_recording_server_on(
+    recordings_dir: &Path,
+    database_path: Option<&Path>,
+    index: bool,
+) -> (String, Arc<Database>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     drop(listener);
 
-    let config = ServerConfig {
+    let mut config = ServerConfig {
         bind_addr: addr,
         recordings_dir: Some(recordings_dir.to_path_buf()),
         ..Default::default()
     };
+    if let Some(path) = database_path {
+        config.database_path = path.to_string_lossy().into_owned();
+    }
+    config.index_recordings_on_upload = index;
     let deps = DefaultServerDependencies::new_read_only(config.clone())
         .await
         .expect("server deps");
-    let (state, mut abort_handles) = deps.into_state_with_abort_handles();
+    let (mut state, mut abort_handles) = deps.into_state_with_abort_handles();
+    if index {
+        state.chat_history_keys = Arc::new(FixedHistoryKey);
+    }
     let db = state.db.clone();
     let server = Server::with_state(config, state).await.expect("server");
     let base_url = format!("http://{addr}");
@@ -540,4 +573,253 @@ async fn an_append_recovers_a_recording_whose_tail_a_crash_zero_filled() {
     );
 
     handle.abort();
+}
+
+/// The bytes this process has read through read(2)-family calls so far
+/// (`rchar` of `/proc/self/io`, Linux; 0 elsewhere): the server runs in the
+/// test's process, so a difference over the appends is what they read
+/// (HHP-M5: the xps-nixos append pair read ~500 bytes per byte appended).
+fn process_read_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/io")
+        .ok()
+        .and_then(|io| {
+            io.lines()
+                .find_map(|line| line.strip_prefix("rchar: "))
+                .and_then(|value| value.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Append a measurement line to the file `AH_TEST_APPEND_REPORT` names, when
+/// set: how an HHP-M5 run collects the end-to-end test's timing, commit
+/// breakdown and read counts without parsing its log (tests do not print).
+fn report_measurement(line: &str) {
+    let Ok(path) = std::env::var("AH_TEST_APPEND_REPORT") else {
+        return;
+    };
+    let appended = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| writeln!(file, "{line}"));
+    if let Err(error) = appended {
+        panic!("writing the measurement report {path}: {error}");
+    }
+}
+
+/// The end-to-end append test's shape: how many sessions append at once
+/// (`AH_TEST_APPEND_SESSIONS`, default 10) and how many appends each makes in
+/// turn (`AH_TEST_APPEND_ROUNDS`, default 10). HHP-M5's experiments: longer
+/// sessions grow the session index's entries; one session appending alone
+/// attributes the reads to the steps of one append at a time.
+fn append_shape() -> (u32, u32) {
+    let knob = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|&value| value > 0)
+            .unwrap_or(10)
+    };
+    (
+        knob("AH_TEST_APPEND_SESSIONS"),
+        knob("AH_TEST_APPEND_ROUNDS"),
+    )
+}
+
+/// Whether the end-to-end append test indexes uploads, as production does:
+/// on unless `AH_TEST_APPEND_INDEX=0`, the HHP-M5 experiment that tells the
+/// session index's writes apart from the other writers an append waits for.
+fn index_uploads() -> bool {
+    std::env::var("AH_TEST_APPEND_INDEX").map_or(true, |value| value != "0")
+}
+
+/// `append_commits_are_grouped` (HHP-M5, audit rows I3 and X3), end to end:
+/// 100 appends to 10 sessions running at once, under `synchronous=FULL`.
+/// The appends share the high-water-mark commits that are in flight when
+/// they arrive, so they never take more commits than there are appends (the
+/// count and the time are logged). How many share one commit depends on the
+/// disk's flush time against the arrival rate, so the "a handful of commits"
+/// bound is asserted where arrivals are controlled:
+/// `ah_local_db::group_commit::tests::bumps_arriving_together_share_a_commit`.
+/// Every acknowledged frame is in the recording, once, after the server is
+/// restarted on the same files, and the restarted server filters a
+/// retransmission of all of them by the committed marks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn append_commits_are_grouped() {
+    use ah_recorder::reader::AhrReader;
+
+    let mut log = TestLog::new("append-commits-are-grouped");
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings = tmp.path().join("recordings");
+    let database = tmp.path().join("hub.sqlite");
+    let (base_url, db, handle) =
+        spawn_recording_server_on(&recordings, Some(&database), index_uploads()).await;
+    let client = Client::new();
+    let (session_count, rounds) = append_shape();
+    let appends = session_count * rounds;
+    let sessions: Vec<String> =
+        (0..session_count).map(|index| format!("grouped-{index}")).collect();
+    for session_id in &sessions {
+        register_session_for_recording(&db, session_id).await;
+    }
+    let commits_before = db.hwm_group_commits();
+    // The server runs in this process: its per-step append timing
+    // (`ah_rest_server::append_timing`) covers exactly the appends below.
+    ah_rest_server::append_timing::reset();
+    ah_rest_server::append_timing::set_read_attribution(true);
+    let read_before = process_read_bytes();
+    let appended_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    // Each session sends its 10 frames one append at a time, in order (a
+    // client waits for one acknowledgement before the next); the 10
+    // sessions run at once.
+    let append = {
+        let (client, base_url) = (client.clone(), base_url.clone());
+        let appended_bytes = Arc::clone(&appended_bytes);
+        move |session_id: String, seq: u32| {
+            let client = client.clone();
+            let base_url = base_url.clone();
+            let appended_bytes = Arc::clone(&appended_bytes);
+            async move {
+                let seq_header = seq.to_string();
+                // A session event's JSON, as a live recording carries: the
+                // session index tokenizes it.
+                let body = encode_frames(&[agent_record(
+                    seq,
+                    &serde_json::to_vec(&ah_rest_api_contract::SessionEvent::log(
+                        ah_rest_api_contract::SessionLogLevel::Info,
+                        format!("{session_id} wrote frame {seq} of its recording"),
+                        None,
+                        u64::from(seq),
+                    ))
+                    .expect("encode the event"),
+                )]);
+                appended_bytes.fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                let response = client
+                    .post(format!(
+                        "{base_url}/api/v1/sessions/{session_id}/recording/append"
+                    ))
+                    .header("Content-Type", AHR_FRAMES_CONTENT_TYPE)
+                    .header("X-AH-Last-Event-Seq", seq_header.as_str())
+                    .header("X-AH-Frame-Count", "1")
+                    .body(body)
+                    .send()
+                    .await
+                    .expect("append request");
+                assert_eq!(response.status(), StatusCode::OK, "{session_id} seq {seq}");
+                let body: serde_json::Value = response.json().await.expect("append response");
+                body["acknowledged_seq"].as_u64().expect("acknowledged_seq")
+            }
+        }
+    };
+    let started = std::time::Instant::now();
+    let senders: Vec<_> = sessions
+        .iter()
+        .map(|session_id| {
+            let session_id = session_id.clone();
+            let append = append.clone();
+            tokio::spawn(async move {
+                let mut acknowledged = 0;
+                for seq in 1..=rounds {
+                    acknowledged = append(session_id.clone(), seq).await;
+                    assert_eq!(acknowledged, u64::from(seq), "{session_id}");
+                }
+                acknowledged
+            })
+        })
+        .collect();
+    for sender in senders {
+        assert_eq!(sender.await.expect("sender"), u64::from(rounds));
+    }
+    let elapsed = started.elapsed();
+    // The debounced index updates and the summary folds the appends caused
+    // run after them: let them finish before reading the count.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let read_bytes = process_read_bytes().saturating_sub(read_before);
+    let appended = appended_bytes.load(std::sync::atomic::Ordering::Relaxed).max(1);
+    let read_line = format!(
+        "index_uploads={} read {read_bytes} bytes for {appended} bytes appended: {:.1} per byte",
+        index_uploads(),
+        read_bytes as f64 / appended as f64
+    );
+    log.record(&read_line);
+    report_measurement(&read_line);
+    let commits = db.hwm_group_commits() - commits_before;
+    log.record(format!(
+        "{appends} appends to {session_count} sessions in {elapsed:?}: {commits} commits"
+    ));
+    // Where the group commits' time went: waiting for SQLite's write lock
+    // (statements) against the fsync (commit), means per commit.
+    let breakdown = db.hwm_commit_breakdown();
+    let per_commit = |total: Duration| total.as_secs_f64() * 1e3 / breakdown.commits.max(1) as f64;
+    let commit_line = format!(
+        "hwm commits {}: acquire {:.3}ms statements {:.3}ms commit {:.3}ms (means per commit)",
+        breakdown.commits,
+        per_commit(breakdown.acquire),
+        per_commit(breakdown.statements),
+        per_commit(breakdown.commit),
+    );
+    log.record(format!("session index on upload: {}", index_uploads()));
+    log.record(&commit_line);
+    report_measurement(&format!("index_uploads={} {commit_line}", index_uploads()));
+    let steps = ah_rest_server::append_timing::report();
+    log.record(format!("append steps (mean/runs): {steps}"));
+    // On stdout too, so a run's output shows where an append's time goes
+    // (HHP-M5) without opening the log.
+    report_measurement(&format!("append steps (mean/runs): {steps}"));
+    assert!(
+        (1..=appends as u64).contains(&commits),
+        "{appends} appends took {commits} high-water-mark commits; log {}",
+        log.path.display()
+    );
+
+    handle.abort();
+    let _ = handle.await;
+    db.pool().close().await;
+    drop(db);
+
+    let (base_url, db, handle) =
+        spawn_recording_server_on(&recordings, Some(&database), index_uploads()).await;
+    for session_id in &sessions {
+        let path = events_ahr_path(&recordings, session_id);
+        let indexes: Vec<u32> = AhrReader::new(&path)
+            .expect("open the recording")
+            .read_all_records()
+            .expect("read the recording")
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::AgentEvent(event) => Some(event.event_idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            indexes,
+            (1..=rounds).collect::<Vec<u32>>(),
+            "{session_id} after a restart"
+        );
+        // A retransmission of every frame is filtered by the committed mark.
+        let status = post_binary(
+            &client,
+            &base_url,
+            session_id,
+            encode_frames(&(1..=rounds).map(|seq| agent_record(seq, b"again")).collect::<Vec<_>>()),
+            &[
+                ("X-AH-Last-Event-Seq", rounds.to_string().as_str()),
+                ("X-AH-Frame-Count", rounds.to_string().as_str()),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let after = AhrReader::new(&path)
+            .expect("open the recording")
+            .read_all_records()
+            .expect("read the recording")
+            .len();
+        assert_eq!(
+            after, rounds as usize,
+            "{session_id}: a retransmission after the restart was written again"
+        );
+    }
+    handle.abort();
+    drop(db);
 }

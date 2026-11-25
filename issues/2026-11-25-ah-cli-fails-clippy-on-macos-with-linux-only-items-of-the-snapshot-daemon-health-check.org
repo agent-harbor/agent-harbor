@@ -34,6 +34,10 @@
   Both are now =#[cfg(target_os = "linux")]=, like the findings that use
   them; nothing changes on Linux.
 
+  origin/agents fixed it independently the same day (6418c4a480, the same
+  two gates); the merge of that commit into this branch kept the
+  origin/agents version of the file.
+
 * Verification
 
   =cargo clippy -p ah-cli --all-targets -- -D warnings= on macOS: clean (it

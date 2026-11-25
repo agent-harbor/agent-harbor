@@ -334,3 +334,73 @@ fn tree_delete_inside_a_branch_reaches_only_its_descendants() {
         .unwrap();
     ok("delete C from inside B", &out);
 }
+
+fn show_json(profile: &Path, branch: &str) -> serde_json::Value {
+    let out = ah(profile)
+        .args(["branch", "show", branch, "--json"])
+        .reliable_output()
+        .unwrap();
+    json(&ok(&format!("branch show {branch} --json"), &out))
+}
+
+/// `ah branch show` adds `parent_branch_id` and `children`
+/// (`specs/CLI/snapshot.md` § `ah branch`, `list`): the children are the
+/// live branches whose recorded parent is the one shown; a branch whose
+/// parent was deleted keeps it, marked `parent_deleted`. The human form
+/// prints the same facts. Red before: `show` printed neither.
+#[test]
+fn tree_show_reports_the_parent_and_the_children() {
+    let source = repo();
+    let profile = TempDir::new().unwrap();
+    let b = create_root(profile.path(), source.path());
+    let c1 = create_inside(profile.path(), &id(&b));
+    let c2 = create_inside(profile.path(), &id(&b));
+    let d = create_inside(profile.path(), &id(&c1));
+
+    let shown = show_json(profile.path(), &id(&b));
+    assert_eq!(shown["parent_branch_id"], serde_json::Value::Null);
+    assert_eq!(shown["parent_deleted"], false);
+    let mut children: Vec<String> = shown["children"]
+        .as_array()
+        .expect("children is an array")
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    children.sort();
+    let mut expected = vec![id(&c1), id(&c2)];
+    expected.sort();
+    assert_eq!(children, expected, "B's children, not its grandchild D");
+
+    let shown = show_json(profile.path(), &id(&c1));
+    assert_eq!(shown["parent_branch_id"], id(&b));
+    assert_eq!(shown["children"], serde_json::json!([id(&d)]));
+
+    let out = ah(profile.path()).args(["branch", "show", &id(&c1)]).reliable_output().unwrap();
+    let text = ok("branch show C1", &out);
+    assert!(text.contains(&format!("parent: {}", id(&b))), "{text}");
+    assert!(text.contains(&format!("children: {}", id(&d))), "{text}");
+
+    let out = ah(profile.path())
+        .args(["branch", "delete", &id(&b)])
+        .reliable_output()
+        .unwrap();
+    ok("branch delete B", &out);
+    let shown = show_json(profile.path(), &id(&c2));
+    assert_eq!(shown["parent_branch_id"], id(&b), "the parent is genesis");
+    assert_eq!(shown["parent_deleted"], true);
+    assert_eq!(shown["children"], serde_json::json!([]));
+    let out = ah(profile.path()).args(["branch", "show", &id(&c2)]).reliable_output().unwrap();
+    let text = ok("branch show C2", &out);
+    assert!(
+        text.contains(&format!("parent: {} (deleted)", id(&b))),
+        "{text}"
+    );
+
+    for branch in [&d, &c1, &c2] {
+        let out = ah(profile.path())
+            .args(["branch", "delete", &id(branch)])
+            .reliable_output()
+            .unwrap();
+        ok("branch delete", &out);
+    }
+}

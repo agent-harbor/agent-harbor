@@ -422,7 +422,7 @@ test.describe('Complete REST M10 Session Forking', () => {
       // BranchInsertionPoint onClick handler. Under full-suite load the SSR dev
       // server lags hydration; clicking the branch button before the handler is
       // wired is a silent click miss (the :active state fires but onBranch never
-      // runs), so the fork-indicator never appears. Waiting for the
+      // runs), so the card never moves to the fork point. Waiting for the
       // body[data-hydrated] gate app.tsx flips in onMount makes the click land
       // deterministically (mirrors gotoWithMockData in test-helpers/mock-server).
       await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true', {
@@ -436,7 +436,10 @@ test.describe('Complete REST M10 Session Forking', () => {
       await expect(branchButton).toBeVisible();
       await branchButton.click({ force: true });
 
-      await expect(page.getByTestId('fork-indicator')).toBeVisible();
+      // The Instructions Card moves to the fork point (TDP-AREQ7, FST-B-57).
+      await expect(
+        page.getByTestId('fork-composer-slot').getByTestId('instructions-card'),
+      ).toBeVisible();
       await expect(page.getByTestId('instructions-card')).toHaveAttribute('data-fork-mode', 'true');
 
       const branchPosted = page.waitForResponse(response =>

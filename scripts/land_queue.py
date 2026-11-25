@@ -710,7 +710,7 @@ def pre_push_check(env: dict[str, str], cwd: Path, repo: str = REPO) -> str | No
     pushed, previous = env.get("PRE_COMMIT_TO_REF", ""), env.get("PRE_COMMIT_FROM_REF", "")
     if not destination.startswith("refs/heads/") or not pushed or _ZERO_OID.match(pushed):
         return None
-    store_path = find_store(cwd)
+    store_path = find_store(cwd, env)
     if store_path is None:
         return None
     store = Store(store_path, repo)
@@ -923,9 +923,14 @@ class Config:
     suspect_after: int = 2
     #: How long a suspected gate pauses landing before the next attempt.
     suspect_pause_seconds: float = 10 * 60
-    #: How many times a push the remote rejected after every hook passed is
-    #: pushed again at once before it counts as the queue's own error (§3.5).
-    push_rejection_retries: int = 1
+    #: How long to wait before each new push of a tip whose push failed for a
+    #: reason the remote may get over (``transient_push_failure``): a ref the
+    #: remote rejected after every hook passed, or a GitHub 5xx anywhere in the
+    #: push, the hook's own record-store publication included (§3.5). One
+    #: retry per entry; after the last the failure is the queue's own error.
+    #: On 2026-11-25 GitHub answered 500 to two pushes 27 s apart, so a single
+    #: immediate retry fell inside the same outage.
+    push_retry_delays: tuple[float, ...] = (30, 60, 120, 240)
     clock: Callable[[], float] = _now
     #: The hold (§3.9): while a gate runs, a ref on the remote that makes the
     #: pre-push hook fail direct pushes to the target fast instead of racing.
@@ -1401,12 +1406,19 @@ class Queue:
         env = self.push_env()
         # The hook lets the holder's own push through its hold (§3.9).
         env = {**(env if env is not None else os.environ), "AH_LANDING_HOLD_INSTANCE": self.hold_instance}
-        # A push the remote itself rejected after every hook passed, while the
-        # target stayed put, is pushed once more at once: GitHub answers a
-        # transient failure with "[remote rejected] (failed)" (§3.5). The same
-        # tip is pushed, so nothing is merged again; its hooks run again, and
-        # the clippy gate reuses its pass for the same tree.
-        for attempt in range(1 + self.c.push_rejection_retries):
+        # A push that failed for a reason the remote may get over (a rejection
+        # after every hook passed, a GitHub 5xx), while the target stayed put,
+        # is pushed again after a growing pause (``push_retry_delays``, §3.5).
+        # The same tip is pushed, so nothing is merged again; its hooks run
+        # again, and the clippy gate reuses its pass for the same tree.
+        delays = list(self.c.push_retry_delays)
+        for attempt in range(1 + len(delays)):
+            if attempt:
+                self._pause(delays[attempt - 1], started)
+                moved = self._remote_target()
+                if moved is not None and moved != base:
+                    self.metrics["landing_lost_races_total"] += 1
+                    return GateResult("lost", output, log)
             self.metrics["landing_gate_runs_total"] += 1
             suffix = f"-retry{attempt}" if attempt else ""
             log = self.c.log_dir / f"{_dt.datetime.now(_dt.timezone.utc):%Y%m%dT%H%M%SZ}-{tip[:12]}{suffix}.log"
@@ -1430,11 +1442,35 @@ class Queue:
             refusal = own_refusal(output)
             if refusal is None:
                 return GateResult("red", output, log)
-            if refusal[0] != [REMOTE_REJECTED]:
+            if not transient_push_failure(refusal[0], output):
                 return GateResult("error", output, log)
             self.metrics["landing_push_rejections_total"] += 1
-            self.log(f"the remote rejected the push of {tip[:12]} after every hook passed: {refusal[1].splitlines()[0]}")
+            first = (refusal[1].splitlines() or [", ".join(refusal[0])])[0]
+            if attempt < len(delays):
+                self.log(f"the push of {tip[:12]} failed on the remote's side ({first}); "
+                         f"pushing it again in {delays[attempt]:.0f} s")
+            else:
+                self.log(f"the push of {tip[:12]} failed on the remote's side ({first}); no retries left")
         return GateResult("error", output, log)
+
+    def _pause(self, seconds: float, started: float) -> None:
+        """Waits between two pushes of one tip, keeping the lease and the watchdog alive.
+
+        The hold is already released, so others may push meanwhile; the caller
+        checks the target afterwards. The pause counts toward the gate timeout.
+        """
+
+        end = time.monotonic() + max(0.0, min(seconds, self.c.gate_timeout - (time.monotonic() - started)))
+        next_renew = time.monotonic() + self.c.lease_renew_seconds
+        while time.monotonic() < end:
+            if time.monotonic() >= next_renew:
+                next_renew = time.monotonic() + self.c.lease_renew_seconds
+                try:
+                    self.acquire_lease()
+                except LandQueueError as error:
+                    self.log(f"lease renewal failed: {error}")
+            _watchdog_ping()
+            time.sleep(min(1.0, max(0.0, end - time.monotonic())))
 
     def _run_gate(self, tip: str, log: Path, env: dict[str, str], started: float) -> tuple[subprocess.Popen[str], bool]:
         """Runs the gate's push to completion or timeout, renewing the lease and the hold."""
@@ -2331,6 +2367,30 @@ REMOTE_REJECTED = "remote_rejected"
 _REMOTE_REJECTED_LINE = re.compile(r"^\s*!\s.*\[remote rejected\].*$", re.MULTILINE)
 #: What the remote said (``remote: …``): a refusal's reason, when it gives one.
 _REMOTE_SAID = re.compile(r"^remote: (?!.*\bvulnerabilit)(\S.*)$", re.MULTILINE)
+
+
+#: A server-side failure of a push to GitHub, worth another try: what git
+#: relays (``remote: Internal Server Error``, ``[remote rejected] (Internal
+#: Server Error)``, ``The requested URL returned error: 502``), also inside the
+#: repro hook's record-store publication (``git said: remote: Internal Server
+#: Error``). See https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api
+_SERVER_ERROR = re.compile(
+    r"Internal Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out"
+    r"|returned error: 5\d\d|\bHTTP 5\d\d\b",
+    re.IGNORECASE,
+)
+
+
+def transient_push_failure(codes: Sequence[str], output: str) -> bool:
+    """Whether a refusal of the queue's own push may pass if the same push is made again.
+
+    A ref the remote rejected after every hook passed (GitHub answers a
+    transient failure with ``[remote rejected] (failed)``), or any own refusal
+    that a GitHub 5xx caused, such as the repro hook's ``lock-publish-failure``
+    when the record store answered 500 (2026-11-25, c86099edda01).
+    """
+
+    return list(codes) == [REMOTE_REJECTED] or bool(_SERVER_ERROR.search(output))
 
 
 def own_refusal(output: str) -> tuple[list[str], str] | None:

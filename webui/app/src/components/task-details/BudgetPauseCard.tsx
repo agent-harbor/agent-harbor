@@ -15,8 +15,11 @@
  * (`GET /api/v1/inbox`, `InboxItem.budget`): the item's page is the
  * session's task-details page, and a sibling session of a campaign pause
  * finds the campaign's item through `pausedSessions`. Every word comes from
- * the budget approval view model; no dollar figure derived from API prices is
- * shown (specs/WebUI-PRD.md § WUI-AREQ1).
+ * the budget approval view model. Money is in WUI-AREQ1's allowed forms
+ * (specs/WebUI-PRD.md; the operator's decision for this card, 2026-11-25):
+ * the details give the window's spend as the real (subscription-equivalent)
+ * cost and the labelled API-equivalent one (`data-money="detail"`), and the
+ * top-ups are budget amounts the operator authorizes (`data-money="top-up"`).
  *
  * The `compact` card is the bell list's: the banner line, the countdown and
  * the one-click top-ups, so an approval does not need the page.
@@ -44,6 +47,7 @@ import {
   approvedMessage,
   breakdownRows,
   budgetHeadline,
+  budgetSpendRows,
   cacheLine,
   parseTopUp,
   quickTopUps,
@@ -96,6 +100,11 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
   const pause = () => props.item?.budget?.pause;
   const spend = () => props.item?.budget?.spend;
   const cache = () => (props.item ? cacheLine(props.item, props.serverNowMs) : null);
+  // The window's spend in money, in the full card's details only.
+  const moneyRows = () => {
+    const current = pause();
+    return !props.compact && current ? budgetSpendRows(current, spend()) : [];
+  };
 
   const run = async (request: ApproveBudgetRequest) => {
     if (pending()) return;
@@ -184,6 +193,27 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
         )}
       </Show>
 
+      <Show when={moneyRows().length > 0}>
+        <dl
+          class="mt-2 grid w-fit grid-cols-[auto_auto] gap-x-3"
+          data-testid="budget-spend-money"
+          data-money="detail"
+        >
+          <For each={moneyRows()}>
+            {row => (
+              <>
+                <dt class="text-secondary" title={row.title}>
+                  {row.label}
+                </dt>
+                <dd class="tabular-nums text-heading" data-figure={row.key}>
+                  {row.value}
+                </dd>
+              </>
+            )}
+          </For>
+        </dl>
+      </Show>
+
       <Show when={!props.compact && spend()}>
         {current => (
           <div class="mt-2 grid gap-3 sm:grid-cols-3" data-testid="budget-cost-breakdown">
@@ -230,7 +260,11 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
         )}
       </Show>
 
-      <div class="mt-2 flex flex-wrap items-center gap-2" data-testid="budget-actions">
+      <div
+        class="mt-2 flex flex-wrap items-center gap-2"
+        data-testid="budget-actions"
+        data-money="top-up"
+      >
         <Show when={pause()}>
           {current => (
             <For each={quickTopUps(current())}>
@@ -286,6 +320,7 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
           class="mt-2 flex flex-wrap items-end gap-2"
           onSubmit={submitCustom}
           data-testid="budget-custom-form"
+          data-money="top-up"
         >
           <label class="flex flex-col gap-0.5 text-secondary">
             Top-up
@@ -333,7 +368,12 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
 
       <Show when={approved()}>
         {message => (
-          <p class="mt-2 text-status-success-text" role="status" data-testid="budget-approved">
+          <p
+            class="mt-2 text-status-success-text"
+            role="status"
+            data-testid="budget-approved"
+            data-money="top-up"
+          >
             {message()}
           </p>
         )}
@@ -347,6 +387,7 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
                 <code
                   class="mt-1 block select-all rounded bg-surface-page px-2 py-1 font-mono text-primary"
                   data-testid="budget-refusal-command"
+                  data-money="top-up"
                 >
                   {command()}
                 </code>
@@ -361,6 +402,7 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
                   class="mt-1 flex flex-wrap items-end gap-2 text-secondary"
                   onSubmit={submitAncestors}
                   data-testid="budget-ancestor-form"
+                  data-money="top-up"
                 >
                   <For each={fields()}>
                     {field => (
@@ -407,7 +449,7 @@ export function BudgetPauseCard(props: BudgetPauseCardProps): JSX.Element {
             </Show>
             <Show when={message().detail}>
               {detail => (
-                <p class="text-muted" data-testid="budget-refusal-detail">
+                <p class="text-muted" data-testid="budget-refusal-detail" data-money="detail">
                   {detail()}
                 </p>
               )}
