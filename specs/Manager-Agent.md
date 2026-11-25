@@ -3114,17 +3114,63 @@ was given, and so it does not schedule evaluations.
     direct session's item is taken at the session's origin, which the hub
     relays it to. So the hub's scheduler and the origin's scheduler never
     both decide the item.
-  - **The claimant names its server.** Each scheduler claims under its own
-    key, which names the scheduler's server. The key is a structure so that a
+  - **The claim is a lease** (☐ Proposed, approval pending (FM25, 2026-11-24)). A claim on another server is the
+    ordinary claim of that server, with its `expiresAt` and its lifetime
+    (the owner's `manager.claim-lifetime`). The scheduler renews it while the
+    Manager decides: it asks for the claim again halfway between each taking
+    and the claim's lapse, and once more just before it delivers. A renewal
+    that finds another claimant holding the item, or that cannot reach the
+    owner before the claim lapses, ends the evaluation as one that did not
+    decide, and nothing is delivered. When the scheduler dies or is cut off
+    from the owner, nothing renews the claim and it lapses at the owner on
+    its own, so a lost scheduler never holds a fleet item for good.
+  - **The claimant names its server instance** (☐ Proposed, approval pending (FM25, 2026-11-24); amends the device id
+    the first proposal named). Each scheduler claims under its own key, which
+    names the scheduler's server instance: an id the server draws afresh
+    each time it starts. It is not the machine's device id, because a hub and
+    a daemon on one host, run by one OS user, share a device id and would
+    then share a claimant. A restarted server claims under a new id, so it
+    holds nothing its previous run held, and that run's claims on other
+    servers lapse there on their own. The key is a structure so that a
     tenant can be added to it later; on the wire it is the string
-    `evaluation-scheduler:<device id>`
+    `evaluation-scheduler:<instance id>`
     ([REST-Service/API.md → Claim an inbox item](REST-Service/API.md#claim-an-inbox-item)),
-    and a field added to the key is added to that string. It is not one name
-    shared by every server, because two servers' schedulers would then both
-    hold one claim. A
-    Manager session's hold, which uses the session's id as the claimant
-    (`InboxClaims::hold_session`, "Evaluating in a spawned session" below),
-    keeps working unchanged.
+    and a field added to the key is added to that string as a further
+    segment (`evaluation-scheduler:<instance id>:<tenant>`, for example). It
+    is not one name shared by every server, because two servers' schedulers
+    would then both hold one claim. A Manager session's hold, which uses the
+    session's id as the claimant (`InboxClaims::hold_session`, "Evaluating in
+    a spawned session" below), keeps working unchanged.
+  - **Who may claim and deliver on another server** (☐ Proposed, approval pending (FM25, 2026-11-24); the review of
+    agent-upgrades). Only a server acting as a Manager's scheduler, a daemon
+    or the hub, may claim, renew or release an item on another server and
+    send it a decision. It calls with the credential of its fleet connection
+    to that server, the one its `[servers.<name>]` catalog entry resolves
+    to. For these calls an agent session's credentials (a session capability
+    token or an SDK token) are refused, and so are a person's UI credentials:
+    neither an agent nor a page acts as a Manager's scheduler
+    ([REST-Service/API.md → Claim an inbox item](REST-Service/API.md#claim-an-inbox-item),
+    "Who may claim"). A campaign manager's claim under its own session id
+    ("No double decisions" above) is not one of these calls. A hub that relays a claim or a decision to a direct
+    session's origin is the origin's caller: the origin trusts the hub's
+    reverse stream and the claimant the hub relays, as it does for a relayed
+    prompt, and never sees the original caller's credential.
+  - **One item, one id on every server** (☐ Proposed, approval pending (FM25, 2026-11-24)). An item's id is its session
+    and the start of its wait (`<session id>@<ms>`), and the start is the
+    one the session's origin recorded: the timestamp of the event that began
+    the wait. A server that receives the session's events by upload (the hub,
+    for a direct session) takes the start from the event, and never from the
+    time the event reached it. So the hub's copy of an item and its origin's
+    carry the same id, and a claim, a release or a decision names one item
+    wherever it is sent.
+  - **Two schedulers on one item** (☐ Proposed, approval pending (FM25, 2026-11-24)). When two schedulers (a daemon's
+    and the hub's, for example) come to evaluate one item, only one of them
+    holds its claim. The other is refused the claim (`409` with the current
+    claim) and passes over the item. A scheduler whose claim lapsed while its
+    Manager decided, and was taken by the other, loses it at its renewal or
+    its check before delivery and delivers nothing; a decision it sends all
+    the same is refused by the owner with `409` `{"code": "claim_not_held"}`.
+    The session gets exactly one answer.
   - **What the owner supplies.** For another server's item, the scheduler
     takes the session's history (the agent messages it shows the Manager), the
     consent and timing mode (the item's `manager`), and the still-waiting check
@@ -3132,7 +3178,12 @@ was given, and so it does not schedule evaluations.
     `requestId`) from the owner, never from its own database. An item of a
     server that could not be read (`degraded`) has not left the inbox: it
     keeps its claim and its evaluation record, and nothing is delivered to it
-    until the owner is read again.
+    until the owner is read again. ☐ Proposed, approval pending (FM25, 2026-11-24): keeping the claim means that the
+    scheduler keeps its own timer and record of the item, does not release its
+    claim there, and evaluates and delivers nothing for it. It does not mean
+    that the owner's claim outlives its `expiresAt`: an unreachable owner's
+    claim lapses there on its own. When the owner is read again, the
+    scheduler claims the item afresh before it evaluates it.
   - **Only the decision crosses the substrate.** The evaluation runs where
     the Manager runs (a seeded Manager's forks stay on its pinned executor).
     The scheduler sends the decision to the owning server with
@@ -3485,7 +3536,12 @@ These points the decisions above leave to the implementation:
   the inbox, the scheduler releases only its own claim there; the owner ends
   the item's other claims, as it does for its own items. An item of a
   `degraded` server has not left the inbox, so its claim is kept ("Sessions on
-  other servers" above).
+  other servers" above). ☐ Proposed, approval pending (FM25, 2026-11-24): the claimant is
+  `evaluation-scheduler:<instance id>`, the scheduler's server instance. The
+  claim on the owning server is renewed halfway to each lapse while the
+  Manager decides, and asked for again just before delivery ("The claim is a
+  lease" above). A kept claim of a `degraded` server is the scheduler's
+  record, not a claim that outlives its `expiresAt` there.
 - **The hold.** The scheduler holds an item for as long as anything holds it
   open (`EvaluationHolds`): a viewing heartbeat for its session that has not
   lapsed ("What holds an item" above), or a hold taken in-process.

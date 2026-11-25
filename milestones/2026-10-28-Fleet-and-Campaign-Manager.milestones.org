@@ -1978,21 +1978,40 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       servers" (which Manager evaluates a fleet item, its claim on the owning
       server, the per-server claimant, what the owner supplies, delivery to
       the owning server, consent), with the "Which boundary", "Delivering to
-      the same wait" and "Its claim" bullets of "How it is built".
+      the same wait" and "Its claim" bullets of "How it is built". S1b
+      (approval: pending) adds, under "Sessions on other servers": the claim
+      on another server as a lease (renewed, lapsing on its own; what a
+      degraded server's kept claim means), the claimant as a server instance
+      id (not the device id), who may claim and deliver on another server
+      (a server's fleet-connection credential; agent and UI credentials
+      refused; what a hub's relay forwards to the origin), one item id on
+      every server, and two schedulers on one item.
     - =specs/Inbox-Prioritization.md= (approval: pending) § A fleet's inbox
       through the local daemon: the item's owning server, request id, manager
       block and manager role; local sessions are not repeated from the hub;
       the scheduler reads the merged inbox; a degraded server's items keep
-      their claims.
+      their claims. S1b: the item id's start is the origin's; a degraded
+      server's kept claim is the scheduler's record, not a claim past its
+      =expiresAt=.
     - =specs/REST-Service/API.md= (approval: pending): § Deliver a Manager
       decision (new), the inbox item's new fields, § Claim an inbox item (the
       owning server, the per-server claimant, the relay to a direct session's
       origin), the fleet route of § Send Prompt to Existing Session, and the
       daemon-channel request kinds =managerDecision=, =claimItem= and
-      =releaseClaim=.
+      =releaseClaim=. S1b: § Claim an inbox item gains the lease, the
+      instance-id claimant, the origin's item ids and "Who may claim" (with
+      an open choice for the operator: any REST credential that sees the
+      item, or a credential only a server holds); § Deliver a Manager
+      decision gains "Who may call", the relay's caller identity and "Two
+      schedulers, one answer"; the =managerDecision=, =claimItem= and
+      =releaseClaim= kinds say whom the origin answers them for.
 
 *** Deliverables
     - [X] S1 Spec changes above, approval pending; fm-mgr told.
+    - [X] S1b Spec follow-up, approval pending: authorization of the claim
+      and decision routes across servers (agent-upgrades' review), the claim
+      as a lease, the server-instance claimant, item identity, and the race
+      of two schedulers on one item.
     - [X] S2 The scheduler reads the merged fleet inbox: items carry their
       owning server, request id and manager block; the server's own sessions
       win over the hub's copy; a degraded server's items keep their claims;
@@ -2010,7 +2029,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       does not assume the Manager session runs on the scheduler's host. The
       evaluation runs where the Manager runs (a seeded Manager's forks stay on
       its pinned executor); only the decision crosses the substrate, and the
-      owner never re-runs the Manager.
+      owner never re-runs the Manager. The route and the relay refuse a
+      session capability token, an SDK token and a UI credential. When two
+      schedulers (a daemon's and the hub's) race for one item, one claim
+      succeeds, the loser's decision is refused =409 claim_not_held=, and the
+      session gets one answer
+      (=e2e_two_schedulers_race_for_one_item_and_the_session_gets_one_answer=).
     - [ ] S4 The process e2e, a real hub and two daemons: B runs a
       deterministic agent that asks a question in its TUI with consent; the
       Manager's scheduler on A answers; B's PTY receives the answer. A session
@@ -2032,6 +2056,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: ScriptedManagerLlm; TestTaskController for B's recorder
       negative_control: the owner refuses a decision whose claim it does not hold, and defers one its session did not consent to.
+    - test_name: e2e_two_schedulers_race_for_one_item_and_the_session_gets_one_answer
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. Two schedulers (a daemon's and the hub's) evaluate one waiting item of the hub; only one claim on it succeeds; the session's task controller receives exactly one ManagerQuestionAnswer.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for both Managers; TestTaskController for the owner's recorder; in-process RestHarness servers
+      negative_control: the loser's decision is refused with 409 claim_not_held
     - test_name: a_prompt_to_a_fleet_session_reaches_its_server
       file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
       description: S3. POST /sessions/{id}/prompt on a daemon for a session on another server reaches that server.
@@ -2090,7 +2120,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       can be added as a further segment), wire =evaluation-scheduler:<id>=.
       The id is a fresh UUID per server process, not the host device id,
       which a hub and a daemon on one host under one user share. The spec
-      text says "device id"; it needs amending to "server instance id".
+      said "device id"; S1b amends it to "server instance id".
     - Delivery to a remote owner is S3: a decided remote item ends as
       =EvaluationOutcome::RemoteDeliveryUnavailable= (nothing delivered,
       the point used up as for a deferral, so the Manager is not re-asked

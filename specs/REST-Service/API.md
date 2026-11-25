@@ -2665,15 +2665,91 @@ loop's decision point and an agentic campaign manager all claim here.
   "Sessions on other servers"):
   - A scheduler claims a fleet item here, on the server that owns it, and not
     on its own server. Its claimant is its per-server key, on the wire
-    `evaluation-scheduler:<device id>` (the device id of the scheduler's
-    machine), not one name shared by every server. The key is a structure, so
-    a tenant can be added to it later as a further segment of the string.
+    `evaluation-scheduler:<instance id>`, not one name shared by every server.
+    The instance id is drawn afresh each time the scheduler's server starts
+    (☐ Proposed, approval pending (FM25, 2026-11-24); it replaces the device id first proposed here, which a hub and a
+    daemon on one host under one OS user share). A restarted server claims
+    under a new id, and its previous run's claims lapse. The key is a
+    structure, so a tenant can be added to it later as a further segment of
+    the string.
+  - **The claim is a lease** (☐ Proposed, approval pending (FM25, 2026-11-24)). A scheduler's claim here is the ordinary
+    claim, with `expiresAt` set by this server's `manager.claim-lifetime`. The
+    scheduler renews it with the same `POST` while its Manager decides
+    (halfway between each taking and `expiresAt`), and asks for it once more
+    just before it delivers. A renewal answered `409` ends its evaluation, and
+    so does one it cannot get answered before `expiresAt`. Nothing here waits
+    for a scheduler that stopped renewing: its claim lapses at `expiresAt`,
+    whether the scheduler died, was cut off, or still holds the item in its
+    own records because it cannot read this server (`degraded`). When it
+    reads this server again it claims afresh.
+  - **The item ids are the origin's** (☐ Proposed, approval pending (FM25, 2026-11-24)). The id is `<session id>@<ms>`,
+    where `<ms>` is the start of the wait as the session's origin recorded it
+    (the timestamp of the event that began the wait). A server that holds the
+    session by upload takes it from that event and never derives it again, so
+    a hub and a direct session's origin list, claim and release the item
+    under one id.
+  - <a id="who-may-claim"></a>**Who may claim** (☐ Proposed, approval pending (FM25, 2026-11-24); the review of
+    agent-upgrades). A claim, renewal or release under an
+    `evaluation-scheduler:` claimant, and the decisions of § Deliver a Manager
+    decision, come only from a server (a daemon or the hub) acting as a
+    Manager's scheduler, over its fleet connection to this server. That
+    connection presents its `[servers.<name>]` catalog entry's credential,
+    resolved as `--server <name>` resolves it
+    ([Self-Hosted-Fleet.md §3.5](../Self-Hosted-Fleet.md)): the access token
+    of the `ah login` session stored for the entry's URL
+    (`Authorization: Bearer`, renewed through its refresh token), else the
+    entry's API key (`Authorization: ApiKey`), with `X-User-Id` when the entry
+    names a `user_id`. This server validates it as any REST credential, and
+    the item must be in the inbox that credential sees. Refused, with `403`:
+    - a session capability token (`AhSessionToken`), as on every route that is
+      neither a data endpoint nor a session tool or Manager route (the claim
+      route is neither today, whatever the claimant);
+    - an SDK token (`AhSdkToken`), which the SDK route allowlist does not
+      admit to either route (today's behaviour, whatever the claimant);
+    - a person's UI credential (`AhUiToken`, the WebUI's cookie), for a claim
+      under an `evaluation-scheduler:` claimant and for a decision: a page
+      does not act as a Manager's scheduler. No UI calls either route today
+      (the WebUI, the TUI and the GUI take no claims), and the operator's own
+      answer goes through the routes that answer an item, which a claim never
+      refuses (above).
+
+    An agent session, which holds only the first two, can therefore neither
+    take a scheduler's claim nor deliver a decision, on any server. This
+    passage does not change how a `smart` loop's decision point or an agentic
+    campaign manager claims under its own session id (above).
+
+    ☐ **Open for the operator.** The fleet connection's credential is the
+    user's own: the `ah` CLI resolves the same token or key for
+    `--server <name>`, so this server cannot tell the scheduler's call from
+    the user's CLI call with the same credential, and a single-user server
+    without REST authentication sees no credential at all (its loopback
+    tenant-zero path, which a sandboxed agent cannot reach: the only daemon
+    port its sandbox reaches is the token-only session listener). Today's
+    claim route applies no role or scope check beyond the caller's inbox
+    scoping. The choice is between (a) admitting any REST credential that
+    sees the item, the scheduler's identity then being the claimant it
+    names, which the server cannot verify; and (b) requiring a credential
+    only a server holds, such as a per-server key issued when the server is
+    added to the catalog, or the machine's device identity as the daemon
+    channel names it (`X-AH-Device-Id`, which is not a secret on its own).
+    Recommendation: (a) now, because the credential is already the user's
+    own and every agent credential is refused, so (a) admits no caller the
+    user's CLI is not already; (b) when the claimant gains its tenant segment,
+    where one tenant's server must not claim as another's. Until the operator
+    decides, (a) holds, with the agent and UI credentials refused as above.
+
   - A claim on a direct session's item, and its release, are relayed to the
     session's origin down its reverse stream (request kinds `claimItem` and
     `releaseClaim`, § Daemon channel). The origin's answer is relayed
     unchanged. So the origin's own scheduler and every other scheduler see one
     claim. While no reverse stream of the origin is live, the answer is `503`
-    `{"code": "origin_unreachable"}`, and no claim is taken.
+    `{"code": "origin_unreachable"}`, and no claim is taken. ☐ Proposed, approval pending (FM25, 2026-11-24): this
+    server authorizes the caller itself (above) before it relays. The origin
+    answers the relayed request as it answers a relayed prompt: as for a
+    local caller that presents no credential, trusting the reverse stream it
+    holds to this server and the claimant this server relays. It never sees
+    the original caller's credential, and it applies the session rule of the
+    `prompt` request kind (only a session it uploads to this server).
 
 <a id="deliver-a-manager-decision"></a>
 
@@ -2698,7 +2774,7 @@ Request:
   "requestId": "fb-01HVZ6…",
   "kind": "blocked_question",
   "action": { "action": "answer_blocking_question", "answer": "JWT (Recommended)" },
-  "claimant": "evaluation-scheduler:<device id>",
+  "claimant": "evaluation-scheduler:<instance id>",
   "operationId": "sdo-01HVZ6…"
 }
 ```
@@ -2708,6 +2784,12 @@ Request:
   Manager's decision (`ManagerAction`). `claimant` is the key the decision's
   claim was taken under. `operationId` is optional. With it, a retry names
   the same delivery, and the delivery is done at most once.
+- **Who may call** (☐ Proposed, approval pending (FM25, 2026-11-24)). Only a server acting as a Manager's scheduler,
+  with the credential of its fleet connection, as for a claim
+  (§ Claim an inbox item, [Who may claim](#who-may-claim), the operator's
+  open choice included). A session capability token, an SDK token or a UI
+  credential is refused with `403`, so no agent session and no page can
+  answer a session through this route.
 - The server checks, in order:
   1. The claim on `itemId` is held by `claimant`. Otherwise the answer is
      `409` `{"code": "claim_not_held", "claim": <the current claim, if any>}`.
@@ -2729,7 +2811,20 @@ Request:
   relays the origin's status and body unchanged. `503`
   `{"code": "origin_unreachable", "operationId"}` and
   `{"code": "origin_no_answer", "operationId"}` mean what they mean for a
-  prompt (§ Send Prompt to Existing Session).
+  prompt (§ Send Prompt to Existing Session). ☐ Proposed, approval pending (FM25, 2026-11-24): this server authorizes the
+  caller before it relays (above). The origin answers the relayed request as
+  for a local caller that presents no credential, as it answers a relayed
+  prompt: it trusts the reverse stream it holds to this server and the
+  `claimant` relayed in the body, and never sees the original caller's
+  credential. Its own checks (the claim, the wait, its stored consent) are
+  what decide the delivery.
+- **Two schedulers, one answer** (☐ Proposed, approval pending (FM25, 2026-11-24)). When two schedulers (a daemon's and
+  the hub's, say) evaluate one item, only one claim on it succeeds at its
+  owner, and the other scheduler is refused the claim and passes over the
+  item. A scheduler that sends a decision without holding the claim (its
+  claim lapsed while its Manager decided and the other took the item) is
+  answered `409` `{"code": "claim_not_held"}` and nothing is delivered. The
+  session gets exactly one answer.
 
 Response `200 OK`:
 
@@ -3593,8 +3688,8 @@ them identically:
   - `fileContent`: `{"id", "kind": "fileContent", "sessionId", "path", "query": {"snapshotId"?}}` — one file's raw content, as `GET /api/v1/sessions/{id}/files/content/{path}` (with no `Range`) would serve it there.
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
   - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
-  - ☐ Proposed, approval pending (FM25, 2026-11-24): `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine (§ Deliver a Manager decision). `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
-  - ☐ Proposed, approval pending (FM25, 2026-11-24): `claimItem`: `{"id", "kind": "claimItem", "sessionId", "itemId", "claimant"}` and `releaseClaim`: `{"id", "kind": "releaseClaim", "sessionId", "itemId", "claimant"}`. They claim and release an item of a direct session at its origin, answered as `POST` and `DELETE /api/v1/inbox/items/{itemId}/claim` would answer them on that machine (§ Claim an inbox item). The same session rule as for `prompt` applies.
+  - ☐ Proposed, approval pending (FM25, 2026-11-24): `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine, for a local caller that presents no credential, as for `prompt` (§ Deliver a Manager decision): the origin trusts this stream and the relayed `claimant`, and makes the claim, wait and consent checks itself. `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
+  - ☐ Proposed, approval pending (FM25, 2026-11-24): `claimItem`: `{"id", "kind": "claimItem", "sessionId", "itemId", "claimant"}` and `releaseClaim`: `{"id", "kind": "releaseClaim", "sessionId", "itemId", "claimant"}`. They claim and release an item of a direct session at its origin, answered as `POST` and `DELETE /api/v1/inbox/items/{itemId}/claim` would answer them on that machine, for a local caller that presents no credential (§ Claim an inbox item): the claimant is the one this server relays, and the claim is the origin's ordinary lease, with its `expiresAt`. The same session rule as for `prompt` applies.
   - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server. The daemon opens one such stream per server, and reopens a stream that ends soon after it opened only after a backoff (Auto-Daemonization.md § Daemon as local proxy, item 6).
