@@ -226,6 +226,37 @@ master, the child's `pidfd` and a wake-up descriptor. The process group is
 refreshed once, when the child exit is reported and before the leader is reaped
 (a zombie leader still pins the group), not on a timer.
 
+#### PTYE-AREQ2: The Linux event-driven path is verified on Linux
+
+_Authoritative requirement (operator, 2026-11-18)._ The Linux half of
+PTYE-AREQ1 (`poll(2)` on the master, a `pidfd`, an `eventfd`) is built, run and
+measured on Linux, and each Linux-specific hazard below is pinned by a Linux
+test in `ah-recorder`:
+
+- **No `pidfd_open`.** On a kernel without it (`ENOSYS`, before 5.3) or where
+  a seccomp profile denies it (`EPERM`), registration fails and the recorder
+  keeps the timed path: it still delivers all output before `Exit`, reports
+  the status, and ends promptly on shutdown.
+- **Signals.** A signal that interrupts the wait (`EINTR`) neither ends it nor
+  stretches it: an unbounded wait keeps waiting, and a bounded one (the
+  post-exit quiet period) still ends at its original deadline.
+- **Hang-up.** When the slave closes with output still buffered, Linux reports
+  `POLLIN|POLLHUP`: that output is read first, and only then is the bare
+  hang-up (reads failing with `EIO`) treated as the end of the stream.
+- **Early exits.** An exit before registration is reported at once (zombie:
+  readable `pidfd`; already reaped: `ESRCH`), and the wait reports an exit
+  even when somebody else reaped the child after registration (the `pidfd`
+  stays readable). The wait never blocks on an exit that already happened.
+  (What the recorder then sends when the status is gone is not settled here:
+  see `issues/2026-11-20-recorder-sends-no-exit-when-its-child-was-reaped-elsewhere.md`.)
+- **Wake-ups.** A shutdown wake-up sent at any moment around a wait is never
+  lost.
+- **Descriptors.** The `pidfd` and `eventfd` are close-on-exec, and a finished
+  recorder leaves no descriptor open in the recording process.
+
+_Observed by:_ `pty_wait::tests` and the Linux tests in `pty::tests`, and the
+idle measurement in the commit that verified this requirement.
+
 While the relay is degraded the live viewer's footer says so, at its left
 edge in the warning color, in both the native view and the Agent Activity
 view. Each indication appears once its condition has lasted 1 s and clears
