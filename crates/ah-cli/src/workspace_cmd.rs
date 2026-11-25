@@ -3383,7 +3383,7 @@ mod tests {
             "categories = [\"saas-connector\"]\ndepends_on = [\"accounting-operations\"]\n\n\
              [connector_policy]\ndepartment = \"finance\"\n\
              allowed_egress_hosts = [\"api.stripe.com\"]\n\
-             read_only_tools = [\"stripe.balance.get\"]\n\n\
+             read_only_tools = [{ tool = \"stripe.balance.get\", capability = \"payments.read\" }]\n\n\
              [[credentials]]\nname = \"stripe-restricted-key\"\nservice = \"stripe\"\nkind = \"api_key\"\n\
              inject_as = { env = \"STRIPE_API_KEY\" }\n",
         );
@@ -3415,7 +3415,7 @@ mod tests {
         // credentials of the connectors in it are reported.
         install(
             "netsuite-accounting",
-            "categories = [\"saas-connector\"]\n\n[connector_policy]\ndepartment = \"finance\"\nallowed_egress_hosts = [\"quickbooks.api.intuit.com\"]\nread_only_tools = [\"quickbooks.accounts.list\"]\n",
+            "categories = [\"saas-connector\"]\n\n[connector_policy]\ndepartment = \"finance\"\nallowed_egress_hosts = [\"quickbooks.api.intuit.com\"]\nread_only_tools = [{ tool = \"quickbooks.accounts.list\", capability = \"ledger.read\" }]\n",
         );
         let dir = tempfile::tempdir().unwrap();
         let output =

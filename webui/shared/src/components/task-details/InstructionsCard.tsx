@@ -66,6 +66,11 @@ export interface InstructionsCardProps {
   contextUsagePercent?: number;
   /** Whether in fork mode (positioned at a fork point) */
   isForkMode?: boolean;
+  /**
+   * Cancels the pending fork (TDP-AREQ7): the "Fork Instructions" label's ×
+   * and Esc in the field while in fork mode. The card returns to normal.
+   */
+  onCancelFork?: () => void;
   /** Placeholder text for the input */
   placeholder?: string;
   /** Initial text value */
@@ -197,7 +202,7 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
           stroke-linecap="round"
           stroke-dasharray={String(circumference)}
           stroke-dashoffset={strokeDashoffset()}
-          class={`${getColor()} transition-all duration-300`}
+          class={`${getColor()} transition-all duration-slow`}
         />
       </svg>
       <span class="font-mono text-[11px] tabular-nums text-secondary">{props.percent}%</span>
@@ -252,6 +257,23 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   const validationId = `instructions-validation-${createUniqueId()}`;
   const disabledId = `instructions-disabled-${createUniqueId()}`;
 
+  // Esc in fork mode cancels the fork (TDP-AREQ7). A completion popup takes
+  // Esc first (ComposerField); a handled Esc is marked so the page does not
+  // also treat it as "leave the page".
+  const handlePromptKeyDown = (event: KeyboardEvent) => {
+    if (
+      event.key === 'Escape' &&
+      !event.defaultPrevented &&
+      props.isForkMode &&
+      props.onCancelFork
+    ) {
+      event.preventDefault();
+      props.onCancelFork();
+      return;
+    }
+    props.onPromptKeyDown?.(event);
+  };
+
   const submitButtonTitle = () => {
     if (props.isProcessing) return 'Stop the agent';
     if (isSending()) return 'Sending…';
@@ -267,21 +289,19 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         @container relative
         ${props.flush ? 'bg-transparent' : 'bg-surface-input border rounded-lg'}
         text-xs leading-relaxed
-        transition-all duration-200
+        transition-all duration-base
         ${
-          props.isForkMode
-            ? props.flush
-              ? 'ring-1 ring-inset ring-status-waiting/40'
-              : 'border-status-waiting/50 ring-1 ring-status-waiting/20'
-            : props.flush
-              ? ''
-              : // The card is the input (one frame, Design-System.md "Borders"):
-                // the >= 3:1 control edge, brand while typing, the error edge
-                // with a validation error; the field and the picker inside it
-                // draw no edge of their own.
-                hasValidationErrors()
-                ? 'border-status-error'
-                : 'border-bdr-interactive focus-within:border-brand focus-within:ring-1 focus-within:ring-brand'
+          // Fork mode keeps the normal edge (the operator, 2026-11-25: no
+          // yellow borders): the "Fork Instructions" chip says it.
+          props.flush
+            ? ''
+            : // The card is the input (one frame, Design-System.md "Borders"):
+              // the >= 3:1 control edge, brand while typing, the error edge
+              // with a validation error; the field and the picker inside it
+              // draw no edge of their own.
+              hasValidationErrors()
+              ? 'border-status-error'
+              : 'border-bdr-interactive focus-within:border-brand focus-within:ring-1 focus-within:ring-brand'
         }
       `}
       data-testid="instructions-card"
@@ -289,21 +309,52 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       data-submission-state={props.submissionState ?? 'idle'}
       data-fork-mode={props.isForkMode ?? false}
     >
-      {/* Fork mode indicator */}
+      {/* Fork mode indicator (TDP-AREQ7): the card's header line, an
+          edgeless "Fork Instructions" chip with a × that cancels the fork
+          when the host can. In flow, so it never covers the row above. */}
       <Show when={props.isForkMode}>
-        <div
-          class="absolute -top-3 left-4 z-10 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-surface-overlay border border-status-waiting/50 text-xs font-medium text-status-waiting-text"
-          data-testid="fork-indicator"
-        >
-          <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="2"
-              d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"
-            />
-          </svg>
-          <span>Fork Point</span>
+        <div class="flex px-3 pt-2">
+          <div
+            class={`inline-flex min-h-6 items-center gap-1.5 rounded-full bg-surface-elevated text-xs font-medium text-primary ${
+              props.onCancelFork ? 'pl-2.5 pr-0.5' : 'px-2.5'
+            }`}
+            data-testid="fork-indicator"
+          >
+            <svg
+              class="w-3 h-3 text-status-waiting-text"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"
+              />
+            </svg>
+            <span>Fork Instructions</span>
+            <Show when={props.onCancelFork}>
+              <button
+                type="button"
+                class="inline-flex h-6 w-6 items-center justify-center rounded-full text-secondary hover:bg-surface-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-brand-primary"
+                aria-label="Cancel the fork"
+                title="Cancel the fork (Esc)"
+                data-testid="fork-indicator-dismiss"
+                onClick={() => props.onCancelFork?.()}
+              >
+                <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                  <path
+                    d="M3 3l6 6M9 3l-6 6"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </button>
+            </Show>
+          </div>
         </div>
       </Show>
 
@@ -331,7 +382,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               }}
               onSend={stay => handleSubmit(stay)}
               autocomplete={props.autocomplete}
-              onKeyDown={props.onPromptKeyDown}
+              onKeyDown={handlePromptKeyDown}
               onFocus={props.onPromptFocus}
               placeholder={props.placeholder ?? 'Enter your instructions...'}
               disabled={isDisabled()}

@@ -91,7 +91,7 @@ fn install_connector(store: &Path, name: &str, patterns: &[&str]) {
              categories = [\"saas-connector\"]\n\n[[skills]]\npath = \"SKILL.md\"\n\n\
              [connector_policy]\ndepartment = \"finance\"\n\
              allowed_egress_hosts = [\"api.{name}.example\"]\n\
-             read_only_tools = [\"{name}.records.list\"]\nforbidden_tools = [\"*\"]\n\
+             read_only_tools = [{{ tool = \"{name}.records.list\", capability = \"ledger.read\" }}]\nforbidden_tools = [\"*\"]\n\
              shield_patterns = [{}]\n",
             list.join(", ")
         ),

@@ -16,6 +16,7 @@ pub mod bindings;
 pub mod budget_approval;
 pub mod capability_policy;
 pub mod channels;
+pub mod composer_autocomplete;
 pub mod compute_orders;
 pub mod connector_catalog;
 pub mod context_breakdown;
@@ -340,7 +341,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             AutocompleteWorkspaceTerm,
             AutocompletePath,
             AutocompleteCommand,
+            AutocompleteGhost,
             AutocompleteResponse,
+            composer_autocomplete::ComposerAutocompleteTrigger,
+            composer_autocomplete::ComposerMode,
+            composer_autocomplete::ComposerAutocompleteQuery,
+            composer_autocomplete::ComposerAutocompleteItemKind,
+            composer_autocomplete::ComposerAutocompleteItem,
+            composer_autocomplete::ComposerGhostText,
+            composer_autocomplete::ComposerAutocompleteResponse,
+            composer_autocomplete::PromptHistoryQuery,
+            composer_autocomplete::PromptHistoryItem,
+            composer_autocomplete::PromptHistoryResponse,
             Workspace,
             WorkspaceEnrollment,
             WorkspaceEnrollmentState,

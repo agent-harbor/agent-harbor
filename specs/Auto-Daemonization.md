@@ -373,6 +373,46 @@ recommendation).
   `incompatible` or `reconnecting` in `ah hubs status`, local sessions keep
   working, and the daemon's CPU stays under HCC-AREQ4's bound.
 
+### AD-AREQ9: Work every concurrent `ah` process would repeat is done once, by the daemon
+
+☐ Not met. Decided by the operator on 2026-11-25. Pin 25 had made every
+`ah` wrapper watch the whole `~/.claude/projects` tree, and on m4, with about
+116 wrappers, `fseventsd` ran at 137–196 % CPU and the load went from 17–36 to
+100–150. The operator's words:
+
+> We should work on a quick fix and land it through the fast lane. I think we
+> can land the latest agents in the process. The correct solution here seems
+> to be to move the monitoring to the single instance of the daemon. An audit
+> of the codebase can also look for other things that are potentially being
+> done redundantly by concurrent instances where the single daemon instance
+> can handle them.
+
+What is decided is the principle. When state is the same for every session of
+the user on this host, the per-user daemon observes or computes it once and
+the sessions subscribe to it or ask for it over the daemon's socket. Each
+session does not watch, walk, poll or cache it for itself. This covers file
+watches of shared roots, process-table snapshots, polls of the hub and the
+proxy, account and credential state, and caches and baselines derived from a
+shared workspace. A session's own work stays in the session: its terminal,
+its child's liveness and its own transcript. That work runs on events, not on
+timers.
+
+Two things are design, recorded in
+[§ Work that runs once per host](#work-that-runs-once-per-host):
+
+- **The fallback.** A session that cannot reach the daemon (a sandbox without
+  its socket, or no daemon running) does the work itself, as it does today.
+- **The order of work.** The daemon is made able to carry the load before
+  load moves to it.
+
+- _Rationale:_ the operator's decision. With N sessions, per-session
+  observation of shared state costs N times the work. When what is observed
+  is other sessions' writes, it costs N × M.
+- _Observed:_ the idle-session bench (`bench/idle-sessions/`) at 1, 10 and 50
+  sessions. An idle session's own cost does not grow with N, the daemon's
+  grows at most linearly, and the hub sees one connection per daemon, not
+  one per wrapper.
+
 ## Architecture
 
 ### Components
@@ -2508,6 +2548,194 @@ they don't, the tier-1/tier-2 split here is the design we adopt.
 Either way, the _protocol_ surface (PID file, control socket,
 TaskManagerMessage IPC, REST contract) is unchanged — the split is a
 process-topology change, not an interface change.
+
+## Work that runs once per host
+
+This section serves [AD-AREQ9](#ad-areq9-work-every-concurrent-ah-process-would-repeat-is-done-once-by-the-daemon).
+It records the 2026-11-25 audit of `agents` at `705a90bf24`, which looked for
+work that every concurrent `ah` process does on its own. The plan that
+carries out the designs below is
+[`milestones/2026-11-25-Single-Instance-Work.milestones.org`](../milestones/2026-11-25-Single-Instance-Work.milestones.org).
+
+### What runs per session
+
+An interactive `ah claude` session is four Agent Harbor processes, besides
+the agent itself:
+
+1. **The outer `ah claude`**: the recorder and live viewer. It is in-process
+   on Linux (`agent_launchers.rs:3396`, `record.rs:10975`).
+2. **The `__ah-supervise-command-tree` supervisor.** On Linux it has no idle
+   wakeups; it blocks up to 86 400 s per pass (`command_supervisor.rs:587`).
+3. **An inner `ah claude --no-record`** that waits on its child instead of
+   exec'ing it. Request capture and the remote proxy keep it alive
+   (`start.rs:5855`, `:6512-6534`).
+4. **One `llm-api-proxy raw-tls-mitm-launch`.**
+
+Every hook and status-line run that Claude Code makes is a further
+short-lived `ah` process. The per-user daemon is shared by all sessions.
+
+A session's own LLM proxy stays per session. That is a decision of record:
+[Active-Proxy.md § V1 subprocess model](Active-Proxy.md) says "A pooled or
+shared proxy is a separate future topology decision".
+[Unified-Capture-Path.md](Unified-Capture-Path.md) UCP-Q3 keeps the device
+token in the capture listener's process. The isolation argument holds too: a
+shared proxy at the user's UID would expose every session's credentials and
+secret-shielding map to any one agent. The audit therefore makes the proxy
+quiet; it does not merge it.
+
+### Measurements
+
+**Production, nixos-ci-bare-002, 2026-11-25.** 32 cores, load 64. The sample
+covers 37 live sessions on mixed pins, many of them working, over 120 s, read
+from `/proc` (per-thread `stat` and `status`, and `io`); nothing was traced
+or signalled.
+
+| Process (count)        | CPU-s/min, median (sum) | Wakeups/s, median (sum) | Notes                                                                                                                                       |
+| ---------------------- | ----------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| daemon (1)             | 73.3                    | 10 124                  | 106 threads; 41 k read+write syscalls/s; `sqlx-sqlite` worker 23 % of its CPU; pool acquire waits > 2 s; slow `UPDATE agent_session_events` |
+| wrapper processes (74) | 0.08 (36.0)             | 21.6 (11 588)           | p90 0.76, max 6.4 CPU-s/min (the working sessions)                                                                                          |
+| proxy (37)             | 0.075 (3.1)             | 45.5 (1 802)            | 36 threads each                                                                                                                             |
+| supervisor (37)        | 0.00                    | 0.0                     |                                                                                                                                             |
+
+The 37 wrappers also held 70 TCP connections to the hub (`:39030`), besides
+the daemon's own: about two per wrapper (R4 below).
+
+**Idle sessions, xps-nixos, pin 25.** 12 cores; other users' work kept the
+load at about 1.5–2. The bench (`bench/idle-sessions/`) runs N real `ah
+claude` wrappers in an isolated home. Each wraps a stand-in agent that
+answers `--version` and otherwise waits on its input, so every session is
+idle. Each N is sampled for 120 s after a ten-minute settle; the first ten
+minutes are the start-up burst MEM3 owns. Values are per process.
+
+| Sessions sampled | Outer wrapper, CPU-s/min · wakeups/s | Proxy        | Inner + supervisor | Daemon, total | Per session, the daemon included |
+| ---------------- | ------------------------------------ | ------------ | ------------------ | ------------- | -------------------------------- |
+| 2                | 0.125 · 50.8                         | 0.030 · 44.6 | 0.000 · 0.1        | 0.26 · 146    | 0.29 · 169                       |
+| 11               | 0.110 · 50.5                         | 0.030 · 44.6 | 0.000 · 0.1        | 0.45 · 163    | 0.18 · 110                       |
+| 51               | 0.150 · 50.4                         | 0.040 · 44.7 | 0.000 · 0.1        | 2.00 · 516    | 0.23 · 105                       |
+
+Each N started one session more than intended: a stray first session from
+the bench's own trial run. The sampled counts are the real ones.
+
+The table reads as follows:
+
+- **An idle session's own cost is flat in N.** It is about 0.15–0.19
+  CPU-s/min and 95 wakeups/s, almost all of it in the outer wrapper (R3 and
+  R6 below) and the proxy (R7).
+- **The daemon's cost grows linearly with N, from a base.** From 11 to 51
+  sessions it is about 0.039 CPU-s/min and 9 wakeups/s per session (R1).
+- **The outer wrapper's CPU rose by a third from 11 to 51 sessions.** Its
+  wakeups did not. The cause is not yet explained.
+- **Scaled to 116 idle sessions,** that is about 0.45 of a core and 12 000
+  wakeups/s on Linux. That is before any transcript writes, before the agents
+  themselves, and before FSEvents on macOS.
+
+With the transcript writer running, the 51 sessions stayed idle while 20
+other transcripts under the shared `~/.claude/projects` were appended to:
+
+| Appends/s to other sessions' transcripts | Outer wrapper | Proxy        | Daemon     |
+| ---------------------------------------- | ------------- | ------------ | ---------- |
+| 0                                        | 0.150 · 50.4  | 0.040 · 44.7 | 2.00 · 516 |
+| 20                                       | 0.115 · 50.3  | 0.030 · 44.7 | 1.58 · 494 |
+| 100                                      | 0.180 · 50.3  | 0.045 · 44.7 | 2.25 · 514 |
+
+On Linux, pin 25's interest filter
+([AHR-Event-Fusion.md § Discovery wakeups](AHR-Event-Fusion.md)) keeps
+appends to another session's transcript from starting a pass. The wrappers'
+wakeups therefore do not grow with M here. Their CPU grows a little: at
+100 appends/s each wrapper still reads and matches every event, and that
+adds about 0.03–0.06 CPU-s/min per wrapper. The kernel still queues every
+event to every wrapper's inotify instance. On macOS that delivery is
+`fseventsd`'s work, so the filter cannot remove it, and that is the trigger
+this requirement answers.
+
+### Findings, ranked by cost × N
+
+The rank is the cost per instance times the number of instances on a host
+with N sessions. Where a cost could not be measured, it is computed from the
+code; the "Evidence" column says which.
+
+| #   | What is repeated                                                                                                                                                                                                                                                                                                                                                                                                                                           | Where                                                                                                                                                                                                                                                                          | Rate at idle                                                                | Scaling                                           | Evidence                                                                    | Single-instance design                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R1  | Every session writes the daemon's database itself, and every event becomes several separate durable commits: a checkpoint heartbeat every 15 s per recorder; `ensure_row` and `bump_acknowledged_seq` per append; one unbounded `tokio::spawn` per event; about 100 connections from other processes on one WAL (each wrapper's pool of up to 10, the proxy's account-limit sink, monitors), and a 1 s `data_version` watcher to notice the foreign writes | `ah-agent-activity/src/checkpoint_publisher.rs:26`; `ah-server/src/recorder.rs:257-262`, `:1776`, `:1881`, `:2213`; `ah-local-db/src/connection.rs:79-84`; `run_sessions.rs:363`; `llm-api-proxy/src/account_limits.rs:141-190`; `ah-local-db/src/account_limit_changes.rs:50` | 1/15 s per session, plus each event                                         | N × events; lock waits grow faster than N         | measured (production daemon above)                                          | The daemon is the only writer of `daemon.sqlite`. Each session's writes are batched into group commits under `synchronous=FULL`: the operator's rule for the hub, "let's try batching first and reassess", applies here too. The batching uses `ah-local-db`'s group committer from HHP-M5 (its grouped high-water-mark bump and its background WAL checkpoint). The daemon holds a session's liveness from its open link, persists a checkpoint only when it changes, and bounds its per-event work. Wrappers, monitors and the proxy send their writes to the daemon. |
+| R2  | Each session hashes its whole workspace at launch, and nothing is shared with sessions on the same repositories: up to 898 421 files, 1–13 minutes and 8 threads per wrapper. The stat cache is a per-process static that expires after 60 s                                                                                                                                                                                                               | `ah-rest-server/src/session_git.rs:518`, `:1165`, `:1620`; `run_sessions.rs:1345`                                                                                                                                                                                              | once per launch, for minutes                                                | N × workspace size                                | measured (production logs)                                                  | The daemon keeps one fingerprint table per repository, keyed by HEAD and the index's stamp, and every session seeds from it. Routed to EXIT2 and MEM3, which own this code.                                                                                                                                                                                                                                                                                                                                                                                             |
+| R3  | Each recorder polls each transcript it follows every 50 ms (four file operations on the blocking pool each tick), and polls a stop flag at 20 Hz                                                                                                                                                                                                                                                                                                           | `ah-agents/src/session_watchers/claude_code.rs:1240-1278`, `mod.rs:158`; `recorder_ingest.rs:6795`; the same loop for Codex, Gemini, Qwen, Grok, Copilot                                                                                                                       | 20 Hz + 20 Hz                                                               | N × followed files                                | measured (most of an idle wrapper's wakeups)                                | A change nudge on the daemon discovery channel ([AHR-Event-Fusion.md § Discovery wakeups](AHR-Event-Fusion.md)), or inotify on the one file, with a slow backstop. Owned by the discovery move (IDLE2b).                                                                                                                                                                                                                                                                                                                                                                |
+| R4  | In remote-proxy mode, each foreground wrapper polls the hub's account limits every 30 s. All of them get the same answer. Each wrapper also holds its own event stream from the hub, only for usage records. That stream sends no cursor, so every reconnect replays the session's whole history, and when the hub has no live broadcaster it ends and reconnects on back-off                                                                              | `ah-tui/src/view_model/account_popup.rs:47`, `:388`; `record.rs:13479`; `ah-cli/src/agent/remote_llm_proxy/usage_feed.rs:139-185`; hub: `handlers/account_limits.rs:1421`, `handlers/sessions.rs:13873`, `:14039`, `:14171`                                                    | 1/30 s per wrapper; a held stream, with replays at 250 ms → 5 min back-off  | N × hosts at the hub                              | measured (70 hub connections from 37 wrappers); request rates from the code | Wrappers subscribe to the daemon. Account limits come from the daemon's relay, which already shares one upstream stream per query (`ah-rest-server/src/account_limits/relay.rs:28`). Usage comes from one multiplexed daemon subscription that resumes from a cursor. The hub endpoint takes a cursor and a usage-only filter for the fallback.                                                                                                                                                                                                                         |
+| R5  | Each short-lived `ah` started by a Claude hook or status-line run pays a full start: a 293 MB binary through a shell wrapper, a tokio worker per CPU, config resolved twice, the config schema compiled, and `reap_orphaned_processes`, which reads every lease file (38 leases, 1.7 MB, 27 k members)                                                                                                                                                     | `ah-cli/src/main.rs:184-800`; `ah-cli/src/config.rs:698`, `:732`; `config-core/src/loader.rs:27-45`; `ah-background-proc/src/lease.rs:801`; hooks `ah-agents/src/claude.rs:1155-1180`, `:2274-2304`                                                                            | per Claude status update (≤ 1 per 300 ms) and per turn                      | N × activity × leases ≈ N²                        | code; the start floor measured (0.10–0.16 s, ≈ 60 ms CPU)                   | The daemon sweeps orphaned leases once per host, not each process at start. Commands that only talk to the recorder (`agent status-line`, `agent fs snapshot --activity/--subagent`, `agent turn-boundary`) dispatch before the runtime, the config and the sweep.                                                                                                                                                                                                                                                                                                      |
+| R6  | Every idle session keeps per-session timers: two vt100 parsers rebuilt and fed up to 32 KiB, twice a second; the screen classified every second; a relay heartbeat at 4 Hz and its watchdog thread at 4 Hz; the background-control accept loop at 4 Hz; anti-halting at 2 Hz; the fusion flush at 1 Hz                                                                                                                                                     | `ah-tui/src/native_tui_question_pipe.rs:416-431` → `ah-agents/src/native_tui_question.rs:110-147`; `record.rs:12953`, `:13441`, `:13446`, `:13473`; `live_relay.rs:42`, `:452`; `ah-background-proc/src/control.rs:599-608`; `live_anti_halting.rs:1341`                       | ≈ 66 timer wakeups/s per wrapper with R3                                    | N                                                 | measured                                                                    | Not shared state, but the per-session floor × N. Each check runs on the event that can change its answer (new PTY bytes, a command starting, the next deadline), not on a timer.                                                                                                                                                                                                                                                                                                                                                                                        |
+| R7  | Each proxy polls two shutdown flags (accept loop 100 ms, each client's writer 50 ms) and runs a tokio worker per CPU. In remote mode it also opens a new TCP+TLS connection to the remote proxy every 15 s to read capture records                                                                                                                                                                                                                         | `llm-api-proxy/src/notification_socket.rs:1176`, `:1218`, `:1326`; `main.rs:1615`; `remote/traffic_report.rs:51`, `:353`; `remote/relay.rs:1793`                                                                                                                               | 30 timer fires/s; 1 TLS handshake/15 s                                      | N                                                 | measured (45 wakeups/s per proxy)                                           | A cancellation token in the `select!`, so there are no idle wakeups; two workers for `raw-tls-mitm-launch`; the traffic report on a kept-alive connection, or carried by the daemon's link (R4).                                                                                                                                                                                                                                                                                                                                                                        |
+| R8  | Each wrapper builds an in-memory SQLite database and runs all 98 migrations on it, plus repository and workflow enumerators that a recording never reads. Each launch also probes `claude --version` three to five times                                                                                                                                                                                                                                   | `ah-cli/src/tui.rs:3025-3105` (from `agent_launchers.rs:4513`); `start.rs:220`, `agent_launchers.rs:741`, `remote_llm_proxy.rs:1456`, `ah-agents/src/claude.rs:2182`, `:732`                                                                                                   | per launch: 0.55–0.72 s for migrations; ≈ 140 ms wall / 40 ms CPU per probe | N launches                                        | measured (logs; the probe timed)                                            | Recording builds no catalogue it does not read. The version is probed once per launch and cached host-wide, keyed by the binary's path, inode and modification time; the daemon serves the cache.                                                                                                                                                                                                                                                                                                                                                                       |
+| R9  | When an agent runs `ah agent monitor`, the monitor polls the daemon's notification queue every 250 ms and sends a presence heartbeat every 5 s (two durable UPSERTs). The recorder's injection peek polls the same queue every 500 ms                                                                                                                                                                                                                      | `ah-cli/src/agent/monitor.rs:142`; `ah-notification-routing/src/agent_session_presence.rs:64`; `ah-tui/src/notification_inject.rs:113-115`                                                                                                                                     | 4 Hz + 1/5 s per monitor                                                    | N                                                 | code (no long-lived monitor was running on the sampled hosts)               | The daemon writes every queue row, so it pushes "queue S changed" on the monitor's one open connection. Presence is that connection being open.                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| R10 | `sysinfo`'s `refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]))` reads all of `/proc` and every task directory before filtering to the one pid (≈ 15 000 syscalls on a host with 1 560 processes and 9 300 threads). Callers assume it is cheap: the ZFS workspace owner heartbeat every 5 s, the ancestry checks in `detach.rs`, `rest_branch_cmd.rs`, `daemon/footprint.rs`                                                                    | `ah-cli/src/agent/workspace.rs:246-262`, `:561-575`; `detach.rs:218`, `:270-340`; `rest_branch_cmd.rs:1193-1214`; `daemon/footprint.rs:515-530`                                                                                                                                | 1/5 s per ZFS session; per call elsewhere                                   | N × (P + T): quadratic, since P and T grow with N | code (`sysinfo` 0.32.1 `unix/linux/process.rs:657`, `:722-800`)             | A pidfd and one `/proc/<pid>/stat` start-time read per check; no daemon is needed. The thread count T is itself inflated by a tokio worker per CPU in every `ah` process (R5, R7).                                                                                                                                                                                                                                                                                                                                                                                      |
+| R11 | Stall diagnosis rescans the whole process table once per tree level, three reads per process; a resume by id reads every descriptor of every process of the user                                                                                                                                                                                                                                                                                           | `ah-proc-inspect/src/linux/inspector.rs:230-275`; `ah-agents/src/session_watchers/native_session_owner.rs:151-166`, `:729-785`                                                                                                                                                 | per stall diagnosis; per resumed launch                                     | N × P under load; P × descriptors per launch      | code                                                                        | A descent through `/proc/<pid>/task/<tid>/children`. The resume ownership check is asked of the daemon's registry map (see the discovery move).                                                                                                                                                                                                                                                                                                                                                                                                                         |
+
+Not ranked, because nothing was measured and they carry risk rather than cost:
+
+- **Claude's OAuth refresh.** Every `claude` process of one account refreshes
+  the token in the shared projection home itself
+  (`start_host_home_projection.rs:16-21`). If Claude Code does not lock and
+  re-read the file before refreshing, refresh-token rotation can sign out its
+  siblings. A daemon-held refresh needs an external refresher in Claude Code,
+  or the remote proxy.
+- **The 401 per process per session-token expiry.** Each hub client takes one
+  401 per expiry before its locked refresh adopts the renewed token
+  (`login/renewal.rs:108-150`). This costs nothing else.
+
+### Already done once per host
+
+The audit checked these, and they need no change:
+
+- **Daemon background jobs:** the upgrade check (30 s), the session-list sync
+  with the hub, vault sync, the reconciler (60 s), the operations,
+  command-dispatch and prewarm workers, the leak sweeper and the recording
+  upload.
+- **On the remote proxy host, once per host:** the switch-queue poll, the
+  custody and CA watch, the context-ask poller and the refused-account
+  re-check (`serve-remote`).
+- **The daemon's recorder process table**, cached for 2 s
+  (`handlers/sessions.rs:3021`), which is the model R10 and R11 should follow.
+- **Wrapper config:** there is no hot reload and no watch in the wrapper.
+- **Git fetches:** none per session; the daemon's repository state fetcher
+  does them.
+- **No per-session work for:** model catalogues (static), Nix, repro and
+  devenv evaluations (none on the launch path), and tmux (one
+  `display-message` at launch).
+
+### Owned elsewhere
+
+These items are left out of this plan, because their owners hold them:
+
+- **Native-session discovery watching**
+  ([AHR-Event-Fusion.md § Discovery wakeups](AHR-Event-Fusion.md)), and what
+  its move to the daemon must also take:
+  - the full root walk on every pass;
+  - the 120 s safety rescan in every wrapper;
+  - the Claude registry re-read on every pass, which is O(N²) since each
+    wrapper checks every session;
+  - the 150 ms stop check;
+  - the shared SQLite stores of OpenCode, ZCode and Cursor, which every write
+    wakes in every wrapper, and whose watchers re-read the whole session
+    every 50 ms;
+  - R3.
+
+  This is IDLE2b of the idle-CPU campaign, owned by `ingest-watch`.
+
+- **R2:** owned by EXIT2 and MEM3.
+- **The PTY capture loop, the `/proc` containment walk, the OSC buffer and
+  the exit-path waits:** fixed. Their remainders are backlog item IDLE4(c):
+  - the full-table fallback on kernels without `PROC_CHILDREN`;
+  - the macOS supervisor's 250 ms tree walk;
+  - the PTY loop's 100 Hz sleep after a slave hangup.
+
+### Order of work
+
+The daemon at nixos-ci-bare-002 already spends 1.2 cores on 37 sessions, most
+of it waiting on its database (R1). Everything else this section moves to the
+daemon adds load to it, so R1 comes first. Its batching shares HHP-M5's
+committer in `ah-local-db`, which the hub's ingest uses, and it reaches its
+gain only when the other writers stop writing the file directly: that was
+HHP-M5's own measurement. The local items (R5 to R8, R10, R11) have no such
+dependency and run in parallel with it. R4 and R9 wait for R1, because both
+add subscriptions to the daemon.
 
 ## Effect on related specs
 

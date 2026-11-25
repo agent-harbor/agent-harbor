@@ -5,10 +5,12 @@
  * Accessibility Hooks for WebUI
  *
  * This module provides SolidJS hooks for implementing accessibility features:
- * - useReducedMotion: Detects user preference for reduced motion
  * - useFocusManagement: Manages focus within a list of items (roving tabindex)
  * - useKeyboardNavigation: Handles keyboard navigation for components
  * - useScreenReaderAnnouncements: Announces live updates to screen readers
+ *
+ * Whether anything moves is the motion setting, not a hook here
+ * (lib/motion.ts: `motionEnabled()`, which follows prefers-reduced-motion).
  *
  * **WCAG 2.1 AA Compliance**:
  * - 1.4.13 Content on Hover or Focus
@@ -21,7 +23,6 @@
  * **References**:
  * - https://www.w3.org/WAI/WCAG21/quickref/
  * - https://www.w3.org/WAI/ARIA/apg/patterns/feed/
- * - https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-reduced-motion
  */
 
 import {
@@ -36,14 +37,6 @@ import {
 // =============================================================================
 // Types
 // =============================================================================
-
-/**
- * Result type for the useReducedMotion hook.
- */
-export interface UseReducedMotionResult {
-  /** Whether the user prefers reduced motion */
-  prefersReducedMotion: Accessor<boolean>;
-}
 
 /**
  * Configuration for focus management.
@@ -149,75 +142,6 @@ export interface UseScreenReaderAnnouncementsResult {
   currentAnnouncement: Accessor<string>;
   /** Current politeness level */
   currentPoliteness: Accessor<'polite' | 'assertive' | 'off'>;
-}
-
-// =============================================================================
-// useReducedMotion Hook
-// =============================================================================
-
-/**
- * Detects user preference for reduced motion.
- *
- * Uses the `prefers-reduced-motion` media query to detect whether the user
- * has requested minimal motion in system settings.
- *
- * **Usage**:
- * ```tsx
- * const { prefersReducedMotion } = useReducedMotion();
- *
- * <div class={prefersReducedMotion() ? 'no-animation' : 'with-animation'}>
- *   Content
- * </div>
- * ```
- *
- * **Accessibility**: Respects user preferences for reduced motion as per
- * WCAG 2.3.3 Animation from Interactions (AAA) guideline.
- *
- * @returns Object containing prefersReducedMotion accessor
- */
-export function useReducedMotion(): UseReducedMotionResult {
-  // Check if we're in a browser environment
-  const isBrowser = typeof window !== 'undefined' && typeof window.matchMedia === 'function';
-
-  // Initial value based on media query
-  const getInitialValue = (): boolean => {
-    if (!isBrowser) return false;
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  };
-
-  const [prefersReducedMotion, setPrefersReducedMotion] = createSignal(getInitialValue());
-
-  createEffect(() => {
-    if (!isBrowser) return;
-
-    const mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
-
-    // Handler for media query changes
-    const handleChange = (event: MediaQueryListEvent) => {
-      setPrefersReducedMotion(event.matches);
-    };
-
-    // Modern browsers use addEventListener, older browsers use addListener
-    if (mediaQuery.addEventListener) {
-      mediaQuery.addEventListener('change', handleChange);
-    } else if ('addListener' in mediaQuery) {
-      // Fallback for older browsers (Safari < 14)
-      (mediaQuery as MediaQueryList).addListener(handleChange);
-    }
-
-    // Update initial value (may have changed between SSR and hydration)
-    setPrefersReducedMotion(mediaQuery.matches);
-
-    onCleanup(() => {
-      if (mediaQuery.removeEventListener) {
-        mediaQuery.removeEventListener('change', handleChange);
-      } else if ('removeListener' in mediaQuery) {
-        (mediaQuery as MediaQueryList).removeListener(handleChange);
-      }
-    });
-  });
-
-  return { prefersReducedMotion };
 }
 
 // =============================================================================

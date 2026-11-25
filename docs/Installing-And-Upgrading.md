@@ -135,7 +135,7 @@ a package manager.
 ## Homebrew, macOS, and Windows
 
 The intended model for Homebrew, macOS app or cask installs, and Windows
-NSIS/MSI installs is the same side-by-side/stable launcher behavior:
+MSI installs is the same side-by-side/stable launcher behavior:
 
 - Stage each version into a versioned payload location.
 - Keep stable launchers or service definitions pointing at the current version.

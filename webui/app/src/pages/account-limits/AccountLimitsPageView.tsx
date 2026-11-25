@@ -10,6 +10,7 @@
  */
 
 import { createEffect, Show, type JSX } from 'solid-js';
+import { scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 import { AccountLimitsDashboard } from '../../components/portal';
@@ -29,7 +30,7 @@ export function AccountLimitsPageView(props: { vm: AccountLimitsPageVM }): JSX.E
       const card = document.getElementById(target);
       if (card === null) return;
       scrolledTo = target;
-      card.scrollIntoView({ block: 'center' });
+      scrollIntoView(card, { block: 'center' });
       card.focus({ preventScroll: true });
     });
   });

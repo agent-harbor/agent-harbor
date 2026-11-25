@@ -70,7 +70,7 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
       <div class="h-3 w-full overflow-hidden rounded-full bg-surface-hover">
         <Show when={!isUnlimited()}>
           <div
-            class={`h-full rounded-full transition-all duration-300 ${colorClass()}`}
+            class={`h-full rounded-full transition-all duration-slow ${colorClass()}`}
             style={{ width: `${percentage()}%` }}
           />
         </Show>
@@ -117,7 +117,7 @@ function StatCard(props: {
   };
 
   return (
-    <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6 transition-all duration-200`}>
+    <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6 transition-all duration-base`}>
       <div class="flex items-center">
         <div
           class={`flex h-12 w-12 items-center justify-center rounded-lg ${iconColors[props.icon]}`}

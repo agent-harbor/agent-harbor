@@ -174,8 +174,8 @@ pub enum ReviewCommand {
     ///
     /// Runs the integrity + completion gate (`ah lint` + the `ah milestone
     /// complete` check-then-close logic). On pass it flips the milestone's
-    /// `:status:` to `completed`; on failure it reports and leaves status
-    /// unchanged. This lets the agentic outer loop stay to just implement →
+    /// `:status:` to `completed` and records `:review: passed <date> by
+    /// <who>`; on failure it reports and leaves both unchanged. This lets the agentic outer loop stay to just implement →
     /// review without a separate close step.
     Milestone(ReviewMilestoneArgs),
 }
@@ -194,6 +194,12 @@ pub struct ReviewMilestoneArgs {
     /// Also run referenced tests before closing.
     #[arg(long)]
     pub run_tests: bool,
+
+    /// Who reviewed, as the milestone's `:review: passed <date> by <who>`
+    /// records it. Defaults to the running session's id (`AH_SESSION_ID`),
+    /// else the operating-system user.
+    #[arg(long, value_name = "WHO")]
+    pub reviewer: Option<String>,
 }
 
 /// Review a git diff, commit, branch, or revision range.
