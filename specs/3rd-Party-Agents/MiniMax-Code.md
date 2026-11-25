@@ -75,6 +75,18 @@ model API.**
   builds it with `nixpkgs-agents` (`nix/package-sets/rust-toolchain.nix`), so
   `mcode` is on the dev-shell `PATH`. A `vendor/minimax-code` submodule of the
   source, for study and instrumentation only, is not added yet.
+- Rolling window (M21): `nix/agent-versions.nix` lists `minimax-code`
+  (default `minimax-code-default`, the measured version) with, per version,
+  the npm tarball's hash and the fetched dependencies' hash, and
+  `nix/npm/minimax-code/<version>/package-lock.json`; each version is the
+  expression above rebuilt from that tarball and lock
+  (`minimax-code-version` in `nix/package-sets/rust-toolchain.nix`), exposed
+  as `bin/mcode-<version>` in `agentVersionMatrix` and checked by
+  `checks.agent-version-packaging` (`mcode --version`). A new version's lock
+  comes from `npm install --package-lock-only --ignore-scripts` on its
+  tarball; its dependency hash from the fixed-output fetch (fetcher version
+  2). `scripts/check-agent-archive-coverage.py` gates the
+  `agent-requests/minimax-code/` change points over the window.
 
 ## Integration Path Decision: native `AgentSoftware` adapter (plus the existing OpenCode provider mapping)
 

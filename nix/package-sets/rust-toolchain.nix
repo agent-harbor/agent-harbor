@@ -67,6 +67,45 @@
                     flake.lib.maintainers._74k1 = { };
                     mkUpdater = _: { };
                   };
+
+              # One version of MiniMax Code's rolling window (nix/agent-versions.nix
+              # `minimax-code`, MiniMax Code campaign M21): `minimax-code` with that
+              # version's npm tarball, its lock file (nix/npm/minimax-code/) and
+              # the fetched dependencies that lock pins. The build itself (the
+              # `better-sqlite3` rebuild and the `mcode --version` install check)
+              # is the expression's.
+              minimax-code-version =
+                {
+                  version,
+                  sourceHash,
+                  npmDepsHash,
+                  lockFile,
+                }:
+                let
+                  src = agentsPkgs.runCommand "minimax-code-src-with-lock-${version}" { } ''
+                    mkdir -p $out
+                    tar -xzf ${
+                      agentsPkgs.fetchurl {
+                        url = "https://registry.npmjs.org/@minimax-ai/code/-/code-${version}.tgz";
+                        hash = sourceHash;
+                      }
+                    } -C $out --strip-components=1
+                    cp ${lockFile} $out/package-lock.json
+                  '';
+                in
+                final.minimax-code.overrideAttrs (_: {
+                  inherit version src;
+                  name = "minimax-code-${version}";
+                  npmDeps = agentsPkgs.fetchNpmDeps {
+                    name = "minimax-code-${version}-npm-deps";
+                    inherit src;
+                    hash = npmDepsHash;
+                    fetcherVersion = 2;
+                  };
+                  passthru = (final.minimax-code.passthru or { }) // {
+                    agentHarborVersionOverride = true;
+                  };
+                });
             }
           )
         ];

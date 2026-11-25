@@ -3621,6 +3621,39 @@
   # (GROK_* helpers) and the Static-Binary-Command-Interception /
   # Agent-Test-Matrix-Completion follow-ups. Version strings are the plain
   # X.Y.Z build ids used in the download URL grok-<ver>-<os>-<arch>.
+  # MiniMax Code (`mcode`, npm `@minimax-ai/code`; MiniMax Code campaign M21).
+  # Not self-contained: it installs its npm dependencies and rebuilds the native
+  # `better-sqlite3` addon, so each version needs a lock file
+  # (nix/npm/minimax-code/<version>/package-lock.json, from `npm install
+  # --package-lock-only --ignore-scripts` on that version's tarball), the
+  # tarball's hash and the hash of its fetched dependencies. The default is the
+  # version the integration was measured with (spec § Measured behaviour).
+  minimax-code-default = "0.7.6";
+  minimax-code = [
+    "0.7.6"
+    "0.7.7"
+    "0.7.8"
+    "0.7.9"
+  ];
+  minimax-code-npm = {
+    "0.7.6" = {
+      sourceHash = "sha256-m49LtpsDSAMSb792A5dyGwjSrwJFtyfn/R7TKtipiqU=";
+      npmDepsHash = "sha256-f+f7hDWlT6L0sOcZTkVKCiU+3xmMLRtBr+5yCzLEjME=";
+    };
+    "0.7.7" = {
+      sourceHash = "sha256-DyP/mLU7tBAKFRMxsEjIG/i6SEnv3iMk6SWUXo9A9sA=";
+      npmDepsHash = "sha256-x6Dtx6qs464rvCw9gOd++UdFGWKSTL0PICoQFK5PlVA=";
+    };
+    "0.7.8" = {
+      sourceHash = "sha256-9JfwK6wPj8itN5HVnognIIaEq0Zr7JTNdwJZTRn1c1o=";
+      npmDepsHash = "sha256-AHD2JLBWkoDEGzOKAV+SMepBmI/N7o3uqn3D5UO2034=";
+    };
+    "0.7.9" = {
+      sourceHash = "sha256-r031nVvGPXFyLOemJ1g7CNsm0dZsUzMKdXayWsjE81g=";
+      npmDepsHash = "sha256-1hehNbTF2s+rbkJYhx3rVzloGcBkwzrq5JdOyquNcr4=";
+    };
+  };
+
   grok-default = "1.0.46";
   grok = [
     "1.0.44"
