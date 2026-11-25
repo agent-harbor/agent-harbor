@@ -2550,9 +2550,11 @@ class UnitFileTests(unittest.TestCase):
             "hub": "macbook-2012",
             "host": socket.gethostname(),
             "notify": "fleet-campaign send {host} {window} {message}",
+            "remote_notify": "",
             "alert_session": None,
             "no_lock_records": False,
             "no_lease": False,
+            "no_hold": False,
             "app_key": None,
         })
 
@@ -2565,6 +2567,7 @@ class UnitFileTests(unittest.TestCase):
             ("Service", "Restart"),
             ("Service", "RestartSec"),
             ("Service", "WatchdogSec"),
+            ("Service", "TimeoutStartSec"),
             ("Service", "TimeoutStopSec"),
             ("Service", "KillMode"),
             ("Install", "WantedBy"),

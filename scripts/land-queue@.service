@@ -73,6 +73,11 @@ Environment=TMUX_TMPDIR=%t
 Restart=always
 RestartSec=30
 WatchdogSec=15min
+# READY=1 comes only once `direnv exec` has loaded the checkout's dev shell,
+# which after the checkout moves to a new tip can mean evaluating and fetching
+# new flake inputs: longer than the default 90 s (land-queue.service,
+# 2026-11-25).
+TimeoutStartSec=15min
 TimeoutStopSec=90
 KillMode=control-group
 
