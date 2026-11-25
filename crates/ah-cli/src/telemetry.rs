@@ -316,6 +316,49 @@ pub fn export_daemon_launch_env() {
     }
 }
 
+/// The telemetry vendors' credentials an agent launch took out of this
+/// process's environment ([`withhold_vendor_credentials_from_the_environment`]),
+/// as (name, value).
+static WITHHELD_VENDOR_CREDENTIALS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Take every variable that can hold a telemetry vendor credential
+/// (`ah_otel::vendor::credential_env_names_in`, for the table this process
+/// hands on) out of this process's environment, and keep the values for the
+/// exporters this launch still starts ([`withheld_vendor_credentials`]). An
+/// agent launch calls it before it starts the agent, so the agent, which
+/// exports nothing, and whatever it runs inherit none of them, whichever way it
+/// is started (specs/OpenTelemetry-Observability-Export.md § "Exporter
+/// Lifecycle", "Vendor credentials stop at the exporters"). A nested `ah` the
+/// agent starts therefore finds none and reports its export as missing a
+/// credential.
+#[allow(unused_unsafe)] // remove_var is unsafe in Rust 2024
+pub(crate) fn withhold_vendor_credentials_from_the_environment() {
+    let names = ah_otel::vendor::credential_env_names_in(&|name| std::env::var(name).ok());
+    let mut withheld =
+        WITHHELD_VENDOR_CREDENTIALS.lock().unwrap_or_else(|poison| poison.into_inner());
+    for name in names {
+        if let Ok(value) = std::env::var(&name) {
+            withheld.retain(|(held, _)| *held != name);
+            withheld.push((name.clone(), value));
+        }
+        // Safety: as the launch's other scrubs of its environment
+        // (`agent::start::scrub_internal_env_vars`).
+        unsafe { std::env::remove_var(&name) };
+    }
+}
+
+/// The credentials [`withhold_vendor_credentials_from_the_environment`] took,
+/// for a process this launch starts that exports: the request-capture wrapper
+/// and the remote relay (`llm-api-proxy`), which remove them again from the
+/// agent they start.
+pub(crate) fn withheld_vendor_credentials() -> Vec<(String, String)> {
+    WITHHELD_VENDOR_CREDENTIALS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
 /// The `AH_TELEMETRY_OTEL` value [`export_launch_env`] exported from this
 /// process's own configuration (so `ah telemetry status` does not report its
 /// own table as inherited).

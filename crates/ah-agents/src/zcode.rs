@@ -72,7 +72,7 @@ use async_trait::async_trait;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// The executable name, and the variable that pins another binary (the
 /// convention every Agent Harbor adapter uses, e.g. `AH_GROK_BINARY`).
@@ -385,6 +385,24 @@ impl ZcodeAgent {
             .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("zai"))
     }
 
+    /// A requested model (`--zcode-model` / `--model`) reaches ZCode only
+    /// through the provider file the adapter writes for an endpoint: ZCode has
+    /// no model flag, and the providers of the home it runs with otherwise
+    /// (the caller's `~/.zcode`, or a home without a projected account until
+    /// campaign M18) are not Agent Harbor's to rewrite. Such a launch still
+    /// runs, on ZCode's own default model, and says so rather than dropping
+    /// the request silently.
+    fn warn_unapplied_model(config: &AgentLaunchConfig) {
+        if let Some(model) = config.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            warn!(
+                requested_model = %model,
+                "ZCode selects its model only in its provider file, which Agent Harbor writes \
+                 for an --llm-api endpoint; this launch has none, so ZCode runs its own default \
+                 model"
+            );
+        }
+    }
+
     /// Write `contents` to `path` with owner-only permissions (the provider
     /// file can hold an API key in plain text), creating its parent.
     async fn write_private(path: &Path, contents: &[u8]) -> AgentResult<()> {
@@ -433,9 +451,13 @@ impl ZcodeAgent {
                 ));
             }
             debug!("ZCode launch uses the caller's own home; ~/.zcode is left alone");
+            Self::warn_unapplied_model(config);
             return Ok(());
         }
         let home = &config.home_dir;
+        if Self::base_url(config).is_none() {
+            Self::warn_unapplied_model(config);
+        }
         if let Some(url) = Self::base_url(config) {
             let key = config
                 .api_key

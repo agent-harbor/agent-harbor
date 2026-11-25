@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { TestClockImpl } from '~/services/clock';
+import { TestClockImpl } from '@agent-harbor/webui-shared/services/clock';
 import { createApiClientService } from '~/services/api-client';
 import type { apiClient } from '~/lib/api';
-import type { Clock } from '~/services/clock';
+import type { Clock } from '@agent-harbor/webui-shared/services/clock';
 import type { ApiClient } from '~/services/api-client';
 
 /**

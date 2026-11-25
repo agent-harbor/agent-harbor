@@ -527,7 +527,7 @@ What exists today, verified on `agents` @ `c7326da697`:
     (`DefaultServerDependencies::build` in `dependencies.rs`). AL7 replaced
     it with the registry-backed provider, closing
     `issues/2026-10-21-the-production-credentials-rest-api-serves-an-always-empty-in-memory-provider.org`.
-  - The WebUI Credentials page (`webui/app/src/routes/portal/credentials.tsx`,
+  - The WebUI Credentials page (`webui/app/src/pages/credentials/`,
     `CredentialsManager.tsx`, `webui/shared/src/viewmodel/credentials-vm.ts`)
     shows urgency, expiry and last refresh. Its "reset" is the M11
     _use-a-reset_ action, not a window reset time.
@@ -3330,7 +3330,7 @@ the device daemon that holds the account. Two of its gates delay it: the
 newest reading must be at least `auto-refresh-after` (15 minutes) old, and
 each path is called again only `auto-refresh-after` after its last attempt.
 Neither surface asks for anything: the WebUI page says it "never POSTs a
-refresh on its own" (`webui/app/src/routes/portal/account-limits.tsx`), and
+refresh on its own" (`webui/app/src/pages/account-limits/account-limits-page-vm.ts`), and
 the TUI's `AccountLimitsApi` has no refresh method
 (`crates/ah-tui/src/account_limits/mod.rs`). So a row can stay "no data yet"
 or stale for up to a quarter of an hour after the operator opens the page.
@@ -4370,8 +4370,19 @@ optionally, the latest binding decision it recorded per account (the reason, and
 ordering decided it), so the hub can show it. The batch grows one more optional member,
 `bindings: [{account_id, reason, reset_ordering_decided, at_ms}]`, omitted when empty, accepted **only**
 from a proxy credential (a batch from a device or any other sender that carries it is refused), with at
-most one element per account; the newest `at_ms` wins. The proxy host sends the records it wrote since the
-hub last acknowledged them. The hub keeps one row per account (the latest only, no history) and holds no
+most one element per account: a batch naming one account twice is malformed and refused whole (`400`),
+storing nothing (`AccountLimitObservationsBatch::repeated_binding_account`). A batch carries at most 500
+bindings (`ACCOUNT_LIMIT_BINDINGS_MAX_BATCH`, as many as credential facts); a larger one is refused `400`
+and stores nothing, so a proxy host with more sends them over several batches. A batch carrying bindings
+from any sender but a proxy service token with `account-limits:write` (a device's named key, a session
+token, an executor) is refused `403` and stores nothing, as a proxy's batch carrying `facts` is. The newest
+`at_ms` wins against the row the hub already holds, so a replayed older record changes nothing, and a
+record whose `at_ms` equals the stored one changes nothing either (the first stored stays, so a resent
+batch never flips the row). `at_ms` is the proxy host's clock and is not corrected by the clock skew. The member is named
+`bindings` in the acknowledgement's `accepted` once stored. The proxy host sends the records it wrote since
+the hub last acknowledged them. It keeps what the hub acknowledged in memory only, so a restarted proxy host
+sends every record of its `account-bindings.json` once more, which the newest-wins rule makes a no-op; a batch
+the hub refuses for good settles the bindings it carried, as it drops the observations. The hub keeps one row per account (the latest only, no history) and holds no
 account name beyond the account id it already holds. An older hub ignores the unknown member; an older
 proxy sends none. Deploy order: hub, then proxy host, then WebUI. The plan is EWS10
 (`milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org`).
@@ -5283,7 +5294,7 @@ reset_ordering_decided, at_ms}`: the latest decision by which a new session was 
 proxy host reported it ([Push](#push-every-collection-point-to-the-hub)). It is omitted by a hub that
 predates it and for an account never bound through a proxy; it follows the same `serde(default,
 skip_serializing_if)` rule as the other optional members, so an older client ignores it. The SSE stream is
-unchanged: the dashboard refetches the snapshot, as it does for pacing. The WebUI shows "ordering decided
+unchanged: the dashboard fetches the snapshot again, as it does for pacing. The WebUI shows "ordering decided
 this binding" and the reason next to the weekly reset and the unspent share, and nothing when the field is
 absent. The contract is `crates/ah-rest-api-contract/src/account_limits.rs`; `public-repo/api/openapi.json`
 is regenerated from it.
@@ -5908,7 +5919,8 @@ Question 22, decided by the operator on 2026-11-04 as built). Where the text abo
 
 Serves: AL-AREQ1, AL-AREQ2, AL-AREQ4.
 
-The dashboard has its own route, `webui/app/src/routes/portal/account-limits.tsx`,
+The dashboard has its own route, `webui/app/src/routes/portal/account-limits.tsx`
+(the page View and ViewModel in `webui/app/src/pages/account-limits/`),
 with nav label "Account limits". It is not a tab of the Credentials page,
 and it does not reuse `portal/usage.tsx`, which is Agent Harbor's own
 billing usage. Its parts:

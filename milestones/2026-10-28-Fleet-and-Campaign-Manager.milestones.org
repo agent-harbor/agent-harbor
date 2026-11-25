@@ -100,6 +100,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM18: WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router
 - [ ] FM19: TUI Home Parity
 - [ ] FM20: The Seed's Scripted Tool-Call Turns in the Proxy's Feed Stage
+- [ ] FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -1674,7 +1675,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM14: Event-Fork Lifetime Knobs (manager-event-forking-ttl, manager-max-tokens-in-fork, manager-busy-fork-policy)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M12, 2026-10-14-Inbox-Prioritization.milestones.org#M15
    :complexity: medium
@@ -1687,31 +1688,45 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Configuration.md= (`§[manager] Section`: `event-forking-ttl`, `max-tokens-in-fork`, `busy-fork-policy`)
 
 *** Deliverables
-    - [ ] Read `manager.event-forking-ttl`, `manager.max-tokens-in-fork` and `manager.busy-fork-policy` (flags and ENV) with the standard precedence and validation of Configuration.md.
-    - [ ] The host keeps conversation sessions apart from event forks: a live back-and-forth stays in its conversation's session under =FM-AREQ27='s =conversation-stickiness-secs= at every TTL (TTL 0 reproduces the 2026-11-13 design exactly, stickiness included); a quiet conversation's next message always gets a fresh fork from the latest journal (=FM-AREQ47=). For other events, at most one live event fork per Manager takes the next event while younger than the TTL (from its creation), below the token limit and with a journal that has not moved on, else a fresh fork; an event for a busy fork gets a fresh fork (`new-fork`) or waits for it (`queue`).
-    - [ ] A fork whose journal has moved on (another fork appended an entry since its seed) is retired after its current event; no journal delta is delivered.
+    - [X] Read `manager.event-forking-ttl`, `manager.max-tokens-in-fork` and `manager.busy-fork-policy` (flags and ENV) with the standard precedence and validation of Configuration.md.
+    - [X] The host keeps conversation sessions apart from event forks: a live back-and-forth stays in its conversation's session under =FM-AREQ27='s =conversation-stickiness-secs= at every TTL (TTL 0 reproduces the 2026-11-13 design exactly, stickiness included); a quiet conversation's next message always gets a fresh fork from the latest journal (=FM-AREQ47=). For other events, at most one live event fork per Manager takes the next event while younger than the TTL (from its creation), below the token limit and with a journal that has not moved on, else a fresh fork; an event for a busy fork gets a fresh fork (`new-fork`) or waits for it (`queue`).
+    - [X] A fork whose journal has moved on (another fork appended an entry since its seed) is retired after its current event; no journal delta is delivered.
     - [ ] The A/B comparison of `new-fork` and `queue` (event latency, cache hits, cost), whose result the operator uses to choose the default.
-    - [ ] Every event prompt, first or later, carries the journal duty of FM-AREQ25/FM-AREQ26.
+    - [X] Every event prompt, first or later, carries the journal duty of FM-AREQ25/FM-AREQ26.
     - [ ] Per-agent measurement rows (cost per event, cache-read share, latency) at TTL 0 and at two trial TTLs, under each busy-fork policy, added to § How a Manager Session Is Made.
 
 *** Verification
     - test_name: manager_event_fork_ttl_zero_is_one_fork_per_event
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
       description: With TTL 0, three events produce three forks, each seeded from the then-latest journal, while an operator back-and-forth within the stickiness window stays in one conversation session; after the window the next message gets a fresh fork from the latest journal.
-      status: pending
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: With TTL 10m the same three events go to one fork.
     - test_name: manager_event_fork_retires_at_token_limit_and_ttl
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
       description: A fork past max-tokens-in-fork, and a fork older than the TTL counted from its creation, take no further event; the next event gets a fresh fork; an event arriving while the live fork is busy gets a fresh fork under `new-fork` and waits for it under `queue`.
-      status: pending
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       vacuity_guard: The second fork's first request is asserted to start from the seed, not the first fork's history.
     - test_name: manager_event_fork_retires_when_journal_moves_on
       file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
       description: After another fork appends a journal entry, the live fork takes no further event and the next event gets a fresh fork whose seed holds the entry; no prompt carries a journal delta.
-      status: pending
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
+    - test_name: manager_conversation_stays_in_its_session_over_rest
+      file: crates/ah-rest-server/tests/manager_event_fork_lifetime.rs
+      description: Two messages posted to `/api/v1/manager/conversations` within `conversation-stickiness-secs` are answered by the same session, the second given only the new message, and the conversation's `currentSessionId` names it; after the window a fresh session answers from the kick-off.
+      status: passing
+      allowed_mocks: the Manager's sessions are scripted behind the ManagerSessionHost seam (justified in the file header); the server, its REST routes and the conversation store are real
+
+*** Implementation Details
+    - =crates/ah-rest-server/src/manager_session.rs=: =SessionSpawnManagerLlm= keeps sessions in slots: the live event fork, and one per Manager conversation. TTL 0 keeps the 2026-11-13 path (one session per event, ended with it). A kept session takes a further turn through =ManagerSessionHost::continue_turn= (a defaulted trait method; =FreshSpawnHost= delivers it with =deliver_to_session= as the Manager, =ProxyFedBaselineHost= through its launcher; a host that cannot refuses, and the turn goes to a fresh fork). A keeper task renews each kept session's inbox hold and ends it at its TTL (event fork, from creation) or stickiness window (conversation, from its last turn). The context size is the last main request's usage, or an estimate when no usage was reported.
+    - Whose journal entries are whose: =ManagerSpawn.entries= lists the entries a seed holds. After a turn, new entries are the session's own unless another Manager turn ran at the same time, in which case they count as the journal moving on (conservative: it can only make the design behave more like TTL 0).
+    - =ManagerLlm::converse= (=ah-manager-agent=) returns =ConversationReply { text, session }=; =manager_conversation_reply.rs= gives a live session only the developer's new turns (=follow_up=) and records the answering session as the turn's =forkSessionId=; the conversation summary's =currentSessionId= is the session of the latest Manager turn.
+    - Settings: =crates/ah-cli/src/manager_session_agent.rs= =resolve_event_forks= reads the three keys (flags on =ah server start=, ENV, files) and =[fleet_manager] conversation-stickiness-secs=; a malformed value is logged and its default applies. =max-tokens-in-fork= may be a TOML number (=LayeredSetting::effective_count=). The deprecated =ah daemon serve= takes no =--manager-*= flags; ENV and files still apply.
+    - Deviation: the milestone names the LLM API Proxy scenario mock as the only mock; the tests script the sessions behind the =ManagerSessionHost= seam instead, as =evaluation_scheduler_rest.rs= does (see the test file's header).
+    - Not done: the A/B comparison of =new-fork= and =queue= and the per-agent measurement rows need live runs with the decided mechanisms (Inbox-Prioritization M12, M15).
+
 
 ** FM15: The AREQ Ledger
    :PROPERTIES:
@@ -1923,3 +1938,153 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       file: crates/llm-api-proxy/src/manager_seed_tests.rs
       description: Step selection from the request (first turn, step k results, retries, side requests), failure on an error or missing result or an absent tool or an interruption, hand-off then the fixed reply, strict id parsing, wire bytes stable and the stream reassembling to the JSON turn.
       status: pending
+
+** FM24: Sessions Consent to the Manager from the CLI (Bridge Manager BRM6)
+   :PROPERTIES:
+   :status: completed
+   :landed: 50fcc5ded9 (Merge mgr-consent-brm6 (0e22550ad75d); feature commit 0b6473c078), 2026-11-24; rides pin 25
+   :executor: mgr-consent@agent-upgrades (high-mem-server)
+   :depends_on: inbox7's POST /api/v1/sessions manager block (9e9d7b0ff1)
+   :complexity: small
+   :END:
+
+   Operator decision 2026-11-24: an interactive session takes the same =manager= block as a task (=autoAnswer=, =autoAnswerTiming=), stored and enforced the same way (=specs/Manager-Agent.md= FM-AREQ8). The server side is inbox7's (=POST /api/v1/sessions=). This milestone is the CLI side, for dotfiles' bridge Manager plan (=milestones/2026-11-24-Bridge-Manager.milestones.org= BRM6 in dotfiles; =bin/ai --ah-auto-answer= is its half there).
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= FM-AREQ8: a direct launch gives the block with =--auto-answer= / =--auto-answer-timing=; its daemon carries it to every server it registers the session with.
+    - =specs/CLI/direct-launchers.md=: =--auto-answer= as the session's consent, and =--auto-answer-timing=.
+    - =specs/REST-Service/API.md= =PUT /api/v1/sessions/{id}/direct=: the optional =manager= field.
+
+*** Deliverables
+    - [X] =ah <agent>= and =ah agent start= resolve =--auto-answer= > =AH_AUTO_ANSWER= > =[manager] auto-answer= and =--auto-answer-timing= > =AH_AUTO_ANSWER_TIMING= > =[manager] auto-answer-timing= into the block (=auto_answer::resolve_launch_manager_request=); a set granting nothing gives no block.
+    - [X] The block is recorded on the launch's session row (=manager_request=, the key a task's is read back from), detached and foreground, and sent on the =CreateTaskRequest= of a =--server= launch.
+    - [X] The daemon's direct registration carries it (=DirectSessionRegistration.manager=); the server stores it with the direct session; the store prefers the row's block over a cached session's.
+
+*** Verification
+    - test_name: direct_launch_carries_its_manager_consent_to_the_hub
+      file: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs
+      description: A real =ah claude --detach= with =--auto-answer questions --auto-answer-timing earliest= stores the block on its row on the host and on the hub; a launch without consent stores none in either place.
+      status: passing
+      allowed_mocks: the fake agent behind AH_CLAUDE_BINARY (the suite's own)
+    - test_name: a_launch_records_a_manager_block_only_when_it_consents
+      file: crates/ah-cli/src/auto_answer.rs
+      description: The block's JSON equals a task's; the launcher default, =none= and the empty set give no block; the default timing is left out.
+      status: passing
+    - test_name: database_store_get_session_reads_the_rows_manager_consent_over_the_cache
+      file: crates/ah-rest-server/src/models.rs
+      description: A block written to a cached session's row is the one the store answers.
+      status: passing
+    - The Manager answering a consenting session's native-TUI question and refusing a non-consenting one's, end to end, rides on inbox7's =manager_full_loop_e2e.rs= cases 2-3, which are ignored until a headless passthrough recording runs the question pipe (=issues/2026-11-24-a-headless-passthrough-recording-runs-no-native-tui-question-pipe.org=); the scheduler-level cases are =evaluation_scheduler_rest.rs=.
+||||||| 3239f5a8ea
+
+** FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: large
+   :executor: mgr-substrate@fm-mgr (nixos-ci-bare-003)
+   :END:
+
+   Operator, 2026-11-24: "the hub and the daemons form a communication
+   substrate that should abstract details like where sessions are running, how
+   notifications are delivered, etc." A Manager on any server (a user's daemon,
+   or the hub) sees every fleet session's waits and answers them through the
+   hub and the daemons. Bridge plan: dotfiles
+   =milestones/2026-11-24-Bridge-Manager.milestones.org= BRM8,
+   =docs/manager-bridge.md= § 2.3.
+
+   fm-mgr's verification at origin/agents 3239f5a8ea found: the evaluation
+   scheduler reads only its own server's inbox (=default_inbox_items=; the
+   fleet-merged inbox serves only HTTP), =still_waiting= treats a remote
+   session as gone, delivery needs a local row and controller, =FleetUpstream=
+   has no prompt or decision method, a daemon's =/sessions/:id/prompt= does not
+   route to fleet sessions, and no e2e runs a hub and two daemons for a
+   question and its answer. Every server's scheduler also claims as the same
+   =evaluation-scheduler= claimant, so two schedulers would both hold one claim.
+
+   Order (operator priority via agent-upgrades): the Manager on daemon A
+   answering a session on daemon B first, the Manager on the hub second. The
+   process e2e needs FM24 (the session's manager block carried to the hub in
+   =DirectSessionRegistration.manager=); the in-process steps do not wait for
+   it. Each step is one commit, written test-first (the test is recorded red
+   before the fix), landed through the queue.
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (approval: pending): FM-AREQ2 "Wherever the
+      sessions run" and § The evaluation scheduler (which Manager evaluates a
+      fleet item, its claim on the owning server, the per-server claimant,
+      delivery to the owning server).
+    - =specs/Inbox-Prioritization.md= § A fleet's inbox through the local
+      daemon: the item's owning server, request id and manager block; local
+      sessions are not repeated from the hub.
+    - =specs/REST-Service/API.md=: the Manager-decision route, the fleet route
+      of Send Prompt, the daemon-channel request kind.
+
+*** Deliverables
+    - [ ] S1 Spec changes above, approval pending; fm-mgr told.
+    - [ ] S2 The scheduler reads the merged fleet inbox: items carry their
+      owning server, request id and manager block; the server's own sessions
+      win over the hub's copy; a degraded server's items keep their claims;
+      history, consent, timing and =still_waiting= of a remote item come from
+      its owner; the claim is taken on the owning server; the claimant is a
+      per-server key (a struct, extendable to a tenant), and
+      =InboxClaims::hold_session= with the session as claimant keeps working.
+    - [ ] S3 Delivery through the substrate: =POST
+      /api/v1/sessions/{id}/manager-decision= on the owner checks the claim,
+      re-checks the wait and the session's own consent, and delivers; for a
+      direct session the hub relays it down the daemon channel to its origin;
+      =FleetUpstream= gains decision and prompt delivery, implemented by the
+      CLI daemon's connection pool (=UpstreamBroker=); the scheduler and a
+      daemon's prompt handler route fleet sessions through it. The delivery
+      does not assume the Manager session runs on the scheduler's host. The
+      evaluation runs where the Manager runs (a seeded Manager's forks stay on
+      its pinned executor); only the decision crosses the substrate, and the
+      owner never re-runs the Manager.
+    - [ ] S4 The process e2e, a real hub and two daemons: B runs a
+      deterministic agent that asks a question in its TUI with consent; the
+      Manager's scheduler on A answers; B's PTY receives the answer. A session
+      without consent is left to the operator. Needs FM24 on agents.
+    - [ ] S5 The hub variant: the Manager on the hub answers B's directly
+      started, streamed-up session; a claim on a direct session's item is
+      taken at its origin, so the hub's and B's schedulers never both decide.
+
+*** Verification
+    - test_name: e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S2. A scheduler on server A, whose fleet upstream is server B, evaluates B's waiting item from A's merged inbox, takes the claim on B under A's claimant, and reads B's history and manager block.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the Manager's LLM; in-process RestHarness servers
+      negative_control: an item B holds claimed by another claimant is passed over; A's own session is not evaluated twice.
+    - test_name: e2e_a_daemons_manager_answers_a_native_question_of_a_fleet_session
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. A's scheduler answers B's native-TUI question; B's task controller receives the ManagerQuestionAnswer frame and the item leaves B's inbox.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm; TestTaskController for B's recorder
+      negative_control: the owner refuses a decision whose claim it does not hold, and defers one its session did not consent to.
+    - test_name: a_prompt_to_a_fleet_session_reaches_its_server
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S3. POST /sessions/{id}/prompt on a daemon for a session on another server reaches that server.
+      status: pending
+      allowed_mocks: in-process RestHarness servers
+    - test_name: a_manager_decision_down_the_reverse_stream_is_delivered_only_for_a_session_sent_there
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: S3. The origin delivers a relayed Manager decision for a session it registered with the hub, and refuses one for a session it did not.
+      status: pending
+    - test_name: a_manager_on_one_daemon_answers_a_native_question_on_another_through_the_hub
+      file: crates/ah-cli/tests/fleet_manager_substrate_fm25.rs
+      description: S4. Real ah server hub, daemons A and B; B's consenting direct session asks a question in its TUI; A's Manager answers; B's agent receives the answer keystrokes.
+      status: pending
+      allowed_mocks: fake agent scripts for B's agent and A's Manager agent (deterministic answers)
+      negative_control: a_manager_on_one_daemon_leaves_a_session_without_consent_to_the_operator
+    - test_name: a_manager_on_the_hub_answers_a_native_question_on_a_daemon
+      file: crates/ah-cli/tests/fleet_manager_substrate_fm25.rs
+      description: S5. The hub's Manager answers B's directly started session's question; the claim is taken at B.
+      status: pending
+      allowed_mocks: fake agent scripts for B's agent and the hub's Manager agent
+
+*** Key Source Files
+    - crates/ah-rest-server/src/evaluation_scheduler.rs - the scheduler
+    - crates/ah-rest-server/src/inbox.rs - the local and merged fleet inbox, claims
+    - crates/ah-rest-server/src/fleet_upstream.rs, crates/ah-server/src/fleet_tasks.rs - the fleet upstream and its connection-pool implementation
+    - crates/ah-rest-server/src/daemon_channel.rs, crates/ah-server/src/direct_upstream.rs - the hub-to-origin relay
+    - crates/ah-rest-server/src/session_delivery.rs - delivering a decision

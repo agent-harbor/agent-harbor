@@ -149,6 +149,43 @@ pub struct OpenCode11xSession {
     pub parent_id: Option<String>,
 }
 
+/// The SQLite store a watch loop reads: OpenCode's own `opencode.db`, or
+/// another agent's store that keeps OpenCode's `session` / `message` / `part`
+/// schema with JSON `data` columns (ZCode's `db.sqlite`,
+/// [`super::zcode`]; `docs/research/ZCode-Session-File-Format.md`). The
+/// scan, the tool-lifecycle tracking and the part projection are shared; the
+/// dialect names what differs.
+#[derive(Debug)]
+pub(crate) struct SqliteStoreDialect {
+    /// The agent whose events the watcher emits.
+    pub(crate) agent_type: AgentType,
+    /// The prefix of the emitted event ids (`<prefix>-sqlite-<part>-<uuid>`).
+    pub(crate) event_prefix: &'static str,
+    /// `ORDER BY` of a session's `message` rows.
+    pub(crate) message_order: &'static str,
+    /// `ORDER BY` of a message's `part` rows.
+    pub(crate) part_order: &'static str,
+    /// Skip messages whose `data.metadata.visibility` is `model-only`: the
+    /// reminders an agent sends the model but never shows (ZCode's
+    /// environment, date and listing messages).
+    pub(crate) skip_model_only_messages: bool,
+}
+
+/// OpenCode's own store. Its rows carry no `sequence` column, so they are
+/// ordered by creation time.
+pub(crate) static OPENCODE_SQLITE: SqliteStoreDialect = SqliteStoreDialect {
+    agent_type: AgentType::OpenCode,
+    event_prefix: "opencode",
+    message_order: "ORDER BY time_created, id",
+    part_order: "ORDER BY time_created, id",
+    skip_model_only_messages: false,
+};
+
+/// Whether a message row's `data` marks it as shown only to the model.
+fn is_model_only_message(message_json: &serde_json::Value) -> bool {
+    message_json["metadata"]["visibility"].as_str() == Some("model-only")
+}
+
 /// The `SessionHeader` an OpenCode watcher emits once for the session it
 /// reads (each store's), before its first entry: the session id, which
 /// `opencode --session <id>` keeps when it continues the session (its CLI's
@@ -164,19 +201,35 @@ fn session_header_event(
     parent_id: Option<&str>,
     index: u64,
 ) -> SessionFileEvent {
+    dialect_session_header_event(&OPENCODE_SQLITE, session_id, cwd, version, parent_id, index)
+}
+
+/// [`session_header_event`] for the store `dialect` describes.
+fn dialect_session_header_event(
+    dialect: &SqliteStoreDialect,
+    session_id: &str,
+    cwd: Option<&str>,
+    version: Option<&str>,
+    parent_id: Option<&str>,
+    index: u64,
+) -> SessionFileEvent {
     let metadata = serde_json::json!({
         "version": version,
         "parentID": parent_id,
     });
     SessionFileEvent::new(
-        format!("opencode-session-{session_id}-{}", Uuid::new_v4()),
+        format!(
+            "{}-session-{session_id}-{}",
+            dialect.event_prefix,
+            Uuid::new_v4()
+        ),
         SessionEntryType::SessionHeader {
             session_id: session_id.to_string(),
             cwd: cwd.unwrap_or_default().to_string(),
             metadata,
         },
         index,
-        AgentType::OpenCode,
+        dialect.agent_type.clone(),
     )
 }
 
@@ -440,6 +493,12 @@ pub struct OpenCodeSessionWatcher {
     /// Messages created before this time (Unix ms) are the session's history
     /// ([`Self::with_history_before`]): their parts are never emitted.
     history_before_ms: Option<u64>,
+    /// The SQLite store this watcher reads ([`OPENCODE_SQLITE`] unless built
+    /// by [`Self::sqlite_store`]).
+    sqlite_dialect: &'static SqliteStoreDialect,
+    /// Read `session_path` as a SQLite store whatever its extension
+    /// ([`Self::sqlite_store`]); otherwise only a `.db` file is one.
+    force_sqlite: bool,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -536,6 +595,8 @@ struct JsonWatchMode {
 struct SqliteWatchMode {
     start_from_end: bool,
     complete_read: bool,
+    /// The store being read.
+    dialect: &'static SqliteStoreDialect,
     /// [`OpenCodeSessionWatcher::with_history_before`], Unix ms.
     history_before_ms: Option<u64>,
 }
@@ -746,6 +807,20 @@ impl OpenCodeSessionWatcher {
         Self::new_with_session_id(session_path, Some(session_id))
     }
 
+    /// A watcher of another agent's SQLite store with OpenCode's schema
+    /// ([`SqliteStoreDialect`]), at `db_path` whatever its file name, pinned
+    /// to `session_id` when one is given.
+    pub(crate) fn sqlite_store(
+        db_path: PathBuf,
+        session_id: Option<String>,
+        dialect: &'static SqliteStoreDialect,
+    ) -> Self {
+        let mut watcher = Self::new_with_session_id(db_path, session_id);
+        watcher.sqlite_dialect = dialect;
+        watcher.force_sqlite = true;
+        watcher
+    }
+
     fn new_with_session_id(session_path: PathBuf, session_id: Option<String>) -> Self {
         // Derive the storage base from the session path. OpenCode 1.1.x uses
         // .../storage/session/{projectID}/ses_*.json, while 1.2.x stores events
@@ -772,6 +847,8 @@ impl OpenCodeSessionWatcher {
             progress: WatchProgress::default(),
             complete_read: false,
             history_before_ms: None,
+            sqlite_dialect: &OPENCODE_SQLITE,
+            force_sqlite: false,
             shutdown_tx: None,
         }
     }
@@ -1269,6 +1346,16 @@ impl OpenCodeSessionWatcher {
         part_json: &serde_json::Value,
         index: u64,
     ) -> Option<SessionFileEvent> {
+        Self::dialect_part_json_to_event(&OPENCODE_SQLITE, role, part_json, index)
+    }
+
+    /// [`Self::sqlite_part_json_to_event`] for the store `dialect` describes.
+    fn dialect_part_json_to_event(
+        dialect: &SqliteStoreDialect,
+        role: &str,
+        part_json: &serde_json::Value,
+        index: u64,
+    ) -> Option<SessionFileEvent> {
         let part_type = part_json["type"].as_str().unwrap_or_default();
         let part_id = part_json["id"].as_str().unwrap_or("unknown");
 
@@ -1347,10 +1434,14 @@ impl OpenCodeSessionWatcher {
         };
 
         Some(SessionFileEvent::new(
-            format!("opencode-sqlite-{part_id}-{}", Uuid::new_v4()),
+            format!(
+                "{}-sqlite-{part_id}-{}",
+                dialect.event_prefix,
+                Uuid::new_v4()
+            ),
             entry_type,
             index,
-            AgentType::OpenCode,
+            dialect.agent_type.clone(),
         ))
     }
 
@@ -1621,7 +1712,34 @@ impl OpenCodeSessionWatcher {
         .collect()
     }
 
+    /// [`Self::read_dialect_sqlite_events`] for OpenCode's own store, the
+    /// shape the scan tests call it in (the watch loop passes its dialect).
+    #[cfg(test)]
     fn read_latest_sqlite_events(
+        db_path: &Path,
+        pinned_session_id: Option<&str>,
+        seen_parts: &mut HashMap<SqlitePartIdentity, SeenSqlitePart>,
+        start_from_end: bool,
+        event_index: &mut u64,
+        header_for: &mut Option<String>,
+        history_before_ms: Option<u64>,
+    ) -> SessionWatcherResult<SqliteScan> {
+        Self::read_dialect_sqlite_events(
+            &OPENCODE_SQLITE,
+            db_path,
+            pinned_session_id,
+            seen_parts,
+            start_from_end,
+            event_index,
+            header_for,
+            history_before_ms,
+        )
+    }
+
+    /// [`Self::read_latest_sqlite_events`] for the store `dialect` describes.
+    #[allow(clippy::too_many_arguments)]
+    fn read_dialect_sqlite_events(
+        dialect: &SqliteStoreDialect,
         db_path: &Path,
         pinned_session_id: Option<&str>,
         seen_parts: &mut HashMap<SqlitePartIdentity, SeenSqlitePart>,
@@ -1685,7 +1803,8 @@ impl OpenCodeSessionWatcher {
                 Ok((directory, version, parent_id)) => {
                     let non_blank =
                         |value: Option<String>| value.filter(|value| !value.trim().is_empty());
-                    events.push(session_header_event(
+                    events.push(dialect_session_header_event(
+                        dialect,
                         &session_id,
                         non_blank(directory).as_deref(),
                         non_blank(version).as_deref(),
@@ -1703,11 +1822,10 @@ impl OpenCodeSessionWatcher {
         }
 
         let mut message_stmt = conn
-            .prepare(
-                "SELECT id, data, time_created FROM message \
-                 WHERE session_id = ?1 \
-                 ORDER BY time_created, id",
-            )
+            .prepare(&format!(
+                "SELECT id, data, time_created FROM message WHERE session_id = ?1 {}",
+                dialect.message_order
+            ))
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let mut message_rows = message_stmt
             .query([&session_id])
@@ -1731,6 +1849,9 @@ impl OpenCodeSessionWatcher {
                         message: format!("Failed to parse OpenCode SQLite message: {e}"),
                     }
                 })?;
+            if dialect.skip_model_only_messages && is_model_only_message(&message_json) {
+                continue;
+            }
             let role = message_json["role"].as_str().unwrap_or("assistant");
             // A message of the session's history (`with_history_before`):
             // its parts are recorded as seen, never projected.
@@ -1741,11 +1862,10 @@ impl OpenCodeSessionWatcher {
             });
 
             let mut part_stmt = conn
-                .prepare(
-                    "SELECT id, data FROM part \
-                     WHERE session_id = ?1 AND message_id = ?2 \
-                     ORDER BY time_created, id",
-                )
+                .prepare(&format!(
+                    "SELECT id, data FROM part WHERE session_id = ?1 AND message_id = ?2 {}",
+                    dialect.part_order
+                ))
                 .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
             let mut part_rows = part_stmt
                 .query(rusqlite::params![&session_id, &message_id])
@@ -1838,10 +1958,14 @@ impl OpenCodeSessionWatcher {
                     // instead of losing one half of the logical lifecycle.
                     if let Some(entry_type) = Self::sqlite_tool_use_entry(&part_json) {
                         let mut event = SessionFileEvent::new(
-                            format!("opencode-sqlite-{part_id}-{}", Uuid::new_v4()),
+                            format!(
+                                "{}-sqlite-{part_id}-{}",
+                                dialect.event_prefix,
+                                Uuid::new_v4()
+                            ),
                             entry_type,
                             *event_index,
-                            AgentType::OpenCode,
+                            dialect.agent_type.clone(),
                         );
                         event.raw_json = Some(part_data.clone());
                         events.push(event);
@@ -1851,7 +1975,7 @@ impl OpenCodeSessionWatcher {
                 }
                 if advances_tool_lifecycle {
                     if let Some(mut event) =
-                        Self::sqlite_part_json_to_event(role, &part_json, *event_index)
+                        Self::dialect_part_json_to_event(dialect, role, &part_json, *event_index)
                     {
                         event.raw_json = Some(part_data.clone());
                         if matches!(&event.entry_type, SessionEntryType::ToolUse { .. }) {
@@ -1887,6 +2011,7 @@ impl OpenCodeSessionWatcher {
         let SqliteWatchMode {
             start_from_end,
             complete_read,
+            dialect,
             history_before_ms,
         } = mode;
         // Logical row/call identity -> the exact payload, highest lifecycle,
@@ -1928,7 +2053,8 @@ impl OpenCodeSessionWatcher {
             }
 
             let skip_existing = start_from_end && first_read;
-            match Self::read_latest_sqlite_events(
+            match Self::read_dialect_sqlite_events(
+                dialect,
                 &db_path,
                 pinned_session_id.as_deref(),
                 &mut seen_parts,
@@ -2256,7 +2382,7 @@ impl Drop for OpenCodeSessionWatcher {
 #[async_trait]
 impl SessionFileWatcher for OpenCodeSessionWatcher {
     fn agent_type(&self) -> AgentType {
-        AgentType::OpenCode
+        self.sqlite_dialect.agent_type.clone()
     }
 
     fn session_path(&self) -> &Path {
@@ -2292,7 +2418,9 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         // storage/session/{projectID}/ses_*.json path structure.
         // Normalize to forward slashes for cross-platform comparison (Windows uses backslashes).
         let session_path_normalized = session_path.to_string_lossy().replace('\\', "/");
-        let is_sqlite_format = session_path.extension().is_some_and(|ext| ext == "db");
+        let is_sqlite_format =
+            self.force_sqlite || session_path.extension().is_some_and(|ext| ext == "db");
+        let dialect = self.sqlite_dialect;
         let is_11x_format = session_path_normalized.contains("/storage/session/");
 
         if is_sqlite_format {
@@ -2311,6 +2439,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                     SqliteWatchMode {
                         start_from_end,
                         complete_read,
+                        dialect,
                         history_before_ms,
                     },
                 )

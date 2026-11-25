@@ -28,12 +28,12 @@
  * data, so the shared viewer gains no write action.
  */
 
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { For, Show, createResource, createSignal } from 'solid-js';
 
-import { SessionTimelineScrubber } from './SessionTimelineScrubber';
-import { DiffViewer } from './DiffViewer';
-import { SnapshotBrowser } from './SnapshotBrowser';
+import { SessionTimelineScrubber } from '@agent-harbor/webui-shared/components/task-details/SessionTimelineScrubber';
+import { DiffViewer } from '@agent-harbor/webui-shared/components/task-details/DiffViewer';
+import { SnapshotBrowser } from '@agent-harbor/webui-shared/components/task-details/SnapshotBrowser';
 import {
   applySeekResponse,
   momentIndexToTimeline,

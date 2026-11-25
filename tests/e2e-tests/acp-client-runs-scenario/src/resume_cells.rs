@@ -137,12 +137,18 @@ pub fn resume_cells() -> Result<Vec<ResumeCell>, String> {
 }
 
 /// The test name of a native-id cell the harness has no install discovery
-/// for: its CLI name as an identifier.
+/// for: its CLI name as an identifier. Each name is a generated test
+/// function in one module, so every native-id agent needs its own arm; the
+/// fallback is reached only by an agent added without one, and
+/// `native_id_cell_names_are_unique` fails before a second such agent can
+/// generate a duplicate function.
 fn native_id_ident(software: AgentSoftware) -> &'static str {
     match software.cli_arg() {
         "muse" => "muse",
         "agy" => "agy",
         "antigravity" => "antigravity",
+        "zcode" => "zcode",
+        "minimax-code" => "minimax_code",
         _ => "native_id_cell",
     }
 }
@@ -294,4 +300,32 @@ pub fn native_history_matrix_source(cells: &[ResumeCell]) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every resume cell's `tool_ident` names one generated test function in
+    /// a single module (`native_resume_history_matrix.rs`), so the names must
+    /// be unique. Regression: ZCode and MiniMax Code both fell through to
+    /// `native_id_cell` and the matrix no longer compiled (E0428).
+    #[test]
+    fn native_id_cell_names_are_unique() {
+        let cells = resume_cells().expect("resume cells");
+        let mut seen = std::collections::HashSet::new();
+        for cell in &cells {
+            assert!(
+                seen.insert(cell.tool_ident),
+                "{:?} reuses the resume-cell name {:?}",
+                cell.software,
+                cell.tool_ident
+            );
+            assert_ne!(
+                cell.tool_ident, "native_id_cell",
+                "{:?} has no native-id cell name; add an arm to native_id_ident",
+                cell.software
+            );
+        }
+    }
 }

@@ -19,7 +19,22 @@
  * publishes session content beyond the organization.
  */
 
-import { createSignal, createMemo, For, Show, onMount, onCleanup, type JSX } from 'solid-js';
+import {
+  createEffect,
+  createSignal,
+  createMemo,
+  For,
+  Show,
+  onMount,
+  onCleanup,
+  type JSX,
+} from 'solid-js';
+import {
+  anchoredPopupPosition,
+  anchoredPopupStyle,
+  followAnchor,
+  type AnchoredPopupPosition,
+} from '../../lib/popup-position.js';
 import { barIconButtonClass } from './bar-icon-button.js';
 import type {
   ShareMode,
@@ -34,6 +49,9 @@ import type {
   CreateAgentHarborFsShareRequest,
   CreateAgentHarborFsShareResponse,
 } from '../../api.js';
+
+/** The share menu's width (w-80; clamped to the viewport by the popup helper). */
+const SHARE_MENU_WIDTH_PX = 320;
 
 // =============================================================================
 // Types
@@ -274,6 +292,36 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
   );
 
   let rootRef: HTMLDivElement | undefined;
+  let buttonRef: HTMLButtonElement | undefined;
+  let menuRef: HTMLDivElement | undefined;
+  // The menu is placed by the shared popup helper (POP-11, POP-54): under the
+  // trigger, start-aligned for the crumb trigger, end-aligned otherwise, its
+  // edges settled against the columns and cards under it.
+  const [menuAt, setMenuAt] = createSignal<AnchoredPopupPosition | null>(null);
+  createEffect(() => {
+    if (!menuOpen()) {
+      setMenuAt(null);
+      return;
+    }
+    const place = (height?: number) => {
+      if (!buttonRef) return;
+      setMenuAt(
+        anchoredPopupPosition(buttonRef, SHARE_MENU_WIDTH_PX, {
+          side: 'below',
+          align: props.small ? 'start' : 'end',
+          ...(height !== undefined ? { height } : {}),
+        }),
+      );
+    };
+    place();
+    onCleanup(
+      followAnchor(
+        () => buttonRef,
+        place,
+        () => menuRef,
+      ),
+    );
+  });
 
   onMount(() => {
     if (typeof document === 'undefined') return;
@@ -464,6 +512,9 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
       data-testid="share-control"
     >
       <button
+        ref={el => {
+          buttonRef = el;
+        }}
         type="button"
         onClick={toggleMenu}
         class={
@@ -511,9 +562,16 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
 
       <Show when={menuOpen()}>
         <div
-          // The breadcrumb's small trigger sits mid-bar: on a phone the menu spans
-          // the viewport under the bar instead of running off its right edge.
-          class={`absolute ${props.small ? 'left-0 max-sm:fixed max-sm:inset-x-2 max-sm:top-12 max-sm:w-auto' : 'right-0'} top-full z-50 mt-1 w-80 popup-surface p-3`}
+          ref={el => {
+            menuRef = el;
+          }}
+          // `fixed` at the helper's place (clamped 8 px inside the viewport, so
+          // on a phone it spans the viewport under the bar); until it is
+          // measured, under the trigger.
+          class={`z-50 overflow-y-auto popup-surface p-3 ${
+            menuAt() ? 'fixed' : `absolute top-full mt-1 w-80 ${props.small ? 'left-0' : 'right-0'}`
+          }`}
+          style={menuAt() ? anchoredPopupStyle(menuAt()!) : undefined}
           role="dialog"
           aria-label="Share session"
           data-testid="share-menu"
@@ -571,7 +629,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 <div class="mb-3">
                   <label class="popup-section-label mb-1 px-0 pt-0 block">What code state</label>
                   <select
-                    class="h-7 w-full rounded-md border border-bdr-interactive bg-surface-input px-2 text-[13px] text-primary focus:border-brand-primary focus:outline-none"
+                    class="w-full"
                     value={branchScope()}
                     onInput={e => setBranchScope(e.currentTarget.value as 'branch' | 'snapshot')}
                     data-testid="share-branch-scope-select"
@@ -591,7 +649,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
               <div class="mb-3">
                 <label class="popup-section-label mb-1 px-0 pt-0 block">Expiry</label>
                 <select
-                  class="h-7 w-full rounded-md border border-bdr-interactive bg-surface-input px-2 text-[13px] text-primary focus:border-brand-primary focus:outline-none"
+                  class="w-full"
                   value={branchTtl()}
                   onInput={e => setBranchTtl(e.currentTarget.value as ShareTtl)}
                   data-testid="share-branch-ttl-select"
@@ -655,7 +713,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
             <div class="mb-3">
               <label class="popup-section-label mb-1 px-0 pt-0 block">Who can open the link</label>
               <select
-                class="h-7 w-full rounded-md border border-bdr-interactive bg-surface-input px-2 text-[13px] text-primary focus:border-brand-primary focus:outline-none"
+                class="w-full"
                 value={scope()}
                 onInput={e => {
                   setScope(e.currentTarget.value as ShareScope);
@@ -673,7 +731,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
             <div class="mb-3">
               <label class="popup-section-label mb-1 px-0 pt-0 block">Expiry</label>
               <select
-                class="h-7 w-full rounded-md border border-bdr-interactive bg-surface-input px-2 text-[13px] text-primary focus:border-brand-primary focus:outline-none"
+                class="w-full"
                 value={ttl()}
                 onInput={e => setTtl(e.currentTarget.value as ShareTtl)}
                 data-testid="share-ttl-select"

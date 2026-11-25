@@ -4,15 +4,17 @@
  *
  * Syntax highlighting service using Shiki.
  *
- * Provides theme-aware code highlighting that works with both
- * dark (Neon Cyan) and light (Figma Clean) themes.
+ * Theme-aware code highlighting for every theme
+ * (specs/Design-System/Themes.md THM-4).
  *
  * Used by:
  * - CodeBlock (markdown code snippets from agents)
  * - DiffViewer (file diffs with per-line highlighting)
  *
- * Uses Shiki's dual-theme support to generate HTML with CSS variables,
- * so theme switching works without re-highlighting.
+ * Uses Shiki's CSS-variables theme: every token is coloured
+ * `var(--syntax-token-<kind>)`, which app.css sets from the theme's tokens,
+ * so each theme has its own syntax colours and switching needs no
+ * re-highlighting.
  *
  * Uses Shiki's JavaScript regex engine rather than the default Oniguruma WASM
  * engine: the daemon serves the WebUI with a Content-Security-Policy whose
@@ -22,18 +24,20 @@
  * whole language. See https://shiki.style/guide/regex-engines.
  */
 
-import { createHighlighter, type Highlighter, type BundledLanguage } from 'shiki';
+import {
+  createCssVariablesTheme,
+  createHighlighter,
+  type Highlighter,
+  type BundledLanguage,
+} from 'shiki';
 import { createJavaScriptRegexEngine } from 'shiki/engine/javascript';
 
-/**
- * Both GitHub themes colour comments #6a737d: 2.8:1 on the dark theme's
- * added-line tint and 4.1:1 on the light one's. Their own lighter / darker
- * greys keep comments quiet and AA (>= 4.5:1) on every diff tint (RSB-32).
- */
-const COMMENT_COLOR_REPLACEMENTS = {
-  'github-dark': { '#6a737d': '#959da5' },
-  'github-light': { '#6a737d': '#57606a' },
-};
+/** The one Shiki theme: colours are `var(--syntax-…)`, set per theme in app.css. */
+const SYNTAX_THEME = createCssVariablesTheme({
+  name: 'ah-syntax',
+  variablePrefix: '--syntax-',
+  fontStyle: true,
+});
 
 let highlighterPromise: Promise<Highlighter> | null = null;
 
@@ -42,7 +46,7 @@ export async function getHighlighter(): Promise<Highlighter> {
   if (!highlighterPromise) {
     highlighterPromise = createHighlighter({
       engine: createJavaScriptRegexEngine({ forgiving: true }),
-      themes: ['github-dark', 'github-light'],
+      themes: [SYNTAX_THEME],
       // Load common languages. Others will be loaded on demand.
       langs: [
         'typescript',
@@ -73,11 +77,8 @@ export async function getHighlighter(): Promise<Highlighter> {
 }
 
 /**
- * Highlight code with dual-theme support.
- * Returns HTML string with CSS variables for theme switching.
- *
- * Uses Shiki's `css-variables` theme approach so the same HTML
- * renders correctly in both dark and light themes.
+ * Highlight code. Returns an HTML string whose colours are CSS variables, so
+ * the same HTML renders in every theme.
  */
 export async function highlightCode(code: string, language?: string): Promise<string> {
   try {
@@ -86,12 +87,7 @@ export async function highlightCode(code: string, language?: string): Promise<st
 
     return highlighter.codeToHtml(code, {
       lang: lang || 'text',
-      themes: {
-        dark: 'github-dark',
-        light: 'github-light',
-      },
-      defaultColor: false,
-      colorReplacements: COMMENT_COLOR_REPLACEMENTS,
+      theme: SYNTAX_THEME.name!,
     });
   } catch {
     return escapeHtml(code);
@@ -119,12 +115,7 @@ export async function highlightLines(code: string, language?: string): Promise<s
     // Highlight the full block and extract per-line HTML
     const html = highlighter.codeToHtml(code, {
       lang: lang || 'text',
-      themes: {
-        dark: 'github-dark',
-        light: 'github-light',
-      },
-      defaultColor: false,
-      colorReplacements: COMMENT_COLOR_REPLACEMENTS,
+      theme: SYNTAX_THEME.name!,
     });
 
     // Shiki wraps each line in <span class="line">...tokens...</span>

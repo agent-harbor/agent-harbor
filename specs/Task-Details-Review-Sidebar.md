@@ -212,6 +212,12 @@ sampled from the spec repositories (operator, 2026-11-18: "Aren't AREQs
 typically shorter? You can sample some real AREQs from our spec repos for
 reference.").
 
+☐ Extended (operator, 2026-11-24): a spec file whose format has a
+structure of its own (a feature catalog, a milestones file) opens in the
+Specs tab in a specialized renderer, with the source and the diff one switch
+away. [Specialized-Spec-Renderers.md](Specialized-Spec-Renderers.md) defines
+the detection, the registry, the views and each renderer.
+
 ### RS-AREQ10: The scope follows the page: branches for the Manager, milestones or commits for a branch
 
 - **The main Manager conversation** (the root Manager session has no branch;

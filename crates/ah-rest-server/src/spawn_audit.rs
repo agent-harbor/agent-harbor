@@ -25,8 +25,11 @@ mod tests {
     /// (every exec of the server's tree with its environment) or beside one,
     /// as paths under `crates/`.
     /// They are audited as this crate's sources are. The other crates the
-    /// server links hold about 400 more unscrubbed spawns (agent-harbor issue
-    /// 2026-10-31-other-spawns-still-inherit-the-servers-secrets.org).
+    /// server links hold about 400 more unscrubbed spawns. On Linux an `ah`
+    /// daemon inherits nothing to them, because it takes its secrets out of its
+    /// environment at start-up (`server_secrets::take_at_server_start`, issue
+    /// 2026-10-31-other-spawns-still-inherit-the-servers-secrets.org); this audit
+    /// stays as the second line, and the only one on other platforms.
     const AUDITED_FILES: &[&str] = &[
         "ah-badge-attribution/src/git.rs",
         "ah-fs-snapshots/src/btrfs.rs",
@@ -85,8 +88,9 @@ mod tests {
             "the caller scrubs the returned command before it spawns the plugin host \
              (`the_plugin_host_inherits_no_server_secret`)",
         ),
-        // Known gaps: agent-harbor issue
-        // 2026-10-31-other-spawns-still-inherit-the-servers-secrets.org.
+        // Not scrubbed here; on Linux the daemon's start-up removal covers them
+        // (agent-harbor issue
+        // 2026-10-31-other-spawns-still-inherit-the-servers-secrets.org).
         (
             "ah-rest-server/src/agentharborfs_snapshots.rs",
             "git_diff",
@@ -470,7 +474,7 @@ FILLER
         seen
     }
 
-    /// The inventory of the remaining work (agent-harbor issue
+    /// The inventory of the spawns only the start-up removal covers (agent-harbor issue
     /// 2026-10-31-other-spawns-still-inherit-the-servers-secrets.org): every
     /// production `Command::new` in the crates `ah-rest-server` links that this
     /// audit's rules would flag, counted per crate. Not a gate: run it with

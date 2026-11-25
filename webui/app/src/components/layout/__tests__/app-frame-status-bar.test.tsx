@@ -19,8 +19,8 @@ import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-detail
 import { StorybookProviders } from '../../../stories/MockProviders';
 import { DraftContext, useDrafts } from '../../../contexts/DraftContext';
 import { FocusContext, useFocus } from '../../../contexts/FocusContext';
-import type { FocusState } from '../../../state/types';
-import { FakeInboxProvider, storyInboxItems } from '../../../stories/fixtures/inbox';
+import type { FocusState } from '@agent-harbor/webui-shared/state/types/index';
+import { FakeInboxProvider, storyInboxItems } from '../../../stand-ins/inbox';
 import { StatusBarInbox } from '../../common/InboxNavigation';
 import { inboxStepForKey } from '../../../contexts/InboxContext';
 import { AppFrame } from '../AppFrame';

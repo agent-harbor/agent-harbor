@@ -10,11 +10,18 @@
 //! private global configuration; a pool cloned blob-less from that URL to
 //! `<tmp>/clones/forge.test/acme/<repo>.git` and then given exactly the
 //! configuration `reprobuild-pm` `spec/Shared-Clone-Pool-Integrity.md` §3.1
-//! lists (so with no `remote.origin.partialclonefilter`, as Reprobuild's
-//! pools have none), a `gc.recentObjectsHook` script that records any
+//! lists (so with no `remote.origin.partialclonefilter`, which §3.1 does not
+//! set, while the clone's promisor packs stay), a `gc.recentObjectsHook`
+//! script that records any
 //! invocation, a `repro/borrowers` file, a `refs/cache/ws-a/feature` ref;
 //! and a leaf checkout that borrows the pool's objects through
-//! `objects/info/alternates` and holds only what the pool lacks.
+//! `objects/info/alternates` and holds only what the pool lacks. The
+//! changed-file tests (amendment 35) also lay out the two other pools a
+//! machine has: Reprobuild creates every pool full (`clone --bare
+//! --no-local`) with the §3.1 promisor keys, and a pool turns blob-less when
+//! Git's first lazy fetch in it records
+//! `remote.origin.partialclonefilter=blob:none`, as the fleet's blob-less
+//! pools have it ([`PoolObjects`]).
 //!
 //! # Stand-ins (justified)
 //!
@@ -124,26 +131,61 @@ impl Forge {
     }
 }
 
+/// How a pool's objects were filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoolObjects {
+    /// Cloned blob-less, then given §3.1's configuration, which sets no
+    /// `remote.origin.partialclonefilter`: the clone's key is removed, its
+    /// promisor packs stay (the module documentation's pool).
+    BlobLessWithoutFilterKey,
+    /// Cloned blob-less and keeping the clone's
+    /// `remote.origin.partialclonefilter=blob:none`, as the pools observed on
+    /// the fleet are (`remote.origin.promisor=true`,
+    /// `extensions.partialclone=origin`, `partialclonefilter=blob:none`).
+    BlobLessWithFilterKey,
+    /// Cloned with every object (Reprobuild's `clone --bare --no-local`),
+    /// then given §3.1's configuration: a promisor remote, but no promisor
+    /// pack and no filter.
+    Full,
+}
+
 /// Make `<clones>/forge.test/acme/<repo>.git` a pool of `origin_url`, as
 /// Reprobuild configures one (module documentation), and answer it.
 fn make_pool(forge: &Forge, clones: &Path, slug_repo: &str, origin_url: &str) -> PathBuf {
+    make_pool_of(
+        forge,
+        clones,
+        slug_repo,
+        origin_url,
+        PoolObjects::BlobLessWithoutFilterKey,
+    )
+}
+
+/// [`make_pool`], its objects filled as `objects` says.
+fn make_pool_of(
+    forge: &Forge,
+    clones: &Path,
+    slug_repo: &str,
+    origin_url: &str,
+    objects: PoolObjects,
+) -> PathBuf {
     let pool = clones.join("forge.test/acme").join(format!("{slug_repo}.git"));
     std::fs::create_dir_all(pool.parent().expect("parent")).expect("mkdir");
-    forge.git(
-        clones,
-        &[
-            "clone",
-            "-q",
-            "--bare",
-            "--filter=blob:none",
-            origin_url,
-            &pool.display().to_string(),
-        ],
-    );
-    forge.git(
-        &pool,
-        &["config", "--unset", "remote.origin.partialclonefilter"],
-    );
+    let pool_arg = pool.display().to_string();
+    let mut clone = vec!["clone", "-q", "--bare"];
+    clone.push(if objects == PoolObjects::Full {
+        "--no-local"
+    } else {
+        "--filter=blob:none"
+    });
+    clone.extend([origin_url, pool_arg.as_str()]);
+    forge.git(clones, &clone);
+    if objects == PoolObjects::BlobLessWithoutFilterKey {
+        forge.git(
+            &pool,
+            &["config", "--unset", "remote.origin.partialclonefilter"],
+        );
+    }
     std::fs::create_dir_all(pool.join("repro")).expect("repro dir");
     let hook = pool.join("repro/retain-borrowed.sh");
     let marker = pool.with_extension("hook-ran");
@@ -224,6 +266,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_pool(PoolObjects::BlobLessWithoutFilterKey, |_| {})
+    }
+
+    /// The fixture with a pool filled as `objects` says, cloned after
+    /// `prepare` has added to the upstream (which then has `main` and `old`).
+    fn with_pool(objects: PoolObjects, prepare: impl FnOnce(&Remote)) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let home = root.join("home");
@@ -235,8 +283,9 @@ impl Fixture {
         upstream.commit("old-work");
         upstream.push("old");
         common::git(&upstream.work, &["checkout", "-q", "main"]);
+        prepare(&upstream);
         let clones = root.join("clones");
-        let pool = make_pool(&forge, &clones, "widget", &Forge::url("widget"));
+        let pool = make_pool_of(&forge, &clones, "widget", &Forge::url("widget"), objects);
         let leaf = make_leaf(&forge, "widget", &pool, &root.join("ws-a/widget"));
         let trace = root.join("git-trace.log");
         let path = path_without_reprobuild();
@@ -769,7 +818,9 @@ async fn the_fetcher_writes_no_commit_graph_into_a_pool_whatever_the_users_confi
 #[tokio::test(flavor = "multi_thread")]
 async fn patch_ids_run_no_diff_program_refuse_the_options_that_would_and_bound_the_diff() {
     let mut log = TestLog::new("patch_ids_run_no_external_diff_or_textconv");
-    let fx = Fixture::new();
+    // A full pool, whose round fetches every object (amendment 35: a
+    // blob-less pool's round is blob-less).
+    let fx = Fixture::with_pool(PoolObjects::Full, |_| {});
     let marker = fx.root.join("diff-program-ran");
     let program = fx.root.join("diff-program.sh");
     common::script(
@@ -796,8 +847,8 @@ async fn patch_ids_run_no_diff_program_refuse_the_options_that_would_and_bound_t
         .await
         .expect("register")
         .remote_id;
-    // A commit whose blob the round's (unfiltered) fetch brings in, so no
-    // read below needs a lazy fetch.
+    // A commit whose blob the full pool's round brings in, so no read below
+    // needs a lazy fetch.
     let commit = fx.upstream.commit("driven-work");
     fx.upstream.push("main");
     let round = recorded(fetcher.run_round(ORG, &id).await.expect("round"));
@@ -834,5 +885,207 @@ async fn patch_ids_run_no_diff_program_refuse_the_options_that_would_and_bound_t
     assert!(
         format!("{error:#}").contains("more than 16 bytes"),
         "{error:#}"
+    );
+}
+
+/// The lines of the large file the changed-file tests commit upstream: large
+/// enough that Git sends the changed version as a delta against the old one
+/// rather than whole.
+const LARGE_FILE_LINES: usize = 20_000;
+
+/// The large file's content, with `changed` (when given) as line 10,000.
+fn large_file(changed: Option<&str>) -> String {
+    let mut text = String::new();
+    for line in 1..=LARGE_FILE_LINES {
+        match changed {
+            Some(replacement) if line == 10_000 => text.push_str(replacement),
+            _ => text.push_str(&format!(
+                "line {line} of a file large enough to be sent as a delta"
+            )),
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// Every file of `pool` but those under `objects/` and the fetcher's own
+/// refs (`refs/agent-harbor/`, loose or in `packed-refs`): what a round may
+/// not add, change or remove in a pool (rules 1, 2 and 5).
+fn pool_files_outside_objects_and_ours(pool: &Path) -> BTreeMap<String, Vec<u8>> {
+    files_under(pool)
+        .into_iter()
+        .filter(|(name, _)| {
+            !name.starts_with("objects/") && !name.starts_with("refs/agent-harbor/")
+        })
+        .map(|(name, content)| {
+            if name != "packed-refs" {
+                return (name, content);
+            }
+            let kept: String = String::from_utf8_lossy(&content)
+                .lines()
+                .filter(|line| !line.contains(" refs/agent-harbor/"))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            (name, kept.into_bytes())
+        })
+        .collect()
+}
+
+/// Whether `pool` holds `object` itself (no lazy fetch).
+fn holds_object(pool: &Path, object: &str) -> bool {
+    Command::new(real_git())
+        .arg("-C")
+        .arg(pool)
+        .args(["cat-file", "-e", object])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .reliable_output()
+        .expect("run git")
+        .status
+        .success()
+}
+
+/// What [`round_after_a_changed_file`] observed.
+struct ChangedFileRound {
+    /// The second round, after the upstream changed one line of the large
+    /// file.
+    round: Box<ah_local_db::RoundRecorded>,
+    /// The model's tip of `main` after it.
+    main: Option<String>,
+    /// The upstream commit that changed the line.
+    changed: String,
+    /// Whether the pool holds the changed file's new blob after the round.
+    holds_new_blob: bool,
+}
+
+/// The issue `issues/2026-11-22-a-pool-rounds-fetch-fails-on-a-delta-against-a-blob-a-blob-less-pool-lacks.org`:
+/// a pool (filled as `objects` says) cloned when the upstream has a large
+/// file; one round; then one line of the file changed upstream and a second
+/// round. Asserts what holds whatever the pool's objects: across both
+/// rounds, nothing in the pool but objects and the fetcher's refs changes,
+/// its configuration byte for byte included.
+async fn round_after_a_changed_file(objects: PoolObjects, name: &str) -> ChangedFileRound {
+    let mut log = TestLog::new(name);
+    let fx = Fixture::with_pool(objects, |upstream| {
+        std::fs::write(upstream.work.join("large.txt"), large_file(None)).expect("write");
+        common::git(&upstream.work, &["add", "large.txt"]);
+        common::git(&upstream.work, &["commit", "-q", "-m", "large file"]);
+        upstream.push("main");
+    });
+    let promisor_packs = std::fs::read_dir(fx.pool.join("objects/pack"))
+        .expect("packs")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".promisor"))
+        .count();
+    log.record(format_args!("{objects:?}: {promisor_packs} promisor packs"));
+    assert_eq!(
+        promisor_packs > 0,
+        objects != PoolObjects::Full,
+        "the fixture's pool is what {objects:?} says"
+    );
+    // Taken before the first round, whose fetch is the pool's first by the
+    // fetcher: a filter recorded then (a `--filter` on the command line in
+    // a pool without the key) would otherwise be in the baseline.
+    let config_before = std::fs::read(fx.pool.join("config")).expect("config");
+    let files_before = pool_files_outside_objects_and_ours(&fx.pool);
+    let state_before = pool_state(&fx.forge, &fx.pool);
+    let db = database(&fx.root).await;
+    let fetcher = fx.fetcher(Arc::clone(&db), Duration::from_secs(30));
+    let id = fetcher
+        .register_checkout(ORG, &fx.leaf, "origin", None, None)
+        .await
+        .expect("register")
+        .remote_id;
+    let first = recorded(fetcher.run_round(ORG, &id).await.expect("round"));
+    assert_eq!(first.record.state, RemoteState::Ok, "{first:?}");
+    assert_eq!(first.record.mirror_kind, MirrorKind::ReprobuildPool);
+
+    std::fs::write(
+        fx.upstream.work.join("large.txt"),
+        large_file(Some("this one line changed")),
+    )
+    .expect("write");
+    common::git(
+        &fx.upstream.work,
+        &["commit", "-q", "-a", "-m", "change one line"],
+    );
+    let changed = common::git(&fx.upstream.work, &["rev-parse", "HEAD"]);
+    let new_blob = common::git(&fx.upstream.work, &["rev-parse", "HEAD:large.txt"]);
+    fx.upstream.push("main");
+
+    let round = recorded(fetcher.run_round(ORG, &id).await.expect("round"));
+    log.record(format_args!("second round: {round:?}"));
+    let main = fetcher.branches(ORG, &id).await.expect("branches").get("main").cloned();
+    let config_after = std::fs::read(fx.pool.join("config")).expect("config");
+    assert!(
+        config_after == config_before,
+        "the pool's configuration is byte for byte as before the first round:\n\
+         before:\n{}\nafter:\n{}",
+        String::from_utf8_lossy(&config_before),
+        String::from_utf8_lossy(&config_after)
+    );
+    assert_eq!(
+        pool_files_outside_objects_and_ours(&fx.pool),
+        files_before,
+        "nothing but objects and the fetcher's refs changed in the pool"
+    );
+    assert_eq!(pool_state(&fx.forge, &fx.pool), state_before);
+    ChangedFileRound {
+        round,
+        main,
+        changed,
+        holds_new_blob: holds_object(&fx.pool, &new_blob),
+    }
+}
+
+/// Amendment 35 (rules 2, 5 and 7): in a blob-less pool configured as the
+/// fleet's pools are, with `remote.origin.partialclonefilter=blob:none`, a
+/// round after an upstream change to an existing file succeeds, fetches
+/// blob-less, and writes nothing but objects and its refs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_in_a_blob_less_pool_with_its_filter_key_fetches_a_changed_file_blob_less() {
+    let seen = round_after_a_changed_file(
+        PoolObjects::BlobLessWithFilterKey,
+        "a_round_in_a_blob_less_pool_with_its_filter_key",
+    )
+    .await;
+    assert_eq!(seen.round.record.state, RemoteState::Ok, "{:?}", seen.round);
+    assert_eq!(seen.main.as_deref(), Some(seen.changed.as_str()));
+    assert!(!seen.holds_new_blob, "the round's fetch is blob-less");
+}
+
+/// Amendment 35, the issue's reproduction: a blob-less pool whose
+/// `remote.origin.partialclonefilter` is gone (§3.1 sets none) but whose
+/// promisor packs remain. The round declares the filter on its command line
+/// instead of failing on "unresolved deltas left after unpacking", and
+/// records it nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_in_a_blob_less_pool_without_its_filter_key_fetches_a_changed_file_blob_less() {
+    let seen = round_after_a_changed_file(
+        PoolObjects::BlobLessWithoutFilterKey,
+        "a_round_in_a_blob_less_pool_without_its_filter_key",
+    )
+    .await;
+    assert_eq!(seen.round.record.state, RemoteState::Ok, "{:?}", seen.round);
+    assert_eq!(seen.main.as_deref(), Some(seen.changed.as_str()));
+    assert!(!seen.holds_new_blob, "the round's fetch is blob-less");
+}
+
+/// Amendment 35: a full pool (a promisor remote, but no promisor pack and no
+/// filter) keeps the round's unfiltered fetch, which brings the changed
+/// file's blob.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_in_a_full_pool_fetches_a_changed_file_with_its_blob() {
+    let seen = round_after_a_changed_file(
+        PoolObjects::Full,
+        "a_round_in_a_full_pool_fetches_a_changed_file_with_its_blob",
+    )
+    .await;
+    assert_eq!(seen.round.record.state, RemoteState::Ok, "{:?}", seen.round);
+    assert_eq!(seen.main.as_deref(), Some(seen.changed.as_str()));
+    assert!(
+        seen.holds_new_blob,
+        "a full pool's fetch brings every object"
     );
 }

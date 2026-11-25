@@ -80,7 +80,7 @@ impl ImapPassword {
 
     /// Read [`IMAP_PASSWORD_ENV`] from the process environment.
     pub fn from_process_env() -> Option<Self> {
-        let raw = std::env::var(IMAP_PASSWORD_ENV).ok().map(Zeroizing::new);
+        let raw = ah_proc_contain::server_secrets::var(IMAP_PASSWORD_ENV).ok().map(Zeroizing::new);
         Self::from_env_value(raw.as_deref().map(String::as_str))
     }
 }

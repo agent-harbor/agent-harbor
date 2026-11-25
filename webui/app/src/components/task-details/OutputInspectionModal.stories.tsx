@@ -20,7 +20,10 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { OutputInspectionModal, type OutputLine } from './OutputInspectionModal';
+import {
+  OutputInspectionModal,
+  type OutputLine,
+} from '@agent-harbor/webui-shared/components/task-details/OutputInspectionModal';
 
 // =============================================================================
 // Meta

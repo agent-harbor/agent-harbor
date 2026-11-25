@@ -68,6 +68,11 @@ pub struct RecognizedQuestion {
     pub prompt: String,
     /// The recognized question shape.
     pub kind: RecognizedKind,
+    /// Whether the screen is a tool-approval dialog, a permission gate,
+    /// rather than a question the agent chose to ask. A gate's answer may let
+    /// an operation run, so only the `permissions` category answers it
+    /// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+    pub gate: bool,
 }
 
 impl RecognizedQuestion {
@@ -178,7 +183,13 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
         {
             None
         }
-        QuestionAgent::Claude => recognize_claude(&lines),
+        // Claude Code's tool-permission dialog is a numbered option list
+        // under a question too. It is a permission gate, so it is recognized
+        // as one before the `AskUserQuestion` picker is looked for.
+        QuestionAgent::Claude => {
+            recognize_claude_permission_prompt(&lines, usize::from(screen.size().1))
+                .or_else(|| recognize_claude(&lines))
+        }
         QuestionAgent::Gemini => recognize_gemini(&lines),
         // Qwen Code is a fork of Gemini CLI, but its genuine question tool is
         // `ask_user_question`, which renders a BOXED, NUMBERED variant of Claude's
@@ -247,6 +258,7 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
                 agent,
                 prompt,
                 kind: RecognizedKind::Confirmation,
+                gate: true,
             })
         }
         QuestionAgent::Grok => recognize_grok(&lines),
@@ -581,6 +593,7 @@ fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQue
             options,
             multi_select: false,
         },
+        gate: false,
     })
 }
 
@@ -652,6 +665,7 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                     options,
                     multi_select,
                 },
+                gate: false,
             });
         }
 
@@ -714,6 +728,7 @@ fn recognize_claude(lines: &[String]) -> Option<RecognizedQuestion> {
                 options,
                 multi_select,
             },
+            gate: false,
         });
     }
 
@@ -778,6 +793,7 @@ fn recognize_gemini(lines: &[String]) -> Option<RecognizedQuestion> {
             options,
             multi_select,
         },
+        gate: false,
     })
 }
 
@@ -821,6 +837,7 @@ fn recognize_qwen(lines: &[String]) -> Option<RecognizedQuestion> {
             options,
             multi_select,
         },
+        gate: false,
     })
 }
 
@@ -891,6 +908,7 @@ fn recognize_grok(lines: &[String]) -> Option<RecognizedQuestion> {
             options,
             multi_select: false,
         },
+        gate: false,
     })
 }
 
@@ -947,6 +965,7 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
                 agent,
                 prompt,
                 kind: RecognizedKind::Confirmation,
+                gate: true,
             });
         }
     }
@@ -964,6 +983,7 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
                 agent,
                 prompt,
                 kind: RecognizedKind::Confirmation,
+                gate: true,
             });
         }
     }
@@ -979,12 +999,14 @@ fn recognize_approval_prompt(agent: QuestionAgent, lines: &[String]) -> Option<R
             agent,
             prompt: trimmed.to_string(),
             kind: RecognizedKind::Confirmation,
+            gate: true,
         })
     } else if trimmed.ends_with(':') {
         Some(RecognizedQuestion {
             agent,
             prompt: trimmed.to_string(),
             kind: RecognizedKind::FreeForm,
+            gate: true,
         })
     } else {
         None
@@ -1266,6 +1288,7 @@ fn recognize_amp_approval(lines: &[String]) -> Option<RecognizedQuestion> {
             options,
             multi_select: false,
         },
+        gate: true,
     })
 }
 
@@ -1366,6 +1389,7 @@ fn recognize_cursor_approval(lines: &[String]) -> Option<RecognizedQuestion> {
             options,
             multi_select: false,
         },
+        gate: true,
     })
 }
 
@@ -1730,6 +1754,94 @@ pub fn claude_unwrap_frame(frame: &str, cols: usize) -> String {
 }
 
 /// [`recognize_claude_safety_prompt`] over already-extracted screen rows.
+/// The numbered option list directly below the question at
+/// `question_index` of a Claude Code confirmation dialog, with its single
+/// focused (`❯`) row. Parsing stops at the first row after the list, so the
+/// hint footer never becomes an option. `None` unless there are two options
+/// or more and exactly one is focused.
+fn claude_options_below(
+    logical: &[(usize, String)],
+    question_index: usize,
+) -> Option<Vec<RecognizedOption>> {
+    let mut options: Vec<RecognizedOption> = Vec::new();
+    for (row, line) in logical.iter().skip(question_index + 1) {
+        let row = *row;
+        let trimmed = line.trim_start();
+        if let Some((focused, label)) = parse_numbered_option(trimmed, '❯') {
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: focused,
+            });
+            continue;
+        }
+        if !options.is_empty() {
+            break;
+        }
+        if !trimmed.is_empty() && !is_chrome(trimmed) {
+            // Anything else between the question and its options means this is
+            // not the layout we know.
+            break;
+        }
+    }
+    (options.len() >= 2 && options.iter().filter(|option| option.focused).count() == 1)
+        .then_some(options)
+}
+
+/// Recognize Claude Code's tool-permission dialog: the approval it asks for
+/// before a tool its permission rules do not allow runs (`Bash`, `Edit`,
+/// `Write`, `WebFetch`, …). It is a permission gate, never a question the
+/// agent chose to ask, so it is recognized as one (`gate`).
+///
+/// Three invariants must all hold:
+///
+/// 1. a question line `Do you want to …?`: `Do you want to proceed?`, `Do
+///    you want to make this edit to <file>?`, `Do you want to create
+///    <file>?` and the like; the last such line is the live one;
+/// 2. directly below it, a numbered option list with exactly one focused
+///    (`❯`) row;
+/// 3. its first option is the bare `Yes` and its last begins with `No`.
+///
+/// The bypass-mode safety prompt has the same shape, so a screen
+/// [`recognize_claude_safety_prompt`] matches is left to it. An
+/// `AskUserQuestion` whose question and options happen to read the same way
+/// is taken for a gate too: the safe direction, since then only
+/// `permissions` answers it.
+fn recognize_claude_permission_prompt(lines: &[String], cols: usize) -> Option<RecognizedQuestion> {
+    if recognize_claude_safety_prompt_lines(lines, cols).is_some() {
+        return None;
+    }
+    let logical = claude_logical_lines(lines, cols);
+    let (question_index, prompt) =
+        logical.iter().enumerate().rev().find_map(|(index, (_, line))| {
+            let line = line.trim();
+            (line.starts_with(CLAUDE_PERMISSION_QUESTION_PREFIX) && line.ends_with('?'))
+                .then(|| (index, line.to_string()))
+        })?;
+    let options = claude_options_below(&logical, question_index)?;
+    let first_is_yes = options.first()?.label.eq_ignore_ascii_case("yes");
+    let last_is_no = {
+        let label = options.last()?.label.to_ascii_lowercase();
+        label == "no" || label.starts_with("no,") || label.starts_with("no ")
+    };
+    if !(first_is_yes && last_is_no) {
+        return None;
+    }
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::Claude,
+        prompt,
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select: false,
+        },
+        gate: true,
+    })
+}
+
+/// How Claude Code's tool-permission dialog begins its question line.
+const CLAUDE_PERMISSION_QUESTION_PREFIX: &str = "Do you want to ";
+
 fn recognize_claude_safety_prompt_lines(
     lines: &[String],
     cols: usize,
@@ -1772,33 +1884,8 @@ fn recognize_claude_safety_prompt_lines(
         .find(|(_, (_, line))| line.trim() == CLAUDE_SAFETY_QUESTION)
         .map(|(index, _)| index)?;
 
-    // 3. The numbered option list below the question. Stop at the first blank
-    //    row after the list so the hint footer never becomes an option.
-    let mut options: Vec<RecognizedOption> = Vec::new();
-    for (row, line) in logical.iter().skip(question_index + 1) {
-        let row = *row;
-        let trimmed = line.trim_start();
-        if let Some((focused, label)) = parse_numbered_option(trimmed, '❯') {
-            options.push(RecognizedOption {
-                row,
-                label,
-                focused,
-                selected: focused,
-            });
-            continue;
-        }
-        if !options.is_empty() {
-            break;
-        }
-        if !trimmed.is_empty() && !is_chrome(trimmed) {
-            // Anything else between the question and its options means this is
-            // not the layout we know.
-            break;
-        }
-    }
-    if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
-        return None;
-    }
+    // 3. The numbered option list below the question.
+    let options = claude_options_below(&logical, question_index)?;
 
     // The accepting option is the bare `Yes`. A `Yes, and don't ask again …`
     // row must never be taken for it: it would try to persist a rule for a

@@ -124,7 +124,7 @@ export function DeviceVerificationView(props: DeviceVerificationViewProps): JSX.
         </div>
         <Show when={props.device}>
           {device => (
-            <dl class="flex flex-col gap-2 rounded-lg border border-bdr bg-surface-inset px-3 py-2.5 text-sm">
+            <dl class="flex flex-col gap-2 rounded-lg bg-surface-inset px-3 py-2.5 text-sm">
               <div>
                 <dt class="text-xs font-medium text-text-secondary">Requesting device</dt>
                 <dd class="mt-0.5 font-mono text-text-primary">{device().name}</dd>

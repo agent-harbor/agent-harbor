@@ -19,8 +19,16 @@
 //!   (`specs/Input-Commands.md`) are proposed and not implemented, so the
 //!   viewer has none to run and the click does nothing (recorded in
 //!   `issues/`).
+//!
+//! It also tells each widget's plugin what this viewer shows (protocol 1.4,
+//! `specs/Plugin-Framework.md` § Per-viewer slot content): when the viewer
+//! starts showing a widget, and whenever the viewed session or the view
+//! changes, it opens the widget's slot with the session's id and the view,
+//! and it closes the slot when it stops showing the widget
+//! ([`StatusWidgetHost::sync_viewer`]). The plugin may then address content
+//! to this viewer alone.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 use ah_plugin_protocol::slot::StatusWidgetAction;
@@ -29,9 +37,10 @@ use ratatui::layout::Rect;
 
 use crate::theme::Theme;
 use crate::view::plugin_feed::{StatusFeedEvent, StatusWidgetFeed};
-use crate::view::status_bar::StatusTemplate;
+use crate::view::status_bar::{StatusTemplate, StatusView};
 use crate::view::status_popup::{PopupBody, PopupContent, StatusPopup, StatusPopupKind};
 use crate::view_model::contributed_widgets::ContributedWidgets;
+use crate::view_model::contributed_widgets::Known;
 
 /// The largest box a widget's panel popup takes, border included
 /// (§ Contributed widgets); it is smaller on a smaller screen.
@@ -63,6 +72,9 @@ pub struct StatusWidgetHost {
     /// The panel and the content box the host was last told of
     /// (`contribution/resize`), so it is told again only when it changes.
     told_box: Option<(String, u16, u16)>,
+    /// The widgets this viewer told the host it shows, by slot contribution
+    /// id (`<plugin-id>:<slot-id>`), with the session and view it named.
+    opened: BTreeMap<String, (String, StatusView)>,
     link_opener: LinkOpener,
 }
 
@@ -74,6 +86,7 @@ impl Default for StatusWidgetHost {
             feed: None,
             panel_frames: HashMap::new(),
             told_box: None,
+            opened: BTreeMap::new(),
             link_opener: Box::new(open_link_with_platform),
         }
     }
@@ -85,6 +98,7 @@ impl std::fmt::Debug for StatusWidgetHost {
             .field("widgets", &self.widgets)
             .field("connected", &self.feed.is_some())
             .field("told_box", &self.told_box)
+            .field("opened", &self.opened)
             .finish()
     }
 }
@@ -146,6 +160,50 @@ impl StatusWidgetHost {
             }
         }
         changed
+    }
+
+    /// Tell the host which contributed widgets this viewer shows, and with
+    /// which session and view (protocol 1.4): every widget `template` names
+    /// that an enabled plugin declares is opened with `session` and `view`,
+    /// on a row `width` columns wide, the first time and again when the
+    /// session or the view changed; a widget it opened and no longer shows is
+    /// closed. With no session to name (`None`) every widget is closed: the
+    /// plugin is told nothing it cannot address. Without a feed it does
+    /// nothing. Called each frame; it sends only what changed.
+    pub fn sync_viewer(
+        &mut self,
+        session: Option<&str>,
+        view: StatusView,
+        template: &StatusTemplate,
+        width: u16,
+    ) {
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        let wanted: BTreeSet<String> = match session {
+            Some(_) => template
+                .contributed_names()
+                .filter(|name| self.widgets.knows(name) == Known::Yes)
+                .filter_map(slot_contribution)
+                .collect(),
+            None => BTreeSet::new(),
+        };
+        self.opened.retain(|contribution_id, _| {
+            let keep = wanted.contains(contribution_id);
+            if !keep {
+                feed.post_close(contribution_id);
+            }
+            keep
+        });
+        if let Some(session) = session {
+            for contribution_id in wanted {
+                let told = (session.to_string(), view);
+                if self.opened.get(&contribution_id) != Some(&told) {
+                    feed.post_open(&contribution_id, session, view.wire_name(), width);
+                    self.opened.insert(contribution_id, told);
+                }
+            }
+        }
     }
 
     /// Run the action of the contributed widget at `index` among
@@ -232,6 +290,13 @@ impl StatusWidgetHost {
             );
         }
     }
+}
+
+/// The slot contribution id (`<plugin-id>:<slot-id>`) of a template's
+/// contributed widget name (`<plugin-id>.<widget-id>`).
+fn slot_contribution(name: &str) -> Option<String> {
+    let (plugin, widget) = name.rsplit_once('.')?;
+    Some(format!("{plugin}:{widget}"))
 }
 
 /// Open `href` with the platform's opener, detached from the viewer's

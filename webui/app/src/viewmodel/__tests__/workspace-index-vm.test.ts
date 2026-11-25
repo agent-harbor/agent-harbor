@@ -26,7 +26,7 @@ import {
   ISSUE_STATUS_ORDER,
   workspaceIndexHref,
 } from '../workspace-index-vm';
-import { AGENT_HARBOR_INDEX } from '../../stories/fixtures/workspace-index';
+import { AGENT_HARBOR_INDEX } from '../../stand-ins/workspace-index';
 
 const summary = (over: Partial<WorkspaceIndexSummary['issues']> = {}): WorkspaceIndexSummary => ({
   workspaceId: 'ws_1',

@@ -29,11 +29,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
 import { StorybookProviders } from '../../stories/MockProviders';
-import { FakeInboxProvider } from '../../stories/fixtures/inbox';
+import { FakeInboxProvider } from '../../stand-ins/inbox';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
+} from '../../stand-ins/task-details';
 import { CenterOnly, Default } from '../../stories/pages/TaskDetails.stories';
 import { TaskDetailsServicesProvider } from '../task-details/services-context';
 import { firstDifference, structuralSignature } from '../structural-signature';

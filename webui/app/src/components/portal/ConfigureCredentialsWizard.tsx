@@ -108,7 +108,7 @@ function StepView(props: { step: WizardStep; connector: string; copy: CopyText }
         </code>
         <button
           type="button"
-          class="rounded border border-bdr-subtle px-2 py-1 text-[11px] text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
+          class="btn btn-secondary btn-sm flex-none"
           aria-label={`Copy the command for ${step().name}`}
           onClick={() => void onCopy()}
         >

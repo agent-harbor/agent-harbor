@@ -2309,6 +2309,14 @@ pub struct AccessPointArgs {
     #[arg(long = "fleet-listen")]
     pub fleet_listen: Option<String>,
 
+    /// Serve the hub's Prometheus metrics at `GET /metrics` on this address
+    /// (e.g. "127.0.0.1:39031"), on a listener of its own. Off by default.
+    /// The endpoint has no authentication and carries no credential or
+    /// per-session label: bind it to loopback or to a network only the
+    /// metrics collector reaches.
+    #[arg(long = "metrics-listen", value_name = "ADDR:PORT")]
+    pub metrics_listen: Option<std::net::SocketAddr>,
+
     /// Fleet name for this access point (used in inventory responses).
     #[arg(long = "fleet-name")]
     pub fleet_name: Option<String>,
@@ -2508,6 +2516,10 @@ pub struct AccessPointArgs {
     /// Target tokens-per-second value reported in the tray feed.
     #[arg(long = "target-tokens-per-sec", hide = true)]
     pub target_tokens_per_sec: Option<f64>,
+
+    /// How long the Manager's event forks live (`[manager]` Section).
+    #[command(flatten)]
+    pub manager_forks: crate::manager_session_agent::ManagerForkFlags,
 
     /// The signer of enrolled executors' recording-upload tokens, resolved
     /// once ([`Self::recording_upload_tokens`]) and shared by this process's
@@ -3108,6 +3120,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
+            manager_forks: self.manager_forks.clone(),
             idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
@@ -3124,6 +3137,7 @@ impl AccessPointArgs {
             fleet_server_leaf: Default::default(),
             // Set by the caller that runs a fleet listener beside it.
             pid_file_written: None,
+            metrics_listen: self.metrics_listen,
         })
     }
 
@@ -3232,6 +3246,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
+            manager_forks: self.manager_forks.clone(),
             idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
@@ -3249,6 +3264,7 @@ impl AccessPointArgs {
             fleet_server_leaf: Default::default(),
             // Set by the caller that runs a fleet listener beside it.
             pid_file_written: None,
+            metrics_listen: self.metrics_listen,
         })
     }
 
@@ -5158,7 +5174,7 @@ pub struct ExecutorConnectionContext {
 /// if one is set. A value that does not decode is an error, never a silently
 /// absent key.
 pub fn executor_credential_key_from_env() -> Result<Option<ah_local_db::ExecutorCredentialKey>> {
-    match std::env::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV) {
+    match ah_proc_contain::server_secrets::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV) {
         Ok(raw) if !raw.trim().is_empty() => {
             ah_local_db::ExecutorCredentialKey::decode(&raw).map(Some).with_context(|| {
                 format!(
@@ -9047,6 +9063,7 @@ mod tests {
             acp_standard_agents: true,
             account: None,
             fleet_listen: None,
+            metrics_listen: None,
             fleet_name: None,
             fleet_config: None,
             db_path: None,
@@ -9087,6 +9104,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            manager_forks: Default::default(),
             recording_upload_signer: RecordingUploadSignerCell::default(),
             server_llm_proxy: None,
         };
@@ -9106,6 +9124,7 @@ mod tests {
             acp_standard_agents: true,
             account: None,
             fleet_listen: None,
+            metrics_listen: None,
             fleet_name: None,
             fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),
             db_path: None,
@@ -9146,6 +9165,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            manager_forks: Default::default(),
             recording_upload_signer: RecordingUploadSignerCell::default(),
             server_llm_proxy: None,
         };

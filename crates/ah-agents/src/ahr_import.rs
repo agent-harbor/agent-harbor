@@ -532,6 +532,7 @@ mod tests {
             AgentType::Cursor,
             AgentType::Muse,
             AgentType::Zcode,
+            AgentType::MinimaxCode,
         ] {
             match continuation_target(&agent) {
                 Err(AhrImportRefusal::Unsupported { reason, .. }) => {

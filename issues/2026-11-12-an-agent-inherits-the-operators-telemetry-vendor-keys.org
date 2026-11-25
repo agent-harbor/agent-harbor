@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-21, pending landing)
   :recorded: 2026-11-12
   :observed_in: agent-harbor @ 327b7acf21 (read in the code and the spec, not run)
   :area: =crates/ah-otel= (vendor presets), the agent's launch in =ah agent start=, =llm-api-proxy raw-tls-mitm-launch= and the recorder
@@ -38,3 +38,35 @@ or the keys reach it another way than through the agent's environment.
 * Evidence
 The spec and code read above, at 327b7acf21. Not measured: no test runs an agent
 under a configured vendor preset.
+
+* Resolution (2026-11-21, pending landing)
+specs/OpenTelemetry-Observability-Export.md § "Exporter Lifecycle", "Vendor
+credentials stop at the exporters", settles the open question: a nested =ah= the
+agent starts exports nothing directly. It inherits the table but no credential, so
+under a preset that needs one its exporter does not start and its status names the
+missing variable. A relay that hands the keys to a nested =ah= out of band is
+rejected there: the agent starts that =ah= and could take the keys from the same
+channel.
+
+The variables are =ah_otel::vendor::credential_env_names=: the presets' defaults
+and every variable the effective table names (=public_key_env=, =secret_key_env=,
+=api_key_env=, the values of =headers_env=). They are removed at each place =ah=
+starts the agent, after the launching process's exporter has read them:
+
+- =ah agent start= takes them out of its own environment in
+  =scrub_internal_env_vars= and hands them to the exporters it still starts (the
+  request-capture wrapper, the remote relay); its Linux sandbox arm removes them
+  from the environment it builds (=build_sandbox_process_environment=);
+- =llm-api-proxy raw-tls-mitm-launch= and =remote-relay-launch= remove them from
+  the agent they start (=llm_api_proxy::otel::withhold_telemetry_credentials_from_the_agent=);
+- the recorder removes them from the command it records unless that command is
+  =ah= or =llm-api-proxy=, which export and remove them in turn.
+
+Tests: =ah-cli= =test_an_agent_inherits_no_telemetry_vendor_credential= (a real
+child after the launch's scrub, and the sandbox environment), =llm-api-proxy=
+=telemetry_credentials_stop_at_the_wrapper= (the real binary; the child's
+=/proc/<pid>/environ=), =ah-recorder=
+=a_recorded_agent_inherits_no_telemetry_vendor_credential=, and =ah-otel=
+=the_credential_names_are_the_defaults_and_every_variable_the_table_names=. Not
+yet run: the milestone's end-to-end form, a session exporting under each vendor
+preset through each launch path.

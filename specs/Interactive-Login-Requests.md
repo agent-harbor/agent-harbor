@@ -126,7 +126,8 @@ The feedback request record and REST resource are the template for the
 The WebUI already renders parked work as **Input-Required inbox** entries: the
 "AGENT QUESTION" blocked-bucket card and the Input-Required Modal
 ([WebUI-PRD](WebUI-PRD.md) §Input Required Modal / §Blocking Question Activity
-Card), backed by `FeedbackInbox.tsx`, routed through
+Card), backed by the inbox (`InboxContext`, the status bar's
+`InboxNavigation`; the older `FeedbackInbox.tsx` was removed), routed through
 [Notification-Routing](Notification-Routing.md)'s `webui_inbox` sink and its
 inbox state machine. The static feedback `content_dir` iframe is the direct
 precedent for embedding provider-supplied UI inside a card. A `LoginRequest`
@@ -557,15 +558,16 @@ Agent Harbor; it is the default for a capability of class `read` or `local`
 (APR-AREQ9).
 
 ☐ _Proposed, approval pending (2026-11-16, Department SaaS Connectors decisions
-P and O):_ the list of capabilities also holds the connector capabilities of
+P and O; revised 2026-11-24 to APR-AREQ7 to APR-AREQ9):_ the list of
+capabilities also holds the connector capabilities of
 [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)
-(`cms.draft.create`, `contracts.send`, …), each with a bundle (the category a
-person needs) and a class. A session can be granted only a connector
-capability of class `draft`, and the policies and grant requests refuse the
-others. When such a grant covers a held connector call, the call is settled by
-the grant: it is announced, waits the cancel window and is audited as a use of
-the grant. Granting a capability, and approving a request whose step needs one,
-requires a person who holds the capability
+(`ledger.read`, `cms.draft.create`, `contracts.send`, …), each with a bundle
+(the category a person needs) and a class. A session can be granted a connector
+capability of any class, within the organization cap and the workspace ceiling
+(APR-AREQ9 item 4). When such a grant covers a held connector call, the call is
+settled by the grant: it is announced, waits the cancel window and is audited
+as a use of the grant. Granting a capability, and approving a request whose
+step needs one, requires a person who holds the capability
 ([Organizational-Context.md → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed)),
 directly, through a grant bundle or through its category, rather than only
 the category.
@@ -635,6 +637,17 @@ The classes, from least to most consequential:
 The step capabilities of APR-AREQ4 have these classes: `solve_captcha`,
 `message_approved` and `message_new` are `outward`; `accept_offer`,
 `accept_transfer_token` and `pay` are `spend`; `sign` is `binding`.
+
+A message step is `message_approved` when its counterparty is approved, and
+`message_new` otherwise. As
+[Communication-Channels.md EML-AREQ2](Communication-Channels.md) puts it, the
+first message to a counterparty the person has not approved waits on an
+approval request; so a counterparty is approved when a person approved it:
+(i) a person approved a message to that address (the thread it started is
+bound), or (ii) the address is on the `counterparties` limit of a grant or of a
+policy entry, which a person set. A message the policy or a grant settled on
+its own does not make its address approved; only a person does (manager,
+2026-11-24, settled from EML-AREQ2).
 
 **Operations.** The policy resolves an **operation**: the capability of the
 step plus the attributes Agent Harbor knows about it. Today the only attribute
@@ -915,6 +928,18 @@ revision it was based on; a write based on an older revision is refused with
     and its source;
   - `GET /api/v1/sessions/{id}/capability-policy` serves the session's
     effective policy, to the session's own agent credential or a person;
+  - `POST /api/v1/capability-policy/{scope}/preview` takes a merge patch and
+    changes nothing: it answers the effects the change would alter, computed by
+    the server's own resolution, and whether saving it needs the APR-AREQ6
+    confirmation; the WebUI's review step before a save shows this;
+  - `GET /api/v1/capability-policy/{scope}/pending-settlements` lists the
+    pending requests the policy in force would settle, and `POST` settles only
+    those the caller selects, each taking exactly what approving that request by
+    hand takes (the capability, the spend envelope and the APR-AREQ6
+    confirmation for that request) and recorded as the caller's own approval
+    (APR-AREQ10's "settle the N pending requests");
+  - the preview and the pending settlements need the person credential and
+    refuse an agent credential (manager, 2026-11-24);
   - a step refused by `denied` is `403` with problem type `capability-denied`,
     naming the capability and the key.
 - CLI: `ah capabilities list [--family F] [--class K] [--json]` and

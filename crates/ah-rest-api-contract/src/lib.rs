@@ -14,6 +14,7 @@ pub mod approvals;
 pub mod areq_ledger;
 pub mod bindings;
 pub mod budget_approval;
+pub mod capability_policy;
 pub mod channels;
 pub mod compute_orders;
 pub mod connector_catalog;
@@ -71,6 +72,7 @@ pub use budget_approval::{
     BudgetDeltaError, BudgetRaisedAncestor, BudgetResumedSession, BudgetTopUpFlagError,
     BudgetTopUpMode, BudgetTopUpUnit, SpendApprovalErrorBody, SpendNextApprover, SpendTopUpGap,
 };
+pub use capability_policy::*;
 pub use channels::*;
 pub use compute_orders::*;
 pub use connector_catalog::*;
@@ -576,6 +578,40 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CapabilityGrantList,
             CapabilityGrantQuery,
             RevokeCapabilityGrant,
+            // The capability policy (APR-AREQ7 to APR-AREQ11), under the
+            // `capability-policy.effects` server capability: the policy
+            // routes' bodies and answers, a session's effective policy, and
+            // the settlement record a request carries.
+            CapabilityPolicyUpdate,
+            CapabilityPolicyQuery,
+            PolicyUse,
+            PolicyChangeRecord,
+            PolicyEntryChange,
+            DecisionKind,
+            PolicySettlement,
+            PendingPolicy,
+            CapabilityClass,
+            Effect,
+            PolicyContext,
+            LimitField,
+            RegistryEntry,
+            EffectSetting,
+            PolicyEntry,
+            CapEntry,
+            Preset,
+            PresetDescription,
+            EffectSource,
+            ContextEffect,
+            OperationEffect,
+            EffectChange,
+            CapabilitySummary,
+            CapabilityListQuery,
+            SessionOperationEffect,
+            SessionEffectivePolicy,
+            PendingSettlement,
+            PendingSettlements,
+            SettlePendingRequests,
+            PolicyPreview,
             // Prepared compute orders (FBAL-AREQ9): what `POST /api/v1/compute-orders`
             // takes and both compute-order routes return; the order's own types
             // are reached through `ApprovalDocument.order`.
@@ -971,6 +1007,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountFiveHourLimit,
             account_limits::AccountFiveHourEvidence,
             account_limits::AccountPlan,
+            account_limits::AccountLatestBinding,
+            account_limits::AccountBindingUpload,
             account_limits::AccountCredentialFactsUpload,
             account_limits::AccountLimitsRoster,
             account_limits::AccountLimitsRosterAccount,

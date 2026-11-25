@@ -782,11 +782,20 @@ async fn session_environment_is_exactly_the_callers() {
             || stdout.contains("container='agent-harbor-sandbox'"),
         "the sandbox marker must be set"
     );
+    // The agent-sandbox marker of SDS3 (`AH_AGENT_SANDBOX=1`): the setup
+    // helper sets it for every workload, so a process inside never tries to
+    // load the daemon key.
+    check!(
+        log,
+        stdout.contains("AH_AGENT_SANDBOX=\"1\"") || stdout.contains("AH_AGENT_SANDBOX='1'"),
+        "the agent-sandbox marker must be set"
+    );
     // Shells add PWD/SHLVL/OLDPWD/_ themselves; nothing else may leak in.
     let allowed = [
         "PATH",
         "AH_SESSION_PROBE",
         "container",
+        "AH_AGENT_SANDBOX",
         "PWD",
         "SHLVL",
         "OLDPWD",

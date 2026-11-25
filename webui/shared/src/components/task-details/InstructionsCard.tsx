@@ -8,8 +8,10 @@
  *
  * Features (all optional, controlled by props):
  * - Text area for user input with auto-save indicator
- * - TomSelect-based repository and branch selectors
- * - ModelMultiSelect with instance counters
+ * - Autocomplete (`autocomplete`: the shared `AutocompleteVM`, whose mode
+ *   decides the triggers; the one `AutocompleteMenu` and ghost text)
+ * - Enter sends; Ctrl+Enter / ⌘+Enter sends and stays (`onSubmitAndStay`)
+ * - ModelsDropdown (the one agent picker) with instance counters
  * - Arena mode toggle
  * - Validation error badges
  * - Spec suggestions panel
@@ -22,6 +24,8 @@
 
 import { children, createSignal, createUniqueId, Show, For, type JSX } from 'solid-js';
 
+import type { AutocompleteVM } from '../../viewmodel/autocomplete-vm.js';
+import { COMPOSER_PROSE, ComposerField } from './ComposerField.js';
 import { ModelsDropdown, type ModelEntry } from '../common/ModelsDropdown.js';
 import { barIconButtonClass } from './bar-icon-button.js';
 import { SaveStatus, type SaveStatusType } from '../task-feed/draft/SaveStatus.js';
@@ -38,8 +42,20 @@ import { LaunchOptionsModal } from '../task-feed/draft/LaunchOptionsModal.js';
 export type SubmissionState = 'idle' | 'submitting' | 'unconfirmed' | 'confirmed';
 
 export interface InstructionsCardProps {
-  /** Callback when instructions are submitted */
+  /** Enter (or Go): send the instructions. */
   onSubmit: (text: string) => void;
+  /**
+   * Ctrl+Enter (⌘+Enter on macOS): send and stay, the composer cleared for
+   * the next one (WHOME-AREQ10, the new-conversation page's rapid fire).
+   * Absent: Ctrl+Enter sends as Enter does.
+   */
+  onSubmitAndStay?: (text: string) => void;
+  /**
+   * The composer's autocomplete (WAC-AREQ1): the page's `AutocompleteVM`,
+   * whose mode (a new task or a running session) decides what it offers.
+   * Absent: no completion.
+   */
+  autocomplete?: AutocompleteVM;
   /** Callback when stop button is clicked */
   onStop?: () => void;
   /** Whether an agent is currently processing */
@@ -204,7 +220,6 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   const collapsedControls = children(() => props.collapsedControls);
   const [text, setText] = createSignal(props.initialText ?? '');
   const [showOptions, setShowOptions] = createSignal(false);
-
   const isDisabled = () =>
     props.disabled ||
     props.submissionState === 'submitting' ||
@@ -212,25 +227,13 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
   const canSubmit = () => text().trim().length > 0 && !isDisabled();
 
-  const handleSubmit = () => {
+  const handleSubmit = (stay = false) => {
     if (!canSubmit()) return;
-    props.onSubmit(text().trim());
-    if (props.submissionState !== 'submitting') {
-      setText('');
-    }
-  };
-
-  const handleKeyDown = (e: KeyboardEvent) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault();
-      handleSubmit();
-    }
-    props.onPromptKeyDown?.(e);
-  };
-
-  const handleInput = (value: string) => {
-    setText(value);
-    props.onPromptInput?.(value);
+    const value = text().trim();
+    if (stay && props.onSubmitAndStay) props.onSubmitAndStay(value);
+    else props.onSubmit(value);
+    // Sending and staying clears at once, for the next one (WHOME-AREQ10).
+    if (props.submissionState !== 'submitting' || stay) setText('');
   };
 
   const isSending = () =>
@@ -253,14 +256,16 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     if (props.isProcessing) return 'Stop the agent';
     if (isSending()) return 'Sending…';
     if (!canSubmit()) return props.disabled ? 'The input is disabled' : 'Type an instruction first';
-    return 'Send (Ctrl+Enter)';
+    return props.onSubmitAndStay
+      ? 'Send and open (Enter) · Send and stay here (Ctrl+Enter / ⌘+Enter)'
+      : 'Send (Enter)';
   };
 
   return (
     <div
       class={`
         @container relative
-        ${props.flush ? 'bg-transparent' : 'bg-surface-overlay border rounded-lg'}
+        ${props.flush ? 'bg-transparent' : 'bg-surface-input border rounded-lg'}
         text-xs leading-relaxed
         transition-all duration-200
         ${
@@ -270,9 +275,13 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               : 'border-status-waiting/50 ring-1 ring-status-waiting/20'
             : props.flush
               ? ''
-              : // The card frame: the >= 3:1 boundary of the session cards, in
-                // both themes (border-bdr vanished on the dark surface).
-                'border-bdr-interactive'
+              : // The card is the input (one frame, Design-System.md "Borders"):
+                // the >= 3:1 control edge, brand while typing, the error edge
+                // with a validation error; the field and the picker inside it
+                // draw no edge of their own.
+                hasValidationErrors()
+                ? 'border-status-error'
+                : 'border-bdr-interactive focus-within:border-brand focus-within:ring-1 focus-within:ring-brand'
         }
       `}
       data-testid="instructions-card"
@@ -304,29 +313,40 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             its content up to 40 % of the viewport, then scrolls (CARD-3). */}
         <div class="relative px-3 pt-2 pb-2">
           <div
-            class={`rounded-md border bg-surface-input px-2.5 py-1.5 transition-colors focus-within:border-brand focus-within:ring-1 focus-within:ring-brand ${
-              hasValidationErrors() ? 'border-status-error' : 'border-bdr-interactive'
+            class={`rounded-md px-2.5 py-1.5 transition-colors ${
+              props.flush
+                ? `border bg-surface-input focus-within:border-brand focus-within:ring-1 focus-within:ring-brand ${
+                    hasValidationErrors() ? 'border-status-error' : 'border-bdr-interactive'
+                  }`
+                : ''
             } ${isDisabled() ? 'cursor-not-allowed opacity-60' : ''}`}
             data-testid="instructions-field"
           >
-            <textarea
+            <ComposerField
               ref={props.registerPromptTextarea}
               value={text()}
-              onInput={e => handleInput(e.currentTarget.value)}
-              onFocus={() => props.onPromptFocus?.()}
-              onKeyDown={handleKeyDown}
+              onValue={value => {
+                setText(value);
+                props.onPromptInput?.(value);
+              }}
+              onSend={stay => handleSubmit(stay)}
+              autocomplete={props.autocomplete}
+              onKeyDown={props.onPromptKeyDown}
+              onFocus={props.onPromptFocus}
               placeholder={props.placeholder ?? 'Enter your instructions...'}
               disabled={isDisabled()}
               rows={2}
               class={`
-            block w-full bg-transparent text-primary font-manrope text-(length:--content-prose-size) leading-(--content-prose-line)
+            block w-full bg-transparent text-primary ${COMPOSER_PROSE}
             placeholder:text-muted resize-none outline-none [field-sizing:content] min-h-[2lh] max-h-[40vh] overflow-y-auto
             ${isDisabled() ? 'cursor-not-allowed' : ''}
           `}
-              data-testid="instructions-input"
-              aria-label="Instructions input"
-              aria-invalid={hasValidationErrors() ? 'true' : undefined}
-              aria-describedby={
+              ghostClass={COMPOSER_PROSE}
+              testId="instructions-input"
+              sendAndStay={Boolean(props.onSubmitAndStay)}
+              ariaLabel="Instructions input"
+              ariaInvalid={hasValidationErrors()}
+              ariaDescribedBy={
                 [
                   hasValidationErrors() ? validationId : '',
                   props.disabled && props.disabledReason ? disabledId : '',
@@ -561,7 +581,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                   if (props.isProcessing) {
                     props.onStop?.();
                   } else {
-                    handleSubmit();
+                    handleSubmit(false);
                   }
                 }}
                 disabled={!props.isProcessing && !canSubmit()}

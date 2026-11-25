@@ -19,7 +19,7 @@ import {
   type OpenIdeTaskLinkInput,
   type OpenIdePreference,
   type PlatformConnectionMode,
-} from '../../viewmodel/open-ide-vm';
+} from '@agent-harbor/webui-shared/viewmodel/open-ide-vm';
 
 export interface OpenInIdePreferencesClient {
   getUserPreferences(): Promise<UserPreferences>;

@@ -12,8 +12,12 @@
 
 import type { MilestoneProgressResponse, Session } from '@agent-harbor/rest-client';
 
-import type { Milestone } from '../../viewmodel/milestone-vm';
-import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm';
+import {
+  sumPlanProgress,
+  type Milestone,
+  type PlanProgress,
+} from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
+import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import {
   isFinished,
   type CampaignNode,
@@ -55,20 +59,43 @@ export function initiativeSessions(initiative: InitiativeNode): SessionNode[] {
   ];
 }
 
+/** The progress a session reports (`null`: none, or a plan of no milestones). */
+export function sessionProgress(node: Pick<SessionNode, 'progress'>): PlanProgress | null {
+  const p = node.progress;
+  if (!p || p.total <= 0) return null;
+  return {
+    milestones: { done: p.completed, total: p.total },
+    ...(p.deliverables && p.deliverables.total > 0 ? { deliverables: p.deliverables } : {}),
+  };
+}
+
+/** A campaign's progress from its record in the tree. */
+export function campaignProgress(campaign: CampaignNode): PlanProgress {
+  return {
+    milestones: { done: campaign.completed, total: campaign.total },
+    ...(campaign.deliverables && campaign.deliverables.total > 0
+      ? { deliverables: campaign.deliverables }
+      : {}),
+  };
+}
+
+/**
+ * A branch's progress over its campaigns (`sumPlanProgress`: deliverables
+ * when every campaign's record has them, else milestones); `null` without one.
+ */
+export function initiativeProgress(initiative: InitiativeNode): PlanProgress | null {
+  return sumPlanProgress(initiative.campaigns.map(campaignProgress));
+}
+
 /**
  * The progress of a plan-less branch's sessions, summed over those that report
  * one (`null`: none does, and the row draws no pie).
  */
-export function sessionsProgress(
-  nodes: readonly SessionNode[],
-): { completed: number; total: number } | null {
-  const reporting = flattenSessions(nodes)
-    .map(entry => entry.node.progress)
-    .filter((p): p is { completed: number; total: number } => !!p && p.total > 0);
-  if (reporting.length === 0) return null;
-  return reporting.reduce(
-    (sum, p) => ({ completed: sum.completed + p.completed, total: sum.total + p.total }),
-    { completed: 0, total: 0 },
+export function sessionsProgress(nodes: readonly SessionNode[]): PlanProgress | null {
+  return sumPlanProgress(
+    flattenSessions(nodes)
+      .map(entry => sessionProgress(entry.node))
+      .filter((p): p is PlanProgress => p !== null),
   );
 }
 
@@ -89,6 +116,11 @@ export interface ProgressPlan {
   milestones: Milestone[];
   /** The id of the milestone under way, among `milestones`. */
   currentMilestone?: string;
+  /**
+   * The overall progress, for a plan known by its counts (whose `milestones`
+   * list no deliverables, or list campaigns); absent: from `milestones`.
+   */
+  progress?: PlanProgress;
 }
 
 /**
@@ -99,6 +131,7 @@ export interface ProgressPlan {
 export function planFromCounts(input: {
   completed: number;
   total: number;
+  deliverables?: { done: number; total: number } | undefined;
   running: boolean;
   current?: string | undefined;
 }): ProgressPlan {
@@ -118,7 +151,16 @@ export function planFromCounts(input: {
     };
   });
   const current = milestones[input.completed];
-  return { milestones, ...(current && input.running ? { currentMilestone: current.id } : {}) };
+  return {
+    milestones,
+    ...(current && input.running ? { currentMilestone: current.id } : {}),
+    progress: {
+      milestones: { done: input.completed, total: input.total },
+      ...(input.deliverables && input.deliverables.total > 0
+        ? { deliverables: input.deliverables }
+        : {}),
+    },
+  };
 }
 
 /** A campaign's plan from its record in the tree. */
@@ -126,12 +168,17 @@ export function campaignPlan(campaign: CampaignNode): ProgressPlan {
   return planFromCounts({
     completed: campaign.completed,
     total: campaign.total,
+    deliverables: campaign.deliverables,
     running: campaign.state === 'running',
     current: campaign.currentMilestone,
   });
 }
 
-/** An initiative's plan: one milestone per campaign, its deliverables the campaign's milestones. */
+/**
+ * An initiative's plan: one milestone per campaign, with the campaign's counts
+ * (its milestones and deliverables, which its record counts but does not list)
+ * and the milestone under way.
+ */
 export function initiativePlan(initiative: InitiativeNode): ProgressPlan {
   const milestones = initiative.campaigns.map(
     (campaign): Milestone => ({
@@ -143,17 +190,20 @@ export function initiativePlan(initiative: InitiativeNode): ProgressPlan {
           : campaign.state === 'running'
             ? 'in_progress'
             : 'planned',
-      deliverables: Array.from({ length: campaign.total }, (_, index) => ({
-        text:
-          index === campaign.completed && campaign.currentMilestone
-            ? campaign.currentMilestone
-            : `Milestone ${index + 1} of ${campaign.total}`,
-        done: index < campaign.completed,
-      })),
+      deliverables: [],
+      progress: campaignProgress(campaign),
+      ...(campaign.currentMilestone && campaign.completed < campaign.total
+        ? { current: campaign.currentMilestone }
+        : {}),
     }),
   );
   const current = initiative.campaigns.find(campaign => campaign.state === 'running');
-  return { milestones, ...(current ? { currentMilestone: current.id } : {}) };
+  const progress = initiativeProgress(initiative);
+  return {
+    milestones,
+    ...(current ? { currentMilestone: current.id } : {}),
+    ...(progress ? { progress } : {}),
+  };
 }
 
 const MILESTONE_STATUSES: readonly Milestone['status'][] = [

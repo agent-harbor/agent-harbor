@@ -50,7 +50,7 @@ test.describe('Tenant Views Usage Statistics', () => {
     await navigateToUsage(page);
 
     // Verify usage page header is visible
-    await expect(page.locator('h1:has-text("Usage Statistics")')).toBeVisible();
+    await expect(page.locator('h2:has-text("Usage Statistics")')).toBeVisible();
     await expect(
       page.locator('text=Monitor your resource usage and quota consumption'),
     ).toBeVisible();
@@ -90,7 +90,7 @@ test.describe('Tenant Views Usage Statistics', () => {
     await page.waitForURL('/portal/usage');
 
     // Verify we're on the usage page
-    await expect(page.locator('h1:has-text("Usage Statistics")')).toBeVisible();
+    await expect(page.locator('h2:has-text("Usage Statistics")')).toBeVisible();
   });
 
   test('should display quick action link to usage from dashboard', async ({ page }) => {
@@ -207,11 +207,13 @@ test.describe('Tenant Views Usage Statistics', () => {
     // Test mobile layout
     await page.setViewportSize({ width: 375, height: 667 });
 
-    // Sidebar should be hidden
-    await expect(page.locator('aside')).toBeHidden();
+    // The section tabs stay (they scroll sideways when narrow)
+    await expect(
+      page.locator('[data-testid="section-tabs"] a[href="/portal/usage"]'),
+    ).toHaveAttribute('aria-current', 'page');
 
     // Content should still be visible
-    await expect(page.locator('h1:has-text("Usage Statistics")')).toBeVisible();
+    await expect(page.locator('h2:has-text("Usage Statistics")')).toBeVisible();
   });
 
   test('should navigate between portal pages correctly', async ({ page }) => {
@@ -225,7 +227,7 @@ test.describe('Tenant Views Usage Statistics', () => {
     // Navigate back to usage
     await page.click('a[href="/portal/usage"]');
     await page.waitForURL('/portal/usage');
-    await expect(page.locator('h1:has-text("Usage Statistics")')).toBeVisible();
+    await expect(page.locator('h2:has-text("Usage Statistics")')).toBeVisible();
 
     // Navigate to dashboard
     await page.click('a[href="/portal"]');

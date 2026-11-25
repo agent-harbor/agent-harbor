@@ -11,7 +11,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { orgInlineText, orgToMarkdown, plainProse, prepareProse } from '../org-to-markdown';
-import { AGENT_HARBOR_INDEX } from '../../stories/fixtures/workspace-index';
+import { AGENT_HARBOR_INDEX } from '../../stand-ins/workspace-index';
 
 const ISSUE = `#+TITLE: A reviewer exits =nonzero= and the run waits
 

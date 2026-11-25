@@ -23,7 +23,7 @@ import {
   stateAt,
   stripSegments,
   type ActivityEvent,
-} from '../activity-strip-vm';
+} from '@agent-harbor/webui-shared/viewmodel/activity-strip-vm';
 
 const MIN = 60_000;
 const T0 = Date.parse('2026-11-05T10:00:00Z');
