@@ -215,38 +215,24 @@
 
 ** RA-M2: A short-lived =ah= costs only what it does
    :PROPERTIES:
-   :status: in-progress
+   :status: planned
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [X] =agent status-line=, =agent fs snapshot --activity= / =--subagent= and =agent turn-boundary= are dispatched before the tokio runtime, the config load and the lease sweep. They need only stdin, the environment and the recorder socket (=status_line.rs:47-75=). They keep their "always exit 0, never block" guarantee and their Windows quoting.
-      Landed in 418a618649 (d9d8d0d5): =crates/ah-cli/src/hook_fast_path.rs=, called from =main= after the
-      process-start duties; a strict argv match, anything else takes the ordinary path; =AH_HOOK_FAST_PATH=0= turns it off.
-    - [X] =reap_orphaned_processes= runs in the daemon (on start and on its own interval), not at the start of every =ah= process. Without a daemon it runs at most once per interval, recorded in a stamp file.
-      Landed in 418a618649: the daemon sweeps on start and every 30 s and stamps =<run>/leases/.last-sweep=;
-      a short-lived =ah= sweeps only when the stamp is older than 60 s, under a non-blocking lock; a sweep cut
-      short by its budget leaves the directory due. The sweep at session initialization is unchanged.
+    - [ ] =agent status-line=, =agent fs snapshot --activity= / =--subagent= and =agent turn-boundary= are dispatched before the tokio runtime, the config load and the lease sweep. They need only stdin, the environment and the recorder socket (=status_line.rs:47-75=). They keep their "always exit 0, never block" guarantee and their Windows quoting.
+    - [ ] =reap_orphaned_processes= runs in the daemon (on start and on its own interval), not at the start of every =ah= process. Without a daemon it runs at most once per interval, recorded in a stamp file.
     - [ ] Commands that do not need many workers run on a small runtime.
-      Met for the fast-path commands only (a current-thread runtime). The general case needs a per-command
-      choice; asked ah-redundancy-audit whether it moves to RA-M8.
 
 *** Verification
     - test_name: status_line_reads_no_config_and_no_lease
       description: With 200 lease files present and an unreadable config file, `ah agent status-line` answers from the recorder socket, and strace-free counters (a test hook) show no lease read and no config load.
-      status: passed
-      note: =crates/ah-cli/tests/hook_fast_path_cli.rs=, the real binary against a real recorder socket. Instead of
-        in-process counters it observes the =configuration_layer_invalid= warning (an invalid file is not fatal) and the
-        sweep stamp, and shows both fire on the ordinary path in the same world.
+      status: pending
     - test_name: lease_sweep_runs_once_per_interval
       description: 50 `ah` invocations within one interval with no daemon run the sweep once.
-      status: passed
-      note: =hook_fast_path_cli= (the binary: 1 + 49 concurrent + 1 after the interval) and
-        =ah-background-proc= =lease::tests::lease_sweep_runs_once_per_interval= (50 concurrent callers).
+      status: pending
     - bench: wall time and CPU of 100 `ah agent status-line` runs, before and after.
-      result: nixos-ci-bare-003, 30 leases, no recorder socket. 0.6.17 release 66.4 ms wall median / 69.4 ms CPU;
-        this change, debug build, fast path off 180.0 / 171.3 ms, on 67.8 / 63.4 ms.
 
 ** RA-M3: Wrappers read the hub's account limits and usage through the daemon
    :PROPERTIES:
