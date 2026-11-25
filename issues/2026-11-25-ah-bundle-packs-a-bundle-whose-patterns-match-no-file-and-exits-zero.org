@@ -4,12 +4,12 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-11-25
-  :observed_in: installed =ah 0.6.17-dev (channel release)=; source read at agent-harbor =2c63eda794= (branch campaign/spec-review-fleet, based on origin/agents =2a8d96325c=)
+  :observed_in: installed =ah 0.6.17-dev (channel release)=; source read at agent-harbor =origin/agents 1a8cdf0b50= (=crates/ah-cli/src/bundle.rs=)
   :area: =ah bundle=: =crates/ah-cli/src/bundle.rs= (=BundleArgs::run=, =unmatched_patterns=); [[file:../specs/Spec-Writing.md][Spec-Writing.md]] § "Round artifacts and the decision record"
-  :related: [[file:2026-11-25-ah-bundle-resolves-its-patterns-against-the-current-directory-and-ignores-repo.org][ah bundle resolves its patterns against the current directory and ignores --repo]]; [[file:../milestones/2026-11-25-Spec-Review-Campaign.milestones.org][Spec-Review Campaign]] M2
+  :related: [[file:2026-11-25-ah-bundle-resolves-its-patterns-against-the-current-directory-and-ignores-repo.org][ah bundle resolves its patterns against the current directory and ignores --repo]]
   :END:
 
-  Found while packing the first pilot cluster of the spec-review campaign.
+  Found while packing a documentation repository into a review bundle.
   Measured, not inferred.
 
 * Observed
@@ -42,7 +42,7 @@
   [bundles.bogus]
   include = ["does-not-exist-*.md"]
   primer = ["also-missing.md"]
-  $ cd ~/m/dev/reprobuild-specs && ah --config bogus.toml bundle bogus --out bogus.md
+  $ cd <repo> && ah --config bogus.toml bundle bogus --out bogus.md
   Bundle written to .../bogus.md
   $ echo $?
   0
@@ -62,5 +62,4 @@
 
   - [[file:2026-11-25-ah-bundle-resolves-its-patterns-against-the-current-directory-and-ignores-repo.org][ah bundle resolves its patterns against the current directory and ignores --repo]]
   - [[file:../specs/Spec-Writing.md][Spec-Writing.md]], the sentence quoted under Expected
-  - [[file:../milestones/2026-11-25-Spec-Review-Campaign.milestones.org][Spec-Review Campaign]] M2, where it was found
 

@@ -4,12 +4,12 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-11-25
-  :observed_in: installed =ah 0.6.17-dev (channel release)=; source read at agent-harbor =2c63eda794= (branch campaign/spec-review-fleet, based on origin/agents =2a8d96325c=)
+  :observed_in: installed =ah 0.6.17-dev (channel release)=; source read at agent-harbor =origin/agents 1a8cdf0b50= (=crates/ah-cli/src/bundle.rs=)
   :area: =ah bundle=: =crates/ah-cli/src/bundle.rs= (=BundleArgs::run=); [[file:../specs/Configuration.md][Configuration.md]] § "Repository discovery"
-  :related: [[file:2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org][ah bundle packs a bundle whose patterns match no file and exits zero]]; [[file:../milestones/2026-11-25-Spec-Review-Campaign.milestones.org][Spec-Review Campaign]] M2
+  :related: [[file:2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org][ah bundle packs a bundle whose patterns match no file and exits zero]]
   :END:
 
-  Found while packing the first pilot cluster of the spec-review campaign.
+  Found while packing a documentation repository into a review bundle.
   Measured, not inferred: the command was run and its output is below.
 
 * Observed
@@ -47,20 +47,20 @@
 
   #+begin_example
   $ cat probe.toml
-  [bundles.rb-store-and-local-caching]
-  primer = ["Reprobuild-Overview.md", "Glossary.md", "Core-Invariants.md", "Status-Taxonomy-And-Roadmap.md", "Design-Review-Guide.md"]
-  include = ["Action-Cache-Per-Edge-Store.md", "Caching-Architecture.md", "Distribution-And-Packaging.md", "Immutable-Install-Mirror-Prefixes.md", "Local-Content-Addressed-Store.md", "Store-And-Installation-Layout.md", "Store-Daemon-And-Multi-User-Coordination.md"]
+  [bundles.<bundle>]
+  primer = ["<overview>.md", "<glossary>.md"]   # 5 files in the measured run
+  include = ["<doc-1>.md", "<doc-2>.md"]        # 7 files in the measured run
 
-  $ cd ~ && ah --repo ~/m/dev/reprobuild-specs --config probe.toml bundle rb-store-and-local-caching --out-dir out
-  Bundle written to .../out/rb-store-and-local-caching.md      # exit 0
-  $ wc -c out/rb-store-and-local-caching.md
+  $ cd ~ && ah --repo <repo> --config probe.toml bundle <bundle> --out-dir out
+  Bundle written to .../out/<bundle>.md      # exit 0
+  $ wc -c out/<bundle>.md
   87
-  $ cat out/rb-store-and-local-caching.md
-  <!-- rb-store-and-local-caching — primer -->
+  $ cat out/<bundle>.md
+  <!-- <bundle> — primer -->
 
-  <!-- rb-store-and-local-caching -->
+  <!-- <bundle> -->
 
-  $ cd ~/m/dev/reprobuild-specs && ah --config probe.toml bundle rb-store-and-local-caching --out from-cwd.md
+  $ cd <repo> && ah --config probe.toml bundle <bundle> --out from-cwd.md
   Bundle written to .../from-cwd.md
   $ wc -c from-cwd.md
   251744                                                       # 12 files, all present
@@ -76,5 +76,4 @@
 * Related
 
   - [[file:2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org][ah bundle packs a bundle whose patterns match no file and exits zero]]: the second half of the same failure, which turns this into a silent empty bundle
-  - [[file:../milestones/2026-11-25-Spec-Review-Campaign.milestones.org][Spec-Review Campaign]] M2, where it was found
 
