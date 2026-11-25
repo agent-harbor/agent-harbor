@@ -1901,6 +1901,7 @@ pub async fn submit_task_to_daemon_with(
         expected_version: None,
         version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: Duration::from_secs(10),
+        launchd_registration: None,
     };
 
     let stream = ah_server::ensure_daemon_running(opts)

@@ -664,7 +664,7 @@ impl DaemonConnection {
     pub(super) async fn connect() -> std::result::Result<Self, ConnectError> {
         let options = crate::rest_cli::observer_local_daemon_ensure_options()
             .map_err(ConnectError::Unreachable)?;
-        let stream = ah_server::ensure_daemon_running(options)
+        let stream = crate::daemon::launchd_start::ensure_daemon_running(options)
             .await
             .context("finding or starting the local daemon")
             .map_err(ConnectError::Unreachable)?;

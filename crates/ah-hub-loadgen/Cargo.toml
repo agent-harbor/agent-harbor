@@ -1,0 +1,28 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-hub-loadgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Load harness for the hub's hot paths (REST-Service/API.md HPA-AREQ3)"
+publish = false
+
+[[bin]]
+name = "ah-hub-loadgen"
+path = "src/main.rs"
+
+[dependencies]
+ah-recorder = { path = "../ah-recorder" }
+ah-rest-api-contract = { path = "../ah-rest-api-contract" }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

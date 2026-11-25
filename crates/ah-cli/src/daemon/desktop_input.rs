@@ -10,9 +10,8 @@
 //!
 //! * On macOS, [`NativeMacBackend`] calls the existing accessibility and
 //!   `CGEvent` code of `use_cmd::desktop::provider`, now inside the daemon
-//!   that holds the Accessibility grant. This is the one process the grant is
-//!   given to (the spec's identity rules, launchd start and hand-over are GA7
-//!   gaps; see the milestone report).
+//!   that holds the Accessibility grant: the daemon launchd started
+//!   (DMI-AREQ1 decision D6; a daemon it did not start hands over first).
 //! * Elsewhere there is no backend, and the daemon answers desktop requests
 //!   `backend-unavailable`. Linux and Windows keep their own desktop paths.
 //!
@@ -29,17 +28,59 @@ use ah_server::desktop_input::DesktopServiceOptions;
 
 /// The desktop input service this daemon serves its control socket with, or
 /// `None` when this daemon has no desktop backend.
-pub(crate) fn service_for_this_daemon() -> Option<Arc<DesktopService>> {
+///
+/// On macOS the service carries the launchd check of DMI-AREQ1 decision D6
+/// (`ah_server::launchd_start::LaunchdIdentity`): a daemon launchd did not
+/// start hands over to one it did before it serves a desktop request. Under
+/// the test harness there is no launchd route, so no check.
+pub(crate) fn service_for_this_daemon(pid_file: &std::path::Path) -> Option<Arc<DesktopService>> {
     #[cfg(target_os = "macos")]
     {
-        Some(Arc::new(DesktopService::new(
-            Arc::new(native::NativeMacBackend::default()),
-            DesktopServiceOptions::production(),
-        )))
+        let launch: Option<Arc<dyn ah_server::desktop_input::LaunchIdentity>> =
+            match super::launchd_start::launchd_route_for_this_process() {
+                Ok(Some(route)) => Some(Arc::new(ah_server::launchd_start::LaunchdIdentity::new(
+                    route,
+                    pid_file.to_path_buf(),
+                ))),
+                Ok(None) => None,
+                Err(error) => {
+                    // Without a route the hand-over cannot be asked for; a
+                    // request is then refused as a failed hand-over, never
+                    // served by a daemon of the wrong identity.
+                    tracing::warn!(error = %format!("{error:#}"), "no launchd route for the desktop hand-over");
+                    Some(Arc::new(NoLaunchdRoute(format!("{error:#}"))))
+                }
+            };
+        Some(Arc::new(
+            DesktopService::new(
+                Arc::new(native::NativeMacBackend::default()),
+                DesktopServiceOptions::production(),
+            )
+            .with_launch_identity(launch),
+        ))
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = pid_file;
         None
+    }
+}
+
+/// The launch check of a daemon whose launchd route could not be resolved.
+#[cfg(target_os = "macos")]
+struct NoLaunchdRoute(String);
+
+#[cfg(target_os = "macos")]
+impl ah_server::desktop_input::LaunchIdentity for NoLaunchdRoute {
+    fn ready(&self) -> Result<(), ah_server::desktop_input::DesktopRefusal> {
+        Err(ah_server::desktop_input::DesktopRefusal {
+            code: ah_core::desktop_input::CODE_HANDOVER_FAILED,
+            grant: None,
+            message: format!(
+                "the Agent Harbor daemon cannot ask launchd for a successor ({}); nothing was performed",
+                self.0
+            ),
+        })
     }
 }
 
@@ -119,8 +160,8 @@ mod native {
                 accessibility,
                 screen_recording,
                 holder: "Agent Harbor".to_string(),
-                eligible: true,
                 automating: false,
+                app_bundle_required: None,
             }
         }
 

@@ -131,6 +131,96 @@ terraform init && terraform apply \
 
 OpenTofu works the same with `tofu` in place of `terraform`.
 
+### Google Cloud with Infrastructure Manager
+
+> **Status: not run.** Nothing below was run against a Google Cloud project (no
+> credentials were available). Every `gcloud` command and flag was checked
+> against the local help pages of gcloud 565.0.0 (2026-11-24), not
+> against a deployment. Items that could not be checked are marked
+> _not verified_.
+
+Infrastructure Manager runs the same Terraform module
+([`terraform/gcp`](../../packaging/cloud-launchers/terraform/gcp/)) as a managed
+deployment, so nothing is installed beside `gcloud`. The module creates a static
+address, a retained data disk, two firewall rules and the VM, and reads the
+image from the `agent-harbor-images` project; the service account the
+deployment runs as needs the rights to create those resources in your project
+(the roles are _not verified_ and are not named here).
+
+1. Enable the API. The service name `config.googleapis.com` is the host of the
+   `config/v1` API that `gcloud infra-manager` calls (read from gcloud's own
+   client); that enabling it is sufficient is _not verified_.
+
+   ```bash
+   gcloud services enable config.googleapis.com --project=YOUR_PROJECT_ID
+   ```
+
+2. Write the inputs. `--input-values` accepts scalar values only, and
+   `ssh_source_ranges` is a list, so use a `.tfvars` file:
+
+   ```bash
+   cat > hub.tfvars <<EOF
+   project           = "YOUR_PROJECT_ID"
+   ssh_source_ranges = ["203.0.113.7/32"]
+   ssh_public_key    = "$(cat ~/.ssh/id_ed25519.pub)"
+   EOF
+   ```
+
+3. Create the deployment. The deployment is named by its full resource name,
+   `projects/PROJECT/locations/LOCATION/deployments/NAME`; the example uses
+   `us-central1` and `agent-harbor-hub`. `SERVICE_ACCOUNT` is
+   `projects/YOUR_PROJECT_ID/serviceAccounts/NAME@YOUR_PROJECT_ID.iam.gserviceaccount.com`.
+   Pick one source.
+
+   From this repository on GitHub (`stable` branch):
+
+   ```bash
+   gcloud infra-manager deployments apply \
+     projects/YOUR_PROJECT_ID/locations/us-central1/deployments/agent-harbor-hub \
+     --git-source-repo=https://github.com/agent-harbor/agent-harbor.git \
+     --git-source-directory=packaging/cloud-launchers/terraform/gcp \
+     --git-source-ref=stable \
+     --inputs-file=hub.tfvars \
+     --service-account=SERVICE_ACCOUNT
+   ```
+
+   Or from a checkout (the module is self-contained, which `--local-source`
+   requires; that this exact layout is accepted is _not verified_):
+
+   ```bash
+   gcloud infra-manager deployments apply \
+     projects/YOUR_PROJECT_ID/locations/us-central1/deployments/agent-harbor-hub \
+     --local-source=packaging/cloud-launchers/terraform/gcp \
+     --inputs-file=hub.tfvars \
+     --service-account=SERVICE_ACCOUNT
+   ```
+
+   `--gcs-source=gs://BUCKET/OBJECT` takes a Cloud Storage object instead. For
+   scalar-only inputs, `--input-values=project=YOUR_PROJECT_ID,ssh_public_key=...`
+   replaces `--inputs-file`. Add `--async` to return before the deployment
+   finishes.
+
+4. Read the outputs (`external_ip`, `hub_url`, `data_disk`; where they appear in
+   the description is _not verified_), then log in as in the walkthrough:
+
+   ```bash
+   gcloud infra-manager deployments describe \
+     projects/YOUR_PROJECT_ID/locations/us-central1/deployments/agent-harbor-hub
+   ```
+
+5. Delete. The data disk has `prevent_destroy`, so a deletion that destroys the
+   resources is expected to be refused (_not verified_). To remove only the
+   deployment and keep every resource, abandon them:
+
+   ```bash
+   gcloud infra-manager deployments delete \
+     projects/YOUR_PROJECT_ID/locations/us-central1/deployments/agent-harbor-hub \
+     --delete-policy=abandon
+   ```
+
+Not verified: the Marketplace or Console link that would launch this from a
+browser; none is offered here.
+
 ## Choosing the database
 
 The hub runs on SQLite by default. Each launcher has one parameter that selects

@@ -2515,7 +2515,9 @@ mod benches {
         assert!(core.has_upper_entry(&pid, std::path::Path::new("/file.txt"))?);
 
         // Check if the upper file exists in the backstore
-        let expected_upper_path = ramdisk_backstore.root_path().join("file.txt");
+        let expected_upper_path =
+            agentharborfs_core::storage::path_mirrored_upper(&ramdisk_backstore.root_path())
+                .join("file.txt");
         tracing::debug!(path = %expected_upper_path.display(), "Expected upper file path");
         tracing::debug!(exists = expected_upper_path.exists(), "Upper file exists");
 

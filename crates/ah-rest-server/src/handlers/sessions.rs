@@ -2083,27 +2083,10 @@ impl LegacySessionEventSummary {
         }
         // The wait and the state: the inbox's fold decides both (its module
         // docs state the park and release rules).
+        // What opened the wait (`awaiting_input_source`) is the fold's too,
+        // set by `observe`'s projection.
         self.wait.apply(event);
         match event {
-            // What opened the wait: the park's request, the question's or the
-            // login's. A refinement of an ended turn into a question names
-            // the question's.
-            SessionEvent::SessionAwaitingInput(wait) => {
-                self.activity.awaiting_input_source =
-                    Some(String::from_utf8_lossy(&wait.request).into_owned());
-            }
-            SessionEvent::AgentQuestion(question) => {
-                self.activity.awaiting_input_source =
-                    Some(String::from_utf8_lossy(&question.request).into_owned());
-            }
-            SessionEvent::LoginRequired(login) => {
-                self.activity.awaiting_input_source =
-                    Some(String::from_utf8_lossy(&login.request).into_owned());
-            }
-            SessionEvent::ApprovalRequired(approval) => {
-                self.activity.awaiting_input_source =
-                    Some(String::from_utf8_lossy(&approval.request).into_owned());
-            }
             SessionEvent::SessionActivityObservation(observation)
                 if observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()
                     && crate::inbox::PublishedState::parse(&observation.payload).is_none() =>

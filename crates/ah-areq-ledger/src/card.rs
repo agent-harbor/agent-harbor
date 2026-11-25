@@ -113,7 +113,54 @@ pub struct CardMarks {
     pub origin: Option<String>,
     /// The conversation the `Origin:` line names.
     pub conversation: Option<String>,
+    /// The last `Rejected: <YYYY-MM-DD>: <reason>` line.
+    pub rejected: Option<DatedReason>,
+    /// The last `Withdrawn: <YYYY-MM-DD>: <reason>` line.
+    pub withdrawn: Option<DatedReason>,
 }
+
+/// A dated line a decision leaves on its card: `<YYYY-MM-DD>: <reason>`.
+/// A line in another form keeps its words as `reason` and has no date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatedReason {
+    pub date: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl DatedReason {
+    fn parse(text: &str) -> Self {
+        let text = text.trim();
+        let dated = text.split_once(':').filter(|(date, _)| is_iso_date(date.trim()));
+        match dated {
+            Some((date, reason)) => Self {
+                date: Some(date.trim().to_string()),
+                reason: Some(reason.trim().to_string()).filter(|r| !r.is_empty()),
+            },
+            None if is_iso_date(text) => Self {
+                date: Some(text.to_string()),
+                reason: None,
+            },
+            None => Self {
+                date: None,
+                reason: Some(text.to_string()).filter(|r| !r.is_empty()),
+            },
+        }
+    }
+}
+
+/// `YYYY-MM-DD`.
+fn is_iso_date(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+/// The line prefix of a rejection's reason.
+pub const REJECTED_LINE: &str = "Rejected:";
+/// The line prefix of a withdrawal's reason.
+pub const WITHDRAWN_LINE: &str = "Withdrawn:";
 
 /// Split an AREQ id into its namespace and number, if it is one:
 /// an uppercase-or-digit namespace, the literal `-AREQ`, then digits.
@@ -287,6 +334,15 @@ fn read_body(lines: &[&str], marks: &mut CardMarks) -> String {
         .filter_map(|l| l.trim().strip_prefix(OVERRIDDEN_LINE))
         .map(parse_override)
         .collect();
+    let last_dated = |prefix: &str| {
+        lines[text_from..]
+            .iter()
+            .rev()
+            .find_map(|l| l.trim().strip_prefix(prefix))
+            .map(DatedReason::parse)
+    };
+    marks.rejected = last_dated(REJECTED_LINE);
+    marks.withdrawn = last_dated(WITHDRAWN_LINE);
     trim_blank_lines(&lines[text_from..])
 }
 
@@ -514,6 +570,29 @@ mod tests {
         assert_eq!((second.by.as_ref(), second.at.as_ref()), (None, None));
         assert_eq!(second.message, "something free-form");
         assert!(card.body.contains("Overridden: zahary/founder"));
+    }
+
+    #[test]
+    fn rejected_and_withdrawn_lines_give_their_date_and_reason() {
+        let text = "### X-AREQ1: T [status:rejected]\n\nText.\n\nRejected: 2026-11-24: not now\n";
+        let card = &parse_cards(text)[0];
+        assert_eq!(
+            card.marks.rejected,
+            Some(DatedReason {
+                date: Some("2026-11-24".into()),
+                reason: Some("not now".into())
+            })
+        );
+        assert_eq!(card.marks.withdrawn, None);
+        // A date alone, and a line in another form.
+        let card = &parse_cards("### X-AREQ1: T\n\nWithdrawn: 2026-11-24\n")[0];
+        assert_eq!(card.marks.withdrawn.as_ref().unwrap().reason, None);
+        let card = &parse_cards("### X-AREQ1: T\n\nRejected: because: reasons\n")[0];
+        let rejected = card.marks.rejected.as_ref().unwrap();
+        assert_eq!(
+            (rejected.date.as_ref(), rejected.reason.as_deref()),
+            (None, Some("because: reasons"))
+        );
     }
 
     #[test]

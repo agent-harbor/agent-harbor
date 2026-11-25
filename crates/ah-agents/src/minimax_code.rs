@@ -917,7 +917,7 @@ impl MinimaxCodeAgent {
 /// (`ci_skip_tracker`) with the reason. Every run uses a throwaway HOME; no
 /// real credential file is read and no key is printed.
 #[cfg(all(test, feature = "minimax-code"))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ah_domain_types::{AgentOutputConfig, AgentUiStyle};
     use std::collections::HashMap;
@@ -964,7 +964,7 @@ mod tests {
         }
     }
 
-    fn base_config(home: &Path, work: &Path) -> AgentLaunchConfig {
+    pub(crate) fn base_config(home: &Path, work: &Path) -> AgentLaunchConfig {
         AgentLaunchConfig::new(home)
             .working_dir(work)
             .copy_credentials(false)
@@ -1607,15 +1607,15 @@ mod tests {
     /// and body). `count_tokens` is answered with a token count, a streamed
     /// request with one SSE text block, any other with the same block as one
     /// JSON message — "hello from mcode test" in each case.
-    struct AnthropicResponder {
-        url: String,
-        requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    pub(crate) struct AnthropicResponder {
+        pub(crate) url: String,
+        pub(crate) requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     }
 
-    const REPLY: &str = "hello from mcode test";
+    pub(crate) const REPLY: &str = "hello from mcode test";
 
     impl AnthropicResponder {
-        fn start() -> Self {
+        pub(crate) fn start() -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             let url = format!("http://{}", listener.local_addr().unwrap());
             let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1703,7 +1703,7 @@ mod tests {
 
     /// The real `mcode`: `AH_MCODE_BINARY` when set, otherwise the first
     /// `mcode` on `PATH`.
-    fn mcode_binary() -> Option<PathBuf> {
+    pub(crate) fn mcode_binary() -> Option<PathBuf> {
         match std::env::var_os(MCODE_BINARY_OVERRIDE_ENV) {
             Some(pinned) if !pinned.is_empty() => Some(pinned.into()),
             _ => which::which(MCODE_BINARY).ok(),
@@ -1712,10 +1712,12 @@ mod tests {
 
     /// Whether a run died of the native-teardown abort the 0.7.6 build
     /// shows in about a third of runs (better-sqlite3's `Statement`
-    /// destructor asserting in `node::RemoveEnvironmentCleanupHook`), before
-    /// it sent any model request. Recorded in
+    /// destructor asserting in `node::RemoveEnvironmentCleanupHook`) before
+    /// it completed: SIGABRT, the assertion on stderr, and no
+    /// `exec.completed` event on stdout. The abort can strike at startup
+    /// (empty stdout) or after `turn.started`. Recorded in
     /// `issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`.
-    fn is_upstream_teardown_abort(output: &std::process::Output) -> bool {
+    pub(crate) fn is_upstream_teardown_abort(output: &std::process::Output) -> bool {
         #[cfg(unix)]
         let aborted = {
             use std::os::unix::process::ExitStatusExt as _;
@@ -1724,7 +1726,7 @@ mod tests {
         #[cfg(not(unix))]
         let aborted = !output.status.success();
         aborted
-            && output.stdout.is_empty()
+            && !String::from_utf8_lossy(&output.stdout).contains("\"exec.completed\"")
             && String::from_utf8_lossy(&output.stderr).contains("RemoveEnvironmentCleanupHook")
     }
 
