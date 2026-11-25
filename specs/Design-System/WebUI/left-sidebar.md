@@ -110,9 +110,9 @@ Top workflows:
   42 px, the right sidebar's tab bar) less its 8 px top inset (LSB-45,
   LSB-52), the strip filling the width left of the button.
 - **LSB-1a** **The fleet pulse strip** is a row of three tiles, each its
-  own button that opens the fleet dialog on its factor's drill-down
-  (sessions on the operator, tok/s on inference, cpu on compute); a click
-  between the tiles opens the overview. Its tiles and their states are
+  own button that opens the fleet dialog with its own indicator in focus at
+  the top, larger and with axes (the operator, 2026-11-25); a click between
+  the tiles opens the dialog with none in focus. Its tiles and their states are
   [Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row):
   **sessions** (the working count and the operator response latency over
   the working and waiting lines; the waiting count is the inbox bell's, not
