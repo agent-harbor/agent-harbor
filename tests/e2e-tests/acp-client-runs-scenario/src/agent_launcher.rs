@@ -234,6 +234,10 @@ impl AgentLauncher {
                  not the ACP launcher"
             ),
             AgentType::AntiGravity => self.spawn_antigravity_agent(proxy_port, session_id).await,
+            AgentType::Zcode => anyhow::bail!(
+                "ZCode has no ACP (the `acp` command was removed upstream); it is only driven \
+                 through its native TUI in this harness"
+            ),
             AgentType::MockAgent => {
                 anyhow::bail!(
                     "MockAgent requires scenario path. Use spawn_mock_agent() instead of spawn_agent()"
@@ -721,6 +725,9 @@ impl AgentLauncher {
                 anyhow::bail!(
                     "AntiGravity resume mode is not yet implemented in test launcher (M10)"
                 )
+            }
+            AgentType::Zcode => {
+                anyhow::bail!("ZCode is native-TUI only in this harness; no ACP resume")
             }
             AgentType::MockAgent => {
                 anyhow::bail!("MockAgent does not support resume mode")

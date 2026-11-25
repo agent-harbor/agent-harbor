@@ -5,6 +5,12 @@
 //! macOS `connectx(2)`) and writes `<payload>`, so the connect-redirect tests
 //! can observe what the command-trace shim does to the call.
 //!
+//! With `--resolve`, `<socket-addr>` is `<host>:<port>` instead: the probe
+//! resolves the host through `getaddrinfo(3)` (Rust's `ToSocketAddrs`), as a
+//! client that dials a provider by name does, and connects to the resolved
+//! addresses in order until one connect succeeds. It names each resolved
+//! address on stderr (`connect_probe: resolved=<addr>`).
+//!
 //! Before anything else can fail, the probe reports how long the connect call
 //! itself took on stderr, as one line starting with [`CONNECT_REPORT_PREFIX`]:
 //!
@@ -18,7 +24,7 @@
 //! loaded host and says nothing about the connect.
 
 use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 /// Prefix of the stderr line that reports the connect's duration.
@@ -29,21 +35,33 @@ const CONNECT_REPORT_PREFIX: &str = "connect_probe: connect_elapsed_us=";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn main() -> std::io::Result<()> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let use_connectx = matches!(args.first().map(String::as_str), Some("--connectx"));
-    if use_connectx {
-        let _ = args.remove(0);
+    const USAGE: &str =
+        "usage: connect_probe [--connectx] [--resolve] <socket-addr|host:port> <payload>";
+    let mut use_connectx = false;
+    let mut resolve = false;
+    let mut positional = Vec::new();
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--connectx" if positional.is_empty() => use_connectx = true,
+            "--resolve" if positional.is_empty() => resolve = true,
+            _ => positional.push(arg),
+        }
     }
-    let mut args = args.into_iter();
-    let addr = args
-        .next()
-        .expect("usage: connect_probe [--connectx] <socket-addr> <payload>")
-        .parse::<SocketAddr>()
-        .expect("socket address must be host:port");
-    let payload = args.next().expect("usage: connect_probe [--connectx] <socket-addr> <payload>");
+    let mut args = positional.into_iter();
+    let target = args.next().expect(USAGE);
+    let payload = args.next().expect(USAGE);
+    let addrs: Vec<SocketAddr> = if resolve {
+        let resolved: Vec<SocketAddr> = target.to_socket_addrs()?.collect();
+        for addr in &resolved {
+            eprintln!("connect_probe: resolved={addr}");
+        }
+        resolved
+    } else {
+        vec![target.parse::<SocketAddr>().expect("socket address must be host:port")]
+    };
 
     let started = Instant::now();
-    let connected = connect_stream(addr, use_connectx);
+    let connected = connect_first(&addrs, use_connectx);
     let elapsed = started.elapsed();
     let outcome = match &connected {
         Ok(_) => "ok".to_string(),
@@ -58,6 +76,22 @@ fn main() -> std::io::Result<()> {
     stream.write_all(payload.as_bytes())?;
     stream.flush()?;
     Ok(())
+}
+
+/// Connects to each address in turn, as a client does with the answers of a
+/// name lookup, and returns the first connection, or the last error.
+fn connect_first(addrs: &[SocketAddr], use_connectx: bool) -> std::io::Result<TcpStream> {
+    let mut last_error = std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "the name resolved to no address",
+    );
+    for addr in addrs {
+        match connect_stream(*addr, use_connectx) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 fn connect_stream(addr: SocketAddr, use_connectx: bool) -> std::io::Result<TcpStream> {

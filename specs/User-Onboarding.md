@@ -1,4 +1,4 @@
-<!-- cspell:ignore osascript fskit LaunchDaemon LaunchAgent zellij ratatui reauth utoipa -->
+<!-- cspell:ignore imlementation osascript fskit LaunchDaemon LaunchAgent zellij ratatui reauth utoipa -->
 
 # User Onboarding
 
@@ -36,6 +36,12 @@ User onboarding configures Agent Harbor for first-time use with a **login-first,
 6. **Persisting user preferences and completion metadata** (`[onboarding].completed = true`,
    `completed_at`, `version`) to the configuration file and sealing any newly imported local
    credentials into the vault
+
+The GUI wizard, and the hosted app's shorter first run, also ask for the
+**theme** right after sign-in, once per account: the choice is an account
+preference that every surface then shows
+([Themes.md THM-8, THM-9](Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)).
+The TUI wizard has no theme step (THM-8j).
 
 ☐ Planned (approved 2026-11-03 by Zahary Karadjov): a required step before the
 completion metadata is written names the Manager, then optionally sets up voice
@@ -130,6 +136,31 @@ requiring the user to re-run `ah`. If the user cancels the onboarding wizard (`E
 When the Electron Desktop App launches (or the local WebUI initializes), it queries
 `GET /api/onboard/status`. When `onboarding_completed` is `false`, the app automatically presents
 the GUI onboarding wizard before opening the main workspace view.
+
+The WebUI's part of first-run onboarding is the theme step, the page
+`/welcome` (`webui/app/src/routes/welcome.tsx`,
+[Themes.md THM-9](Design-System/Themes.md#thm-9-the-theme-step-of-first-run-onboarding)):
+`OnboardingThemeStep` with one "Continue" that writes the choice to the
+account and goes to `?next=` (a path of this app; `/` otherwise). It goes
+straight to `next` when the account already has a theme (THM-9d).
+
+- **Hosted app (agent-harbor.com).** Its first run is the subset of onboarding
+  that needs no machine: sign-up and email verification (the platform's
+  auth pages), the organization wizard at `/onboarding` (Create
+  Organization, Choose Plan, Invite Team), then the theme step: the
+  organization wizard finishes at `/welcome?next=/portal`
+  (`ONBOARDING_SUCCESS_PATH`). None of the machine steps (Run Modes, System
+  Setup, FSKit, Agent Setup, Browser Migration, Manager voice) is offered
+  on the web; they belong to the Desktop App or `ah onboard` on the machine.
+  A user who first chose a theme in the Desktop App is not asked again
+  (THM-9d).
+- **Local WebUI (`ah webui`).** ☐ Planned: on an interactive first run `ah webui`
+  runs the TUI wizard before it starts the WebUI (§_Automatic CLI Trigger_),
+  and that wizard has no theme step; when it completes, `ah webui` opens the
+  browser at `/welcome?next=/` instead of `/` (`crates/ah-cli`, not built).
+  Until then a local user picks the theme from the menu or Settings, and
+  the choice is shared with the Desktop App on the same machine through the
+  local hub's preferences (THM-8a).
 
 ---
 
@@ -1328,6 +1359,7 @@ flow — and does not implement this section.
 - **Renderer components (SolidJS):**
   - `welcome-screen.tsx`
   - `connect-account-screen.tsx` (Sign In + immediate Vault Sync)
+  - `theme-screen.tsx` (the WebUI's `OnboardingThemeStep`, [Themes.md THM-9](Design-System/Themes.md#thm-9-the-theme-step-of-first-run-onboarding))
   - `run-modes-screen.tsx` (Autostart + Accept Remote Tasks)
   - `system-setup-screen.tsx` (macOS only - daemon + CLI symlink)
   - `fskit-activation-screen.tsx` (macOS only)
@@ -1339,20 +1371,21 @@ flow — and does not implement this section.
 
 The wizard adapts based on platform, login/vault-sync state, and existing configuration:
 
-| Step                        | Platform | Condition                                                                    | Skippable                 |
-| --------------------------- | -------- | ---------------------------------------------------------------------------- | ------------------------- |
-| 1. Welcome                  | All      | Always shown                                                                 | No                        |
-| 2. Connect Account & Sync   | All      | If no platform session exists and no skip is recorded (see below)            | Yes (recommended)         |
-| 3. Run Modes                | All      | If either resident-mode control is available                                 | Yes (both default **on**) |
-| 4. System Setup             | macOS    | If daemon not installed OR CLI symlink missing                               | No                        |
-| 5. FSKit Activate           | macOS    | If extension not activated                                                   | No                        |
-| 6. Agent Setup              | All      | Always shown (pre-selects vault-synced agents, skips their import)           | No                        |
-| 7. Browser Cookie Migration | All      | If local browser profiles have AI cookies not yet in synced vault            | Yes (optional)            |
-| 8. Manager Name & Voice     | All      | Always shown ([Manager Name and Voice Setup](#manager-name-and-voice-setup)) | No (voice parts optional) |
-| 9. Completion               | All      | Always shown                                                                 | No                        |
+| Step                        | Platform | Condition                                                                    | Skippable                     |
+| --------------------------- | -------- | ---------------------------------------------------------------------------- | ----------------------------- |
+| 1. Welcome                  | All      | Always shown                                                                 | No                            |
+| 2. Connect Account & Sync   | All      | If no platform session exists and no skip is recorded (see below)            | Yes (recommended)             |
+| 3. Theme                    | All      | If the account has no theme yet ([Step 3: Theme](#step-3-theme))             | No (one click keeps `system`) |
+| 4. Run Modes                | All      | If either resident-mode control is available                                 | Yes (both default **on**)     |
+| 5. System Setup             | macOS    | If daemon not installed OR CLI symlink missing                               | No                            |
+| 6. FSKit Activate           | macOS    | If extension not activated                                                   | No                            |
+| 7. Agent Setup              | All      | Always shown (pre-selects vault-synced agents, skips their import)           | No                            |
+| 8. Browser Cookie Migration | All      | If local browser profiles have AI cookies not yet in synced vault            | Yes (optional)                |
+| 9. Manager Name & Voice     | All      | Always shown ([Manager Name and Voice Setup](#manager-name-and-voice-setup)) | No (voice parts optional)     |
+| 10. Completion              | All      | Always shown                                                                 | No                            |
 
-Step 8 is not in the wizard yet: [Manager Name and Voice Setup](#manager-name-and-voice-setup)
-is planned, and until it is implemented the wizard goes from Step 7 (or the
+Step 9 is not in the wizard yet: [Manager Name and Voice Setup](#manager-name-and-voice-setup)
+is planned, and until it is implemented the wizard goes from Step 8 (or the
 last step before it that runs) to Completion, and every count below is one
 lower.
 
@@ -1364,7 +1397,7 @@ already be signed in; the wizard does not ask what the server cannot tell.
 
 **Progress Indicator:**
 
-Displays "Step X of Y" where Y is calculated dynamically based on platform and skip conditions (and updated after Step 2's vault sync if synced browser sessions make Step 7 unnecessary).
+Displays "Step X of Y" where Y is calculated dynamically based on platform and skip conditions (and updated after Step 2's vault sync if synced browser sessions make Step 8 unnecessary).
 
 The plan is the wizard's one record of which steps run. Whether Step 2 is asked
 is decided once per run, so Step 2 keeps its number after its own sign-in.
@@ -1375,9 +1408,9 @@ whose sign-in succeeded, as Backspace does in the TUI.
 
 Example:
 
-- macOS (fresh install, local browser has unsynced cookies): "Step 1 of 9", ..., "Step 9 of 9"
-- macOS (user signs in at Step 2 and vault sync already covers all browser cookies, daemon installed by pkg): skips Daemon and Browser Migration → "Step 1 of 7", ..., "Step 7 of 7"
-- Linux (user signs in at Step 2, vault sync covers browser cookies): skips macOS steps and Browser Migration → "Step 1 of 6", ..., "Step 6 of 6"
+- macOS (fresh install, local browser has unsynced cookies): "Step 1 of 10", ..., "Step 10 of 10"
+- macOS (user signs in at Step 2 and vault sync already covers all browser cookies, daemon installed by pkg): skips Daemon and Browser Migration → "Step 1 of 8", ..., "Step 8 of 8" (and one fewer when the account already has a theme)
+- Linux (user signs in at Step 2, vault sync covers browser cookies): skips macOS steps and Browser Migration → "Step 1 of 7", ..., "Step 7 of 7"
 
 ### Step-by-Step Details
 
@@ -1391,6 +1424,7 @@ Example:
 - Welcome message: "Welcome to Agent Harbor"
 - Brief description: "Let's set up your AI coding environment. This wizard will guide you through:"
   - Connecting your Agent Harbor account and syncing your credential vault
+  - Choosing a theme
   - Choosing how Agent Harbor runs on this computer
   - Platform setup (macOS only)
   - Coding agent & browser credential setup (automatically skipping credentials already in your vault)
@@ -1412,7 +1446,7 @@ existing account data and E2E-encrypted credential vault** before agent or brows
 **Trigger Condition:** No platform session exists
 (`GET /api/onboard/status` → `platformConnection.signedIn == false`). If a platform session already
 exists when the wizard starts, the backend triggers a background vault pull on initialization and
-skips directly to Step 3.
+skips directly to Step 3 (Theme), or to the next step that runs.
 
 **UI Elements:**
 
@@ -1489,7 +1523,64 @@ fleet view in the main window is where machines are managed after the fact.
 }
 ```
 
-#### Step 3: How Agent Harbor Runs on This Computer
+#### Step 3: Theme
+
+**Purpose:** Let the user pick how Agent Harbor looks, once, for every surface
+of their account ([Themes.md THM-8, THM-9](Design-System/Themes.md#thm-9-the-theme-step-of-first-run-onboarding)).
+
+> The operator, 2026-11-25: "I think we should ask the user to pick the theme
+> during the onboarding experience (see the spec and the imlementation in
+> Electron). [...] A theme choice is one surface is remembered for the
+> account and automatically chosen in the other surfaces."
+
+**Trigger Condition:** the account has no theme yet: `GET /api/v1/user/preferences`
+(on the hub the wizard talks to) answers without a `theme` this release
+knows, or does not answer at all (no endpoint, not signed in). The step sits
+after Connect Account so that a user who just signed in is not asked what
+their account already says: the decision is one of the steps ahead that
+the plan re-decides after the sign-in (see _Progress Indicator_). When the
+account has a theme, the wizard takes it on (THM-8b) and leaves the step
+out of the plan.
+
+**UI Elements:** the WebUI's `OnboardingThemeStep` (THM-9a), not a chooser of
+the wizard's own: the heading "Choose a theme", the description ("We'll use
+it everywhere you sign in to Agent Harbor." when signed in, "Saved on this
+computer." otherwise), the `ThemeList` grid of live preview cards with
+"System (dark/light)" first and the current choice checked (on a fresh
+device `system`, which is Graphite on a dark OS and Figma Clean on a light
+one: [Themes.md THM-5a](Design-System/Themes.md#thm-5-choosing-a-theme);
+the operator, 2026-11-25: the default before a user picks, or when they
+skip the step, is Graphite, not Neon Cyan), and the line
+"You can change it any time from the menu or in Settings.". The footer is the
+wizard's: "Back" and "Continue".
+
+**Behavior:**
+
+- A click (or an arrow key) on a card applies that theme to the wizard at
+  once: the wizard is drawn on the WebUI's design tokens
+  (`webui/app/src/app.css`, the theme on the wizard document's root), so the
+  whole window is the preview.
+- "Continue" calls `wizard:set-theme` with the selection, then goes to the
+  next step. The main process saves it in the wizard state (`themeSetting`)
+  and writes `{ "theme": <value> }` with `PUT /api/v1/user/preferences`.
+  The write is best-effort (THM-8f): a failure is logged, never shown, and
+  never holds the wizard. The main window's WebUI then reads the same
+  preference when it opens (THM-8c), so it opens in the chosen theme.
+- The wizard document applies `themeSetting` (or the account's theme, or
+  `system`, i.e. Graphite on a dark OS) before it renders any step, so every later step, and a resumed
+  wizard, is drawn in it.
+
+**State Persistence:**
+
+```json
+{
+  "onboarding": {
+    "themeSetting": "fjord"
+  }
+}
+```
+
+#### Step 4: How Agent Harbor Runs on This Computer
 
 **Purpose:** Present the two resident-mode choices — whether Agent Harbor starts
 with the computer, and whether work can be sent to this computer — on one
@@ -1548,7 +1639,7 @@ one that governs the TUI wording — see §_Wording requirements_ under TUI Step
 }
 ```
 
-#### Step 4: System Setup (macOS only)
+#### Step 5: System Setup (macOS only)
 
 **Purpose:** Install `ah-fs-snapshots-daemon` as a LaunchDaemon and create CLI symlink.
 
@@ -1637,7 +1728,7 @@ Stored in electron-store:
 }
 ```
 
-#### Step 5: FSKit Extension Activation (macOS only)
+#### Step 6: FSKit Extension Activation (macOS only)
 
 **Purpose:** Guide user through FSKit system extension activation.
 
@@ -1694,7 +1785,7 @@ Stored in electron-store:
 }
 ```
 
-#### Step 6: Agent Setup (Skips Already-Synced Credentials)
+#### Step 7: Agent Setup (Skips Already-Synced Credentials)
 
 **Purpose:** Detect and configure AI coding agents, automatically pre-selecting agents whose
 credentials were already synced from the user's vault in Step 2 and skipping redundant local
@@ -1766,7 +1857,7 @@ credential imports.
    - **Authenticate** button: Opens agent's authentication flow via `POST /api/onboard/reauth-provider`
 5. User clicks "Continue": Validate at least one agent selected
 6. Call `POST /api/onboard/select-tools` with selected agent list
-7. Proceed to Step 7 (if unsynced browser cookies exist) or Step 8 (Manager Name & Voice)
+7. Proceed to Step 8 (if unsynced browser cookies exist) or Step 9 (Manager Name & Voice)
 
 **Credential Import Details:**
 
@@ -1824,7 +1915,7 @@ user and remains interactive until the native login command exits or the timeout
 }
 ```
 
-#### Step 7: Browser Credential Migration (Optional, Skips Already-Synced Sessions)
+#### Step 8: Browser Credential Migration (Optional, Skips Already-Synced Sessions)
 
 **Purpose:** Migrate AI service cookies (`ChatGPT`, `Claude`, `Gemini`, `Grok`) from local browsers
 into the Agent Harbor browser profile, **automatically skipping** any services or profiles whose
@@ -1842,10 +1933,10 @@ cookies are already covered by synced vault browser profiles, **this step is ski
    for the chosen profiles, which migrates only unsynced service cookies and seals the updated
    browser profile into the vault. A profile whose every session is already synced is never sent.
    The step reports the cookies written and any warnings, then offers "Continue".
-3. "Skip" advances directly to Step 8 (Manager Name & Voice), or to Completion while Step 8 is not
+3. "Skip" advances directly to Step 9 (Manager Name & Voice), or to Completion while Step 9 is not
    implemented.
 
-#### Step 8: Manager Name & Voice
+#### Step 9: Manager Name & Voice
 
 The GUI form of [Manager Name and Voice Setup](#manager-name-and-voice-setup):
 the Category and Name dropdowns on one screen, with the default selection and
@@ -1853,7 +1944,7 @@ the Category and Name dropdowns on one screen, with the default selection and
 save the name, then the optional say-it check, voice enrollment and always-on
 offer. "Next" confirms the selected name; the step has no "Skip" button.
 
-#### Step 9: Completion Screen
+#### Step 10: Completion Screen
 
 **Purpose:** Confirm setup complete and suggest next actions.
 
@@ -1983,6 +2074,7 @@ interface WizardState {
   syncedServices: string[];
   autostartEnabled: boolean;
   acceptRemoteTasksEnabled: boolean;
+  themeSetting?: string; // the Theme step's choice (`system` or a theme id)
   daemonInstallAttempted: boolean;
   daemonInstallSucceeded: boolean;
   fskitActivationAttempted: boolean;
@@ -2557,6 +2649,12 @@ In Step 6 (Agent Setup):
 and browser setup`)
 - `electron-app/src/main/onboarding-wizard/__tests__/fleet-steps.test.ts` - Connect and run-modes
   decisions
+- `electron-app/src/main/onboarding-wizard/__tests__/theme-step.test.ts` - the Theme step runs
+  only while the account has no theme it knows, sits after Connect, is re-decided after a sign-in
+  that brought one, and the wizard's starting theme (`themeSetting`, then the account's, then
+  `system`)
+- `webui/app/src/lib/__tests__/theme-account-sync.test.ts` - the account sync rules of
+  [Themes.md THM-8](Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)
 
 **Integration Tests** (Playwright E2E, the `electron` project):
 
@@ -2571,7 +2669,8 @@ and browser setup`)
 - `test_wizard_flow_macos_fresh_install`
   - Launch app → Wizard opens automatically
   - Step 2 Sign In syncs vault credentials
-  - Step 3 Run Modes configures autostart and remote tasks
+  - Step 3 Theme: a card re-themes the wizard; Continue writes the account's `theme`
+  - Step 4 Run Modes configures autostart and remote tasks
   - Verify daemon installation and FSKit activation steps
   - Verify Agent Setup pre-selects vault-synced agents and hides redundant Import buttons
   - Check config file written with `[onboarding].completed = true`

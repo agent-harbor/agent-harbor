@@ -47,7 +47,6 @@ function setup(
   const [conversationId] = createSignal(opts.conversationId);
   const services: HomeServices = {
     api,
-    mocked: () => [],
     navigate,
     pollMs: 0,
     sidebar: createStandInWorkspaceSidebarServices({ tree: api, navigate }),

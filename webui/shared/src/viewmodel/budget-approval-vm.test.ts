@@ -21,6 +21,7 @@ import {
   breakdownRows,
   budgetHeadline,
   budgetItemFor,
+  budgetSpendRows,
   cacheLine,
   parseTopUp,
   quickTopUps,
@@ -30,6 +31,7 @@ import {
   topUpText,
   withAncestorTopUps,
 } from './budget-approval-vm.js';
+import { API_EQUIVALENT_TOOLTIP, REAL_COST_TOOLTIP } from './cost-figures.js';
 
 const usdPause: BudgetPauseState = {
   trippedAtMs: 1_800_000_000_000,
@@ -71,8 +73,44 @@ describe('budget approval view model', () => {
     expect(budgetHeadline(tokenPause)).toBe(
       'Role implementer daily token budget reached: 2.1M of 2M tokens used',
     );
-    // WUI-AREQ1: no dollar value derived from API prices.
+    // WUI-AREQ1: the headline is a share of the ceiling; money is in the details.
     expect(budgetHeadline(usdPause)).not.toMatch(/\$/);
+  });
+
+  it('gives the spend in the allowed money forms: the real cost, then the API-equivalent labelled (WUI-AREQ1)', () => {
+    // The budget counts its spend at API rates only: the real figure says it is not
+    // known instead of guessing, and the API-rate figure carries its label and tooltip.
+    expect(budgetSpendRows(usdPause, undefined)).toEqual([
+      {
+        key: 'real',
+        label: 'Real cost',
+        value: 'not known: the budget counts its spend at API rates',
+        title: REAL_COST_TOOLTIP,
+      },
+      {
+        key: 'api-equivalent',
+        label: 'API-equivalent cost',
+        value: '$10.04 of the $10.00 ceiling',
+        title: API_EQUIVALENT_TOOLTIP,
+      },
+    ]);
+    const spend: InboxBudgetSpend = {
+      tokens: { uncachedInput: 1, cacheRead: 1, cacheWrite: 1, output: 1 },
+      costMicrodollars: 4_500_000,
+      unpricedTurns: 2,
+      topSessions: [],
+      topModels: [],
+    };
+    // A token ceiling: the priced turns' API-equivalent cost, when the item carries the spend.
+    expect(budgetSpendRows(tokenPause, spend).map(row => [row.label, row.value])).toEqual([
+      ['Real cost', 'not known: the budget counts its spend at API rates'],
+      ['API-equivalent cost', '$4.50 (2 turns not priced)'],
+    ]);
+    expect(budgetSpendRows(tokenPause, undefined)).toEqual([]);
+    // No dollar figure is unlabelled: every row names its figure.
+    for (const row of budgetSpendRows(usdPause, spend)) {
+      expect(row.label).toMatch(/^(Real cost|API-equivalent cost)$/);
+    }
   });
 
   it('offers +$10 and +$50 on a USD ceiling and the suggestion on a token ceiling', () => {
@@ -188,8 +226,9 @@ describe('budget approval view model', () => {
     expect(refusalMessage({ status: 0 }, 's-1', request).title).toMatch(/could not reach/);
   });
 
-  it('never repeats the spend in dollars when a USD top-up is too small', () => {
-    // The server's detail quotes the API-price spend; WUI-AREQ1 keeps it off the card.
+  it("keeps the server's dollars of a too-small USD top-up, labelled as API-equivalent", () => {
+    // The server's detail quotes the window's spend at API rates; WUI-AREQ1 shows it
+    // labelled as such, never as a bare dollar figure.
     const detail =
       '$10.04 spent leaves a ceiling of $6.00 at or above its 100% hard threshold: approve a larger top-up';
     const usd = refusalMessage({ status: 422, code: 'spend_top_up_invalid', detail }, 's-1', {
@@ -197,7 +236,7 @@ describe('budget approval view model', () => {
       mode: 'add',
       amount: 1_000_000,
     });
-    expect(usd.detail).toBeUndefined();
+    expect(usd.detail).toBe(`API-equivalent dollars: ${detail}`);
     expect(usd.title).not.toMatch(/\$/);
     expect(usd.title).toMatch(/larger top-up/);
     const tokens = refusalMessage(

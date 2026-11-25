@@ -223,6 +223,11 @@ if delay.exists():
 own = CONTROL / "refuse-own"
 only_if = CONTROL / "refuse-own-if"  # refuse only a tree holding this file (a candidate's own lock)
 refused = own.exists() and not errors and (not only_if.exists() or only_if.read_text().strip() in files)
+times = CONTROL / "refuse-own-times"  # refuse only this many more pushes, then pass
+if refused and times.exists():
+    left = int(times.read_text().strip() or 0)
+    refused = left > 0
+    times.write_text(str(max(0, left - 1)))
 with open(CONTROL / "gate.log", "a") as log:
     log.write(f"{{tree}} {{'fail' if errors else 'refused' if refused else 'pass'}}\n")
 if errors:
@@ -308,6 +313,19 @@ REMOTE_REJECTION = (
     "To https://github.com/agent-harbor/agent-harbor\n"
     "!\ta88b843be192da66c7acdfccd1d85f8547f54c60:refs/heads/agents\t[remote rejected] (failed)\n"
     "Done\n"
+)
+
+
+#: The repro hook's refusal of c86099edda01 (2026-11-25T15:47Z): every gate
+#: hook passed, then its record-store publication got a GitHub 500.
+LOCK_PUBLISH_500 = (
+    "repro check: lock publication failed: git push origin HEAD:latest failed; verified local lock-only commit "
+    "retained; check backend connectivity, credentials, and branch policy; git said: remote: Internal Server Error "
+    "/ remote: Request ID D3BE:155430:8867874:C28B29B:6B0702FA\n"
+    "repro check: mode=pre-push project=agent-harbor branch=landing-queue-host\n"
+    "repro check: lock-publish-failure \u2014 run 'repro push' to publish the workspace lock to the manifest repo and re-push\n"
+    "repro hooks: pre-push above was produced by /nix/store/4rqr-reprobuild-0.2.34/bin/reprobuild (resolved from installing-build).\n"
+    "error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'\n"
 )
 
 
@@ -481,6 +499,8 @@ class QueueTests(Harness, unittest.TestCase):
             notify_timeout=30,
             poll_seconds=0,
             git_timeout=60,
+            # As many retries as the default, without the waits.
+            push_retry_delays=(0.0,) * len(lq.Config.__dataclass_fields__["push_retry_delays"].default),
             instance=name,
             metrics_path=self.tmp / f"{name}.prom",
         )
@@ -1722,11 +1742,17 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNotNone(self.manager_store.registration("reg"))
         self.assertIn("not verified", self.register_said)
 
-    def test_register_with_no_hub_registers_and_warns(self) -> None:
+    def test_register_with_no_hub_refuses_so_the_check_cannot_be_skipped_by_accident(self) -> None:
+        """2026-11-25: hook-installer registered with no --hub, so its handle was
+        never checked, and every notice to it 404'd."""
+
         with mock.patch.dict(os.environ, {"AH_LANDING_HUB": ""}):
-            self.assertEqual(self.register_cli("--session", "host-x:x@mgr"), 0)
+            self.assertNotEqual(self.register_cli("--session", "host-x:x@mgr"), 0)
+            self.assertIsNone(self.manager_store.registration("reg"))
+            self.assertIn("--hub", self.register_said)
+            self.assertIn("--unverified", self.register_said, "the refusal names the way past it")
+            self.assertEqual(self.register_cli("--session", "host-x:x@mgr", "--unverified"), 0)
         self.assertIsNotNone(self.manager_store.registration("reg"))
-        self.assertIn("not verified", self.register_said)
 
     def test_register_reads_the_hub_from_the_environment(self) -> None:
         with mock.patch.dict(os.environ, {"AH_LANDING_HUB": "env-hub"}):
@@ -1803,6 +1829,76 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNone(q.state.get("queue_error"))
         self.assertEqual(self.sent("ops-host:ops@mgr"), [], "a rejection the retry cured alerts no one")
         self.assertEveryTipGated()
+
+    def test_a_push_github_answers_500_is_pushed_again_after_growing_pauses(self) -> None:
+        """2026-11-25T15:47Z: GitHub answered 500 to the push of 77da1ebaaf0c
+        and to its one immediate retry 27 s later; the batch was a queue error."""
+
+        (self.origin / "reject").write_text("3")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr", push_retry_delays=(1.0, 2.0, 4.0, 8.0))
+        paused: list[float] = []
+        q._pause = lambda seconds, started: paused.append(seconds)
+        q.step()
+        self.assertEqual(paused, [1.0, 2.0, 4.0], "one pause before each new push, growing")
+        self.assertEqual(self.landed_snapshots(self.base), [one])
+        self.assertIsNone(self.bounce("one", one))
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEqual(self.sent("ops-host:ops@mgr"), [])
+
+    def test_a_500_in_the_hooks_record_publication_is_pushed_again_not_an_error(self) -> None:
+        """The same outage refused c86099edda01: the repro hook's publication of
+        its lock record to the record store got the 500 (lock-publish-failure)."""
+
+        (self.control / "refuse-own").write_text(LOCK_PUBLISH_500)
+        (self.control / "refuse-own-times").write_text("1")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one])
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEqual(self.sent("ops-host:ops@mgr"), [])
+
+    def test_a_refusal_with_no_server_error_is_not_pushed_again(self) -> None:
+        (self.control / "refuse-own").write_text(OWN_REFUSAL)
+        self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        paused: list[float] = []
+        q._pause = lambda seconds, started: paused.append(seconds)
+        q.step()
+        self.assertEqual(paused, [])
+        self.assertEqual(q.state["queue_error"]["codes"], ["committed_lock_sibling_pin_stale"])
+
+    def test_agents_moving_during_the_pause_ends_the_retries(self) -> None:
+        (self.origin / "reject").write_text("99")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        other = self.clone(self.origin, "interloper")
+        interloper = self.write_commit(other, {"NOTES.md": "direct push\n"}, "direct")
+        self.run_git(other, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/interloper")
+        self.interlopers.add(interloper)
+        # Someone pushes agents during the first pause, while the hold is released.
+        pauses: list[float] = []
+
+        def pause(seconds: float, started: float) -> None:
+            if not pauses:
+                self.run_git(self.origin, "update-ref", "refs/heads/agents", interloper)
+            pauses.append(seconds)
+
+        q._pause = pause
+        q.step()
+        self.assertEqual(q.metrics["landing_lost_races_total"], 1)
+        trees = [tree for tree, _ in self.gate_log()]
+        self.assertEqual(trees.count(trees[0]), 1, "the tip agents moved past is not pushed again")
+        self.assertGreater(len(set(trees)), 1, "the batch is merged again onto the new tip")
+        self.assertIsNone(self.bounce("one", one))
+
+    def test_only_server_errors_and_remote_rejections_are_transient(self) -> None:
+        self.assertTrue(lq.transient_push_failure(["remote_rejected"], ""))
+        self.assertTrue(lq.transient_push_failure(["repro_hooks_refused"], LOCK_PUBLISH_500))
+        self.assertTrue(lq.transient_push_failure(["x"], "fatal: unable to access: The requested URL returned error: 502"))
+        self.assertFalse(lq.transient_push_failure(["committed_lock_sibling_pin_stale"], OWN_REFUSAL))
+        self.assertFalse(lq.transient_push_failure(["hook_contract_mismatch"], HOOK_CONTRACT_REFUSAL))
 
     def test_a_push_the_remote_keeps_rejecting_is_a_queue_error(self) -> None:
         (self.origin / "reject").write_text("99")
@@ -2076,6 +2172,40 @@ class QueueTests(Harness, unittest.TestCase):
         self.manager_store.refresh()
         self.assertEqual(sorted(r.branch for r in self.manager_store.registrations()), names)
 
+
+    def test_writers_sharing_one_store_checkout_do_not_break_each_others_refresh(self) -> None:
+        """voice-mgr's BPP drivers, 2026-11-25: processes refreshing one shared
+        .repro/records at once failed with "Cannot rebase onto multiple
+        branches" (overlapping ``git pull`` runs, two FETCH_HEAD entries)."""
+
+        shared = self.clone(self.records, "shared-store", "latest")
+        mover = lq.Store(self.clone(self.records, "mover-store", "latest"))
+        script = (
+            "import sys; from pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(lq.__file__).parent)!r})\n"
+            "import land_queue as lq\n"
+            "store = lq.Store(Path(sys.argv[1]))\n"
+            "for round in range(4):\n"
+            "    store.refresh()\n"
+            "    lq.register(store, f'{sys.argv[2]}-{round}', f'h:{sys.argv[2]}', 't')\n"
+        )
+        # Git's repository pointers would aim the writers at another repository
+        # (scripts/hook_test_env.py); the harness's identity and config stay.
+        pointers = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY")
+        env = {k: v for k, v in os.environ.items() if k not in pointers and k != "AH_LANDING_STORE"}
+        writers = [
+            subprocess.Popen([sys.executable, "-c", script, str(shared), f"w{i}"], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for i in range(6)
+        ]
+        for round in range(4):  # the remote moves under them, from another clone
+            lq.register(mover, f"mover-{round}", "h:mover", "t")
+        outputs = [w.communicate(timeout=300)[0] for w in writers]
+        for writer, output in zip(writers, outputs):
+            self.assertEqual(writer.returncode, 0, output)
+        self.manager_store.refresh()
+        expected = sorted([f"w{i}-{r}" for i in range(6) for r in range(4)] + [f"mover-{r}" for r in range(4)])
+        self.assertEqual(sorted(r.branch for r in self.manager_store.registrations()), expected)
 
 class DiagnosticsTests(unittest.TestCase):
     """What a bounce names from a gate log (§3.5), in prek's indented output."""

@@ -8195,6 +8195,10 @@ fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
         "AH_CMDTRACE_CONNECT_REDIRECTS",
         "93.184.216.34:443=127.0.0.1:5555",
     );
+    let _hosts = EnvVarGuard::set(
+        "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS",
+        "example.com:443=127.0.0.1:5555",
+    );
     let _skip_count = EnvVarGuard::set(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV, "1");
     let _shim = EnvVarGuard::set_path(RAW_CONNECT_REDIRECT_SHIM_ENV, &shim);
     let _preload = EnvVarGuard::remove(native_preload_var());
@@ -8206,6 +8210,10 @@ fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
     assert_eq!(
         env_map.get("AH_CMDTRACE_CONNECT_REDIRECTS"),
         Some(&"93.184.216.34:443=127.0.0.1:5555".to_string())
+    );
+    assert_eq!(
+        env_map.get("AH_CMDTRACE_CONNECT_REDIRECT_HOSTS"),
+        Some(&"example.com:443=127.0.0.1:5555".to_string())
     );
     // Propagation is never scoped to the immediate child, on any platform:
     // the propagation hooks protect the images that cannot take the shim
@@ -9539,7 +9547,7 @@ fn recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves_i
     };
     let mut lines = Vec::new();
     let mut route = |state: ah_server::client::DaemonStartState, recorder_socket: &Path| {
-        let sockets = daemon_task_manager_sockets(&state, cold_start.clone());
+        let sockets = daemon_task_manager_sockets(&state, vec![cold_start.clone()]);
         let route = recorded_acp_event_route(
             false,
             recorded_acp_requests_direct_route(
@@ -9631,6 +9639,279 @@ fn recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves_i
     }
 }
 
+/// The Linux sandbox carries the directory of the task-manager socket the
+/// agent is handed, not only the recorder's. On the direct route to the
+/// daemon's own socket the Harbor ACP wrapper's `--task-manager-socket` is the
+/// daemon's (in dev mode `<runtime>/ah-dev/<checkout>/task-manager.sock`)
+/// while the recorder's is a local `ah task create`'s, in another directory;
+/// carrying only the recorder's left the wrapper unable to reach the socket
+/// it was handed, and it waited its whole connect budget (issue
+/// `2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed`).
+/// The first assertion failed on that code.
+///
+/// Real directories, no mocks: the helper's only input from the world is
+/// whether each directory exists.
+///
+/// @tag acp
+/// @tag sandbox
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+/// @spec specs/Sandboxing/Local-Sandboxing-on-Linux.md
+#[test]
+fn the_linux_sandbox_carries_the_directory_of_the_socket_the_agent_is_handed() {
+    let log = create_test_log("sandbox-carries-handed-task-manager-socket-dir");
+    let root = tempfile::tempdir().expect("scratch directory");
+    let recorder_dir = root.path().join("ah-task-create");
+    let daemon_dir = root.path().join("ah-dev").join("checkout");
+    std::fs::create_dir_all(&recorder_dir).expect("recorder socket directory");
+    std::fs::create_dir_all(&daemon_dir).expect("daemon socket directory");
+    let recorder_socket = recorder_dir.join("tm-4242-0.sock");
+    let daemon_socket = daemon_dir.join("task-manager.sock");
+    let mut lines = Vec::new();
+    let mut carried = |recorder: Option<&Path>, agent: Option<&Path>| {
+        let dirs = sandbox_task_manager_socket_dirs(recorder, agent);
+        lines.push(format!("recorder={recorder:?} agent={agent:?} -> {dirs:?}"));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        dirs
+    };
+
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&daemon_socket)),
+        vec![recorder_dir.clone(), daemon_dir.clone()],
+        "the direct route to the daemon's own socket: both the recorder's socket directory \
+         (AH_TASK_MANAGER_SOCKET) and the daemon's, which the wrapper connects to; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&recorder_socket)),
+        vec![recorder_dir.clone()],
+        "the agent handed the recorder's own socket: its directory, once; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        carried(None, Some(&daemon_socket)),
+        vec![daemon_dir.clone()],
+        "no recorder socket: the agent's; log: {}",
+        log.display()
+    );
+    let gone = root.path().join("never-created").join("task-manager.sock");
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&gone)),
+        vec![recorder_dir],
+        "a directory that does not exist is not carried (nothing to bind); log: {}",
+        log.display()
+    );
+    assert!(
+        carried(None, None).is_empty(),
+        "no socket, nothing carried; log: {}",
+        log.display()
+    );
+}
+
+/// AD-AREQ10: on the direct route to an `AH_HOME` daemon's own socket the
+/// wrapper is handed `$AH_HOME/run/task-manager/task-manager.sock`, and the
+/// Linux sandbox carries `$AH_HOME/run/task-manager/`, never `$AH_HOME`
+/// (which holds the agents' writable managed homes, so sandbox-core refuses
+/// to carry it) nor `$AH_HOME/run/` (which holds other runtime state). The daemon's
+/// PID file names both of its sockets; a daemon being started is taken to
+/// bind both. A recorder handed either is reporting over the daemon's own.
+///
+/// Before the move the daemon's only socket was `$AH_HOME/task-manager.sock`,
+/// and the directory requested was `$AH_HOME`, which the sandbox refused, so
+/// the wrapper waited its whole connect budget (issue
+/// `2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed`).
+///
+/// Real directories, no mocks: the helpers' only input from the world is
+/// whether each directory exists.
+///
+/// @tag acp
+/// @tag sandbox
+/// @spec specs/Auto-Daemonization.md#sockets-and-ports
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+#[test]
+#[serial_test::parallel(env)]
+fn an_ah_home_daemons_direct_route_hands_run_and_the_sandbox_carries_only_run() {
+    use ah_server::client::DaemonStartState::{Running, Starting};
+    let log = create_test_log("ah-home-direct-route-carries-run");
+    let root = tempfile::tempdir().expect("scratch directory");
+    let ah_home = root.path().join("ah-home");
+    let layout = ah_core::task_manager_wire::AhHomeTaskManagerSockets::of(&ah_home);
+    // The socket's own leaf, inside `run/`, which holds other runtime state.
+    let run_dir = ah_home.join("run").join("task-manager");
+    let recorder_dir = root.path().join("ah-task-create");
+    for dir in [&run_dir, &recorder_dir, &ah_home.join("agents").join("own")] {
+        std::fs::create_dir_all(dir).expect("directory");
+    }
+    let recorder_socket = recorder_dir.join("tm-4242-0.sock");
+    let published = Running {
+        published: Some(Box::new(ah_server::pidfile::DaemonPidFile {
+            pid: 4242,
+            version: "test".into(),
+            started_at: "now".into(),
+            control_sock: ah_home.join("daemon.sock"),
+            task_manager_sock: Some(layout.legacy.clone()),
+            task_manager_run_sock: Some(layout.run.clone()),
+            ..Default::default()
+        })),
+    };
+    let mut lines = Vec::new();
+    for state in [published, Starting] {
+        let sockets = daemon_task_manager_sockets(&state, layout.candidates());
+        let carried =
+            sandbox_task_manager_socket_dirs(Some(&recorder_socket), sockets.own_socket.as_deref());
+        lines.push(format!("{state:?} -> {sockets:?} -> carried {carried:?}"));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        assert_eq!(
+            sockets.own_socket.as_deref(),
+            Some(layout.run.as_path()),
+            "the wrapper is handed the run/task-manager/ socket; log: {}",
+            log.display()
+        );
+        assert_eq!(
+            carried,
+            vec![recorder_dir.clone(), run_dir.clone()],
+            "the sandbox carries run/task-manager/, never run/ or AH_HOME; log: {}",
+            log.display()
+        );
+        for handed in [&layout.run, &layout.legacy] {
+            assert!(
+                recorded_acp_requests_direct_route(
+                    AgentSoftware::Acp,
+                    true,
+                    Some(handed),
+                    &sockets.candidates
+                ),
+                "a recorder handed {} reports over the daemon's own socket; log: {}",
+                handed.display(),
+                log.display()
+            );
+        }
+    }
+}
+
+/// The macOS sandbox admits a connect to exactly the task-manager sockets the
+/// workload is handed — the recorder's and, on the direct route to the
+/// daemon's own socket, the daemon's `$AH_HOME/run/task-manager/task-manager.sock` — each as
+/// given and as Seatbelt resolves it (`/private/var/folders/…` for the
+/// temporary directory's `/var/folders/…`), and never a directory, the
+/// daemon's control socket or its ACP socket, even through a symbolic link.
+/// Before, the macOS arm named neither task-manager socket, so the Harbor ACP
+/// wrapper's connect was refused with `EPERM`.
+///
+/// Real directories and socket paths, no mocks: the helper's only input from
+/// the world is how each path resolves.
+///
+/// @tag acp
+/// @tag sandbox
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+/// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_sandbox_admits_exactly_the_task_manager_sockets_the_workload_is_handed() {
+    let log = create_test_log("macos-sandbox-admits-handed-task-manager-sockets");
+    // Every socket is handed through a symbolic link to its real directory,
+    // as `/var/folders/…` reaches `/private/var/folders/…`, so each has a
+    // resolved form distinct from the path it is handed as, wherever the
+    // temporary directory is.
+    let root = tempfile::tempdir().expect("scratch directory");
+    let real = root.path().join("real");
+    std::fs::create_dir_all(&real).expect("real directory");
+    let linked = root.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).expect("link to the real directory");
+    let ah_home = linked.join("ah-home");
+    let recorder_dir = linked.join("ah-task-create");
+    std::fs::create_dir_all(ah_home.join("run").join("task-manager"))
+        .expect("AH_HOME/run/task-manager");
+    std::fs::create_dir_all(&recorder_dir).expect("recorder socket directory");
+    let recorder_socket = recorder_dir.join("tm-4242-0.sock");
+    let daemon_socket = ah_home.join("run").join("task-manager").join("task-manager.sock");
+    let control_socket = ah_home.join("daemon.sock");
+    let custom_control_socket = ah_home.join("c.sock");
+    let acp_socket = recorder_dir.join("acp.sock");
+    let never_admitted = vec![control_socket.clone(), custom_control_socket.clone()];
+    let resolved = |socket: &Path| {
+        socket
+            .parent()
+            .expect("socket parent")
+            .canonicalize()
+            .expect("canonical socket directory")
+            .join(socket.file_name().expect("socket name"))
+    };
+    assert_ne!(
+        resolved(&daemon_socket),
+        daemon_socket,
+        "precondition: the linked directory resolves elsewhere ({})",
+        linked.display()
+    );
+    let mut lines = Vec::new();
+    let mut admitted = |recorder: Option<&Path>, agent: Option<&Path>| {
+        let forms = macos_sandbox_task_manager_sockets(recorder, agent, &never_admitted);
+        lines.push(format!(
+            "recorder={recorder:?} agent={agent:?} -> {forms:?}"
+        ));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        forms
+    };
+
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&daemon_socket)),
+        vec![
+            recorder_socket.clone(),
+            resolved(&recorder_socket),
+            daemon_socket.clone(),
+            resolved(&daemon_socket),
+        ],
+        "the direct route to the daemon's own socket: the recorder's socket and the daemon's, \
+         each as handed and resolved, and nothing else; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&recorder_socket)),
+        vec![recorder_socket.clone(), resolved(&recorder_socket)],
+        "the agent handed the recorder's own socket: admitted once; log: {}",
+        log.display()
+    );
+    for private in [&control_socket, &custom_control_socket, &acp_socket] {
+        assert_eq!(
+            admitted(Some(&recorder_socket), Some(private)),
+            vec![recorder_socket.clone(), resolved(&recorder_socket)],
+            "{} is the daemon's control or ACP socket and is never admitted, even when handed \
+             as a task-manager socket; log: {}",
+            private.display(),
+            log.display()
+        );
+    }
+    assert_eq!(
+        admitted(None, Some(&resolved(&control_socket))),
+        Vec::<PathBuf>::new(),
+        "the control socket by its resolved path is refused too; log: {}",
+        log.display()
+    );
+    // A handed socket that is itself a symbolic link to the control socket
+    // resolves to it, and is refused although neither its name nor the path
+    // it is handed as is the control socket's.
+    std::fs::write(&control_socket, b"").expect("stand-in for the control socket");
+    let linked_socket = recorder_dir.join("tm-link.sock");
+    std::os::unix::fs::symlink(&control_socket, &linked_socket)
+        .expect("link to the control socket");
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&linked_socket)),
+        vec![recorder_socket.clone(), resolved(&recorder_socket)],
+        "a socket linked to the control socket is never admitted; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        admitted(Some(Path::new("relative/tm.sock")), None),
+        Vec::<PathBuf>::new(),
+        "a relative path names no socket the profile can match; log: {}",
+        log.display()
+    );
+    assert!(
+        admitted(None, None).is_empty(),
+        "no socket, nothing admitted; log: {}",
+        log.display()
+    );
+}
+
 /// The daemon sockets a recorded ACP launch weighs come from the daemon that
 /// will serve it: a running daemon that published its PID file owns only the
 /// socket it advertises, while with no daemon, a stale PID file or a daemon
@@ -9664,7 +9945,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         ..Default::default()
     };
     let observe = |label: &str| {
-        let sockets = observe_daemon_task_manager_sockets(&pid_file, cold_start.clone());
+        let sockets = observe_daemon_task_manager_sockets(&pid_file, vec![cold_start.clone()]);
         let candidates = &sockets.candidates;
         let direct_for_cold_start = recorded_acp_requests_direct_route(
             AgentSoftware::Acp,

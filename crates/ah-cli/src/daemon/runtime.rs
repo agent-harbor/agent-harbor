@@ -454,6 +454,89 @@ fn manager_spawn_from_env(
     })
 }
 
+/// The task-manager sockets a daemon serves (`specs/Auto-Daemonization.md`
+/// AD-AREQ10 and § Sockets and ports).
+///
+/// A daemon with its own `AH_HOME` (and no `AH_SOCKET_DIR`) configured with
+/// either of that home's task-manager sockets — the default
+/// `$AH_HOME/run/task-manager/task-manager.sock`, or the transition path
+/// `$AH_HOME/task-manager.sock` that an older recorder spawns it with and a
+/// hot-upgrade successor inherits from a predecessor's PID file — serves
+/// both. Every other daemon serves the one it is configured with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskManagerSockets {
+    /// The bind and registration order: the transition path first, so that
+    /// an in-place exec passes it first and an image that predates `run/`,
+    /// which takes the first task-manager socket by role alone, takes the
+    /// path it knows.
+    bind_order: Vec<PathBuf>,
+    /// `$AH_HOME/run/task-manager/task-manager.sock`, when served.
+    run: Option<PathBuf>,
+}
+
+impl TaskManagerSockets {
+    /// The sockets of a daemon configured with `configured` (absolute, or
+    /// `None` without recording), in this process's environment.
+    fn for_daemon(configured: Option<&Path>) -> Self {
+        let layout = ah_core::task_manager_wire::ah_home_task_manager_sockets().map(|layout| {
+            ah_core::task_manager_wire::AhHomeTaskManagerSockets {
+                run: absolutize(&layout.run),
+                legacy: absolutize(&layout.legacy),
+            }
+        });
+        Self::of(configured, layout.as_ref())
+    }
+
+    /// [`Self::for_daemon`] with the `AH_HOME` layout passed in.
+    pub(crate) fn of(
+        configured: Option<&Path>,
+        layout: Option<&ah_core::task_manager_wire::AhHomeTaskManagerSockets>,
+    ) -> Self {
+        let Some(configured) = configured else {
+            return Self {
+                bind_order: Vec::new(),
+                run: None,
+            };
+        };
+        match ah_core::task_manager_wire::daemon_task_manager_socket_paths(configured, layout)
+            .as_slice()
+        {
+            [run, legacy] => Self {
+                bind_order: vec![legacy.clone(), run.clone()],
+                run: Some(run.clone()),
+            },
+            paths => Self {
+                bind_order: paths.to_vec(),
+                run: None,
+            },
+        }
+    }
+
+    /// Every socket, in bind and registration order.
+    pub(crate) fn bind_order(&self) -> std::slice::Iter<'_, PathBuf> {
+        self.bind_order.iter()
+    }
+
+    /// The PID file's `task_manager_sock`: the transition path when both are
+    /// served (older readers read only that field), else the one socket.
+    pub(crate) fn advertised(&self) -> Option<&PathBuf> {
+        self.bind_order.first()
+    }
+
+    /// The PID file's `task_manager_run_sock`.
+    pub(crate) fn run(&self) -> Option<&PathBuf> {
+        self.run.as_ref()
+    }
+
+    /// Serve the transition path alone: the `run/` socket's directory was
+    /// refused (AD-AREQ10).
+    pub(crate) fn drop_run(&mut self) {
+        if let Some(run) = self.run.take() {
+            self.bind_order.retain(|path| *path != run);
+        }
+    }
+}
+
 /// Removal of a stale on-disk socket file before rebinding it.
 ///
 /// On Unix an abandoned `AF_UNIX` path blocks `bind()` until it is unlinked, so
@@ -1126,6 +1209,49 @@ async fn key_daemon_database() -> Result<()> {
         return Ok(());
     }
     let path = opened_daemon_database();
+    // Once per file per process: the fleet hub's access point keys before it
+    // opens the file for its fleet service, and the unified server it then
+    // runs reaches this again (`key_daemon_database_before_opening`).
+    let once = {
+        let mut keyed = KEYED_DATABASES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match keyed.iter().find(|(keyed, _)| *keyed == path) {
+            Some((_, once)) => std::sync::Arc::clone(once),
+            None => {
+                let once = std::sync::Arc::new(tokio::sync::OnceCell::new());
+                keyed.push((path.clone(), std::sync::Arc::clone(&once)));
+                once
+            }
+        }
+    };
+    once.get_or_init(|| async {
+        key_daemon_database_at(path).await.map_err(|error| format!("{error:#}"))
+    })
+    .await
+    .clone()
+    .map_err(anyhow::Error::msg)
+}
+
+/// The databases this process has keyed (or tried to), each with the
+/// outcome of its one keying ([`key_daemon_database`]).
+type KeyedDatabases = Vec<(
+    std::path::PathBuf,
+    std::sync::Arc<tokio::sync::OnceCell<Result<(), String>>>,
+)>;
+static KEYED_DATABASES: std::sync::Mutex<KeyedDatabases> = std::sync::Mutex::new(Vec::new());
+
+/// SDS3 item 11 (`specs/Encrypted-Chat-History-Database.md` § "Who loads the
+/// daemon key"): key `daemon.sqlite` before a caller outside the unified
+/// server opens it. The fleet hub's access point (`ah server start
+/// --fleet-listen --db-path`) opens the file for its fleet service before it
+/// runs the unified server; opened first, that pool would be "another
+/// process's" to the conversion, which would then never run. The unified
+/// server's own keying is the same call and does nothing a second time.
+pub(crate) async fn key_daemon_database_before_opening() -> Result<()> {
+    key_daemon_database().await
+}
+
+/// [`key_daemon_database`]'s one keying of `path`.
+async fn key_daemon_database_at(path: std::path::PathBuf) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the directory of {}", path.display()))?;
@@ -1430,6 +1556,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let control_sock_path = absolutize(&control_sock_path);
     let acp_sock_path = acp_sock_path.as_deref().map(absolutize);
     let task_manager_sock_path = task_manager_sock_path.as_deref().map(absolutize);
+    // Every task-manager socket this daemon serves, in the order it binds and
+    // registers them: for a daemon with its own `AH_HOME` configured with
+    // either of its sockets, both — the transition path
+    // `$AH_HOME/task-manager.sock` first, then `$AH_HOME/run/task-manager/task-manager.sock`
+    // (`specs/Auto-Daemonization.md` AD-AREQ10) — otherwise the one
+    // configured. Registered in this order, an in-place exec passes the
+    // transition path first, which is the one an image that predates `run/`
+    // takes ([`TaskManagerSockets`]).
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut task_manager_socks = TaskManagerSockets::for_daemon(task_manager_sock_path.as_deref());
 
     ah_server::paths::ensure_parent_dir(&pid_file_path)
         .with_context(|| format!("creating parent dir for {}", pid_file_path.display()))?;
@@ -1449,7 +1585,45 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         ah_server::paths::ensure_parent_dir(acp)
             .with_context(|| format!("creating parent dir for {}", acp.display()))?;
     }
-    if let Some(tm) = task_manager_sock_path.as_ref() {
+    // The `run/` socket's leaf directory, `$AH_HOME/run/task-manager/`, is
+    // created owner-only before anything binds in it, or refused when it
+    // exists and is not a `0700` directory this user owns (AD-AREQ10, AQ7
+    // (b)). Only when no `run/` listener was passed: an image an in-place
+    // exec started from a build with `run/` adopts that listener, and one
+    // started from an older build (which passes only the transition path),
+    // like an overlapping hand-over's successor, runs no other step that
+    // creates the directory, so it is made here too.
+    //
+    // A refused leaf does not fail the start (the manager's ruling of
+    // 2026-11-25): the daemon binds nothing there, serves the transition
+    // path alone, logs the path and the reason, and publishes the reason in
+    // its PID file (`task_manager_run_sock_problem`), which `ah daemon
+    // status` prints and the `daemon` health check reports. The same holds
+    // on a fresh start and in a hand-over.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut task_manager_run_sock_problem: Option<String> = None;
+    #[cfg(unix)]
+    if let Some(run) = task_manager_socks.run().cloned() {
+        if !super::exec_in_place::adopted(super::exec_in_place::ListenerRole::TaskManager, &run) {
+            if let Some(dir) = run.parent() {
+                if let Err(error) = ah_core::task_manager_wire::ensure_private_socket_dir(dir) {
+                    warn!(
+                        path = %dir.display(),
+                        %error,
+                        "not binding the task-manager socket in its run/ directory; serving \
+                         the transition path alone"
+                    );
+                    task_manager_run_sock_problem = Some(error.to_string());
+                    task_manager_socks.drop_run();
+                }
+            }
+        }
+    }
+    // Every other socket directory is created owner-only as before.
+    for tm in task_manager_socks.bind_order() {
+        if task_manager_socks.run() == Some(tm) {
+            continue;
+        }
         ah_server::paths::ensure_parent_dir(tm)
             .with_context(|| format!("creating parent dir for {}", tm.display()))?;
     }
@@ -1677,16 +1851,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // A socket an in-place exec passed is this image's own and stays bound.
     let refuse_live = !is_upgrade_successor && daemon_has_own_state_root();
     use super::exec_in_place::{ListenerRole, adopted};
-    if !adopted(ListenerRole::Control) {
+    if !adopted(ListenerRole::Control, &control_sock_path) {
         remove_stale_socket_file(&control_sock_path, refuse_live).await?;
     }
-    if let Some(acp) = acp_sock_path.as_ref().filter(|_| !adopted(ListenerRole::Acp)) {
+    if let Some(acp) = acp_sock_path.as_ref().filter(|acp| !adopted(ListenerRole::Acp, acp)) {
         remove_stale_socket_file(acp, refuse_live).await?;
     }
-    if let Some(tm) =
-        task_manager_sock_path.as_ref().filter(|_| !adopted(ListenerRole::TaskManager))
-    {
-        remove_stale_socket_file(tm, refuse_live).await?;
+    for tm in task_manager_socks.bind_order() {
+        if !adopted(ListenerRole::TaskManager, tm) {
+            remove_stale_socket_file(tm, refuse_live).await?;
+        }
     }
 
     startup.step("reading the REST API keys");
@@ -2094,6 +2268,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             inbox: configured_inbox_settings(),
             manager_agent: Some(manager.agent),
             manager_account: manager.account,
+            manager_executor: manager.executor,
             manager_acp_command: manager.acp_command,
             manager_agent_ui_style: manager.agent_ui_style,
             manager_event_forks: manager.event_forks,
@@ -3355,25 +3530,26 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     //
     // If bind fails we have NOT written the PID file yet, so the
     // unhappy path also cannot leak a stale PID file.
-    let mut bind_paths: Vec<PathBuf> = Vec::with_capacity(3);
+    let mut bind_paths: Vec<PathBuf> = Vec::with_capacity(4);
     bind_paths.push(control_sock_path.clone());
     if let Some(p) = acp_sock_path.as_ref() {
         bind_paths.push(p.clone());
     }
-    if let Some(p) = task_manager_sock_path.as_ref() {
-        bind_paths.push(p.clone());
-    }
+    bind_paths.extend(task_manager_socks.bind_order().cloned());
     // The roles of the paths, in the same order: an in-place exec passes
-    // (and the next image takes) each socket by role.
+    // (and the next image takes) each socket by role and bound path, so a
+    // passed socket is adopted only at the path it is bound to; a path no
+    // passed socket is bound at (`run/`, after an image that predates it)
+    // is bound afresh.
     let ipc_roles: Vec<(PathBuf, ListenerRole)> =
         std::iter::once((control_sock_path.clone(), ListenerRole::Control))
             .chain(acp_sock_path.clone().map(|p| (p, ListenerRole::Acp)))
-            .chain(task_manager_sock_path.clone().map(|p| (p, ListenerRole::TaskManager)))
+            .chain(task_manager_socks.bind_order().cloned().map(|p| (p, ListenerRole::TaskManager)))
             .collect();
     let role_of =
         |path: &Path| ipc_roles.iter().find(|(p, _)| p.as_path() == path).map(|(_, role)| *role);
     let mut pre_bound = ah_server::lifecycle::bind_paths_adopting(bind_paths, |path| {
-        role_of(path).and_then(super::exec_in_place::adopt_ipc_listener)
+        role_of(path).and_then(|role| super::exec_in_place::adopt_ipc_listener(role, path))
     })
     .context("binding daemon IPC listeners")?;
     for listener in &pre_bound.listeners {
@@ -3681,7 +3857,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let mut shutdown_aggregator: Option<AggregatorShutdownOnDrop> = None;
     let mut shutdown_direct_upstream: Option<ah_server::direct_upstream::DirectUpstream> = None;
     if task_manager_sock_path.is_some() {
-        let tm_pre = pre_iter.next().expect("task-manager pre-bound listener must be present");
+        // One listener per task-manager socket (two for an `AH_HOME` daemon,
+        // AD-AREQ10), the last of the pre-bound listeners, each served by the
+        // same aggregator.
+        let tm_pres: Vec<_> = pre_iter.by_ref().collect();
+        assert!(
+            !tm_pres.is_empty(),
+            "task-manager pre-bound listener must be present"
+        );
         let recordings_dir = recordings_dir
             .clone()
             .unwrap_or_else(ah_server::recorder::default_recordings_dir);
@@ -3907,23 +4090,26 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 },
             );
         }
-        info!(
-            path = %tm_pre.socket_path.display(),
-            "daemon recording aggregator listening"
-        );
-        handlers.push(
-            ah_server::lifecycle::BoundListenerWithHandler::new_with_peer(
-                tm_pre,
-                move |stream, peer| {
-                    let agg = aggregator.clone();
-                    async move {
-                        if let Err(err) = agg.handle_connection_from(stream, peer).await {
-                            warn!(?err, "task_manager_sock session ended with error");
+        for tm_pre in tm_pres {
+            info!(
+                path = %tm_pre.socket_path.display(),
+                "daemon recording aggregator listening"
+            );
+            let aggregator = aggregator.clone();
+            handlers.push(
+                ah_server::lifecycle::BoundListenerWithHandler::new_with_peer(
+                    tm_pre,
+                    move |stream, peer| {
+                        let agg = aggregator.clone();
+                        async move {
+                            if let Err(err) = agg.handle_connection_from(stream, peer).await {
+                                warn!(?err, "task_manager_sock session ended with error");
+                            }
                         }
-                    }
-                },
-            ),
-        );
+                    },
+                ),
+            );
+        }
     }
 
     // The commit point of an in-place hand-over: every step that can still
@@ -3988,7 +4174,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         rest: rest_endpoint.clone(),
         fleet: None,
         acp_sock: acp_sock_path.clone(),
-        task_manager_sock: task_manager_sock_path.clone(),
+        // AD-AREQ10: the transition path stays in the field every reader
+        // knows; `run/` is the new field a current client prefers.
+        task_manager_sock: task_manager_socks.advertised().cloned(),
+        task_manager_run_sock: task_manager_socks.run().cloned(),
+        task_manager_run_sock_problem: task_manager_run_sock_problem.clone(),
         // The database the REST server opened, from the same function, so a
         // command acting on this server writes beside it (SETPW-AREQ1).
         database: Some(opened_daemon_database()),
@@ -4213,6 +4403,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         .filter(|ctx| !ctx.declared.entries.is_empty() || ctx.declared.vault_join.is_some())
         .map(|ctx| tokio::spawn(crate::fleet::declared::maintain(ctx, fleet_pool.clone())));
 
+    // The crash-recovery sweep of the lease directory runs here, once per
+    // host, on start and every `DAEMON_SWEEP_PERIOD`, instead of at the start
+    // of every short-lived `ah` (`specs/Auto-Daemonization.md` R5). Each
+    // sweep stamps the directory, which is what tells those processes to
+    // skip theirs; a daemon that stops stamping hands the sweep back to them
+    // within `SWEEP_INTERVAL`.
+    #[cfg(unix)]
+    let lease_sweeper = crate::live_anti_halting::spawn_daemon_lease_sweeper();
+
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
     // Every readiness invariant now holds (PID file written, all IPC endpoints bound, the
     // accept loop pumping, REST serving), so this is the precise "serving" point.
@@ -4244,7 +4443,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .collect(),
         sockets: std::iter::once(control_sock_path.clone())
             .chain(acp_sock_path.clone())
-            .chain(task_manager_sock_path.clone())
+            .chain(task_manager_socks.bind_order().cloned())
             .map(super::shutdown::OwnedSocket::bound)
             .collect(),
     };
@@ -4433,6 +4632,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         handle.abort();
         let _ = handle.await;
     }
+    // A sweep in flight on the blocking pool finishes within its budget; the
+    // runtime's bounded shutdown covers it.
+    #[cfg(unix)]
+    lease_sweeper.abort();
     {
         let announced = crate::server::enrollment_pool::broadcast_goodbye(
             fleet_pool.handles(),

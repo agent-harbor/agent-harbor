@@ -17,7 +17,7 @@
 //! See `specs/Sensitive-Data-Sources.md` § "Step-up, budgets, masking and
 //! audit as implemented (SDS6)".
 
-use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use ah_config_types::data_sources::{
@@ -423,9 +423,11 @@ impl PassphraseArgs {
     }
 }
 
-/// Read a passphrase from `file` (its first line) or, without one, from the
-/// terminal with echo off (or from standard input when it is not a terminal).
-#[allow(clippy::disallowed_methods)] // user-facing prompts and results (specs/Logging-Guidelines.md)
+/// Read a passphrase from `file` (its first line) or, without one, through the
+/// shared secret prompt (CRED-AREQ11, [`ah_secret_prompt::read_secret`]): on a
+/// terminal with echo off, restored on every exit path including Ctrl-C;
+/// from a standard input that is not a terminal, one line without its
+/// terminator (the prompt then is not shown).
 pub(crate) fn read_passphrase(file: Option<&Path>, prompt: &str) -> Result<Zeroizing<String>> {
     if let Some(path) = file {
         let text = Zeroizing::new(
@@ -434,62 +436,8 @@ pub(crate) fn read_passphrase(file: Option<&Path>, prompt: &str) -> Result<Zeroi
         let first = text.lines().next().unwrap_or_default();
         return Ok(Zeroizing::new(first.to_string()));
     }
-    let stdin = std::io::stdin();
-    let interactive = stdin.is_terminal();
-    if interactive {
-        eprint!("{prompt}: ");
-        let _ = std::io::stderr().flush();
-    }
-    let _echo = interactive.then(EchoOff::new).flatten();
-    let mut line = Zeroizing::new(String::new());
-    stdin.lock().read_line(&mut line).context("reading the passphrase")?;
-    if interactive {
-        eprintln!();
-    }
-    Ok(Zeroizing::new(
-        line.trim_end_matches(['\n', '\r']).to_string(),
-    ))
-}
-
-/// Terminal echo turned off for as long as this lives (Unix).
-struct EchoOff {
-    #[cfg(unix)]
-    saved: libc::termios,
-}
-
-impl EchoOff {
-    #[cfg(unix)]
-    fn new() -> Option<Self> {
-        // SAFETY: tcgetattr/tcsetattr on standard input with a zeroed termios
-        // the call fills in; failure leaves echo as it was.
-        unsafe {
-            let mut saved: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) != 0 {
-                return None;
-            }
-            let mut quiet = saved;
-            quiet.c_lflag &= !libc::ECHO;
-            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) != 0 {
-                return None;
-            }
-            Some(Self { saved })
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn new() -> Option<Self> {
-        None
-    }
-}
-
-impl Drop for EchoOff {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        // SAFETY: restores the attributes saved by `new`.
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
-        }
-    }
+    ah_secret_prompt::read_secret(&format!("{prompt}: "), ah_secret_prompt::PipedPrompt::Hide)
+        .context("reading the passphrase")
 }
 
 /// Step up with the current passphrase (or, failing that, the OS prompt) when

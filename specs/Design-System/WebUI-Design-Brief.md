@@ -1,10 +1,10 @@
-<!-- cspell:words cardless maximizable lightbox keycaps autohide -->
+<!-- cspell:words cardless maximizable lightbox keycaps autohide configuraton -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # WebUI — Design Brief
 
 **Inherits**: [Design-System.md](Design-System.md) and the two themes,
-[Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) (default) and
+[Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) and
 [Theme-Light-Figma.md](Theme-Light-Figma.md). Every per-surface brief in
 [WebUI/](WebUI/README.md) inherits this one: it adds requirements, it never
 relaxes them.
@@ -426,10 +426,13 @@ the actual surface the element sits on (the chrome surface
   runs while the terminal is shown
   ([TDP-AREQ15](../WebUI-Task-Details-Page.md#tdp-areq15-no-infinite-animation-runs-while-the-terminal-is-shown));
   running pies rotate slowly (twice the 2026-11-18 period).
-- **WUI-HF-12 Reduced motion.** Under `prefers-reduced-motion: reduce` every
-  transition is instant or a plain ≤ 100 ms fade, pies and the strip's live
-  marker are static (state still shown by colour + glyph), `animate-ping`/
-  `animate-pulse` are off, and smooth scrolling is off.
+- **WUI-HF-12 Reduced motion.** While motion is off (`data-motion="off"`:
+  `ui.motion` is Off, or System on an OS that asks for reduced motion;
+  [Design-System.md § Motion](Design-System.md#motion); the operator,
+  2026-11-25: "The use of animations should be controlled by a configuraton
+  value everywhere") every transition and animation has zero length, pies
+  and the strip's live marker are static (state still shown by colour +
+  glyph), `animate-ping`/`animate-pulse` are off, and scrolling is instant.
 
 ## Evaluation criteria
 

@@ -288,6 +288,28 @@ class AssembleMacosAppTests(TestCase):
             self.assertEqual(plist["CFBundleIdentifier"], bundle_id)
             self.assertFalse((frameworks / f"Electron Helper{suffix}.app").exists())
 
+    def test_source_revision_is_stamped_into_the_packaged_package_json(self) -> None:
+        # specs/Packaging.md § "Version and revision stamp": the app reads
+        # agentHarbor.revision from Resources/app/package.json. The payload
+        # is a read-only store path in the Nix build, so it stays unchanged.
+        _make_read_only(self.payload)
+        app = self.run_assemble(source_revision="0123456789abcdef0123456789abcdef01234567")
+        packaged = json.loads((app / "Contents/Resources/app/package.json").read_text())
+        self.assertEqual(packaged, {"main": "dist-electron/index.js", "agentHarbor": {"revision": "0123456789ab"}})
+        self.assertEqual(json.loads((self.payload / "package.json").read_text()), {"main": "dist-electron/index.js"})
+
+    def test_without_a_source_revision_the_payload_is_copied_as_is(self) -> None:
+        app = self.run_assemble()
+        packaged = json.loads((app / "Contents/Resources/app/package.json").read_text())
+        self.assertEqual(packaged, {"main": "dist-electron/index.js"})
+
+    def test_a_source_revision_that_is_not_a_commit_is_rejected(self) -> None:
+        for revision in ("unknown", "0123456", "0123456789abcdef0123456789abcdef01234567-dirty"):
+            with self.subTest(revision=revision):
+                with self.assertRaisesRegex(assemble_macos_app.AssemblyError, "source revision"):
+                    self.run_assemble(source_revision=revision)
+                self.assertFalse(self.output.exists())
+
     def test_missing_resource_is_an_error(self) -> None:
         with self.assertRaisesRegex(assemble_macos_app.AssemblyError, "does not exist"):
             self.run_assemble(resources=[(self.tmp / "absent", "cli/ah")])

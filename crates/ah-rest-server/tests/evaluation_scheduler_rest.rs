@@ -617,24 +617,6 @@ async fn test_manager_request_survives_an_update_and_a_restart() {
     assert_eq!(stored.manager_request, Some(manager));
 }
 
-/// Run a test body on `ah_core`'s entrypoint stack, with a two-worker
-/// runtime whose workers get the same stack. A server-starting test
-/// overflows the default 2 MiB test-thread stack on some builds
-/// (`issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org`);
-/// this is that issue's workaround until the harness or the router is fixed.
-fn on_entrypoint_stack<F: std::future::Future<Output = ()> + 'static>(body: fn() -> F) {
-    ah_core::async_entrypoint::run_on_entrypoint_stack("scheduler-test", move || {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
-            .enable_all()
-            .build()
-            .expect("build the test's runtime")
-            .block_on(Box::pin(body()));
-    })
-    .expect("start the test's thread");
-}
-
 /// An interactive session carries the Manager's consent as a task does
 /// (`specs/Manager-Agent.md` FM-AREQ8, the operator's decision of
 /// 2026-11-24): `POST /api/v1/sessions` takes the task's `manager` block and
@@ -642,12 +624,8 @@ fn on_entrypoint_stack<F: std::future::Future<Output = ()> + 'static>(body: fn()
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline
-#[test]
-fn e2e_a_created_session_keeps_its_manager_consent_across_a_restart() {
-    on_entrypoint_stack(e2e_a_created_session_keeps_its_manager_consent_across_a_restart_body);
-}
-
-async fn e2e_a_created_session_keeps_its_manager_consent_across_a_restart_body() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_created_session_keeps_its_manager_consent_across_a_restart() {
     use ah_domain_types::{AutoAnswerCategory, AutoAnswerTiming};
     use ah_rest_api_contract::ManagerRequest;
     use ah_rest_server::models::DatabaseSessionStore;
@@ -902,12 +880,8 @@ async fn e2e_scheduler_answers_a_permission_gate_under_permissions() {
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Agent-Question-Automation.md#delivering-to-a-held-question
-#[test]
-fn e2e_scheduler_answers_a_native_tui_question_through_its_recorder() {
-    on_entrypoint_stack(e2e_scheduler_answers_a_native_tui_question_through_its_recorder_body);
-}
-
-async fn e2e_scheduler_answers_a_native_tui_question_through_its_recorder_body() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_a_native_tui_question_through_its_recorder() {
     use ah_domain_types::AutoAnswerCategory;
     let mut log = TestLog::new("native-tui-question");
     let fixture = Fixture::answering("JWT (Recommended)").await;
@@ -929,12 +903,8 @@ async fn e2e_scheduler_answers_a_native_tui_question_through_its_recorder_body()
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
-#[test]
-fn e2e_scheduler_never_answers_a_native_tui_gate_under_questions_alone() {
-    on_entrypoint_stack(e2e_scheduler_never_answers_a_native_tui_gate_under_questions_alone_body);
-}
-
-async fn e2e_scheduler_never_answers_a_native_tui_gate_under_questions_alone_body() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_never_answers_a_native_tui_gate_under_questions_alone() {
     use ah_domain_types::AutoAnswerCategory;
     let mut log = TestLog::new("native-tui-gate-under-questions");
     let fixture = Fixture::answering("Yes, run it.").await;
@@ -955,15 +925,8 @@ async fn e2e_scheduler_never_answers_a_native_tui_gate_under_questions_alone_bod
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
-#[test]
-fn e2e_scheduler_answers_a_native_tui_gate_under_permissions_with_its_allow_once_option() {
-    on_entrypoint_stack(
-        e2e_scheduler_answers_a_native_tui_gate_under_permissions_with_its_allow_once_option_body,
-    );
-}
-
-async fn e2e_scheduler_answers_a_native_tui_gate_under_permissions_with_its_allow_once_option_body()
-{
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_a_native_tui_gate_under_permissions_with_its_allow_once_option() {
     use ah_domain_types::AutoAnswerCategory;
     let mut log = TestLog::new("native-tui-gate-under-permissions");
     let fixture = Fixture::answering("Yes, run it.").await;

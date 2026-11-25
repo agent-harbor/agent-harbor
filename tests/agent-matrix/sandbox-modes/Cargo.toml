@@ -30,6 +30,11 @@ path = "tests/grok_sandbox_modes.rs"
 harness = true
 
 [[test]]
+name = "minimax_code_sandbox_modes"
+path = "tests/minimax_code_sandbox_modes.rs"
+harness = true
+
+[[test]]
 name = "zcode_sandbox_modes"
 path = "tests/zcode_sandbox_modes.rs"
 harness = true

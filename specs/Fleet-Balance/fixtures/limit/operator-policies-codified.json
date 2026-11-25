@@ -1,0 +1,10 @@
+{
+  "from": "2026-11-17T11:30:00Z",
+  "to": "2026-11-24T11:30:00Z",
+  "count": 15,
+  "by_destination": {
+    "behavior_file": 7,
+    "spec": 5,
+    "knowledge_base": 3
+  }
+}

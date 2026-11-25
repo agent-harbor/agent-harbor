@@ -259,6 +259,14 @@ fn decode_node(id: NodeId, data: &str) -> FsResult<Node> {
 struct PBranch {
     root: u64,
     parent_snapshot: Option<String>,
+    /// Genesis parent (absent in stores written before WA3b D1).
+    #[serde(default)]
+    parent_branch: Option<String>,
+    /// The scope that created it (absent in stores written before WA3b A2's
+    /// persisted scope; such a branch was created outside every bound
+    /// channel's recorded scope, which fails closed).
+    #[serde(default)]
+    created_within: Vec<String>,
     name: Option<String>,
     materialization_mode: MaterializationMode,
     sealed_from_lower: bool,
@@ -277,12 +285,21 @@ struct PSnapshot {
     opaque_dirs: Vec<PathBuf>,
     sealed_from_lower: bool,
     implicit: bool,
+    /// The branch the snapshot was taken of (absent in stores written before
+    /// WA3b D1).
+    #[serde(default)]
+    source_branch: Option<String>,
+    /// The scopes that created it (absent in older stores).
+    #[serde(default)]
+    created_within: Vec<String>,
 }
 
 fn encode_branch(b: &Branch) -> FsResult<String> {
     serde_json::to_string(&PBranch {
         root: b.root_id.0,
         parent_snapshot: b.parent_snapshot.map(|s| hex::encode(s.0)),
+        parent_branch: b.parent_branch.map(|id| id.to_string()),
+        created_within: b.created_within.iter().map(ToString::to_string).collect(),
         name: b.name.clone(),
         materialization_mode: b.materialization_mode,
         sealed_from_lower: b.sealed_from_lower,
@@ -307,6 +324,8 @@ fn decode_branch(id: BranchId, data: &str) -> FsResult<Branch> {
         id,
         root_id: NodeId(p.root),
         parent_snapshot,
+        parent_branch: decode_branch_ref(p.parent_branch.as_deref())?,
+        created_within: decode_branch_refs(&p.created_within)?,
         name: p.name,
         materialization_mode: p.materialization_mode,
         sealed_from_lower: p.sealed_from_lower,
@@ -326,6 +345,8 @@ fn encode_snapshot(s: &Snapshot) -> FsResult<String> {
         opaque_dirs: s.opaque_dirs.iter().cloned().collect(),
         sealed_from_lower: s.sealed_from_lower,
         implicit: s.implicit,
+        source_branch: s.source_branch.map(|id| id.to_string()),
+        created_within: s.created_within.iter().map(ToString::to_string).collect(),
     })
     .map_err(json_err)
 }
@@ -341,7 +362,24 @@ fn decode_snapshot(id: SnapshotId, data: &str) -> FsResult<Snapshot> {
         opaque_dirs: p.opaque_dirs.into_iter().collect(),
         sealed_from_lower: p.sealed_from_lower,
         implicit: p.implicit,
+        source_branch: decode_branch_ref(p.source_branch.as_deref())?,
+        created_within: decode_branch_refs(&p.created_within)?,
     })
+}
+
+/// Recorded branch ids, as `BranchId`'s display form wrote them.
+fn decode_branch_refs(values: &[String]) -> FsResult<Vec<BranchId>> {
+    values
+        .iter()
+        .map(|text| text.parse::<BranchId>().map_err(|_| FsError::InvalidArgument))
+        .collect()
+}
+
+/// A recorded branch id, as `BranchId`'s display form wrote it.
+fn decode_branch_ref(value: Option<&str>) -> FsResult<Option<BranchId>> {
+    value
+        .map(|text| text.parse::<BranchId>().map_err(|_| FsError::InvalidArgument))
+        .transpose()
 }
 
 // ── The store ────────────────────────────────────────────────────────────

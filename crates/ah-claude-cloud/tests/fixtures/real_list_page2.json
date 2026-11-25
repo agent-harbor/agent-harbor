@@ -1,0 +1,755 @@
+{
+  "data": [
+    {
+      "config": {
+        "mcp_connector_ids": [],
+        "model": "scrubbed-1",
+        "origin": "claude_scrubbed2",
+        "outcomes": [
+          {
+            "git_info": {
+              "branches": [
+                "claude/scrubbed-146"
+              ],
+              "host": "scrubbed-4",
+              "ref": null,
+              "repo": "scrubbed-5",
+              "type": "github"
+            },
+            "type": "git_repository"
+          }
+        ],
+        "sources": [
+          {
+            "revision": "scrubbed-6",
+            "sparse_checkout_exclude_patterns": [],
+            "sparse_checkout_paths": [],
+            "type": "git_repository",
+            "url": "https://example.invalid/scrubbed-7"
+          }
+        ]
+      },
+      "connection_status": "disconnected",
+      "conversation_service_available": true,
+      "created_at": "2026-11-19T15:02:18.201296Z",
+      "environment_id": "env_scrubbed8",
+      "environment_kind": "anthropic_cloud",
+      "external_metadata": {
+        "autocompact_state": {
+          "effective_window": 980000,
+          "enabled": true,
+          "enforced": true,
+          "source": "scrubbed-9",
+          "threshold": 901600
+        },
+        "container_cc_version": "scrubbed-10",
+        "context_usage": {
+          "max_tokens": 1000000,
+          "used_tokens": 200395
+        },
+        "cross_session_inbound": "scrubbed-11",
+        "current_branches": {
+          "": "claude/scrubbed-146"
+        },
+        "last_served_model": "scrubbed-1",
+        "post_turn_summary": {
+          "needs_action": "scrubbed-48",
+          "recent_action": "scrubbed-4",
+          "status_category": "need_input",
+          "status_detail": "scrubbed-48"
+        },
+        "rate_limit_info": {
+          "isUsingOverage": false,
+          "rateLimitType": "five_hour",
+          "resetsAt": 1795159200,
+          "status": "allowed"
+        },
+        "turn_handoff": {
+          "no_query_first": true,
+          "requires_rewind_request_id": true,
+          "shared_message_id": true,
+          "staged_files": true,
+          "tools": [
+            "scrubbed-17",
+            "scrubbed-18",
+            "scrubbed-19",
+            "scrubbed-20",
+            "scrubbed-21",
+            "scrubbed-22",
+            "scrubbed-23",
+            "scrubbed-24",
+            "scrubbed-25",
+            "scrubbed-26",
+            "scrubbed-27",
+            "scrubbed-28",
+            "scrubbed-29",
+            "scrubbed-30",
+            "scrubbed-31",
+            "scrubbed-32",
+            "mcp_scrubbed33",
+            "mcp_scrubbed34",
+            "mcp_scrubbed35",
+            "mcp_scrubbed36",
+            "mcp_scrubbed37",
+            "mcp_scrubbed38",
+            "mcp_scrubbed39",
+            "mcp_scrubbed40",
+            "mcp_scrubbed41"
+          ],
+          "v": 1,
+          "worker_epoch": 3
+        },
+        "usage": {
+          "cache_read_tokens": 10604747,
+          "cache_write_tokens": 250187,
+          "cost_usd": 8.2822503,
+          "input_tokens": 1154,
+          "output_tokens": 63570
+        }
+      },
+      "id": "cse_scrubbed147",
+      "last_event_at": "2026-11-20T03:00:32.224905Z",
+      "participants": [],
+      "relations": [],
+      "status": "active",
+      "status_bucket": "blocked",
+      "status_line": "scrubbed-48",
+      "tags": [
+        "scrubbed-43",
+        "scrubbed-44"
+      ],
+      "title": "scrubbed-148",
+      "unavailable_actions": [],
+      "unread": true,
+      "updated_at": "2026-11-20T03:04:57.215119Z",
+      "user_message_count": "scrubbed-46",
+      "worker_status": "idle"
+    },
+    {
+      "config": {
+        "mcp_connector_ids": [],
+        "model": "scrubbed-1",
+        "origin": "claude_scrubbed2",
+        "outcomes": [
+          {
+            "git_info": {
+              "branches": [
+                "claude/scrubbed-149"
+              ],
+              "host": "scrubbed-4",
+              "ref": null,
+              "repo": "scrubbed-5",
+              "type": "github"
+            },
+            "type": "git_repository"
+          }
+        ],
+        "sources": [
+          {
+            "revision": "scrubbed-6",
+            "sparse_checkout_exclude_patterns": [],
+            "sparse_checkout_paths": [],
+            "type": "git_repository",
+            "url": "https://example.invalid/scrubbed-7"
+          }
+        ]
+      },
+      "connection_status": "disconnected",
+      "conversation_service_available": true,
+      "created_at": "2026-11-19T14:46:18.223940Z",
+      "environment_id": "env_scrubbed8",
+      "environment_kind": "anthropic_cloud",
+      "external_metadata": {
+        "autocompact_state": {
+          "effective_window": 980000,
+          "enabled": true,
+          "enforced": true,
+          "source": "scrubbed-9",
+          "threshold": 901600
+        },
+        "container_cc_version": "scrubbed-10",
+        "context_usage": {
+          "max_tokens": 1000000,
+          "used_tokens": 291070
+        },
+        "cross_session_inbound": "scrubbed-11",
+        "current_branches": {
+          "": "claude/scrubbed-149"
+        },
+        "last_served_model": "scrubbed-1",
+        "post_turn_summary": {
+          "needs_action": "scrubbed-150",
+          "recent_action": "scrubbed-4",
+          "status_category": "need_input",
+          "status_detail": "scrubbed-150"
+        },
+        "rate_limit_info": {
+          "isUsingOverage": false,
+          "rateLimitType": "five_hour",
+          "resetsAt": 1795159200,
+          "status": "allowed"
+        },
+        "turn_handoff": {
+          "no_query_first": true,
+          "requires_rewind_request_id": true,
+          "shared_message_id": true,
+          "staged_files": true,
+          "tools": [
+            "scrubbed-17",
+            "scrubbed-18",
+            "scrubbed-19",
+            "scrubbed-20",
+            "scrubbed-21",
+            "scrubbed-22",
+            "scrubbed-23",
+            "scrubbed-24",
+            "scrubbed-25",
+            "scrubbed-26",
+            "scrubbed-27",
+            "scrubbed-28",
+            "scrubbed-29",
+            "scrubbed-30",
+            "scrubbed-31",
+            "scrubbed-32",
+            "mcp_scrubbed33",
+            "mcp_scrubbed34",
+            "mcp_scrubbed35",
+            "mcp_scrubbed36",
+            "mcp_scrubbed37",
+            "mcp_scrubbed38",
+            "mcp_scrubbed39",
+            "mcp_scrubbed40",
+            "mcp_scrubbed41"
+          ],
+          "v": 1,
+          "worker_epoch": 3
+        },
+        "usage": {
+          "cache_read_tokens": 19354648,
+          "cache_write_tokens": 406951,
+          "cost_usd": 14.43968826,
+          "input_tokens": 203,
+          "output_tokens": 121445
+        }
+      },
+      "id": "cse_scrubbed151",
+      "last_event_at": "2026-11-20T02:58:54.571413Z",
+      "participants": [],
+      "relations": [],
+      "status": "active",
+      "status_bucket": "blocked",
+      "status_line": "scrubbed-150",
+      "tags": [
+        "scrubbed-43",
+        "scrubbed-44"
+      ],
+      "title": "scrubbed-152",
+      "unavailable_actions": [],
+      "unread": true,
+      "updated_at": "2026-11-20T03:03:14.050175Z",
+      "user_message_count": "scrubbed-46",
+      "worker_status": "idle"
+    },
+    {
+      "config": {
+        "mcp_connector_ids": [],
+        "model": "scrubbed-1",
+        "origin": "claude_scrubbed2",
+        "outcomes": [
+          {
+            "git_info": {
+              "branches": [
+                "claude/scrubbed-153"
+              ],
+              "host": "scrubbed-4",
+              "ref": null,
+              "repo": "scrubbed-5",
+              "type": "github"
+            },
+            "type": "git_repository"
+          }
+        ],
+        "sources": [
+          {
+            "revision": "scrubbed-6",
+            "sparse_checkout_exclude_patterns": [],
+            "sparse_checkout_paths": [],
+            "type": "git_repository",
+            "url": "https://example.invalid/scrubbed-7"
+          }
+        ]
+      },
+      "connection_status": "disconnected",
+      "conversation_service_available": true,
+      "created_at": "2026-11-19T14:10:18.380373Z",
+      "environment_id": "env_scrubbed8",
+      "environment_kind": "anthropic_cloud",
+      "external_metadata": {
+        "autocompact_state": {
+          "effective_window": 980000,
+          "enabled": true,
+          "enforced": true,
+          "source": "scrubbed-9",
+          "threshold": 901600
+        },
+        "container_cc_version": "scrubbed-10",
+        "context_usage": {
+          "max_tokens": 1000000,
+          "used_tokens": 255370
+        },
+        "cross_session_inbound": "scrubbed-11",
+        "current_branches": {
+          "": "claude/scrubbed-153"
+        },
+        "last_served_model": "scrubbed-1",
+        "post_turn_summary": {
+          "needs_action": "scrubbed-48",
+          "recent_action": "scrubbed-4",
+          "status_category": "need_input",
+          "status_detail": "scrubbed-48"
+        },
+        "rate_limit_info": {
+          "isUsingOverage": false,
+          "rateLimitType": "five_hour",
+          "resetsAt": 1795159200,
+          "status": "allowed"
+        },
+        "turn_handoff": {
+          "no_query_first": true,
+          "requires_rewind_request_id": true,
+          "shared_message_id": true,
+          "staged_files": true,
+          "tools": [
+            "scrubbed-17",
+            "scrubbed-18",
+            "scrubbed-19",
+            "scrubbed-20",
+            "scrubbed-21",
+            "scrubbed-22",
+            "scrubbed-23",
+            "scrubbed-24",
+            "scrubbed-25",
+            "scrubbed-26",
+            "scrubbed-27",
+            "scrubbed-28",
+            "scrubbed-29",
+            "scrubbed-30",
+            "scrubbed-31",
+            "scrubbed-32",
+            "mcp_scrubbed33",
+            "mcp_scrubbed34",
+            "mcp_scrubbed35",
+            "mcp_scrubbed36",
+            "mcp_scrubbed37",
+            "mcp_scrubbed38",
+            "mcp_scrubbed39",
+            "mcp_scrubbed40",
+            "mcp_scrubbed41"
+          ],
+          "v": 1,
+          "worker_epoch": 3
+        },
+        "usage": {
+          "cache_read_tokens": 15910624,
+          "cache_write_tokens": 438666,
+          "cost_usd": 12.93986972,
+          "input_tokens": 2372,
+          "output_tokens": 82722
+        }
+      },
+      "id": "cse_scrubbed154",
+      "last_event_at": "2026-11-20T02:57:43.439937Z",
+      "participants": [],
+      "relations": [],
+      "status": "active",
+      "status_bucket": "blocked",
+      "status_line": "scrubbed-48",
+      "tags": [
+        "scrubbed-43",
+        "scrubbed-44"
+      ],
+      "title": "scrubbed-155",
+      "unavailable_actions": [],
+      "unread": true,
+      "updated_at": "2026-11-20T03:02:38.749775Z",
+      "user_message_count": "scrubbed-46",
+      "worker_status": "idle"
+    },
+    {
+      "config": {
+        "mcp_connector_ids": [],
+        "model": "scrubbed-1",
+        "origin": "claude_scrubbed2",
+        "outcomes": [
+          {
+            "git_info": {
+              "branches": [
+                "claude/scrubbed-156"
+              ],
+              "host": "scrubbed-4",
+              "ref": null,
+              "repo": "scrubbed-5",
+              "type": "github"
+            },
+            "type": "git_repository"
+          }
+        ],
+        "sources": [
+          {
+            "revision": "scrubbed-6",
+            "sparse_checkout_exclude_patterns": [],
+            "sparse_checkout_paths": [],
+            "type": "git_repository",
+            "url": "https://example.invalid/scrubbed-7"
+          }
+        ]
+      },
+      "connection_status": "disconnected",
+      "conversation_service_available": true,
+      "created_at": "2026-11-19T14:14:18.109112Z",
+      "environment_id": "env_scrubbed8",
+      "environment_kind": "anthropic_cloud",
+      "external_metadata": {
+        "autocompact_state": {
+          "effective_window": 980000,
+          "enabled": true,
+          "enforced": true,
+          "source": "scrubbed-9",
+          "threshold": 901600
+        },
+        "container_cc_version": "scrubbed-10",
+        "context_usage": {
+          "max_tokens": 1000000,
+          "used_tokens": 280306
+        },
+        "cross_session_inbound": "scrubbed-11",
+        "current_branches": {
+          "": "claude/scrubbed-156"
+        },
+        "last_served_model": "scrubbed-1",
+        "post_turn_summary": {
+          "needs_action": "scrubbed-157",
+          "recent_action": "scrubbed-4",
+          "status_category": "need_input",
+          "status_detail": "scrubbed-158"
+        },
+        "rate_limit_info": {
+          "isUsingOverage": false,
+          "rateLimitType": "five_hour",
+          "resetsAt": 1795159200,
+          "status": "allowed"
+        },
+        "turn_handoff": {
+          "no_query_first": true,
+          "requires_rewind_request_id": true,
+          "shared_message_id": true,
+          "staged_files": true,
+          "tools": [
+            "scrubbed-17",
+            "scrubbed-18",
+            "scrubbed-19",
+            "scrubbed-20",
+            "scrubbed-21",
+            "scrubbed-22",
+            "scrubbed-23",
+            "scrubbed-24",
+            "scrubbed-25",
+            "scrubbed-26",
+            "scrubbed-27",
+            "scrubbed-28",
+            "scrubbed-29",
+            "scrubbed-30",
+            "scrubbed-31",
+            "scrubbed-32",
+            "mcp_scrubbed33",
+            "mcp_scrubbed34",
+            "mcp_scrubbed35",
+            "mcp_scrubbed36",
+            "mcp_scrubbed37",
+            "mcp_scrubbed38",
+            "mcp_scrubbed39",
+            "mcp_scrubbed40",
+            "mcp_scrubbed41"
+          ],
+          "v": 1,
+          "worker_epoch": 3
+        },
+        "usage": {
+          "cache_read_tokens": 20164293,
+          "cache_write_tokens": 882844,
+          "cost_usd": 20.35831056,
+          "input_tokens": 2428,
+          "output_tokens": 93206
+        }
+      },
+      "id": "cse_scrubbed159",
+      "last_event_at": "2026-11-20T02:55:38.581124Z",
+      "participants": [],
+      "relations": [],
+      "status": "active",
+      "status_bucket": "blocked",
+      "status_line": "scrubbed-157",
+      "tags": [
+        "scrubbed-43",
+        "scrubbed-44"
+      ],
+      "title": "scrubbed-160",
+      "unavailable_actions": [],
+      "unread": true,
+      "updated_at": "2026-11-20T03:00:18.928431Z",
+      "user_message_count": "scrubbed-46",
+      "worker_status": "idle"
+    },
+    {
+      "config": {
+        "mcp_connector_ids": [],
+        "model": "scrubbed-1",
+        "origin": "claude_scrubbed2",
+        "outcomes": [
+          {
+            "git_info": {
+              "branches": [
+                "claude/scrubbed-161"
+              ],
+              "host": "scrubbed-4",
+              "ref": null,
+              "repo": "scrubbed-5",
+              "type": "github"
+            },
+            "type": "git_repository"
+          }
+        ],
+        "sources": [
+          {
+            "revision": "scrubbed-6",
+            "sparse_checkout_exclude_patterns": [],
+            "sparse_checkout_paths": [],
+            "type": "git_repository",
+            "url": "https://example.invalid/scrubbed-7"
+          }
+        ]
+      },
+      "connection_status": "disconnected",
+      "conversation_service_available": true,
+      "created_at": "2026-11-19T14:36:17.723081Z",
+      "environment_id": "env_scrubbed8",
+      "environment_kind": "anthropic_cloud",
+      "external_metadata": {
+        "autocompact_state": {
+          "effective_window": 980000,
+          "enabled": true,
+          "enforced": true,
+          "source": "scrubbed-9",
+          "threshold": 901600
+        },
+        "container_cc_version": "scrubbed-10",
+        "context_usage": {
+          "max_tokens": 1000000,
+          "used_tokens": 187856
+        },
+        "cross_session_inbound": "scrubbed-11",
+        "current_branches": {
+          "": "claude/scrubbed-161"
+        },
+        "last_served_model": "scrubbed-1",
+        "post_turn_summary": {
+          "needs_action": "scrubbed-48",
+          "recent_action": "scrubbed-4",
+          "status_category": "need_input",
+          "status_detail": "scrubbed-48"
+        },
+        "rate_limit_info": {
+          "isUsingOverage": false,
+          "rateLimitType": "five_hour",
+          "resetsAt": 1795159200,
+          "status": "allowed"
+        },
+        "turn_handoff": {
+          "no_query_first": true,
+          "requires_rewind_request_id": true,
+          "shared_message_id": true,
+          "staged_files": true,
+          "tools": [
+            "scrubbed-17",
+            "scrubbed-18",
+            "scrubbed-19",
+            "scrubbed-20",
+            "scrubbed-21",
+            "scrubbed-22",
+            "scrubbed-23",
+            "scrubbed-24",
+            "scrubbed-25",
+            "scrubbed-26",
+            "scrubbed-27",
+            "scrubbed-28",
+            "scrubbed-29",
+            "scrubbed-30",
+            "scrubbed-31",
+            "scrubbed-32",
+            "mcp_scrubbed33",
+            "mcp_scrubbed34",
+            "mcp_scrubbed35",
+            "mcp_scrubbed36",
+            "mcp_scrubbed37",
+            "mcp_scrubbed38",
+            "mcp_scrubbed39",
+            "mcp_scrubbed40",
+            "mcp_scrubbed41"
+          ],
+          "v": 1,
+          "worker_epoch": 3
+        },
+        "usage": {
+          "cache_read_tokens": 17181055,
+          "cache_write_tokens": 365282,
+          "cost_usd": 11.03188968,
+          "input_tokens": 2901,
+          "output_tokens": 67870
+        }
+      },
+      "id": "cse_scrubbed162",
+      "last_event_at": "2026-11-20T02:52:46.500197Z",
+      "participants": [],
+      "relations": [],
+      "status": "active",
+      "status_bucket": "blocked",
+      "status_line": "scrubbed-48",
+      "tags": [
+        "scrubbed-43",
+        "scrubbed-44"
+      ],
+      "title": "scrubbed-163",
+      "unavailable_actions": [],
+      "unread": true,
+      "updated_at": "2026-11-20T02:57:46.114815Z",
+      "user_message_count": "scrubbed-46",
+      "worker_status": "idle"
+    },
+    {
+      "config": {
+        "mcp_connector_ids": [],
+        "model": "scrubbed-1",
+        "origin": "claude_scrubbed2",
+        "outcomes": [
+          {
+            "git_info": {
+              "branches": [
+                "scrubbed-164"
+              ],
+              "host": "scrubbed-4",
+              "ref": null,
+              "repo": "scrubbed-5",
+              "type": "github"
+            },
+            "type": "git_repository"
+          }
+        ],
+        "sources": [
+          {
+            "revision": "scrubbed-6",
+            "sparse_checkout_exclude_patterns": [],
+            "sparse_checkout_paths": [],
+            "type": "git_repository",
+            "url": "https://example.invalid/scrubbed-7"
+          }
+        ]
+      },
+      "connection_status": "disconnected",
+      "conversation_service_available": true,
+      "created_at": "2026-11-19T14:18:17.639853Z",
+      "environment_id": "env_scrubbed8",
+      "environment_kind": "anthropic_cloud",
+      "external_metadata": {
+        "autocompact_state": {
+          "effective_window": 980000,
+          "enabled": true,
+          "enforced": true,
+          "source": "scrubbed-9",
+          "threshold": 901600
+        },
+        "container_cc_version": "scrubbed-10",
+        "context_usage": {
+          "max_tokens": 1000000,
+          "used_tokens": 221089
+        },
+        "cross_session_inbound": "scrubbed-11",
+        "current_branches": {
+          "": "scrubbed-164"
+        },
+        "last_served_model": "scrubbed-1",
+        "post_turn_summary": {
+          "needs_action": "scrubbed-48",
+          "recent_action": "scrubbed-4",
+          "status_category": "need_input",
+          "status_detail": "scrubbed-48"
+        },
+        "rate_limit_info": {
+          "isUsingOverage": false,
+          "rateLimitType": "five_hour",
+          "resetsAt": 1795159200,
+          "status": "allowed"
+        },
+        "turn_handoff": {
+          "no_query_first": true,
+          "requires_rewind_request_id": true,
+          "shared_message_id": true,
+          "staged_files": true,
+          "tools": [
+            "scrubbed-17",
+            "scrubbed-18",
+            "scrubbed-19",
+            "scrubbed-20",
+            "scrubbed-21",
+            "scrubbed-22",
+            "scrubbed-23",
+            "scrubbed-24",
+            "scrubbed-25",
+            "scrubbed-26",
+            "scrubbed-27",
+            "scrubbed-28",
+            "scrubbed-29",
+            "scrubbed-30",
+            "scrubbed-31",
+            "scrubbed-32",
+            "mcp_scrubbed33",
+            "mcp_scrubbed34",
+            "mcp_scrubbed35",
+            "mcp_scrubbed36",
+            "mcp_scrubbed37",
+            "mcp_scrubbed38",
+            "mcp_scrubbed39",
+            "mcp_scrubbed40",
+            "mcp_scrubbed41"
+          ],
+          "v": 1,
+          "worker_epoch": 3
+        },
+        "usage": {
+          "cache_read_tokens": 15321730,
+          "cache_write_tokens": 376520,
+          "cost_usd": 11.42920218,
+          "input_tokens": 2370,
+          "output_tokens": 74015
+        }
+      },
+      "id": "cse_scrubbed165",
+      "last_event_at": "2026-11-20T02:52:22.022212Z",
+      "participants": [],
+      "relations": [],
+      "status": "active",
+      "status_bucket": "blocked",
+      "status_line": "scrubbed-48",
+      "tags": [
+        "scrubbed-43",
+        "scrubbed-44"
+      ],
+      "title": "scrubbed-166",
+      "unavailable_actions": [],
+      "unread": true,
+      "updated_at": "2026-11-20T02:56:54.150607Z",
+      "user_message_count": "scrubbed-46",
+      "worker_status": "idle"
+    }
+  ],
+  "next_cursor": "scrubbed-248"
+}
