@@ -2653,3 +2653,99 @@ async fn a_rebuild_waiting_for_its_turn_holds_no_events_lock() {
     drop(turn);
     within("the rebuild", rebuild).await.expect("join").expect("rebuild");
 }
+
+/// Whether the server at `addr` answers `GET /api/v1/healthz` within five
+/// seconds. Plain blocking sockets on the calling thread: it must work while
+/// the server's async workers are stuck, which a timer or client driven by
+/// the same runtime could not report.
+fn answers_healthz(addr: &str) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut stream) = std::net::TcpStream::connect(addr) else {
+        return false;
+    };
+    let limit = Some(Duration::from_secs(5));
+    let _ = stream.set_read_timeout(limit);
+    let _ = stream.set_write_timeout(limit);
+    let request =
+        format!("GET /api/v1/healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut head = [0u8; 12];
+    stream.read_exact(&mut head).is_ok() && head.starts_with(b"HTTP/1.1 200")
+}
+
+/// The first appends to four new recordings, each opening its writer (which
+/// recovers the recording's block tail, minutes of CPU for a large one), do
+/// not stall the server: all four opens run at once, and the server keeps
+/// answering while they do.
+///
+/// On the fleet hub every append ran its open on an async worker, and the
+/// registry's one mutex made the other workers wait behind it. All four
+/// workers sat in `append_recording`, the listen queue filled, and the hub
+/// refused connections every 4-6 minutes (2026-11-24). The server here has
+/// two workers; each open is held just before it opens its file (the
+/// registry's test hook), standing in for the slow read. The test body runs
+/// on the test thread, not on a worker, so it can observe a stalled server:
+/// the probe uses plain sockets, and every wait is on a blocking thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn four_first_appends_do_not_stall_the_servers_workers() {
+    let mut log = TestLog::new("four-first-appends");
+    let h = Arc::new(spawn_server(DeploymentMode::SingleUser).await);
+    let imp = Arc::new(Importer::single_user());
+    let mut sessions = Vec::new();
+    for n in 0..4 {
+        let native = Native::lines(&[r#"{"type":"user"}"#]);
+        let (status, created) = imp.register(&h, native.body(&format!("first-{n}"), 1)).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        sessions.push(str_of(&created, "session_id").to_string());
+    }
+    let pauses: Vec<_> = sessions.iter().map(|id| h.writers.pause_next_writer_open(id)).collect();
+    let appends: Vec<_> = sessions
+        .iter()
+        .map(|id| {
+            tokio::spawn({
+                let (h, imp, id) = (Arc::clone(&h), Arc::clone(&imp), id.clone());
+                async move { append(&h, &imp.auth, &id, 1, "first", 1, 2).await }
+            })
+        })
+        .collect();
+
+    let opens_started = tokio::task::spawn_blocking({
+        let pauses = pauses.clone();
+        move || pauses.iter().all(|pause| pause.wait_held(Duration::from_secs(30)))
+    })
+    .await
+    .expect("waiting for the opens");
+    let addr = h.base_url.trim_start_matches("http://").to_string();
+    let answered = tokio::task::spawn_blocking(move || answers_healthz(&addr))
+        .await
+        .expect("probing the server");
+    log.record(format!(
+        "all four opens started: {opens_started}; /healthz answered: {answered}"
+    ));
+    // Released before the assertions, so a regression fails the test rather
+    // than hanging it on the held opens.
+    for pause in &pauses {
+        pause.release();
+    }
+    assert!(
+        opens_started,
+        "an open waited for another session's: the server's workers or registry were held; log: {}",
+        log.path.display()
+    );
+    assert!(
+        answered,
+        "the server stopped answering while writers opened; log: {}",
+        log.path.display()
+    );
+    for (session_id, task) in sessions.iter().zip(appends) {
+        let (status, ack) = task.await.expect("append task");
+        assert_eq!(
+            (status, ack["acknowledged_seq"].clone()),
+            (StatusCode::OK, json!(2)),
+            "append to {session_id}"
+        );
+        assert_eq!(recorded(&h, session_id), messages("first", 1, 2));
+    }
+}

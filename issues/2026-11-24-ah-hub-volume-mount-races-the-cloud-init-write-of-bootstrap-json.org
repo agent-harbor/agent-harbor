@@ -1,0 +1,72 @@
+#+TITLE: ah-hub-volume-mount.service fails on first boot when systemd mounts the data volume between its payload check and its install of bootstrap.json
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: appliance VM test (=nix/nixos-modules/tests/ah-oss-hub-appliance-boot-test.nix=), machine =custom=, once in one run on 2026-11-24; the =pgcustom= machine of an earlier run of the same day
+  :area: =packaging/cloud-launchers/common/ah-hub-volume-mount.sh= (payload move), =nix/ah-oss-hub-appliance.nix= (=systemd.services.ah-hub-volume-mount=)
+  :END:
+
+* Observed
+
+  - On the =custom= machine (the AWS-style document: cloud-init =fs_setup=
+    labels the volume =ah-data=) =ah-hub-volume-mount.service= exited 1 on
+    first boot:
+    =install: cannot stat '/var/lib/ah/bootstrap.json': No such file or directory=,
+    then =Failed to start Agent Harbor hub data volume (attach, format when
+    blank, mount)=. Log:
+    =/tmp/claude-1000/-home-zahary-ah-cloud-launchers/8fef5837-299d-4e20-8106-21711be6ba62/scratchpad/vm-run2-nix-build.log=,
+    around line 14855. The same message appears for =pgcustom= in
+    =.../scratchpad/s6-vm-1-nix-build.log= (line 32536). Two other runs
+    of the test (=s6-vm-2=, =s6-vm-3=) did not show it.
+  - Timeline of the =custom= boot (guest uptime):
+    - 30.15 s: cloud-init's =write-files= writes =/var/lib/ah/bootstrap.json= (528 bytes)
+      onto the root file system.
+    - 33.8 s: =disk_setup= creates the =ah-data= file system on =/dev/sda=.
+    - 34.11 s: systemd =Found device Volume ah-data=, starts the fsck and
+      then =var-lib-ah.mount= (34.37 s, "Directory /var/lib/ah to mount over
+      is not empty, mounting anyway").
+    - 34.23 s: =ah-hub-volume-mount.service= starts (it is ordered after
+      =cloud-init.service= and =cloud-config.service=, not after the mount unit).
+    - 34.55 s: the script logs =/dev/sda already holds a file system; keeping it=.
+    - 34.62 s: =var-lib-ah.mount= reports =Mounted /var/lib/ah=.
+    - 34.68 s: =install= fails.
+  - The unit is =failed= and is ordered =Before= the hub units. Whether the
+    rest of that boot still succeeded was not checked for this issue; the
+    payload may still be picked up from cloud-init's instance cache
+    (=ah-bootstrap-from-carrier= in =nix/ah-oss-hub-appliance.nix=).
+
+* Cause (as far as verified)
+
+  - Verified from the log: the script and systemd's own mount of the
+    =ah-data= label run concurrently, and the failing =install= comes after
+    the mount completed. The script's =-f "$MOUNTPOINT/bootstrap.json"= test
+    had passed (the =install= is only reached then), so the file was visible
+    on the root file system at that moment and gone when =install= ran.
+  - Not verified: the exact interleaving inside the script (the check sits
+    after the "already mounted" test, so the mount must have landed between
+    that test and =install=; the log has no timestamps inside the script).
+    The script comment (=ah-hub-volume-mount.sh=, "Where systemd has a mount
+    unit ... it starts that unit on its own as soon as the label appears")
+    already knows that two mounters race; the payload move is the one step
+    that is not protected against it.
+
+* Expected
+
+  - The unit finishes successfully on every first boot: the payload is moved
+    onto the volume (or is left to =ah-bootstrap-from-carrier=, which reads
+    it from the cloud-init cache) whichever of the two mounters wins.
+
+* Proposed fix (not made here)
+
+  - Make the payload move not depend on the mount state: order the unit
+    after the systemd mount (=After==/=RequiresMountsFor=) where systemd has
+    one for =/var/lib/ah=, or have the script wait for that mount, and then
+    treat "the file is no longer there" as "the mount hid it" (skip the
+    move, as the consumer has the cache copy) instead of failing. Better,
+    in the script, copy from the bind-mounted root view (the way
+    =dropStrayPayload= in =nix/ah-oss-hub-appliance.nix= reads it) rather than
+    from =$MOUNTPOINT=, which may or may not be covered by then.
+  - Add to the appliance boot test an assertion that the unit's result is
+    =success= on every machine (not checked whether it already does).

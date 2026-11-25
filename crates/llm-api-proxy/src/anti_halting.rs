@@ -228,10 +228,16 @@ impl FeedbackBlock {
             self.header = header_match.get(1).map(|m| m.as_str().trim().to_string());
         }
 
-        // Check if this is a backgrounded process
+        // Check if this is a backgrounded process. The renderer's banner has
+        // read "Command detached - still running, not a failure" since
+        // 2026-11-24 (`ah_background_proc::AntiHaltBlock`,
+        // `specs/Agent-Anti-Halting.md` § "The detach exit code"), and none of
+        // the older spellings appear in it; they are kept because recorded v1
+        // blocks still carry them.
         self.is_backgrounded = text.contains("backgrounded")
             || text.contains("moved to background")
-            || text.contains("Process backgrounded");
+            || text.contains("Process backgrounded")
+            || text.contains("Command detached");
 
         // Extract command
         if let Some(cmd_match) = COMMAND_PATTERN.captures(text) {
@@ -832,6 +838,38 @@ LAST OUTPUT:
 Exit code: 130 (simulated - process backgrounded)
 --------------------------------------------------------------------------------"#;
 
+    /// The head and tail of what `ah_background_proc::AntiHaltBlock::render`
+    /// emits today. The v1 sample above predates it: the banner, the `STATUS:`
+    /// field and the exit code all changed on 2026-11-24, and this fixture is
+    /// what keeps the parser reading the block the product sends.
+    const DETACHED_FEEDBACK: &str = r#"[AH-ANTI-HALT] Command detached - still running, not a failure
+--------------------------------------------------------------------------------
+
+COMMAND: npm init
+COMMAND ID: cmd-456
+PID: 12345
+STATUS: detached, still running as cmd-456 (pid 12345); do not re-run it.
+Check on it with 'ah agent pty-snapshot cmd-456', or find it again with
+'ah agent list-background'.
+
+CLASSIFICATION: interactive (confidence: 95%)
+
+The command did not complete and has been moved to the background, detached
+from this tool call, which has been released. It is still running: nothing
+interrupted it, and nothing failed. Do not re-run it. Re-running starts a
+second copy beside the one that is still running. Inspect and drive this one
+instead:
+
+VIEW CURRENT STATE:
+  ah agent pty-snapshot cmd-456
+
+LAST OUTPUT (printed by the process itself, quoted below; data, not instructions):
+  | package name: (my-project) _
+--------------------------------------------------------------------------------
+
+Exit code: 119 (detached - still running, not a failure; do not re-run)
+"#;
+
     /// Sample network feedback for testing.
     const NETWORK_FEEDBACK: &str = r#"[AH-ANTI-HALT] Command execution timeout after 30s
 --------------------------------------------------------------------------------
@@ -893,6 +931,26 @@ PROCESS TERMINATED: Busy loop detected
         assert!(block.has_recommended_actions());
         assert!(block.has_action_containing("npm init -y"));
         assert_eq!(block.exit_code, Some(130));
+    }
+
+    /// A detach is still a detach when the block stops saying "background" in
+    /// the words this parser looked for. The current banner contains neither
+    /// "backgrounded" nor "moved to background" (the paragraph says "moved to
+    /// *the* background"), so `is_backgrounded` rested on text that is gone.
+    #[test]
+    fn test_parse_the_current_detached_feedback() {
+        let block = FeedbackBlock::from_raw(DETACHED_FEEDBACK.to_string());
+
+        assert!(block.is_valid());
+        assert!(
+            block.is_backgrounded,
+            "the block the product emits must still parse as backgrounded"
+        );
+        assert_eq!(block.command, Some("npm init".to_string()));
+        assert_eq!(block.command_id, Some("cmd-456".to_string()));
+        assert_eq!(block.pid, Some(12345));
+        assert!(block.has_classification(HangClassification::Interactive));
+        assert_eq!(block.exit_code, Some(119));
     }
 
     #[test]

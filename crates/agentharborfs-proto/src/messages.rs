@@ -325,6 +325,19 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable.
     HostIdentity(Vec<u8>),
+    /// `branch.endpoint { branch } -> { path }`: open a **scoped endpoint**
+    /// for `branch`, a socket on which every connection is bound to that
+    /// branch's scope whatever process connects
+    /// (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md` § Bound
+    /// control channels). A launcher that binds a hosted (`enforced`)
+    /// session asks for it over its own unbound connection and hands the
+    /// path to the session as its only daemon endpoint. The endpoint lives
+    /// as long as the branch. Asking again for the same branch answers the
+    /// same path.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable.
+    BranchEndpoint((Vec<u8>, BranchEndpointRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -543,6 +556,8 @@ pub enum Response {
     StatByName(std::sync::Arc<StatByNameResponse>),
     /// Reply to [`Request::HostIdentity`].
     HostIdentity(HostIdentityResponse),
+    /// Reply to [`Request::BranchEndpoint`].
+    BranchEndpoint(BranchEndpointResponse),
 }
 
 /// Error response
@@ -1185,6 +1200,23 @@ pub struct HostIdentityResponse {
     /// (`crate::host_identity::INSTANCE_NONCE_ARG`), byte for byte; empty
     /// when it was started without one.
     pub instance_nonce: Vec<u8>,
+}
+
+/// [`Request::BranchEndpoint`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct BranchEndpointRequest {
+    /// The branch the endpoint binds its connections to, as its
+    /// 16-character hex id.
+    pub branch: Vec<u8>,
+}
+
+/// [`Response::BranchEndpoint`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct BranchEndpointResponse {
+    /// The branch the endpoint is bound to, echoed.
+    pub branch: Vec<u8>,
+    /// The endpoint's socket path (a named pipe name on Windows).
+    pub path: Vec<u8>,
 }
 
 /// [`Request::StatByName`] payload.
@@ -3519,6 +3551,17 @@ impl Request {
         Self::HostIdentity(b"1".to_vec())
     }
 
+    /// [`Request::BranchEndpoint`]: open (or look up) the scoped endpoint of
+    /// `branch`.
+    pub fn branch_endpoint(branch: String) -> Self {
+        Self::BranchEndpoint((
+            b"1".to_vec(),
+            BranchEndpointRequest {
+                branch: branch.into_bytes(),
+            },
+        ))
+    }
+
     /// [`Request::StatByName`]: query `path` by name in information class
     /// `class`, whose reply is `length` bytes.
     pub fn stat_by_name(path: String, class: u32, length: u32) -> Self {
@@ -4048,6 +4091,11 @@ impl Response {
             pid,
             instance_nonce,
         })
+    }
+
+    /// [`Response::BranchEndpoint`]: the scoped endpoint of `branch`.
+    pub fn branch_endpoint(branch: Vec<u8>, path: Vec<u8>) -> Self {
+        Self::BranchEndpoint(BranchEndpointResponse { branch, path })
     }
 
     pub fn stat_by_name(response: StatByNameResponse) -> Self {

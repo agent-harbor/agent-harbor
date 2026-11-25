@@ -329,10 +329,17 @@ fn open_database(pid: u32) -> Option<PathBuf> {
 /// The ids of the sessions `database` lists in any status that is not
 /// ended ([`ENDED_SESSION_STATUSES`]), through one read-only connection. A
 /// file that is not there is an error: a running daemon has its database.
+///
+/// The file is another daemon's `daemon.sqlite`, so it is declared a daemon
+/// database first: when it is encrypted, the connection is keyed with that
+/// daemon's key, which this process loads (SDS3, item 10 of
+/// `specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon key";
+/// on Linux its own `daemon-db.key` beside it).
 fn live_sessions(database: &Path) -> anyhow::Result<Vec<String>> {
     if !database.is_file() {
         anyhow::bail!("{} does not exist", database.display());
     }
+    ah_local_db::daemon_db_key::declare_daemon_database(database);
     let path = database.to_path_buf();
     // A runtime of its own on its own thread: the activation is synchronous
     // and may itself run inside a runtime.
@@ -342,12 +349,15 @@ fn live_sessions(database: &Path) -> anyhow::Result<Vec<String>> {
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
                 runtime.block_on(async move {
                     use sqlx::ConnectOptions as _;
-                    let mut connection = sqlx::sqlite::SqliteConnectOptions::new()
+                    let options = sqlx::sqlite::SqliteConnectOptions::new()
                         .filename(&path)
                         .read_only(true)
-                        .busy_timeout(std::time::Duration::from_secs(2))
-                        .connect()
-                        .await?;
+                        .busy_timeout(std::time::Duration::from_secs(2));
+                    let mut connection =
+                        ah_local_db::daemon_db_key::keyed_sqlite_connect_options(&path, options)
+                            .await?
+                            .connect()
+                            .await?;
                     let ids: Vec<String> = sqlx::query_scalar(&format!(
                         "SELECT id FROM sessions WHERE status NOT IN ({ENDED_SESSION_STATUSES}) ORDER BY id"
                     ))

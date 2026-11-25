@@ -324,6 +324,8 @@ let
     if [ "$before" != "$after" ]; then
       ${config.systemd.package}/bin/systemctl try-restart nginx.service
     fi
+    note ok "the certificate for $domain is current"
+    finished=1
   '';
 
   # ---- Runtime selection (One-Click-Cloud-Launchers § Runtime Selection of
@@ -538,8 +540,23 @@ let
     email="''${AH_SELECTED_ACME_EMAIL:-}"
     directory="''${AH_ACME_DIRECTORY_URL:?}"
 
+    # What `ah server status` prints as the ACME state: one line,
+    # `<ok|failed> <time> <message>`, on tmpfs (a reboot starts with "no run
+    # has finished yet"), world-readable because nothing in it is secret. It is
+    # replaced atomically so a reader never sees half a line.
+    status_file=/run/${selectionRunDirName}/acme-status
+    note() {
+      printf '%s %s %s\n' "$1" "$(${pkgs.coreutils}/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" > "$status_file.new"
+      ${pkgs.coreutils}/bin/mv -T -- "$status_file.new" "$status_file"
+    }
+    # A failure that `fail` did not name (a `set -e` exit) still leaves a state.
+    finished=0
+    trap 'rc=$?; if [ "$finished" = 0 ] && [ "$rc" != 0 ]; then note failed "the unit exited with status $rc (see the journal of ah-hub-acme.service)"; fi' EXIT
+
     fail() {
       echo "Error: ah-hub-acme: $1" >&2
+      note failed "$1"
+      finished=1
       exit 1
     }
     [ -n "$domain" ] || fail "no domain selected (AH_PUBLIC_DOMAIN)"
@@ -577,6 +594,8 @@ let
       echo "ah-hub-acme: the certificate for $domain changed; restarting nginx onto it"
       ${config.systemd.package}/bin/systemctl try-restart nginx.service
     fi
+    note ok "the certificate for $domain is current"
+    finished=1
   '';
 
   # The first-boot token is pinned to the internal CA's root when that is the

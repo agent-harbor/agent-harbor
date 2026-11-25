@@ -101,12 +101,39 @@ jobs:
               --tag "$RELEASE_TAG" --dry-run
           done
 
+  # Release-ref ancestry, the same guard as release.yml's `release-ref-check`
+  # (specs/Local-State-Channels.md, Release refs): the image job below builds
+  # with AH_BUILD_CHANNEL=release, so before it runs, check with full history
+  # that the tagged commit is an ancestor of a branch listed in
+  # release-refs.toml and that the checkout is clean. It holds no secret and
+  # no submodule token. Pinned by tests/release_channel_ancestry_contract.py
+  # and the validation test of crates/ah-cloud-bootstrap.
+  release-ref-check:
+    name: Check release ref ancestry
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A persistent runner may keep another job's submodule worktrees, which
+      # the clean-tree check would report (see release.yml).
+      - name: Drop submodule worktrees left by earlier jobs
+        run: scripts/deinit-unrequested-submodules.sh
+
+      - name: Check release ref ancestry and a clean checkout
+        run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"
+
   # Builds the release-channel OSS Hub images of one architecture per leg and
   # pushes them to the attic cache. Release-tag pushes only: the `if` excludes
   # manual runs, branches and pull requests (there is no trigger for the last
   # two, the condition keeps it so if one is ever added).
   oss-hub-images:
     name: OSS Hub images (${{ matrix.system }})
+    needs: release-ref-check
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     # The arm64 leg is the infra repository's arm64 builder (runner class
     # eph-linux-arm64, an ephemeral Tart Linux VM on m3), or the GitHub-hosted

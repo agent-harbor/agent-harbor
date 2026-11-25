@@ -1000,6 +1000,22 @@ mod schema {
         pub reprobuild_clones_root: Option<String>,
     }
 
+    /// Minimal badges section for schema generation (mirrors
+    /// `ah_config_types::badges::BadgesConfig`, field for field and with the
+    /// same descriptions). Both keys are security-critical
+    /// (`TrustedScopesOnly`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct Badges {
+        /// How often the periodic merge detector folds its candidates again,
+        /// runs a full pass and retries undelivered observations; at least 10s
+        /// (default 1m). A fetch that moves a watched remote is judged at once.
+        pub merge_detector_interval: Option<String>,
+        /// The oldest request the periodic merge detector watches, by when a
+        /// session first opened it; positive and at most 90d (default 90d).
+        pub merge_detector_lookback: Option<String>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -1057,6 +1073,7 @@ mod schema {
         pub breakage_reports: Option<BreakageReports>,
         #[serde(rename = "repository-fetcher")]
         pub repository_fetcher: Option<RepositoryFetcher>,
+        pub badges: Option<Badges>,
         // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
         // `ah-plugin-host`'s `tests/layered_config.rs`
         // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the

@@ -20,7 +20,12 @@
 //!    session to `Resuming`), never re-running stateless selection while that
 //!    account is available, and falling back strictly inside the session's
 //!    persisted repository LLM policy otherwise
-//!    (`SessionAccountSwitched(reason = "resume_account_unavailable")`);
+//!    (`SessionAccountSwitched(reason = "resume_account_unavailable")`). A
+//!    session that is no longer `Live` starts a new agent on the account, a
+//!    new binding: its persisted account is then available only below its
+//!    concurrency bound and when the admission stage does not refuse it, and
+//!    the fallback chooses through that stage (the fail-safe cap holds at
+//!    every binding path);
 //! 3. narrows the launch's account choices — the account resolution, the
 //!    proxy's permitted accounts and its switching alternates — by that
 //!    persisted (cumulative) policy;
@@ -38,8 +43,8 @@ use std::path::{Path, PathBuf};
 use ah_credentials::config::EffectiveRepoLlmPolicy;
 use ah_credentials::routing::ConfiguredAccount;
 use ah_credentials::{
-    Account, AccountStatus, AgentSoftware, CredentialsConfig, LimitSnapshotSource,
-    LiveSessionCounts, StoreLimitSnapshots,
+    Account, AccountStatus, AgentSoftware, CredentialsConfig, LaunchClass, LimitSnapshotSource,
+    LiveSessionCounts, SelectionStrategy, StoreLimitSnapshots,
 };
 use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
 use ah_local_db::{
@@ -231,6 +236,22 @@ impl LaunchAccountAffinity {
 
     /// Re-bind a continuation's persisted account (see the module docs).
     /// `None` when the session has no persisted binding (a first launch).
+    ///
+    /// The persisted account is kept without a bound only while the session
+    /// is `Live` on it ([`session_is_live`]; `MAS-INV5`). A session that is
+    /// not (a `Dormant` one, or one `Session::deliver` has just reserved as
+    /// `Resuming`) starts a new agent on it, which is a new binding: its
+    /// affinity is a preference, like a task hint (rule 2 of
+    /// `specs/Credentials-Management.md` § Accounts known to be at a limit),
+    /// kept only below the account's concurrency bound when the admission
+    /// stage does not refuse it
+    /// ([`crate::agent::credential_selection::implicit_choice_refusal`]).
+    /// Otherwise the continuation chooses among the accounts its persisted
+    /// policy permits through the admission-aware scored selection
+    /// ([`crate::agent::credential_selection::select_credential_with_admission`]),
+    /// as an interactive launch, as the launcher's account resolution does:
+    /// an account with room when there is one, else the gate's override or
+    /// the logged `cap_override`, which may keep the persisted account.
     pub async fn rebind_continuation(
         &self,
         record: &SessionRecord,
@@ -272,17 +293,100 @@ impl LaunchAccountAffinity {
         let at_limit =
             |account: &Account| limits.account_limits(account).limited_until(now).is_some();
         let any_free = accounts.iter().any(|account| active(account) && !at_limit(account));
+        let usable = |account: &Account| active(account) && !(any_free && at_limit(account));
+        let persisted_policy = record.account_affinity();
+        let permitted = |account: &Account| {
+            persisted_policy.permits(&account.name, provider_of(account).as_deref())
+        };
+
+        // The fail-safe cap holds at every path that binds a new session
+        // (`specs/Credentials-Management.md` § Five-hour admission, "Every
+        // binding path"): only a session still Live on its account keeps it
+        // at any load and whatever the gate says.
+        let persisted = accounts
+            .iter()
+            .find(|account| record.associated_account.as_deref() == Some(account.name.as_str()));
+        let keeps_persisted = match persisted {
+            Some(account) if usable(account) && permitted(account) => {
+                if session_is_live(record) {
+                    true
+                } else {
+                    let refusal = crate::agent::credential_selection::implicit_choice_refusal(
+                        credentials_config,
+                        agent,
+                        account,
+                        live,
+                        limits,
+                        LaunchClass::Interactive,
+                    )
+                    .await
+                    .context("deciding whether the resumed session may keep its account")?;
+                    if let Some(refusal) = refusal {
+                        info!(
+                            session_id = %record.id,
+                            account = %account.name,
+                            ?refusal,
+                            "The resumed session is no longer live and its persisted account \
+                             cannot take a new session; choosing through the selection"
+                        );
+                    }
+                    refusal.is_none()
+                }
+            }
+            _ => false,
+        };
+        // Otherwise the admission-aware selection chooses among the accounts
+        // the persisted policy permits, the persisted one included, so that
+        // with no account with room the outcome of `OD-25` (the gate's
+        // override, else `cap_override`) decides and may keep it.
+        let choice: Option<String> = if keeps_persisted {
+            None
+        } else {
+            let choosable: Vec<Account> = accounts
+                .iter()
+                .filter(|account| active(account) && permitted(account))
+                .cloned()
+                .collect();
+            if choosable.is_empty() {
+                None
+            } else {
+                let mut config = credentials_config.clone();
+                config.selection_strategy = SelectionStrategy::Balanced;
+                let selected =
+                    crate::agent::credential_selection::select_credential_with_admission(
+                        &config,
+                        agent,
+                        &choosable,
+                        None,
+                        live,
+                        limits,
+                        LaunchClass::Interactive,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Cannot choose an account for the continuation of session {}",
+                            record.id
+                        )
+                    })?;
+                Some(selected.account.name)
+            }
+        };
+        // The store keeps the persisted account when it is usable and falls
+        // back otherwise: with a choice made, the chosen account is the only
+        // usable one, so the store binds exactly it (the persisted account
+        // with no switch, or the alternate with `resume_account_unavailable`).
         let candidates: Vec<ResumeAccountCandidate> = accounts
             .iter()
             .map(|account| ResumeAccountCandidate {
                 account: account.name.clone(),
                 provider: provider_of(account),
-                usable: active(account) && !(any_free && at_limit(account)),
+                usable: match &choice {
+                    Some(chosen) => &account.name == chosen,
+                    None => usable(account),
+                },
             })
             .collect();
-        let rotation = ah_credentials::load_rotation_state(credentials_config)
-            .await
-            .unwrap_or_default();
         let events = SessionEventStore::new(db.pool());
         let binding = ah_local_db::resume_session_account_affinity(
             &store,
@@ -290,18 +394,7 @@ impl LaunchAccountAffinity {
             ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
             &record.id,
             &candidates,
-            |permitted: &[ResumeAccountCandidate]| {
-                let names: Vec<String> = permitted.iter().map(|c| c.account.clone()).collect();
-                ah_credentials::select_permitted_fallback(
-                    &accounts,
-                    &names,
-                    live,
-                    limits,
-                    &rotation,
-                    agent,
-                    chrono::Utc::now(),
-                )
-            },
+            |_permitted: &[ResumeAccountCandidate]| choice,
             now_ms(),
         )
         .await
@@ -437,6 +530,22 @@ impl LaunchAccountAffinity {
             ),
         }
     }
+}
+
+/// Whether `record`'s session is still `Live` on its account: its row is
+/// `running`, so its agent holds a slot on the account and a launch under its
+/// id (a `switch-os` target taking over a live session) binds no new session.
+/// Every other status is not: a `Dormant` session (`paused`, `stopped`,
+/// `interrupted` after a crash) holds no slot, and one `Session::deliver`
+/// has just reserved as `Resuming` (or one being provisioned) starts a new
+/// agent, so its affinity is a preference bounded like any other
+/// (`specs/Credentials-Management.md` § Five-hour admission, "Every binding
+/// path").
+pub fn session_is_live(record: &SessionRecord) -> bool {
+    matches!(
+        ah_rest_api_contract::SessionStatus::from_wire_str(&record.status),
+        Some(ah_rest_api_contract::SessionStatus::Running)
+    )
 }
 
 /// The upstream provider of a stored account (`anthropic`, `openai`, ...).
@@ -926,5 +1035,280 @@ mod tests {
             governing_data_sources: open,
             ..Default::default()
         })));
+    }
+
+    // =========================================================================
+    // SEL-T-136 at a local continuation's re-binding (EWS9 S2c): a `Dormant`
+    // session being resumed holds no slot and starts a new agent on its
+    // account, so its persisted account is a preference (rule 2 of
+    // § Accounts known to be at a limit, `MAS-INV5`): it is kept only below
+    // its concurrency bound and when the admission stage does not refuse it,
+    // and the fallback chooses through that stage (§ Five-hour admission,
+    // "Every binding path"). The launcher's cap is the configured
+    // `max-concurrent-per-account`, 2 when unset as here, and an account
+    // with no reading is held to the smaller of it and 2.
+    //
+    // No mocks: a real SQLite daemon database, the production store and
+    // `resume_session_account_affinity`, a temporary registry with invented
+    // signed-in accounts, and the limit readings seeded in memory.
+    // =========================================================================
+
+    /// A temporary AH home whose registry holds the signed-in Claude accounts
+    /// `names`, and a daemon database with one row per `(id, status)` of
+    /// `sessions`, each bound to `persisted`.
+    async fn continuation_fixture(
+        dir: &Path,
+        names: &[&str],
+        persisted: &str,
+        sessions: &[(&str, &str)],
+    ) -> (CredentialsConfig, PathBuf) {
+        let config = CredentialsConfig {
+            ah_home_override: Some(dir.join("ah-home")),
+            ..CredentialsConfig::default()
+        };
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        for name in names {
+            let account = Account::new((*name).to_string(), AgentSoftware::Claude);
+            registry.add_account(account.clone()).await.expect("add the account");
+            store_claude_login(&config, &account, true).await;
+        }
+        registry.save().await.expect("save the registry");
+
+        let path = dir.join("daemon.sqlite");
+        let db = Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("create the daemon database");
+        let store = SessionStore::for_database(&db, &TenantContext::default());
+        let bound = launch_affinity(
+            SessionAccountAffinity::default(),
+            &Account::new(persisted.to_string(), AgentSoftware::Claude),
+            Some("anthropic".to_string()),
+            None,
+            10,
+        );
+        for (id, status) in sessions {
+            store
+                .insert(&SessionRecord::new(*id, *status, "2026-11-23T08:00:00Z"))
+                .await
+                .expect("insert the session row");
+            store.record_account_affinity(id, &bound).await.expect("bind the session");
+        }
+        (config, path)
+    }
+
+    /// The continuation of session `id` under `live` sessions per account and
+    /// `limits`, with what it logged at WARN.
+    async fn rebind_logged(
+        path: &Path,
+        id: &str,
+        config: &CredentialsConfig,
+        live: &[(&str, u32)],
+        limits: &dyn LimitSnapshotSource,
+    ) -> (ResumedAccountBinding, String) {
+        let live: LiveSessionCounts =
+            live.iter().map(|(name, count)| ((*name).to_string(), *count)).collect();
+        let launch = LaunchAccountAffinity::open(Some(path), Some(id)).await;
+        let record = launch.record().await.expect("the row");
+        let (binding, logged) = crate::agent::credential_selection::warnings_while(
+            launch.rebind_continuation(&record, config, &AgentSoftware::Claude, &live, limits),
+        )
+        .await;
+        let binding = binding.expect("the continuation re-binds").expect("a persisted binding");
+        (binding, logged)
+    }
+
+    /// `name`'s 5-hour window as the gate refuses it with one live session:
+    /// 95 % of its 1 000 requests spent and 4 hours left, its week 10 % used.
+    fn refused_by_the_gate(
+        snapshots: ah_credentials::InMemoryLimitSnapshots,
+        name: &str,
+    ) -> ah_credentials::InMemoryLimitSnapshots {
+        let now = chrono::Utc::now();
+        snapshots
+            .with_window(
+                AgentSoftware::Claude,
+                name,
+                ah_credentials::account_limits::WindowKind::Rolling5h,
+                ah_credentials::RateLimitInfo {
+                    requests_limit: Some(1_000),
+                    requests_remaining: Some(50),
+                    reset_at: Some(now + chrono::Duration::hours(4)),
+                    window_seconds: Some(5 * 3_600),
+                    observed_at: now,
+                    ..ah_credentials::RateLimitInfo::default()
+                },
+            )
+            .with_window(
+                AgentSoftware::Claude,
+                name,
+                ah_credentials::account_limits::WindowKind::Weekly,
+                ah_credentials::RateLimitInfo {
+                    usage_percent: Some(10),
+                    reset_at: Some(now + chrono::Duration::days(5)),
+                    window_seconds: Some(604_800),
+                    observed_at: now,
+                    ..ah_credentials::RateLimitInfo::default()
+                },
+            )
+    }
+
+    /// The first line of `logged` that names `admission` (a selection
+    /// reason) and `account=<account>` at WARN.
+    fn assert_logged_override(logged: &str, admission: &str, account: &str) {
+        let line = logged
+            .lines()
+            .find(|line| line.contains(admission))
+            .unwrap_or_else(|| panic!("no logged {admission}: {logged:?}"));
+        assert!(
+            line.contains("WARN") && line.contains(&format!("account={account}")),
+            "{line}"
+        );
+    }
+
+    /// A resumed `Dormant` session whose persisted account is at its
+    /// concurrency bound re-binds to an account with room and records the
+    /// switch; the same account at the same load stays with a session still
+    /// `Live` on it (no new binding, outside the bound, `MAS-INV5`).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_resumed_dormant_session_leaves_its_account_at_its_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (config, path) = continuation_fixture(
+            dir.path(),
+            &["persisted", "spare"],
+            "persisted",
+            &[("dormant-at-cap", "paused"), ("live-at-cap", "running")],
+        )
+        .await;
+        let none = ah_credentials::InMemoryLimitSnapshots::new();
+        let at_cap = [("persisted", 2)];
+
+        let (binding, _) = rebind_logged(&path, "dormant-at-cap", &config, &at_cap, &none).await;
+        assert_eq!(
+            binding.account, "spare",
+            "a Dormant session is a new binding"
+        );
+        assert_eq!(binding.switched_from.as_deref(), Some("persisted"));
+
+        let (binding, _) = rebind_logged(&path, "live-at-cap", &config, &at_cap, &none).await;
+        assert_eq!(
+            binding.account, "persisted",
+            "a Live session keeps its account"
+        );
+        assert_eq!(binding.switched_from, None);
+    }
+
+    /// A resumed `Dormant` session whose persisted account the admission
+    /// stage refuses (below its bound) re-binds to an account it admits and
+    /// records the switch.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_resumed_dormant_session_leaves_its_account_refused_by_the_gate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (config, path) = continuation_fixture(
+            dir.path(),
+            &["persisted", "spare"],
+            "persisted",
+            &[("dormant-refused", "paused")],
+        )
+        .await;
+        let refused =
+            refused_by_the_gate(ah_credentials::InMemoryLimitSnapshots::new(), "persisted");
+
+        let (binding, _) = rebind_logged(
+            &path,
+            "dormant-refused",
+            &config,
+            &[("persisted", 1)],
+            &refused,
+        )
+        .await;
+        assert_eq!(binding.account, "spare");
+        assert_eq!(binding.switched_from.as_deref(), Some("persisted"));
+    }
+
+    /// A resumed `Dormant` session whose persisted account has room (below
+    /// its bound, no refusal) keeps it, though another account carries less
+    /// load: the affinity is honoured as a preference, the warm prompt cache
+    /// kept.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_resumed_dormant_session_keeps_its_account_with_room() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (config, path) = continuation_fixture(
+            dir.path(),
+            &["persisted", "spare"],
+            "persisted",
+            &[("dormant-with-room", "paused")],
+        )
+        .await;
+        let none = ah_credentials::InMemoryLimitSnapshots::new();
+
+        let (binding, logged) = rebind_logged(
+            &path,
+            "dormant-with-room",
+            &config,
+            &[("persisted", 1)],
+            &none,
+        )
+        .await;
+        assert_eq!(binding.account, "persisted");
+        assert_eq!(binding.switched_from, None);
+        assert!(!logged.contains("override"), "{logged}");
+    }
+
+    /// The continuation's fallback runs the admission stage and keeps the
+    /// cap: (a) a persisted account held at its weekly limit whose one
+    /// alternate the gate refuses reaches that alternate only through the
+    /// logged `five_hour_override` (an interactive launch is never refused);
+    /// (b) a lone persisted account at its bound, with no alternate, is kept
+    /// only through the logged `cap_override`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_continuation_fallback_keeps_the_cap_and_the_gate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (config, path) = continuation_fixture(
+            dir.path(),
+            &["persisted", "refused"],
+            "persisted",
+            &[("held-refused-alternate", "paused")],
+        )
+        .await;
+        let now = chrono::Utc::now();
+        let limits = refused_by_the_gate(ah_credentials::InMemoryLimitSnapshots::new(), "refused")
+            .with_window(
+                AgentSoftware::Claude,
+                "persisted",
+                ah_credentials::account_limits::WindowKind::Weekly,
+                ah_credentials::RateLimitInfo {
+                    usage_percent: Some(100),
+                    reset_at: Some(now + chrono::Duration::days(2)),
+                    window_seconds: Some(604_800),
+                    observed_at: now - chrono::Duration::minutes(5),
+                    ..ah_credentials::RateLimitInfo::default()
+                },
+            );
+        let (binding, logged) = rebind_logged(
+            &path,
+            "held-refused-alternate",
+            &config,
+            &[("refused", 1)],
+            &limits,
+        )
+        .await;
+        assert_eq!(binding.account, "refused");
+        assert_eq!(binding.switched_from.as_deref(), Some("persisted"));
+        assert_logged_override(&logged, "five_hour_override", "refused");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (config, path) =
+            continuation_fixture(dir.path(), &["lone"], "lone", &[("lone-at-cap", "paused")]).await;
+        let none = ah_credentials::InMemoryLimitSnapshots::new();
+        let (binding, logged) =
+            rebind_logged(&path, "lone-at-cap", &config, &[("lone", 2)], &none).await;
+        assert_eq!(binding.account, "lone");
+        assert_eq!(binding.switched_from, None);
+        assert_logged_override(&logged, "cap_override", "lone");
     }
 }

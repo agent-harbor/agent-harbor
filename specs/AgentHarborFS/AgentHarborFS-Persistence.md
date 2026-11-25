@@ -92,9 +92,10 @@ state:
   It holds: object versions (kind, mode, owner, times,
   flags, nlink, stable inode, host identity), directory entries, streams
   (name, blob, size), extended attributes and ACLs, branches (root node,
-  parent snapshot, name, materialization mode, `sealed_from_lower`,
+  parent snapshot, parent branch, creating scope, name, materialization mode, `sealed_from_lower`,
   workspace prefix, path policy), whiteouts and opaque directories,
-  snapshots (root node, name, creation time, transaction), and a `meta`
+  snapshots (root node, source branch, creating scope, name, creation
+  time, transaction), and a `meta`
   table with the store format version, the configuration fingerprint (see
   [Configuration](#configuration-the-store-is-opened-with)) and identifier
   high-water marks.
@@ -140,6 +141,9 @@ Reclaiming space: a node or blob is reclaimed when no branch or snapshot
 can reach it. `branch.delete` and `snapshot.delete` remove the root
 reference and reclaim what became unreachable; `snapshot.delete` of a
 snapshot that a live branch was created from is refused, as today.
+`branch.delete` removes that branch only. Snapshots taken of it that a live
+branch was made from remain, as orphan snapshots, until their last
+dependent branch is deleted.
 
 - The store indexes which blobs each stored object version names, so a
   deletion finds the blobs nothing else references without reading other

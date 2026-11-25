@@ -115,8 +115,16 @@ and Screen Recording grant given to Agent Harbor. Arguments, output and `--json`
 shapes do not change. A missing grant is the structured error `grant-missing`
 (exit non-zero) whose message is "Grant Agent Harbor in System Settings → Privacy
 & Security → Accessibility (or run `ah health fix-accessibility`)"; an unreachable
-or ineligible daemon is reported as such, and the CLI never falls back to doing
-the input itself. Linux and Windows are unchanged. `ah desktop stop-all` (proposed, the kill switch of DMI-AREQ1) revokes every desktop
+daemon is reported as such, a daemon started outside launchd is handed over to a
+launchd-started one before it serves the request (DMI-AREQ1 decision D6; the
+daemon answers the wire code `handing-over`, and the CLI waits for the successor
+and sends the request once more), a hand-over launchd refuses is the structured
+error `hand-over-failed` naming launchd's answer, a daemon that does not run
+the Agent Harbor app bundle's daemon binary (a Mac without the app bundle, whose
+daemon runs a Nix-store or activation-store build) is the structured error
+`app-bundle-required` whose message names the action (install the Agent Harbor
+app bundle; operator decision 2026-11-21, [Computer-Use.md](../Computer-Use/Computer-Use.md)),
+and the CLI never falls back to doing the input itself. Linux and Windows are unchanged. `ah desktop stop-all` (proposed, the kill switch of DMI-AREQ1) revokes every desktop
 capability and refuses new requests until the user re-enables them.
 
 ### ah desktop doctor (deprecated)

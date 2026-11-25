@@ -10,8 +10,9 @@
 //!
 //! - the daemon database (`daemon.sqlite`) and the CLI state database
 //!   (`state.db`), with their SQLite `-wal`, `-shm` and `-journal` companions;
-//! - the key files (`chat-history.master.key`, `sandbox-capability.key`) and
-//!   the step-up factors (`step-up-factors.json`);
+//! - the key files (`chat-history.master.key`, `sandbox-capability.key`, and
+//!   `daemon-db.key`, the Linux key file of the daemon key that encrypts
+//!   `daemon.sqlite`) and the step-up factors (`step-up-factors.json`);
 //! - the session recordings (`recordings/`);
 //! - the connector proposal directory and its approver credential (`connector-proposals/`);
 //! - the credential vault (`credentials/vault/`), the credential registry's
@@ -45,8 +46,8 @@
 //! the file it names as a user configuration directory; `AH_DAEMON_DB_PATH`,
 //! `AH_CHAT_HISTORY_KEY_FILE` and `AH_RECORDINGS_DIR` add their explicit paths
 //! (for `AH_DAEMON_DB_PATH` also the database's SQLite companions and the
-//! `sandbox-capability.key` and `step-up-factors.json` the daemon keeps beside
-//! it).
+//! `sandbox-capability.key`, `daemon-db.key` and `step-up-factors.json` the
+//! daemon keeps beside it).
 //!
 //! The platform is a value ([`StatePlatform`]) and the environment is a lookup
 //! function, so the macOS and Windows sets are computed and tested on every
@@ -73,11 +74,35 @@ pub const SENSITIVE_STATE_FILE_NAMES: &[&str] = &[
     "state.db-journal",
     "chat-history.master.key",
     "sandbox-capability.key",
+    // The daemon key's Linux key file (SDS3), beside `daemon.sqlite`: with it a
+    // sandboxed agent could decrypt the daemon database it cannot open.
+    DAEMON_DB_KEY_FILE_NAME,
     // The step-up factors (SDS6): the history passphrase's Argon2id verifier,
     // which a sandboxed agent could brute-force offline, and the step-up
     // passkeys, which it must not be able to replace.
     "step-up-factors.json",
 ];
+
+/// The file name of the daemon key's Linux key file (SDS3,
+/// `ah_local_db::history::migration::DAEMON_DB_KEY_FILE_NAME`), kept beside
+/// `daemon.sqlite` when the key is not in the Secret Service
+/// (`specs/Encrypted-Chat-History-Database.md` § "Encrypting `daemon.sqlite`
+/// (SDS3)").
+pub const DAEMON_DB_KEY_FILE_NAME: &str = "daemon-db.key";
+
+/// The environment variable every launcher of an agent's sandbox sets in the
+/// sandboxed workload, to `1` ([`AGENT_SANDBOX_ENV_VALUE`]): what a process
+/// reads to know it runs in an agent's sandbox, so that it never tries to
+/// load the daemon key (`specs/Encrypted-Chat-History-Database.md` § "Who
+/// loads the daemon key", `ah_local_db::daemon_db_key`). On Linux the
+/// sandbox's setup helper sets it last, after the caller's environment and
+/// after a cleared environment, so neither the caller nor an inherited value
+/// can drop it (`sandbox_core`). It is a convenience, not the protection: the
+/// sandbox hides the key's storage ([`DAEMON_DB_KEY_FILE_NAME`]).
+pub const AGENT_SANDBOX_ENV: &str = "AH_AGENT_SANDBOX";
+
+/// The value of [`AGENT_SANDBOX_ENV`] in a sandboxed workload.
+pub const AGENT_SANDBOX_ENV_VALUE: &str = "1";
 
 /// The directory, beside the daemon database, holding the approver credential
 /// of the Department SaaS connector proposals
@@ -289,6 +314,12 @@ pub fn agent_harbor_state_roots(
         push_unique(
             &mut roots.explicit_paths,
             db.with_file_name("sandbox-capability.key"),
+        );
+        // And the key file of the daemon key (SDS3,
+        // `ah_local_db::history::migration::daemon_database_key_loader`).
+        push_unique(
+            &mut roots.explicit_paths,
+            db.with_file_name(DAEMON_DB_KEY_FILE_NAME),
         );
         // And its connector proposal directory (`ah_cli::daemon::runtime`).
         push_unique(
@@ -741,6 +772,7 @@ mod tests {
             "/home/u/.local/share/agent-harbor/daemon.sqlite",
             "/home/u/.local/share/agent-harbor/daemon.sqlite-wal",
             "/home/u/.local/share/agent-harbor/sandbox-capability.key",
+            "/home/u/.local/share/agent-harbor/daemon-db.key",
             "/home/u/.local/share/agent-harbor/step-up-factors.json",
             "/home/u/.local/share/agent-harbor/recordings",
             "/home/u/.config/agent-harbor/credentials/vault",
@@ -859,6 +891,7 @@ mod tests {
             "/db/d.sqlite-wal",
             "/db/d.sqlite-shm",
             "/db/sandbox-capability.key",
+            "/db/daemon-db.key",
             "/db/step-up-factors.json",
             "/keys/h.key",
             "/rec",

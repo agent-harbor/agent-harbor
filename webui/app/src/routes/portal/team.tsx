@@ -6,9 +6,10 @@
  *
  * Gates on the `teams` platform capability (UpgradeCTA in local/non-platform
  * mode) and, in commercial mode, renders the real `TeamPage` from the platform
- * submodule via the `@agent-harbor/platform-contract/team` seam. The shell
- * injects the `apiClient` and the org context (org id + the acting user's
- * id/role) resolved from the platform context; all team logic (member list load,
+ * submodule via the `@agent-harbor/platform-contract/team` seam
+ * (pages/portal/TeamPageView). The shell supplies the member calls
+ * (`usePortalPlatformServices`) and the org context (org id + the acting
+ * user's id/role + the plan's seat limit) resolved from the platform context; all team logic (member list load,
  * role-change + remove confirmations, invite modal, seat-limit gating) lives in
  * the commercial component + its viewmodel.
  *
@@ -18,53 +19,29 @@
  * with an empty org id.
  */
 
-import { Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { TeamPage } from '@agent-harbor/platform-contract/team';
-import { apiClient } from '~/lib/api';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
+
 import { usePlatform } from '~/contexts/PlatformContext';
-
-function TeamContent() {
-  const { user } = usePlatform();
-  const orgId = () => user()?.orgId ?? '';
-  const currentUserId = () => user()?.id ?? '';
-  const currentUserRole = () => user()?.orgRole ?? 'viewer';
-  // The plan seat entitlement is surfaced on the user payload alongside the org
-  // binding; null/absent means an unlimited plan.
-  const seatLimit = () => {
-    const limit = user()?.orgSeatLimit;
-    return typeof limit === 'number' ? limit : null;
-  };
-
-  return (
-    <Show
-      when={orgId()}
-      fallback={
-        <div class="max-w-2xl">
-          <h2 class="text-xl font-semibold text-heading">Organization members</h2>
-          <p class="mt-2 text-sm text-secondary">You are not part of an organization yet.</p>
-        </div>
-      }
-    >
-      <TeamPage
-        api={apiClient}
-        orgId={orgId()}
-        currentUserId={currentUserId()}
-        currentUserRole={currentUserRole()}
-        seatLimit={seatLimit()}
-      />
-    </Show>
-  );
-}
+import { TeamPageView } from '~/pages/portal/TeamPageView';
+import { createTeamPageVM } from '~/pages/portal/team-page-vm';
+import { usePortalPlatformServices } from '~/pages/portal/platform-services-context';
 
 export default function TeamRoute() {
+  const { user } = usePlatform();
+  const vm = createTeamPageVM(usePortalPlatformServices().team, {
+    orgId: () => user()?.orgId ?? '',
+    currentUserId: () => user()?.id ?? '',
+    currentUserRole: () => user()?.orgRole ?? 'viewer',
+    // The plan's seat entitlement rides on the user payload; absent: unlimited.
+    seatLimit: () => {
+      const limit = user()?.orgSeatLimit;
+      return typeof limit === 'number' ? limit : null;
+    },
+  });
   return (
     <>
       <Title>Team Management - Agent Harbor</Title>
-      <PlatformOnly feature="teams" featureLabel="Team Management">
-        <TeamContent />
-      </PlatformOnly>
+      <TeamPageView vm={vm} />
     </>
   );
 }

@@ -11,11 +11,14 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 
 import { AdminDashboardPageView } from '../../pages/admin/AdminDashboardPageView';
 import { createAdminDashboardPageVM } from '../../pages/admin/admin-dashboard-page-vm';
 import { AuditLogsPageView } from '../../pages/admin/AuditLogsPageView';
 import { CustomerDetailPageView } from '../../pages/admin/CustomerDetailPageView';
+import { CreateTenantPageView } from '../../pages/admin/CreateTenantPageView';
+import { createCreateTenantPageVM } from '../../pages/admin/create-tenant-page-vm';
 import { CustomersPageView } from '../../pages/admin/CustomersPageView';
 import { ExecutorFleetPageView } from '../../pages/admin/ExecutorFleetPageView';
 import { RevenuePageView } from '../../pages/admin/RevenuePageView';
@@ -142,3 +145,30 @@ export const TenantQuotas: Story = { render: () => tenantSection('quotas') };
 
 /** Acme's usage against its quotas. */
 export const TenantUsage: Story = { render: () => tenantSection('usage') };
+
+function createTenant() {
+  const vm = createCreateTenantPageVM(standInServices(createStandInAdminApi()), {
+    navigate: () => undefined,
+  });
+  return (
+    <AdminPageLayout activeNav="Tenants">
+      <CreateTenantPageView vm={vm} />
+    </AdminPageLayout>
+  );
+}
+
+/** The create-tenant form, empty. */
+export const CreateTenant: Story = { render: () => createTenant() };
+
+/** A slug that is taken: the server refuses and the form says so. */
+export const CreateTenantSlugTaken: Story = {
+  render: () => createTenant(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await canvas.findByLabelText(/Organization Name/), 'Acme Corp');
+    await userEvent.click(canvas.getByRole('button', { name: 'Create Tenant' }));
+    await expect(await canvas.findByRole('alert')).toHaveTextContent(
+      'A tenant with slug "acme-corp" already exists',
+    );
+  },
+};

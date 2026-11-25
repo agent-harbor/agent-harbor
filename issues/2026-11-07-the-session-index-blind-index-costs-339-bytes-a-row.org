@@ -70,3 +70,46 @@
     blind index (Encrypted-Chat-History-Database.md "Planned Changes").
 
   FSA8 enables no further host until one is chosen.
+
+* Measured under SDS3 (2026-11-25, gpu-server-002)
+
+  The decision above expected SDS3 to replace the blind index with FTS5.
+  For the coding-session index it does not: SDS3 decision (5) (fsa-mgr,
+  2026-11-18, reversible; Encrypted-Chat-History-Database.md "The
+  coding-session index") moved the index into the page-encrypted
+  =history.sqlite= with the same layout, a =chat_sessions= entry per session
+  and its tokens as =chat_session_tokens= rows (in the clear inside the
+  encrypted file). The FTS5 tables (=conversations_words=,
+  =conversations_subs=) index only the history conversations, not coding
+  sessions.
+
+  Measured on the FSA13 local run (operator decision 2026-11-24: measure on
+  this host's sessions in a temporary local database): the installed release
+  =ah= (agent-harbor =4b3c1a2f6c7=, at or after the hub target =726b9e25d7=)
+  as =ah server start= on SQLite with upload-time indexing, and the real
+  =ah session import --upload --all= of this host. 986 Claude Code sessions
+  imported (2.79 GB of native files) before the run was stopped for disk
+  space. =dbstat= of =history.sqlite= (SQLCipher, read-only):
+
+  | Object                                  |  Pages |  Bytes (GB) |
+  |-----------------------------------------+--------+-------------|
+  | =chat_session_tokens= (rowid table)     | 836,044 |       3.42 |
+  | =idx_chat_session_tokens_org_token=     | 836,418 |       3.43 |
+  | =idx_chat_session_tokens_session=       | 460,132 |       1.88 |
+  | =chat_sessions= (the entries)           |  63,672 |       0.26 |
+  | everything else (FTS5 tables empty)     |    ~80 |       0.00 |
+  | total, 4 KiB pages, no free pages       | 2,196,350 |      9.00 |
+
+  34,041,625 token rows (word 8,323,312; 3-gram 25,707,629; kind 3 10,684),
+  34,500 a session (the hub: 29,700), 257 B a row over the table and its two
+  indexes (the earlier migration's layout: 339 B). =history.sqlite= is 3.2
+  times the native bytes; the AHR recordings add 1.13 GB (0.40 times).
+  Fleet estimate at the same ratios: about 85 GB of native stores, so about
+  275 GB of =history.sqlite= (300 GB by rows: 34,000 sessions × 34,500 rows
+  × 257 B) and about 34 GB of recordings. The hub still cannot hold the
+  fleet's history.
+
+  This issue stays open: the condition it closes on ("SDS3 retires the
+  blind index") does not hold for the coding-session index, and the choice
+  among the options above, or an FTS5 coding-session index (a spec change
+  reversing SDS3 decision 5), is the operator's.

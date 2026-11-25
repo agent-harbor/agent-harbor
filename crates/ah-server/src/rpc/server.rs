@@ -1215,6 +1215,12 @@ fn answer_desktop_request_grant(
     let Some(service) = control_peer.desktop.as_ref() else {
         return refuse(crate::desktop_input::backend_unavailable().message);
     };
+    // The prompt attaches to the process that asks, so a daemon launchd did
+    // not start hands over first (DMI-AREQ1 decision D6). The refusal starts
+    // with its code, which the client reads as the retry hint.
+    if let Err(refusal) = service.launch_ready() {
+        return refuse(format!("{}: {}", refusal.code, refusal.message));
+    }
     let outcome = service.request_grant(grant);
     tracing::info!(
         grant = grant.as_str(),

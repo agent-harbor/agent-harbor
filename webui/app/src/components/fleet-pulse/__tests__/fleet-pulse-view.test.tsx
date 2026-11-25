@@ -116,7 +116,7 @@ describe('the strip', () => {
 });
 
 describe('offline executors', () => {
-  it('label the box N/M executors and leave the offline rows empty at the bottom', async () => {
+  it('label the box N/M executors and mark the offline machines at the ends of the line', async () => {
     render(() => (
       <FleetPulseStrip
         vm={createFleetPulseVM(
@@ -128,11 +128,13 @@ describe('offline executors', () => {
       expect(screen.getByTestId('fleet-pulse-executors').textContent).toContain('5/6 executors'),
     );
     const profile = screen.getByTestId('fleet-pulse-cpu-profile');
-    expect(profile.querySelectorAll('[data-offline-row]')).toHaveLength(1);
-    expect(profile.querySelectorAll('[data-row]')).toHaveLength(5);
+    expect(profile.querySelector('[data-offline]')?.getAttribute('data-offline')).toBe('1');
+    expect(profile.dataset['points']).toBe('5');
+    expect(profile.querySelector('[data-line]')).toBeTruthy();
+    expect(profile.querySelector('[data-ideal]')).toBeTruthy();
   });
 
-  it('draw an all-offline fleet as empty rows only', async () => {
+  it('draw an all-offline fleet as the offline span only, with no line', async () => {
     render(() => (
       <FleetPulseStrip
         vm={createFleetPulseVM(
@@ -144,8 +146,8 @@ describe('offline executors', () => {
       expect(screen.getByTestId('fleet-pulse-executors').textContent).toContain('0/6 executors'),
     );
     const profile = screen.getByTestId('fleet-pulse-cpu-profile');
-    expect(profile.querySelectorAll('[data-row]')).toHaveLength(0);
-    expect(profile.querySelectorAll('[data-offline-row]').length).toBeGreaterThan(0);
+    expect(profile.querySelector('[data-line]')).toBeNull();
+    expect(profile.querySelectorAll('[data-offline]').length).toBeGreaterThan(0);
   });
 });
 
@@ -210,6 +212,18 @@ describe('the dialog', () => {
       ),
     );
     expect(screen.getByTestId('fleet-machine-multiples')).toBeTruthy();
+  });
+
+  it("opens on a tile's factor: sessions on the operator, tok/s on inference, cpu on compute", async () => {
+    const { strip } = mount('onTarget');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    const tile = (cell: string) => strip().querySelector<HTMLElement>(`[data-cell="${cell}"]`)!;
+    expect(tile('sessions').tagName).toBe('BUTTON');
+    expect(tile('sessions').getAttribute('aria-label')).toMatch(/Show the operator details$/);
+    fireEvent.click(tile('cpu'));
+    await screen.findByTestId('fleet-chart-compute-supply');
+    fireEvent.click(screen.getByTestId('fleet-back'));
+    expect(screen.getByTestId('fleet-balance')).toBeTruthy();
   });
 
   it('runs a remedy: its page, the dialog closed', async () => {

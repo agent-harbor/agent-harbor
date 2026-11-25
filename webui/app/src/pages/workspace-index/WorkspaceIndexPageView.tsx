@@ -695,11 +695,12 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
         class="min-h-0 flex-1"
         layout={vm.layout()}
         testId="workspace-index-shell"
-        taskListAlwaysVisible
-        filesAlwaysVisible
         resizable
         expanded={vm.fullWidth()}
         onExpandedChange={vm.setFullWidth}
+        onSidebarHide={vm.hideSidebar}
+        onSidebarsFit={vm.sidebarsFit}
+        sidebarLabels={{ right: 'Contents' }}
         taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={listing}
         files={

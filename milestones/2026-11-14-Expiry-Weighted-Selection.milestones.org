@@ -2424,8 +2424,8 @@
 
 *** Spec Changes
     - spec: specs/Credentials-Management.md
-      sections: Five-hour admission (Availability and the concurrency cap; Every binding path; When no account passes; What the gate does not touch); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31)
-      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). S2b: the local launcher's every strategy (default, round-robin, highest-limit: their order, single-account shortcut and every-account-at-its-limit choice) and its account resolution (the single-active-account shortcut, a task's account hint and the configured default account, preferences like the proxy's hints per rule 2 of Accounts known to be at a limit) are bounded too; the person's pick at the interactive prompt stays outside the bound like --account (an assumption pending approval). Status: implemented at every binding path except a local continuation's re-binding (session_affinity::rebind_continuation), which is recorded in the issue as open.
+      sections: Five-hour admission (Availability and the concurrency cap; Every binding path; When no account passes; What the gate does not touch); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31); Accounts known to be at a limit (rule 2); Durable Persistence and Lifecycle Preservation (item 2 and its implementation note)
+      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). S2b: the local launcher's every strategy (default, round-robin, highest-limit: their order, single-account shortcut and every-account-at-its-limit choice) and its account resolution (the single-active-account shortcut, a task's account hint and the configured default account, preferences like the proxy's hints per rule 2 of Accounts known to be at a limit) are bounded too; the person's pick at the interactive prompt stays outside the bound like --account (an assumption pending approval). S2c: a local continuation's re-binding is bounded too: a session that is not Live (at the launcher, a row not running) keeps its persisted account only below its bound when the gate does not refuse it, else chooses through the admission-aware scored selection over the accounts its persisted policy permits (persisted account included, so with no account with room the gate's override or the logged cap_override applies); the resume rule of Durable Persistence item 2 names the bound and the refusal as reasons to rotate; assumptions pending approval: the continuation selects as an interactive launch, and only a running row is live at the launcher (a crash-restored, interrupted row is a new binding). Status: implemented at every binding path except two local paths that hand an implicit choice to the child launch as --account (the ah review codebase fan-out, the Manager's manifest-only triage launch), which the issue records as open.
       commits: 696ad7fb410, a4ea62df8e
       approval: pending
     - spec: specs/Remote-LLM-Proxy-Account-Selection.md
@@ -2435,7 +2435,7 @@
       approval: pending
     - spec: specs/Account-Selection-Test-Strategy.md
       sections: Mutation list (MUT-115 to MUT-118, MUT-120); test catalog (SEL-T-125, SEL-T-126, SEL-T-133, SEL-T-135, SEL-T-136)
-      summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap. S2b: SEL-T-136 and MUT-120 cover the local launcher's other strategies and its account resolution steps.
+      summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap. S2b: SEL-T-136 and MUT-120 cover the local launcher's other strategies and its account resolution steps. S2c: SEL-T-136 and MUT-120 cover a local continuation's persisted account and its fallback.
       commits: 696ad7fb410, a4ea62df8e
       approval: pending
 
@@ -2560,6 +2560,59 @@
       the bound like =--account=. Still open: a local continuation's re-binding
       (=session_affinity::rebind_continuation=) binds a resumed =Dormant= session's account with no
       bound and no admission stage (the issue above, kept open).
+    - 2026-11-23, S2c (the fail-safe cap at a local continuation's re-binding): implemented; verified
+      2026-11-24 on nixos-ci-bare-001 (targeted runs) and nixos-ci-bare-003 (package runs, tree and base on
+      the same host). =session_affinity::rebind_continuation= keeps a session's persisted account without a
+      bound only while its row is =running= (=session_is_live=); a session that is not Live keeps it only
+      below =new_binding_bound= when the gate does not refuse it (=implicit_choice_refusal=), else chooses
+      through =select_credential_with_admission= (=balanced=, interactive) over the accounts its persisted
+      policy permits, the persisted one included. Tests (SEL-T-136, =session_affinity.rs=):
+      =a_resumed_dormant_session_leaves_its_account_at_its_cap=,
+      =a_resumed_dormant_session_leaves_its_account_refused_by_the_gate=,
+      =a_resumed_dormant_session_keeps_its_account_with_room=,
+      =the_continuation_fallback_keeps_the_cap_and_the_gate=. On the base (=c984e90aef= with the tests
+      only) 3 of the 4 fail for the right reason and the honoured control (=..._keeps_its_account_with_room=)
+      passes; with the change the 61 tests of the touched modules pass (61/61). MUT-120 at the persisted
+      account's bound turns =..._at_its_cap= and the fallback test's lone-account case red (that case needs
+      both the bound and the admission-aware fallback to end in the logged =cap_override=); at the refusal,
+      at the honoured account and at the fallback each turns only its own test red. =cargo clippy -p ah-cli
+      --all-targets -- -D warnings= clean. =just test-rust-package ah-credentials= on the tree: 874/874 on
+      nixos-ci-bare-003; on nixos-ci-bare-001, 868 of 874, the 6 failures all in =enrollment_m17=
+      ("launch Chromium over CDP: ... the browser exited"); those 6, focused twice on the tree and twice
+      on the base on nixos-ci-bare-003, pass all four times, so they are that host's browser environment,
+      not S2c (S2c changes no ah-credentials code). =just test-rust-package ah-cli= (nixos-ci-bare-003):
+      tree 7153 of 7182 run, 6877 passed, 275 failed, 1 timed out; base 7149 of 7178 run, 6881 passed,
+      267 failed, 1 timed out (the same test on both sides); the tree runs 4 more tests (the new ones). By
+      name: 15 fail only on the tree and 7 only on the base. The 15, focused twice per side: 13 pass all
+      four runs; =daemon_upstream j2_in_order_delivery_to_mock_server= fails once on the tree (second run)
+      and passes the other three; =declared_enrollment_e2e
+      test_declared_enrollment_signs_in_and_enrolls_without_ah_login= fails on the base both times. None
+      fails in both runs with S2c and passes in both without it: no failure is caused by S2c. Every focused
+      run also reports a daemon left running by =recorder_daemon_channel
+      another_sessions_agent_cannot_register_as_a_sessions_recorder= on both sides (the issue of
+      2026-11-23 on test daemons outliving their run); it is the only failure of the first tree rerun, which
+      exits 1 with 15/15 passed. The package runs were first tried on high-mem-server: twice there,
+      including once after a pre-build of the setup scripts' binaries, nextest's setup script
+      =build-workspace-bin-llm-api-proxy= hit its 1200 s limit at load 150-370 and the run started no test
+      (rc 105, 0 of 7182 run); its cargo log recompiled the same 9 workspace crates (=ah-rest-server=,
+      =ah-agents=, ...) both times. Logs: nixos-ci-bare-001 =~/ews9c-s2c/logs/= (red2, green, mut-*, clippy,
+      pkgcred), =logs/b003/= (pkgcli, pkgcli-base, pkgcred, rerun-cli-*, rerun-cred-*, the name sets),
+      =logs/hm/= (the two timed-out runs). Assumptions pending approval: the continuation selects as an
+      interactive launch; only a =running= row is live at the launcher.
+    - 2026-11-24, S2c review (a separate agent, on nixos-ci-bare-003 with the tree's code and spec diff
+      byte-identical to the commit tree's): green, the 61 tests of the touched modules, 61/61; red, the
+      4 new tests on the base with the tests only, 3 failed and the honoured control passed; each
+      MUT-120 mutation red as recorded above (bound 59/61, refused, room and fallback 60/61 each,
+      every revert checked against the diff's hash). The package-run name sets (15 with S2c only, 7 on
+      the base only) and every rerun verdict recomputed from the logs agree. The review found two
+      binding paths outside the bound that S2c does not touch: the =ah review codebase= fan-out
+      (=review::invocation::fan_out_accounts_via_policy=: =select_assignments= with no live sessions
+      counted, the shipped weights and no admission stage) and the Manager's manifest-only triage
+      launch (the first account =[manager_agent.llm-policy]= permits), each handed to the child
+      launch as =--account=. The issue above stays open for them, and =specs/Credentials-Management.md=
+      § Five-hour admission, "Every binding path", Status paragraph, names them. Logs:
+      nixos-ci-bare-003 =~/ews9d-s2c/review/logs/=, copied to nixos-ci-bare-001
+      =~/ews9c-s2c/review/logs/=.
 
 ** EWS10: The WebUI shows whether the expiry ordering decided a binding (Option A: two optional wire fields)
    :PROPERTIES:

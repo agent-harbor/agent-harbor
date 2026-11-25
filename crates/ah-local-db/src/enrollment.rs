@@ -198,10 +198,10 @@ pub struct IssuedSvidStore<'a> {
 /// An unknown scope, or a session scope without a session, is an error: a row
 /// this binary cannot place in a scope must not be read as a pool executor.
 fn issued_svid_from_row(r: &sqlx::any::AnyRow) -> Result<IssuedSvidRow> {
-    let scope: String = r.try_get("scope").map_err(Error::Database)?;
-    let session_id: Option<String> = r.try_get("session_id").map_err(Error::Database)?;
-    let lease_id: Option<String> = r.try_get("lease_id").map_err(Error::Database)?;
-    let deadline: Option<i64> = r.try_get("session_deadline").map_err(Error::Database)?;
+    let scope: String = r.try_get("scope").map_err(Error::from)?;
+    let session_id: Option<String> = r.try_get("session_id").map_err(Error::from)?;
+    let lease_id: Option<String> = r.try_get("lease_id").map_err(Error::from)?;
+    let deadline: Option<i64> = r.try_get("session_deadline").map_err(Error::from)?;
     let session = match (scope.as_str(), session_id) {
         (SVID_SCOPE_EXECUTOR, _) => None,
         (SVID_SCOPE_SESSION, Some(session_id)) if !session_id.is_empty() => {
@@ -218,16 +218,16 @@ fn issued_svid_from_row(r: &sqlx::any::AnyRow) -> Result<IssuedSvidRow> {
         }
     };
     Ok(IssuedSvidRow {
-        serial_hex: r.try_get("serial_hex").map_err(Error::Database)?,
-        tenant: r.try_get("tenant").map_err(Error::Database)?,
-        team_id: r.try_get("team_id").map_err(Error::Database)?,
-        owner_user_id: r.try_get("owner_user_id").map_err(Error::Database)?,
-        project: r.try_get("project").map_err(Error::Database)?,
-        vm_id: r.try_get("vm_id").map_err(Error::Database)?,
-        spiffe_id: r.try_get("spiffe_id").map_err(Error::Database)?,
-        issued_at: r.try_get("issued_at").map_err(Error::Database)?,
-        expires_at: r.try_get("expires_at").map_err(Error::Database)?,
-        revoked_at: r.try_get("revoked_at").map_err(Error::Database)?,
+        serial_hex: r.try_get("serial_hex").map_err(Error::from)?,
+        tenant: r.try_get("tenant").map_err(Error::from)?,
+        team_id: r.try_get("team_id").map_err(Error::from)?,
+        owner_user_id: r.try_get("owner_user_id").map_err(Error::from)?,
+        project: r.try_get("project").map_err(Error::from)?,
+        vm_id: r.try_get("vm_id").map_err(Error::from)?,
+        spiffe_id: r.try_get("spiffe_id").map_err(Error::from)?,
+        issued_at: r.try_get("issued_at").map_err(Error::from)?,
+        expires_at: r.try_get("expires_at").map_err(Error::from)?,
+        revoked_at: r.try_get("revoked_at").map_err(Error::from)?,
         session,
         managed: managed_class_from_row(r)?,
     })
@@ -238,9 +238,9 @@ fn issued_svid_from_row(r: &sqlx::any::AnyRow) -> Result<IssuedSvidRow> {
 /// binary cannot classify must not be read as a standard executor, which the
 /// managed placement rules would then not reach.
 fn managed_class_from_row(r: &sqlx::any::AnyRow) -> Result<Option<ManagedExecutorClass>> {
-    let class: String = r.try_get("executor_class").map_err(Error::Database)?;
-    let os: Option<String> = r.try_get("managed_os").map_err(Error::Database)?;
-    let single_principal: i64 = r.try_get("single_principal").map_err(Error::Database)?;
+    let class: String = r.try_get("executor_class").map_err(Error::from)?;
+    let os: Option<String> = r.try_get("managed_os").map_err(Error::from)?;
+    let single_principal: i64 = r.try_get("single_principal").map_err(Error::from)?;
     match class.as_str() {
         EXECUTOR_CLASS_STANDARD => Ok(None),
         EXECUTOR_CLASS_MANAGED => {
@@ -684,7 +684,7 @@ impl<'a> IssuedSvidStore<'a> {
         )
         .await?;
         let row = sqlx::query(&sql).bind(tenant).bind(vm_id).fetch_optional(self.pool).await?;
-        row.map(|row| row.try_get::<i64, _>("issued_at").map_err(Error::Database))
+        row.map(|row| row.try_get::<i64, _>("issued_at").map_err(Error::from))
             .transpose()
     }
 
@@ -1114,10 +1114,10 @@ impl<'a> BootstrapPickupStore<'a> {
             return Ok(PickupRedeemOutcome::VmUnknown);
         };
 
-        let stored_token: String = row.try_get("pickup_token").map_err(Error::Database)?;
-        let exp: i64 = row.try_get("pickup_token_exp").map_err(Error::Database)?;
-        let payload: Vec<u8> = row.try_get("full_payload").map_err(Error::Database)?;
-        let consumed_at: Option<i64> = row.try_get("consumed_at").map_err(Error::Database)?;
+        let stored_token: String = row.try_get("pickup_token").map_err(Error::from)?;
+        let exp: i64 = row.try_get("pickup_token_exp").map_err(Error::from)?;
+        let payload: Vec<u8> = row.try_get("full_payload").map_err(Error::from)?;
+        let consumed_at: Option<i64> = row.try_get("consumed_at").map_err(Error::from)?;
 
         if consumed_at.is_some() {
             tx.commit().await?;
@@ -1162,13 +1162,13 @@ impl<'a> BootstrapPickupStore<'a> {
         match row_opt {
             None => Ok(None),
             Some(r) => Ok(Some(BootstrapPickupRow {
-                vm_id: r.try_get("vm_id").map_err(Error::Database)?,
-                pickup_token: r.try_get("pickup_token").map_err(Error::Database)?,
-                pickup_token_jti: r.try_get("pickup_token_jti").map_err(Error::Database)?,
-                pickup_token_exp: r.try_get("pickup_token_exp").map_err(Error::Database)?,
-                full_payload: r.try_get("full_payload").map_err(Error::Database)?,
-                consumed_at: r.try_get("consumed_at").map_err(Error::Database)?,
-                created_at: r.try_get("created_at").map_err(Error::Database)?,
+                vm_id: r.try_get("vm_id").map_err(Error::from)?,
+                pickup_token: r.try_get("pickup_token").map_err(Error::from)?,
+                pickup_token_jti: r.try_get("pickup_token_jti").map_err(Error::from)?,
+                pickup_token_exp: r.try_get("pickup_token_exp").map_err(Error::from)?,
+                full_payload: r.try_get("full_payload").map_err(Error::from)?,
+                consumed_at: r.try_get("consumed_at").map_err(Error::from)?,
+                created_at: r.try_get("created_at").map_err(Error::from)?,
             })),
         }
     }

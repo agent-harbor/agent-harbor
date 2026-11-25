@@ -347,8 +347,8 @@ impl<'a> PolicyDecisionLogStore<'a> {
         let (seq, prev_hash) = match head {
             None => (1i64, GENESIS_PREV_HASH.to_vec()),
             Some(row) => {
-                let prev_seq: i64 = row.try_get("seq").map_err(Error::Database)?;
-                let prev_hash: Vec<u8> = row.try_get("event_hash").map_err(Error::Database)?;
+                let prev_seq: i64 = row.try_get("seq").map_err(Error::from)?;
+                let prev_hash: Vec<u8> = row.try_get("event_hash").map_err(Error::from)?;
                 (prev_seq + 1, prev_hash)
             }
         };
@@ -500,7 +500,7 @@ impl<'a> PolicyDecisionLogStore<'a> {
             .fetch_one(tx.as_mut())
             .await?;
         tx.commit().await?;
-        row.try_get::<i64, _>("n").map_err(Error::Database)
+        row.try_get::<i64, _>("n").map_err(Error::from)
     }
 
     /// Recompute the tenant's hash chain from its rows.
@@ -550,24 +550,24 @@ impl<'a> PolicyDecisionLogStore<'a> {
 }
 
 fn row_to_decision(row: &sqlx::any::AnyRow) -> Result<PolicyDecisionRow> {
-    let decision: String = row.try_get("decision").map_err(Error::Database)?;
+    let decision: String = row.try_get("decision").map_err(Error::from)?;
     Ok(PolicyDecisionRow {
-        org_id: row.try_get("org_id").map_err(Error::Database)?,
-        seq: row.try_get("seq").map_err(Error::Database)?,
-        decision_id: row.try_get("decision_id").map_err(Error::Database)?,
-        request_id: row.try_get("request_id").map_err(Error::Database)?,
-        actor_id_hash: row.try_get("actor_id_hash").map_err(Error::Database)?,
-        executor_id: row.try_get("executor_id").map_err(Error::Database)?,
-        verb: row.try_get("verb").map_err(Error::Database)?,
+        org_id: row.try_get("org_id").map_err(Error::from)?,
+        seq: row.try_get("seq").map_err(Error::from)?,
+        decision_id: row.try_get("decision_id").map_err(Error::from)?,
+        request_id: row.try_get("request_id").map_err(Error::from)?,
+        actor_id_hash: row.try_get("actor_id_hash").map_err(Error::from)?,
+        executor_id: row.try_get("executor_id").map_err(Error::from)?,
+        verb: row.try_get("verb").map_err(Error::from)?,
         decision: PolicyDecisionOutcome::parse(&decision)?,
-        reason_code: row.try_get("reason_code").map_err(Error::Database)?,
-        policy_version: row.try_get("policy_version").map_err(Error::Database)?,
-        access_epoch: row.try_get("access_epoch").map_err(Error::Database)?,
-        trace_id: row.try_get("trace_id").map_err(Error::Database)?,
-        decided_at: row.try_get("decided_at").map_err(Error::Database)?,
-        detail: row.try_get("detail").map_err(Error::Database)?,
-        prev_hash: row.try_get("prev_hash").map_err(Error::Database)?,
-        event_hash: row.try_get("event_hash").map_err(Error::Database)?,
+        reason_code: row.try_get("reason_code").map_err(Error::from)?,
+        policy_version: row.try_get("policy_version").map_err(Error::from)?,
+        access_epoch: row.try_get("access_epoch").map_err(Error::from)?,
+        trace_id: row.try_get("trace_id").map_err(Error::from)?,
+        decided_at: row.try_get("decided_at").map_err(Error::from)?,
+        detail: row.try_get("detail").map_err(Error::from)?,
+        prev_hash: row.try_get("prev_hash").map_err(Error::from)?,
+        event_hash: row.try_get("event_hash").map_err(Error::from)?,
     })
 }
 

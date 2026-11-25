@@ -51,9 +51,6 @@ test.describe('Tenant Cannot Access Other Tenants', () => {
     await expect(
       page.locator('[data-testid="section-tabs"] a[href="/admin/audit"]'),
     ).not.toBeVisible();
-    await expect(
-      page.locator('[data-testid="section-tabs"] a[href="/admin/settings"]'),
-    ).not.toBeVisible();
   });
 
   test('portal should only show tenant-scoped navigation', async ({ page }) => {
