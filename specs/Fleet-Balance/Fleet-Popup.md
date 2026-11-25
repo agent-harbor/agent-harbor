@@ -12,7 +12,7 @@ last_updated: 2026-11-24
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 >
-> ☐ **Amended (proposed 2026-11-24, awaiting the operator).** This popup
+> ☐ **Amended (proposed 2026-11-24; operator answers of 2026-11-25 recorded in [Operator-Capacity.md](Operator-Capacity.md); dialog under redesign).** This popup
 > becomes one presentation of the [fleet summary](Fleet-Summary.md), which
 > now owns the content (vital signs, balance, fleet rows, remedies, the
 > per-factor drill-downs) and its data feed; the WebUI's fleet pulse strip
@@ -20,6 +20,17 @@ last_updated: 2026-11-24
 > describing here shuold be specified once in the spec and it should govern
 > both the tray icon popup and this popup." The approved text below is kept;
 > the amended passages are marked _Amended 2026-11-24_.
+>
+> ☐ **Amended 2026-11-25 (the operator chose the layout).** The popup
+> presents [Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation):
+> the WebUI dialog's settled layout at the popup's size. The layout below
+> is the amended one; the balance bars, the balance square and the fleet
+> rows of the earlier text are superseded (marked where they appear).
+>
+> **For implementers:** what is settled and what is still moving, and what
+> this popup should do today in each case, is
+> [Fleet-Summary.md → Design status for implementers](Fleet-Summary.md#design-status-for-implementers),
+> kept current with every operator decision.
 
 ## Summary
 
@@ -80,26 +91,32 @@ differ, Fleet-Summary.md's content and this document's presentation hold.
 
 From top to bottom:
 
+_Amended 2026-11-25_ ([Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation)):
+
 ```text
 ┌────────────────────────────────────────────┐
 │ 12 active · 3 waiting · answer 4m          │  header
 │ 3.4k tok/s · 88% on 5 machines             │
-│ ∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿ │  burn, target line
 ├────────────────────────────────────────────┤
-│ Limited by backlog: 6 of 14 sessions       │  balance
-│ ┌────────┐  Inference      22            › │
-│ │ square │  Compute        14            › │
-│ │  96 px │  Backlog         6 limiting   › │
-│ └────────┘  Operator       16            › │
-│ macOS: limited by compute (2 of 5)       › │
-│ ⚠ 31 session-hours of quota reset in 21 h │
+│ Sessions  12 working · 3 waiting   ↩ 4m  › │  indicators: the last
+│ ▁▂▃▅▅▆▅▅▆▆▇▆▆▅▆▇▇▆  -–-–-–-–-–-–-–-–-–-  │  hour, 24 px each;
+│ Token burn  ▼ 3.4k tok/s · 88% of 3.9k   › │  a click opens the
+│ ∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿∿ ──────── target ── │  app's dialog with
+│ Fleet CPU  62% avg · 91% high          6 › │  it in focus
+│ ‾‾⁀⁀‾‾⁀⁀‾‾ ──────── ideal ── ____‿‿____  │
 ├────────────────────────────────────────────┤
-│ Machines  4/5 executors ▲1  ‿⁀‿ CPU line  │  fleet
-│ Accounts  7 in rotation · 1 exhausted 4h › │
-│ Work      6 running · 0 ready · 6 on you › │
+│ The current bottleneck is ready work:      │  bottleneck
+│ 6 sessions can run; 14 could without it.   │
+│ Keep the fleet busy by reviewing the 2   › │  what would help
+│   plans waiting on you                     │  (two)
+│ Keep the fleet busy by starting a spe…   › │
 ├────────────────────────────────────────────┤
-│ Review 2 plans waiting on you            › │  remedies
-│ Start a spec-review hunt in agent-harbor › │
+│ You        █████│█████████            16 › │  capacity now: bars
+│ Accounts   █████│██████████████       22 › │  on one scale, the
+│ Machines   █████│███████              14 › │  rule is what runs
+│ Ready work █████│                      6 › │
+├────────────────────────────────────────────┤
+│ ⚠ 32 session-hours of team-pool-b quota … │  going to waste
 ├────────────────────────────────────────────┤
 │ Open Agent Harbor · Account limits · Health│  footer
 └────────────────────────────────────────────┘
@@ -124,6 +141,12 @@ the waiting count, the operator response latency and the burn sparkline.
 
 ### Balance
 
+_Amended 2026-11-25:_ the balance is the bottleneck sentence, the two
+remedies phrased as outcomes and the four capacity rows of the amended
+layout ([Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation));
+the headline, bars and square below are superseded and kept as the approved
+record.
+
 - **Headline.** It names the state of the pool `any` from the
   [balance model](Balance-Model.md#binding-resource-and-state): "Limited by
   backlog: 6 of 14 sessions", "Balanced: 9 sessions", or "Balance unknown: 3
@@ -135,7 +158,7 @@ the waiting count, the operator response latency and the burn sparkline.
   is drawn light. Bars of equal length are chosen over a triangle or radar
   chart because lengths on a common axis can be compared at a glance, and the
   slack reads directly as the part past the rule.
-  _Amended 2026-11-24 (proposed, awaiting the operator,
+  _Amended 2026-11-24 (proposed; operator answers of 2026-11-25 recorded in Operator-Capacity.md;
   [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)):_
   the bars are replaced by the **balance square** of the four capacities
   (inference, compute, backlog and operator) at 96 px, with four factor rows
@@ -158,6 +181,10 @@ the waiting count, the operator response latency and the burn sparkline.
   than an hour, qualify.
 
 ### Fleet
+
+_Amended 2026-11-25:_ superseded as a section: machines are in the Fleet CPU
+indicator's executor status, accounts in the Accounts capacity row, work in
+the Sessions indicator and the Ready work row.
 
 Three rows, each linking to its page:
 

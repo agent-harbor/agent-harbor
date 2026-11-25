@@ -1,0 +1,219 @@
+{
+  "items": [
+    {
+      "id": "inbox-sim-0024",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0024",
+        "title": "Fix the flaky sync test",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 1,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:15:10Z"
+    },
+    {
+      "id": "inbox-sim-0007",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0007",
+        "title": "Split the settings page",
+        "host": "mac-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 2,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:21:49Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0042",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0042",
+        "title": "Review the cache eviction plan",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 3,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:45:34Z"
+    },
+    {
+      "id": "inbox-sim-0044",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0044",
+        "title": "Write the migration for accounts",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 4,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:52:57Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0052",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0052",
+        "title": "Write the migration for accounts",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 5,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:53:05Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0041",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0041",
+        "title": "Add retry to the uploader",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 6,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:53:48Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0045",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0045",
+        "title": "Profile the slow dashboard query",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 7,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:54:23Z"
+    },
+    {
+      "id": "inbox-sim-0026",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0026",
+        "title": "Review the cache eviction plan",
+        "host": "mac-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 8,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:55:28Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0054",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0054",
+        "title": "Tidy the release notes",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 9,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:56:09Z"
+    },
+    {
+      "id": "inbox-sim-0039",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0039",
+        "title": "Split the settings page",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 10,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:58:05Z"
+    },
+    {
+      "id": "inbox-sim-0015",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0015",
+        "title": "Split the settings page",
+        "host": "mac-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 11,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:58:54Z"
+    },
+    {
+      "id": "inbox-sim-0049",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0049",
+        "title": "Add retry to the uploader",
+        "host": "build-03",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 12,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:59:08Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0051",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0051",
+        "title": "Port the parser to the new API",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 13,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:59:47Z"
+    }
+  ],
+  "generatedAt": "2026-11-24T11:00:00Z"
+}

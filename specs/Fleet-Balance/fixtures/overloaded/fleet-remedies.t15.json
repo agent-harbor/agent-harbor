@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "id": "rem_rent",
+      "kind": "compute",
+      "action": "compute.rent_managed",
+      "pool": "any",
+      "summary": "Get more throughput by renting a managed executor (16 cores) for 4 h",
+      "runs_inline": false,
+      "href": "/portal/executors"
+    },
+    {
+      "id": "rem_enroll",
+      "kind": "compute",
+      "action": "compute.enroll_owned",
+      "pool": "any",
+      "summary": "Get more throughput by enrolling the idle workstation ws-02",
+      "runs_inline": false,
+      "href": "/portal/executors"
+    }
+  ]
+}

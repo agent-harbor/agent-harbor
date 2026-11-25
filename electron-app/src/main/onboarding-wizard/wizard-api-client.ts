@@ -301,4 +301,40 @@ export class WizardApiClient {
 
     return response.json();
   }
+  /**
+   * The account's `theme` (`GET /api/v1/user/preferences`; Themes.md THM-8a),
+   * or `undefined` when it is unset or the hub cannot say (no endpoint, not
+   * signed in, no answer): the Theme step is then asked. Never throws.
+   */
+  async getAccountTheme(): Promise<string | undefined> {
+    try {
+      const response = await fetch(`${this.baseUrl}/api/v1/user/preferences`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) return undefined;
+      const body = (await response.json()) as { theme?: unknown };
+      return typeof body?.theme === 'string' ? body.theme : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Writes the Theme step's choice as the account's `theme` (merge: only that
+   * field). Best-effort (THM-8f): resolves `false` instead of throwing when the
+   * hub keeps no preferences or does not answer.
+   */
+  async setAccountTheme(theme: string): Promise<boolean> {
+    try {
+      const response = await fetch(`${this.baseUrl}/api/v1/user/preferences`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ theme }),
+        signal: AbortSignal.timeout(5000),
+      });
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
 }

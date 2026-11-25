@@ -692,6 +692,17 @@ fn reject_to_error(rej: TokenRejection) -> ServerError {
     }
 }
 
+/// The longest share description, in characters.
+const SHARE_DESCRIPTION_CHARS: usize = 120;
+
+/// A session's description for its share descriptor: the first non-empty
+/// line of its task prompt, cut to [`SHARE_DESCRIPTION_CHARS`]; `None` for an
+/// empty prompt. The joiner makes it safe to print; this only bounds it.
+fn share_description(prompt: &str) -> Option<String> {
+    let line = prompt.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(line.chars().take(SHARE_DESCRIPTION_CHARS).collect())
+}
+
 /// `GET /api/v1/shared/{session_id}?st=<token>` — resolve a permalink into the
 /// scoped view descriptor.
 pub async fn resolve_shared(
@@ -754,12 +765,19 @@ pub async fn resolve_shared(
     )
     .await;
 
+    // What a joiner shows when it asks before steering (`specs/Intents.md`
+    // § Joining a shared session to drive it): the first line of the task
+    // prompt, never for a redacted (external) grant.
+    let description =
+        (!redacted).then(|| share_description(&internal.session.task.prompt)).flatten();
+
     Ok(Json(SharedViewDescriptor {
         session_id,
         mode: effective,
         scope: grant_scope,
         live,
         redacted,
+        description,
     }))
 }
 

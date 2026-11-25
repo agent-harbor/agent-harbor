@@ -248,7 +248,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
       class={`
         relative group/card
         ${frameClass()}
-        transition-colors duration-150
+        transition-colors duration-fast
         ${props.isDimmed ? 'opacity-50 grayscale-[30%]' : ''}
       `}
       data-testid="activity-card"
@@ -325,7 +325,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
 
         {/* Controls — visible on hover */}
         <div
-          class="flex flex-shrink-0 items-center gap-1.5 opacity-70 transition-opacity duration-150 sm:opacity-0 sm:group-hover/card:opacity-100"
+          class="flex flex-shrink-0 items-center gap-1.5 opacity-70 transition-opacity duration-fast sm:opacity-0 sm:group-hover/card:opacity-100"
           data-testid="card-control-box"
         >
           <Show when={props.onCopy}>
@@ -368,7 +368,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               data-testid="card-expand-button"
             >
               <svg
-                class={`w-3.5 h-3.5 transition-transform duration-200 ${isExpanded() ? 'rotate-180' : ''}`}
+                class={`w-3.5 h-3.5 transition-transform duration-base ${isExpanded() ? 'rotate-180' : ''}`}
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"

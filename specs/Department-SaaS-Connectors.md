@@ -2151,11 +2151,21 @@ task operations). _(Amended in M3: decision A.)_
 > - where a read run inside the session is recorded;
 > - the connector columns and badges.
 >
-> Nothing here is implemented. Until a human approves it,
-> [Manifest Validation Rules](#manifest-validation-rules) and
-> [Approval Proposals](#approval-proposals) stand as written. No connector
-> operation has a capability, and the tools that wait on P and O stay in no
-> tier. The vocabulary this section adds to other specs is marked as proposed
+> Slice 1 is built test-first ahead of approval, at the coordinating
+> manager's direction (2026-11-24), in `crates/ah-extensions`: the connector
+> registry entries and the tier attribute (`connector_capability.rs`), § The
+> manifest rule, `select_capability` (called only by tests) and the
+> capabilities of the eleven built-in manifests. Not built from § The manifest
+> rule: the polling adapter's `tool` rule (no adapter has a `tool` field yet)
+> and the default `artifact_dir` of a read entry (nothing consumes it yet). A
+> proposal still routes to one request category, now the bundle of its rule's
+> capability, which equals the `approval_category` each built-in rule named
+> before. Nothing else here is implemented. Until a human approves it,
+> [Approval Proposals](#approval-proposals) stands as written, and
+> [Manifest Validation Rules](#manifest-validation-rules) keeps its approved
+> text, whose `read_only_tools` and `approval_category` rows no longer
+> describe the code. The tools that wait on P and O stay in no tier. The
+> vocabulary this section adds to other specs is marked as proposed
 > there:
 >
 > - [Organizational Context → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed);

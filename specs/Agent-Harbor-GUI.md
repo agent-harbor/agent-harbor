@@ -668,7 +668,8 @@ appeared on the WebUI's page colour (`--surface-page`, `#05070d`) while the
 WebUI fetched its first data. The measured phases are recorded in the plan.
 
 **Design.** The main window is created with `backgroundColor` set to the
-WebUI's page colour and immediately loads the loading page
+WebUI's page colour (in its default theme on a dark OS, Graphite: `#181818`,
+[Themes.md THM-5a](Design-System/Themes.md#thm-5-choosing-a-theme)) and immediately loads the loading page
 (`electron-app/src/main/loading-page.ts`): a `data:` URL, so nothing is
 packaged for it, with no script and a CSP that allows none. It draws the
 mark (the 13-dot geometry the tray icon uses, in the logo gradient), the app
@@ -825,7 +826,9 @@ list; every button's accessible name includes the issue summary; status changes
 go to one `aria-live="polite"` region; focus moves to the row's status text
 after a fix finishes and never jumps while one is running; everything is
 operable by keyboard; text and icons meet WCAG 2.2 AA contrast in light and
-dark themes; reduced motion is respected. Every element has a `data-testid`.
+dark themes; motion follows the WebUI's `ui.motion` setting (off means no
+transition or animation; Design-System.md § Motion, "Other surfaces"). Every
+element has a `data-testid`.
 
 **Tests (hermetic).** Renderer component tests with a fake bridge (justified: the
 real bridge needs a spawned `ah` and an Electron preload, which the main-process
@@ -1002,19 +1005,20 @@ entry and the tests all read this one record:
     "ranForMs": 412,
     "detectedAt": "2026-11-02T21:14:03.120+02:00",
     "consecutiveFailures": 2,
-    "appVersion": "0.6.16 (1a2b3c4d)",
+    "appVersion": "0.6.16 (1a2b3c4d5e6f)",
     "lastOutput": ["…"],
     "logPath": "/Users/me/Library/Application Support/agent-harbor-gui/logs/ah-background.log"
   },
   "lastHealthyAt": "2026-11-01T09:02:11.004+02:00",
-  "notified": ["0.6.16 (1a2b3c4d)|exited"]
+  "notified": ["0.6.16 (1a2b3c4d5e6f)|exited"]
 }
 ```
 
 `problem` is `null` while there is none. `lastHealthyAt` is `null` until the
 GUI first sees a healthy start. `spawnError` is `{ code, message }`
-for an `error` event. `appVersion` is `longVersionString`
-(`electron-app/src/main/build-info.ts`). Timestamps are ISO 8601 with the local
+for an `error` event. `appVersion` is `<version> (<revision>)`
+(`electron-app/src/main/app-version.ts`; [Packaging.md § Version and revision
+stamp](Packaging.md#version-and-revision-stamp)). Timestamps are ISO 8601 with the local
 offset. The rules for the file:
 
 - It is written with `fs/promises` and is never on the startup path. It is

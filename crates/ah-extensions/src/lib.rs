@@ -36,6 +36,7 @@ pub mod approved_call;
 pub mod audit;
 pub mod builtin;
 pub mod capability;
+pub mod connector_capability;
 pub mod enablement;
 pub mod entitlement;
 pub mod floor;

@@ -162,7 +162,8 @@ order, in the shape of the contract type `PipelineStage`
 | `signal`       | integer, opt.         | **New, optional.** The signal number that killed the stage. Omitted when it exited.                                                                  |
 
 `command`, `exit_code`, `output_bytes` and `skipped` are the existing fields, unchanged in name,
-type and unit. `input_bytes` and `signal` are additive: added to the Rust `PipelineStage` with
+type and unit. `input_bytes` and `signal` are approved by the operator (2026-11-25, verbatim: "Add
+both"); the producer that fills them is not built yet. They are additive: added to the Rust `PipelineStage` with
 `#[serde(default, skip_serializing_if = "Option::is_none")]` and to the TS interface as optional
 fields; a reader that does not know them ignores them (neither type denies unknown fields, and
 `feed-items.ts` reads only the fields it knows). The element is carried as the event's

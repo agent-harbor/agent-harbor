@@ -777,8 +777,15 @@ impl FsSnapshotProvider for BtrfsProvider {
             let snapshot_path = token.strip_prefix("btrfs:cow:").unwrap_or(token);
             let path = Path::new(snapshot_path);
 
+            // A failed delete is reported, not swallowed: the caller retires
+            // the branch's record only after its subvolume is confirmed gone
+            // (WA3b D1; `specs/CLI/snapshot.md` § `delete`).
             if path.exists() {
-                let _ = self.daemon_client.delete_btrfs(snapshot_path);
+                self.daemon_client.delete_btrfs(snapshot_path).map_err(|err| {
+                    ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                        "failed to delete btrfs subvolume {snapshot_path}: {err}"
+                    ))
+                })?;
             }
             Ok(())
         } else if token.starts_with("btrfs:branch:") {
@@ -786,8 +793,15 @@ impl FsSnapshotProvider for BtrfsProvider {
             let branch_path = token.strip_prefix("btrfs:branch:").unwrap_or(token);
             let path = Path::new(branch_path);
 
+            // A failed delete is reported, not swallowed: the caller retires
+            // the branch's record only after its subvolume is confirmed gone
+            // (WA3b D1; `specs/CLI/snapshot.md` § `delete`).
             if path.exists() {
-                let _ = self.daemon_client.delete_btrfs(branch_path);
+                self.daemon_client.delete_btrfs(branch_path).map_err(|err| {
+                    ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                        "failed to delete btrfs subvolume {branch_path}: {err}"
+                    ))
+                })?;
             }
             Ok(())
         } else if token.starts_with("btrfs:reuse:") {
@@ -804,6 +818,46 @@ impl FsSnapshotProvider for BtrfsProvider {
                 token
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_failure_tests {
+    use super::BtrfsProvider;
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+    use ah_fs_snapshots_traits::FsSnapshotProvider;
+
+    /// WA3b D1 (`tree_deleting_a_parent_keeps_its_children_btrfs`, its
+    /// "a failing `subvolume delete` is reported, not swallowed" clause): a
+    /// branch or snapshot subvolume the daemon could not delete fails the
+    /// cleanup, so `ah branch delete` keeps the branch listed instead of
+    /// retiring a record whose subvolume is still there. Red before: both
+    /// arms discarded the daemon's error and returned `Ok`.
+    ///
+    /// The daemon is a socket path nothing listens on, the cheapest real
+    /// failure the client can meet; no Btrfs filesystem is needed to show that
+    /// the error reaches the caller.
+    #[test]
+    fn a_subvolume_the_daemon_cannot_delete_fails_the_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let subvolume = dir.path().join("branch");
+        std::fs::create_dir(&subvolume).unwrap();
+        let provider = BtrfsProvider {
+            daemon_client: DaemonClient::with_socket_path(dir.path().join("no-daemon.sock")),
+        };
+        for prefix in ["btrfs:branch:", "btrfs:cow:"] {
+            let token = format!("{prefix}{}", subvolume.display());
+            let error = provider
+                .cleanup(&token)
+                .expect_err("a delete the daemon did not perform must fail the cleanup");
+            assert!(
+                error.to_string().contains("failed to delete btrfs subvolume"),
+                "{prefix}: {error}"
+            );
+        }
+        // Nothing to delete is still a success.
+        let gone = format!("btrfs:branch:{}", dir.path().join("absent").display());
+        provider.cleanup(&gone).expect("an absent subvolume is already deleted");
     }
 }
 

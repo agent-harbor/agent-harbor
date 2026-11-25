@@ -14,9 +14,10 @@
  * dialog's plots have a table).
  */
 
-import { For, Show, createMemo, type JSX } from 'solid-js';
+import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import {
+  crispPosition,
   seriesAreaPath,
   seriesPath,
   valueDomain,
@@ -49,6 +50,8 @@ export interface SparklineProps {
   }>;
   /** A step line (counts that hold until the next sample). */
   step?: boolean;
+  /** A monotone cubic curve (a rate): through every sample, never overshooting. */
+  smooth?: boolean;
   /** A faint fill under the line. */
   area?: boolean;
   /**
@@ -100,12 +103,29 @@ export function Sparkline(props: SparklineProps): JSX.Element {
   }, undefined);
   // Inset 1.5 units top and bottom so the stroke and the dot are not clipped.
   const box = { width: W, height: H - 3 };
-  const line = createMemo(() =>
-    seriesPath(props.points, box, span(), domain(), { step: !!props.step }),
-  );
+  const curve = () => ({ step: !!props.step, smooth: !!props.smooth });
+  const line = createMemo(() => seriesPath(props.points, box, span(), domain(), curve()));
   const fill = createMemo(() =>
-    props.area ? seriesAreaPath(props.points, box, span(), domain(), { step: !!props.step }) : '',
+    props.area ? seriesAreaPath(props.points, box, span(), domain(), curve()) : '',
   );
+  // The box stretches (preserveAspectRatio="none"), so a user unit is not a
+  // pixel: the reference rule is placed on whole device pixels from the
+  // rendered height (Fleet-Summary.md § Charts → Rendering).
+  let svg: SVGSVGElement | undefined;
+  // Its rendered height and the fraction of a pixel its top sits at: a rule
+  // is snapped where it lands on the screen, not within the drawing.
+  const [rendered, setRendered] = createSignal({ height: 0, top: 0 });
+  onMount(() => {
+    if (!svg || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const r = svg?.getBoundingClientRect();
+      if (r) setRendered({ height: r.height, top: r.top - Math.floor(r.top) });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(svg);
+    onCleanup(() => observer.disconnect());
+  });
   const last = createMemo(() => {
     for (let i = props.points.length - 1; i >= 0; i--) {
       const p = props.points[i]!;
@@ -123,10 +143,13 @@ export function Sparkline(props: SparklineProps): JSX.Element {
     const ref = props.reference;
     if (ref == null || !(ref > 0)) return null;
     const d = domain();
-    return box.height - ((ref - d.min) / (d.max - d.min || 1)) * box.height + 1.5;
+    const y = box.height - ((ref - d.min) / (d.max - d.min || 1)) * box.height + 1.5;
+    const { height: px, top } = rendered();
+    return px > 0 ? (crispPosition(top + (y * px) / H) - top) * (H / px) : y;
   });
   return (
     <svg
+      ref={svg}
       role="img"
       aria-label={props.label}
       viewBox={`0 0 ${W} ${H}`}

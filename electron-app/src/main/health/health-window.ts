@@ -15,6 +15,7 @@
 
 import { BrowserWindow, app, ipcMain, shell } from 'electron';
 import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron';
+import { appVersionString } from '../app-version';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -36,7 +37,7 @@ let controller: HealthController | null = null;
 function healthController(): HealthController {
   controller ??= new HealthController({
     ahBinary: getAhBinaryPath(),
-    appVersion: app.getVersion(),
+    appVersion: appVersionString(app.getVersion(), app.getAppPath()),
     start: spawnHealthCommand,
   });
   return controller;

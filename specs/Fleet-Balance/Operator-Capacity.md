@@ -5,7 +5,9 @@ last_updated: 2026-11-24
 
 # Operator Capacity
 
-> **Status:** ☐ Proposed, 2026-11-24, awaiting the operator. Nothing here is
+> **Status:** ☐ Proposed 2026-11-24. Operator decisions 2026-11-25: the
+> configuration defaults stay ("Keep the guesses"); the gaze reading estimate
+> is approved (Eye-Tracking.md, "Approve the amendment"). Nothing here is
 > implemented. Serves
 > [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)
 > and [FBAL-AREQ14](Fleet-Balance.md#fbal-areq14-the-capacity-metrics-are-ready-for-prometheus-and-grafana).
@@ -195,8 +197,8 @@ An estimate of the words the operator read, by method:
   [gaze record](../Eye-Tracking.md#the-gaze-record) whose object is text,
   `min(words(object), dwell_ms / 1000 × reading_cap / 60) × quality`, summed.
   It uses the record's `quality`, so a webcam's estimate counts less than a
-  dedicated tracker's. This is a second consumer of gaze records, proposed as
-  an amendment to [Eye-Tracking.md](../Eye-Tracking.md#reading-estimate-statusproposed):
+  dedicated tracker's. This is a second consumer of gaze records, an amendment
+  (approved by the operator, 2026-11-25) to [Eye-Tracking.md](../Eye-Tracking.md#reading-estimate-statusapproved):
   the records are reduced to word counts inside the front-end, and no
   reference, label or timing leaves it.
 
@@ -297,6 +299,10 @@ viewport = false
 gaze = false
 cap-wpm = 300
 ```
+
+The operator kept these guesses as the defaults (2026-11-25: "Keep the
+guesses (Recommended)"); `min-observed-hours` replaces them with measured
+values.
 
 ## Testing Strategy
 

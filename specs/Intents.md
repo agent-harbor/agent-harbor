@@ -316,8 +316,9 @@ must ask first.
   the confirmation first, and joins only when the user confirms it. It is
   the confirmation of [Deciding](#deciding): Agent Harbor's own, Cancel the
   default, the 500 ms input delay and the 60-second timeout.
-- **What it names.** The session, by the description and owner the resolved
-  descriptor gives (and its id), the grant (`drive`: "your prompts will steer
+- **What it names.** The session, by its id and the description the resolved
+  descriptor gives (the first line of its task prompt; absent for a redacted,
+  external grant), the grant (`drive`: "your prompts will steer
   the agent directly"), the server origin it is reached at, and the origin
   of the link ("A link from a browser or another app"). Nothing is taken from
   the URL as it stands.
@@ -381,7 +382,9 @@ must ask first.
 
 ### Switch a session's account
 
-- **URL.** `agent-harbor://account/switch?session=<id>[&to=<account-id>]`.
+- **URL.** `agent-harbor://account/switch?session=<id>[&to=<account-id>]`,
+  `<account-id>` 1 to 128 characters of `A-Z a-z 0-9 _ . : @ -` after
+  decoding (an agent-qualified account such as `claude:work` is one).
 - **Does.** Switches the session's provider account
   ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)
   § Operator-initiated switch), to `to` when given and the picker's
