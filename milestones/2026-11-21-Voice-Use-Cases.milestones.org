@@ -777,6 +777,76 @@
     - [x] Pre-register and run Part B once more (vuc_c9_delegation_rerun), whatever the result (pre-registered 21ac8126b0a, results 630a4399e8e)
     - [x] Propose the threshold to the operator and pre-register it before the run (approved 2026-11-24 by Zahary Karadjov; talker option (b), spoken through gpu-server-002's voice-talker)
 
+** VUC-D1: Staged agent-call demo (Voice-Channel.md)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: VUC-C1 VUC-S15
+   :complexity: large
+   :END:
+
+   The operator experiences a prepared call first-hand: a staged call, triggered by hand from a WebUI
+   page or a shell, rings on m1-mini; he answers and talks with the agent about a brief written from
+   real work (infra#2492, the voice talker's redeploy waiting on the self-hosted runner pool), through
+   the real voice pipeline: his microphone (getUserMedia), turn detection, the live talker answering
+   from the brief per the Live Responder Prompt Contract, the thinking assistant reading real checkouts
+   read-only, and the reply played back. Only the event that starts the call and the call-request
+   policy are staged. What it is for (operator, 2026-11-25): voice quality, the pace of the
+   conversation and the talker's accuracy. Plan and answers: =~/.local/state/voice-mgr/call-demo-plan-question.md=
+   and =call-demo-answers-2026-11-25.md= (Q1 (a) with a real brief; Q2 (c) both talkers; Q3 m1-mini runs,
+   other hosts build; Q4 the recommendation; Q5 two gpu-server-002 windows under the gpu2 lock; Q6 (b)
+   the operator's turns kept as audio; Q7 (a) G1 approved), decided 2026-11-25 by Zahary Karadjov,
+   relayed by voice-mgr. Test-first: each deliverable's tests are written before its code; it lands
+   through the landing queue. No automated test opens a microphone or plays audio; none reaches a GPU
+   server.
+
+*** Deliverables
+    - [ ] D1.1 The brief: infra#2492 in the VUC-C1 template, both variants (urgent, call request), each fact with its source; the talker summary carries the Expected questions (C9-4) within 4000 tokens; no secret or account email
+    - [ ] D1.2 The conductor's call mode and page server: nothing reaches the talker before Answer; the brief item before the first response; the talker speaks first (G1); end phrases, Hang up, maximum duration; one call at a time; refused when the talker is shared
+    - [ ] D1.3 The thinking assistant: the brief in full as its first prompt; decisions reported only after the read-back's OK
+    - [ ] D1.4 Both talkers switchable per call: MiniCPM-o on gpu-server-002, and the cascaded talker (voice-stt → Qwen on gpu-server-001 → Kokoro voice-tts) behind the same talker interface
+    - [ ] D1.5 The call record on m1-mini (0700/0600): the operator's turns as WAV, the transcript, per-turn timings and the decisions; labelled as evidence for VUC-T7 and VUC-C9; nothing uploaded
+    - [ ] D1.6 The WebUI labs page (incoming call, call panel, per-turn latencies, the transcript beside the brief's facts), built on this host as a static bundle and served by the call server on m1-mini at localhost
+    - [ ] D1.7 A smoke run on fixture WAVs against the GPU servers in a window voice-mgr grants, then the operator's own session
+
+*** Spec Changes
+    - spec: specs/Voice-Channel.md
+      sections: Real-Time Manager Call Orchestration → Live Responder Prompt Contract (the urgent-call bullet)
+      summary: The live responder speaks first when the call opens; an accepted call request's first reply states the brief's Situation in one sentence and asks its first Question (an urgent call's first reply is unchanged).
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; call-demo-answers-2026-11-25.md, Q7 (a))
+
+*** Verification
+    - test_name: vuc_d1_brief
+      description: The brief validates against the template in both variants; the talker summary is within 4000 tokens with MiniCPM-o 4.5's tokenizer and carries every Expected question with its answer; every fact names a source; no token, key or account email
+      status: pending
+    - test_name: vuc_d1_call_mode
+      description: Against the fake talker over a real WebSocket: no frame reaches the talker before Answer or after the end; the brief item precedes the first response; the openings follow the prompt contract; end phrases (and not look-alikes) end the call after the reply is heard; one end per call; output paced at 20 ms; a shared talker refuses the call; a confirmed decision reaches the page
+      status: pending
+    - test_name: vuc_d1_call_server
+      description: Over a real WebSocket: a ring reaches every page; decline, later, text me and an unanswered ring open nothing; answer, audio both ways, hang up; a page gone ends the call and frees the talker; one call at a time; bad stagings refused
+      status: pending
+    - test_name: vuc_d1_brain_brief
+      description: brain.py with a scripted ACP agent: the brief is the first prompt in full, once; a DECISION line is reported apart from the note
+      status: pending
+    - test_name: vuc_d1_cascaded_talker
+      description: Against local stub STT, chat and TTS services: the same event stream as the Realtime talker (started, audio, transcript, done); cancel stops audio at once; a second response while one runs is refused as the Realtime talker refuses it; mid-call system items reach the model
+      status: pending
+    - test_name: vuc_d1_call_record
+      description: The record's files and permissions (0700/0600), one WAV per user turn, the transcript, the timings and the decisions; nothing written outside the record directory
+      status: pending
+    - test_name: vuc_d1_webui
+      description: vitest: getUserMedia is never called while ringing, nor on Decline, Later or Text me, and once on Answer; every track stops on each end; the PCM framing; the states; Storybook stories for each visual state
+      status: pending
+    - test_name: vuc_d1_smoke_gpu
+      description: Fixture WAVs (say -o) ask the brief's questions through each talker in a granted window; asserted on data (a reply transcript per turn, a note delivered for a delegated question, the call ended user_requested); nothing played
+      status: pending
+    - test_name: vuc_d1_operator_session
+      description: The operator completes a call on m1-mini: it rang, he answered, at least one answer from the brief, one finding delivered, a decision read back and confirmed, a clean end; his verdict recorded as given
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] The gpu2 lock's protocol from VMP, and the windows (Q5), through voice-mgr
+    - [ ] The conductor's environment on m1-mini without building there (call-demo-question-1.md Q1)
+
 ** VUC-W1: Wake routing (Voice-Activation.md, Q-B5)
    :PROPERTIES:
    :status: planned
