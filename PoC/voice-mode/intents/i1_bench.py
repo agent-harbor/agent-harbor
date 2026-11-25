@@ -231,7 +231,7 @@ def markdown(export: dict, stem: str) -> str:
         lines.append("")
     stt = export["stt"]
     lines += ["## STT", "",
-              f"voice-stt ({stt['stt_model']}) at {stt['stt_url']}, prompt {stt['stt_prompt']!r}; "
+              f"voice-stt ({stt['stt_model']}) at `{stt['stt_url']}`, prompt {stt['stt_prompt']!r}; "
               f"gpu-server-002 load {(stt['load_before'][C.STT_HOST].get('loadavg') or ['?'])[0]} -> "
               f"{(stt['load_after'][C.STT_HOST].get('loadavg') or ['?'])[0]}. No domain correction (VUC-T2-T5 open).",
               "", f"Overall: **{'PASS' if export['meets_threshold'] else 'FAIL'}** (both runs must pass).", ""]
