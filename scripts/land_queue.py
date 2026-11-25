@@ -634,15 +634,66 @@ def _same_bounce(path: Path, bounce: "Bounce") -> bool:
     return recorded.get("reason") == bounce.reason and recorded.get("tried_against") == bounce.tried_against
 
 
-def find_store(start: Path) -> Path | None:
-    """The workspace record store above ``start``: ``.repro/records``, else ``.repro/manifests``."""
+#: Names the record store for a checkout with none above it, or ``none`` to
+#: declare that it has none (its pushes are then gated as unregistered).
+STORE_ENV = "AH_LANDING_STORE"
 
+
+def _store_above(start: Path) -> Path | None:
     for directory in (start, *start.parents):
         for name in ("records", "manifests"):
             candidate = directory / ".repro" / name
             if (candidate / ".git").exists():
                 return candidate
     return None
+
+
+def find_store(start: Path, env: dict[str, str] | None = None) -> Path | None:
+    """The workspace record store for a checkout at ``start``, or None.
+
+    ``$AH_LANDING_STORE`` names it when set (``none``: there is none). Otherwise
+    it is the ``.repro/records`` (else ``.repro/manifests``) checkout above
+    ``start``, or above the main checkout when ``start`` is a linked worktree
+    (``git worktree add`` outside the workspace has no store above it, but its
+    main checkout does).
+    """
+
+    named = (os.environ if env is None else env).get(STORE_ENV, "").strip()
+    if named:
+        path = Path(named).expanduser()
+        return path if named != "none" and (path / ".git").exists() else None
+    found = _store_above(start)
+    if found is not None:
+        return found
+    common = git(start, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False, timeout=10)
+    if common.returncode != 0 or not common.stdout.strip():
+        return None
+    return _store_above(Path(common.stdout.strip()).parent)
+
+
+def missing_store(start: Path, env: dict[str, str] | None = None) -> str | None:
+    """Why the push hooks cannot tell whether a branch at ``start`` is registered, or None.
+
+    Without a store, rule 0 of the clippy gate cannot see a registration (so it
+    lints the whole workspace, ~30 min) and the R1 check cannot run, both in
+    silence; the gate refuses the push instead and says how to name the store.
+    """
+
+    env = os.environ if env is None else env
+    named = env.get(STORE_ENV, "").strip()
+    if named == "none" or find_store(start, env) is not None:
+        return None
+    if named:
+        return f"{STORE_ENV}={named} is not a checkout of the record store (it has no .git)."
+    return (
+        f"No record store (.repro/records) is above {start} or its main checkout, so this push cannot\n"
+        "tell whether the branch is registered with the landing queue. Unregistered, the gate would\n"
+        "lint the whole workspace (~30 min) for a push the queue gates anyway. Either:\n"
+        f"  {STORE_ENV}=<the workspace's .repro/records> git push ...   (register through that store)\n"
+        f"  {STORE_ENV}=none git push ...   (this branch is not registered: lint the whole workspace)\n"
+        "or clone the store here: git clone -b latest "
+        "https://github.com/agent-harbor/agent-harbor-manifests.git .repro/records"
+    )
 
 
 def pre_push_check(env: dict[str, str], cwd: Path, repo: str = REPO) -> str | None:
