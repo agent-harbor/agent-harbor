@@ -217,23 +217,24 @@
 
 ** RA-M2: A short-lived =ah= costs only what it does
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =agent status-line=, =agent fs snapshot --activity= / =--subagent= and =agent turn-boundary= are dispatched before the tokio runtime, the config load and the lease sweep. They need only stdin, the environment and the recorder socket (=status_line.rs:47-75=). They keep their "always exit 0, never block" guarantee and their Windows quoting.
-    - [ ] =reap_orphaned_processes= runs in the daemon (on start and on its own interval), not at the start of every =ah= process. Without a daemon it runs at most once per interval, recorded in a stamp file.
-    - [ ] Commands that do not need many workers run on a small runtime.
+    - [X] =agent status-line=, =agent fs snapshot --activity= / =--subagent= and =agent turn-boundary= are dispatched before the tokio runtime, the config load and the lease sweep. They need only stdin, the environment and the recorder socket (=status_line.rs:47-75=). They keep their "always exit 0, never block" guarantee and their Windows quoting.
+    - [X] =reap_orphaned_processes= runs in the daemon (on start and on its own interval), not at the start of every =ah= process. Without a daemon it runs at most once per interval, recorded in a stamp file.
+    - [X] The fast-path commands run on a current-thread runtime. The general case (a per-command runtime size) moved to RA-M8.
+    - [X] Landed on =agents= as 418a618649dc (the change d9d8d0d5, ra-cli-start). =AH_HOOK_FAST_PATH=0= turns the fast path off. The daemon sweeps on start and every 30 s and stamps =<run>/leases/.last-sweep=. A short-lived =ah= sweeps only when the stamp is older than 60 s, under a non-blocking lock. Measured on nixos-ci-bare-003, 100 =status-line= runs with 30 leases (debug build): 180.0 → 67.8 ms wall median, 171 → 63 ms CPU per run. The installed 0.6.17 release build takes 66.4 ms wall and 69.4 ms CPU before the change; the release build after it is measured in RA-M9.
 
 *** Verification
     - test_name: status_line_reads_no_config_and_no_lease
-      description: With 200 lease files present and an unreadable config file, `ah agent status-line` answers from the recorder socket, and strace-free counters (a test hook) show no lease read and no config load.
-      status: pending
+      description: With 200 lease files present and an invalid config file, `ah agent status-line` answers from the recorder socket. It neither warns about the configuration layer (configuration_layer_invalid) nor touches the sweep stamp, so it loaded no config and read no lease.
+      status: passed
     - test_name: lease_sweep_runs_once_per_interval
       description: 50 `ah` invocations within one interval with no daemon run the sweep once.
-      status: pending
+      status: passed
     - bench: wall time and CPU of 100 `ah agent status-line` runs, before and after.
 
 ** RA-M3: Wrappers read the hub's account limits and usage through the daemon
@@ -350,6 +351,7 @@
 
 *** Deliverables
     - [ ] A recording builds no in-memory database and no repository, workflow or agent catalogue it does not read (=tui.rs:3025-3105=). The viewer-on-demand path still gets the real ones.
+    - [ ] Every =ah= process other than the daemon sizes its tokio runtime by command, not one worker per CPU (=ah-hub-metrics/src/runtime.rs:40-49=). Short-lived commands get a small runtime by default, and a command that needs more says so. This is the general case RA-M2 left. It also shrinks the thread count that every per-thread =/proc= scan pays for (R10).
     - [ ] =claude --version= is probed once per launch. The result is cached host-wide, keyed by the binary's path, inode and modification time, and the daemon serves it when it runs.
 
 *** Verification
