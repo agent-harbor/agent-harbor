@@ -1,0 +1,44 @@
+#+TITLE: The SDS8 sandbox e2e test gets 503 from the history sources route
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor @ 33e9b62eabc (=session-archive=, at =origin/agents= 0070ff94ee2f), gpu-server-002
+  :area: crates/ah-cli/tests/sandbox_repository_boundary.rs (=e2e_sandboxed_agent_reaches_granted_source_only_through_daemon=); ah-rest-server =GET /api/v1/history/sources=
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-cli --test sandbox_repository_boundary
+  -E 'test(e2e_sandboxed_agent_reaches_granted_source_only_through_daemon)'=
+  fails on the committed tree (run twice on 2026-11-24, also with the SDS3
+  self-loading change applied):
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/sandbox_repository_boundary.rs:2626:5:
+  assertion `left == right` failed: the GUI listener serves the token on the host
+    left: Some(503)
+    right: Some(200)
+  #+end_example
+
+  The test's negative control, which asks the daemon's main listener from
+  the host for =/api/v1/history/sources= with a token granted
+  =llm-chat-history=, gets =503= instead of =200=, so the sandbox half of the
+  test never runs.
+
+* Expected
+
+  =200= (the test's own control). The handler answers =503= when the
+  history store is not available. Since SDS3 step 3 the REST routes read
+  =history.sqlite= through =history::open_history_backend=, and since
+  =2ae706a3ba4= (2026-11-22) the server opens the session index and migrates
+  SDS3 history in the background. The test builds its server from
+  =DefaultServerDependencies::new_read_only= with a key loader of its own and
+  waits 300 ms before probing, so the store it expects is likely not the one
+  the route now opens, or not open yet. Not investigated further.
+
+* Notes
+
+  Found while verifying SDS3's self-loading daemon key; the result is the
+  same with that change stashed.

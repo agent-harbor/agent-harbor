@@ -7,11 +7,12 @@
 // when size or time thresholds are exceeded.
 
 use crate::format::{AhrBlockHeader, BLOCK_HEADER_SIZE, Record};
+use crate::tail_hint::{TailHint, file_identity, tail_hint_path};
 use anyhow::{Context, Result};
 use brotli::enc::BrotliEncoderParams;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, trace, warn};
 
@@ -24,6 +25,21 @@ const DEFAULT_MAX_BLOCK_SIZE: usize = 256 * 1024;
 /// Default maximum time before flushing a block (250ms)
 const DEFAULT_MAX_BLOCK_TIME: Duration = Duration::from_millis(250);
 
+/// How many bytes a writer appends between two writes of its tail hint
+/// (`crate::tail_hint`) while it stays open. It is also written on close, so
+/// this bounds what a reopen after a crash scans, at one small write per MiB.
+const TAIL_HINT_INTERVAL_BYTES: u64 = 1024 * 1024;
+
+/// What opening a writer on an existing recording cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryStats {
+    /// Blocks decompressed and parsed to find where to append.
+    pub blocks_decoded: u64,
+    /// Whether the scan started from the recording's tail hint rather than
+    /// from its first byte.
+    pub from_hint: bool,
+}
+
 /// Configuration for the block writer
 #[derive(Debug, Clone)]
 pub struct WriterConfig {
@@ -33,6 +49,11 @@ pub struct WriterConfig {
     pub max_block_size: usize,
     /// Maximum time before flushing a block
     pub max_block_time: Duration,
+    /// Whether to keep the recording's tail hint (`crate::tail_hint`), so a
+    /// reopen decodes the last block instead of the whole recording. Off by
+    /// default: a writer that never reopens a long recording gains nothing
+    /// from the extra file. The hub's event writers turn it on.
+    pub tail_hint: bool,
 }
 
 impl Default for WriterConfig {
@@ -41,6 +62,7 @@ impl Default for WriterConfig {
             brotli_quality: DEFAULT_BROTLI_QUALITY,
             max_block_size: DEFAULT_MAX_BLOCK_SIZE,
             max_block_time: DEFAULT_MAX_BLOCK_TIME,
+            tail_hint: false,
         }
     }
 }
@@ -58,6 +80,11 @@ impl WriterConfig {
 
     pub fn with_max_block_time(mut self, duration: Duration) -> Self {
         self.max_block_time = duration;
+        self
+    }
+
+    pub fn with_tail_hint(mut self, enabled: bool) -> Self {
+        self.tail_hint = enabled;
         self
     }
 }
@@ -85,6 +112,21 @@ pub struct AhrWriter {
     global_byte_off: u64,
     /// Whether this writer has been finalized
     finalized: bool,
+    /// The recording's tail hint (`crate::tail_hint`).
+    hint_path: PathBuf,
+    /// Where the file ends, as far as this writer knows: every byte before
+    /// it is a complete block this writer recovered or wrote. `None` once
+    /// another writer appended (the end moved under it), because the file's
+    /// PTY byte offset is then unknown here, and no more hints are written.
+    known_end: Option<u64>,
+    /// Where the last block before `known_end` starts.
+    last_block_offset: Option<u64>,
+    /// `known_end` when the hint was last written (or found valid).
+    hinted_len: u64,
+    /// What the open cost (`open_append`).
+    recovery: RecoveryStats,
+    /// Records written to the file in complete blocks by this writer.
+    records_flushed: u64,
 }
 
 impl AhrWriter {
@@ -126,10 +168,15 @@ impl AhrWriter {
             .write(true)
             .open(path.as_ref())
             .context("Failed to open .ahr file for append")?;
+        let hint_path = tail_hint_path(path.as_ref());
+        let hint = config.tail_hint.then(|| TailHint::read(&hint_path)).flatten();
         let RecoveredTail {
             global_byte_off,
             discarded,
-        } = recover_append_tail(&mut file).with_context(|| {
+            end,
+            last_block_offset,
+            stats,
+        } = recover_append_tail(&mut file, hint).with_context(|| {
             format!(
                 "Failed to recover AHR append tail: {}",
                 path.as_ref().display()
@@ -148,9 +195,11 @@ impl AhrWriter {
             path = ?path.as_ref(),
             brotli_quality = config.brotli_quality,
             max_block_size = config.max_block_size,
+            blocks_decoded = stats.blocks_decoded,
+            from_hint = stats.from_hint,
             "Opened AHR writer in append mode"
         );
-        Ok(Self {
+        let mut writer = Self {
             file,
             config,
             current_records: Vec::new(),
@@ -160,7 +209,22 @@ impl AhrWriter {
             block_start_time: Instant::now(),
             global_byte_off,
             finalized: false,
-        })
+            hint_path,
+            known_end: Some(end),
+            last_block_offset,
+            hinted_len: if stats.from_hint && discarded.is_none() {
+                hint.map_or(0, |hint| hint.verified_len)
+            } else {
+                0
+            },
+            recovery: stats,
+            records_flushed: 0,
+        };
+        // A scan that went past the hint (or had none) leaves a hint for the
+        // next open, so a recording that was never closed cleanly is scanned
+        // in full at most once.
+        writer.write_tail_hint();
+        Ok(writer)
     }
 
     /// Create a new writer with the given file path and config.
@@ -187,6 +251,11 @@ impl AhrWriter {
             "Created AHR writer"
         );
 
+        // The truncated file may keep its inode: a hint left from its old
+        // contents must not be offered to the next open.
+        let hint_path = tail_hint_path(path.as_ref());
+        TailHint::remove(&hint_path);
+
         Ok(Self {
             file,
             config,
@@ -197,6 +266,12 @@ impl AhrWriter {
             block_start_time: Instant::now(),
             global_byte_off: 0,
             finalized: false,
+            hint_path,
+            known_end: Some(0),
+            last_block_offset: None,
+            hinted_len: 0,
+            recovery: RecoveryStats::default(),
+            records_flushed: 0,
         })
     }
 
@@ -395,10 +470,22 @@ impl AhrWriter {
         // this one last wrote (the daemon's aggregator and REST server each
         // hold a writer for a session's events file, serialized by a lock).
         // Write at the current end, as one write, never at a cached position.
-        self.file
+        let block_offset = self
+            .file
             .seek(SeekFrom::End(0))
             .context("Failed to seek to AHR append position")?;
+        if self.known_end != Some(block_offset) {
+            // Another writer appended since this one last wrote: the file's
+            // PTY byte offset is no longer this writer's, so it stops
+            // writing tail hints (the last one stays a valid checkpoint).
+            self.known_end = None;
+            self.last_block_offset = None;
+        }
         self.file.write_all(&block).context("Failed to write AHR block")?;
+        if self.known_end.is_some() {
+            self.known_end = Some(block_offset + block.len() as u64);
+            self.last_block_offset = Some(block_offset);
+        }
 
         debug!(
             record_count = header.record_count,
@@ -409,6 +496,8 @@ impl AhrWriter {
             "Flushed block"
         );
 
+        self.records_flushed += u64::from(header.record_count);
+
         // Reset state for next block
         self.current_start_byte_off = self.global_byte_off;
         self.current_records.clear();
@@ -416,7 +505,40 @@ impl AhrWriter {
         self.current_start_ts = None;
         self.block_start_time = Instant::now();
 
+        if self
+            .known_end
+            .is_some_and(|end| end.saturating_sub(self.hinted_len) >= TAIL_HINT_INTERVAL_BYTES)
+        {
+            self.write_tail_hint();
+        }
+
         Ok(())
+    }
+
+    /// Record where the verified prefix ends in the tail hint, when this
+    /// writer knows (`known_end`) and has buffered nothing: then
+    /// `global_byte_off` is the PTY byte offset after the file's last block.
+    fn write_tail_hint(&mut self) {
+        if !self.config.tail_hint {
+            return;
+        }
+        let (Some(end), Some(last_block_offset)) = (self.known_end, self.last_block_offset) else {
+            return;
+        };
+        if !self.current_records.is_empty() || end == self.hinted_len {
+            return;
+        }
+        let Ok(identity) = file_identity(&self.file) else {
+            return;
+        };
+        TailHint {
+            identity,
+            verified_len: end,
+            last_block_offset,
+            global_byte_off: self.global_byte_off,
+        }
+        .write(&self.hint_path);
+        self.hinted_len = end;
     }
 
     /// Finalize the writer, flushing any remaining data and marking the last block
@@ -427,6 +549,7 @@ impl AhrWriter {
 
         self.flush_block(true)?;
         self.file.sync_all().context("Failed to sync file")?;
+        self.write_tail_hint();
         self.finalized = true;
 
         debug!("Finalized AHR writer");
@@ -436,6 +559,20 @@ impl AhrWriter {
     /// Get the current global byte offset
     pub fn global_byte_off(&self) -> u64 {
         self.global_byte_off
+    }
+
+    /// How many records this writer has written to its file in complete
+    /// blocks. A caller that appends a batch and flushes compares it before
+    /// and after to learn how many of the batch reached the file, even when
+    /// a flush failed part-way.
+    pub fn records_flushed(&self) -> u64 {
+        self.records_flushed
+    }
+
+    /// What opening this writer cost: how many blocks the append-tail
+    /// recovery decoded, and whether it started from the tail hint.
+    pub fn recovery_stats(&self) -> RecoveryStats {
+        self.recovery
     }
 
     /// Get the current uncompressed bytes buffered in the pending AHR block.
@@ -455,6 +592,12 @@ struct RecoveredTail {
     global_byte_off: u64,
     /// The torn final block it discarded, if any: its offset and length.
     discarded: Option<(u64, u64)>,
+    /// Where the complete blocks end (the file's length after recovery).
+    end: u64,
+    /// Where the last complete block starts, if there is one.
+    last_block_offset: Option<u64>,
+    /// What the recovery cost.
+    stats: RecoveryStats,
 }
 
 /// One block of an existing recording, as [`scan_block`] found it.
@@ -488,18 +631,44 @@ enum BlockScan {
 /// Any other damage — bad magic or lengths, a decompression error, a malformed
 /// record or a record-count mismatch, with non-zero data after it — remains a
 /// hard error, so genuine corruption is never silently skipped.
-fn recover_append_tail(file: &mut File) -> Result<RecoveredTail> {
+///
+/// With a `hint` (`crate::tail_hint`) that checks out against the file, the
+/// scan starts where the hint's verified prefix ends: after a clean close
+/// that decodes only the hint's last block, instead of every block. The hint
+/// checks out when it names this file (identity), the file is at least as
+/// long as its prefix, and the block it names as the last one is complete and
+/// ends exactly where the prefix does. Anything else scans from the start.
+fn recover_append_tail(file: &mut File, hint: Option<TailHint>) -> Result<RecoveredTail> {
     let file_len = file.metadata().context("Failed to stat AHR file")?.len();
     let mut position = 0u64;
     let mut global_byte_off = 0u64;
     let mut discarded = None;
+    let mut last_block_offset = None;
+    let mut stats = RecoveryStats::default();
+
+    if let Some(hint) = hint {
+        if hint_checks_out(file, &hint, file_len, &mut stats)? {
+            position = hint.verified_len;
+            global_byte_off = hint.global_byte_off;
+            last_block_offset = Some(hint.last_block_offset);
+            stats.from_hint = true;
+        } else {
+            debug!(
+                ?hint,
+                file_len, "AHR tail hint does not match the recording; scanning it whole"
+            );
+        }
+    }
 
     while position < file_len {
-        match scan_block(file, position, file_len)? {
+        let scanned = scan_block(file, position, file_len)?;
+        stats.blocks_decoded += 1;
+        match scanned {
             BlockScan::Complete { end, data_bytes } => {
                 global_byte_off = global_byte_off
                     .checked_add(data_bytes)
                     .context("AHR PTY byte offset overflow")?;
+                last_block_offset = Some(position);
                 position = end;
             }
             BlockScan::Incomplete => {
@@ -522,7 +691,29 @@ fn recover_append_tail(file: &mut File) -> Result<RecoveredTail> {
     Ok(RecoveredTail {
         global_byte_off,
         discarded,
+        end: position,
+        last_block_offset,
+        stats,
     })
+}
+
+/// Whether `hint` describes a prefix of `file`: see [`recover_append_tail`].
+fn hint_checks_out(
+    file: &mut File,
+    hint: &TailHint,
+    file_len: u64,
+    stats: &mut RecoveryStats,
+) -> Result<bool> {
+    if hint.verified_len > file_len {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    if file_identity(file).context("Failed to identify AHR file")? != hint.identity {
+        return Ok(false);
+    }
+    let scanned = scan_block(file, hint.last_block_offset, file_len)?;
+    stats.blocks_decoded += 1;
+    Ok(matches!(scanned, BlockScan::Complete { end, .. } if end == hint.verified_len))
 }
 
 /// Read and validate the block at `position` of a file `file_len` bytes long.
@@ -655,6 +846,10 @@ impl Drop for AhrWriter {
             }
             if let Err(e) = self.file.sync_all() {
                 eprintln!("Warning: Failed to sync AHR file on drop: {}", e);
+            } else {
+                // After the sync: the hint never describes bytes that a power
+                // loss could still take back.
+                self.write_tail_hint();
             }
         }
     }
@@ -1100,7 +1295,7 @@ mod tests {
         let copy = NamedTempFile::new()?;
         std::fs::copy(path, copy.path())?;
         let mut file = OpenOptions::new().read(true).write(true).open(copy.path())?;
-        let tail = recover_append_tail(&mut file)?;
+        let tail = recover_append_tail(&mut file, None)?;
         Ok(RecoveredTailReport {
             discarded: tail.discarded,
             recovered_len: std::fs::metadata(copy.path())?.len(),
@@ -1363,6 +1558,233 @@ mod tests {
         anyhow::ensure!(
             data == [b"first-a".to_vec(), b"second".to_vec(), b"first-b".to_vec()],
             "replayed {data:?}"
+        );
+        Ok(())
+    }
+
+    // ---- Tail hint (HHP-M5, audit row I6) ----------------------------------
+
+    fn hinted_config() -> WriterConfig {
+        // Quality 0 keeps a 100 MB fixture quick to compress.
+        WriterConfig::default().with_brotli_quality(0).with_tail_hint(true)
+    }
+
+    /// Bytes that do not compress (xorshift64), so the fixture's blocks are
+    /// as large on disk as the data they hold.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// Append `blocks` blocks of `block_len` noise bytes each, one per flush.
+    fn append_blocks(
+        writer: &mut AhrWriter,
+        seed: u64,
+        blocks: usize,
+        block_len: usize,
+    ) -> Result<()> {
+        for block in 0..blocks {
+            writer.append_record(Record::Data(RecData::new(
+                now_ns(),
+                writer.global_byte_off(),
+                noise(seed + block as u64, block_len),
+            )))?;
+            writer.flush_current_block()?;
+        }
+        Ok(())
+    }
+
+    /// What a scan of the whole file recovers (the hint ignored), on a copy.
+    fn full_scan_offset(path: &Path) -> Result<u64> {
+        let copy = NamedTempFile::new()?;
+        std::fs::copy(path, copy.path())?;
+        let mut file = OpenOptions::new().read(true).write(true).open(copy.path())?;
+        Ok(recover_append_tail(&mut file, None)?.global_byte_off)
+    }
+
+    /// `reopen_recovers_only_the_tail` (HHP-M5): reopening a 100 MB
+    /// recording after a clean close decodes one block, at the offset a full
+    /// scan finds; and after a torn final block, it truncates only that
+    /// block and still starts from the hint.
+    #[test]
+    fn reopen_recovers_only_the_tail() -> Result<()> {
+        let (mut log, log_path) = unique_test_log("reopen_recovers_only_the_tail")?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.ahr");
+
+        let mut writer = AhrWriter::create(&path, hinted_config())?;
+        append_blocks(&mut writer, 1, 100, 1024 * 1024)?;
+        let written_offset = writer.global_byte_off();
+        drop(writer);
+        let len = std::fs::metadata(&path)?.len();
+        writeln!(log, "fixture: {len} bytes, PTY offset {written_offset}")?;
+        assert!(len >= 100 * 1024 * 1024, "the fixture is 100 MB: {len}");
+
+        let writer = AhrWriter::open_append(&path, hinted_config())?;
+        let stats = writer.recovery_stats();
+        writeln!(log, "clean reopen: {stats:?}")?;
+        assert_eq!(
+            stats,
+            RecoveryStats {
+                blocks_decoded: 1,
+                from_hint: true
+            },
+            "a clean reopen decodes the last block only; log {}",
+            log_path.display()
+        );
+        assert_eq!(writer.global_byte_off(), written_offset);
+        assert_eq!(writer.global_byte_off(), full_scan_offset(&path)?);
+        drop(writer);
+
+        // A crash tears the next block: its first 30 bytes reach the file.
+        let mut torn_source = Vec::new();
+        {
+            let scratch = dir.path().join("scratch.ahr");
+            let mut scratch_writer = AhrWriter::create(&scratch, WriterConfig::default())?;
+            append_blocks(&mut scratch_writer, 999, 1, 4096)?;
+            drop(scratch_writer);
+            torn_source.extend_from_slice(&std::fs::read(&scratch)?[..30]);
+        }
+        let mut file = OpenOptions::new().append(true).open(&path)?;
+        file.write_all(&torn_source)?;
+        drop(file);
+
+        let writer = AhrWriter::open_append(&path, hinted_config())?;
+        let stats = writer.recovery_stats();
+        writeln!(log, "torn reopen: {stats:?}")?;
+        assert!(
+            stats.from_hint,
+            "the torn tail is found from the hint: {stats:?}"
+        );
+        assert!(
+            stats.blocks_decoded <= 2,
+            "the hint's block and the torn one: {stats:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path)?.len(),
+            len,
+            "only the torn block is truncated"
+        );
+        assert_eq!(writer.global_byte_off(), written_offset);
+        Ok(())
+    }
+
+    /// A hint that does not describe the file is ignored and the file scanned
+    /// whole: one copied with its recording (another inode), one left from
+    /// before the file was recreated, one torn.
+    #[test]
+    fn a_hint_that_does_not_match_the_file_is_ignored() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.ahr");
+        let mut writer = AhrWriter::create(&path, hinted_config())?;
+        append_blocks(&mut writer, 3, 5, 512)?;
+        drop(writer);
+        let hint_path = tail_hint_path(&path);
+        assert!(hint_path.exists(), "closing writes the hint");
+
+        // Copied next to its hint: the identity differs.
+        #[cfg(unix)]
+        {
+            let copy = dir.path().join("copy.ahr");
+            std::fs::copy(&path, &copy)?;
+            std::fs::copy(&hint_path, tail_hint_path(&copy))?;
+            let writer = AhrWriter::open_append(&copy, hinted_config())?;
+            assert_eq!(
+                writer.recovery_stats(),
+                RecoveryStats {
+                    blocks_decoded: 5,
+                    from_hint: false
+                }
+            );
+        }
+
+        // Torn: scanned whole, and the open leaves a good hint again.
+        std::fs::write(&hint_path, b"AHRTAIL1 torn")?;
+        let writer = AhrWriter::open_append(&path, hinted_config())?;
+        assert_eq!(
+            writer.recovery_stats(),
+            RecoveryStats {
+                blocks_decoded: 5,
+                from_hint: false
+            }
+        );
+        drop(writer);
+        let writer = AhrWriter::open_append(&path, hinted_config())?;
+        assert!(
+            writer.recovery_stats().from_hint,
+            "{:?}",
+            writer.recovery_stats()
+        );
+        drop(writer);
+
+        // Recreated: `create` removes the old hint, so nothing stale remains.
+        let stale = std::fs::read(&hint_path)?;
+        let mut writer = AhrWriter::create(&path, WriterConfig::default())?;
+        assert!(!hint_path.exists(), "create removes the old hint");
+        append_blocks(&mut writer, 4, 2, 512)?;
+        drop(writer);
+        std::fs::write(&hint_path, stale)?;
+        let writer = AhrWriter::open_append(&path, hinted_config())?;
+        assert!(
+            !writer.recovery_stats().from_hint,
+            "a hint past the new file is not used"
+        );
+        assert_eq!(writer.global_byte_off(), 1024);
+        Ok(())
+    }
+
+    /// Two writers appending to one file (under the caller's lock, as the
+    /// daemon's aggregator and the hub do): the one whose end moved stops
+    /// writing hints, and every reopen still finds the offset a full scan
+    /// finds.
+    #[test]
+    fn a_writer_another_appended_behind_keeps_the_hint_valid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.ahr");
+        let mut first = AhrWriter::create(&path, hinted_config())?;
+        append_blocks(&mut first, 5, 2, 700)?;
+        let mut second = AhrWriter::open_append(&path, hinted_config())?;
+        append_blocks(&mut second, 6, 3, 300)?;
+        drop(second);
+        // The first writer's end moved: it appends, but writes no hint.
+        append_blocks(&mut first, 7, 1, 100)?;
+        drop(first);
+
+        let expected = full_scan_offset(&path)?;
+        assert_eq!(expected, 2 * 700 + 3 * 300 + 100);
+        let writer = AhrWriter::open_append(&path, hinted_config())?;
+        assert_eq!(writer.global_byte_off(), expected);
+        assert!(
+            writer.recovery_stats().from_hint,
+            "the second writer's hint is a valid prefix"
+        );
+        Ok(())
+    }
+
+    /// With the hint off (the default), nothing is read or written beside the
+    /// recording.
+    #[test]
+    fn no_hint_without_the_option() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.ahr");
+        let mut writer = AhrWriter::create(&path, WriterConfig::default())?;
+        append_blocks(&mut writer, 8, 2, 100)?;
+        drop(writer);
+        assert!(!tail_hint_path(&path).exists());
+        let writer = AhrWriter::open_append(&path, WriterConfig::default())?;
+        assert_eq!(
+            writer.recovery_stats(),
+            RecoveryStats {
+                blocks_decoded: 2,
+                from_hint: false
+            }
         );
         Ok(())
     }

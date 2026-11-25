@@ -322,13 +322,29 @@ impl AgentMonitorArgs {
         };
         // Opened lazily: a sandbox hides the database, and the presence's and
         // the note position's database fallbacks then fail (logged) without
-        // the stream depending on them.
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_lazy_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(database)
-                .create_if_missing(false)
-                .busy_timeout(Duration::from_secs(5)),
-        );
+        // the stream depending on them. Outside a sandbox the pool is keyed
+        // with the daemon key when the file is encrypted (SDS3,
+        // `ah_local_db::daemon_db_key`); a file with no key to be had stays
+        // unkeyed, and those fallbacks fail the same way.
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(database)
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_secs(5));
+        let options = match ah_local_db::daemon_db_key::keyed_sqlite_connect_options(
+            database,
+            options.clone(),
+        )
+        .await
+        {
+            Ok(keyed) => keyed,
+            Err(error) => {
+                debug!(%error, "the monitor's database fallbacks open without the daemon key");
+                options
+            }
+        };
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options);
         let queue = AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new());
         let presence =
             own_reader_presence(&target, database, pool, |name| std::env::var(name).ok());
@@ -957,6 +973,11 @@ pub(crate) async fn open_session_pool(database: &Path) -> Result<sqlx::SqlitePoo
         .filename(database)
         .create_if_missing(false)
         .busy_timeout(Duration::from_secs(5));
+    // Keyed with the daemon key when the file is encrypted (SDS3); an
+    // encrypted file this process has no key for is refused here, naming it.
+    let options = ah_local_db::daemon_db_key::keyed_sqlite_connect_options(database, options)
+        .await
+        .with_context(|| format!("could not open {}", database.display()))?;
     sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(2)
         .connect_with(options)

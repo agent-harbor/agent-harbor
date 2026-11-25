@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-21
+  :resolved: 2026-11-25
   :observed_in: agent-harbor =bg-packaging= (the WA3e interpose fix, on =9ee44eadc44=), Linux, local debug build
   :area: =crates/agentharborfs-core/src/vfs.rs= (=merge_backstore_dir_entries=, =link=); =crates/agentharborfs-core/src/storage.rs= (=HostFsBackstore::content_path=)
   :severity: low (the baseline is not changed; the branch shows an entry it does not have, and a workspace directory named =blobs= at the root shares its place on disk with the backstore's content blobs)
@@ -65,3 +66,28 @@
   directory into the listing, so the root listing gains =blobs=. A
   workspace directory named =blobs= at the root would be mirrored into the
   same directory as the blobs.
+
+* Resolution
+
+  Resolved 2026-11-25 (WA3e), as the first suggested direction: a HostFs
+  core's root holds three disjoint subtrees, =upper/= (the path-mirrored
+  upper), =blobs/= (=HostFsBackend=) and =snapshots/= (reflink-materialized
+  snapshots), as a persistent store already kept =upper/= beside =blobs/=.
+  - =storage::path_mirrored_upper(root)= names the upper;
+    =HostFsBackstore::in_store= builds a core's backstore from it, for
+    =HostFs= and =Persistent= alike, and keeps the store root for
+    =snapshot_clonefile_materialize=, whose =snapshots/= also sat in the
+    upper and which relativizes each blob path against the store root (it
+    would otherwise have refused every blob now that they are outside the
+    upper).
+  - Every process outside the core that names the upper now names
+    =<root>/upper=: the macOS harness's =exec_path= and path-policy root
+    (=AgentHarborFsHarness::scratch_upper=), the Windows sandbox's
+    =AGENTHARBORFS_INTERPOSE_BACKSTORE=, and the e2e harness.
+  - =specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md= § 7
+    "Layout" now states the layout inside the root (it was silent).
+
+  Tests: =branch_mutations_never_reach_the_baseline= hard-links a lower-only
+  file before it lists the root; its =HostFs= case listed =blobs= before the
+  fix and passes after. =storage::tests::hostfs_core_backstore_keeps_the_upper_apart_from_blobs_and_snapshots=
+  pins the layout and a snapshot of a blob beside the upper.

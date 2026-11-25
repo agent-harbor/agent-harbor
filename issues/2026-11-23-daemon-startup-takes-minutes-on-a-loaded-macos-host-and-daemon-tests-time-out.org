@@ -1,0 +1,48 @@
+#+TITLE: On a loaded macOS host the daemon takes one to three minutes to publish its PID file, and the daemon integration tests time out
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: an Apple Silicon macOS host under heavy load (load average 15 to 35, several VM-based CI jobs), clean worktree of origin/agents ee6edcef36 and the AQ7 tree on top of it, inside the development shell
+  :area: crates/ah-cli/src/daemon/runtime.rs (startup steps "VM and devcontainer session launchers" and "sandbox-job manager (frees jobs a previous daemon left live)"), crates/ah-vm/src/backends/mod.rs (VM tool version probe), crates/ah-cli/tests/daemon_hot_upgrade_m3.rs, crates/ah-cli/tests/daemon_live_upgrade_m2.rs
+  :related: [[file:2026-11-03-the-daemon-startup-probe-waits-10-s-per-zfs-call-when-dev-zfs-is-absent.org][2026-11-03-the-daemon-startup-probe-waits-10-s-per-zfs-call-when-dev-zfs-is-absent]], [[file:2026-11-18-displacement-tests-of-daemon-live-upgrade-m2-fail-on-macos.org][2026-11-18-displacement-tests-of-daemon-live-upgrade-m2-fail-on-macos]]
+  :END:
+
+* Observed
+
+  Found while landing AQ7 (Agent-Driven Acquisition Gaps). A daemon started
+  the way the integration tests start it (=ah server start
+  --no-access-point-loop --daemon-child=, isolated =AH_HOME=, under the test
+  harness) was timed from spawn to its PID file, alternating a build of the
+  AQ7 tree and a build of =origin/agents= back to back:
+
+  | PATH                    | AQ7 tree              | origin/agents         |
+  |-------------------------+-----------------------+-----------------------|
+  | =/usr/bin:/bin= only    | 16.1, 21.7, 15.3 s    | 16.1, 16.1, 19.7 s    |
+  | the development shell's | 114.5, 178.9 s        | 123.9, 120.9 s        |
+
+  With the development shell's =PATH= two startup steps dominate on both
+  builds:
+  - "VM and devcontainer session launchers" (15 to 34 s): the VM tool
+    version probe runs =tart --version=, which does not answer within its
+    15 s limit on this host and is killed.
+  - "sandbox-job manager (frees jobs a previous daemon left live)" (72 to
+    133 s), which probes the snapshot providers (see the related issue of
+    2026-11-03).
+
+  The tests wait less than that for the PID file, so on such a host they fail
+  on both trees: on a clean =origin/agents= worktree
+  =daemon_hot_upgrade_m3= failed 13 of 15 tests run (each after about 17 s,
+  "timed out waiting for daemon pid file") and =daemon_live_upgrade_m2= 9 of
+  9 (each after about 62 s). With the AQ7 change the same tests fail the same
+  way. The AQ7 test =daemon_exec_in_place= also failed twice in the loaded run,
+  because a client waited more than its 60 s read timeout while the new image
+  started (no connection was refused). It passed 5/5 when rerun alone.
+
+* Next step
+
+  Bound or defer the two probes so the PID file does not wait for them (the
+  related issue proposes the same for the ZFS probe), or give the tests'
+  daemons a =PATH= without the VM tools. Then rerun the two test files on a
+  loaded macOS host.

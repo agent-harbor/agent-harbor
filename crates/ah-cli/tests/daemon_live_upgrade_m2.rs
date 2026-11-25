@@ -749,6 +749,9 @@ fn activating_the_version_the_daemon_runs_keeps_the_daemon() -> Result<()> {
 /// The activation of another installed version under the same running daemon
 /// still hands over: the check keeps only a daemon that already runs what the
 /// activation would start.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn activating_another_version_still_hands_over() -> Result<()> {
     let env = Env::new()?;
@@ -794,6 +797,7 @@ fn a_daemon_without_the_activation_environment_is_handed_over() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 /// Run `ah server activate-installed-version` of `root` with `launcher`, and
 /// return the PID file after it.
 fn activate(env: &Env, launcher: &Path, root: &Path) -> Result<DaemonPidFile> {

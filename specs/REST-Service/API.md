@@ -126,6 +126,182 @@ tail), `/agentharborfs/branches/{id}/status`,
 and any future endpoint whose data can be produced only by the live
 workspace.
 
+#### Hot-path performance architecture
+
+The hub's common operations are those of a chat server: it receives events on
+topics (sessions), fans them out to a changing set of subscribers, and gives
+late joiners the history they missed. This section holds the requirement that
+those operations are fast, the architecture that follows from it, and the
+targets they are measured against. The audit and the plan are in
+[`milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`](../../milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org).
+
+##### HPA-AREQ1: The hub's hot paths have superb performance, from in-memory state for active sessions `[status:approved]`
+
+Operator requirement (2026-11-24), verbatim: "I've tried to interact with the hub
+as currently deployed on macbook-2012 and it feels very sluggish. I think we
+should do a general audit of the algorithms being involved on the common paths
+of receiving session data, loading a session, following a session, etc, listing
+running sessions, etc. These are the operations of the hub that must work with
+superb performance. In the end of the day, the hub is just a glorified chat
+server IMO. It receives events associated with certain topics and it fans them
+out to a changing set of subscribers to these topics. All of these hot paths
+should work with in-memory representations for sessions that are still active.
+This is because the number of active sessions is naturally bounded by the LLM
+costs. Techniques for making chat servers fast should translate directly to the
+hub's performance architecture. Chat servers also need to deliver history to
+late joiners, so even our persistent AHR files and database designs can be
+evaluated against the design of proven efficient chat server designs."
+
+Stated as an outcome: the hot paths are
+
+1. **ingest**: a recording append (`POST /sessions/{id}/recording/append`, the
+   QUIC recording ingest) and the other pushes of session data;
+2. **load**: a late joiner's history of a session (`GET /sessions/{id}`,
+   `/sessions/{id}/events/history`, `/sessions/{id}/recording/{history,seek,moments,keyframes}`,
+   `/sessions/{id}/timeline`);
+3. **follow**: the live fan-out of a session's events to its subscribers
+   (`/sessions/{id}/events` SSE, `/sessions/{id}/watch`, `/s/{session_id}`);
+4. **list**: the running sessions, and the session list and inbox the WebUI and
+   the CLI poll (`GET /sessions`, `GET /inbox`, `/session-lifecycle/events`);
+5. **daemon streams**: the hub's work for the daemons' and executors' long-lived
+   streams (`/daemon-channel`, presence, routing, fleet inbox and claims).
+
+Each of them works from an in-memory representation of the sessions that are
+still active, and none of them costs more as the hub's history grows. The cost
+of a hot-path request grows only with what it returns (the events delivered, the
+rows listed). The hub's total work at a steady workload is proportional to the
+data it receives and delivers, not to the number of requests that poll it, the
+size of its databases or the length of a recording. Measured against the
+targets of HPA-AREQ2, on the reference workload, by the load harness of
+HPA-AREQ3.
+
+##### The architecture that follows from it
+
+These are the chat-server designs HPA-AREQ1 asks the hub to be evaluated
+against. Each names the rule a hot-path change is reviewed against.
+
+- **A topic per active session, held in memory.** An active session has one
+  in-memory entry in a sharded map (no registry-wide lock), created on its
+  first event and evicted a bounded time after it ends. The entry holds the
+  session's live metadata (status, title, activity state, counters), its
+  broadcast channel, its ring buffer of recent events, its recording writer, and
+  the byte offset of its last durable event. The roster of active sessions
+  (what `GET /sessions?status=running` and the inbox read) is these entries; it
+  is answered without a database query.
+- **Fan-out per topic, serialized once.** An accepted event is encoded once (the
+  SSE frame bytes, shared as `Bytes`) and published to the session's own
+  broadcast channel. A subscriber never takes a lock shared with another
+  session or with the ingest path, and the publisher never waits for a
+  subscriber.
+- **Slow consumers are dropped, not waited for.** Every subscriber has a bounded
+  queue. A subscriber that falls behind by more than the ring buffer holds is
+  told so (a `lagged` event with the sequence number it has reached) and
+  resumes from history; it never makes the publisher or another subscriber
+  wait, and the hub never buffers more than the bound for it.
+- **Late joiners: a ring buffer for the recent past, the log plus an index for
+  the rest.** A subscriber names the last sequence number it holds (SSE
+  `Last-Event-ID`). Events still in the session's ring buffer are delivered from
+  memory. Older history is read from the append-only recording through a
+  sequence-to-offset index (the AHR block index, or one kept beside it), so a
+  page of history costs the page, never a decode from the start of the
+  recording. The handover from history to live has no gap and no duplicate: the
+  subscriber is registered on the channel before the history read starts, and
+  events are de-duplicated by sequence number.
+- **Write batching and group commit.** Appends are acknowledged after they are
+  in the session's writer and the write-ahead order is fixed. Durable writes
+  (file `fsync`, database commits of derived state such as summaries and the
+  session index) are batched per writer on a short timer or size threshold, not
+  made once per append and never inside a request's critical section.
+  Derived state is maintained incrementally from the event stream, never by
+  re-reading the recording. The hub's SQLite keeps `synchronous=FULL`: the
+  operator's decision (2026-11-24), verbatim: "Let's try batching first and
+  reassess". `synchronous=NORMAL` is reconsidered only with measurements taken
+  after batching.
+- **The async workers never block.** No hot-path handler does file I/O,
+  compression or decompression, SQLite or SQLCipher work, hashing, or any lock
+  that is held across such work, on a Tokio worker. Such work runs on a bounded
+  blocking pool or a dedicated task per writer, behind a queue whose depth is
+  bounded (backpressure answers `503` with `Retry-After`, never by stalling
+  the accept loop). A synchronous lock is never held across `.await` or
+  across blocking work.
+- **The persistent format serves the hot paths.** Appending to an AHR recording
+  costs the appended bytes: the open block's state is kept in memory by the
+  active session's writer, so the tail is recovered (decompressed) at most once
+  per writer, off the async workers. Brotli level and block size are chosen so
+  that compressing a block costs a bounded time on the reference hardware and a
+  history page decodes at most one block more than it returns.
+- **History queries are indexed, paginated, and kept off the hot paths.** The
+  session list, search and inbox read history through indexes and keyset
+  pagination with a bounded page size. No hot path scans a table whose size
+  grows with history, and no polled endpoint reads a recording file.
+- **Push, not poll.** The WebUI and the CLI learn of changes to the session list
+  and the inbox from an event stream (the session-lifecycle feed and the
+  inbox stream), and fall back to polling only at a rate that costs the hub a
+  bounded amount at the reference workload.
+- **Every request and job is timed.** The hub logs each request's route,
+  status and duration, and each background job's name and duration, at a
+  level that is on by default for requests slower than their target, and it
+  exports per-route latency histograms
+  ([Fleet-Observability.md](../Fleet-Observability.md)).
+
+##### HPA-AREQ2: Measurable targets for the hot paths `[status:approved]`
+
+Approved by the operator on 2026-11-24 as proposed (relayed by
+agent-upgrades). Targets are measured on the **reference hardware** (a 4-core 2012-class x86-64 laptop, 16 GB RAM, SATA SSD, as
+macbook-2012, sharing the host with an LLM proxy) under the **reference
+workload**, shaped after macbook-2012's production on 2026-11-24:
+
+| Reference workload                 | Value                                                                                      | Production reading (2026-11-24)                 |
+| ---------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------- |
+| Active sessions `N`                | 100 (recordings written to in the last hour)                                               | 98                                              |
+| Sessions appending at once         | 20, each 1–16 KB/s, bursts to 256 KB/s; aggregate 50 KB/s                                  | 13, 37 KB/s aggregate, 15.7 KB/s max            |
+| Recording sizes of active sessions | p50 1 MB, p90 6 MB, one of 600 MB                                                          | p50 0.6 MB, p90 5.5 MB, max 562 MB              |
+| Historical sessions `H`            | 20,000 recordings, 45 GB; databases of 40 GB each                                          | 18,750 recordings, 43.9 GB; 41.9 GB and 40.0 GB |
+| Subscribers `M`                    | 50 live followers (WebUI and CLI), 10 late joiners a minute                                | (no per-route data: the hub logs no requests)   |
+| Long-lived connections             | 350 (daemons, executors, followers)                                                        | 322 established                                 |
+| Pollers                            | 20 WebUI clients and 30 CLIs polling the session list and inbox at their default intervals | (no per-route data)                             |
+
+| Target                                                                              | p50     | p99      | Notes                                                                                |
+| ----------------------------------------------------------------------------------- | ------- | -------- | ------------------------------------------------------------------------------------ |
+| **Append**: `recording/append` of ≤ 64 KB, request received → `2xx` sent            | ≤ 2 ms  | ≤ 10 ms  | p99.9 ≤ 50 ms, including the first append after a hub restart's recovery is ≤ 250 ms |
+| **Fan-out**: append accepted → frame written to every live subscriber's socket      | ≤ 5 ms  | ≤ 20 ms  | at `M` = 50 on one session, and spread over `N`                                      |
+| **Follow, first event**: subscribe (SSE request received) → first event written     | ≤ 10 ms | ≤ 50 ms  | independent of the recording's size, up to the 600 MB one                            |
+| **Load, recent**: a late joiner's last 500 events (or the ring buffer)              | ≤ 20 ms | ≤ 100 ms | independent of the recording's size                                                  |
+| **Load, older history**: a page of 500 events at any offset                         | ≤ 50 ms | ≤ 200 ms | independent of the offset and the recording's size                                   |
+| **List running**: `GET /sessions` for the running sessions                          | ≤ 5 ms  | ≤ 20 ms  | independent of `H`                                                                   |
+| **List history page**: `GET /sessions` page of 50, any filter the WebUI uses        | ≤ 20 ms | ≤ 100 ms | independent of `H` up to 10× the reference                                           |
+| **Inbox**: `GET /inbox`                                                             | ≤ 10 ms | ≤ 50 ms  |                                                                                      |
+| **Daemon stream message** (heartbeat, presence, channel answer), received → applied | ≤ 2 ms  | ≤ 10 ms  |                                                                                      |
+
+And the whole-hub targets, at the reference workload, sustained for an hour:
+
+| Whole-hub target                                                                | Value                                  | Production reading (2026-11-24)                                                                        |
+| ------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| CPU                                                                             | ≤ 0.5 core average                     | 3.3 cores average over the hub's first hour (5 Tokio workers at 31–50 %, 12 SQLite threads at 10–17 %) |
+| Bytes read (syscalls) per byte ingested                                         | ≤ 10                                   | ≈ 1,400 (189 GB read, ≈ 0.13 GB ingested, in 63 minutes)                                               |
+| Longest time a Tokio worker is busy without yielding                            | ≤ 10 ms (p99.9), never ≥ 100 ms        | stalls of seconds to minutes (2026-11-23/24 captures)                                                  |
+| Listen-queue overflow                                                           | never                                  | Recv-Q 129/128 during stalls                                                                           |
+| Resident memory                                                                 | ≤ 1.5 GB steady, no swing above 512 MB | 2–6 GB, 4.9 GB at the reading                                                                          |
+| Any hot-path p99 during a background job (compaction, migration, GC, summaries) | within its target                      | outages (SDS3, 2026-11-19 to 11-23)                                                                    |
+
+The per-path latencies are what a chat server on this hardware reaches with
+in-memory topics. The whole-hub targets are what makes them hold under load.
+The production readings show the hub misses each by one to three orders of
+magnitude today.
+
+##### HPA-AREQ3: A load harness measures the targets, before and after each change `☐ Proposed 2026-11-24`
+
+A load harness (`bench/hub-hot-paths/`) starts a local hub, seeds it with a
+history of the reference shape (scaled by a factor, 1.0 being the reference),
+and replays the reference workload: `N` sessions appending AHR frames at
+production-shaped rates, `M` SSE followers, late joiners, and the WebUI's and
+the CLI's polls at their default intervals. It reports p50, p99 and p99.9 per
+target of HPA-AREQ2, the hub's CPU, bytes read and RSS, and the longest Tokio
+worker busy period, as JSON and as a table. A scaled-down run (factor 0.05) is
+part of CI and fails on a regression of more than 25 % against the stored
+baseline of the CI host; the full run is made on reference-class hardware
+before a change to a hot path lands.
+
 #### The enrollment channel (server ⇄ executor)
 
 The bidirectional channel between server and executor is **the
@@ -2861,6 +3037,63 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   `?settled_by=`. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
+#### Capability policy (APR-AREQ7 to APR-AREQ11)
+
+Server capability: `capability-policy.effects` (HCC-AREQ2). All additive
+(HCC-AREQ3). Behaviour:
+[Interactive-Login-Requests.md](../Interactive-Login-Requests.md) APR-AREQ7 to
+APR-AREQ11.
+
+- `GET /api/v1/capability-policy[?workspace=<ws_ULID>]`: the organization's
+  policy and the workspace's, in that order; each has `revision` and, for a
+  workspace, `preset` and `effects` (`cap` for the organization). A workspace
+  with no policy of its own is answered the tenant default, marked
+  `inherited`. A person's only (`403` for an agent credential).
+- `PUT /api/v1/capability-policy/{scope}[?workspace=]`: sets the fields the
+  body names (`ceiling`, `defaults`, `profiles`, `templates`, `preset`,
+  `effects`, `cap`) and keeps every other; an empty list clears that field.
+  `If-Match` names the revision the change is based on; a stale one is `409`
+  and nothing changes. A workspace's first write starts from the tenant default
+  it used, at that default's revision. Needs the person credential and
+  `org.change` in that workspace's org configuration; making a `spend` or
+  `binding` capability `unattended` also needs the APR-AREQ6 confirmation.
+  `400` for an unknown key, limits no matched capability can take, limits on a
+  read or local capability, or a `spend` capability left `unattended` without
+  a per-step and a period cap (the message names the capability and the key).
+- `PATCH /api/v1/capability-policy/{scope}[?workspace=]`: a JSON merge patch
+  (`application/merge-patch+json`, RFC 7396), in which `null` removes an entry;
+  otherwise as `PUT`.
+- `POST /api/v1/capability-policy/{scope}/preview[?workspace=]`: a merge patch
+  checked as a write is and not written: `{ change, confirmation, uncapped }`,
+  the change as it would be audited (every effective change per capability,
+  tier and context), `os` or `passkey` when saving needs the person's
+  confirmation, and the unattended entries with no limits.
+- `GET /api/v1/capability-policy/presets`: the six presets and their entries.
+- `GET /api/v1/capabilities[?workspace=<ws_ULID>|default][&family=][&class=]`:
+  the registry (name, family, class, bundle, refines, default cancel window,
+  limit fields, tiers); with `workspace`, each operation's effect per context
+  and its source.
+- `GET /api/v1/sessions/{id}/capability-policy`: the session's effective
+  policy (each operation's effect in the `session` context, its source and the
+  revision; a `deny` spec of the session shows as `sessionDeny`), to the
+  session's own agent credential (an SDK token of its task, or minted for that
+  session) or a person. No budget, no other session's grant, no audit entry.
+- `GET|POST /api/v1/capability-policy/workspace/pending-settlements[?workspace=]`:
+  the pending requests the policy in force would settle, and whether the
+  caller may approve each; `POST { "requestIds": [...] }` approves only the
+  selected ones, each as the caller's own approval (`decision.kind = person`),
+  with the category, spend envelope and per-request person confirmation an
+  approval by hand needs. The WebUI's "settle the N pending requests" after a
+  loosening. Both, and the preview, refuse an agent credential.
+
+A step the policy denies is refused before any request exists: `403` with
+problem type `capability-denied`, naming the capability and the key. An
+approval request records who settled it (`decision.kind`: `person`, `grant`,
+`policy`; a policy settlement adds `subject = policy:<id>@<revision>` and
+`policy = { scope, workspace, revision, key, context, effect }`), serves
+`settledBy` and, during a policy settlement's cancel window, `pendingPolicy`
+(`runsAt`; `withdraw` cancels it, noted "cancelled in the cancel window").
+
 #### Send Prompt to Existing Session
 
 - `POST /api/v1/sessions/{id}/prompt`
@@ -5535,7 +5768,7 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "lastTurn": { "seq": 4, "author": "manager", "preview": "First 200 chars...", "at": "..." },
   "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
   "summary": null,                      // written on expiry (FM-AREQ48), Markdown
-  "currentSessionId": null              // the live fork serving the current turn (null until delivery lands)
+  "currentSessionId": "s_01JD...",      // the session that answered the latest Manager turn, which takes the next message within conversation-stickiness-secs; null before one
 }
 ```
 

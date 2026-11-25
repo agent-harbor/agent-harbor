@@ -302,6 +302,23 @@ pub async fn database_accepts_writes(database: &Path) -> bool {
         .filename(database)
         .create_if_missing(false)
         .busy_timeout(std::time::Duration::from_millis(500));
+    // Keyed as the agent's monitor would key it (SDS3): with the daemon key
+    // this process holds or loads, which a process inheriting its privileges
+    // loads too. An encrypted file with no key to be had (inside an enclosing
+    // sandbox) is not writable here.
+    let options =
+        match ah_local_db::daemon_db_key::keyed_sqlite_connect_options(database, options).await {
+            Ok(options) => options,
+            Err(error) => {
+                tracing::debug!(
+                    component = "ah-cli",
+                    operation = "proxy_note",
+                    database = %database.display(),
+                    "the daemon database cannot be opened for writing here: {error}"
+                );
+                return false;
+            }
+        };
     let outcome = async {
         let mut connection = sqlx::SqliteConnection::connect_with(&options).await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut connection).await?;

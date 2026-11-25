@@ -88,16 +88,26 @@ def nfpm_electron_entry() -> tuple[str, str]:
     return match.group(1), match.group(2)
 
 
-def build_packages(app: Path, output: Path, version: str = VERSION) -> dict[str, Path]:
-    """Build the four formats with nfpm, mapping `app` the way the unified package does."""
+def build_packages(app: Path, output: Path, version: str = VERSION,
+                   bindir: Path | None = None) -> dict[str, Path]:
+    """Build the four formats with nfpm, mapping `app` the way the unified package does.
+
+    `bindir`, when given, is the payload's bin/: each file in it is installed
+    at usr/lib/agent-harbor/pkg/<version>/bin/<name>, as the unified package
+    installs the CLI.
+    """
     destination, kind = nfpm_electron_entry()
     destination = destination.replace("${VERSION}", version)
+    contents = [{"src": f"{app}/", "dst": destination, "type": kind}]
+    for binary in sorted(bindir.iterdir()) if bindir else ():
+        contents.append({"src": str(binary), "dst": f"/usr/lib/agent-harbor/pkg/{version}/bin/{binary.name}",
+                         "file_info": {"mode": 0o755}})
     output.mkdir(parents=True, exist_ok=True)
     config = output / "nfpm.yaml"
     config.write_text(json.dumps({
         "name": "agent-harbor", "arch": "amd64", "platform": "linux", "version": version,
         "maintainer": "BPP-M2m test <bpp-m2m@localhost>", "description": "fixture",
-        "contents": [{"src": f"{app}/", "dst": destination, "type": kind}],
+        "contents": contents,
     }))
     packages = {}
     for packager in ("deb", "rpm", "apk", "archlinux"):
@@ -331,6 +341,77 @@ class PackageTest(unittest.TestCase):
         with self.assertRaises(artifact.ArtifactError) as raised:
             artifact.unified_packages(dist)
         self.assertIn("expected one unified agent-harbor deb package", str(raised.exception))
+
+
+class LinkedCliPackageTest(unittest.TestCase):
+    """verify-package follows the app's CLI links into the package's bin/ (BPP-M2p size follow-up).
+
+    The nFPM package carries the app with resources/cli/<name> as a relative
+    link to the payload's bin/<name> (scripts/stage-nfpm-electron-tree.sh),
+    while the manifest records the app electron-builder built, whose
+    resources/cli/ holds the files. The content digest keeps its meaning: a
+    link that leaves the app is replaced by the package file it resolves to,
+    so the package passes exactly when that file has the bytes the manifest
+    recorded. Real nfpm packages, the real staging script; the app is
+    make_app()'s small tree (see the module's mock justification).
+    """
+
+    LINK = "resources/cli/ah"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        for tool in ("nfpm", "dpkg-deb", "bsdtar", "zstd"):
+            if not shutil.which(tool):
+                raise AssertionError(f"{tool} is not on PATH: run inside the dev shell")
+        cls.work = Path(tempfile.mkdtemp(prefix="electron-linux-app-linked-"))
+        cls.app = make_app(cls.work / "source")
+        cls.manifest = artifact.pack(cls.app, DERIVATIONS, cls.work / "artifact", commit=COMMIT, version=VERSION)
+        cls.staged = cls.work / "staged"
+        result = subprocess.run(["bash", str(ROOT / "scripts/stage-nfpm-electron-tree.sh"), str(cls.app),
+                                 str(cls.staged), "ah", "oq"], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        cls.packages = {}
+        for label, ah in (("same", b"fixture ah\n"), ("other", b"another ah\n")):
+            bindir = cls.work / f"bin-{label}"
+            bindir.mkdir()
+            (bindir / "ah").write_bytes(ah)
+            cls.packages[label] = build_packages(cls.staged, cls.work / label, bindir=bindir)
+        # A link that leaves the app for a path the package does not carry.
+        dangling = cls.work / "dangling-app"
+        shutil.copytree(cls.staged, dangling, symlinks=True)
+        (dangling / cls.LINK).unlink()
+        (dangling / cls.LINK).symlink_to("../../../../../bin/missing-ah")
+        cls.packages["dangling"] = build_packages(dangling, cls.work / "dangling", bindir=cls.work / "bin-same")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.work, ignore_errors=True)
+
+    def test_the_staged_tree_links_the_cli(self) -> None:
+        # Vacuity guard: the staged app's ah is a link, the source's a file.
+        self.assertEqual(os.readlink(self.staged / self.LINK), "../../../../../bin/ah")
+        self.assertTrue((self.app / self.LINK).is_file() and not (self.app / self.LINK).is_symlink())
+        self.assertNotEqual(artifact.digests(artifact.tree_records(self.staged))[1], self.manifest["content_sha256"])
+
+    def test_a_link_to_the_same_bytes_passes_in_every_format(self) -> None:
+        for packager, package in self.packages["same"].items():
+            with self.subTest(packager=packager):
+                _, records = artifact.package_records(package)
+                self.assertEqual(records[self.LINK], ("f", 0, self.manifest["cli_sha256"]["ah"]))
+                self.assertEqual(artifact.verify_package(self.manifest, package), self.manifest["content_sha256"])
+
+    def test_a_link_to_other_bytes_is_refused(self) -> None:
+        for packager, package in self.packages["other"].items():
+            with self.subTest(packager=packager), self.assertRaises(artifact.ArtifactError) as raised:
+                artifact.verify_package(self.manifest, package)
+            self.assertIn("its Electron tree's content digest is", str(raised.exception))
+
+    def test_a_link_to_a_path_the_package_lacks_is_refused(self) -> None:
+        for packager, package in self.packages["dangling"].items():
+            with self.subTest(packager=packager), self.assertRaises(artifact.ArtifactError) as raised:
+                artifact.package_records(package)
+            self.assertIn("resources/cli/ah links to ../../../../../bin/missing-ah, which is not a file "
+                          "the package carries", str(raised.exception))
 
 
 class CommandLineTest(unittest.TestCase):

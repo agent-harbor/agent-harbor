@@ -252,6 +252,14 @@ pub struct WaitFold {
     /// nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     approved_ceilings: Vec<ApprovedCeiling>,
+    /// The wait's source: the request of the latest park that names one
+    /// (`SessionAwaitingInput`, `AgentQuestion`, `LoginRequired`,
+    /// `ApprovalRequired`), as the session detail has always shown it in
+    /// `awaiting_input_source` (a refinement of an ended turn into a
+    /// question names the question's). Cleared once no wait is left. The session list, the detail and the row read it from
+    /// this one fold, so they agree on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
 }
 
 /// A ceiling an approval raised, as [`WaitFold`] remembers it.
@@ -320,9 +328,11 @@ impl WaitFold {
         use ah_agent_activity::SessionState;
         let waiting = self.waiting_in(status);
         activity.awaiting_input = waiting.is_some();
-        if waiting.is_none() {
-            activity.awaiting_input_source = None;
-        }
+        activity.awaiting_input_source = if waiting.is_some() {
+            self.source.clone()
+        } else {
+            None
+        };
         // A wait that holds through a published `ended` (one execution's
         // exit, which releases no wait) is shown from the publication before
         // it, so `state_source` and `state_counts` agree with the
@@ -430,6 +440,24 @@ impl WaitFold {
 
     /// Apply one event.
     pub fn apply(&mut self, event: &SessionEvent) {
+        self.apply_wait(event);
+        let request = match event {
+            SessionEvent::SessionAwaitingInput(wait) => Some(&wait.request),
+            SessionEvent::AgentQuestion(question) => Some(&question.request),
+            SessionEvent::LoginRequired(login) => Some(&login.request),
+            SessionEvent::ApprovalRequired(approval) => Some(&approval.request),
+            _ => None,
+        };
+        if let Some(request) = request {
+            self.source = Some(String::from_utf8_lossy(request).into_owned());
+        } else if self.waiting.is_none() && self.budget.is_none() {
+            self.source = None;
+        }
+    }
+
+    /// [`Self::apply`]'s park and release rules (module docs), without the
+    /// wait's source.
+    fn apply_wait(&mut self, event: &SessionEvent) {
         use ah_agent_activity::SessionState;
         use ah_inbox::InboxItemKind as Kind;
         if Self::parks(event) {
@@ -1163,7 +1191,7 @@ async fn ranked_inbox(
                 crate::wait_state::WAIT_FOLD_VERSION,
             )
         );
-        let (waiting, cold) = waiting?;
+        let (waiting, cold, drifted) = waiting?;
         let progress = match progress {
             Ok(progress) => Some(progress),
             Err(error) => {
@@ -1180,6 +1208,9 @@ async fn ranked_inbox(
         for session_id in cold {
             state.cache_warmth.warmth_or_queue_hydration(&session_id);
         }
+        // The rows read re-projected are written once the answer is ranked
+        // too ([`crate::wait_state::drifted_waits`]).
+        crate::wait_state::catch_up_in_background(state.db.pool(), drifted);
         return Ok(ranked);
     }
     let waiting =
@@ -1189,9 +1220,10 @@ async fn ranked_inbox(
 
 /// The sessions that wait, from their persisted wait-state rows
 /// (`specs/Session-Activity-States.md` § The wait state is kept per session):
-/// the rows that need input, after any row whose status the `sessions` table
-/// has since changed is caught up ([`crate::wait_state::catch_up_statuses`]),
-/// and of their sessions only those the session list would list for the
+/// the rows that need input, with any row whose status the `sessions` table
+/// has since changed read as its catch-up will write it
+/// ([`crate::wait_state::drifted_waits`], which leaves the writes to the
+/// background), and of their sessions only those the session list would list for the
 /// caller under `filters`. No history is read and no status is applied here:
 /// the row's wait is the item. The cache-warmth estimate of a session the
 /// tracker has not hydrated is left out, and the session is returned among
@@ -1203,17 +1235,28 @@ async fn waiting_sessions_from_rows(
     org_id: &str,
     team: Option<&str>,
     allow_unscoped: bool,
-) -> anyhow::Result<(Vec<WaitingSession>, Vec<String>)> {
+) -> anyhow::Result<(Vec<WaitingSession>, Vec<String>, Vec<String>)> {
     let pool = state.db.pool();
-    crate::wait_state::catch_up_statuses(pool, None).await?;
+    // A row whose status the `sessions` table has since changed is read as
+    // its catch-up will write it, without waiting for that write.
+    let drifted = crate::wait_state::drifted_waits(pool).await?;
     let mut waits = HashMap::new();
     for record in ah_local_db::SessionWaitStateStore::waiting(pool, None).await? {
+        if drifted.contains_key(&record.session_id) {
+            continue;
+        }
         if let Some(waiting) = crate::wait_state::waiting_of(&record) {
             waits.insert(record.session_id.clone(), waiting);
         }
     }
+    let drifted_ids = drifted.keys().cloned().collect::<Vec<_>>();
+    for (session_id, waiting) in drifted {
+        if let Some(waiting) = waiting {
+            waits.insert(session_id, waiting);
+        }
+    }
     if waits.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), drifted_ids));
     }
     let ids = waits.keys().cloned().collect::<Vec<_>>();
     let mut sessions = state
@@ -1255,7 +1298,7 @@ async fn waiting_sessions_from_rows(
             })
         })
         .collect();
-    Ok((waiting, cold))
+    Ok((waiting, cold, drifted_ids))
 }
 
 /// The sessions that wait, each folded from its history by the inbox

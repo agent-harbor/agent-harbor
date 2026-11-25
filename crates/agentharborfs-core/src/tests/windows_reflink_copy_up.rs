@@ -466,7 +466,12 @@ fn fd_open_declines_over_threshold_when_the_backstore_cannot_clone() {
     // support cloning and this ablation would silently test the wrong
     // thing. See `reflink::set_capability_for_tests`.
     crate::reflink::clear_cache_for_tests();
-    crate::reflink::set_capability_for_tests(&backstore, false);
+    // The capability is the path-mirrored upper's, the backstore the core
+    // copies up into; it exists before the core so the override's key is
+    // the canonical path the core's probe looks up.
+    let upper = crate::storage::path_mirrored_upper(&backstore);
+    std::fs::create_dir_all(&upper).unwrap();
+    crate::reflink::set_capability_for_tests(&upper, false);
     let core = ladder_core(&lower, &backstore, false);
     assert!(
         !core.backstore_supports_native_reflink_for_tests(),
@@ -512,7 +517,12 @@ fn fd_open_byte_copies_under_threshold_when_the_backstore_cannot_clone() {
     std::fs::write(&lower_file, vec![7u8; (MAX_COPY_BYTES / 2) as usize]).unwrap();
 
     crate::reflink::clear_cache_for_tests();
-    crate::reflink::set_capability_for_tests(&backstore, false);
+    // The capability is the path-mirrored upper's, the backstore the core
+    // copies up into; it exists before the core so the override's key is
+    // the canonical path the core's probe looks up.
+    let upper = crate::storage::path_mirrored_upper(&backstore);
+    std::fs::create_dir_all(&upper).unwrap();
+    crate::reflink::set_capability_for_tests(&upper, false);
     let core = ladder_core(&lower, &backstore, false);
     crate::copy_up_stats::reset();
 
@@ -555,7 +565,12 @@ fn fd_open_declines_under_threshold_when_require_reflink_is_set() {
     std::fs::write(&lower_file, b"fits the byte budget easily").unwrap();
 
     crate::reflink::clear_cache_for_tests();
-    crate::reflink::set_capability_for_tests(&backstore, false);
+    // The capability is the path-mirrored upper's, the backstore the core
+    // copies up into; it exists before the core so the override's key is
+    // the canonical path the core's probe looks up.
+    let upper = crate::storage::path_mirrored_upper(&backstore);
+    std::fs::create_dir_all(&upper).unwrap();
+    crate::reflink::set_capability_for_tests(&upper, false);
     let core = ladder_core(&lower, &backstore, /* require_reflink */ true);
     crate::copy_up_stats::reset();
 

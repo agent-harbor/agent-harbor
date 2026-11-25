@@ -3988,9 +3988,13 @@ impl SandboxRunArgs {
                     "AGENTHARBORFS_INTERPOSE_WORKDIR".to_string(),
                     workdir_clean.clone(),
                 ));
+                // The shim names the path-mirrored upper, a subdirectory
+                // of the daemon's backstore root beside its content blobs.
                 env_vars.push((
                     "AGENTHARBORFS_INTERPOSE_BACKSTORE".to_string(),
-                    backstore_root.to_string_lossy().into_owned(),
+                    agentharborfs_core::storage::path_mirrored_upper(&backstore_root)
+                        .to_string_lossy()
+                        .into_owned(),
                 ));
                 // Fail closed when the shim cannot reach the daemon — see
                 // `crates/agentharborfs-interpose-shim/src/windows/mod.rs`
@@ -8273,10 +8277,11 @@ struct WindowsInterposeDaemon {
     /// The named-pipe path the daemon listens on (in `\\.\pipe\agentharborfs-...`
     /// form).  Kept for diagnostics and for the env var we hand to the child.
     pipe_name: String,
-    /// HostFs root used by the daemon for upper-layer materialization.
-    /// The shim uses this when a child process must start in an overlay-only
-    /// current directory: Windows receives this physical path, while the shim
-    /// keeps resolving relative paths against the logical workspace path.
+    /// HostFs root the daemon is started with. Its path-mirrored upper
+    /// (`agentharborfs_core::storage::path_mirrored_upper`) is what the shim
+    /// uses when a child process must start in an overlay-only current
+    /// directory: Windows receives that physical path, while the shim keeps
+    /// resolving relative paths against the logical workspace path.
     backstore_root: std::path::PathBuf,
     /// The leased session backstore.  `Option` only so `Drop` can close it
     /// explicitly *after* the daemon is gone.

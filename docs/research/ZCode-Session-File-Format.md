@@ -181,8 +181,24 @@ again"` then continued the session: the provider request held the user
 prompt, the `Read` `tool_use` and its `tool_result`, and the new prompt, and
 not the deleted reply. Trimming whole messages from the end is therefore
 enough for a fork; the session id stays the same in the copy. Writes must not
-target a session listed in `session_purge`, whose triggers abort them. The
-writer itself is campaign M10.
+target a session listed in `session_purge`, whose triggers abort them.
+
+The writer is `crates/ah-agents/src/zcode_session/` (campaign M10). It trims a
+copy of the recorded store (with its `-wal`): only the forked session is kept,
+and the parts and messages past the fork point are deleted. A store it
+synthesizes from a timeline is built on a **schema template**, which the
+binary makes itself: `zcode --resume <absent id> --prompt …` in an empty home
+migrates a store and exits with `Session not found` before any model request.
+Each model step is written as its own assistant message (`step-start`, its
+text, at most one `tool` part, `step-finish`). A synthesized session also needs
+its `runtime/model_selection` entry, with a reasoning level: a resume takes its
+model only from that entry. Without it, ZCode restores the history but refuses
+to send ("Select a model before sending a message"), even when
+`provider_config.json` has a default model. A call that never finished gets
+the result ZCode's own resume gives a part left `pending` or `running`:
+`[Tool execution was interrupted before resume]`
+(`session-history-hydrator.ts`).
+`zcode_session_fork_resume` resumes such a trimmed store with the real binary.
 
 ## Limitations
 

@@ -29,6 +29,11 @@ name = "grok_sandbox_modes"
 path = "tests/grok_sandbox_modes.rs"
 harness = true
 
+[[test]]
+name = "zcode_sandbox_modes"
+path = "tests/zcode_sandbox_modes.rs"
+harness = true
+
 [dependencies]
 ah-test-paths = { workspace = true }
 nix = { version = "0.29", features = ["user"] }

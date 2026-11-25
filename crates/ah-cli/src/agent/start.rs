@@ -3114,7 +3114,7 @@ async fn mint_limit_ingest_capability(
     let mint = async {
         let options = crate::rest_cli::observer_local_daemon_ensure_options()
             .map_err(|error| format!("{error:#}"))?;
-        let mut stream = ah_server::ensure_daemon_running(options)
+        let mut stream = crate::daemon::launchd_start::ensure_daemon_running(options)
             .await
             .map_err(|error| format!("{error:#}"))?;
         let capability = ah_server::rpc::client::request_session_capability_on_stream(
@@ -5485,7 +5485,7 @@ impl AgentStartArgs {
         let requested = self.session_id.clone().unwrap_or_default();
         let start = async {
             let options = options.map_err(|error| format!("{error:#}"))?;
-            let mut stream = ah_server::ensure_daemon_running(options)
+            let mut stream = crate::daemon::launchd_start::ensure_daemon_running(options)
                 .await
                 .map_err(|error| format!("{error:#}"))?;
             let grant = ah_server::rpc::client::request_browser_session_on_stream(
@@ -20485,6 +20485,7 @@ fn vm_session_daemon_options_for(
         expected_version: Some(payload_version),
         version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: ah_server::client::daemon_discovery_timeout(),
+        launchd_registration: None,
     }
 }
 
@@ -20509,7 +20510,7 @@ async fn ensure_vm_session_daemon_endpoints_once(
 ) -> anyhow::Result<VmSessionDaemonEndpoints> {
     let pid_file_path = opts.pid_file_path.clone();
     let timeout = opts.overall_timeout;
-    let stream = ah_server::client::ensure_daemon_running(opts)
+    let stream = crate::daemon::launchd_start::ensure_daemon_running(opts)
         .await
         .context("ensuring fleet-capable local daemon is running for VM session launch")?;
     drop(stream);

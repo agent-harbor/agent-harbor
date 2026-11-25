@@ -121,8 +121,12 @@ This:
    `--name` it was created with. A handle that names no enterable working copy
    fails with exit 1, saying which case it is: unknown, ambiguous, deleted,
    reclaimed, being deleted, recorded without a path, a working copy that is not
-   there, or a branch isolated by process interposition (which a plain launcher
-   cannot enter).
+   there, or a branch isolated by process interposition that cannot be bound.
+   `CMD` enters an interpose branch bound to it, and its descendants inherit
+   the binding
+   ([snapshot.md § Branches isolated by process interposition](CLI/snapshot.md#branches-isolated-by-process-interposition)).
+   Run inside a branch, it accepts only that branch and its descendants
+   ([snapshot.md § Branches inside branches](CLI/snapshot.md#branches-inside-branches)).
 2. Sets `AH_BRANCH_ID`, `AH_BRANCH_PATH`, `AH_SNAPSHOT_PROVIDER` (plus the
    compatibility aliases above)
 3. Sets CWD to the branch path. When the branch's working copy is a CoW clone

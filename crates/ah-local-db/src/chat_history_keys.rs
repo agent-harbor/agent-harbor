@@ -332,6 +332,8 @@ pub struct ChatHistoryMasterKeyLoader {
     /// Where a test harness keeps this process's keys ([`TestKeyCustody`]);
     /// applies only while the store is [`KeyStoreSource::ProcessDefault`].
     test_custody: TestKeyCustody,
+    /// Only read a key that exists; never create one ([`Self::existing_only`]).
+    existing_only: bool,
     /// The load currently running, or finished but not yet collected. Shared
     /// by clones, so a daemon that clones its loader still raises one dialog
     /// at a time.
@@ -357,6 +359,7 @@ impl ChatHistoryMasterKeyLoader {
             interaction: KeystoreInteraction::NotAllowed,
             wait_bound: None,
             test_custody: TestKeyCustody::of_process(),
+            existing_only: false,
             in_flight: Arc::new(Mutex::new(None)),
         }
     }
@@ -367,6 +370,27 @@ impl ChatHistoryMasterKeyLoader {
     pub fn with_test_custody(mut self, custody: TestKeyCustody) -> Self {
         self.test_custody = custody;
         self
+    }
+
+    /// Load only a key that already exists, wherever the policy keeps it,
+    /// and never create, store, import or retire one.
+    ///
+    /// For a process that reads data another process sealed under the key: a
+    /// process that is not the daemon opening the daemon's encrypted
+    /// `daemon.sqlite` (`crate::daemon_db_key`). Minting a fresh key there
+    /// would not open the file, and a key it stored would then be loaded by
+    /// the daemon in place of the one the file is encrypted under. A key the
+    /// policy finds only in a legacy key file is returned without importing
+    /// it into the store or deleting the file; the owner of the key does that.
+    #[must_use]
+    pub const fn existing_only(mut self) -> Self {
+        self.existing_only = true;
+        self
+    }
+
+    /// Whether this loader only reads an existing key ([`Self::existing_only`]).
+    pub const fn is_existing_only(&self) -> bool {
+        self.existing_only
     }
 
     /// The test-harness custody this loader applies.
@@ -569,10 +593,13 @@ impl ChatHistoryMasterKeyLoader {
         match entry.get_secret() {
             Ok(secret) => {
                 let key = key_from_store_secret(&self.service, &self.account, &secret)?;
-                if !self.file_storage_selected() {
+                if !self.file_storage_selected() && !self.existing_only {
                     self.retire_key_file(&key);
                 }
                 Ok(key)
+            }
+            Err(keyring_core::Error::NoEntry) if self.existing_only => {
+                self.existing_without_entry()
             }
             Err(keyring_core::Error::NoEntry) => self.provision(&entry),
             // The key exists but the store will not release it to this build
@@ -606,6 +633,22 @@ impl ChatHistoryMasterKeyLoader {
         let fresh = SymmetricKey::generate();
         self.store_and_confirm(entry, &fresh)?;
         Ok(fresh)
+    }
+
+    /// [`Self::existing_only`] and the store has no entry: the key file the
+    /// policy uses (file storage), or a legacy key file, read as it is.
+    fn existing_without_entry(&self) -> ChatHistoryResult<SymmetricKey> {
+        if self.file_storage_selected() {
+            return self.load_or_create_key_file();
+        }
+        self.read_legacy_key_file().ok_or_else(|| {
+            ChatHistoryError::KeyUnavailable(format!(
+                "{} holds no {}/{} key",
+                self.platform.store_name(),
+                self.service,
+                self.account
+            ))
+        })
     }
 
     /// No usable OS store. Only Linux has somewhere else to go.
@@ -730,7 +773,18 @@ impl ChatHistoryMasterKeyLoader {
     fn load_injected_key(&self, dir: &Path) -> ChatHistoryResult<SymmetricKey> {
         let path = dir.join(injected_key_file_name(&self.service, &self.account));
         tracing::debug!(path = %path.display(), "loading a test harness's injected key");
-        read_or_create_key_file(&path)
+        self.read_or_create(&path)
+    }
+
+    /// The key in the file at `path`, created on first use unless this loader
+    /// is [`Self::existing_only`].
+    fn read_or_create(&self, path: &Path) -> ChatHistoryResult<SymmetricKey> {
+        if !self.existing_only {
+            return read_or_create_key_file(path);
+        }
+        read_key_file(path)?.ok_or_else(|| {
+            ChatHistoryError::KeyUnavailable(format!("there is no key file {}", path.display()))
+        })
     }
 
     /// Linux file storage: read the key file, or create it.
@@ -746,7 +800,7 @@ impl ChatHistoryMasterKeyLoader {
             "the chat history key is kept in a key file; any process running as this user can \
              read it (configure a Secret Service to keep it in the OS store)"
         );
-        read_or_create_key_file(path)
+        self.read_or_create(path)
     }
 
     /// Read a legacy mirror for import. A malformed or unreadable mirror holds

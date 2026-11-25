@@ -124,12 +124,28 @@ DESCRIPTION
 
 Activate a complete installed Agent Harbor version and make it current for new
 daemon/session processes. If the current daemon PID file names a live old
-daemon, the command starts the new version's daemon binary with the hot-upgrade
+daemon, on Linux and other platforms the command starts the new version's daemon binary with the hot-upgrade
 handoff flags and passes through the advertised sockets from the PID file. The
 current pointer is published after the successor daemon has taken over the PID
 file; if the successor fails before takeover, activation fails and the previous
 current pointer remains in place. If no daemon is running, activation succeeds
 after publishing the current version.
+
+On macOS (operator decision 2026-11-20) the command starts no daemon: the live
+daemon, launchd's job, drains and execs the new build in place under the same
+pid, keeping its listening sockets
+([Daemon-Hot-Upgrades.md § In-place hand-over (macOS)](../Daemon-Hot-Upgrades.md#in-place-hand-over-macos)).
+When the live daemon runs the signed app bundle's own daemon binary,
+`--daemon-bin` must be that binary, `<App>.app/Contents/Resources/cli/ah`,
+updated in place; a binary in the activation store or the Nix store is then
+refused with the operator action (install or update the signed app bundle, then
+rerun). A live daemon of another build (a Mac without the app bundle) is handed
+over in place to whatever `--daemon-bin` names (operator decision 2026-11-21,
+"never displace the bundle",
+[Computer-Use.md](../Computer-Use/Computer-Use.md)). The pointer is published before
+the exec and restored when the hand-over is refused or the new build cannot
+become ready (the daemon then runs the previous build again in place, and the
+command fails saying so).
 
 This command is intended for package activation hooks, Home Manager activation
 scripts, Homebrew post-install/upgrade hooks, app first-launch activation, and
@@ -195,6 +211,15 @@ ah server activate-installed-version \
   --storage-mode external-immutable \
   --runtime-channel portable-linux \
   --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
+
+# macOS: the app bundle was updated in place; the daemon execs its new binary.
+ah server activate-installed-version \
+  --installed-version-dir "/Applications/Agent Harbor.app/Contents/Resources/cli" \
+  --daemon-bin "/Applications/Agent Harbor.app/Contents/Resources/cli/ah" \
+  --storage-mode external-immutable \
+  --runtime-channel macos-app \
+  --activation-store "$HOME/Library/Application Support/Agent Harbor/activation-store"
+
 ```
 
 Package integrations must not call this command before their installed-version
@@ -638,6 +663,15 @@ ENVIRONMENT (set on the client side):
 - `AH_FLEET_SERVER_EXTRA_SANS` — comma-separated list of extra IPs/DNS
   names to attach as Subject Alt Names on the fleet QUIC leaf cert.
 
+**Performance.** The hub's hot paths (ingest, load, follow, list, the inbox
+and daemon streams) are governed by HPA-AREQ1 to HPA-AREQ3 in
+[REST-Service/API.md § Hot-path performance architecture](../REST-Service/API.md#hot-path-performance-architecture):
+in-memory state for active sessions, the targets they are measured against,
+and the load harness. The server writes its tracing log to
+`acp-access-point.log` in its data directory (not to stdout). ☐ Planned
+(HHP-M1): every request slower than its target and every slow background job
+is logged there with its duration.
+
 ### ah server status
 
 ```text
@@ -665,6 +699,24 @@ OPTIONS
 user (...); run with sudo` and exits 1.
 - `--json`: Output status outcome in machine-readable JSON format:
   `{"status": "running"|"stopped"|"stale", "pid": <PID>, "rest_port": <PORT>}`.
+
+On the OSS Hub appliance (where `/run/ah-hub/selection/` or the record
+`<state dir>/config/hub-selection.toml` exists) `status` appends the selection
+block of
+[One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and Database](../One-Click-Cloud-Launchers.md#3-observable-outcomes):
+the selected TLS mode with its certificate facts (`acme`: the domain, the
+certificate's expiry and the state of the last `ah-hub-acme.service` run;
+`custom`: subject and expiry; `internal-ca`: the root's fingerprint and expiry),
+the selected database and its connectivity (the selected one only), the
+recorded choice with its source, and any drift of the launcher file; a refused
+selection prints its message instead. With `--json` the same facts are the
+`selection` object of the output. Exit status `1` additionally when the
+selection was refused or the selected database does not answer. A workstation
+daemon has neither path and prints no block. Run `sudo ah server status` on the
+appliance: the record, the certificates and the database are the hub account's.
+The hidden `--probe-database <sqlite|postgresql> --probe-target <PATH|URL>`
+runs one probe in this process and prints `ok: <detail>` or `error: <detail>`;
+`status` starts it as the owning account when it runs as root.
 
 ### ah server footprint
 
@@ -903,6 +955,35 @@ OPTIONS
   addresses. A public address that a cloud provider NATs to the instance is on
   no interface: pass it with `--tls-san`.
 - `--print-fingerprint`: Print only the fingerprint.
+
+### ah server hub-select (hidden)
+
+The `ExecStart` of the OSS Hub appliance's `ah-hub-selection.service`: it
+reads `/etc/ah/hub-launcher.env`, chooses the TLS mode and the database and
+records the choice, as
+[One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and Database](../One-Click-Cloud-Launchers.md#runtime-selection-of-tls-mode-and-database-appliance-image)
+specifies. It is hidden from `--help`; an operator meets it through the unit's
+messages. A refusal exits non-zero with the message on stderr.
+
+- `--launcher-env`, `--tls-env`, `--state-dir`, `--runtime-dir`, `--mountinfo`,
+  `--owner`, `--postgres-url`: the paths and values the unit passes; each has
+  the appliance's path as its default so the command can be run against a
+  temporary directory.
+- `--reset`: change the recorded choice on purpose (the explicit operator
+  action of the spec's section 5). It removes
+  `<state-dir>/config/hub-selection.toml` and nothing else: the launcher file,
+  the volume's data and certificates and the tmpfs outputs of this boot stay.
+  The next boot, or `systemctl restart ah-hub-selection.service` and then the
+  hub, selects again under the selection rules, so data of another database than
+  the one requested refuses the new choice, and no database is migrated. It
+  **refuses while the hub runs**: the hub's PID file (`--pid-file`, default
+  `<state-dir>/server.pid`) names a live process, or exists and cannot be
+  read, which is treated as running. An absent file or one naming a dead
+  process counts as stopped. A record that cannot be parsed is removed too (it
+  is the remedy its refusal names). With no record the command prints that
+  there is nothing to remove and exits `0`. It requires the state directory to
+  be the mounted data volume, like the selection. It does not combine with
+  `--owner` or `--postgres-url`, and it never reads the launcher file.
 
 ### ah server autostart / ah server remote-tasks
 
