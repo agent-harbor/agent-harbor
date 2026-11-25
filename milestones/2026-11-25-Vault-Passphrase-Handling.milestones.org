@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :manager: @fleet-proxy
-  :next_steps: The operator approves VP1's CRED-AREQ11 amendment (VP1 Spec Changes: a secret that is a document, the credential JSON of mint --from-stdin, is read to end-of-input without echo); VP2 (ah credentials passphrase change), then VP3, VP4
+  :next_steps: VP2 (ah credentials passphrase change), then VP3, VP4
   :last_updated: 2026-11-25
   :current_milestone: VP2
   :executive_summary: Passphrase prompts stop echoing; a command changes the vault passphrase; the remote LLM proxy's store gets the passphrase from an infra secret; adding back a removed account seals it like any other.
@@ -190,12 +190,12 @@
       sections: Implementation Status; Authoritative Requirements (CRED-AREQ11); The Vault Passphrase on a Device → Secret prompts
       summary: The vault passphrase row records CRED-AREQ11 as implemented by the shared prompt (row now ⚠: CRED-AREQ12 and CRED-AREQ13 are still planned). Review amendment: a secret that is a document rather than a line (the provider credential JSON of mint --from-stdin) is read to end-of-input, without echo on a terminal and whole from a pipe; before, CRED-AREQ11 required one line from every non-terminal stdin, which the codex and gemini mint never did, and their pasted JSON was echoed on a terminal.
       commits: 808d6bf9c0
-      approval: pending
+      approval: approved 2026-11-26 by operator (relayed by fleet-proxy)
     - spec: specs/CLI/credentials.md
       sections: Secret prompts; ah credentials mint; Planned Changes
       summary: The planned-changes entry no longer says every prompt echoes; it keeps only the passphrase-change command (VP2) and points at the implemented no-echo prompt. Review amendment, the detail of the one above: the document read ends with Ctrl-D at the start of a line (Ctrl-Z then Enter on Windows), named in the prompt; mint's --from-stdin help says claude reads one line and codex and gemini the JSON to end-of-input, without echo on a terminal.
       commits: 808d6bf9c0
-      approval: pending
+      approval: approved 2026-11-26 by operator (relayed by fleet-proxy)
 
 *** Verification
     - test_name: vault_passphrase_typed_on_a_terminal_is_not_echoed_and_unlocks
