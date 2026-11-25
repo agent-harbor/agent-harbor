@@ -164,12 +164,14 @@
 *** Deliverables
     - [ ] The wrapper registers and updates its session through the daemon's socket. Its own pool (=run_sessions.rs:363=, up to 10 connections, plus =state.db=) is opened only when the daemon cannot be reached, with 1 connection, and is closed when idle.
     - [ ] The proxy's account-limit observations go to the daemon (=llm-api-proxy/src/account_limits.rs:141-190=). The daemon de-duplicates them per account and window.
+    - [ ] The proxy's other writes go to the daemon too: the session account ledger (=SessionAccountLedger::open=, =llm-api-proxy/src/rate_limit_wait.rs:258=, a full writable pool today). The proxy runs no migrations: =NotificationStore::open_at_url= (=notification_injection/mod.rs:477=) migrates idempotently from the proxy today. (The audit missed both; ra-db-routing found them, 2026-11-25.)
+    - [ ] What the proxy still reads (the cached windows behind =exhausted_window=, =DaemonDatabaseSink::latest_windows=; =MonitorPresence::open_read_only=, =monitor_bootstrap.rs:569=) is read through one read-only connection (=SQLITE_OPEN_READONLY=, a pool of 1), not the sink's writable pool. No daemon read route for the windows is planned in this milestone; RA-M7 removes these reads.
     - [ ] With no foreign writer left, =account_limit_changes.rs= is notified by the daemon's own writes, and its 1 s =data_version= poll is removed.
     - [ ] The monitor's presence (=agent_session_presence.rs:64=) is sent to the daemon, which keeps it in memory and persists it on change.
 
 *** Verification
     - test_name: a_session_holds_no_daemon_db_connection_while_the_daemon_runs
-      description: With the daemon up, an `ah claude` session (stand-in agent) has no file descriptor on daemon.sqlite or its WAL, checked through /proc/<pid>/fd for each of its four processes.
+      description: With the daemon up, an `ah claude` session (stand-in agent) has no file descriptor on daemon.sqlite or its WAL in the outer wrapper, the inner wrapper or the supervisor, and its proxy has none opened for writing (the access mode in /proc/<pid>/fdinfo is O_RDONLY). RA-M7 extends this to no descriptor in the proxy.
       status: pending
     - test_name: a_session_registers_when_the_daemon_is_down
       description: With no daemon, a session registers through the fallback pool, and the daemon adopts it on start.
@@ -297,6 +299,7 @@
     - [ ] Presence is the open connection, so the 5 s heartbeat is removed.
     - [ ] The recorder's injection peek (=notification_inject.rs:115=) waits on the same push.
     - [ ] Delivery stays at most once (=record_delivery=).
+    - [ ] The proxy's notification injection writes its reader cursor through the daemon instead of =NotificationStore= on =daemon.sqlite=. The proxy's last read-only connection goes: cached limit windows and monitor presence come from the daemon (the windows on the daemon's account-limits stream, the one RA-M3 gives the wrappers). Then the proxy holds no descriptor on =daemon.sqlite=.
 
 *** Verification
     - test_name: a_queued_notification_reaches_an_idle_monitor_without_a_poll
