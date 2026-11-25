@@ -11,8 +11,21 @@
 //! list-background`, which finds the id again), the last output, the
 //! auto-termination note, and the recommended non-interactive alternatives.
 //! The command's tool result carries this block with the synthetic exit code
-//! [`SYNTHETIC_EXIT_CODE`] (130), so the agent's call completes while the
+//! [`SYNTHETIC_EXIT_CODE`] (119), so the agent's call completes while the
 //! process keeps running in the background.
+//!
+//! ## A detach is not a failure
+//!
+//! The call ends without the command having finished, which every reader of
+//! the result can mistake for a failed or interrupted command — and one did:
+//! a driver read a detached `git push` pre-push gate as a Ctrl-C'd one and
+//! retried the push, leaving three gates of one push running at once. No
+//! harness special-cases any exit status and opencode shows its model none at
+//! all (`specs/Agent-Anti-Halting.md` § "The detach exit code"), so the text
+//! has to carry the message, and it says it **three times**: in the banner
+//! line, in the `STATUS:` field beside the id and pid, and on the closing
+//! `Exit code:` line. The repetition is deliberate — a renderer that keeps
+//! only the head of a long result, or only its tail, must still deliver it.
 //!
 //! ## Wording constraint
 //!
@@ -51,14 +64,30 @@
 
 use std::time::Duration;
 
-/// The synthetic exit code returned to the agent for a taken-over command,
-/// matching a Ctrl-C interruption (`128 + SIGINT`). No surveyed harness
-/// special-cases it: Claude Code renders `Exit code 130`, Codex `Process exited
-/// with code 130`, Gemini CLI `Exit Code: 130`, Goose `Command exited with code
-/// 130`; opencode shows its model no exit code at all, so for it the block's
-/// text is the only signal (`specs/Agent-Anti-Halting.md` § "Interactive Process
-/// Background Management" → "Implementation").
-pub const SYNTHETIC_EXIT_CODE: i32 = 130;
+/// The synthetic exit status returned to the agent for a taken-over command:
+/// a detach, not a failure.
+///
+/// Chosen to sit outside every band a caller already has a meaning for — not
+/// `0` (the command has not finished, so an `&&` chain must not proceed), not
+/// `1`/`2` (generic failure), not `64`–`78` (BSD `sysexits.h`, where `75`
+/// `EX_TEMPFAIL` asks for a retry by name), not `123`–`127` (`xargs`,
+/// `git bisect`, `timeout`, and the shell's "cannot execute" and "not found",
+/// the last two of which `ah-command-relay` itself returns when it cannot exec
+/// the command) — and above all not `128 + N`, a signal death.
+///
+/// That last band is why this is no longer `130`. `130` is `128 + SIGINT`, the
+/// status an uncaught Ctrl-C produces, so no caller could tell this
+/// deliberate, normal exit from the interruption the transport contract
+/// promises it is not (§ "What each harness waits for", requirement 1). On
+/// 2026-11-24 a driver read a detached `git push` pre-push gate as an
+/// interrupted one and retried the push, running three gates of it at once.
+///
+/// No surveyed harness special-cases any status: Claude Code renders
+/// `Exit code 119`, Codex `Process exited with code 119`, Gemini CLI
+/// `Exit Code: 119`, Goose `Command exited with code 119`; opencode shows its
+/// model no exit code at all, so for it [`AntiHaltBlock::render`]'s text is the
+/// only signal (`specs/Agent-Anti-Halting.md` § "The detach exit code").
+pub const SYNTHETIC_EXIT_CODE: i32 = 119;
 
 /// The inputs to one `[AH-ANTI-HALT]` block.
 ///
@@ -102,13 +131,23 @@ impl AntiHaltBlock {
     pub fn render(&self) -> String {
         let id = one_line(&self.command_id);
         let mut out = String::new();
-        out.push_str("[AH-ANTI-HALT] Process moved to background\n");
+        // The first line is the whole message in one phrase, for a reader
+        // that sees only the head of the result (or only its summary).
+        out.push_str("[AH-ANTI-HALT] Command detached - still running, not a failure\n");
         out.push_str(RULE);
         out.push_str("\n\n");
         let classification = one_line(&self.classification);
         out.push_str(&format!("COMMAND: {}\n", one_line(&self.command)));
         out.push_str(&format!("COMMAND ID: {id}\n"));
-        out.push_str(&format!("PID: {}\n\n", self.pid));
+        out.push_str(&format!("PID: {}\n", self.pid));
+        // Repeats the id and the pid printed just above, deliberately: this one
+        // line has to stand on its own wherever a result is cut short.
+        out.push_str(&format!(
+            "STATUS: detached, still running as {id} (pid {}); do not re-run it.\n\
+             Check on it with 'ah agent pty-snapshot {id}', or find it again with\n\
+             'ah agent list-background'.\n\n",
+            self.pid
+        ));
 
         match self.confidence {
             Some(confidence) => out.push_str(&format!(
@@ -120,7 +159,10 @@ impl AntiHaltBlock {
 
         out.push_str(
             "The command did not complete and has been moved to the background, detached\n\
-             from this tool call, which has been released. You can inspect and drive it:\n\n",
+             from this tool call, which has been released. It is still running: nothing\n\
+             interrupted it, and nothing failed. Do not re-run it. Re-running starts a\n\
+             second copy beside the one that is still running. Inspect and drive this one\n\
+             instead:\n\n",
         );
 
         out.push_str("VIEW CURRENT STATE:\n");
@@ -177,7 +219,7 @@ impl AntiHaltBlock {
 
         out.push_str(RULE);
         out.push_str(&format!(
-            "\n\nExit code: {SYNTHETIC_EXIT_CODE} (synthetic - process backgrounded)\n"
+            "\n\nExit code: {SYNTHETIC_EXIT_CODE} (detached - still running, not a failure; do not re-run)\n"
         ));
         out
     }
@@ -251,10 +293,15 @@ mod tests {
     #[test]
     fn renders_every_required_section() {
         let text = sample().render();
-        assert!(text.starts_with("[AH-ANTI-HALT] Process moved to background"));
+        assert!(text.starts_with("[AH-ANTI-HALT] Command detached - still running, not a failure"));
         assert!(text.contains("COMMAND: npm init"));
         assert!(text.contains("COMMAND ID: cmd-456"));
         assert!(text.contains("PID: 12345"));
+        assert!(
+            text.contains(
+                "STATUS: detached, still running as cmd-456 (pid 12345); do not re-run it"
+            )
+        );
         assert!(text.contains("CLASSIFICATION: interactive (confidence: 95%)"));
         assert!(text.contains("ah agent pty-snapshot cmd-456"));
         assert!(text.contains("ah agent send-keys cmd-456"));
@@ -264,9 +311,92 @@ mod tests {
         ));
         assert!(text.contains("automatically terminated in 5 minutes"));
         assert!(text.contains("1. Use non-interactive mode: npm init -y"));
-        assert!(text.contains("Exit code: 130 (synthetic - process backgrounded)"));
+        assert!(
+            text.contains(
+                "Exit code: 119 (detached - still running, not a failure; do not re-run)"
+            )
+        );
         // Goose drops an unterminated last line when its drain cap fires.
         assert!(text.ends_with('\n'), "the block ends with a newline");
+    }
+
+    /// The detach status must be readable as "not finished" and as "not a
+    /// failure" by a caller that sees nothing but the number — a gate driver,
+    /// not an agent harness. `specs/Agent-Anti-Halting.md` § "The detach exit
+    /// code" states the bands it must avoid; this is that contract.
+    #[test]
+    fn the_detach_exit_code_is_neither_success_nor_a_recognised_failure() {
+        let code = SYNTHETIC_EXIT_CODE;
+        // The command has not finished: an `&&` chain must not proceed.
+        assert_ne!(code, 0, "a detached command must not look like a success");
+        // `128 + N` is a signal death. 130 (`128 + SIGINT`) was the status
+        // until 2026-11-24, and a driver retried the push it belonged to
+        // because an interrupted command is the textbook retryable one.
+        assert!(
+            code < 128,
+            "{code} is in the signal band, where it cannot be told from a signal death"
+        );
+        assert!(!matches!(code, 1 | 2), "{code} is a generic failure status");
+        assert!(
+            !(64..=78).contains(&code),
+            "{code} is a BSD sysexits.h status (75 EX_TEMPFAIL asks for a retry)"
+        );
+        assert!(
+            !(123..=127).contains(&code),
+            "{code} is claimed by xargs, git bisect, timeout, or the shell"
+        );
+    }
+
+    /// The number reaches a driver; only the text reaches the model, and in
+    /// opencode's case not even the number does. So each of the three places a
+    /// truncating renderer can keep — the first line, the `STATUS:` field and
+    /// the last line — has to say the command is still running on its own.
+    #[test]
+    fn head_status_and_tail_each_say_the_command_is_still_running() {
+        let text = sample().render();
+        let mut lines = text.lines();
+        let first = lines.next().expect("the block has a first line");
+        let status = text
+            .lines()
+            .find(|line| line.starts_with("STATUS: "))
+            .expect("the block has a STATUS field");
+        let last = text.lines().next_back().expect("the block has a last line");
+
+        for (name, line) in [("first", first), ("STATUS", status), ("last", last)] {
+            assert!(
+                line.contains("still running"),
+                "the {name} line must say the command is still running: {line:?}"
+            );
+        }
+        // "Do not re-run" is what the driver that retried the push needed.
+        assert!(
+            status.to_ascii_lowercase().contains("do not re-run"),
+            "the STATUS field must say not to re-run the command: {status:?}"
+        );
+        assert!(
+            last.to_ascii_lowercase().contains("do not re-run"),
+            "the last line must say not to re-run the command: {last:?}"
+        );
+        // The id and the pid are the handles `ah agent pty-snapshot` and
+        // `ah agent kill` take, so the standalone line carries both.
+        assert!(status.contains("cmd-456") && status.contains("12345"));
+        // The operator's requirement names what to check instead of re-running,
+        // so the standalone block carries it rather than only the sections below.
+        let standalone: String = text
+            .lines()
+            .skip_while(|line| !line.starts_with("STATUS: "))
+            .take_while(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            standalone.contains("ah agent pty-snapshot cmd-456")
+                && standalone.contains("ah agent list-background"),
+            "the STATUS block names what to read instead of re-running: {standalone:?}"
+        );
+        assert!(
+            first.contains("not a failure") && last.contains("not a failure"),
+            "the head and the tail must both deny that this is a failure"
+        );
     }
 
     #[test]
