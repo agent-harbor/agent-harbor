@@ -33,9 +33,7 @@ use ah_local_db::{
     LeaseStore, lease_tags,
 };
 use ah_rest_api_contract::sandbox_jobs::{SandboxCleanupOutcome, SandboxSubstrate};
-use ah_rest_server::sandbox_jobs::{
-    JobControl, JobExit, SandboxJobManager, SpawnSpec, SpawnedJob, SubstrateBackend,
-};
+use ah_rest_server::sandbox_jobs::{JobControl, JobExit, SpawnSpec, SpawnedJob, SubstrateBackend};
 use ah_vm::{VmCreateOptions, VmError, VmState};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -545,14 +543,19 @@ impl SubstrateBackend for CloudVmSubstrateBackend {
 /// exactly while the job ledger has the job non-terminal. Leases that are not
 /// sandbox-job leases are answered by `fallback`.
 pub struct SandboxJobLiveness {
-    manager: Arc<SandboxJobManager>,
+    manager: ah_rest_server::state::SandboxJobsSlot,
     fallback: Arc<dyn crate::agent::reconciler::SessionLiveness>,
 }
 
 impl SandboxJobLiveness {
-    /// Wrap `fallback` (the executor-presence liveness).
+    /// Wrap `fallback` (the executor-presence liveness). `manager` may still
+    /// be opening (an image started by an in-place hand-over opens it in the
+    /// background after its commit): a sandbox-job lease then counts as live,
+    /// so nothing is reaped before the ledger can say, and a later pass
+    /// decides. It never waits for the manager: the reconciler's startup pass
+    /// runs before the commit, which the manager's opening waits for.
     pub fn new(
-        manager: Arc<SandboxJobManager>,
+        manager: ah_rest_server::state::SandboxJobsSlot,
         fallback: Arc<dyn crate::agent::reconciler::SessionLiveness>,
     ) -> Arc<Self> {
         Arc::new(Self { manager, fallback })
@@ -569,7 +572,13 @@ pub fn sandbox_job_of(lease: &InstanceLease) -> Option<String> {
 impl crate::agent::reconciler::SessionLiveness for SandboxJobLiveness {
     async fn is_live(&self, lease: &InstanceLease, salvage_window: Duration) -> bool {
         match sandbox_job_of(lease) {
-            Some(job_id) => self.manager.job_liveness(&job_id) == Some(true),
+            Some(job_id) => match self.manager.try_get() {
+                Some(Some(manager)) => manager.job_liveness(&job_id) == Some(true),
+                // No manager installed: as before, presence decides.
+                Some(None) => self.fallback.is_live(lease, salvage_window).await,
+                // Still opening: not reaped now; a later pass decides.
+                None => true,
+            },
             None => self.fallback.is_live(lease, salvage_window).await,
         }
     }
@@ -706,6 +715,69 @@ mod tests {
         assert_eq!(tags[TAG_SERVER_ID], "ahsrv-1");
         assert_eq!(tags[TAG_EXPIRES_AT], "1003600");
         assert_eq!(tags["garm-pool-id"], "p1");
+    }
+
+    /// A liveness that says "gone": the presence fallback, which a
+    /// sandbox-job lease reaches only when no manager is installed.
+    struct Gone;
+
+    #[async_trait]
+    impl crate::agent::reconciler::SessionLiveness for Gone {
+        async fn is_live(&self, _lease: &InstanceLease, _salvage_window: Duration) -> bool {
+            false
+        }
+    }
+
+    fn sandbox_job_lease(job_id: &str) -> InstanceLease {
+        let now = ah_local_db::instance_leases::now_iso8601_pub();
+        InstanceLease {
+            lease_id: format!("lease-{job_id}"),
+            org_id: "org".to_string(),
+            session_id: None,
+            session_group_id: None,
+            orchestrator: "aws-ec2".to_string(),
+            lease_kind: LeaseKind::SessionInstance,
+            state: ah_local_db::LeaseState::Running,
+            desired: ah_local_db::DesiredState::Running,
+            cloud_resource_uri: None,
+            vm_id: None,
+            executor_id: None,
+            region: None,
+            team_id: None,
+            shard_id: None,
+            last_seen_at: None,
+            attributes: Some(serde_json::json!({ LEASE_ATTR_SANDBOX_JOB: job_id }).to_string()),
+            created_at: now.clone(),
+            updated_at: now,
+            expires_at: None,
+        }
+    }
+
+    /// While the sandbox-job manager is still opening (an image started by
+    /// an in-place hand-over opens it after its commit), a sandbox-job lease
+    /// counts as live at once: the reconciler's startup pass, which runs
+    /// before that commit, must never wait for the manager, or the start
+    /// would never reach the commit. Once the slot says no manager is
+    /// installed, presence decides, as before.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_sandbox_job_lease_is_live_without_waiting_while_the_manager_opens() {
+        use crate::agent::reconciler::SessionLiveness as _;
+        let (slot, init) = ah_rest_server::state::SandboxJobsSlot::pending();
+        let liveness = SandboxJobLiveness::new(slot, Arc::new(Gone));
+        let lease = sandbox_job_lease("sbj_pending");
+        let live = tokio::time::timeout(
+            Duration::from_secs(5),
+            liveness.is_live(&lease, Duration::from_secs(60)),
+        )
+        .await
+        .expect("the liveness of a sandbox-job lease does not wait for the manager");
+        assert!(live, "not reaped while the manager is still opening");
+        init.set(None);
+        assert!(
+            !liveness.is_live(&lease, Duration::from_secs(60)).await,
+            "with no manager installed, presence decides"
+        );
     }
 
     #[test]

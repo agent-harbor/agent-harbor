@@ -1391,6 +1391,8 @@ impl<'a> FeedBaseline<'a> {
             // This harness forks without naming the fork's conversation, as
             // a host from before forks named theirs did.
             fork_conversation: None,
+            // And in the host fixed directory, with no launch configuration.
+            launch_config: None,
         };
         let mut spec = launch.to_feed_spec()?;
         if let Some(margin) = self.margin {

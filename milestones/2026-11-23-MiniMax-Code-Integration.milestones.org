@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: M5-M7 landed (ad39f17a01); M4/M8/M9 and the M10 writer land next; M10 forking waits on the foreign-SQLite decision; then M11 and M12.
   :last_updated: 2026-11-24
-  :current_milestone: M10
+  :current_milestone: M12
   :manager: @subs-mgr
   :landing_branch: agents
   :executive_summary: Onboard MiniMax's first-party agent MiniMax Code (`mcode`) as a native AgentSoftware::MinimaxCode adapter at tier-1 parity (ACP-first via `mcode acp`, plus Native TUI); close the OpenCode minimax mapping gaps alongside.
@@ -223,7 +223,7 @@
     - [X] Decide and record the =ah mcode= alias: =ah mcode= is a clap alias of =ah minimax-code= (the binary name operators type; not a separate command)
 
 *** Verification
-    - Launcher appears in =test_all_agent_launchers_exist=
+    - Launcher appears in =test_all_agent_launchers_exist=: =minimax-code= and the =mcode= alias are listed, and the test passes against this tree's =ah= (=AH_BIN=)
 
 ** M7: ACP Test Infrastructure
    :PROPERTIES:
@@ -290,31 +290,31 @@
 
 ** M11: ACP Matrix Test Extension
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M7
    :END:
 
    Add minimax-code to the ACP matrix vectors.
 
 *** Deliverables
-    - [ ] =matrix_simple=, =matrix_tools= and the other ACP vectors
+    - [X] =matrix_simple= and =matrix_tools= agent vectors list =AgentType::MinimaxCode=; =tests/minimax_code_matrix.rs= runs its cells (simple_text, tool_read_file, tool_write_file, tool_terminal) alone. The other ACP vectors follow in M20
 
 *** Verification
-    - Matrix cells pass where the binary is present; tracked skip otherwise
+    - Matrix cells pass where the binary is present; tracked skip otherwise: all four cells pass against 0.7.6 on nixos-ci-bare-001 (no skip recorded)
 
 ** M12: Native TUI Harness and Question-Automation Matrix
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M8, M9
    :END:
 
    Satisfy the capability-model obligations (spec § Agent-Question Automation).
 
 *** Deliverables
-    - [ ] =QuestionAgent::MinimaxCode= and its version-scoped descriptor (=ask_user=, max 4 questions)
-    - [ ] =recognize_minimax_code= + golden screens (screen-size-adaptive)
-    - [ ] Mode entries in =resolve_mode_entry=
-    - [ ] =matrix_native_tui.rs= row answered via the human and Manager paths
+    - [X] =QuestionAgent::MinimaxCode= and its version-scoped descriptor (=ask_user= 0.7.6: single/multi/free-form, max 4 steps, option descriptions, answer as tool result, native transport; =agent-requests/minimax-code/0.7.6/tools.json=)
+    - [X] =recognize_minimax_code= + golden screens (real 80x24 captures; the card layout was also captured at 120x40)
+    - [X] Mode entries in =resolve_mode_entry= (Plan Mode: =/plan on=, measured; default and Plan descriptors in =modes.rs=)
+    - [ ] =matrix_native_tui.rs= row answered via the human and Manager paths (needs native-TUI harness support for =mcode=: =supports_native_tui=, command builder, session discovery)
 
 *** Verification
     - =test_capability_registry_matches_captured_fixtures_full_supported_set= and =test_native_tui_recognizer_per_supported_agent= include minimax-code
@@ -349,15 +349,15 @@
 
 ** M15: Nix Packaging, Health, Catalog, and UI Surfaces
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M6
    :END:
 
    Package the npm tarball with a matching Node; health probe; models; pickers.
 
 *** Deliverables
-    - [ ] Nix derivation (=better-sqlite3= rebuilt), devshell binary
-    - [ ] Health probe, =ah agent models=, TUI picker, REST/OpenAPI, WebUI
+    - [ ] Nix derivation (=better-sqlite3= rebuilt), devshell binary — open: the reprobuild-llm-agent-packages =minimax-code= interface records why no realization exists yet (the native addon needs install scripts)
+    - [X] Health probe (=check_minimax_code_health=, strict version provenance), =ah agent models= / TUI picker / REST catalog (=RemoteAgentCatalog= entry: MiniMax-M3 default, MiniMax-M3.1-Flash, =mcode acp= probe); OpenAPI enum regenerated on agents (=fc4eaeca00=)
 
 *** Verification
     - =mcode --version= from the devshell matches the pin; catalog lists minimax-code
@@ -439,7 +439,7 @@
 
 ** M22: OpenCode minimax Mapping Gaps
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M0
    :END:
 
@@ -449,14 +449,14 @@
 *** Deliverables
     - [ ] Decide =minimax= vs =minimax-coding-plan= for Token Plan keys
     - [ ] Region companion and =minimax-cn= / =minimax-cn-coding-plan= members
-    - [ ] =MINIMAX_API_KEY= in =provider_env_keys=; a pinned MiniMax model
+    - [X] =MINIMAX_API_KEY= in =provider_env_keys=; a pinned MiniMax model (=minimax/MiniMax-M3=, offered by all four models.dev MiniMax providers): =opencode_minimax_account_resolves=
 
 *** Verification
     - A launched OpenCode MiniMax account resolves its provider and model (regression test per gap)
 
 ** M16: Documentation and Campaign Sign-off
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M15, M17, M18, M19, M20, M21, M22
    :END:
 
@@ -464,7 +464,7 @@
    the surface map closed.
 
 *** Deliverables
-    - [ ] Docs updated everywhere tier-1 agents appear
+    - [-] Docs updated where tier-1 agents appear: AGENTS.md command index, specs/CLI/direct-launchers.md (launcher list, permission posture, one-shot table), docs/architecture/agent-integration-architecture.md (agent lists and tables); the remaining surface-map rows follow their milestones
     - [ ] Surface map fully checked
 
 *** Verification

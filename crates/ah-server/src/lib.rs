@@ -17,14 +17,18 @@ pub mod daemon_spawn_route;
 pub mod dashboards;
 pub mod desktop_input;
 pub mod direct_upstream;
+#[cfg(unix)]
+pub mod exec_handover;
 pub mod fleet_sessions;
 pub mod fleet_tasks;
+pub mod launchd_start;
 pub mod lifecycle;
 pub mod lifecycle_sync;
 pub mod paths;
 pub mod pidfile;
 pub mod port;
 pub mod primary_state_guard;
+pub mod private_request;
 pub mod queue_forwarder;
 pub mod recorder;
 mod recording_tail;

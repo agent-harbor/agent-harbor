@@ -22,7 +22,6 @@
 //! {
 //!   "daemon": "running" | "not-running" | "unreachable",
 //!   "build": "same" | "other",
-//!   "eligible": true,
 //!   "holder": "Agent Harbor",
 //!   "accessibility": "granted" | "denied" | "not-determined",
 //!   "screen_recording": "granted" | "denied" | "not-determined",
@@ -177,7 +176,7 @@ fn fix_screen_recording_json_is_not_applicable_on_linux() {
 fn granted_grant_is_idempotent_and_makes_no_request() {
     let sandbox = Sandbox::new();
     let script = sandbox.script(json!({
-        "daemon": "running", "eligible": true, "accessibility": "granted", "screen_recording": "granted",
+        "daemon": "running", "accessibility": "granted", "screen_recording": "granted",
     }));
     for _ in 0..2 {
         let output = sandbox.ah(Some(&script), &["health", "fix-accessibility", "--json"]);
@@ -206,7 +205,7 @@ fn granted_grant_is_idempotent_and_makes_no_request() {
 fn dry_run_requests_nothing_and_exits_one() {
     let sandbox = Sandbox::new();
     let script = sandbox.script(json!({
-        "daemon": "running", "eligible": true, "accessibility": "denied", "screen_recording": "granted",
+        "daemon": "running", "accessibility": "denied", "screen_recording": "granted",
     }));
     let output = sandbox.ah(
         Some(&script),
@@ -235,7 +234,7 @@ fn dry_run_requests_nothing_and_exits_one() {
 fn yes_raises_one_request_for_the_daemon_and_is_granted() {
     let sandbox = Sandbox::new();
     let script = sandbox.script(json!({
-        "daemon": "running", "eligible": true, "accessibility": "denied", "screen_recording": "granted",
+        "daemon": "running", "accessibility": "denied", "screen_recording": "granted",
         "on_request": { "accessibility": "prompt-raised" },
         "granted_on_prompt": ["accessibility"],
     }));
@@ -271,7 +270,7 @@ fn yes_raises_one_request_for_the_daemon_and_is_granted() {
 fn screen_recording_granted_on_prompt_says_restart_is_required() {
     let sandbox = Sandbox::new();
     let script = sandbox.script(json!({
-        "daemon": "running", "eligible": true, "accessibility": "granted", "screen_recording": "denied",
+        "daemon": "running", "accessibility": "granted", "screen_recording": "denied",
         "on_request": { "screen-recording": "prompt-raised" },
         "granted_on_prompt": ["screen-recording"],
     }));
@@ -299,7 +298,7 @@ fn screen_recording_granted_on_prompt_says_restart_is_required() {
 fn prompt_raised_but_still_missing_exits_one_and_names_agent_harbor() {
     let sandbox = Sandbox::new();
     let script = sandbox.script(json!({
-        "daemon": "running", "eligible": true, "accessibility": "denied", "screen_recording": "granted",
+        "daemon": "running", "accessibility": "denied", "screen_recording": "granted",
         "on_request": { "accessibility": "prompt-raised" },
     }));
     let output = sandbox.ah(
@@ -325,7 +324,7 @@ fn prompt_raised_but_still_missing_exits_one_and_names_agent_harbor() {
 fn os_suppressed_request_opens_the_settings_pane_once() {
     let sandbox = Sandbox::new();
     let script = sandbox.script(json!({
-        "daemon": "running", "eligible": true, "accessibility": "denied", "screen_recording": "granted",
+        "daemon": "running", "accessibility": "denied", "screen_recording": "granted",
         "on_request": { "accessibility": "os-suppressed" },
     }));
     let output = sandbox.ah(
@@ -355,7 +354,7 @@ fn os_suppressed_request_opens_the_settings_pane_once() {
 fn no_open_settings_suppresses_the_pane() {
     let sandbox = Sandbox::new();
     let script = sandbox.script(json!({
-        "daemon": "running", "eligible": true, "accessibility": "denied", "screen_recording": "granted",
+        "daemon": "running", "accessibility": "denied", "screen_recording": "granted",
         "on_request": { "accessibility": "os-suppressed" },
     }));
     let output = sandbox.ah(
@@ -391,7 +390,7 @@ fn no_open_settings_suppresses_the_pane() {
 fn without_a_terminal_and_without_yes_nothing_is_requested() {
     let sandbox = Sandbox::new();
     let script = sandbox.script(json!({
-        "daemon": "running", "eligible": true, "accessibility": "denied", "screen_recording": "granted",
+        "daemon": "running", "accessibility": "denied", "screen_recording": "granted",
     }));
     let output = sandbox.ah(Some(&script), &["health", "fix-accessibility"]);
     assert_eq!(
@@ -407,14 +406,18 @@ fn without_a_terminal_and_without_yes_nothing_is_requested() {
     );
 }
 
-/// A daemon that is not eligible to hold the grants is not asked for a
-/// request, which would attach to the wrong process; the command points to
-/// `fix-daemon` instead.
+/// DMI-AREQ1 decision D6: the request reaches the daemon the OS attributes the
+/// grant to, so the fix readies the daemon first (on macOS: started through
+/// launchd, one launchd did not start handed over), also when a daemon is
+/// running, and only then asks for the prompt. There is no "not eligible"
+/// outcome any more.
 #[test]
-fn ineligible_daemon_points_to_fix_daemon_and_requests_nothing() {
+fn a_fix_readies_the_daemon_before_it_requests_the_grant() {
     let sandbox = Sandbox::new();
     let script = sandbox.script(json!({
-        "daemon": "running", "eligible": false, "accessibility": "denied", "screen_recording": "granted",
+        "daemon": "running", "accessibility": "denied", "screen_recording": "granted",
+        "on_request": { "accessibility": "prompt-raised" },
+        "granted_on_prompt": ["accessibility"],
     }));
     let output = sandbox.ah(
         Some(&script),
@@ -422,17 +425,25 @@ fn ineligible_daemon_points_to_fix_daemon_and_requests_nothing() {
     );
     assert_eq!(
         output.status.code(),
-        Some(1),
+        Some(0),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let report = json_stdout(&output);
-    let text = report["next_steps"].to_string();
-    assert!(text.contains("ah health fix-daemon"), "{report}");
     assert!(
-        requests(&sandbox.calls()).is_empty(),
-        "{:?}",
-        sandbox.calls()
+        !report.to_string().contains("eligible"),
+        "no eligibility state reaches the report: {report}"
+    );
+    let names: Vec<String> = sandbox
+        .calls()
+        .iter()
+        .map(|call| call["call"].as_str().unwrap_or_default().to_string())
+        .collect();
+    let start = names.iter().position(|name| name == "start");
+    let request = names.iter().position(|name| name == "request");
+    assert!(
+        matches!((start, request), (Some(start), Some(request)) if start < request),
+        "the daemon must be readied before the request: {names:?}"
     );
 }
 
@@ -444,7 +455,7 @@ fn ineligible_daemon_points_to_fix_daemon_and_requests_nothing() {
 fn desktop_check_names_agent_harbor_and_the_fix_for_each_missing_grant() {
     let sandbox = Sandbox::new();
     let script = sandbox.script(json!({
-        "daemon": "running", "eligible": true, "accessibility": "denied", "screen_recording": "denied",
+        "daemon": "running", "accessibility": "denied", "screen_recording": "denied",
     }));
     let output = sandbox.ah(Some(&script), &["health", "--checks", "desktop", "--json"]);
     assert_eq!(
@@ -548,7 +559,7 @@ fn desktop_check_with_no_daemon_reports_not_running_and_starts_nothing() {
 #[test]
 fn fix_daemon_restarts_a_daemon_of_another_build() {
     let sandbox = Sandbox::new();
-    let script = sandbox.script(json!({ "daemon": "running", "build": "other", "eligible": true }));
+    let script = sandbox.script(json!({ "daemon": "running", "build": "other" }));
     let output = sandbox.ah(Some(&script), &["health", "fix-daemon", "--yes", "--json"]);
     assert_eq!(
         output.status.code(),
@@ -575,7 +586,7 @@ fn fix_daemon_restarts_a_daemon_of_another_build() {
 #[test]
 fn fix_daemon_is_a_no_op_for_the_current_build() {
     let sandbox = Sandbox::new();
-    let script = sandbox.script(json!({ "daemon": "running", "build": "same", "eligible": true }));
+    let script = sandbox.script(json!({ "daemon": "running", "build": "same" }));
     let output = sandbox.ah(Some(&script), &["health", "fix-daemon", "--json"]);
     assert_eq!(
         output.status.code(),
@@ -596,11 +607,40 @@ fn fix_daemon_is_a_no_op_for_the_current_build() {
     );
 }
 
+/// DMI-AREQ1 decision D6: a daemon of this build that launchd did not start
+/// is handed over to one launchd starts (the hot-upgrade hand-over), not
+/// stopped, and not reported as current.
+#[test]
+fn fix_daemon_hands_over_a_current_daemon_launchd_did_not_start() {
+    let sandbox = Sandbox::new();
+    let script = sandbox.script(json!({ "daemon": "running", "build": "same", "launchd": false }));
+    let output = sandbox.ah(Some(&script), &["health", "fix-daemon", "--yes", "--json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = json_stdout(&output);
+    assert_eq!(report["outcome"], "restarted", "{report}");
+    assert_eq!(report["changes"][0]["outcome"], "done", "{report}");
+    let names: Vec<String> = sandbox
+        .calls()
+        .iter()
+        .map(|c| c["call"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["hand-over".to_string()],
+        "handed over, nothing stopped: {names:?}"
+    );
+}
+
 /// Without `--yes` and without a terminal a running daemon is not stopped.
 #[test]
 fn fix_daemon_without_yes_stops_nothing() {
     let sandbox = Sandbox::new();
-    let script = sandbox.script(json!({ "daemon": "running", "build": "other", "eligible": true }));
+    let script = sandbox.script(json!({ "daemon": "running", "build": "other" }));
     let output = sandbox.ah(Some(&script), &["health", "fix-daemon", "--json"]);
     assert_eq!(
         output.status.code(),
@@ -616,7 +656,7 @@ fn fix_daemon_without_yes_stops_nothing() {
 fn json_stdout_is_one_object_with_no_question_text() {
     let sandbox = Sandbox::new();
     let script = sandbox.script(json!({
-        "daemon": "running", "eligible": true, "accessibility": "denied", "screen_recording": "granted",
+        "daemon": "running", "accessibility": "denied", "screen_recording": "granted",
         "on_request": { "accessibility": "prompt-raised" },
     }));
     let output = sandbox.ah(
