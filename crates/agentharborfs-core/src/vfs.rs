@@ -508,6 +508,14 @@ pub(crate) struct Snapshot {
     /// (`AgentHarborFS-Snapshots-and-Branching.md` § Branch Identification).
     /// A branch made from the snapshot records it as its parent.
     pub source_branch: Option<BranchId>,
+    /// The scopes this snapshot was created within (`created_within`,
+    /// `AgentHarborFS-Control-Messages.md` § Bound control channels): the
+    /// branch whose bound control channel created it, then the scope that
+    /// branch was created within, and so on; empty when an unbound channel
+    /// created it. It decides which bound channels may reach the snapshot.
+    /// The whole chain is recorded, so it still answers after a branch in
+    /// it is deleted.
+    pub created_within: Vec<BranchId>,
 }
 
 /// Branch state containing a tree of nodes (writable clone of a snapshot)
@@ -522,6 +530,11 @@ pub(crate) struct Branch {
     /// create`, "Parent"). `None` for a blank branch and for a branch of a
     /// snapshot of the default branch.
     pub parent_branch: Option<BranchId>,
+    /// The scopes this branch was created within, nearest first (see
+    /// [`Snapshot::created_within`]). Scope follows the creator, which is
+    /// not always the parent: the operator may branch a session's snapshot
+    /// on an unbound channel.
+    pub created_within: Vec<BranchId>,
     pub name: Option<String>,
     /// The materialization mode used when this branch was created.
     pub materialization_mode: crate::config::MaterializationMode,
@@ -1249,6 +1262,7 @@ impl FsCore {
             root_id: root_node_id,
             parent_snapshot: None, // Default branch has no parent snapshot
             parent_branch: None,
+            created_within: Vec::new(),
             name: Some("default".to_string()),
             materialization_mode: self.config.overlay.materialization,
             // Default branch is NOT sealed - it uses normal overlay semantics
@@ -6088,7 +6102,50 @@ impl FsCore {
         branch_id: BranchId,
         name: Option<&str>,
     ) -> FsResult<SnapshotId> {
-        self.snapshot_create_inner(branch_id, name, false)
+        self.snapshot_create_inner(branch_id, name, false, None)
+    }
+
+    /// [`Self::snapshot_create_for_branch`] on behalf of a control channel
+    /// bound to `within` (`None`: an unbound one), which the snapshot records
+    /// as [`Self::snapshot_created_within`].
+    pub fn snapshot_create_for_branch_within(
+        &self,
+        branch_id: BranchId,
+        name: Option<&str>,
+        within: Option<BranchId>,
+    ) -> FsResult<SnapshotId> {
+        self.snapshot_create_inner(branch_id, name, false, within)
+    }
+
+    /// The scopes `snapshot` was created within, nearest first (empty for
+    /// one created unbound, or an unknown id).
+    pub fn snapshot_created_within(&self, snapshot: SnapshotId) -> Vec<BranchId> {
+        self.snapshots
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&snapshot).map(|s| s.created_within.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The scopes `branch` was created within, nearest first (empty for one
+    /// created unbound, or an unknown id).
+    pub fn branch_created_within(&self, branch: BranchId) -> Vec<BranchId> {
+        self.branches
+            .lock()
+            .ok()
+            .and_then(|b| b.get(&branch).map(|b| b.created_within.clone()))
+            .unwrap_or_default()
+    }
+
+    /// The chain an object created on a channel bound to `within` records:
+    /// `within`, then the scopes `within` itself was created within.
+    fn creation_scopes(&self, within: Option<BranchId>) -> Vec<BranchId> {
+        let Some(within) = within else {
+            return Vec::new();
+        };
+        let mut chain = vec![within];
+        chain.extend(self.branch_created_within(within));
+        chain
     }
 
     /// Snapshot `branch_id`. An `implicit` snapshot is one
@@ -6099,6 +6156,7 @@ impl FsCore {
         branch_id: BranchId,
         name: Option<&str>,
         implicit: bool,
+        created_within: Option<BranchId>,
     ) -> FsResult<SnapshotId> {
         // A persistent core holds its store for the whole operation, so no
         // commit interleaves between taking the branch's pending changes and
@@ -6169,6 +6227,7 @@ impl FsCore {
             implicit,
             // The default branch is the lower layer, not a branch of the tree.
             source_branch: (branch_id != BranchId::DEFAULT).then_some(branch_id),
+            created_within: self.creation_scopes(created_within),
         };
         if let Some(store) = store.as_mut() {
             self.storage.sync_written()?;
@@ -6967,6 +7026,28 @@ impl FsCore {
         workspace_prefix: Option<String>,
         path_policy: Option<crate::config::PathPolicyConfig>,
     ) -> FsResult<BranchId> {
+        self.branch_create_from_snapshot_within(
+            snapshot_id,
+            name,
+            workspace_prefix,
+            path_policy,
+            None,
+        )
+    }
+
+    /// [`Self::branch_create_from_snapshot_with_policy`] on behalf of a
+    /// control channel bound to `created_within` (`None`: an unbound one),
+    /// which the branch records as [`Self::branch_created_within`], in the
+    /// same store write as the branch itself.
+    pub fn branch_create_from_snapshot_within(
+        &self,
+        snapshot_id: SnapshotId,
+        name: Option<&str>,
+        workspace_prefix: Option<String>,
+        path_policy: Option<crate::config::PathPolicyConfig>,
+        created_within: Option<BranchId>,
+    ) -> FsResult<BranchId> {
+        let creation_scopes = self.creation_scopes(created_within);
         // Held until the branch is registered, so no commit writes the new
         // branch's objects before the store knows the branch.
         let mut store = self.persistence.as_ref().map(|p| p.lock_store());
@@ -7064,6 +7145,7 @@ impl FsCore {
             root_id: branch_root_id,
             parent_snapshot: Some(snapshot_id),
             parent_branch,
+            created_within: creation_scopes,
             name: name.map(|s| s.to_string()),
             // Record the EFFECTIVE mode (after self-nesting degradation), not
             // the configured one — the rest of the branch's lifecycle should
@@ -7231,6 +7313,7 @@ impl FsCore {
             root_id: root_node_id,
             parent_snapshot: None,
             parent_branch: None,
+            created_within: Vec::new(),
             name: name.map(|s| s.to_string()),
             materialization_mode: self.config.overlay.materialization,
             sealed_from_lower: false,
@@ -7264,7 +7347,7 @@ impl FsCore {
         // independently, and a persistent store records both as deltas over
         // it (`AgentHarborFS-Persistence.md` § Copy-on-write model).
         let current_branch = self.branch_for_process(&PID::new(Self::current_process_id()));
-        let snapshot = self.snapshot_create_inner(current_branch, None, true)?;
+        let snapshot = self.snapshot_create_inner(current_branch, None, true, None)?;
         self.branch_create_from_snapshot(snapshot, name)
     }
 

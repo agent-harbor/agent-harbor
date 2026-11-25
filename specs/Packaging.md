@@ -4309,34 +4309,66 @@ The bundled voice resources are locked in by the packaging contract test
 
 ### Code Signing
 
-| Mode    | Trigger                                     | Tool                                                     |
-| ------- | ------------------------------------------- | -------------------------------------------------------- |
-| Local   | `WIN_CSC_LINK` / `WIN_CSC_KEY_PASSWORD` set | electron-builder native (PFX)                            |
-| Prod CI | `AZURE_CODE_SIGNING_ENDPOINT` + Azure creds | `build-resources/customSign.cjs` → signtool + Azure dlib |
+<!-- provenance: developer -->
 
-`customSign.cjs` is **not** referenced from `electron-builder.yml`. Wiring a
-custom hook into `win.signtoolOptions.sign` makes electron-builder use only
-that hook and bypass the native `WIN_CSC_LINK` / `WIN_CSC_KEY_PASSWORD` path,
-which would leave local dev builds unsigned. Instead the release CI workflow
-applies the hook with a CLI override:
+Approved by Zahary Karadjov, 2026-11-25 (decision MSI4 (a) of
+`bpp-msi-only-question.md`, recorded in `bpp-answers-2026-11-25.md` Part 4;
+it holds for whichever Windows formats are built, and Part 6 later chose the
+MSI only).
 
-```bash
-electron-builder --win msi --x64 \
-  --config.win.signtoolOptions.sign=build-resources/customSign.cjs
-```
+**Every Windows binary is signed inside electron-builder, before it is
+packed.** `electron-builder.yml` wires the hook as `win.signtoolOptions.sign`
+(`./build-resources/customSign.cjs`), and electron-builder calls it for each
+file at the point where that file is final: every `.exe`, `.dll` and `.node`
+it copies into the package (extra resources are signed as they are copied;
+`win.signExts` adds `.dll` and `.node`, which it otherwise leaves unsigned),
+the app executable after its resources are edited, and then the MSI. So the
+MSI carries signed binaries, and any update metadata computed from it hashes
+the signed installer. Nothing signs after electron-builder: a signature added
+to a binary after its installer was packed never reaches a user, and a
+re-signed installer no longer matches the metadata hashed from it.
 
-The hook is CommonJS, hence the `.cjs` extension — `electron-app/package.json`
-declares `type: module`, so a `.js` file would be parsed as ESM and fail to
-`require()`. The hook short-circuits to a no-op if `AZURE_CODE_SIGNING_ENDPOINT`
-is unset.
+| Mode    | Trigger                                     | Signer (`scripts/sign-windows-local.sh --sign-file`)                 |
+| ------- | ------------------------------------------- | -------------------------------------------------------------------- |
+| Prod CI | `AZURE_CODE_SIGNING_ENDPOINT` + Azure creds | signtool.exe + Azure Artifact Signing dlib                           |
+| Local   | `WIN_CSC_LINK` / `WIN_CSC_KEY_PASSWORD` set | the self-signed certificate from `just user-setup`                   |
+| None    | neither set                                 | files stay unsigned; refused when `AH_WINDOWS_SIGNING_REQUIRED=true` |
 
-`scripts/sign-windows-local.sh` orchestrates the full pipeline:
+The hook decides and the script signs, so CI, local builds and tests share
+one signer. The credentials reach the script through the environment only.
+`win.signtoolOptions.signingHashAlgorithms` is `[sha256]`: electron-builder
+calls the hook once per digest, and its default would sign each executable
+twice and the MSI with SHA-1, so the hook refuses any other digest.
+`win.signtoolOptions.publisherName` is `Schelling Point Labs Inc`, the subject
+an updater checks a downloaded installer against; electron-builder cannot
+read it from a certificate it never sees when signing goes through Azure. The
+hook is CommonJS, hence the `.cjs` extension: `electron-app/package.json`
+declares `type: module`.
 
-1. Build the MSI via `just build-electron-windows-x64`.
-2. Sign the bundled CLI binaries (`resources/cli/*.exe`) — electron-builder
-   only signs the host `.exe` and the installer itself, so the bundled helper binaries need a
-   separate pass.
-3. Verify Authenticode signatures with `Get-AuthenticodeSignature`.
+`scripts/sign-windows-local.sh` without `--sign-file` runs the local pipeline:
+
+1. Build the MSI via `just build-electron-windows-x64`, which signs
+   it, and every binary inside them, as above.
+2. Verify Authenticode signatures with `Get-AuthenticodeSignature` for every
+   `.exe`, `.msi`, `.dll` and `.node` under the release directory.
+
+The release checks what users get, not only the outer files:
+
+- `scripts/check-windows-update-metadata.py` runs after every Windows build
+  and fails the job when any update metadata beside the installers
+  (`SHA256SUMS`, `latest.yml`, a `.blockmap`) does not describe their bytes
+  on disk. A build that writes no metadata has nothing to check.
+- With `-Contents`, `scripts/verify-windows-installer-signatures.ps1` expands
+  each MSI with an administrative install (`msiexec /a`) and requires every
+  PE file it installs to be `Valid` and timestamped. Every run that signed runs
+  it, dry runs included.
+
+Tests: `tests/windows_signing_contract_test.py`,
+`tests/custom_sign_hook_test.cjs`, `tests/check_windows_update_metadata_test.py`
+and the Pester cases in `tests/install-script-windows/VerifyInstallerSignatures.Tests.ps1`
+(`just test-windows-signing`, `just test-install-script-windows-unit`).
+Signing itself is proved only on a Windows runner, by the release job's
+checks above.
 
 <!-- provenance: developer -->
 
@@ -4355,8 +4387,9 @@ switches on with the secrets: the first step of each Windows release job
   `AZURE_CODE_SIGNING_NAME`, `AZURE_CERT_PROFILE_NAME`, `AZURE_TENANT_ID`,
   `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`) must sign: after signing,
   `Get-AuthenticodeSignature` must report `Valid` with a timestamp for every
-  published `.msi` (`scripts/verify-windows-installer-signatures.ps1`),
-  or the job fails.
+  published `.msi`, and for every PE file each one installs
+  (`scripts/verify-windows-installer-signatures.ps1 -Contents`), or the job
+  fails.
 - A release tag with only some of them fails at once, instead of skipping
   signing.
   <!-- R1, Approved by Zahary Karadjov, 2026-11-23. -->
@@ -4467,8 +4500,10 @@ Restart Manager
 | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `electron-app/electron-builder.yml` (`win:`/`msi:`)                             | Windows packaging config — the MSI target, extraResources                                                                                 |
 | `electron-app/build-resources/msiWinFsp.cjs`                                    | MSI `msiProjectCreated` hook — injects the WinFsp check and the per-user and per-machine `Path` entries into the WiX project              |
-| `electron-app/build-resources/customSign.cjs`                                   | Production code-signing hook (Azure Artifact Signing)                                                                                     |
-| `scripts/sign-windows-local.sh`                                                 | Local build + sign + verify pipeline                                                                                                      |
+| `electron-app/build-resources/customSign.cjs`                                   | electron-builder's signing hook (`win.signtoolOptions.sign`): signs every binary before it is packed, then the MSI                        |
+| `scripts/sign-windows-local.sh`                                                 | The signer the hook runs (`--sign-file`: Azure or the dev certificate), and the local build + verify pipeline                             |
+| `scripts/check-windows-update-metadata.py`                                      | Fails the job when `SHA256SUMS`, `latest.yml` or a `.blockmap` does not describe the installer bytes                                      |
+| `scripts/verify-windows-installer-signatures.ps1`                               | Release check: MSIs Valid and timestamped, and with `-Contents` every PE file they install                                                |
 | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` | Locked-in spec contract — installer payload, MSI-only target, MSI prerequisite check and `Path`, voice assets, sign hook, publish         |
 | `Justfile` `build-cli-windows-x64`                                              | Builds `ah.exe` with `--features ah-cli/voice`, `llm-api-proxy.exe`, `agentharborfs-winfsp-host.exe`, and `ah_sandbox_interpose_shim.dll` |
 | `scripts/build-oq-from-cargo-lock.py`                                           | Builds `oq.exe` at the `org-query` revision `Cargo.lock` pins (`cargo install --locked`), beside `ah.exe`                                 |
