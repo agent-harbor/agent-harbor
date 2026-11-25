@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: BPP-M4 (planned 2026-11-21) delivers PKG-AREQ8 (operator decision of 2026-11-21, relayed by agent-upgrades): the CI-signed full macOS app on fleet Macs, every activation step checked on each deploy, the emergency development-signed lane, and the age-managed signing secrets; see its own next_steps. BPP-M0, BPP-M1 and BPP-M3 are completed: v0.6.17 was published on 2026-11-08 (release run 42434308640) with the Background Process in the notarized, stapled DMG (BPP-M1 Outstanding Tasks). What remains is the BPP-M2 family. BPP-M2a to BPP-M2g and BPP-M2j are completed; BPP-M2, BPP-M2h, BPP-M2i, BPP-M2k and BPP-M2l are partially_completed. (1) BPP-M2 needs its first real arm64 packages. The v0.6.17 release run gave BPP-M2j's diagnostic its answer: the eph-linux-arm64 guests (4 CPUs, 3,895 MiB, no swap) OOM-kill Yarn's cold fetch (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org, 2026-11-08 section). The operator decided on 2026-11-12 that the guests need far more memory. infra#2274's 12 GiB is not enough: the Electron job's release build peaks at 15.7 GiB at 4 CPUs (measured 2026-11-15). BPP-M2k (partially_completed) tracked infra#2349: 20 GiB guests, with m3's Linux guests cut from 5 to 3 so that the host's Linux share stays at 60 GiB. It was merged on 2026-11-16. Release dry run 44049785248 (2026-11-17) built everything on arm64 with no OOM kill, but the aarch64 portable job then failed because the eph-linux-arm64 guests have no Docker. By the operator's decision of 2026-11-17 (option A), BPP-M2k now also tracks adding Docker to that guest: devops-modules #823 plus its backport, and infra#2388. Next: land that and deploy it, then prove it with infra's m3 ARM self-test. Release dry run 44977765846 (2026-11-22) passed both remaining Linux arm64 jobs; BPP-M2j's diagnostic, contract and ci.yml step are now removed and the Linux arm64 jobs are required in publish again. Next: just test-linux-background-artifacts on the arm64 packages. m3's linux-arm64 pool was starting no runners on 2026-11-15, an open dependency recorded only as a witness in metacraft-pm issues/2026-11-11-m3-linux-arm64-runner-vms-get-4-gib-and-are-oom-killed.md, and m3 stays over-committed by its other tenants (metacraft-pm issues/2026-11-15-m3-swaps-with-no-job-failing-and-no-alert-the-runner-memory-guard-covers-only-incus-hosts.md). BPP-M2's Outstanding Tasks text predates that answer. (2) BPP-M2h needs a release dry run on agents in which "Build Docker image (amd64)" completes. issues/2026-11-08-the-release-docker-amd64-job-is-killed-whenever-it-has-to-build-agent-harbor-cli.org records that attempt 2 of dry run 42074316354 completed it on gpu-server-001-agent-harbor-002 (the BPP-M2h section does not mention that run). Both v0.6.17 release attempts failed it on garm guests, compiling an agent-harbor-cli that differed from the one Build Linux packages built. BPP-M2l (partially_completed, operator decision 2026-11-12) makes build-linux build the amd64 image from its own CLI and hand it to the Docker amd64 job as the docker-image-amd64 artifact; the next dry run must show that job complete (BPP-M2l Verification). Three dry runs in a row (43771904139, 43882771512, 44049785248) cancelled "Build Linux packages" at its 18-hour limit before it got there (issues/2026-11-16-the-release-dry-runs-linux-packages-and-windows-x64-jobs-ran-past-their-18-hour-limit.org). By the operator's decision of 2026-11-18 (option A; Packaging.md text and milestone entry approved the same day by Zahary Karadjov, with deliverable 7), BPP-M2m makes build-linux reuse the Electron x64 app that "Build Electron Linux (x64)" built, as the electron-linux-x64-app artifact, instead of building it again, and drops that job's discarded glibc cargo build; it is implemented and the next dry run must also show build-linux complete within its limit (BPP-M2m Verification). By the operator's decisions of 2026-11-18 (Zahary Karadjov), BPP-M2n stops building the Nix-bundler agent-harbor .deb, .rpm and AppImage (each over GitHub's 2 GiB limit, carried by no channel), turns the 2 GiB publish step into a guard that fails, and retires the hot-upgrade Linux AppImage activation channel; it is implemented and waits for the same dry run; the scripts/install.sh --nix removal is on hold and moved out of BPP-M2n. (3) BPP-M2i is on agents (55b689f0e5); the operator approved its amendments (2) to (9) on 2026-11-12 as amended by that day's independent review, and its review follow-up (R1 to R4, E1 to E4: the extract-and-run argument form, NO_CLEANUP, APPIMAGE_SILENT_INSTALL, ConditionFileIsExecutable=, no GUI start while the unit runs, Environment= escaping, a private extraction base) is implemented, reviewed and on agents; the operator approved its final spec text on 2026-11-13. Its Real runtime test passed on 2026-11-13 in an ephemeral Incus Ubuntu 24.04 container (just test-linux-appimage-runtime-incus). On 2026-11-13 the operator brought two of its findings into BPP-M2i. The login ordering is implemented: rule 4 binds the unit to the graphical session, final text approved 2026-11-14. The dead FUSE mount is traced to the AppImage runtime. For it the operator chose on 2026-11-14 to move the daemon out of the unit and use KillMode=mixed, approved in principle. Designing it showed that Tier 1 also starts tmux servers and agent sessions inside the unit, and they hold the runtime's mount too, so that choice is unsound and no design is approved. On 2026-11-15 the operator chose D: our own type2-runtime with the teardown fixed, shipped through an upgrade of electron-builder to 26.18.1 and its appimage toolset, with the fix offered upstream. Its spec change was approved on 2026-11-16 by Zahary Karadjov (BPP-M2i Spec Changes), with the fork at agent-harbor/type2-runtime and the verification of the macOS and Windows packages the upgrade builds, through a release dry run, inside BPP-M2i (deliverable 6). Design D is implemented (57fcf2dfbc3, on agents): our type2-runtime, electron-builder 26.18.1 with our toolset, the dispatcher change and the tests. The runtime teardown test gives 0 dead mounts in 600 rounds, and the Incus closing cycles 0 (control 2). On 2026-11-16 the operator decided to fix the runtime's extract-and-run cleanup too (it never removed its directory with musl) and to prepare both fixes as upstream PR bundles by the guidelines process; deliverable 7 does that and is staged for review: the fork branch agent-harbor-runtime 54e022d9a6a5 (both fixes, each with its test) is pinned, the cleanup test passes with an unpatched control that fails, the Incus migration step installs libfuse 2 only for the previous build, and upstream-patches/ holds the two bundles (verify.sh and submit-prepared-pr's verify and dry run pass; not approved, nothing opened). The full Incus run passed on 2026-11-16 (370 checks, no dead mount, extract-mode cleanup and migration included), so deliverable 5 is done; the dead-mount and cleanup issues are resolved. The two bundles await the operator's review, which BPP-M2i does not wait for (operator decision 2026-11-16; tracked by issues/2026-11-16-the-two-type2-runtime-upstream-bundles-await-the-operators-review-and-submission.org); the release uses our fork meanwhile. The Packaging.md toolset-recipe amendment was approved on 2026-11-16 by Zahary Karadjov. Deliverable 6, the release dry run of the upgraded tree for macOS and Windows, keeps BPP-M2i partially_completed. The Electron startup SIGILL stays an open issue outside BPP-M2i. Windows has BPP-M2w (planned 2026-11-23, operator decision V2 (a) of that day, Zahary Karadjov): it owns the seven open Windows release defects, two of them through IS-M11's deliverables, and the 0.7.0 release file (milestones/2026-11-23-Version-0.7.0-Release.milestones.org, REL-M3) depends on it. Defects from the v0.6.17 cycle filed on 2026-11-12: issues/2026-11-12-the-windows-x64-release-job-also-builds-and-publishes-arm64-installers-whose-cli-binaries-are-x64.org (the published arm64 MSI carries x64 ah.exe and ah-background.exe), issues/2026-11-12-the-windows-release-uploads-every-exe-under-the-electron-release-directory-including-unpacked-app-internals.org, issues/2026-11-12-a-release-bump-that-moves-the-platform-pin-has-no-documented-order-that-passes-the-hooks-and-just-repin-webui-deps.org and issues/2026-11-12-bump-version-sh-rewrites-the-macos-info-plists-that-release-bumps-leave-out.org. Filed earlier in BPP-M2: issues/2026-11-03-linux-electron-packages-map-both-architectures-cli-binaries-to-one-destination.org, issues/2026-11-03-the-daemon-startup-probe-waits-10-s-per-zfs-call-when-dev-zfs-is-absent.org and issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org.
-  :last_updated: 2026-11-23
+  :last_updated: 2026-11-25
   :current_milestone: BPP-M2
   :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) ships in the macOS app. BPP-M0 (the Nix-built app), BPP-M1 (the DMG; v0.6.17, published 2026-11-08, carries it in Contents/Library/LoginItems, notarized and checked by release.yml) and BPP-M3 (a missing Background Process is visible) are completed. BPP-M2 (Linux packages) is partially_completed. The x64 AppImage, deb, rpm and Nix package carry a portable ah-background, and the x64 AppImage starts it with a real tray. No arm64 package has been built: m3's arm64 runner guests now have the memory (infra#2349), but they have no Docker, which the operator decided on 2026-11-17 to add (BPP-M2k). BPP-M2h waits for a completed Docker amd64 dry-run job; BPP-M2l (partially_completed) makes that job reuse the CLI build-linux compiles, through an artifact. Build Linux packages timed out in three dry runs in a row; BPP-M2m (operator decision A, 2026-11-18) makes it reuse the Electron x64 app the Electron job built, through an artifact, and waits for a dry run. BPP-M2i is partially_completed again: its Real runtime test passed, and two of its findings were brought into it: the login ordering is implemented and its text approved; for the dead FUSE mount the operator chose D (our own fixed AppImage runtime through an electron-builder upgrade), whose spec change he approved on 2026-11-16; its implementation is next, and BPP-M2i also verifies the macOS and Windows packages the upgrade builds. BPP-M2w (planned 2026-11-23) owns the seven open Windows release defects, including v0.6.17's arm64 MSI that carries x64 CLI binaries (the x64 half fixed by cd0ce88963b, not yet confirmed by a dry run). BPP-M2n (operator decisions 2026-11-18) stops building the oversized Nix-bundler agent-harbor packages and AppImage and retires the Linux AppImage activation channel; it waits for the same dry run.
   :status: active
@@ -1118,7 +1118,7 @@
       - =nix/appimage-runtime.nix= pins 54e022d9a6a5; =.unpatched= stays fedfad5. Runtimes rebuilt (x86_64, aarch64 cross), toolset rebuilt and verified, the x64 AppImage rebuilt (Verification).
       - =tests/linux_appimage_runtime_incus.py=: the migration step installs libfuse2t64 for the previous build only and purges it, then checks libfuse 2 is gone before the build under test starts (spec amendment, Spec Changes).
       - =upstream-patches/= (new): =type2-runtime-ignore-termination-signals-during-teardown/= and =type2-runtime-remove-extract-and-run-directory/= (bundle.toml, PR.md, the format-patch, verify.sh, NOTES.md), =type2-runtime-verify.sh= (shared by both verify.sh) and =SERIES.md= (independent; teardown first). Signed-off-by: Zahary Karadjov <zahary@agent-harbor.com> (the host's ~/.gitconfig identity). =submit-prepared-pr --verify --against-head= and the dry run pass on both (Verification). Not approved (--approve is the named reviewer's), not submitted; nothing was created on AppImage/type2-runtime.
-    - [ ] 6. The macOS and Windows packages that electron-builder 26.18.1 builds pass their existing checks in a release dry run (operator decision of 2026-11-16, "Approve, macOS/Win in M2i"; specs/Agent-Harbor-GUI.md § "Our own AppImage runtime (design D)", Risks and rollback; specs/Packaging.md § "The AppImage runtime and the electron-builder toolset", Other platforms). The upgrade rebuilds the macOS DMG and pkg, signing and notarisation, and the Windows NSIS and MSI and the =msiProjectCreated= path with new code, and moves the Windows electron-builder cache materialisation to the =ELECTRON_BUILDER_NSIS_DIR= family of variables (D5). BPP-M2i does not close until a release dry run of the upgraded tree has built them and passed release.yml's existing macOS and Windows checks.
+    - [ ] 6. The macOS and Windows packages that electron-builder 26.18.1 builds pass their existing checks in a release dry run (operator decision of 2026-11-16, "Approve, macOS/Win in M2i"; specs/Agent-Harbor-GUI.md § "Our own AppImage runtime (design D)", Risks and rollback; specs/Packaging.md § "The AppImage runtime and the electron-builder toolset", Other platforms). The upgrade rebuilds the macOS DMG and pkg, signing and notarisation, and the Windows NSIS and MSI (since 2026-11-25 the MSI alone: MSI1 (b), Zahary Karadjov, dropped NSIS) and the =msiProjectCreated= path with new code, and moves the Windows electron-builder cache materialisation to the =ELECTRON_BUILDER_NSIS_DIR= family of variables (D5). BPP-M2i does not close until a release dry run of the upgraded tree has built them and passed release.yml's existing macOS and Windows checks.
 
 *** Spec Changes
     - spec: specs/Agent-Harbor-GUI.md
@@ -1916,9 +1916,25 @@
 
    Release dependency: the release that lands BPP-M2p is the first without
    agent-harbor-cli and the formula. Deleting Formula/agent-harbor.rb from
-   agent-harbor/homebrew-tap and dropping the formula update from its
-   publish-release-assets.yml is a change in that repository that lands
-   before that tag. The aarch64 rows need IS-M5's arm64 nFPM build and an arm64
+   agent-harbor/homebrew-tap and dropping the formula steps from its
+   publish-release-assets.yml is a change in that repository. Operator
+   decision H1 (a), Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md;
+   bpp-m2p-decisions-question.md): it is made together with the 0.7.0
+   release, so the public channel changes when the release that supports it
+   ships, and not before; the tap is not changed until then. It is a release
+   step of REL-M7 in
+   [[file:2026-11-23-Version-0.7.0-Release.milestones.org][Version 0.7.0 Release]].
+   Until it is made, the probe reports the tap's formula as RETIRED.
+
+   Decisions of 2026-11-25 (Zahary Karadjov, all option (a) of
+   bpp-m2p-decisions-question.md):
+   - H2: the install script's distribution test runs nightly and on release
+     dry runs, not on every PR (install-script-distro-test.yml).
+   - H3: chromium is not in Ubuntu's Recommends; Debian keeps it (the
+     versioned Recommends chromium (>= 1), Spec Changes).
+   - H4: the Arch repository install check at release stays a full install
+     of agent-harbor with its desktop dependencies: Arch has no optional
+     dependencies, so that is what an Arch user gets, and the check tests it. The aarch64 rows need IS-M5's arm64 nFPM build and an arm64
    Electron tree; until then the arm64 repositories carry no agent-harbor, as
    today. BPP-M2p's dry run must pass before the tag.
 
@@ -2028,7 +2044,7 @@
           needs its own stance row in specs/Packaging.md, awaiting the
           operator, and verify_hot_upgrade_component_stance_is_complete fails
           on it until then.
-    - [ ] Size follow-ups (approved with the milestone):
+    - [X] Size follow-ups (approved with the milestone):
           - the Electron tree's copy of the CLI in the nFPM package
             (resources/cli/{ah,llm-api-proxy,ah-fs-snapshots-daemon}) becomes a
             relative symlink to the payload's bin/; the AppImage, DMG and MSI
@@ -2039,10 +2055,17 @@
             shipped UI languages.
           The reflink copy and electronLanguages (en-US only) are done
           (8ccf510c582). The symlinked CLI copies and the stripped ah are
-          open: the Electron tree's content digest that build-linux checks
-          against the electron-linux-x64-app manifest (BPP-M2m) counts those
-          files, so the symlinks need verify-unified to resolve them against
-          the payload first.
+          done (bpp-m2p-size): scripts/stage-nfpm-electron-tree.sh links every
+          one of the package's own bin/ payloads the app carries (ah,
+          ah-fs-snapshots-daemon, llm-api-proxy, and oq and ah-mcp-connector,
+          which the app has carried since the approval) to
+          ../../../../../bin/<name> in a copy of the tree;
+          electron-linux-app-artifact.py verify-unified reads a link that
+          leaves the app as the package file it resolves to, so the content
+          digest keeps its meaning; nix/packages.nix strips ah-portable and
+          ah-portable-release (no debug artifact: the spec asks for none, and
+          ah-musl-release rebuilds the unstripped binary); release.yml runs
+          check_nfpm_packages.py --stripped-ah.
     - [ ] Specs as approved; docs (Migration-Guide-Lightweight-Packages.md,
           Installing-And-Upgrading.md, Ask-Expert-Command.md,
           Release-Checklist.md, install/README.md); the collect-size and
@@ -2068,6 +2091,21 @@
       sections: Packaged Component Upgrade Stance (the `oq` and polkit action policy rows)
       summary: Two stance rows, as proposed in bpp-stance-rows-for-approval.md. `oq` (ST1 (A)) is pinned with the `ah` it ships beside: `ah` names that file in AH_OQ_BIN, so a daemon or runner on an older version keeps starting its own version's `oq` until it restarts, new invocations through the stable launcher use the activated version, and cleanup keeps it as long as that `ah` payload. The polkit action policy `org.agentharbor.approval.policy` (ST3 (A)) is stateless system policy data replaced live: polkitd reads the new file at the next authorization check. Its "Packaged in" cell names only the nFPM `agent-harbor` package, because this milestone retired `agent-harbor-cli`, which the proposal also named. `ah-cargo-target-prune` (ST2 (B)) gets no row: verify_hot_upgrade_component_stance_is_complete classes it out of scope as a development and CI host maintenance tool in no end-user package. Resolves issues/2026-11-17-oq-cargo-target-prune-and-the-approval-polkit-policy-have-no-hot-upgrade-stance-row.org (deleted).
       approval: ST1 (A) Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 2); ST2 (B) and ST3 (A) Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 5)
+    - spec: specs/Packaging.md
+      sections: Packaged Component Upgrade Stance (the Electron app AppArmor profile row)
+      summary: S1 (bpp-m2p-s1-apparmor-stance-question.md): the profile at /etc/apparmor.d/agent-harbor, packaged in the nFPM agent-harbor, is host security policy outside the payload, copied by postinstall from the versioned payload and replaced on each upgrade; its attachment covers every versions/* and pkg/* app, so older runners stay covered; it is removed only on final removal. With it, verify_hot_upgrade_component_stance_is_complete has a row for every component (the launcher and the icons were already mapped to the stable-launcher and desktop-entry rows).
+      commits: branch bpp-decisions-11-25
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md: S1 approved as proposed)
+    - spec: specs/Packaging.md, specs/CLI/repo.md
+      sections: Packaging.md § Channel probe (M2P-A1); repo.md § Check registry, the automation-host check (M2P-A2)
+      summary: Amendments made with BPP-M2p (0749064095a and the automation-host commit) and reported in the status files: M2P-A1, RETIRED is a probe status, ranked between LAGS and MACOS and not current; the formula line appears only while the formula exists (a 404 drops it, any other error is UNREADABLE); a repository's reported version is agent-harbor's. M2P-A2, the ah health check automation-host and its three issue ids (app-missing, library-missing, sway-missing).
+      commits: 0749064095a and the automation-host commit (amendments); branch bpp-decisions-11-25 (approval comments)
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md Part 2: M2P-A1 and M2P-A2, recorded in each amendment's spec comment)
+    - spec: specs/Packaging.md, docs/Installing-And-Upgrading.md
+      sections: Linux Packaging, System Dependencies (the chromium row); Install Script Specification, Testing (the distribution test); Key Source Files
+      summary: H3 (a): no chromium in Ubuntu's Recommends, Debian keeps it. One .deb serves Debian and Ubuntu, and a binary package cannot name a distribution, so the .deb recommends the versioned chromium (>= 1): Ubuntu 24.04's chromium is only the unversioned Provides of the snap transitional chromium-browser, and Debian Policy § 7.5 lets only a real package or a versioned Provides satisfy a versioned relation, so apt skips it on Ubuntu and installs Debian's real chromium; the RPM keeps chromium; the docs say --browser chromium needs a user-installed Chromium on Ubuntu. H2 (a): the distribution test moved from nix-ci.yml to install-script-distro-test.yml, nightly on dev and called by release.yml's dry run, not on every PR.
+      commits: branch bpp-decisions-11-25
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md: H2 (a) and H3 (a) of bpp-m2p-decisions-question.md; the mechanism of H3, the versioned Recommends, is this change's and is reported to him)
 
 *** Verification
     Each entry is written first, failing on origin/agents.
@@ -2151,8 +2189,25 @@
         ran from the activated payload with the namespace sandbox, and Ubuntu's
         apparmor_parser accepted the profile. The containers run with
         seccomp=unconfined: under Docker's default profile neither Chromium
-        sandbox can start. The Incus VM case with
-        apparmor_restrict_unprivileged_userns=1 and the release run are open
+        sandbox can start. The Incus VM case passes (2026-11-25):
+        tests/nfpm_apparmor_userns_incus_test.py (just
+        test-nfpm-apparmor-userns-incus <dir>, opt-in) boots Ubuntu 24.04
+        (kernel 6.8.0-149) in an Incus VM with
+        kernel.apparmor_restrict_unprivileged_userns=1, where an ordinary
+        unconfined user cannot create a user namespace; the bpp-m2p-size .deb
+        set built from v0.6.17's real payloads installs, the profile is loaded
+        as `agent-harbor (unconfined)`, chrome-sandbox is 0755, and the app
+        started by an ordinary user runs under the profile with three
+        processes (zygote, renderer) in their own user namespace. Negative
+        control: with the profile unloaded the same start exits 133
+        ("The SUID sandbox helper binary was found, but is not configured
+        correctly"). The VM is driven over SSH with a NoCloud seed, because
+        home-pc's incusd has no incus-agent. Open: ah browser reaching the
+        automation host in that VM, and the release run. The first waits for
+        an ordinary user's ah to open the root-owned activation store: its
+        daemon fails with "Permission denied" on
+        /var/lib/agent-harbor/.activation-mutation.lock
+        (issues/2026-11-25-an-ordinary-users-ah-cannot-open-the-root-owned-native-package-activation-store.org)
     - test_name: installer --variant retirement
       file: tests/install-script-rerun-test, tests/install-script-native-routes-test
       description:
@@ -2179,9 +2234,24 @@
         bin/ah, and an unstripped ah; the activation test asserts a reflink-capable
         copy still yields an independent versions/<v>/; the Electron tree has
         only the configured locales.
-      status: pending (2026-11-23): tests/nfpm_activation_copy_test.py
-        (the reflink case failed first) and ElectronLocalesCheckTest pass;
-        the symlink and stripped-ah checks are open with their deliverable
+      status: passing (2026-11-25): tests/nfpm_activation_copy_test.py
+        (the reflink case failed first) and ElectronLocalesCheckTest pass.
+        The links and the stripped ah, test first: on the unchanged scripts
+        ElectronCliLinksCheckTest and StrippedAhCheckTest
+        (tests/check_nfpm_packages_test.py) had 4 failures and 8 errors,
+        LinkedCliPackageTest (tests/electron_linux_app_artifact_test.py,
+        verify-unified following the links) 5 failures and 1 error, and
+        tests/stage_nfpm_electron_tree_test.py 8 failures without its script;
+        all pass now (check 39, artifact 21, staging 6). On packages built
+        from v0.6.17's real payloads and linux-unpacked tree (locales pruned
+        to en-US in both): the .deb 345,730,264 bytes and 1,083,793,408
+        installed before, 242,524,016 bytes and 753,646,736 installed after
+        (ah 251,397,704 to 225,478,888 bytes; 304 MB of CLI copies become
+        three links). The real nix build of ah-portable from this tree gives a
+        stripped ah of 267,163,808 bytes from ah-musl's 297,889,144;
+        check_nfpm_packages.py --stripped-ah
+        --electron-libraries accepts the four real formats (and refuses
+        v0.6.17's ah, which reports channel dev, issues/2026-11-13-...).
     - test_name: release.yml dry run on agents (BPP-M2p)
       description: no electron-builder .deb/.rpm and no agent-harbor-cli in any
         artifact; the name guard passes; check_nfpm_packages passes on the twelve
@@ -2190,13 +2260,26 @@
         has no formula.
       status: pending
 
+    - test_name: test_chromium_is_recommended_only_as_a_real_package_on_debian and ChromiumRecommendsAptTest (H3)
+      file: tests/nfpm_package_relations_test.py
+      description: The .deb's chromium Recommends is exactly "chromium (>= 1)" and the RPM keeps chromium. With AH_NFPM_CHROMIUM_APT_TEST=1, the three real packages are resolved by the real apt (apt-get install -s, after apt-get update, docker with network) against the real archives: ubuntu:24.04 installs agent-harbor and sway but none of chromium, chromium-browser and snapd; debian:12 installs chromium.
+      status: passing (2026-11-25, 12 tests, 1 skipped (the upgrade containers); failed first: the static case got ['chromium'], and Ubuntu's simulation installed chromium-browser and snapd)
+    - test_name: just test-install-script-distro-schedule-contract (H2)
+      file: tests/install_script_distro_schedule_contract.py
+      description: install-script-distro-test.yml exists with exactly schedule (nightly), workflow_dispatch (distros) and workflow_call (distros) triggers, and its scheduled runs check out dev; nix-ci.yml has no distro job; release.yml calls it from exactly one job, on dry runs only. Run by ci.yml's install-script job.
+      status: passing (2026-11-25; failed first on all three cases)
+    - test_name: verify_hot_upgrade_component_stance_is_complete (S1)
+      file: crates/ah-cli/tests/milestone_lint_hot_upgrade_packaging_docs.rs
+      description: Every component the packages install has a stance row; the AppArmor profile was the last without one (its mapping already existed; the launcher and icons were already mapped).
+      status: passing (2026-11-25, cargo nextest -p ah-cli --test milestone_lint_hot_upgrade_packaging_docs: 6 of 6 with the row; the S1 question recorded the profile as the only component without one before it; not re-run on the tree without the row)
+
 ** BPP-M2w: Windows release job
    :PROPERTIES:
    :status: planned
    :depends_on:
    :complexity: medium
    :requires: os.windows
-   :next_steps: Write the five contract tests of Verification first, each failing on today's tree (the x64 architecture contract already passes and stays). Then (c) the ah-background.exe split and (d) the download retry, which need no decision; (b) and (e) next; the version stamp (c2) after its spec text is approved. Rows (f) and (g) close with IS-M11's deliverables. The acceptance is the Windows jobs of the 0.7.0 release dry run.
+   :next_steps: Write the remaining contract tests of Verification first, each failing on today's tree (the x64 architecture contract already passes and stays). Then (c) the ah-background.exe split and (d) the download retry, which need no decision; (e) next. (b) and (c2) are done (2026-11-25); their release dry run is the one below. Rows (f) and (g) close with IS-M11's deliverables. The acceptance is the Windows jobs of the 0.7.0 release dry run.
    :END:
 
    Owns the seven open Windows release defects that the release plan of
@@ -2232,10 +2315,14 @@
      before electron-builder failed on the defect above. No dry run since
      has reached the end of the job. BPP-M2m addressed only the Linux half.
    - *Windows arm64*: the job has not completed on the Windows-ARM pool. Its
-     missing =aarch64-pc-windows-msvc= standard library waits on reprobuild's
+     missing =aarch64-pc-windows-msvc= standard library waited on reprobuild's
      RB1 decision
-     ([[file:../issues/2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org][issue]]),
-     and the jobs' repro pin v0.2.10 cannot read the v3 =repro.lock=
+     ([[file:../issues/2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org][issue]]).
+     *RB1 closed as superseded, 2026-11-25 (Zahary Karadjov):* reprobuild's
+     aarch64 campaign (reprobuild-pm Aarch64-Release-Legs, WA-M9) makes the
+     arm64 leg native and rejects the x64 engine under emulation, so the
+     merged-=rust-std= route RB1 had chosen is dropped; the job now waits on
+     the native windows-aarch64 =repro.exe=. Separately, the jobs' repro pin v0.2.10 cannot read the v3 =repro.lock=
      ([[file:../issues/2026-11-22-the-windows-release-jobs-pin-repro-0-2-10-which-cannot-read-the-v3-repro-lock-so-windows-arm64-builds-without-an-arm64-std.org][issue]]).
      Those are the release file's REL-M3 dependency, not this milestone's
      rows; row (a) only makes a wrong-architecture package fail instead of
@@ -2252,26 +2339,37 @@
       build instead of being replaced by the x86_64 one. The PE machine check
       of every file in the arm64 MSI is IS-M11's arm64 deliverable and is not
       repeated here.
-    - [ ] (b) The Background Process and the app report the release version on
-      Windows and macOS
-      ([[file:../issues/2026-11-05-macos-and-windows-releases-report-app-version-0.0.0-dev.org][issue 2026-11-05, app version 0.0.0-dev]]).
-      The Windows recipes and =scripts/build-macos-electron-app.sh= stamp the
-      version and revision that =electron-app/src/main/build-info.ts= reports,
-      as the Linux recipes do, without leaving the tree dirty for the
-      release-channel builds that follow (the issue's "Why it was not fixed").
-      Where the value comes from (=yarn generate-build-info= after the last
-      release-channel build, or =app.getVersion()= with a Vite =define=) is
-      decided in the spec text of row (c2).
+    - [X] (b) The Background Process and the app report the release version on
+      Windows and macOS (issue 2026-11-05, "macOS and Windows releases report
+      app version 0.0.0-dev", resolved and deleted with this row). Implemented
+      as the approved option (c) of row (c2), test-first, on 2026-11-25
+      (branch bpp-decisions-11-25): =electron-app/src/main/app-version.ts=
+      reports =<app.getVersion()> (<agentHarbor.revision>)= to the Background
+      Process status, the Health window and the About panel;
+      =build-resources/source-revision.cjs=, called by beforePack, stamps the
+      revision through =extraMetadata= in every electron-builder recipe;
+      =scripts/assemble-macos-app.py --source-revision= stamps the Nix-built
+      app (=nix/macos-app.nix=, clean commits only);
+      =scripts/build-macos-electron-app.sh= passes its version as
+      =-c.extraMetadata.version= instead of rewriting electron-app/package.json;
+      =build-info.ts=, =generate-build-info.mjs= and the Linux recipes' calls
+      are gone (electron-app/package.json keeps the dead =generate-build-info=
+      script entry until the next =just repin-webui-deps=, because editing the
+      manifest changes the WebUI dependency fingerprint). Each Electron job of release.yml runs
+      =scripts/check-electron-app-stamp.py= after its build. Not yet run in a
+      release dry run.
     - [ ] (c) =ah-background.exe= is built in a =cargo build= of its own in
       =build-cli-windows-x64= and =build-cli-windows-arm64=, so Cargo's feature
       unification no longer compiles ONNX Runtime and whisper.cpp into it, as
       BPP-M1 did for =build-cli-darwin-*=
       ([[file:../issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org][issue 2026-11-02, feature unification]]).
       The recipe comment is corrected.
-    - [ ] (c2) Spec text for approval, in specs/Packaging.md § "Windows
-      Packaging": every release target reports its real version and revision
-      to the Background Process status, and where the stamped value comes
-      from (row (b)). Nothing in Packaging.md states it today.
+    - [X] (c2) Spec text for approval: specs/Packaging.md § "Version and
+      revision stamp" (a subsection of "Electron Build Outputs", since it covers
+      every release target, not only Windows). Option (c) and the text approved
+      by Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md;
+      bpp-m2w-c2-version-stamp-question.md), landed with two amendments (Spec
+      Changes).
     - [ ] (d) =scripts/provision-onnxruntime-windows.py= retries a transient
       transport failure (HTTP 5xx, a connection reset, a time-out) a few times
       with a backoff and logs each attempt to stderr; a 4xx or a SHA-256
@@ -2298,6 +2396,13 @@
       It needs the Windows signing certificate, which the operator is
       obtaining.
 
+*** Spec Changes
+    - spec: specs/Packaging.md
+      sections: Electron Build Outputs, new subsection "Version and revision stamp"
+      summary: Every Electron release target reports <version> (<revision>): the version is app.getVersion(), the packaged package.json's; the revision is agentHarbor.revision in the same file, written at packaging time by electron-builder's extraMetadata and by nix/macos-app.nix; no build edits a tracked file; the release jobs read the stamp back and fail on a mismatch or unknown. Two amendments made with the implementation and reported to the operator on 2026-11-25: (1) "Checked": a dry run's expected version is the version the job built at (0.0.0-dev only for the macOS app; the Linux and Windows apps build at electron-app/package.json's version), not 0.0.0-dev for every job; (2) "Revision": the electron-builder stamp is set by the beforePack hook (source-revision.cjs), from AH_SOURCE_REVISION or git HEAD, not on each recipe's command line, because electron-builder's argument parser turns an all-digit revision into a number; the Nix-built app is stamped only from a clean commit. Also specs/Agent-Harbor-GUI.md (appVersion's source) and specs/Repository-Layout.md (app-version.ts for build-info.ts).
+      commits: branch bpp-decisions-11-25
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md: option (c) and the text; the two amendments are reported for review)
+
 *** Verification
     - test_name: windows_recipes_build_only_their_own_arch
       file: tests/electron_build_outputs_test.py
@@ -2307,10 +2412,22 @@
       file: tests/electron_build_outputs_test.py
       description: Written first, failing today. For x64 and arm64, every cli/ destination of win.extraResources resolves only to that architecture's target directory, and a missing source of that architecture fails the build rather than being skipped (row (a)).
       status: pending (not written)
-    - test_name: windows_release_build_info_is_stamped
+    - test_name: release_targets_package_the_revision
       file: tests/electron_build_outputs_test.py
-      description: Written first, failing today. The Windows recipes and the macOS build script stamp build-info with the release version and revision, as the Linux recipes do, after the last release-channel build (row (b)).
-      status: pending (not written)
+      description: Every release target packages the revision; no recipe rewrites a tracked file (row (b), renamed from windows_release_build_info_is_stamped as row (c2) proposed). No release recipe or script runs generate-build-info or rewrites electron-app/package.json, build-info.ts and generate-build-info.mjs are gone, the macOS script passes its version as extraMetadata, nix/macos-app.nix passes --source-revision; the real beforePack hook, run on a copy of the build layout, stamps agentHarbor.revision (12 characters, keeping other extraMetadata) from AH_SOURCE_REVISION or git HEAD and refuses "unknown", a short or "-dirty" value and a failing git. Run by CI's lint job with --contract-only.
+      status: passing (2026-11-25; failed first on the old tree: "generate-build-info.mjs still exists", and the hook copy had no source-revision.cjs)
+    - test_name: python3 -m unittest scripts/test_assemble_macos_app.py (the three source_revision cases)
+      file: scripts/test_assemble_macos_app.py
+      description: --source-revision writes agentHarbor.revision into the bundle's Contents/Resources/app/package.json and leaves the read-only payload unchanged; without it the payload is copied as is; a value that is not a commit is refused before anything is written (row (b), the Nix-built app).
+      status: passing (2026-11-25, 31 tests, 1 skipped as before; the new cases errored first on the old script)
+    - test_name: app-version.test.ts
+      file: electron-app/src/main/__tests__/app-version.test.ts
+      description: The reader the main process uses: a packaged package.json with agentHarbor.revision gives "<version> (<revision>)"; no stamp, no file, malformed JSON, or a value that is not a 12-character commit (a number, "unknown", short, long, non-hex, null) gives "unknown". Real files in a temporary directory, no mocks.
+      status: passing (2026-11-25, 4 of 4; failed first: module ../app-version not found)
+    - test_name: electron_app_stamp_check_test.py
+      file: tests/electron_app_stamp_check_test.py
+      description: scripts/check-electron-app-stamp.py, the release jobs' read-back (spec "Checked"), against real asar archives written by @electron/asar in the linux-unpacked, win-arm64-unpacked and macOS .app layouts and the Nix-built .app's app/ directory: a matching stamp passes; another version, the dev placeholder on a tag, another revision, no revision and "unknown" fail; a dry run compares with --dry-run-version and refuses to run without it; and release.yml runs the check after the build in each of the five Electron jobs.
+      status: passing (2026-11-25, 6 of 6 with AH_REQUIRE_ASAR=1; failed first: the script and the workflow steps did not exist)
     - test_name: windows_cli_recipes_build_background_alone
       file: tests/windows_background_feature_set_contract.py
       description: Written first, failing today. Both build-cli-windows recipes build ah-background in a cargo invocation that names no other package and no ah-cli feature; cargo tree --target <triple> -p ah-background -i ort and -i whisper-rs find nothing (row (c)).
@@ -2322,6 +2439,106 @@
     - test_name: release.yml (dry_run) :: build-windows-x64 and build-windows-arm64 (BPP-M2w)
       description: In a release dry run on agents, the x64 job builds only x64 (one MSI, one NSIS installer, no win-arm64-unpacked), finishes inside its limit with its step durations logged, uploads only the installers, and its app reports the run's version; the arm64 job, once REL-M3's arm64 build lands, packages only aarch64 files. The run ID is recorded here and in the 0.7.0 release file (REL-M6).
       status: pending (not run)
+
+** BPP-M2u: Windows: one MSI installer, signed inside the build, updated from channel 3
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: BPP-M2w
+   :complexity: large
+   :requires: os.windows
+   :next_steps: Row (c) is implemented on agents (in-build signing, the metadata check, the inner-binary verification); it is ticked when a Windows release dry run that signs passes "Verify the installers and the binaries inside them are signed". Rows (a) and (b) are the MSI-only change (dropping NSIS). Row (d), the updater design with the evaluation of off-the-shelf MSI updaters, goes to the operator for approval before any updater code; rows (e) to (g) follow it.
+   :END:
+
+   Operator decisions of 2026-11-25 (Zahary Karadjov) on
+   =bpp-msi-only-question.md=, recorded in =bpp-answers-2026-11-25.md=:
+   - *Part 3:* auto-update from static hosting on channel 3
+     (=downloads.agent-harbor.com=), working end to end: the release
+     publishes the metadata, its hash matches the signed bytes, and a
+     test-first Windows end-to-end test proves it.
+   - *MSI1 (b), Part 6:* MSI only, with an updater of our own design or an
+     off-the-shelf one that installs MSI packages (to be evaluated in the
+     design, Part 6 addendum). NSIS is dropped; the MSI stays dual-purpose,
+     and its per-machine =Path= component is fixed (MSI3 is moot). The
+     NSIS/MSI audit of the question file (§1) is kept for migration.
+   - *MSI2 (a):* the app checks for updates and notifies; it installs only
+     at the user's request, with UAC for a per-machine install.
+     =DISABLE_AUTOUPDATER=1= in the user or machine environment turns the
+     updater off (the IT switch). Recorded here; the updater is row (f).
+   - *MSI4 (a):* every Windows binary is signed inside electron-builder
+     (=build-resources/customSign.cjs= as =win.signtoolOptions.sign=,
+     =publisherName= set), and a check fails the job when the update
+     metadata does not hash the signed bytes. Row (c).
+   - *MSI5 (a):* this milestone is a prerequisite of the first *signed*
+     Windows publication on channel 3. The 0.7.0 release
+     ([[file:2026-11-23-Version-0.7.0-Release.milestones.org][Version 0.7.0 Release]],
+     REL-M3) depends on it only if the signing certificate exists when 0.7.0
+     is cut. Nothing Windows is published on channel 3 unsigned, so without
+     the certificate this milestone gates nothing in 0.7.0.
+
+*** Deliverables
+    Tests first: each Verification entry is written and fails on today's
+    tree before its row is implemented.
+    - [ ] (a) Spec text for the MSI-only installer in specs/Packaging.md
+      (§ "Windows Packaging", the install script, Installation Methods), for
+      approval. Owned by the MSI-only change.
+    - [ ] (b) One installer: =win.target= is =msi= only; =installer.nsh=, the
+      NSIS recipes, toolset and tests are removed; the MSI's per-machine
+      =Path= component is fixed. Owned by the MSI-only change.
+    - [ ] (c) Signing inside electron-builder: =customSign.cjs= wired in
+      =electron-builder.yml= with =signingHashAlgorithms: [sha256]=,
+      =publisherName= and =signExts= (=.dll=, =.node=); the post-build
+      signing step removed from both Windows release jobs;
+      =scripts/check-windows-update-metadata.py= after every Windows build;
+      =verify-windows-installer-signatures.ps1 -Contents= checks every PE
+      file the installers install
+      ([[file:../issues/2026-11-25-the-windows-release-signs-its-installers-after-electron-builder-packs-them-so-every-binary-inside-is-unsigned.org][issue 2026-11-25, unsigned inner binaries]]).
+      Implemented and tested on Linux; ticked when a signing Windows dry run
+      passes the checks.
+    - [ ] (d) The updater design, as a spec for approval before any code
+      (Part 6): the source (channel 3's =windows/latest/SHA256SUMS= or a
+      per-arch metadata file, no downgrade); verification of the SHA-256 and
+      the Authenticode signature exactly as =install.ps1= step 6 checks
+      them; never force-closing (Restart Manager closes applications in a
+      silent install, so it refuses or defers while sessions are live and
+      handles the GUI and the Background Process itself); per-machine
+      installs per MSI2 (a) and =DISABLE_AUTOUPDATER=; where the updater
+      lives and how it stays out of the payload it replaces; security
+      (download location, ACLs, the time between verifying and installing,
+      the elevation boundary); the evaluation of off-the-shelf MSI updaters
+      (WinSparkle, NetSparkle, winget, App Installer, Omaha, commercial
+      ones) and a recommendation.
+    - [ ] (e) Channel 3 publication of what the updater reads, in an order
+      in which a client never sees metadata naming a file not yet uploaded,
+      with a forward-only rule for every moving file (=republish_tag= of an
+      older tag never moves it back), and a staging prefix for dry runs.
+      Pending (d).
+    - [ ] (f) The updater in the app, as approved in (d). Pending (d).
+    - [ ] (g) The channel probe's Windows row checks the updater's metadata
+      (switched on with the first signed release). Pending (d).
+
+*** Verification
+    - test_name: windows_signing_contract_test
+      file: tests/windows_signing_contract_test.py
+      description: electron-builder.yml wires customSign.cjs with SHA-256 only, the publisher and .dll/.node signing; no recipe overrides it; no release.yml step signs after the build; both Windows jobs give the build step the signing secrets and the gate's `required`, check the update metadata after the build and verify the installers' contents whenever they signed; the MSI stays a target; no latest.yml or blockmap is collected (row (c)).
+      status: passing
+    - test_name: custom_sign_hook_test
+      file: tests/custom_sign_hook_test.cjs
+      description: The hook's decisions for every argument and environment electron-builder 26.18.1 can hand it: Azure, the development certificate, no credentials (skip, or fail when required), a non-SHA-256 or nested call refused, the path one argument and no secret on any command line, a signer failure fails the build; the real default export runs the real script, which refuses off Windows (row (c)).
+      status: passing
+    - test_name: check_windows_update_metadata_test
+      file: tests/check_windows_update_metadata_test.py
+      description: SHA256SUMS, latest.yml and .blockmap fixtures with matching and mismatching hashes and sizes; an installer changed after hashing fails; a directory with no metadata passes; a blockmap built by electron-builder's own buildBlockMap is accepted where app-builder-lib is installed (row (c)).
+      status: passing
+    - test_name: VerifyInstallerSignatures.Tests.ps1 (Test-AhTreeSignatures, Test-AhPortableExecutable)
+      file: tests/install-script-windows/VerifyInstallerSignatures.Tests.ps1
+      description: PE detection by header, and the tree check reporting each unsigned or untimestamped inner binary by path, a missing required binary and a tree with no PE file (row (c)). Expanding a real installer needs Windows and is covered by the dry run below.
+      status: passing
+    - test_name: release.yml (dry_run, signing) :: build-windows-x64 signs inside electron-builder
+      description: In a release dry run with the signing secrets, "Check the update metadata covers the installers' bytes" and "Verify the installers and the binaries inside them are signed" pass: the MSI's administrative install holds only Valid, timestamped PE files, resources\cli\ah.exe and ah-background.exe among them. The run ID is recorded here and in the issue (row (c)).
+      status: pending (needs the signing certificate)
+    - test_name: windows_auto_update_e2e
+      description: Test-first, on a Windows runner, adapted to the MSI as Part 3 requires: install N, update to N+1 from a local static server, a corrupt download and an untrusted signature refused, a downgrade ignored, an update deferred while a session is live, DISABLE_AUTOUPDATER sends no request (rows (d) to (f)).
+      status: pending (not written; waits for (d))
 
 ** BPP-M2: Linux packages ship it
    :PROPERTIES:
@@ -3030,6 +3247,11 @@
       summary: Narrows item 13 after agent-upgrades' third review of dotfiles#8: Electron starts the GUI's helpers from the bundle path it was launched from, so renaming the bundle under a running GUI can break its next window or renderer. The new bundle is verified into a staging directory outside /Applications on the same volume; while the GUI runs with live sessions (or its sessions cannot be listed, or it does not quit) it stays staged and nothing is swapped, ah-background and the standalone ah stay at the running version, and the deploy reports pending restart; an idle GUI is quit by an AppleEvent first, then the bundle is swapped by rename, then ah-background is restarted. Also states that the app and the standalone ah differ while an ah-background that ignores SIGTERM keeps the deploy failed.
       commits: 86930c6c5f2 (landed as 12fa53f72b9)
       approval: approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr)
+    - spec: specs/Packaging.md
+      sections: LaunchDaemon Installation (M4-A1); PKG-AREQ8 items 5 and 12 (M4-A2); PKG-AREQ9 item 5 and § Nix-Built macOS App, signing step 4 (M4-A3)
+      summary: Amendments made with BPP-M4 (a) and (c) and reported in the status files: M4-A1, the daemon is copied from the bundle's cli/ah-fs-snapshots-daemon (no arch suffix) with cli/lib into a root-owned privileged/versions/<v>, install never writes inside the signed bundle, a loaded daemon is booted out before the bootstrap, install fails if the daemon does not start, older staged versions are removed, and the security note names the staged copy (4bfae60bc24); M4-A2, item 5 names ah system check-macos-install, its exit codes (1 on a failure, 0 otherwise, 2 on a usage error) and its JSON report, and item 12 names the metric agent_harbor_provisioning_profile_expiry_timestamp_seconds and its textfile; M4-A3, the rewritten bin/ah wrapper runs under /bin/bash, and the Nix-built app is notarized with notarytool, an Accepted check and stapler, as the release is.
+      commits: 4bfae60bc24, e0ebdb63f72, c2dbf079b26, 7de9b31890e (amendments); branch bpp-decisions-11-25 (approval comments)
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md Part 2: M4-A1, M4-A2 and M4-A3, recorded in each amendment's spec comment)
 *** Verification
     - test_name: just test-macos-fleet-signing-contract
       file: tests/macos_fleet_signing_contract_test.py
@@ -3125,7 +3347,7 @@
       sections: macOS App Bundle Structure (the layout and "Bundled AI agents"); Entitlements ("Bundled Claude Code"); PKG-AREQ8 item 9
       summary: Records K1 (a) and how it is built. Amendments where the decision was silent: the bundle runs the pinned claude-code-default (the executable the Nix wrapper names), not the SDK's own per-platform Claude Code, which is left out; the launcher sets CLAUDE_CODE_EXECUTABLE, DISABLE_AUTOUPDATER and DISABLE_INSTALLATION_CHECKS as the Nix wrappers do; a bootstrap removes ELECTRON_RUN_AS_NODE before the adapter runs; the bundled Claude Code is signed with the five entitlements upstream signs it with; the adapter's terminal-auth _meta methods name the app's executable and would open the app (Agent Harbor does not run them).
       commits: (this change)
-      approval: K1 (a) approved 2026-11-23 by Zahary Karadjov; the amendments listed above are reported to him for review
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md Part 2: the amendments listed above, K1-A1 the bundled agents' text and layout, K1-A2 the "Bundled Claude Code" entitlements and K1-A3 PKG-AREQ8 item 9; K1 (a) itself approved 2026-11-23)
 
 *** Verification
     - test_name: just test-macos-claude-code-acp-contract

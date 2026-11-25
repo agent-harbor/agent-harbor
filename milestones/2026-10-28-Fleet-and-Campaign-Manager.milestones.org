@@ -39,10 +39,11 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 - `FM15`: The AREQ ledger (`FM-AREQ39`..`FM-AREQ44`)
 - `FM16`: The changes sidebar: Requirements tab, scopes, edit, approve and comment (`RS-AREQ9`..`RS-AREQ14`)
 - `FM17`: Manager conversations: start, settle, hide, summarize (`FM-AREQ45`..`FM-AREQ49`)
-- `FM18`: WebUI home: conversation page, tree sidebar, maximize gesture, `/dashboard` page, router (`WHOME-AREQ1`..`WHOME-AREQ6`, `TDP-AREQ17`, `CKR-AREQ1`..`CKR-AREQ3`)
+- `FM18`: WebUI home on the task-details shell: conversation page, tree sidebar, maximize gesture, `/dashboard` page, the app opening on the new home (`WHOME-AREQ1`..`WHOME-AREQ9`, `TDP-AREQ17`..`TDP-AREQ22`, TOP-60..TOP-63, `WSIX-AREQ8`; rewritten 2026-11-24)
 - `FM19`: TUI home parity
 - `FM22`: The Manager on any server, placed like any session (Bridge Manager BRM1; `FM-AREQ51`)
 - `FM23`: A Manager starts workers with the ordinary CLI and labels them with their conversation (Bridge Manager BRM2; `FM-AREQ52`, proposed `FM-AREQ53`, `FM-AREQ54`)
+- `FM26`: the conversation router, "Send to … instead" and the start-page setting (`CKR-AREQ1`..`CKR-AREQ3`, `WHOME-AREQ5`; split from FM18 on 2026-11-24)
 
 The operator decision of 2026-11-13 (=specs/Manager-Agent.md= `FM-AREQ22`..`FM-AREQ28`) retires the long-lived canonical Manager session: each event spawns a Manager session seeded from the journal in a fixed, append-only order, and the zero-compaction rolling restart becomes the decision of when that seed starts over from a shifted journal baseline. The deliverables of `FM2`, `FM3`, `FM4`, `FM5` and `FM12` that build on the canonical session (file-group deltas delivered in-context, forks of `@fleet-manager` or `@<plan-slug>`, Fork-to-Distill, fork cache probes) are superseded where they say so, and are re-planned against the spawn model before they start. How a session is spawned with its seed is under evaluation separately (the Manager session mechanisms section of =specs/Manager-Agent.md=).
 
@@ -64,6 +65,7 @@ Execution follows the operator's schedule below. The =:depends_on:= properties a
 | Wave 10 | `FM16` ∥ `FM17` | The changes sidebar (after `FM15`, review-sidebar `RS2`, Inbox Prioritization `M16`, the persisted =session_wait_state=, in flight on =nixos-ci-bare-002:inbox-empty2=); Manager conversations (after `FM14`, Inbox Prioritization `M6` and `M15`, the Manager session hosts, in flight on =nixos-ci-bare-003:inbox7=). Neither `M15` nor `M16` is on =agents= yet. |
 | Wave 11 | `FM18` | The WebUI home and the router, after `FM10`, `FM16` and `FM17`. |
 | Wave 12 | `FM19` | TUI parity, after `FM18`. |
+| Wave 12 | `FM26` | The router, after `FM18`; independent of `FM19`. |
 | Wave 13 | `FM22` then `FM23` | The Manager placed like any session on any server (operator, 2026-11-24, D1), then starting workers with the ordinary CLI (D2). Independent of Waves 9-12. |
 
 Suggested executors for FM14..FM19 (2026-11-18, manager-ux-spec; a suggestion only: =fm-mgr= assigns the executors after checking capacity, operator, 2026-11-19; nothing is launched):
@@ -74,7 +76,8 @@ Suggested executors for FM14..FM19 (2026-11-18, manager-ux-spec; a suggestion on
 | `FM15` | =nixos-ci-bare-001= | oq and the journal schemas (`FM1`) | `FM1` | =crates/ah-areq-ledger/tests/= (rebuild equals incremental; lifecycle); =crates/ah-cli/tests/agent_areq.rs= |
 | `FM16` | =nixos-ci-bare-002= | the review-sidebar session's host (RS1..RS4), where inbox-empty2 adds `M16` | `FM15`, `RS2`, Inbox `M16` (in flight) | Playwright =review-sidebar-areqs.spec.ts=; =review_record_scopes.rs= |
 | `FM17` | =nixos-ci-bare-003= | beside the Manager hosts and `FM14` | `FM14`, Inbox `M6`, `M15` (in flight) | =crates/ah-rest-server/tests/manager_conversations.rs= |
-| `FM18` | =nixos-ci-bare-004= | WebUI page work and the router | `FM10`, `FM16`, `FM17` | Playwright =home-conversation.spec.ts=; =conversation_router.rs=; Storybook page story |
+| `FM18` | =nixos-ci-bare-004= | WebUI page work | `FM10`, `FM16`, `FM17` | Playwright =home-conversation.spec.ts=; Storybook page stories |
+| `FM26` | =nixos-ci-bare-004= | REST and WebUI | `FM18` | =conversation_router.rs= |
 | `FM19` | =nixos-ci-bare-004= | follows `FM18`'s layout | `FM16`, `FM17`, `FM18` | =crates/ah-tui/tests/home_conversation_layout.rs= snapshots |
 
 Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org][Workspace Templates and Org Chart]], [[file:2026-10-22-Department-SaaS-Connectors.milestones.org][Department SaaS Connectors]], [[file:2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend Circuit Breakers]], [[file:2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry Observability Export]], [[file:2026-10-22-Public-Telemetry-Badges.milestones.org][Public Telemetry Badges]], [[file:2026-10-22-One-Click-Cloud-Launchers.milestones.org][One-Click Cloud Launchers]], and [[file:2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org][Login-First Onboarding and Vault Sync]]. =fm-mgr= coordinates their allocation. The current implementation queue remains =FM1=, then =FM2=.
@@ -100,11 +103,13 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM15: The AREQ Ledger
 - [ ] FM16: The Changes Sidebar: AREQs Category, Scopes, Approve and Reword
 - [ ] FM17: Manager Conversations: Start, Settle, Hide, Summarize
-- [ ] FM18: WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router
+- [ ] FM18: WebUI Home: the Task-Details Shell as the Conversation Page, the Tree Sidebar and the Dashboard Page
 - [ ] FM19: TUI Home Parity
+- [ ] FM20: The Seed's Scripted Tool-Call Turns in the Proxy's Feed Stage
 - [ ] FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
 - [ ] FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)
 - [ ] FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
+- [ ] FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -1857,41 +1862,39 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [X] 5. =ah agent status=, =ah session list= and =ah agent monitor= documented in =Manager-Agent.md= with real flags only (same test).
     - [ ] 6. Posture: decided (2026-11-24, D1 and D2; =specs/Manager-Agent.md= =FM-AREQ51=, =FM-AREQ52=, § The evaluation scheduler "Where it runs"). The Manager session is read-mostly for the repository and edits no code, but it is not confined to the decisions it returns: its sandbox must allow =ah= and the shell it needs to run it, and its env carries the CLI's credentials. The spec is in; the posture itself (the sandbox profile, the env) is implemented by FM22 and FM23, so this stays unticked until they land.
 
-** FM18: WebUI Home: the Conversation Page, the Tree Sidebar, the Dashboard Page and the Router
+** FM18: WebUI Home: the Task-Details Shell as the Conversation Page, the Tree Sidebar and the Dashboard Page
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FM10, FM16, FM17
    :complexity: large
    :END:
 
-   =specs/WebUI-PRD.md= =WHOME-AREQ1=..=WHOME-AREQ6=, =specs/WebUI-Task-Details-Page.md= =TDP-AREQ17=, and the conversation-kind router of =specs/External-Conversation-Routing.md= =CKR-AREQ1=..=CKR-AREQ3=.
+   Rewritten on 2026-11-24 to follow the operator's newer designs (operator decision, 2026-11-24: "I've done a lot of UI work lately on the new home page of the WebUI and the Electron app, which is the former Task Details page. The latest designs are in Storybook."; gap analysis of 2026-11-24, manager-ux-spec). The home page is the task-details page's shell, Views and ViewModels with one definition (=specs/WebUI-PRD.md= =WHOME-AREQ7=): the shared top bar with the workspace's issue and AREQ counters (=TDP-AREQ18=, =specs/Design-System/WebUI/top-bar.md= TOP-60..TOP-63, =specs/Workspace-Index.md= =WSIX-AREQ8=), the one-line status bar (=TDP-AREQ21=), the tree sidebar, the changes sidebar, and the Questions rows (=TDP-AREQ22=). The designs are the Storybook stories Pages/Home, Pages/TaskDetails, Pages/Workspace Index, Pages/Dashboard, Shell/Top bar and Components/WorkspaceSidebar (=webui/app=; newest =e5c79f846c=, =6a86a46b22=, =755586acd2=, 2026-11-24), with the briefs under =specs/Design-System/WebUI/=. The conversation router, "Send to … instead" and the start-on-dashboard setting moved to FM26 (operator, 2026-11-24).
 
 *** Spec Changes
-    - =specs/WebUI-PRD.md= (`§Home: the Conversation Page`)
-    - =specs/WebUI-Task-Details-Page.md= (`TDP-AREQ17`)
-    - =specs/External-Conversation-Routing.md= (`§The conversation-kind router`)
-    - =specs/Design-System/WebUI-Design-Brief.md= (`§Home`)
+    - =specs/WebUI-PRD.md= (`WHOME-AREQ1`..`WHOME-AREQ9`, `§Dashboard Layout`)
+    - =specs/WebUI-Task-Details-Page.md= (`TDP-AREQ17`..`TDP-AREQ22`)
+    - =specs/Design-System/WebUI/top-bar.md= (`TOP-60`..`TOP-63`), =specs/Workspace-Index.md= (`WSIX-AREQ8`)
+    - =specs/Design-System/WebUI/= (the home, left-sidebar, right-sidebar, status-bar, dashboard and task-details briefs; =spec-audit.md= lists the remaining spec-to-code mismatches)
 
 *** Deliverables
-    - [ ] The new-conversation page (at `/home` until the operator switches `/`); `/c/<id>` for a conversation; `/dashboard` a page of its own from the hamburger menu, old links kept, and a setting to start there.
-    - [ ] The tree sidebar: New Conversation and the conversations (active, settled), the Active Branches with every live session under its branch, expandable to sub-sessions, forks and observed sub-agents; rows of pie, title and count; History at the bottom.
-    - [ ] The sidebar toggles' hidden / normal / maximized states, and the card-grid reflow of the widened left sidebar.
-    - [ ] The input with no model or repository; the settings icon opening the Advanced Launch Task dialog with **Send to**.
-    - [ ] The router (`POST /api/v1/conversations/route`) with its trigger words, timeout and Manager fallback; "Send to … instead".
-    - [ ] Storybook page story and view model for the home page, per WebUI-Testing-Architecture.md.
+    - [X] The new-conversation page at `/home` (until the operator switches `/`) and `/c/<id>` for a conversation, built on the task-details shell, with its view model and the Pages/Home stories (=4c1408f645=, 2026-11-18).
+    - [X] One left sidebar for the home page and the task page, the tree: New Conversation and the filter box at the top, the conversations, the Active branches with every live session under its branch, ordered by inbox priority and re-sorted calmly, rows of pie, title and count, History at the bottom with short relative dates (=82d711c6f7=, =5230a33a94=, =b4f85f1832=, =b9d63cfa54=; Components/WorkspaceSidebar).
+    - [X] The sidebar toggles' hidden, normal and maximized states, and the card-grid reflow of the widened left sidebar (=288df02a71=, =c3b53a85af=, =90f1d61370=).
+    - [X] The input with no model or repository, and the Advanced Launch Task dialog with **Send to** (=4c1408f645=; Pages/Home AdvancedLaunchOpen).
+    - [X] The shared top bar with the workspace counters, linking to the workspace index page (=6a86a46b22=, =e5c79f846c=, =755586acd2=), and the one-line status bar, which `/dashboard` uses too (=3795f24073=).
+    - [ ] `/dashboard` a real page: today it re-exports `/` (=routes/(app)/dashboard.tsx=) and the hamburger menu's Dashboard entry links to `/` (=lib/nav-registry.ts=). It gets its own route, the shell's top bar (Dashboard Layout), and the menu entry; old links keep working.
+    - [ ] The app, the Electron app included, opens on the new home: `/` becomes the new-conversation page (=HOME_IS_ROOT=, =webui/app/src/config.ts=) and the Electron app's start route follows it (it loads the WebUI bundle and opens on `/`, which is still the dashboard). Owned here (operator, 2026-11-24).
+    - [ ] The Manager conversation renders with the task page's activity feed (=ActivityFeed=, =e6df71a265=), not its own =ConversationTurnCard=, so there is one implementation (operator, 2026-11-24: "You really need to reduce the proliferation of duplicated code and alternative implementations"), and its Questions rows appear at the top of the centre column (=TDP-AREQ22=).
+    - [ ] The composer's settings control is an icon, not the `≡` glyph (=WHOME-AREQ4=); Web chat and Coding task under Send to start what they name instead of answering "not wired yet".
+    - [ ] The spec-to-code mismatches of =specs/Design-System/WebUI/spec-audit.md= that concern the home page are settled one way or the other: the card-grid breakpoint (600 px built, 480 px in =WHOME-AREQ3=) and the sidebar's group headings (=WHOME-AREQ2=).
 
 *** Verification
     - test_name: home page opens on new conversation
       file: webui/e2e-tests/tests/home-conversation.spec.ts
-      description: The new-conversation page shows the tree, an empty conversation with the input focused and no model or repository chip, and the changes sidebar; a double click on the left toggle maximizes the sidebar into cards with the URL unchanged; the hamburger menu opens `/dashboard`.
+      description: The new-conversation page shows the tree, an empty conversation with the input focused and no model or repository chip, and the changes sidebar; a double click on the left toggle maximizes the sidebar into cards with the URL unchanged; the hamburger menu opens `/dashboard`, a page of its own. The spec exists (=4c1408f645=, last =90f1d61370=) and covers the tree, the focused input, the toggles and Send to; the card, URL and `/dashboard` assertions are still to be added.
       status: pending
       allowed_mocks: WebUI mock server, the established WebUI E2E harness
-    - test_name: conversation_router_trigger_words_and_fallback
-      file: crates/ah-rest-server/tests/conversation_router.rs
-      description: Trigger words force their mode without a model call; an unsure answer, a timeout and an error go to a Manager conversation; the router's answer never changes the workspace or account.
-      status: pending
-      allowed_mocks: LLM API Proxy scenario mock for the LLM only
-      negative_control: `@claude` in the middle of a message does not force web chat.
 
 ** FM19: TUI Home Parity
    :PROPERTIES:
@@ -1915,6 +1918,42 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Snapshot at 160 and 100 columns: tree, conversation, changes pane; overlays below 120 columns; `A` on a proposed AREQ approves it through the REST mock.
       status: pending
       allowed_mocks: REST mock server of the TUI test harness
+
+** FM20: The Seed's Scripted Tool-Call Turns in the Proxy's Feed Stage
+   :PROPERTIES:
+   :status: in_progress
+   :executor: mgr-seed-proxy@agent-upgrades (high-mem-server)
+   :depends_on: FM21
+   :external_prereqs: dotfiles milestones/2026-11-24-Bridge-Manager.milestones.org#BRM5a
+   :complexity: medium
+   :END:
+
+   The seeded start, the proxy's side (operator, 2026-11-24; =specs/Manager-Agent.md= =FM-AREQ36=, =specs/Active-Proxy.md= § Journal-feed turns). Today the feed stage (=crates/llm-api-proxy/src/manager_feed.rs=) answers every turn of a baseline with the fixed reply. A baseline launched with a **seed script** is instead answered with the script's assistant turns, which carry Claude Code tool calls the real agent executes, one turn per request, until the script's hand-off turn; from then on the baseline is an ordinary one (its turns get the fixed reply), and its forks, the operator's conversation and every event fork, are forwarded upstream. The script format is defined by FM21 (the seeded launch, =mgr-seed-launch=; =ah_domain_types::manager_seed=), agreed 2026-11-24. The bridge plan is dotfiles =docs/manager-bridge.md= § 2.2 (BRM5a).
+
+*** Spec Changes
+    - =specs/Active-Proxy.md= (§ Journal-feed turns: the seed script, the step rule, failure and hand-off, the ledger records)
+    - =specs/Manager-Agent.md= (=FM-AREQ36= § The seeded start: a pointer to the proxy's rules)
+
+*** Deliverables
+    - [ ] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch.
+    - [ ] Scripted turns on the Anthropic Messages wire, streamed and not: text, then =tool_use= blocks with ids derived from their position (=toolu_ahseed_<step>_<call>=), so one script gives byte-identical turns; =stop_reason: tool_use=, zero usage, a =msg_agentharbor_seed_= id.
+    - [ ] The step is read from the request, never from a counter: the first main-loop turn gets step 1, and a turn whose last user message answers step k's calls gets step k+1, so a retried request gets the same answer. A step whose tool the request does not offer fails the seed.
+    - [ ] A step fails when any of its calls' results is an error or missing: the stage records it, never plays further steps, and refuses the baseline's later turns, so a session that believes something false is never handed off.
+    - [ ] The hand-off: after the last step's results, the script's text-only hand-off turn (=end_turn=) closes the tool loop; later baseline turns get the fixed reply, and the cache record's fed blocks are set to the seeded history.
+    - [ ] The script's =watches= are refused in v1 (a fork's watch is the monitor bootstrap's); playing a list as each fork's first turn is a follow-up if BRM10's watch set needs more than one reader.
+    - [ ] Ledger records in =synthesized-turns.jsonl=: =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed= (conversation, step, call, tool, a bounded error text, never file contents or credentials); the launcher waits on them.
+
+*** Verification
+    - test_name: e2e_claude_code_seed_reads_current_bytes_and_hands_off
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs
+      description: The real Claude Code through =ah claude --manager-feed= with a seed script: a scripted Read of a file the test rewrote just before the launch puts the new bytes in the session (its transcript's tool_result holds them, and nothing of S reached the mock); a fork of S then sends its first turn upstream, and its Edit of that file applies to the file on disk.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      negative_control: The same seed whose Read names a missing file records manager_seed_failed, forwards nothing and refuses the next turn
+    - test_name: seed script stage unit tests
+      file: crates/llm-api-proxy/src/manager_seed_tests.rs
+      description: Step selection from the request (first turn, step k results, retries, side requests), failure on an error or missing result or an absent tool or an interruption, hand-off then the fixed reply, strict id parsing, wire bytes stable and the stream reassembling to the JSON turn.
+      status: pending
 
 ** FM21: The Seeded Launch: ah manager tui --workspace, Seed Assembly, Hand-off, Forks in the Launch Environment
    :PROPERTIES:
@@ -2209,3 +2248,30 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - crates/ah-rest-server/src/fleet_upstream.rs, crates/ah-server/src/fleet_tasks.rs - the fleet upstream and its connection-pool implementation
     - crates/ah-rest-server/src/daemon_channel.rs, crates/ah-server/src/direct_upstream.rs - the hub-to-origin relay
     - crates/ah-rest-server/src/session_delivery.rs - delivering a decision
+
+** FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM18
+   :complexity: medium
+   :END:
+
+   Split from FM18 on 2026-11-24 (operator decision): nothing of it is built or designed in Storybook yet. The conversation-kind router of =specs/External-Conversation-Routing.md= =CKR-AREQ1=..=CKR-AREQ3= and =specs/WebUI-PRD.md= =WHOME-AREQ5=, the "Send to … instead" action, and the setting that starts the app on `/dashboard` (=WHOME-AREQ1=).
+
+*** Spec Changes
+    - =specs/External-Conversation-Routing.md= (`§The conversation-kind router`)
+    - =specs/WebUI-PRD.md= (`WHOME-AREQ1`, `WHOME-AREQ5`)
+    - =specs/Configuration.md= (`§[router]`)
+
+*** Deliverables
+    - [ ] The router (`POST /api/v1/conversations/route`) with its trigger words, timeout and Manager fallback; until it exists the WebUI sends "auto" to a Manager conversation, which is the fallback.
+    - [ ] "Send to … instead" on a routed message, designed in Storybook first (brief HOME-19).
+    - [ ] A setting to start the app on `/dashboard`.
+
+*** Verification
+    - test_name: conversation_router_trigger_words_and_fallback
+      file: crates/ah-rest-server/tests/conversation_router.rs
+      description: Trigger words force their mode without a model call; an unsure answer, a timeout and an error go to a Manager conversation; the router's answer never changes the workspace or account.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      negative_control: `@claude` in the middle of a message does not force web chat.

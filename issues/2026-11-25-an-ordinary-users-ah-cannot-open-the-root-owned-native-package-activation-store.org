@@ -1,0 +1,159 @@
+#+TITLE: An ordinary user's ah cannot open the root-owned activation store of a native Linux package, so its daemon does not start
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =agents= @ =6d31d3b9cae= (measured against the library; the VM symptom was seen with the v0.6.17 payload, whose activation-store gate is the same code)
+  :area: =crates/ah-activation-store= (=MutationGuard::acquire=, =ActivationStore::open=); =packaging/nfpm/launchers/agent-harbor-launcher=; =packaging/nfpm/scripts/postinstall.sh=
+  :END:
+
+* Observed
+
+  In the Incus VM run of =tests/nfpm_apparmor_userns_incus_test.py= (just
+  test-nfpm-apparmor-userns-incus, BPP-M2p), the app started by an ordinary
+  user through =/usr/bin/agent-harbor-gui= started =ah=, which failed with
+  "Permission denied" on =/var/lib/agent-harbor/.activation-mutation.lock=.
+  That run is reported, not reproduced here.
+
+  Reproduced on =6d31d3b9cae= with a throwaway integration test of
+  =ah-activation-store= (not committed): a store is opened, a version staged
+  and activated, then every directory is made 0555 and every file 0444, as
+  =/var/lib/agent-harbor= is to a user other than root. Opening it again
+  returns:
+
+  #+begin_example
+  Io { op: "acquire activation mutation gate",
+       path: ".../store/.activation-mutation.lock",
+       source: Os { code: 13, kind: PermissionDenied, message: "Permission denied" } }
+  #+end_example
+
+  The lock file already existed (0444), so creating it is not the cause.
+
+  The chain in the code:
+
+  - the package's postinstall runs as root. It creates
+    =/var/lib/agent-harbor= and =versions/<v>= with =mkdir -p=, and its
+    =ah daemon activate-installed-version= runs =ActivationStore::open=,
+    which creates =live-references/=, =.staging/=, =terminal-releases/= and
+    =.activation-mutation.lock=. All are root-owned, with no write for
+    others (umask 022);
+  - the stable launcher (=/usr/bin/ah=, and =/usr/bin/agent-harbor-gui=,
+    the same file) exports =AH_ACTIVATION_STORE= and =AH_RUNTIME_ROOT= for
+    every user, and the app's children inherit them;
+  - =MutationGuard::acquire= opens the lock file with
+    =read(true).write(true).create(true)=, and =ActivationStore::open= takes
+    that guard before anything else. So does every read:
+    =current_runtime= (="read-current"=), =live_references=,
+    =blockers_for_root=. A user with no write access to the store cannot
+    open it at all, not even to read the current pointer;
+  - =ah daemon serve= calls =pin_daemon_runtime_root_if_configured= with
+    =?= (=crates/ah-cli/src/daemon/runtime.rs=), so the daemon exits;
+    managed launches (=resolve_managed_runtime_for_executable=, then the
+    session-obligation pins) fail the same way; =ah agent record= logs
+    "Failed to pin runner runtime root; continuing unpinned" and runs
+    unpinned.
+
+  The lock code is unchanged between =v0.6.17= and =6d31d3b9cae=
+  (=git diff v0.6.17 origin/agents -- crates/ah-activation-store/src=
+  touches only the idempotent-retry receipt). An ordinary user's =ah daemon=
+  from the CLI packages has failed the same way since the launcher began
+  exporting the store; BPP-M2p's =agent-harbor-gui=, which runs the app
+  through that launcher, made the app hit it too. Before BPP-M2p,
+  electron-builder's .deb ran =ah= with no store variables, as a
+  development build.
+
+* Expected
+
+  Not decided by a spec, so this section is a proposal.
+
+  =specs/Packaging.md= § Canonical Locations puts the native Linux store at
+  =/var/lib/agent-harbor/versions/<version>/=, written by the package's
+  root postinstall. =specs/Daemon-Hot-Upgrades.md= § Linux Native Packages
+  has per-user daemons executing from it ("For systemd-managed per-user
+  daemon installs …"). =specs/Agent-Session-Supervision.md= §3 makes the
+  payload an open obligation names a live resource reference, and
+  Packaging.md's cleanup may delete only versions without one. None of these
+  says how a process without write access to a system-wide store records
+  that reference. Only macOS splits the store into a per-user store and a
+  privileged one (Packaging.md, Canonical Locations, macOS row).
+
+  Proposed:
+
+  1. Reading the store (=open= of an existing store, =current_runtime=,
+     =live_references=, =blockers_for_root=) needs only read access. It
+     takes the gate as a shared kernel lock on a read-only handle, so
+     reads still exclude writers. =flock(2)= and =LockFileEx= accept a
+     read-only handle.
+  2. A live reference from a process that cannot write to the store goes
+     somewhere it can write, and cleanup still sees it before it deletes a
+     version. This is the decision (see Suggested direction).
+
+* Evidence
+
+  - The VM symptom: tests/nfpm_apparmor_userns_incus_test.py run against
+    v0.6.17 payloads (reported, not reproduced here).
+  - The library measurement: a test in =crates/ah-activation-store/tests/=
+    as described under Observed, run with
+    =just test-rust-package-focused ah-activation-store --test <name> --no-capture=.
+  - Code: =MutationGuard::acquire= (=crates/ah-activation-store/src/mutation.rs=);
+    =ActivationStore::open=, =ActivationStore::current_runtime=
+    (=crates/ah-activation-store/src/lib.rs=);
+    =pin_daemon_runtime_root_if_configured= (=crates/ah-cli/src/daemon/serve.rs=),
+    called from =crates/ah-cli/src/daemon/runtime.rs=;
+    =activate_installed_version= (=packaging/nfpm/scripts/postinstall.sh=);
+    =exec_payload= (=packaging/nfpm/launchers/agent-harbor-launcher=).
+
+* Suggested direction
+
+  Part 1 (read-only access) holds for every option below.
+
+  For live references written by an ordinary user:
+
+  - A. *A shared reference directory in the system store.* The package
+    creates =live-references/= with mode 1733 (world-writable, sticky, as
+    =/tmp=) and the lock file 0644. Writers take the gate exclusively on a
+    read-only handle. Cleanup reads every user's references in one place.
+    Cost: any local user can hold the gate and stall the package's
+    activation, and can write references that block cleanup. Removing other
+    users' references is still impossible.
+  - B. *Per-user references, and cleanup that looks for them.* A process
+    that cannot write to the store records its reference in its own state
+    directory (=$XDG_STATE_HOME/agent-harbor/live-references/=). Root's
+    cleanup consults those directories and the kernel's own record
+    (=collect_process_file_references_under_root=, =/proc/<pid>/maps=)
+    before it deletes a version. Cost: cleanup has to enumerate users' home
+    or state directories, and an obligation with no running process (§3)
+    is visible only through its file.
+  - C. *A per-user store over the system versions.* As on macOS, each user
+    has a user store whose current pointer names the system version as an
+    external immutable root. The package's cleanup then probes that root,
+    as Packaging.md's external-immutable cleanup does. Cost: the same
+    enumeration as B, and a second current pointer that can disagree with
+    the system one.
+
+  Whichever option is chosen, =ah daemon serve= should either record the
+  reference or refuse to start with an error that names this, as it does
+  now. Running unpinned without saying so would break the hot-upgrade
+  invariant.
+
+* Ownership
+
+  The gate and the pins belong to Agent Session Supervision
+  (=milestones/Agent-Session-Supervision.milestones.org=, manager
+  @supervision-mgr; the 2026-11-15 =fs_lifetime.rs= and
+  =obligation_lifetime.rs= entries of M1). The native store's layout and
+  who writes it belong to =milestones/Installed-Version-Activation.milestones.org=,
+  which has no manager. BPP-M2p
+  (=milestones/2026-11-02-Background-Process-Packaging.milestones.org=)
+  depends on the fix: its Incus VM entry lists "ah browser reaching the
+  automation host in that VM" as open, and that needs a running daemon.
+
+* Related
+
+  - =issues/2026-11-14-the-macos-app-bundle-launcher-exports-no-activation-store-so-its-sessions-pin-no-installed-payload.org=:
+    the macOS launcher exports no store. Once it does, the system-scoped
+    privileged store raises the same question on macOS.
+  - =specs/Packaging.md= § Installed Version Activation Model, § Activation
+    Procedure ("System-managed hosts"), § Cleanup, Final Uninstall, and
+    Forced Destructive Uninstall.

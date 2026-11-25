@@ -78,6 +78,8 @@ pub enum QuestionAgent {
     /// Z.ai ZCode — `AskUserQuestion` (Claude Code's schema), answered in its
     /// TUI picker.
     Zcode,
+    /// MiniMax Code — `ask_user` (a 1–4 step questionnaire).
+    MinimaxCode,
 }
 
 impl QuestionAgent {
@@ -95,6 +97,7 @@ impl QuestionAgent {
         QuestionAgent::Amp,
         QuestionAgent::AntiGravity,
         QuestionAgent::Zcode,
+        QuestionAgent::MinimaxCode,
     ];
 
     /// The human-facing agent label used in diagnostics and reports.
@@ -112,6 +115,7 @@ impl QuestionAgent {
             QuestionAgent::Amp => "Amp",
             QuestionAgent::AntiGravity => "AntiGravity",
             QuestionAgent::Zcode => "ZCode",
+            QuestionAgent::MinimaxCode => "MiniMax Code",
         }
     }
 
@@ -134,6 +138,9 @@ impl QuestionAgent {
             QuestionAgent::Amp => "amp",
             QuestionAgent::AntiGravity => "agy",
             QuestionAgent::Zcode => "zcode",
+            // Letters only (the key rule); `minimaxcode` is an
+            // `AgentSoftware::from_str_flexible` alias of `minimax-code`.
+            QuestionAgent::MinimaxCode => "minimaxcode",
         }
     }
 
@@ -161,6 +168,7 @@ impl QuestionAgent {
             "amp" | "amp-code" | "ampcode" => QuestionAgent::Amp,
             "agy" | "antigravity" | "agy-cli" => QuestionAgent::AntiGravity,
             "zcode" | "zcode-cli" => QuestionAgent::Zcode,
+            "minimax-code" | "minimaxcode" | "mcode" => QuestionAgent::MinimaxCode,
             _ => return None,
         })
     }
@@ -182,6 +190,7 @@ impl QuestionAgent {
             QuestionAgent::Amp => Some("amp"),
             QuestionAgent::AntiGravity => Some("agy"),
             QuestionAgent::Zcode => Some("zcode"),
+            QuestionAgent::MinimaxCode => Some("minimax-code"),
         }
     }
 }
@@ -776,6 +785,53 @@ pub const REGISTRY: &[AgentCapability] = &[
         header_char_limit: None,
         transport: None,
         // No genuine question tool → transport surfacing is irrelevant.
+        surfaced_over: &[],
+        request_permission_gate: true,
+    },
+    // --- MiniMax Code: ask_user, captured from 0.7.6
+    // (agent-requests/minimax-code/0.7.6/tools.json, an ACP session's
+    // request). A questionnaire of 1–4 `steps`, each a question with 2–4
+    // options (`label`, optional `description`, `recommended`) and
+    // `selectionMode` single|multiple; the TUI adds an `Other…` free-text
+    // option. With `async: false` the answer comes back as the tool result.
+    // Surfaced natively: the TUI renders it as the `Ask` card (golden screens
+    // `minimax_code_{single,multi}_choice`). A headless `mcode exec` turn does
+    // not declare the tool, and the ACP answer path (`elicitation/create`) is
+    // not exercised yet (campaign M20), so only the native transport is
+    // claimed. Header and description length limits are unmeasured.
+    AgentCapability {
+        agent: QuestionAgent::MinimaxCode,
+        versions: VersionScope::Exact(&["0.7.6"]),
+        question_tool: Some("ask_user"),
+        mechanism: Some(QuestionMechanism::QuestionTool {
+            tool_name: "ask_user",
+        }),
+        supported_kinds: &[
+            QuestionKind::SingleChoice,
+            QuestionKind::MultiChoice,
+            QuestionKind::FreeForm,
+        ],
+        plan_mode_only: false,
+        max_questions: 4,
+        option_descriptions: true,
+        header_char_limit: None,
+        transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Native],
+        request_permission_gate: false,
+    },
+    // MiniMax Code versions without a capture have no question capability
+    // recorded yet (each pinned version is captured in campaign M21).
+    AgentCapability {
+        agent: QuestionAgent::MinimaxCode,
+        versions: VersionScope::Any,
+        question_tool: None,
+        mechanism: None,
+        supported_kinds: &[],
+        plan_mode_only: false,
+        max_questions: 0,
+        option_descriptions: false,
+        header_char_limit: None,
+        transport: None,
         surfaced_over: &[],
         request_permission_gate: true,
     },
@@ -1474,6 +1530,14 @@ fn resolve_plan_mode(agent: QuestionAgent, version: Option<&str>, mode: String) 
         QuestionAgent::Codex => ModeResolution::Enter {
             mode_id: mode,
             mechanism: ModeEntryMechanism::LaunchFlag(CODEX_REQUEST_USER_INPUT_LAUNCH_FLAG),
+        },
+        // MiniMax Code 0.7.6: `/plan on` arms Plan Mode for the next message
+        // (the TUI answers `Plan Mode · next message enters Plan` and shows a
+        // `PLAN next` status chip; Shift+Tab toggles it back off), measured in
+        // the campaign's M12. ACP clients use `session/set_mode plan` instead.
+        QuestionAgent::MinimaxCode => ModeResolution::Enter {
+            mode_id: mode,
+            mechanism: ModeEntryMechanism::SlashCommand("/plan on"),
         },
         _ => {
             // Does the capability model gate a facet on Plan mode for this agent?

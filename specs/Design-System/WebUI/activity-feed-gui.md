@@ -1,4 +1,4 @@
-<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed -->
+<!-- cspell:words implemened shtouch ellipsized AREQ AREQs coalesced deuteranopia protanopia tritanopia achromatopsia monogram OKLCH oklch oklab signifiers Eveything baloons indicatd execued mimicing cicle leters agets backgroun frameless snipepts Shiki taskdetails activityfeed expandes timelne -->
 
 # The activity feed (GUI) — specification
 
@@ -302,7 +302,8 @@ style proposals; the name is gone with the alternatives, Appendix A.)
   tools"), the failures said in text in error colour (`1 failed`), the
   total duration when ≥ 1 s, a combined state glyph and one disclosure.
   Opened, its members appear in order, each in its own one-line form and
-  each expandable once (FST-B-11). The multi-author synthetic session
+  each expandable once (FST-B-11); a group of ONE call opens straight to
+  that call's content instead (FST-B-39a). The multi-author synthetic session
   carries at least one such run with ≥ 3 kinds, one failing member and a
   pipeline member.
   _Check:_ the `group` capture shows the row at rest and open; the row's
@@ -482,7 +483,10 @@ some sort"
   click (or Enter on focus) scrolls to that message and expands it.
   **Order:** outstanding feedback items (questions, approvals; TDP-AREQ22,
   FEED-53) stay first at the top of the column; the sticky message sits
-  directly under them, both fully visible, never overlapping. It reflows
+  directly under them, both fully visible, never overlapping. An open
+  question grows in place ([feedback.md](feedback.md) FB-26, FB-27): the
+  strip grows down over the feed and this sticky message, and takes its
+  collapsed height again when the question closes. The sticky message reflows
   nothing below it (an overlay over the scroll area with the scroll
   padding accounting for it), cross-fades ≤ 120 ms (instant under reduced
   motion), and works in both themes and for other operators' colours.
@@ -638,13 +642,36 @@ These amend FST-B-1, FST-B-18, FST-B-25, FST-B-36/37 and CARD-46:
   2026-11-23; the counts — "Read 1 file", "Read 3 files" — are now the
   ladder's last rung, and the "Read 1 file Chat.tsx" subject form is
   gone). The row has the same dot, chevron, dimming (FST-B-16) and
-  members' indent as any group; opened, its members (one for a single
-  call) appear in their one-line form, each expandable once (FST-B-11).
+  members' indent as any group; opened, a run of N ≥ 2 calls shows its
+  members in their one-line form, each expandable once (FST-B-11), and a
+  single call shows its own content (FST-B-39a).
   Detailed and Full are unchanged (one row per call).
   _Check:_ in Compact no top-level row of the agent or a sub-agent is a
   lone call or a production per-kind group
   (`components/activity-feed/__tests__/gui-styles.test.ts`); a lone read renders as
-  "Read utils.rs" (FST-B-48) and opens to its one member.
+  "Read utils.rs" (FST-B-48) and opens to its file text (FST-B-39a).
+
+- **FST-B-39a A group of one opens to its call's content.** Operator
+  (2026-11-25): "When an event like Read Cargo.toml is collapsed,
+  expanding it expandes into the same single sub-event. I guess this is
+  reusing an UI that's intended for the case of expanding into N events.
+  THe correct solution is to expand it directly to the single event
+  contents". A Compact group row of exactly one call ("Read Cargo.toml",
+  "$ cargo test", "Edit main.rs") opens in ONE step to that call's own
+  content — a read's file text, a command's output (and the rest of a
+  multi-line command), an edit's diff — under the group's line, inside
+  the group's open surface: no members guide, no nested one-line row of
+  the same call, no second disclosure. The group's line, its title ladder
+  (FST-B-48), dot, duration and disclosure are unchanged; the call's
+  "less" closes the group. A single call with nothing to show (no output,
+  no diff) has no disclosure. A group of N ≥ 2 calls opens to its N
+  one-line rows as before (FST-B-18). One implementation: the group row
+  draws the call's own row body without its line (`soleCallOf`,
+  `GroupRow`), not a separate view.
+  _Check:_ `components/task-details/__tests__/activity-feed.test.tsx`
+  (the one-command group opens to its whole output with no
+  `[data-feed-row]` inside; the three-read group opens to 3 rows) and
+  `components/activity-feed/__tests__/gui-styles.test.ts` (`soleCallOf`).
 
 - **FST-B-40 A human message is its bubble and its avatar.** No name
   (nor "You") leads a human bubble, an answer folded into a question, or
@@ -967,6 +994,41 @@ Styles` stories, the timeline's card view (`ActivityTimeline`,
   draws, the timeline search overlay, `AgentActivity`) are deleted.
   `withProvenPipeBytes` (FST-B-53) is a stories-only stand-in.
 
+### 3.14 The pending fork (2026-11-25)
+
+The operator (2026-11-25): "When I click a fork here button, the position
+where the fork starts should continue to show an indicator "The fork will
+start from here". In the instructions composer, the current "Fork Point"
+label at the top of the composer should read Fork Instructions. Both
+indicators should have a button that can be used to dismiss the potential
+fork. Once the fork is dismissed, the timelne gets back to normal (events
+past the fork point are no longer dimmed) and the instruction composer
+returns to its normal state". On the wording: "The in-timeline label for the
+fork can also be something shorter like "Fork starting point" or "Fork starts
+here". Up to you and the agent who will be working on the visual design to
+make it pretty".
+
+- **FST-B-57 The pending fork's marker.** The page holds at most one pending
+  fork (TDP-AREQ7); the feed draws it from the host's `forkCardId` (the card
+  the fork follows) and owns no fork state of its own. Where the fork starts
+  (the branch insertion point after that card), the point's hover-only
+  "Fork here" gives way to a full-width divider row, `.af-fork-marker`:
+  the label **Fork starts here** (12 px, weight 500, primary text) with the
+  fork icon tinted in `--status-waiting-text` (the one tint, shared with the
+  composer's "Fork Instructions" chip), a 24 px × button named "Cancel the
+  fork" (secondary text, the feed's hover fill and focus outline), and the
+  feed's neutral divider rules (`--af-edge`) either side, as the other
+  dividers (FST-B-5) draw them. No coloured frame and no left-edge accent
+  bar (Design-System.md "Borders" rule 7). The rows after it are dimmed
+  (`.af[data-dimmed]`, 45 %). Choosing another point moves the marker;
+  the × (or the composer's ×, or Esc in the composer) cancels the fork, and
+  the feed returns to normal: the point offers Fork here again and nothing
+  is dimmed.
+  _Check:_ `ActivityFeed.test.tsx` (marker, move, dismiss),
+  `BranchInsertionPoint.test.tsx`, `task-details-fork.test.tsx`; stories
+  `pages-taskdetails--card-fork-mode` (pending) and
+  `pages-taskdetails--card-fork-dismissed`.
+
 ## 4. Anti-patterns (in addition to FEED §8)
 
 - A style that wins vertical economy by hiding facts (AFP-AREQ1) or by
@@ -1079,8 +1141,8 @@ _Check:_ line says.
   focus (`:focus-within`; every entry is reachable with Tab or the feed's
   arrow keys, FEED-48). The time sits in a fixed slot that exists at rest
   (it changes opacity only), so revealing it moves nothing: 0 px layout
-  shift. The reveal fades in ≤ 120 ms, instantly under
-  `prefers-reduced-motion`.
+  shift. The reveal fades in ≤ 120 ms, instantly with
+  motion off (Design-System.md § Motion).
   _Check:_ the bounding boxes of the entry's text are identical before
   and during hover; Tab onto an earlier entry shows its time; the `hover`
   capture shows an earlier entry's time.

@@ -3243,6 +3243,7 @@ fn question_agent_for(
         AgentSoftware::AntiGravity => QuestionAgent::AntiGravity,
         // ZCode's genuine AskUserQuestion (Claude Code's schema).
         AgentSoftware::Zcode => QuestionAgent::Zcode,
+        AgentSoftware::MinimaxCode => QuestionAgent::MinimaxCode,
         _ => return None,
     })
 }

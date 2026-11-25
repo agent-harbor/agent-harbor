@@ -4953,6 +4953,15 @@ test-install-script-windows-served *ARGS:
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
 
+# Windows binaries are signed inside electron-builder (MSI4 (a)): the hook and
+# its wiring in electron-builder.yml and release.yml, its argument handling,
+# and the check that the update metadata hashes the signed installers. No
+# Windows host: signing itself is proved by the release job's checks.
+test-windows-signing:
+    @python3 "{{root-dir}}/tests/windows_signing_contract_test.py"
+    @python3 "{{root-dir}}/tests/check_windows_update_metadata_test.py"
+    @node --test "{{root-dir}}/tests/custom_sign_hook_test.cjs"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
@@ -4969,6 +4978,11 @@ test-install-script-one-dispatcher:
 # CI and the recipes run the served installer; scripts/install.sh is retired.
 test-install-script-ci-contract:
     @"{{root-dir}}/tests/install-script-ci-contract-test"
+
+# The distribution test runs nightly and on release dry runs, not on every PR
+# (operator decision H2 (a), 2026-11-25).
+test-install-script-distro-schedule-contract:
+    @python3 "{{root-dir}}/tests/install_script_distro_schedule_contract.py"
 
 # The native route: derivative distributions, prerequisites, repository lines,
 # refusals, --dry-run and per-variant verification, on faked hosts.
@@ -5102,6 +5116,18 @@ test-nfpm-package-relations:
 # profile, the launcher across an upgrade from electron-builder's package).
 test-nfpm-desktop-integration:
     @python3 "{{root-dir}}/tests/nfpm_desktop_integration_test.py"
+
+# scripts/stage-nfpm-electron-tree.sh, which makes the app's copies of the CLI
+# links to the nFPM payload's bin/ (BPP-M2p size follow-up). No packaging tools.
+test-stage-nfpm-electron-tree:
+    @python3 "{{root-dir}}/tests/stage_nfpm_electron_tree_test.py"
+
+# The nFPM agent-harbor app starts under its AppArmor profile in an Ubuntu
+# 24.04 Incus VM with kernel.apparmor_restrict_unprivileged_userns=1, and does
+# not without it (BPP-M2p). Needs Incus with KVM and the three .deb files of a
+# build that carries the real Electron app in `dir`; creates and deletes its VM.
+test-nfpm-apparmor-userns-incus dir:
+    @AH_NFPM_APPARMOR_INCUS_TEST=1 AH_NFPM_APPARMOR_INCUS_PACKAGES="{{dir}}" python3 "{{root-dir}}/tests/nfpm_apparmor_userns_incus_test.py"
 
 # Install agent-harbor without recommended packages in debian:12 and
 # fedora:41 and check that ah works without the desktop stack and names what
@@ -5379,6 +5405,11 @@ test-private-submodule-checkout-contract:
 test-workflow-reprobuild-paths-contract:
     @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
 
+# Validate that every workflow runs metacraft-github-actions at a full commit
+# SHA, and that setup-dev-env's pin names the ref it was taken from.
+test-workflow-action-pins-contract:
+    @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
+
 # Validate that the manual release publisher keeps least-privilege tokens,
 # env-only inputs and a fail-closed expected artifact set.
 test-publish-release-workflow-contract:
@@ -5497,6 +5528,13 @@ test-electron-linux-release-channels:
 [positional-arguments]
 test-electron-build-outputs *args:
     @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
+
+# The release jobs' read-back of the packaged app's version and revision stamp
+# (scripts/check-electron-app-stamp.py; specs/Packaging.md § "Version and
+# revision stamp"). The asar cases need the JS dependencies; AH_REQUIRE_ASAR=1
+# makes their absence a failure.
+test-electron-app-stamp-check:
+    @python3 "{{root-dir}}/tests/electron_app_stamp_check_test.py"
 
 # Release outputs stay GC-rooted until copied. Uses the real Nix store with a
 # handful of tiny fixture paths.
@@ -6188,8 +6226,8 @@ notarize-local *args:
     fi
     ./scripts/notarize-local.sh {{ args }}
 
-# Run the local Windows signing pipeline: build → sign → verify
-# Requires WIN_CSC_LINK (local dev) or AZURE_KEY_VAULT_URI (production).
+# Run the local Windows signing pipeline: build (signing inside electron-builder) → verify
+# Requires WIN_CSC_LINK (local dev) or AZURE_CODE_SIGNING_ENDPOINT (production).
 # Run `just user-setup` first to generate a self-signed certificate.
 sign-windows-local *args:
     #!/usr/bin/env bash
@@ -8810,7 +8848,7 @@ build-electron-linux-x64: electron-build-webui stage-ah-lib-runtime build-appima
     # build:dev is the complete build every release target runs: the shared
     # libraries first (the main process bundles @agent-harbor/webui-shared), then
     # the main process, both preloads and the onboarding and Health renderers.
-    cd electron-app && yarn generate-build-info && yarn build:dev
+    cd electron-app && yarn build:dev
     # Explicit formats keep CLI architecture selection authoritative; a bare
     # --linux lets the YAML target list re-add every configured architecture.
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage --x64
@@ -8828,7 +8866,7 @@ stage-electron-linux-portable-cli-x64 *args:
 #
 # Record the release CLI derivations the app will carry. Run on a clean tree,
 # before `build-electron-linux-x64`: the release outputs refuse a dirty tree at
-# evaluation, and the Electron build rewrites a tracked file.
+# evaluation, so they are recorded before the build writes anything.
 record-electron-linux-x64-derivations output:
     python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" derivations --output "{{output}}"
 
@@ -8863,7 +8901,7 @@ build-electron-linux-arm64: electron-build-webui stage-ah-lib-runtime build-cli-
     # build:dev is the complete build every release target runs: the shared
     # libraries first (the main process bundles @agent-harbor/webui-shared), then
     # the main process, both preloads and the onboarding and Health renderers.
-    cd electron-app && yarn generate-build-info && yarn build:dev
+    cd electron-app && yarn build:dev
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage --arm64
     just verify-electron-linux-appimage-runtime arm64
     @echo "Linux arm64 packages built in electron-app/release/"
@@ -9124,7 +9162,8 @@ build-cli-windows-arm64:
 # Electron Windows Desktop Application
 # ============================================================================
 # Build Electron-based desktop application for Windows.
-# Produces NSIS (.exe) and MSI installers.
+# Produces the MSI installer, the only Windows installer (MSI1 (b), Zahary
+# Karadjov, 2026-11-25; specs/Packaging.md § Windows Packaging).
 #
 # The Electron app bundles:
 #   - ah.exe (for spawning `ah webui` subprocess; voice features compiled in)
@@ -9144,37 +9183,23 @@ provision-voice-models-windows:
     @echo "Provisioning bundled voice models for the Windows package..."
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile windows-package
 
-# electron-builder 26 takes the NSIS toolset and signtool from variables that
+# electron-builder 26 takes signtool from a variable that
 # scripts/electron-builder-windows-toolsets.sh sets from the realized
-# electron-builder-* packages of repro.nim (see the script for the mapping).
+# electron-builder-win-code-sign package of repro.nim (see the script).
 
-# Build Electron app for Windows x64 (NSIS + MSI)
+# Build Electron app for Windows x64 (the MSI)
 build-electron-windows-x64: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron app for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --x64
     @echo "Windows packages built in electron-app/release/"
 
-# Build Electron app for Windows arm64 (NSIS + MSI)
+# Build Electron app for Windows arm64 (the MSI)
 build-electron-windows-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron app for Windows arm64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --arm64
     @echo "Windows arm64 packages built in electron-app/release/"
-
-# Build Electron NSIS installer only for Windows x64
-build-electron-windows-nsis: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
-    @echo "Building Electron NSIS installer for Windows x64..."
-    cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --x64
-    @echo "NSIS installer built in electron-app/release/"
-
-# Build Electron NSIS installer only for Windows arm64
-build-electron-windows-nsis-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
-    @echo "Building Electron NSIS installer for Windows arm64..."
-    cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --arm64
-    @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows x64
 build-electron-windows-msi: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
@@ -9733,6 +9758,19 @@ bench-ah-ci *args:
 ci-benchmark-build:
     cargo build --release -p ah-cli
     cargo build --release -p llm-api-proxy
+
+# The hub hot-path harness in CI (HHP-M1, HPA-AREQ3): release binaries, the
+# gate's tests, and the gated scaled-down run (bench/hub-hot-paths/ci.sh).
+hub-hot-paths-build:
+    # Two builds: `--bin ah` would filter ah-hub-loadgen's binary out too.
+    cargo build --release -p ah-cli --bin ah
+    cargo build --release -p ah-hub-loadgen
+
+test-hub-hot-paths-gate:
+    cd "{{root-dir}}" && python3 -I bench/hub-hot-paths/test_ci_gate.py
+
+hub-hot-paths-ci *args:
+    "{{root-dir}}/bench/hub-hot-paths/ci.sh" {{args}}
 
 # Preserve the release-mode throughput contract while entering through the shared
 # test resource guard used by every canonical test target.

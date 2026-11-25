@@ -100,6 +100,8 @@ fn test_tui_question_recognizer_detects_and_drives() {
     gemini_multi_choice();
     qwen_single_choice();
     grok_single_choice();
+    minimax_code_single_choice();
+    minimax_code_multi_choice();
     no_native_tui_surface_agents_have_no_recognizer();
     copilot_numbered_tool_approval();
     opencode_permission_dialog_approval();
@@ -724,6 +726,73 @@ fn zcode_multi_choice() {
     );
 }
 
+/// MiniMax Code 0.7.6 `ask_user` single-select (real 80x24 PTY capture): the
+/// card is recognized below the welcome card's `› …` tips and the echoed
+/// prompt, the focus is on the first option, and `Other…` is the free-text
+/// row. Answering `SQLite` moves down once and sends.
+fn minimax_code_single_choice() {
+    let parser = golden_parser("minimax_code_single_choice");
+    let recognized = recognize(QuestionAgent::MinimaxCode, parser.screen())
+        .expect("minimax code question detected");
+    assert_eq!(recognized.prompt, "Which database should the service use?");
+    assert!(!recognized.gate);
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(!multi_select);
+            let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+            assert_eq!(labels, ["PostgreSQL", "SQLite", "MongoDB", "Other…"]);
+            assert_eq!(recognized.focused_index(), Some(0));
+            assert_eq!(recognized.selected_indices(), vec![0]);
+        }
+        other => panic!("expected choice, got {other:?}"),
+    }
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which database should the service use?"
+          kind: single_choice
+          options:
+            - label: "PostgreSQL"
+            - label: "SQLite"
+            - label: "MongoDB"
+          expectedAnswer:
+            optionLabels: ["SQLite"]"#,
+    );
+    let keystrokes = drive(&recognized, &question.questions[0]);
+    assert_eq!(keystrokes, vec![Keystroke::Down, Keystroke::Enter]);
+}
+
+/// MiniMax Code 0.7.6 `ask_user` multi-select (real 80x24 PTY capture):
+/// `→ ○ N  Label` rows, `o  Other…`, and the `Space toggle` hint.
+fn minimax_code_multi_choice() {
+    let parser = golden_parser("minimax_code_multi_choice");
+    let recognized = recognize(QuestionAgent::MinimaxCode, parser.screen())
+        .expect("minimax code multi question detected");
+    assert_eq!(
+        recognized.prompt,
+        "Which features should the first release include?"
+    );
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(*multi_select);
+            let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+            assert_eq!(labels, ["Login", "Search", "Export", "Other…"]);
+            assert_eq!(recognized.focused_index(), Some(0));
+            assert!(
+                recognized.selected_indices().is_empty(),
+                "nothing checked yet"
+            );
+        }
+        other => panic!("expected choice, got {other:?}"),
+    }
+}
+
 /// Claude single-select: cursor already on `JWT (Recommended)` → just Enter.
 fn claude_single_choice() {
     let parser = golden_parser("claude_single_choice");
@@ -1191,6 +1260,8 @@ fn test_native_tui_recognizer_per_supported_agent() {
     // an "Allow once / Allow always / Reject" button row (not a y/N line), captured
     // first-hand from opencode 1.14.31. It is ApprovalPromptOnly but keys on this
     // dialog rather than the generic y/N heuristic, so it gets its own confirm frame.
+    // MiniMax Code's `ask_user` card (shape of the 0.7.6 capture).
+    let minimax_code_frame = "  ╭─ Ask ─────────────── 1 of 1 ─╮\n  │ Which auth method?           │\n  │                              │\n  │ › 1  JWT (Recommended)       │\n  │   2  Session cookies         │\n  ├──────────────────────────────┤\n  │ ↑↓ move · 1-2 select · Enter │\n  ╰──────────────────────────────╯\n";
     let opencode_permission_frame = "△ Permission required\n\n# Shell command\n\necho hi >> notes.md\n\nAllow once   Allow always   Reject\n";
 
     // Every supported agent gets EXACTLY ONE explicit verdict + the choice frame
@@ -1272,6 +1343,12 @@ fn test_native_tui_recognizer_per_supported_agent() {
             QuestionAgent::Goose,
             NoNativeTuiSurface,
             codex_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::MinimaxCode,
+            StructuredChoice,
+            minimax_code_frame,
             confirm_frame,
         ),
     ];

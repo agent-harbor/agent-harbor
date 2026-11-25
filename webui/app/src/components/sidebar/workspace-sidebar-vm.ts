@@ -408,8 +408,6 @@ export function createWorkspaceSidebarVM(
     loaded,
     /** A tree read failed: the last good tree stays. */
     error,
-    /** The tree's reads a fixture serves. */
-    mocked: () => services.mocked?.() ?? [],
     /** Re-reads the tree now. */
     refresh,
 

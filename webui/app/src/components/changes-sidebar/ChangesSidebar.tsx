@@ -486,6 +486,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                   doc={opened().doc}
                   sessionId={opened().branch.sessionId ?? opened().branch.sessionAlias ?? undefined}
                   read={props.api.readFile?.bind(props.api)}
+                  {...(props.api.actions ? { actions: props.api.actions } : {})}
                   branchLabel={[opened().branch.branch, opened().branch.sessionAlias]
                     .filter(Boolean)
                     .join(' · ')}

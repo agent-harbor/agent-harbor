@@ -316,9 +316,10 @@ impl AgentType {
             AgentType::OpenCode => Some((QuestionAgent::OpenCode, "1.14.35")),
             AgentType::Goose => Some((QuestionAgent::Goose, "unknown")),
             AgentType::Grok => Some((QuestionAgent::Grok, "unknown")),
-            // MiniMax Code joins the question-capability registry with its
-            // campaign's M12 (`QuestionAgent::MinimaxCode`, `ask_user`).
-            AgentType::MinimaxCode => None,
+            // MiniMax Code 0.7.6 declares `ask_user`, surfaced natively only:
+            // the ACP answer path is unmeasured (campaign M20), so an ACP cell
+            // classifies as transport-unsupported rather than being scripted.
+            AgentType::MinimaxCode => Some((QuestionAgent::MinimaxCode, "0.7.6")),
             // Gemini's `ask_user` capability is version-independent (VersionScope::Any);
             // the concrete native version is threaded to the proxy separately.
             AgentType::Gemini => Some((QuestionAgent::Gemini, "0.40.1")),
@@ -725,8 +726,10 @@ impl AgentType {
             AgentType::ClaudeCode => true,
             AgentType::Goose => true,
             AgentType::Grok => true,
-            // The native TUI path arrives with the output matcher (M9) and the
-            // session watcher (M8).
+            // The harness can launch `mcode`'s TUI (`build_agent_command`), but
+            // 0.7.6 aborts under the recorder before its first request
+            // (issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org),
+            // so no native-TUI matrix drives it yet.
             AgentType::MinimaxCode => false,
             AgentType::Gemini => true,
             AgentType::Qwen => true,

@@ -49,6 +49,17 @@ When the E2E matrix records real agent output, these can be replaced with
 byte-for-byte captures; the recognizers are written against the layout, not
 against these exact strings, so a faithful recapture should still detect.
 
+## MiniMax Code question screens (MiniMax Code campaign M12)
+
+`minimax_code_single_choice.screen` and `minimax_code_multi_choice.screen` are
+**real PTY captures** of MiniMax Code 0.7.6 at 80x24: the real `mcode` TUI,
+in a synthetic data dir, asking through its `ask_user` tool (a single- and a
+multiple-choice step a local Anthropic responder scripted), rendered with
+`pyte`. The workspace path in the status bar is redacted to `…/home/user/work`;
+the welcome card's "What's new" lines are whatever that build showed. Read by
+`recognize_minimax_code` (`minimax_code_single_choice` /
+`minimax_code_multi_choice` in `../agent_question_tui.rs`).
+
 ## Claude Code safety-prompt screens (Agent-Safety-Prompts M-S1)
 
 `claude_safety_*.screen` are **real PTY captures**, not reconstructions. They

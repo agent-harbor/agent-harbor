@@ -355,6 +355,45 @@ fn build_tool_input(
                 .collect();
             json!({ "questions": qs })
         }
+        // MiniMax Code `ask_user` (0.7.6 schema): one questionnaire whose
+        // `steps` each carry `question`, optional `header`, `selectionMode`
+        // and 2–4 `options` of `{label[, description]}`. `async: false` makes
+        // the call wait and return the answer as its tool result.
+        QuestionAgent::MinimaxCode => {
+            let steps: Vec<JsonValue> = questions
+                .iter()
+                .map(|q| {
+                    let options: Vec<JsonValue> = q
+                        .options
+                        .iter()
+                        .map(|o| {
+                            let mut m = Map::new();
+                            m.insert("label".into(), json!(o.label));
+                            if let Some(d) = &o.description {
+                                m.insert("description".into(), json!(d));
+                            }
+                            JsonValue::Object(m)
+                        })
+                        .collect();
+                    let mut step = Map::new();
+                    if let Some(h) = &q.header {
+                        step.insert("header".into(), json!(h));
+                    }
+                    step.insert("question".into(), json!(q.prompt));
+                    step.insert(
+                        "selectionMode".into(),
+                        json!(if q.kind == QuestionKind::MultiChoice {
+                            "multiple"
+                        } else {
+                            "single"
+                        }),
+                    );
+                    step.insert("options".into(), JsonValue::Array(options));
+                    JsonValue::Object(step)
+                })
+                .collect();
+            json!({ "mode": "questionnaire", "async": false, "steps": steps })
+        }
         // Goose (elicitation) + the no-genuine-tool agents (Copilot/Cursor/Amp)
         // have no QuestionTool mechanism to shape here (gated earlier by classify).
         _ => JsonValue::Null,

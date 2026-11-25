@@ -270,6 +270,7 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
             })
         }
         QuestionAgent::Grok => recognize_grok(&lines),
+        QuestionAgent::MinimaxCode => recognize_minimax_code(&lines),
         QuestionAgent::AntiGravity => recognize_approval_prompt(agent, &lines),
         // ZCode's AskUserQuestion renders a boxed `Question i/n: <header>`
         // picker with `(*)`/`( )` radio or `[x]`/`[ ]` checkbox rows.
@@ -1036,6 +1037,118 @@ fn recognize_zcode(lines: &[String]) -> Option<RecognizedQuestion> {
         gate: false,
         review_step: current == total,
     })
+}
+
+/// MiniMax Code's `ask_user` card (0.7.6, captured first-hand under a PTY at
+/// 80x24 and 120x40; golden screens `minimax_code_{single,multi}_choice`):
+///
+/// ```text
+/// ╭─ Ask ──────────────────────── 1 of 1 ─╮
+/// │ Database                              │   header
+/// │ Which database should the service use?│   question
+/// │                                       │
+/// │ › 1  PostgreSQL                       │   focused (single choice)
+/// │   2  SQLite                           │
+/// │   4  Other…                           │   free-text option
+/// ├───────────────────────────────────────┤
+/// │ ↑↓ move · 1-4 select · Enter send · … │   `Space toggle` when multi
+/// ╰───────────────────────────────────────╯
+/// ```
+///
+/// A multi-choice step renders `→ ○ 1  Login` (focus arrow, checkbox) and its
+/// free-text row as `o  Other…`. Only the card is read: the welcome card's
+/// `› …` tips and the echoed prompt above it are not options. The prompt is the
+/// last text line above the first option (the header precedes it).
+fn recognize_minimax_code(lines: &[String]) -> Option<RecognizedQuestion> {
+    let top = lines.iter().rposition(|l| l.trim_start().starts_with("╭─ Ask"))?;
+    let mut options = Vec::new();
+    let mut text_above = Vec::new();
+    let mut multi_select = false;
+    let mut saw_hint = false;
+    for (row, line) in lines.iter().enumerate().skip(top + 1) {
+        // The card is indented two columns, which the shared `strip_border`
+        // (a border in the first column) leaves on; drop the side borders here.
+        let trimmed = line.trim();
+        let content = trimmed
+            .strip_prefix('│')
+            .map(|inner| inner.strip_suffix('│').unwrap_or(inner))
+            .unwrap_or(trimmed)
+            .trim();
+        if content.starts_with('╰') {
+            break;
+        }
+        if content.starts_with('├') {
+            continue;
+        }
+        if content.starts_with("↑↓") {
+            saw_hint = true;
+            multi_select = content.contains("Space toggle");
+            continue;
+        }
+        if let Some((focused, checked, label)) = parse_minimax_code_option(content) {
+            options.push(RecognizedOption {
+                row,
+                label,
+                focused,
+                selected: checked,
+            });
+        } else if options.is_empty() && !content.is_empty() {
+            text_above.push(content.to_string());
+        }
+    }
+    if options.len() < 2 || !saw_hint {
+        return None;
+    }
+    if !multi_select {
+        // A radio list: the focused row is the selection.
+        for option in &mut options {
+            option.selected = option.focused;
+        }
+    }
+    Some(RecognizedQuestion {
+        agent: QuestionAgent::MinimaxCode,
+        prompt: text_above.last().cloned().unwrap_or_default(),
+        kind: RecognizedKind::Choice {
+            options,
+            multi_select,
+        },
+        gate: false,
+        // Enter on MiniMax Code's card submits it: there is no review panel.
+        review_step: false,
+    })
+}
+
+/// Parse one option row of MiniMax Code's `Ask` card into (focused, checked,
+/// label): `› 1  PostgreSQL`, `  2  SQLite`, `→ ○ 1  Login`, `● 2  Search`,
+/// `o  Other…`. The key is a number (or `o` for the multi-choice free-text
+/// row) followed by at least two spaces.
+fn parse_minimax_code_option(content: &str) -> Option<(bool, bool, String)> {
+    let mut rest = content;
+    let mut focused = false;
+    for cursor in ['›', '→'] {
+        if let Some(r) = rest.strip_prefix(cursor) {
+            focused = true;
+            rest = r.trim_start();
+        }
+    }
+    let mut checked = false;
+    if let Some(r) = rest.strip_prefix('○') {
+        rest = r.trim_start();
+    } else if let Some(r) = rest.strip_prefix('●').or_else(|| rest.strip_prefix('◉')) {
+        checked = true;
+        rest = r.trim_start();
+    }
+    let key_end = rest.find("  ")?;
+    let key = &rest[..key_end];
+    let is_key = (!key.is_empty() && key.chars().all(|c| c.is_ascii_digit())) || key == "o";
+    if !is_key {
+        return None;
+    }
+    let label = rest[key_end..].trim();
+    if label.is_empty() {
+        return None;
+    }
+    Some((focused, checked, label.to_string()))
 }
 
 /// Parse a grok picker option row `<key> (<radio>) <label>`, e.g.

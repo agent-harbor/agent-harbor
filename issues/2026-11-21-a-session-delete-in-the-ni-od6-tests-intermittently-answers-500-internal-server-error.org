@@ -37,6 +37,12 @@
   =origin/agents= without that campaign's changes, and the spend tables have
   no foreign key to =sessions=.
 
+  Also seen on 2026-11-23 on a loaded macOS host, in =ah-server='s lib test
+  =direct_upstream::tests::test_ni_m7_6_the_origins_deletion_is_the_local_delete_without_a_parent_notice=,
+  which drives the same =delete_session=: "failed to cancel session: Database
+  error: ... (code: 5) database is locked". It failed alone on a clean
+  =origin/agents= worktree (ee6edcef36) as well as with the AQ7 change.
+
 * Expected
 
   =specs/Session-Activity-States.md= § "Abandoning a session is deleting it"

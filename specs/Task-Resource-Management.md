@@ -105,6 +105,9 @@ Ownership is a tree: `branch → {session, …} → {resource, …}`. Deleting a
 means reaping the transitive closure of its resources, **children before
 parents** (e.g. a clone dataset before the snapshot it depends on; a mount
 before its backing device).
+A branch made inside another records it as its parent
+([snapshot.md § ah branch create, Parent](CLI/snapshot.md#ah-branch)), but it
+is a separate obligation: deleting the parent does not reclaim it.
 
 ### Processes a session leaves behind
 
@@ -535,6 +538,19 @@ Providers today: **Cloud VM adapters** (per
   the live mirror of the remaining candidates. Urgency scales with the candidate
   class (an abandoned branch is low; a wedged control plane the reaper cannot
   auto-recover is high).
+  Every live branch is a cleanup obligation whether the ledger or only the
+  branch catalog records it, so a catalog-only branch (a git worktree, a Btrfs
+  subvolume) becomes an abandoned-branch candidate on the same threshold. A
+  candidate branch names the session that created it and its genesis parent,
+  marked `(deleted)` when the parent is gone
+  ([snapshot.md § delete](CLI/snapshot.md#ah-branch)). A branch whose parent is
+  deleted is idle from the later of its own last activity and its creating
+  session's end. Nothing about parentage makes a branch reclaimable: it is
+  closed, like any branch, by the user or a managing agent acting on the
+  candidate. ZFS candidates stay with the reconciler and `ah gc zfs-snapshots`,
+  which own the clone/origin closure. (Approved by Zahary Karadjov,
+  2026-11-25, BO1. Implementation status: not yet implemented; tracked by
+  `issues/2026-11-25-cleanup-candidates-miss-catalog-only-and-orphaned-branches.org`.)
 - **Explicit GC surfaces.** Operators/users can also reclaim leaked or abandoned
   resources directly through provider GC commands that inventory AH-owned
   resources, **preview by default**, destroy children before parents, and apply a

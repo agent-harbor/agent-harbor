@@ -1409,6 +1409,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-claude-cloud"
+version = "0.6.17"
+dependencies = [
+ "axum 0.7.9",
+ "chrono",
+ "dirs 5.0.1",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ah-cli"
 version = "0.6.17"
 dependencies = [
@@ -1439,6 +1456,7 @@ dependencies = [
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-browser-detect",
+ "ah-claude-cloud",
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
  "ah-cmdtrace-allowlist",
@@ -1477,6 +1495,7 @@ dependencies = [
  "ah-history-adapters",
  "ah-hub-metrics",
  "ah-identity-provider",
+ "ah-intents",
  "ah-ipc",
  "ah-key-custody",
  "ah-lib-loader",
@@ -1926,6 +1945,13 @@ dependencies = [
 [[package]]
 name = "ah-command-trace-shim-static"
 version = "0.6.17"
+
+[[package]]
+name = "ah-composer-complete"
+version = "0.6.17"
+dependencies = [
+ "nucleo-matcher",
+]
 
 [[package]]
 name = "ah-config-types"
@@ -2884,6 +2910,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-hub-loadgen"
+version = "0.6.17"
+dependencies = [
+ "ah-recorder",
+ "ah-rest-api-contract",
+ "anyhow",
+ "chrono",
+ "clap",
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ah-hub-metrics"
 version = "0.6.17"
 dependencies = [
@@ -2950,6 +2992,15 @@ dependencies = [
  "ah-llm-cost",
  "chrono",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ah-intents"
+version = "0.6.17"
+dependencies = [
+ "ah-config-types",
+ "ah-link-surface",
  "serde_json",
 ]
 
@@ -4213,6 +4264,7 @@ dependencies = [
  "ah-cache-algebra",
  "ah-cli",
  "ah-command-trace-proto",
+ "ah-composer-complete",
  "ah-config-types",
  "ah-connectivity",
  "ah-context-channel",
@@ -4779,11 +4831,16 @@ dependencies = [
  "ah-domain-types",
  "ah-fs-snapshots",
  "ah-local-db",
+ "ah-proc-contain",
  "ah-recorder",
  "anyhow",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "which 7.0.3",
 ]
 
@@ -5004,6 +5061,7 @@ dependencies = [
  "ah-client-api",
  "ah-command-trace-proto",
  "ah-command-trace-server",
+ "ah-composer-complete",
  "ah-config-types",
  "ah-context-channel",
  "ah-core",

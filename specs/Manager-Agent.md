@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-11-18
 ---
 
-<!-- cspell:ignore jornal makese overriden reivewed shoudl -->
+<!-- cspell:ignore jornal makese overriden principes reivewed shoudl -->
 
 # Manager Agent
 
@@ -734,19 +734,19 @@ renumbered at its merge, as any colliding AREQ number is.
 
 An AREQ is in exactly one stage at a time:
 
-| Stage                | Means                                                                               | Computed from                                                                                     |
-| -------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card (see below)                                                       |
-| `approved`           | Approved (as worded, or after rewording), by the operator or by the approval policy | `[status:approved]` (the operator) or `[status:approved by policy:<value>]` (FM-AREQ50)           |
-| `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                             |
-| `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                            |
-| `reviewed`           | Their review passed                                                                 | the milestones' review records ([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)) |
-| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's `unstable` role branch                                               |
-| `landed on mainline` | They reached the mainline (`dev`)                                                   | reachability from the `mainline` role branch                                                      |
-| `shipped`            | They are in a release                                                               | reachability from a release tag                                                                   |
-| `rejected`           | The operator rejected it                                                            | `[status:rejected]`                                                                               |
-| `superseded`         | Another AREQ replaced it                                                            | `[status:superseded by <ID>]`                                                                     |
-| `withdrawn`          | Its proposer retracted it before approval                                           | `[status:withdrawn]`                                                                              |
+| Stage                | Means                                                                               | Computed from                                                                           |
+| -------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card (see below)                                             |
+| `approved`           | Approved (as worded, or after rewording), by the operator or by the approval policy | `[status:approved]` (the operator) or `[status:approved by policy:<value>]` (FM-AREQ50) |
+| `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                   |
+| `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                  |
+| `reviewed`           | Their review passed                                                                 | those milestones' `:review: passed <date> by <who>` property (see below)                |
+| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's `unstable` role branch                                     |
+| `landed on mainline` | They reached the mainline (`dev`)                                                   | reachability from the `mainline` role branch                                            |
+| `shipped`            | They are in a release                                                               | reachability from a release tag                                                         |
+| `rejected`           | The operator rejected it                                                            | `[status:rejected]`                                                                     |
+| `superseded`         | Another AREQ replaced it                                                            | `[status:superseded by <ID>]`                                                           |
+| `withdrawn`          | Its proposer retracted it before approval                                           | `[status:withdrawn]`                                                                    |
 
 The stages from `proposed` to `shipped` are the operator's ("These AREQs go from
 proposed to approved to planned to implemented, reivewed, merged into agents,
@@ -754,6 +754,16 @@ shipped into a release, etc."); `landed on mainline`, `rejected`, `superseded`
 and `withdrawn` are the "etc." (all kept, operator, 2026-11-19). A repository
 with no `unstable` branch skips `merged into agents`; one with no releases ends
 at `landed on mainline`.
+
+`implemented` and `reviewed` are told apart by two properties of the citing
+milestones (operator decision, 2026-11-24): `:status: completed`, which the
+completion gate sets (`ah milestone complete`, and `ah review milestone` through
+it), and `:review: passed <YYYY-MM-DD> by <who>`, which only a passing
+`ah review milestone` writes
+([Milestones-Files.md → Review Record](../ah-lib/specs/Milestones-Files.md#review-record);
+[CLI/review.md → ah review milestone](CLI/review.md#ah-review-milestone)). An
+AREQ is `reviewed` when every milestone citing it carries that line; a
+milestone completed without it leaves the AREQ `implemented`.
 
 The stage tags are read from the card's heading only, with or without code-span
 backticks around them. A `☐ Proposed` marker is the documentation conventions'
@@ -1656,6 +1666,19 @@ refuses it unless the session's execution contract was admitted for the caller
 (`POST /api/v1/sessions`). A sub-session never inherits the setting: the SDK
 removes it from an agent it copies.
 
+**A baseline launched from the command line** (`FM-AREQ4`, `FM-AREQ33`, approved
+by the operator 2026-11-24) names a launch configuration in its `managerFeed`
+setting, `launchConfig`, and every start, feed and fork of it carries the same one.
+It holds `workdir` (the launch's own directory, used instead of the fixed one; it may
+be inside a git repository, § The seed script), `env` (variables added to the
+agent's environment ahead of those the launch sets itself, which win),
+`appendSystemPromptFile` (passed as Claude Code's `--append-system-prompt-file`
+after its own arguments) and `pinnedExecutor` (the executor every process runs on,
+without executor selection: a resume or a fork finds the baseline's transcript only
+on the host and in the directory that wrote it). Each part is optional. A malformed
+one fails the launch, naming the part
+(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`).
+
 Every launch of one baseline uses the same fixed directory, `in_place`, the
 same account and the same MCP servers (`FM-AREQ38`): the executor adds
 `--strict-mcp-config` after the setting's arguments (`manager_feed_cli_args`),
@@ -1778,7 +1801,9 @@ description?, timeout?}`. The calls of one step run in parallel and their result
   ◐ Version 1: the proxy refuses a script that lists watches (the launch fails
   before the agent starts, so no list is dropped silently). The launcher keeps
   `watches` empty, and arms them through the operator's fork's first message, which
-  names each watch's command for the model to start with its stream-watching tool.
+  names each watch's command for the model to start with its stream-watching tool,
+  and says to re-arm each one at its expiry notice (Claude Code's `Monitor` ends a
+  stream after 30 minutes).
   ☐ Next: the operator fork's proxy plays the list as that fork's first turn, folded
   as the bootstrap folds its call.
 - **Tool-use ids** are not in the script. The proxy derives them from position
@@ -1847,7 +1872,18 @@ and a `[manager_agent.seed]` table:
 system-prompt-path = ".ah/manager/system-prompt.md"   # optional
 watches = [ { name = "fleet-events", command = "ah agent monitor" } ]  # description optional
 inherit-env = []   # beyond PATH and SSH_AUTH_SOCK, which are always inherited
+operator-env = ["TMUX", "TMUX_PANE"]   # the operator's fork only
 ```
+
+`operator-env` names variables that only the **operator's** fork inherits, such as a
+terminal multiplexer's. The launcher adds them to its own fork and never to the
+launch configuration, which S and the event forks share, so a fork that runs
+unwatched never has them (bridge-behaviour, 2026-11-25: panes for root or
+credential steps belong to the watched conversation only). Every process also
+learns its part from `AH_MANAGER_FORK_ROLE`: `baseline` for S, `event` for a fork
+the host starts, `operator` for the fork the terminal is attached to. Environment
+variables are not part of the agent's prompt, so none of this changes the cached
+prefix.
 
 Only the variables named are inherited from the launching environment (`PATH`,
 `SSH_AUTH_SOCK` and `inherit-env`), so a credential in the operator's shell reaches
@@ -2572,10 +2608,21 @@ The operator acts on a proposed AREQ in the changes sidebar
   to the conversation the AREQ came from
   ([RS-AREQ18](Task-Details-Review-Sidebar.md#rs-areq18-a-comment-on-a-selection-goes-to-the-manager-as-regarding-quote)).
 
-Every such edit lands the way any change to that repository lands: through the
-landing queue for a repository with an `agents` branch, or as a pull request to
-`latest` for a spec repository (decided, operator, 2026-11-19). The server never
-commits to a mainline directly.
+Where the edit is made (operator, 2026-11-25: "This is a general principes for
+the actions the user takes through the UI (approving or rejecting Areqs, etc)"):
+approving, rejecting and rewording are UI actions
+([UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ12).
+When a live session's workspace holds the card, the action is routed to that
+session's executor, which edits the card in place in the session's spec file
+with optimistic concurrency (a card the agent changed since the operator read
+it is a conflict the operator sees), and tells the session's agent through
+`ah agent monitor`; the card lands with the session's branch. An unreachable
+session refuses the action, and nothing is recorded. When no live session holds
+the card, the server prepares the edit itself, and it lands the way any change
+to that repository lands: through the landing queue for a repository with an
+`agents` branch, or as a pull request to `latest` for a spec repository
+(decided, operator, 2026-11-19). The server never commits to a mainline
+directly. The approval is recorded when the edit is applied or prepared.
 
 Each action appends a journal entry (FM-AREQ22), so the Manager's next fork
 knows. The Manager may not approve an AREQ: approval is the operator's.

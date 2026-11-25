@@ -127,6 +127,8 @@ fn initialize_shim() {
     // child forked from a multithreaded process, which must not initialise
     // anything (`crate::fork_window`).
     let _ = crate::exec_veto::config();
+    // The connect redirection's configuration, for the same reason.
+    crate::net_redirect::latch_config();
 
     // Decision-making is shared with Linux and Windows. A launcher may scope
     // the shim to a bounded chain with AH_CMDTRACE_DISABLE_AUTO_PROPAGATION

@@ -877,7 +877,7 @@ pub async fn get_session_configuration(
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionConfiguration>> {
     // The same visibility rule as reading the session itself.
-    crate::handlers::sessions::require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    crate::handlers::sessions::require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let org_id = tenant_ctx.org_id().as_ref().to_string();
     let scope = crate::config::session_config_scope(&state.db, &org_id, &session_id)
         .await?

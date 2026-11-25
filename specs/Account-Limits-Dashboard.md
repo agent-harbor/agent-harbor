@@ -5541,6 +5541,18 @@ So, following
     long as its launch (sink (b) above). A UI credential
     (GUI token or WebUI cookie) is refused on this route: it is a human's
     read credential, not a device's.
+- The history read of one account's window,
+  `GET`/`HEAD /api/v1/account-limits/{account_id}/history`, also accepts a
+  proxy service token with the `account-limits:read` scope (the remote
+  proxy's unspent-limits-loss exporter,
+  [Loss-Metrics.md § Design](Loss-Metrics.md#loss-design), milestone LSM2b).
+  The data-auth layer authenticates the token (an active service token, else
+  `401`), checks the scope (`403` without it) and reads under the token's
+  organization, on a single-user and a multi-tenant server alike. The scope
+  opens no other route: the list, one account, the refresh `POST`s, the
+  credentials tree and the ingest refuse it, and `account-limits:write` does
+  not read. The history rows carry account ids, readings and the reporting
+  devices' ids, never an alias or a secret.
 
   The server takes `device_id` from the credential, never from the payload.
 
