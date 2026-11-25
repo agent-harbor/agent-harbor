@@ -503,6 +503,11 @@ pub(crate) struct Snapshot {
     /// Taken by `branch_create_from_current` to share the source branch's
     /// state with the new one; not listed.
     pub implicit: bool,
+    /// The branch this snapshot was taken of; `None` for a snapshot of the
+    /// default branch, which is the lower layer
+    /// (`AgentHarborFS-Snapshots-and-Branching.md` § Branch Identification).
+    /// A branch made from the snapshot records it as its parent.
+    pub source_branch: Option<BranchId>,
 }
 
 /// Branch state containing a tree of nodes (writable clone of a snapshot)
@@ -511,6 +516,12 @@ pub(crate) struct Branch {
     pub id: BranchId,
     pub root_id: NodeId,
     pub parent_snapshot: Option<SnapshotId>,
+    /// The branch's genesis parent: the branch its snapshot was taken of,
+    /// recorded once when the branch is made and never changed, also after
+    /// the parent is deleted (D1, `specs/CLI/snapshot.md` § `ah branch
+    /// create`, "Parent"). `None` for a blank branch and for a branch of a
+    /// snapshot of the default branch.
+    pub parent_branch: Option<BranchId>,
     pub name: Option<String>,
     /// The materialization mode used when this branch was created.
     pub materialization_mode: crate::config::MaterializationMode,
@@ -1237,6 +1248,7 @@ impl FsCore {
             id: BranchId::DEFAULT,
             root_id: root_node_id,
             parent_snapshot: None, // Default branch has no parent snapshot
+            parent_branch: None,
             name: Some("default".to_string()),
             materialization_mode: self.config.overlay.materialization,
             // Default branch is NOT sealed - it uses normal overlay semantics
@@ -6155,6 +6167,8 @@ impl FsCore {
             opaque_dirs,
             sealed_from_lower,
             implicit,
+            // The default branch is the lower layer, not a branch of the tree.
+            source_branch: (branch_id != BranchId::DEFAULT).then_some(branch_id),
         };
         if let Some(store) = store.as_mut() {
             self.storage.sync_written()?;
@@ -6171,6 +6185,24 @@ impl FsCore {
         });
 
         Ok(snapshot_id)
+    }
+
+    /// Every listed (non-implicit) snapshot with its genesis facts: the
+    /// branch it was taken of, and whether that branch is gone, which makes
+    /// it an orphan kept for the branches made from it.
+    pub fn snapshot_records(&self) -> Vec<crate::types::SnapshotRecord> {
+        let snapshots = self.snapshots.lock().unwrap();
+        let branches = self.branches.lock().unwrap();
+        snapshots
+            .values()
+            .filter(|s| !s.implicit)
+            .map(|s| crate::types::SnapshotRecord {
+                id: s.id,
+                name: s.name.clone(),
+                source_branch: s.source_branch,
+                orphaned: s.source_branch.is_some_and(|b| !branches.contains_key(&b)),
+            })
+            .collect()
     }
 
     pub fn snapshot_list(&self) -> Vec<(SnapshotId, Option<String>)> {
@@ -6947,6 +6979,7 @@ impl FsCore {
             FsError::NotFound
         })?;
         let snapshot_root_id = snapshot.root_id;
+        let parent_branch = snapshot.source_branch;
         let inherited_whiteouts = snapshot.whiteouts.clone();
         let inherited_opaque_dirs = snapshot.opaque_dirs.clone();
         let snapshot_sealed = snapshot.sealed_from_lower;
@@ -7030,6 +7063,7 @@ impl FsCore {
             id: branch_id,
             root_id: branch_root_id,
             parent_snapshot: Some(snapshot_id),
+            parent_branch,
             name: name.map(|s| s.to_string()),
             // Record the EFFECTIVE mode (after self-nesting degradation), not
             // the configured one — the rest of the branch's lifecycle should
@@ -7060,6 +7094,11 @@ impl FsCore {
         });
 
         Ok(branch_id)
+    }
+
+    /// The genesis parent recorded for `branch_id` ([`BranchInfo::parent_branch`]).
+    pub fn branch_parent(&self, branch_id: BranchId) -> Option<BranchId> {
+        self.branches.lock().ok()?.get(&branch_id)?.parent_branch
     }
 
     /// Return the workspace prefix recorded for the given branch, if any.
@@ -7191,6 +7230,7 @@ impl FsCore {
             id: branch_id,
             root_id: root_node_id,
             parent_snapshot: None,
+            parent_branch: None,
             name: name.map(|s| s.to_string()),
             materialization_mode: self.config.overlay.materialization,
             sealed_from_lower: false,
@@ -7228,17 +7268,29 @@ impl FsCore {
         self.branch_create_from_snapshot(snapshot, name)
     }
 
-    /// Delete the implicit snapshot a removed branch was created from
-    /// (`branch_create_from_current`) once no branch is created from it any
-    /// more. The branch it was taken of keeps its state: a persistent store
-    /// folds the snapshot's delta back into it.
+    /// Delete the snapshot a removed branch was created from once no branch
+    /// is created from it any more, when nothing else keeps it:
+    ///
+    /// - an implicit snapshot (`branch_create_from_current`): the branch it
+    ///   was taken of keeps its state, and a persistent store folds the
+    ///   snapshot's delta back into it;
+    /// - an **orphan** snapshot, one whose source branch was deleted while a
+    ///   live branch depended on it: it remained only for its dependents
+    ///   (`AgentHarborFS-Persistence.md`, "Reclaiming space").
+    ///
     /// Returns the bytes of content reclaimed.
     fn release_implicit_snapshot(&self, parent: Option<SnapshotId>) -> u64 {
         let Some(snapshot) = parent else {
             return 0;
         };
-        let implicit = self.snapshots.lock().unwrap().get(&snapshot).is_some_and(|s| s.implicit);
-        if !implicit {
+        let releasable = {
+            let snapshots = self.snapshots.lock().unwrap();
+            let branches = self.branches.lock().unwrap();
+            snapshots.get(&snapshot).is_some_and(|s| {
+                s.implicit || s.source_branch.is_some_and(|b| !branches.contains_key(&b))
+            })
+        };
+        if !releasable {
             return 0;
         }
         match self.snapshot_delete_reclaiming(snapshot) {
@@ -7277,6 +7329,9 @@ impl FsCore {
             .map(|b| BranchInfo {
                 id: b.id,
                 parent: b.parent_snapshot.filter(|s| !implicit.contains(s)),
+                // Reported even when the snapshot is implicit: the parent is
+                // genesis, not an implementation detail.
+                parent_branch: b.parent_branch,
                 name: b.name.clone(),
                 materialization_mode: b.materialization_mode,
                 sealed_from_lower: b.sealed_from_lower,

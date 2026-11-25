@@ -677,6 +677,12 @@ pub struct BranchInfo {
     pub id: Vec<u8>,
     pub name: Option<Vec<u8>>,
     pub parent: Vec<u8>,
+    /// The branch's genesis parent, the branch its snapshot was taken of
+    /// (16 hex characters), or empty for a root. It is recorded once and may
+    /// name a branch that no longer exists
+    /// (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`, `branch.list`
+    /// "with `parent`").
+    pub parent_branch: Vec<u8>,
 }
 
 /// Branch list response payload

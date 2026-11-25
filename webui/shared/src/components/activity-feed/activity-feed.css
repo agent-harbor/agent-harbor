@@ -148,7 +148,7 @@
   margin-inline: -8px;
   padding-inline: 8px;
   border-radius: 8px;
-  transition: background-color var(--af-d-fade) ease-out;
+  transition: background-color var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af:hover:not(:has(.af:hover)) {
@@ -308,11 +308,11 @@
   border-radius: 6px;
   color: var(--af-work-icon);
   opacity: 0;
-  transition: opacity var(--af-d-fade) ease-out;
+  transition: opacity var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af-disclosure.af-d-disclosure svg {
-  transition: transform var(--af-d-fade) ease-out;
+  transition: transform var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af-disclosure.af-d-disclosure[aria-expanded='true'] svg {
@@ -345,13 +345,6 @@
 
 .af-disclosure.af-d-disclosure[aria-expanded='true'] {
   color: var(--text-secondary);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-disclosure.af-d-disclosure,
-  .af-disclosure.af-d-disclosure svg {
-    transition: none;
-  }
 }
 
 /*
@@ -781,7 +774,7 @@
   font-size: 13px;
   color: var(--af-work-fg);
   cursor: pointer;
-  transition: color var(--af-d-fade) ease-out;
+  transition: color var(--af-d-fade) var(--motion-ease-out);
 }
 
 /* The metadata ends at the text edge: the line's 6 px gap is part of the rail gap. */
@@ -862,7 +855,7 @@
 .af-dot[data-state='running'] {
   background: var(--status-active);
   box-shadow: 0 0 0 3px color-mix(in oklch, var(--status-active) 22%, transparent);
-  animation: af-pulse 1.4s ease-in-out infinite;
+  animation: af-pulse calc(var(--motion-duration-cycle) * 1.4) var(--motion-ease-standard) infinite;
 }
 
 .af-dot[data-state='group'] {
@@ -873,12 +866,6 @@
 @keyframes af-pulse {
   50% {
     opacity: 0.45;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-dot[data-state='running'] {
-    animation: none;
   }
 }
 
@@ -1196,12 +1183,6 @@ button.af-divider-label:hover {
 
 .af-line .af-detail {
   color: inherit;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-line {
-    transition: none;
-  }
 }
 
 /* Output under a line (FST-B-24): one code block, its gutter at rest and open. */
@@ -1545,7 +1526,7 @@ button.af-divider-label:hover {
 }
 
 .af-exec-chevron {
-  transition: transform var(--af-d-fade) ease-out;
+  transition: transform var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af-exec-expand[aria-expanded='true'] .af-exec-chevron {
@@ -1560,12 +1541,6 @@ button.af-divider-label:hover {
   margin: 2px 0 8px 9px;
   padding: 2px 0 4px 13px;
   border-left: 2px solid var(--af-guide);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-exec-chevron {
-    transition: none;
-  }
 }
 
 /* A plain command (production's CommandLine): one line, an ellipsis at the end. */
@@ -1621,6 +1596,67 @@ button.af-divider-label:hover {
   opacity: 0.45;
 }
 
+/* The pending fork's marker (TDP-AREQ7): a full-width divider where the fork
+   starts, "Fork starts here", with the fork icon of the
+   composer's "Fork Instructions" chip (the only tint); its × cancels the
+   fork. A divider like the others (FST-B-5): neutral rules either side, no
+   coloured edge or accent bar. */
+.af-fork-marker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  margin-block: 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.af-fork-marker::before,
+.af-fork-marker::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--af-edge);
+}
+
+.af-fork-marker-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.af-fork-marker-label > svg {
+  flex-shrink: 0;
+  color: var(--status-waiting-text);
+}
+
+.af-fork-marker-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  margin-left: -4px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+
+.af-fork-marker-dismiss:hover {
+  color: var(--text-primary);
+  background: var(--af-hover);
+}
+
+.af-fork-marker-dismiss:focus-visible {
+  outline: 2px solid var(--af-d-focus, var(--brand-primary));
+  outline-offset: 1px;
+}
+
 /* A page card inside the feed (FST-B-54): the card's own look, the feed's column. */
 .af-page-card {
   min-width: 0;
@@ -1643,7 +1679,7 @@ button.af-divider-label:hover {
   height: 6px;
   border-radius: 999px;
   background: var(--status-active);
-  animation: af-pulse 1.6s ease-in-out infinite;
+  animation: af-pulse calc(var(--motion-duration-cycle) * 1.6) var(--motion-ease-standard) infinite;
 }
 
 .af-running-stop {
@@ -1668,12 +1704,6 @@ button.af-divider-label:hover {
 @keyframes af-pulse {
   50% {
     opacity: 0.35;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-running-dot {
-    animation: none;
   }
 }
 

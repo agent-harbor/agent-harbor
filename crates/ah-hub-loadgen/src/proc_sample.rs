@@ -62,6 +62,7 @@ fn field(text: &str, name: &str) -> Option<u64> {
 // `-D warnings` refuses.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    #[cfg(target_os = "linux")]
     use super::*;
 
     #[test]

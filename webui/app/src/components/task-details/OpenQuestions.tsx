@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The open questions (feedback requests) at the very top of a centre column,
- * one row each with the opened question's form dropping down over the feed
+ * one row each; an opened row grows in place into the question's form
  * (TDP-AREQ22; FB-1..FB-8). One definition for the task page (the focused
  * session's questions) and the home page (a Manager conversation's, FB-8), so
  * the two read the same (WHOME-AREQ7).
@@ -49,7 +49,7 @@ export function OpenQuestions(props: OpenQuestionsProps): JSX.Element {
           <>
             <Show when={props.error?.id === item().id}>
               <p
-                class="m-0 border-b border-b-bdr-subtle bg-status-error-bg px-4 py-2 text-xs text-status-error-text"
+                class="m-0 border-b border-b-bdr-subtle bg-status-error-bg px-2 py-2 text-xs text-status-error-text"
                 role="alert"
                 data-testid="feedback-request-error"
               >
@@ -62,7 +62,6 @@ export function OpenQuestions(props: OpenQuestionsProps): JSX.Element {
                 taskId={item().taskId}
                 feedbackType={item().type}
                 question={item().question}
-                asker={props.asker(item())}
                 {...(item().options != null ? { options: item().options! } : {})}
                 {...(item().attachments != null ? { attachments: item().attachments! } : {})}
                 {...(item().context != null ? { context: item().context } : {})}

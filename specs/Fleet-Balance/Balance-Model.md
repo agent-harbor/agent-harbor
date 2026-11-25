@@ -9,7 +9,7 @@ last_updated: 2026-11-24
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite.
 >
-> ☐ **Amended (proposed 2026-11-24, awaiting the operator):** operator capacity
+> ☐ **Amended (proposed 2026-11-24; operator answers of 2026-11-25 recorded in [Operator-Capacity.md](Operator-Capacity.md)):** operator capacity
 > is the fourth supply, `O`
 > ([FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity)).
 > The passages it changes are marked _Amended 2026-11-24_.
@@ -201,8 +201,8 @@ O     = min(O_fit, demand × target_response / present_latency_p50)   when it is
 - **No upper bound.** A fleet whose questions are all answered by the manager
   has `a → 0` and a very large `O`. The snapshot reports `O` capped at
   `fleet.balance.operator.max-sessions` (default 1000) with
-  `operator.capped = true`, and the [balance square](Fleet-Summary.md#the-balance-square)
-  draws it at its outer edge.
+  `operator.capped = true`, and the fleet dialog's capacity rows draw it at
+  their scale's end ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog)).
 
 ## Binding resource and state
 

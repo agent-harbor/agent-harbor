@@ -38,9 +38,9 @@ describe('idle motion (PLB-AREQ9)', () => {
     expect(css).not.toMatch(/\.animate-(pulse|ping|bounce)[^{]*\{[^}]*infinite/);
   });
 
-  it('plb_areq9_reduced_motion_still_runs_each_motion_once', () => {
+  it('plb_areq9_motion_off_runs_each_motion_once', () => {
     expect(css).toMatch(
-      /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\*,[\s\S]*?animation-iteration-count:\s*1\s*!important/,
+      /:root\[data-motion='off'\] \*,[\s\S]*?\{[^}]*animation-iteration-count:\s*1\s*!important/,
     );
   });
 });

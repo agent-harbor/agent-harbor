@@ -414,7 +414,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
             else openDropdown();
           }}
           iconProps={{ 'aria-hidden': 'true' }}
-          wrapperClass="ml-auto transition-transform duration-200"
+          wrapperClass="ml-auto transition-transform duration-base"
           wrapperClassList={{ 'rotate-180': isOpen() }}
         />
       </div>
