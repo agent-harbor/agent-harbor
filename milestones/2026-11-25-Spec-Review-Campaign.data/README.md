@@ -1,3 +1,5 @@
+<!-- cspell:ignore landcheck -->
+
 # Spec-Review Campaign — data directory
 
 Companion data of
@@ -31,6 +33,18 @@ has lost its context can resume from the repository alone.
 - Every session the manager spawns on another host is a window named
   `<topic>@spec-review`, launched with `fleet-campaign launch`, and is covered by
   the same check.
+
+## Sessions launched on other hosts
+
+| Window                           | Host | Workspace                                                     | Job                                                                                                                  | Launched             |
+| -------------------------------- | ---- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `arch:fix-ah-bundle@spec-review` | arch | `~/ah/spec-review-fixes` (cut with `repro branch --unstable`) | land the two `ah bundle` issue records on `agents`, then fix both (tests first, adversarial review, one commit each) | 2026-11-26 01:40 EET |
+
+Brief: `scratchpad/arch/fix-ah-bundle.prompt.md` (not in the repository; the
+brief is reproduced by the plan's M2 notes and the issue records). Expected final lines:
+`ISSUE <file> FIXED` for each of the two issues. Close the window with
+`fleet-campaign close arch fix-ah-bundle --manager spec-review --reason completed`
+after `fleet-campaign landcheck`, then remove `~/ah/spec-review-fixes` on arch.
 
 ## Contents
 
