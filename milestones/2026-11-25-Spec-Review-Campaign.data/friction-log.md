@@ -118,3 +118,11 @@ Entry format:
 - Category: environment
 - Project-agnostic? yes: a pre-commit floor that fires only at the moment of commit gives no earlier warning to the sessions that are consuming the space
 - Follow-up: reported to the operator; the campaign itself only commits docs, which the floor exempts
+
+## 2026-11-25 Free disk on the manager host fell below Nix's minimum (23 GiB)
+
+- Where: `/nix` on m4, monitor run after the 38 GiB reading: 23 GiB free, 98% used (Nix's `min-free` is 32 GiB, the pre-commit code floor 42 GiB)
+- What happened: no build, `nix develop`, cargo or campaign process is running and the cargo `target/` directories under `~/ah` and `~/m` are near zero. Read-only scan: `~/.cache` holds 77 GiB (`reprobuild` 39 GiB, `ah` 31.7 GiB), `~/Library/Caches` 10 GiB. `~/.cache/reprobuild` is the shared clones cache that every workspace's checkouts alternate to, so it must not be pruned
+- Category: environment
+- Project-agnostic? yes: free-space warnings that fire only at commit time come too late; the sawtooth (42 to 63 and back to 23 GiB in about two hours) points to a producer outside the campaign
+- Follow-up: reported to the operator. Nothing was deleted
