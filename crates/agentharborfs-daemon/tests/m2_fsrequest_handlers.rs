@@ -76,7 +76,10 @@ fn remote_socket_handshake_accepts_first_fsrequest() {
         handle_client_connection_with_options(
             stream,
             server_daemon,
-            ConnectionOptions { remote_mode: true },
+            ConnectionOptions {
+                remote_mode: true,
+                ..Default::default()
+            },
         );
     });
 

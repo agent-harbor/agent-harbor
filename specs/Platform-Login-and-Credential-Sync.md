@@ -372,7 +372,11 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   client-generated **Secret Key** (≈ 128 bits, shown once in an "Emergency Kit").
   The server never sees the Secret Key, so even a full server breach cannot mount
   an offline guessing attack against the passphrase alone. This is the
-  recommended baseline and the foundation for account recovery.
+  recommended baseline and the foundation for account recovery. Each device
+  wraps the UMK under a passphrase of its own and changes it on its own,
+  without rotating the UMK
+  ([Credential-Automation.md § Changing the passphrase](Credential-Automation.md#changing-the-passphrase),
+  CRED-AREQ12).
 - **OS keystore (passwordless day-to-day).** The RUK (or a device-bound wrapping
   key) is stored in **macOS Keychain**, **Windows DPAPI / Credential Manager**,
   or **Linux Secret Service (libsecret) / kernel keyring**. The OS gates access

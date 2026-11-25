@@ -1016,8 +1016,8 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
             aliases: &["`ah-migrate`"],
         },
         // The Electron app's AppArmor profile that postinstall.sh copies to
-        // /etc/apparmor.d (BPP-M2p). Its stance row awaits the operator's
-        // approval; until then this fails closed with "no upgrade stance row".
+        // /etc/apparmor.d (BPP-M2p). Its stance row was approved by Zahary
+        // Karadjov on 2026-11-25 (S1).
         "apparmor-profile" => ComponentRequirement {
             canonical: "Electron app AppArmor profile",
             aliases: &["apparmor profile"],

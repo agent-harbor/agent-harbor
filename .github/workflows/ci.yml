@@ -283,6 +283,9 @@ jobs:
       - name: Verify CI runs the served install script
         run: just test-install-script-ci-contract
 
+      - name: Verify the distro test runs nightly and on release dry runs only
+        run: just test-install-script-distro-schedule-contract
+
       # The Windows install script (IS-M11): Pester under the dev shell's pwsh,
       # the /windows rewrite of the bundle, and the release's signing gate and
       # channel 3 upload. No Windows host, no network.
@@ -354,6 +357,9 @@ jobs:
 
       - name: Verify Electron release builds carry every preload and renderer
         run: just test-electron-build-outputs --contract-only
+
+      - name: Verify the release jobs check the app's version and revision stamp
+        run: just test-electron-app-stamp-check
 
       - name: Verify release builds hold a GC root until their outputs are copied
         run: just test-nix-gc-roots

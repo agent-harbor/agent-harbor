@@ -4970,6 +4970,11 @@ test-install-script-one-dispatcher:
 test-install-script-ci-contract:
     @"{{root-dir}}/tests/install-script-ci-contract-test"
 
+# The distribution test runs nightly and on release dry runs, not on every PR
+# (operator decision H2 (a), 2026-11-25).
+test-install-script-distro-schedule-contract:
+    @python3 "{{root-dir}}/tests/install_script_distro_schedule_contract.py"
+
 # The native route: derivative distributions, prerequisites, repository lines,
 # refusals, --dry-run and per-variant verification, on faked hosts.
 test-install-script-native-routes:
@@ -5514,6 +5519,13 @@ test-electron-linux-release-channels:
 [positional-arguments]
 test-electron-build-outputs *args:
     @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
+
+# The release jobs' read-back of the packaged app's version and revision stamp
+# (scripts/check-electron-app-stamp.py; specs/Packaging.md § "Version and
+# revision stamp"). The asar cases need the JS dependencies; AH_REQUIRE_ASAR=1
+# makes their absence a failure.
+test-electron-app-stamp-check:
+    @python3 "{{root-dir}}/tests/electron_app_stamp_check_test.py"
 
 # Release outputs stay GC-rooted until copied. Uses the real Nix store with a
 # handful of tiny fixture paths.
@@ -8827,7 +8839,7 @@ build-electron-linux-x64: electron-build-webui stage-ah-lib-runtime build-appima
     # build:dev is the complete build every release target runs: the shared
     # libraries first (the main process bundles @agent-harbor/webui-shared), then
     # the main process, both preloads and the onboarding and Health renderers.
-    cd electron-app && yarn generate-build-info && yarn build:dev
+    cd electron-app && yarn build:dev
     # Explicit formats keep CLI architecture selection authoritative; a bare
     # --linux lets the YAML target list re-add every configured architecture.
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage --x64
@@ -8845,7 +8857,7 @@ stage-electron-linux-portable-cli-x64 *args:
 #
 # Record the release CLI derivations the app will carry. Run on a clean tree,
 # before `build-electron-linux-x64`: the release outputs refuse a dirty tree at
-# evaluation, and the Electron build rewrites a tracked file.
+# evaluation, so they are recorded before the build writes anything.
 record-electron-linux-x64-derivations output:
     python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" derivations --output "{{output}}"
 
@@ -8880,7 +8892,7 @@ build-electron-linux-arm64: electron-build-webui stage-ah-lib-runtime build-cli-
     # build:dev is the complete build every release target runs: the shared
     # libraries first (the main process bundles @agent-harbor/webui-shared), then
     # the main process, both preloads and the onboarding and Health renderers.
-    cd electron-app && yarn generate-build-info && yarn build:dev
+    cd electron-app && yarn build:dev
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage --arm64
     just verify-electron-linux-appimage-runtime arm64
     @echo "Linux arm64 packages built in electron-app/release/"
@@ -9737,6 +9749,19 @@ bench-ah-ci *args:
 ci-benchmark-build:
     cargo build --release -p ah-cli
     cargo build --release -p llm-api-proxy
+
+# The hub hot-path harness in CI (HHP-M1, HPA-AREQ3): release binaries, the
+# gate's tests, and the gated scaled-down run (bench/hub-hot-paths/ci.sh).
+hub-hot-paths-build:
+    # Two builds: `--bin ah` would filter ah-hub-loadgen's binary out too.
+    cargo build --release -p ah-cli --bin ah
+    cargo build --release -p ah-hub-loadgen
+
+test-hub-hot-paths-gate:
+    cd "{{root-dir}}" && python3 -I bench/hub-hot-paths/test_ci_gate.py
+
+hub-hot-paths-ci *args:
+    "{{root-dir}}/bench/hub-hot-paths/ci.sh" {{args}}
 
 # Preserve the release-mode throughput contract while entering through the shared
 # test resource guard used by every canonical test target.

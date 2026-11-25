@@ -35,6 +35,17 @@ needs the JS dependencies that job does not install. Where those dependencies
 are installed, `windows_target_model_matches_electron_builder` checks the
 model against electron-builder's real functions on the real config.
 
+Every release target reports `<version> (<revision>)` (specs/Packaging.md
+§ "Version and revision stamp", BPP-M2w (b) and (c2)). Before it, only the two
+Linux recipes ran `yarn generate-build-info`, which rewrote the tracked
+`src/main/build-info.ts`, so the macOS and Windows apps reported
+`0.0.0-dev (unknown)` (issue 2026-11-05). `release_targets_package_the_revision`
+pins the replacement: the revision is written into the packaged app's
+`package.json` (`agentHarbor.revision`) by the beforePack hook, through
+electron-builder's `extraMetadata`, and by `nix/macos-app.nix`; no recipe
+rewrites a tracked file. It runs the real hook against the same small layout
+as `before_pack_hook_refuses_incomplete_build`.
+
 `--contract-only` skips the real build, for CI jobs with no JS dependencies
 installed (`electron-tests.yml` runs the real build itself).
 """
@@ -42,6 +53,7 @@ installed (`electron-tests.yml` runs the real build itself).
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -57,7 +69,7 @@ CHECK = APP / "scripts/check-build-outputs.mjs"
 HOOK = APP / "build-resources/beforePack.cjs"
 AH_LIB_CHECK = APP / "scripts/check-ah-lib-runtime.mjs"
 # Modules beforePack.cjs requires beside itself.
-HOOK_HELPERS = (APP / "build-resources/appimage-toolset.cjs",)
+HOOK_HELPERS = (APP / "build-resources/appimage-toolset.cjs", APP / "build-resources/source-revision.cjs")
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
 # The release recipes that are a thin call into a script; the build step is there.
 RECIPE_SCRIPTS = {"build-macos-electron-app": ROOT / "scripts/build-macos-electron-app.sh"}
@@ -73,8 +85,14 @@ WINDOWS_RECIPES = ("build-electron-windows-x64", "build-electron-windows-arm64",
 MODELLED_ELECTRON_BUILDER = "26.18.1"
 
 
-def run(command, *, cwd=ROOT, expected=0):
-    result = subprocess.run(command, cwd=cwd, text=True, capture_output=True, timeout=600)
+# A source revision for the hook copies, which are not a git checkout.
+REVISION = "0123456789abcdef0123456789abcdef01234567"
+REVISION_ENV = {"AH_SOURCE_REVISION": REVISION}
+
+
+def run(command, *, cwd=ROOT, expected=0, env=None):
+    full_env = None if env is None else {**os.environ, **env}
+    result = subprocess.run(command, cwd=cwd, text=True, capture_output=True, timeout=600, env=full_env)
     if expected is not None and result.returncode != expected:
         raise AssertionError(
             f"{command} exited {result.returncode}, expected {expected}\n{result.stdout}\n{result.stderr}"
@@ -147,7 +165,7 @@ def before_pack_hook_refuses_incomplete_build():
         # A darwin context: the Linux-only AppImage toolset check is not under test here.
         call = (
             f"require({json.dumps(str(app / HOOK.relative_to(APP)))})"
-            ".default({electronPlatformName: 'darwin'})"
+            ".default({electronPlatformName: 'darwin', packager: {config: {}}})"
             ".catch(e => { console.error(e.message); process.exit(1); })"
         )
         populate(app / "dist-electron", outputs)
@@ -160,13 +178,13 @@ def before_pack_hook_refuses_incomplete_build():
         sdk.parent.mkdir(parents=True)
         sdk.write_text("{}\n")
         (staged / "manifest.json").write_text(json.dumps({"packages": ["@agent-harbor/workflow-sdk"]}))
-        run(["node", "-e", call])
+        run(["node", "-e", call], env=REVISION_ENV)
         sdk.unlink()
-        refused = run(["node", "-e", call], expected=1)
+        refused = run(["node", "-e", call], expected=1, env=REVISION_ENV)
         assert "@agent-harbor/workflow-sdk/package.json" in refused.stderr, refused.stderr
         sdk.write_text("{}\n")
         (app / "dist-electron/renderer/health-preload.mjs").unlink()
-        refused = run(["node", "-e", call], expected=1)
+        refused = run(["node", "-e", call], expected=1, env=REVISION_ENV)
         assert "renderer/health-preload.mjs" in refused.stderr, refused.stderr
 
 
@@ -394,6 +412,106 @@ def windows_recipes_build_only_their_own_arch():
         )
 
 
+def hook_layout(repo):
+    """Copy the real beforePack hook, its helpers and checks, and what they check, under `repo`.
+
+    The same layout as `before_pack_hook_refuses_incomplete_build`: a build
+    the hook accepts, so the only variable is the source revision.
+    """
+    app = repo / "electron-app"
+    for source in (HOOK, CHECK, AH_LIB_CHECK, *HOOK_HELPERS):
+        destination = app / source.relative_to(APP)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+    populate(app / "dist-electron", expected_outputs())
+    workflow = repo / "ah-lib/dist/workflows/implement.js"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("require('@agent-harbor/workflow-sdk');\n")
+    staged = repo / "target/ah-lib-runtime"
+    sdk = staged / "node_modules/@agent-harbor/workflow-sdk/package.json"
+    sdk.parent.mkdir(parents=True)
+    sdk.write_text("{}\n")
+    (staged / "manifest.json").write_text(json.dumps({"packages": ["@agent-harbor/workflow-sdk"]}))
+    return app / HOOK.relative_to(APP)
+
+
+def stamped_metadata(hook, env, extra_metadata=None):
+    """Run the real hook on a darwin context; return (exit status, extraMetadata after, stderr)."""
+    config = {} if extra_metadata is None else {"extraMetadata": extra_metadata}
+    call = (
+        f"const config = {json.dumps(config)};"
+        f"require({json.dumps(str(hook))}).default({{electronPlatformName: 'darwin', packager: {{config}}}})"
+        ".then(() => console.log(JSON.stringify(config.extraMetadata ?? null)))"
+        ".catch(e => { console.error(e.message); process.exit(1); })"
+    )
+    clean = {key: value for key, value in os.environ.items() if key != "AH_SOURCE_REVISION"}
+    result = subprocess.run(["node", "-e", call], cwd=hook.parent, text=True, capture_output=True, timeout=120,
+                            env={**clean, **env})
+    metadata = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else None
+    return result.returncode, metadata, result.stderr
+
+
+def release_targets_package_the_revision():
+    """Every release target packages the revision; no recipe rewrites a tracked file.
+
+    specs/Packaging.md § "Version and revision stamp". The version is the
+    packaged package.json's (`app.getVersion()`); the revision is
+    `agentHarbor.revision` in the same file, which beforePack writes through
+    electron-builder's extraMetadata for every electron-builder recipe, and
+    nix/macos-app.nix through assemble-macos-app.py for the Nix-built app.
+    """
+    justfile = (ROOT / "Justfile").read_text()
+    # No build edits a tracked file to stamp it.
+    assert not (APP / "scripts/generate-build-info.mjs").exists(), "generate-build-info.mjs still exists"
+    assert not (APP / "src/main/build-info.ts").exists(), "src/main/build-info.ts still exists"
+    # electron-app/package.json still lists the dead `generate-build-info`
+    # script: removing it changes the WebUI dependency fingerprint, so it goes
+    # with the next `just repin-webui-deps`. No recipe may run it.
+    for recipe in release_recipes():
+        body = release_recipe_body(justfile, recipe)
+        assert "generate-build-info" not in body, f"{recipe} still rewrites build-info.ts"
+        assert "package.json" not in body or "extraMetadata.version" in body, (
+            f"{recipe} touches package.json without stamping through extraMetadata"
+        )
+    # The macOS script stamps its version into the packaged app, not into
+    # electron-app/package.json (it used to rewrite the tracked file).
+    macos = RECIPE_SCRIPTS["build-macos-electron-app"].read_text()
+    assert "write_text" not in macos and 'package["version"]' not in macos, (
+        "build-macos-electron-app.sh rewrites electron-app/package.json"
+    )
+    assert re.search(r'yarn electron-builder [^\n]*-c\.extraMetadata\.version="\$VERSION"', macos), (
+        "build-macos-electron-app.sh does not pass its version as extraMetadata"
+    )
+    # The Nix-built app stamps the same revision as Info.plist.
+    nix = (ROOT / "nix/macos-app.nix").read_text()
+    assert "--source-revision ${sourceRevision}" in nix, "nix/macos-app.nix does not stamp the revision"
+    assert "generate-build-info" not in nix, "nix/macos-app.nix still refers to generate-build-info"
+
+    with tempfile.TemporaryDirectory() as temporary:
+        hook = hook_layout(Path(temporary))
+        # The full revision and a 12-character one both stamp the 12-character form,
+        # and existing extraMetadata is kept.
+        for given in (REVISION, REVISION[:12], REVISION.upper()):
+            status, metadata, stderr = stamped_metadata(hook, {"AH_SOURCE_REVISION": given},
+                                                        {"version": "0.0.0-dev"})
+            assert status == 0, stderr
+            assert metadata == {"version": "0.0.0-dev", "agentHarbor": {"revision": REVISION[:12]}}, metadata
+        # Neither a value that is not a commit nor no revision at all packages:
+        # the copy is not a git checkout, so without the variable git fails.
+        for env in ({"AH_SOURCE_REVISION": "unknown"}, {"AH_SOURCE_REVISION": "0123456"},
+                    {"AH_SOURCE_REVISION": REVISION + "-dirty"}, {"GIT_DIR": str(Path(temporary) / "no-git")}):
+            status, _, stderr = stamped_metadata(hook, env)
+            assert status == 1, f"the hook packaged with {env}"
+            assert "source revision" in stderr, stderr
+    # In the real checkout, with no variable, the hook takes git's HEAD.
+    head = run(["git", "rev-parse", "HEAD"]).stdout.strip()
+    with tempfile.TemporaryDirectory() as temporary:
+        hook = hook_layout(Path(temporary))
+        status, metadata, stderr = stamped_metadata(hook, {"AH_SOURCE_REVISION_DIR": str(ROOT)})
+        assert status == 0, stderr
+        assert metadata == {"agentHarbor": {"revision": head[:12]}}, metadata
+
+
 def windows_target_model_matches_electron_builder():
     """`windows_targets` agrees with electron-builder's own code, where installed."""
     modules = ROOT / "node_modules"
@@ -430,7 +548,7 @@ def main():
     cases = [check_refuses_each_missing_output, before_pack_hook_refuses_incomplete_build,
              expected_outputs_cover_what_the_main_process_loads, build_scripts_do_not_mask_failure,
              release_recipes_run_the_complete_build, release_recipes_stage_the_ah_lib_runtime,
-             windows_recipes_build_only_their_own_arch]
+             windows_recipes_build_only_their_own_arch, release_targets_package_the_revision]
     if "--contract-only" not in sys.argv[1:]:
         cases.insert(0, real_build_produces_every_output)
         cases.append(windows_target_model_matches_electron_builder)
