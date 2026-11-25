@@ -1722,11 +1722,17 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertIsNotNone(self.manager_store.registration("reg"))
         self.assertIn("not verified", self.register_said)
 
-    def test_register_with_no_hub_registers_and_warns(self) -> None:
+    def test_register_with_no_hub_refuses_so_the_check_cannot_be_skipped_by_accident(self) -> None:
+        """2026-11-25: hook-installer registered with no --hub, so its handle was
+        never checked, and every notice to it 404'd."""
+
         with mock.patch.dict(os.environ, {"AH_LANDING_HUB": ""}):
-            self.assertEqual(self.register_cli("--session", "host-x:x@mgr"), 0)
+            self.assertNotEqual(self.register_cli("--session", "host-x:x@mgr"), 0)
+            self.assertIsNone(self.manager_store.registration("reg"))
+            self.assertIn("--hub", self.register_said)
+            self.assertIn("--unverified", self.register_said, "the refusal names the way past it")
+            self.assertEqual(self.register_cli("--session", "host-x:x@mgr", "--unverified"), 0)
         self.assertIsNotNone(self.manager_store.registration("reg"))
-        self.assertIn("not verified", self.register_said)
 
     def test_register_reads_the_hub_from_the_environment(self) -> None:
         with mock.patch.dict(os.environ, {"AH_LANDING_HUB": "env-hub"}):
