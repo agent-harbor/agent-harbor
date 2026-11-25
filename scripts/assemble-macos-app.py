@@ -54,9 +54,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import plistlib
+import re
 import shutil
+import stat
 import struct
 import sys
 from dataclasses import dataclass, field
@@ -429,6 +432,7 @@ def assemble(
     resources: list[tuple[Path, str]],
     contents_files: list[tuple[Path, str]],
     same_build_cli: Path | None = None,
+    source_revision: str | None = None,
 ) -> Path:
     """Build the branded bundle at `output` and return its path.
 
@@ -436,7 +440,12 @@ def assemble(
     `contents_files` entries below `Contents/` (electron-builder's
     `extraResources` and `extraFiles`). `same_build_cli`, when given, is the
     real executable of the standalone `ah` from the same build, recorded in
-    `Contents/Resources/cli/same-build-cli`. `output` must not exist yet.
+    `Contents/Resources/cli/same-build-cli`. `source_revision`, when given,
+    is the commit the bundle was built from (12 to 40 hexadecimal characters):
+    its 12-character form is written into `Contents/Resources/app/package.json`
+    as `agentHarbor.revision`, which the main process reports
+    (specs/Packaging.md § "Version and revision stamp"). `output` must not
+    exist yet.
     """
     if not (electron_app / "Contents" / "Info.plist").is_file():
         raise AssemblyError(f"not an Electron.app bundle: {electron_app}")
@@ -452,6 +461,7 @@ def assemble(
     resource_targets = [(src, _safe_relative(rel)) for src, rel in resources]
     contents_targets = [(src, _safe_relative(rel)) for src, rel in contents_files]
     record = None if same_build_cli is None else same_build_cli_record(same_build_cli)
+    revision = None if source_revision is None else _short_revision(source_revision)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(electron_app, output, symlinks=True)
@@ -462,6 +472,8 @@ def assemble(
 
     contents = output / "Contents"
     _copy_into(app_dir, contents / "Resources" / "app")
+    if revision is not None:
+        _stamp_revision(contents / "Resources" / "app" / "package.json", revision)
     for src, rel_path in resource_targets:
         _copy_into(src, contents / "Resources" / rel_path)
     for src, rel_path in contents_targets:
@@ -479,6 +491,32 @@ def assemble(
         # refuses a record anyone but its owner could have changed.
         record_path.chmod(0o444)
     return output
+
+
+def _short_revision(value: str) -> str:
+    """The 12-character form of a 12- to 40-character commit, or AssemblyError."""
+    normalized = value.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{12,40}", normalized):
+        raise AssemblyError(f"source revision is not a commit: {value!r}")
+    return normalized[:12]
+
+
+def _stamp_revision(package_json: Path, revision: str) -> None:
+    """Set `agentHarbor.revision` in the bundle's copy of the app's package.json.
+
+    The copy comes from a read-only store path, so it is made writable first;
+    the payload itself is never written.
+    """
+    try:
+        metadata = json.loads(package_json.read_text())
+    except (OSError, ValueError) as exc:
+        raise AssemblyError(f"cannot read {package_json}: {exc}") from exc
+    if not isinstance(metadata, dict):
+        raise AssemblyError(f"{package_json} is not a JSON object")
+    section = metadata.get("agentHarbor")
+    metadata["agentHarbor"] = {**(section if isinstance(section, dict) else {}), "revision": revision}
+    package_json.chmod(package_json.stat().st_mode | stat.S_IWUSR)
+    package_json.write_text(json.dumps(metadata, indent=2) + "\n")
 
 
 def _parse_mapping(value: str) -> tuple[Path, str]:
@@ -553,6 +591,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="EXECUTABLE",
         help="record this standalone `ah` executable (same build) as trusted by the bundled daemon",
     )
+    parser.add_argument(
+        "--source-revision",
+        metavar="COMMIT",
+        help="stamp this commit into Resources/app/package.json as agentHarbor.revision",
+    )
     return parser
 
 
@@ -578,6 +621,7 @@ def main(argv: list[str] | None = None) -> int:
             resources=args.resource,
             contents_files=args.contents_file,
             same_build_cli=args.same_build_cli,
+            source_revision=args.source_revision,
         )
     except AssemblyError as exc:
         print(f"assemble-macos-app: error: {exc}", file=sys.stderr)

@@ -1002,19 +1002,20 @@ entry and the tests all read this one record:
     "ranForMs": 412,
     "detectedAt": "2026-11-02T21:14:03.120+02:00",
     "consecutiveFailures": 2,
-    "appVersion": "0.6.16 (1a2b3c4d)",
+    "appVersion": "0.6.16 (1a2b3c4d5e6f)",
     "lastOutput": ["…"],
     "logPath": "/Users/me/Library/Application Support/agent-harbor-gui/logs/ah-background.log"
   },
   "lastHealthyAt": "2026-11-01T09:02:11.004+02:00",
-  "notified": ["0.6.16 (1a2b3c4d)|exited"]
+  "notified": ["0.6.16 (1a2b3c4d5e6f)|exited"]
 }
 ```
 
 `problem` is `null` while there is none. `lastHealthyAt` is `null` until the
 GUI first sees a healthy start. `spawnError` is `{ code, message }`
-for an `error` event. `appVersion` is `longVersionString`
-(`electron-app/src/main/build-info.ts`). Timestamps are ISO 8601 with the local
+for an `error` event. `appVersion` is `<version> (<revision>)`
+(`electron-app/src/main/app-version.ts`; [Packaging.md § Version and revision
+stamp](Packaging.md#version-and-revision-stamp)). Timestamps are ISO 8601 with the local
 offset. The rules for the file:
 
 - It is written with `fs/promises` and is never on the startup path. It is

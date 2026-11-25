@@ -740,6 +740,9 @@ loader cannot find) and `automation-host.sway-missing` (Linux; neither
 `WAYLAND_DISPLAY` nor `DISPLAY` is set and neither `sway` nor the `weston`
 fallback is on `PATH`). A command that needs the host fails with the same text.
 
+<!-- M2P-A2 (the `automation-host` check and its three issue ids):
+Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+
 **Daemon resource pressure (`daemon.fd-pressure`, `daemon.udp-sockets`,
 `daemon.host-udp-pressure`).** The `daemon` check also reports whether the
 daemon is leaking descriptors, so a fleet check-in sees a leak days before it
