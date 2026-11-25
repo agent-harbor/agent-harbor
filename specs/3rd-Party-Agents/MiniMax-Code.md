@@ -239,10 +239,13 @@ list is not documented _(measure in M1)_.
 ## Checkpointing (point-in-time restore of chat + filesystem)
 
 `/rewind` restores the conversation to an earlier message and `/fork` branches
-a session. Whether `/rewind` also restores files is not documented; the session
-directory has a `snapshots/` subfolder _(source)_, which suggests file
-snapshots. _(measure in M1.)_ AH time travel relies on its own FS snapshots plus
-the `PostToolUse` hook, as for other agents.
+a session. `/rewind` restores files too, when asked (measured with 0.7.6,
+§ Measured behaviour): it picks a user message, previews the files the turns
+after it changed (`[created] g.txt`), then offers the scope **Conversation
+only** (the default) or **Conversation and files**, and a final confirmation
+that skips files changed since the preview. AH time travel still relies on its
+own FS snapshots plus the `PostToolUse` hook, as for other agents: the agent's
+rewind covers only the files its own tools changed.
 
 ## Session continuation (conversation resume)
 
@@ -374,18 +377,28 @@ variable `MINIMAX_API_KEY`:
 | `minimax-cn`             | `https://api.minimax.cn/anthropic/v1` | China                                       |
 | `minimax-cn-coding-plan` | `https://api.minimax.cn/anthropic/v1` | China, plan pricing                         |
 
-Gaps to close (M22), none of which blocks the native adapter:
+The gaps M22 closed (none of which blocks the native adapter):
 
-1. `minimax` is a models.dev id, so OpenCode resolves it (unlike `kimi-code`),
-   but a Token Plan key is a plan credential; `minimax-coding-plan` is the
-   matching id (same endpoint; plan pricing and model list). Decide whether to
-   re-key the member or alias both.
-2. No region: a China-region (`minimaxi.com` / `minimax.cn`) key has no member.
-   The onboarding contract needs a region companion and the `-cn` ids.
-3. `provider_env_keys` (`crates/ah-agents/src/opencode.rs`) has no MiniMax
-   entry, so `MINIMAX_API_KEY` is never exported from the account.
-4. `opencode_policy_model_for_provider` pins no model for MiniMax, so the
-   OpenCode default can pick a non-MiniMax model.
+1. **Member id — decided: re-key to `minimax-coding-plan`.** A Token Plan
+   key is a plan credential, and `minimax-coding-plan` is models.dev's id for
+   it (same endpoint as `minimax`, plan pricing and model list), as Z.ai's
+   plan is sealed under `zai-coding-plan`. `ah accounts add minimax` seals
+   new keys there (`KeyPlan::opencode_member`); the limit collector
+   (`account_ref::OPENCODE_COLLECTOR_KEYS`) and the coding-plan member list
+   (`provider_headers::CODING_PLAN_OPENCODE_MEMBERS`) read both ids, so an
+   account sealed under `minimax` before the change keeps working.
+2. **Region.** The MiniMax recipe declares an optional companion `region`
+   (`global`, the default, or `cn`; `ah accounts add minimax --field
+   region=cn`, an optional field of the onboarding descriptor). A China key
+   is sealed under `minimax-cn-coding-plan` (`api.minimax.cn`). It is stored
+   **unverified**: the Token Plan remains collector reads the international
+   origin only (`ah_account_limits::bodies`, as for Kimi and Z.ai), which
+   refuses a China account, so its limits stay unknown too. A region other
+   than those two is refused before any request.
+3. `provider_env_keys` (`crates/ah-agents/src/opencode.rs`) exports
+   `MINIMAX_API_KEY` for all four ids.
+4. `opencode_policy_model_for_provider` pins `minimax/MiniMax-M3`, which all
+   four providers offer.
 
 ## Agent Harbor Output Options Mapping
 
@@ -480,8 +493,11 @@ pointing into a temporary directory).
   the telemetry reporter (`/meerkat-reporter/api/report`), even with
   `dataContribution.enabled: false`. With `MAVIS_REGION=en` the same `exec`
   opens `agent.minimax.io:443` and `models.dev:443` instead. A refused tunnel
-  does not fail a `custom_provider` turn. No update host was contacted (a
-  Nix-store install cannot self-update, above). Hosts per region, from the bundle: agent services
+  does not fail a `custom_provider` turn. Behind that proxy no separate update
+  host was seen; with direct network access the TUI announces a newer
+  release (`A new version of MCode is available … Run '/update' to install
+  MCode 0.7.9`), so the version check rides on one of the hosts above (a
+  Nix-store install still cannot apply the update). Hosts per region, from the bundle: agent services
   `agent.minimax.io` / `agent.minimax.cn` (model catalog, skill hub
   `/minimax-cloud/api/v1/skill-hub`, the account LLM gateway
   `/mavis/api/v1/llm/v1`, OAuth client metadata
@@ -503,6 +519,20 @@ pointing into a temporary directory).
   `permission_mode`, and a `transcript_path` under
   `/tmp/minimax-plugin-hooks/transcripts/`). The matcher `Bash|Write|Edit`
   selects `Write` calls.
+- **Plan Mode and approvals in the TUI** (2026-11-25, 80x24 PTY): with
+  `permissionMode: default` the status bar shows `Ask`; `Shift+Tab` in an
+  idle composer adds a `PLAN next` badge before it (`~/work │ PLAN next │ Ask
+  │ …`), so Plan Mode is armed for the next prompt. In `Ask` mode a harmless
+  `bash` call (`echo hi > f.txt`) runs without an approval prompt. A call
+  that needs one (`rm old.log`) never showed it: in four runs the TUI died of
+  the teardown abort below as the turn started, so the approval prompt is
+  not captured yet.
+- **`/rewind`** (2026-11-25, TUI, `bypassPermissions`): after a turn whose
+  `write` created `g.txt` in a workspace that already held `keep.txt`,
+  `/rewind` → the prompt → the preview (`1 turn affected · 1 file`,
+  `[created] g.txt`) → scope **Conversation and files** → **Confirm rewind**
+  left the workspace with `keep.txt` only: the created file was removed and
+  the other file kept.
 - **Teardown abort**: about a third of runs die with SIGABRT in
   better-sqlite3's teardown, in fresh and reused data dirs alike
   (`issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`).
