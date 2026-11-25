@@ -42,6 +42,7 @@ import {
   type PoliciesCodified,
   type GitActivity,
   type ModelUsage,
+  type TokensByModel,
   type ResponseHistogram,
   type SessionsBreakdown,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
@@ -281,10 +282,10 @@ export function acceptAttention(body: unknown): OperatorAttention | null {
 }
 
 /** Accepts G10: `{"models": [...]}`. */
-export function acceptByModel(body: unknown): ModelUsage[] | null {
+export function acceptByModel(body: unknown): TokensByModel | null {
   if (!isObject(body) || !Array.isArray(body['models'])) return null;
   const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
-  return (body['models'] as unknown[]).filter(isObject).map(m => ({
+  const models: ModelUsage[] = (body['models'] as unknown[]).filter(isObject).map(m => ({
     model: String(m['model'] ?? ''),
     provider: String(m['provider'] ?? ''),
     billing: m['billing'] === 'api' ? 'api' : 'subscription',
@@ -296,6 +297,8 @@ export function acceptByModel(body: unknown): ModelUsage[] | null {
     api_rate_equivalent_usd:
       typeof m['api_rate_equivalent_usd'] === 'number' ? m['api_rate_equivalent_usd'] : null,
   }));
+  const cost = body['subscription_cost_usd'];
+  return { models, subscription_cost_usd: typeof cost === 'number' ? cost : null };
 }
 
 /** Accepts G11: `{"groups": [{"project", "agent", "working", "waiting"}]}`. */

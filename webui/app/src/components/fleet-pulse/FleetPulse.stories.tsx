@@ -18,7 +18,7 @@
 
 import { For, onMount } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { expect, userEvent, within } from 'storybook/test';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import { StorybookProviders } from '../../stories/MockProviders';
 import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
@@ -224,7 +224,31 @@ export const SidebarOldestWait: Story = {
 // ---- The dialog -----------------------------------------------------------
 
 /** The overview: vital signs, balance, remedies, fleet rows. */
-export const DialogOnTarget: Story = { render: () => sidebar('onTarget', { open: 'overview' }) };
+/**
+ * The dialog's root. Its play function checks the fold: the verdict's
+ * bottom edge is inside the dialog's visible body without scrolling
+ * (scripts/check-fleet-dialog-fold.mjs runs the same check at a 600 px tall
+ * viewport, the minimum supported).
+ */
+export const DialogOnTarget: Story = {
+  render: () => sidebar('onTarget', { open: 'overview' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const doc = canvasElement.ownerDocument;
+    const verdict = await waitFor(() => {
+      const el = doc.querySelector<HTMLElement>('[data-testid=fleet-headline]');
+      if (!el) throw new Error('no verdict yet');
+      return el;
+    });
+    let body: HTMLElement | null = verdict.parentElement;
+    while (body && !['auto', 'scroll'].includes(getComputedStyle(body).overflowY))
+      body = body.parentElement;
+    const visible = Math.min(
+      (body ?? doc.documentElement).getBoundingClientRect().bottom,
+      doc.defaultView!.innerHeight,
+    );
+    await expect(verdict.getBoundingClientRect().bottom).toBeLessThanOrEqual(visible);
+  },
+};
 
 /** Above target, compute-bound: rent and reclaim remedies. */
 export const DialogAboveTarget: Story = { render: () => sidebar('above', { open: 'overview' }) };

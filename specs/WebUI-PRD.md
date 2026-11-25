@@ -39,13 +39,6 @@ and thresholds. Budget administration specs that quote dollars on user-facing
 cards ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md), draft) are to be
 reconciled with this requirement before they are implemented.
 
-☐ **Proposed exception (2026-11-25, awaiting the operator):** the fleet
-dialog's Token burn details show the API-rate equivalent of the tokens a
-subscription served, per model and in total, labelled as an equivalent and
-not as spend; the operator asked for it ("It can show API rate equivalent
-money spent when the user is using subscriptions",
-[Fleet-Summary.md → The tree of details](Fleet-Balance/Fleet-Summary.md#the-tree-of-details)).
-
 **Exception, approved by the operator on 2026-11-12 (the status-row cost
 features) and on 2026-11-14 (the compact cost chip).** The session viewer
 status row's cost features, which the WebUI offers as the TUI does

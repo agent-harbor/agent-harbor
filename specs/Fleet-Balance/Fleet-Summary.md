@@ -71,7 +71,8 @@ touches the part named here.
 | Near the practical limit: the operator binds, resolved without you ≥ 80 % over ≥ 20 answers, active time ≥ 25 h a week; then the verdict reassures and no remedy asks for answers                                                                                                                                         | **Settled** (the operator, 2026-11-25)                                                           | [Remedies.md → Near the practical limit](Remedies.md#near-the-practical-limit)                                                                                                                                            | Show the reassuring sentence instead of the bottleneck sentence, drop `backlog.unblock`, title the remedies "If you have time"; compute it from G7 and G8 like the app until the snapshot carries it. |
 | The dialog as a tree of details: the root (indicators, bottleneck and remedies, the six "You" numbers, Capacity and waste, What changed), one open node per level, areas below their rows, an indicator's area in place of "You", the trail and Collapse all, Escape, three levels at most, `agent-harbor://fleet/<path>` | **Settled** (the operator, 2026-11-25)                                                           | [§ The tree of details](#the-tree-of-details)                                                                                                                                                                             | Show the root only (its tray presentation); a node opens the app's dialog at its path through `agent-harbor://fleet/<path>` (☐ the app's handling is built with the tray).                            |
 | The detail reads G10 to G13 (tokens per model with the API-rate equivalent, sessions per project and agent, the answer-time histogram, git activity)                                                                                                                                                                      | **Settled** as payloads, **proposed** as metric names (to reconcile with the metrics session)    | [§ Data sources and gaps](#data-sources-and-gaps), [fixtures](fixtures/README.md)                                                                                                                                         | Nothing in the popup: they are the app's details.                                                                                                                                                     |
-| API-rate equivalent dollars in the Token burn area                                                                                                                                                                                                                                                                        | **Moving**: a proposed exception to WUI-AREQ1, awaiting the operator                             | [§ The tree of details](#the-tree-of-details), [WebUI-PRD.md → WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)                                                                                            | Show no dollars.                                                                                                                                                                                      |
+| Money: "Your subscriptions saved $X vs API rates" (API-rate equivalent of subscription-served tokens less the subscriptions' prorated cost), both figures under it, each model's API-rate equivalent                                                                                                                      | **Settled** (the operator, 2026-11-25)                                                           | [§ The tree of details](#the-tree-of-details) (Money)                                                                                                                                                                     | Show the saving as one line under the header ("Subscriptions saved $15.7k this week") when G10 and a recorded price are served; nothing else in money.                                                |
+| The root's layout: the three indicators side by side (32 px charts, the CPU pager), You (four numbers), the verdict above the fold at 600 px tall and down to 400 px wide, a tile click highlighting without opening                                                                                                      | **Settled** (the operator, 2026-11-25)                                                           | [§ The tree of details](#the-tree-of-details) (The root, The fold)                                                                                                                                                        | Keep the verdict in the first screen of the popup; the popup's own order stays its tray presentation's.                                                                                               |
 | The away-hours remedy: evidence of accounts and machines unused while you are away; "Ask the manager to use the hours you're away"                                                                                                                                                                                        | **Moving**: defined on the branch `ux-away-policy` (TODO)                                        | [Remedies.md → Away hours](Remedies.md#away-hours)                                                                                                                                                                        | List it like any remedy, by its summary line, when the server offers it; compute nothing of it in the popup.                                                                                          |
 | The per-machine CPU profile (one point per executor, sorted)                                                                                                                                                                                                                                                              | **Settled**, the app's compute drill-down only                                                   | [§ Fleet CPU profile](#fleet-cpu-profile)                                                                                                                                                                                 | Do not build in the popup.                                                                                                                                                                            |
 | The balance square, its factor rows, the three factor bars of 2026-11-18, the header's burn sparkline, the fleet rows as a section                                                                                                                                                                                        | **Superseded** (2026-11-25); the square is removed from the code                                 | [§ The balance square](#the-balance-square), [§ The dialog](#the-dialog) (Dropped)                                                                                                                                        | Do not build.                                                                                                                                                                                         |
@@ -104,6 +105,10 @@ touches the part named here.
   indicators' details take the place of the "You" numbers; commits and
   lines changed join them; G10 to G13 specify the detail reads; the tray
   shows the root and links into the tree.
+- 2026-11-25: the root reordered (the operator: "I was imaging the 3 of
+  them sitting side by side. We really need to make sure that the verdict
+  is above the fold"), with a fold check; money settled as the
+  subscriptions' saving vs API rates.
 - 2026-11-25: the away-hours remedy's evidence and row ("Ask the manager
   to use the hours you're away"); its definition is the branch
   `ux-away-policy`'s.
@@ -839,6 +844,9 @@ this content in a 360 px window, top to bottom:
 - **Header**: the vital signs in words, as the tooltip gives them with its
   `degraded` suffix ("12 active · 3 waiting · answer 4m", then "3.4k tok/s ·
   88% on 5 machines").
+- **Saving** (the operator, 2026-11-25): one line under the header,
+  "Subscriptions saved $15.7k this week" ([§ The tree of details → Money](#the-tree-of-details)),
+  when G10 and a recorded price are served; otherwise nothing.
 - **Indicators**: the three, each a 24 px plot of the last hour (no window
   switch, no axes: the numbers are printed above each plot), the sessions'
   two lines, the burn against its target line, the CPU's three loads against
@@ -1193,102 +1201,59 @@ below themselves.
   fourth would scroll its row out of sight; what is deeper belongs on its
   own page, linked from the area.
 
-**The root** (the first screen), top to bottom:
+**The root** (the first screen). The operator, 2026-11-25 (verbatim):
 
-1. **Indicators** (questions 1, 2 and 6): the strip's three tiles in detail,
-   each a plot 96 px tall with a value axis and the window's start, middle
-   and end times, under a **1h / 24h** window switch (a radio group; 1 h is
-   the strip's own window, 24 h reads G1 and G4's history, averaged into
-   5-minute buckets, the CPU's highest and lowest kept as the bucket's
-   extremes):
-   - **Sessions**: working (solid step line) and waiting on you (dashed step
-     line in the waiting colour) on one scale, headed by "14 working · 3
-     waiting on you · you answer in 4m (median of 37 in 24 h)";
-   - **Token burn**: tokens per second as a monotone curve over a faint
-     area, the target a 1 px rule with its legend ("Target 3.9k tok/s"),
-     headed by the grade's glyph, the rate and the grade in words;
-   - **Fleet CPU**: headed by the average, the highest and the lowest load
-     and the executors' status ("6 executors, all online" in the success
-     colour, "1 of 6 executors offline" in the error colour), in one of two
-     views chosen by a **dot pager** under the plot (two radio buttons drawn
-     as dots, ● and ○, "Over time" and "Each machine now"):
-     - **Over time**: the tile's three loads ([§ Fleet CPU over time](#fleet-cpu-over-time))
-       with a load axis (0 %, the 75 % ideal, the window's highest load
-       rounded up to 25 %), a visually hidden table of the latest samples;
-     - **Each machine now**: one bar per machine, sorted by load with the
-       most loaded at the left and the offline machines as a dotted
-       baseline at the right end ([§ Fleet CPU profile](#fleet-cpu-profile)'s
-       order and width rules, drawn as bars; `CpuBars`), the ideal a 1 px
-       rule, what rises above it amber to red. Hovering a bar, or focusing
-       the plot and moving with the left and right arrows (Home, End),
-       shows the machine's **hostname, load, busy share, pressure and cores**
-       ("mac-01: load 172%, busy 97%, pressure 75%, 10 cores, overloaded";
-       a pixel column of several machines names the first and last and
-       their count), and the same words are the plot's accessible
-       description. A visually hidden table lists the machines.
+<!-- cspell:disable -->
 
-     The choice is the user's **`ui.fleet.cpuView`** (`series`, the
-     default, or `machines`; `?cpuView=` overrides it for a page), kept on
-     the device. ☐ Synced with the account like `ui.theme` once
-     `/api/v1/user/preferences` serves a `fleet_cpu_view` field (a server
-     change, not yet made). The pager is only on the CPU indicator: the
-     sessions and the burn have no present-moment view that says more than
-     their latest value, already printed in their heading.
+> The current detailed indicators are way too large. I was imaging the 3 of
+> them sitting side by side. We really need to make sure that the verdict is
+> above the fold. I think the compact You section should be above the
+> verdict.
 
-   **The tile that opened the dialog is in focus**: its panel is outlined in
-   the brand colour on the inset surface and scrolled into view (the scroll
-   follows `ui.motion`, [Design-System.md → Motion](../Design-System/Design-System.md)),
-   so clicking a tile visibly zooms into it; opened otherwise, no panel is
-   in focus. Where the history is a gap, a panel draws what the page has
-   recorded and says "Since this page opened." with the gap's need.
+<!-- cspell:enable -->
 
-2. **The bottleneck** (question 3): one sentence,
-   [the bottleneck sentence](#balance) ("The current bottleneck is your
-   answers: 9 sessions can run; 14 could without it."), then **what would
-   help** (question 5): up to three remedies, each its
-   [summary line](Remedies.md#the-summary-line), an outcome first ("Make
-   Agent Harbor more autonomous by letting the manager answer routine
-   permission prompts"), the first one highlighted, each a button to its
-   `href`. Without the balance: "The current bottleneck is not measured
-   yet." and the gap's need; without remedies, their unavailable panel.
-   **Near the practical limit** ([Remedies.md → Near the practical
-   limit](Remedies.md#near-the-practical-limit)) the sentence reassures
-   instead: "The fleet is running close to what's practically possible:
-   the manager already resolves 86% of blocked sessions on its own, and
-   you've been active 41 h over the last 7 days.", the bottleneck sentence
-   follows in the secondary text colour with "That is expected at this
-   level of autonomy.", `backlog.unblock` ("Get 13 sessions moving again by
-   answering them") is not listed, the others follow "If you have time" and
-   none is highlighted, and with none left: "Nothing to do: this is a
-   healthy load."
-3. **The bottleneck** (question 3): the bottleneck sentence ("The current
-   bottleneck is your answers: 9 sessions can run; 14 could without it."),
-   then **what would help** (question 5): up to three remedies, each its
-   [summary line](Remedies.md#the-summary-line), the first highlighted, each
-   a button to its `href`. Near the practical limit the sentence reassures
-   instead ([Remedies.md → Near the practical
-   limit](Remedies.md#near-the-practical-limit)): "The fleet is running
-   close to what's practically possible: …", the bottleneck sentence in
-   secondary text with "That is expected at this level of autonomy.", no
-   `backlog.unblock`, the rest after "If you have time". The away-hours
-   remedy ("Ask the manager to use the hours you're away: 41 session-hours
-   of capacity went unused while you were away this week") stays first and
-   highlighted there, because it asks for no more of the operator; ☐
-   TODO(ux-away-policy): its definition and names
-   ([Remedies.md → Away hours](Remedies.md#away-hours)). The evidence: in
-   the hours with no active second (G8), `min(inference, compute) −
-running` per balance sample (G3), in session-hours
-   (`webui/shared/src/lib/fleet-summary/away-activities.ts`).
-4. **You**: six numbers over the activity span (7 days by default): **Your
-   answers**, **Resolved without you**, the **median answer** (24 h),
-   **active time**, **commits** and **lines changed** (+added −removed). Each
-   but the median is a node.
-5. Two root nodes as rows: **Capacity and waste** and **What changed**.
+Top to bottom:
 
-**An indicator's details take the place of "You"** (the operator: "in the
-place where the vanity metrics are being shown by default"): selecting an
-indicator's **Details ›** (or its strip tile) outlines the indicator and
-shows its area where the six numbers were; closing it brings them back.
+1. **The indicators, side by side**: three tiles in one row, each a third
+   of the dialog: the indicator's name and **Details ›** (its node), its
+   number in large type ("14 working", "3.3k tok/s", "62% average"), one line
+   of words ("3 waiting · answer 4m", "▼ 86% of target", "6 executors online"
+   in the success colour or "1 of 6 offline" in the error colour), and a
+   **32 px chart of the last hour** (about three times the strip tile's)
+   with "−1h" and "now" as its only axis labels: the sessions' two step
+   lines, the burn against its target rule, the CPU's three loads against
+   the ideal. The CPU tile keeps its **dot pager** (● ○, "Over time" and
+   "Each machine now", `ui.fleet.cpuView`); its machines view is the bars at
+   32 px with the same hover and keyboard readout. Below a dialog width of
+   380 px the tiles stack, each a row with its numbers at the left and its
+   chart at the right, without the time labels; the "You" numbers take two
+   columns below 420 px.
+2. **You**: four numbers over the activity span (7 days by default):
+   **Resolved without you**, **Your answers** (the median answer of 24 h
+   under it), **Active time** and **Commits** (lines added and removed under
+   it). Each is a node.
+3. **The bottleneck** (question 3): the bottleneck sentence and **what would
+   help** (question 5), as before; near the practical limit, the reassuring
+   sentence ([Remedies.md → Near the practical
+   limit](Remedies.md#near-the-practical-limit)).
+4. Two root nodes as rows: **Capacity and waste** and **What changed**.
+
+**The fold.** The verdict is visible without scrolling, with nothing open,
+at the dialog's default size and at the **minimum supported viewport of
+600 px tall**, at widths down to 400 px.
+`webui/app/scripts/check-fleet-dialog-fold.mjs` measures the verdict's
+bottom edge against the bottom of the dialog's visible body in five
+dialog states at 1280 × 600, 1280 × 800, 480 × 600 and 400 × 700 and fails
+when it is below; the `components-fleetpulse--dialog-on-target` story's
+play function makes the same check at the story's viewport. So that it
+holds when the dialog opens from a strip tile, a tile click **highlights**
+its indicator (outlined) without opening its details; its **Details ›**
+opens them. An open node moves the verdict down by design: the user chose
+to read further.
+
+**An indicator's details open below the row of indicators** (above "You"
+and the verdict, pushing them down): the indicator's large plot with axes
+and its **1h / 24h** window switch, then its kind's detail below.
 
 **Each node's area:**
 
@@ -1307,13 +1272,37 @@ Every area shows its read's unavailable state while the read is a gap;
 today all of G10 to G13 are, so on a server of today the areas name what
 each needs.
 
-**API-rate equivalent money.** The Token burn area prints dollars:
-☐ a proposed exception to
-[WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui) (no dollar
-costs in the UI), from the operator's words above; its approved exceptions
-(the task page's cost features) show API-equivalent figures the same way.
-Until the operator confirms it, the figure is labelled as an equivalent and
-never as spend.
+**Money: what the subscriptions saved.** The operator, 2026-11-25
+(verbatim):
+
+<!-- cspell:disable -->
+
+> In the particular popup here, I think the user alreayd knows how much they
+> are paying for subscriptions. We can show this if there is room (the user
+> may actually not know it if they have set up agent harbor to acquire new
+> subscriptions automatically), but many users do care just exactly how much
+> their subscription is saving them.
+
+<!-- cspell:enable -->
+
+The Token burn area leads with **"Your subscriptions saved $X vs API rates
+over the last 7 days."**: the API-rate equivalent of the tokens the
+subscriptions served (the sum of `api_rate_equivalent_usd` over the models
+billed `subscription`, cost lineage `apiEquivalentUsd`) less what the
+subscriptions cost over the same days (G10's `subscription_cost_usd`, cost
+lineage `realUsd`), never below zero. **Proration**: each subscription's
+price per billing period, from the recorded cost inputs of
+[Fleet-Economics.md](Fleet-Economics.md#cost-inputs), times the window's
+days over the period's days (30.44 for a monthly plan), summed over the
+subscriptions active in the window. Under it, one line gives both figures
+("Their tokens were worth $15.9k at API rates; the subscriptions cost $184
+over the same days"), because a user whose subscriptions Agent Harbor
+acquires automatically may not know what they pay. Each model's row shows
+its API-rate equivalent, labelled "At API rates". Without a recorded price
+the area says the saving is unknown and shows the equivalent alone. Money in
+the UI follows [WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)
+as the operator revised it (2026-11-25: subscription-equivalent dollars,
+API-rate equivalents in detail views, savings).
 
 #### The operator's numbers
 

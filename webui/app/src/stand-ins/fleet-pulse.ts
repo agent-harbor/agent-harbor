@@ -42,7 +42,13 @@ import type { SeriesPoint } from '@agent-harbor/webui-shared/lib/charts/series-g
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 import { cpuStat, type CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 
-import { gitActivity, modelUsage, responseHistogram, sessionsBreakdown } from './fleet-detail-data';
+import {
+  gitActivity,
+  modelUsage,
+  responseHistogram,
+  sessionsBreakdown,
+  subscriptionCost,
+} from './fleet-detail-data';
 
 import type {
   ActivitySink,
@@ -920,7 +926,10 @@ export function createStandInFleetPulseServices(
       if (scenario === 'loading') return pending();
       if (!synthetic) return gap('by-model');
       const f = frameAt(shape, now());
-      return ready(modelUsage(f.tokensPerSec * 0.8, f.tokensPerSec, (to - from) / 1000));
+      return ready({
+        models: modelUsage(f.tokensPerSec * 0.8, f.tokensPerSec, (to - from) / 1000),
+        subscription_cost_usd: subscriptionCost((to - from) / 1000),
+      });
     },
     sessionsBreakdown: () => {
       if (scenario === 'loading') return pending();

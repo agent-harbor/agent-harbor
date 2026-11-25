@@ -47,7 +47,13 @@ import {
   syntheticCpu,
 } from './fleet-sim-balance';
 import { attentionSteps, awayInputs, policiesCodified, responseSteps } from './fleet-sim-operator';
-import { gitActivity, modelUsage, responseHistogram, sessionsBreakdown } from './fleet-detail-data';
+import {
+  gitActivity,
+  modelUsage,
+  responseHistogram,
+  sessionsBreakdown,
+  subscriptionCost,
+} from './fleet-detail-data';
 
 /** Commits a day the simulated operator and their fleet make. */
 const COMMITS_PER_DAY: Record<SimScenario, number> = {
@@ -573,7 +579,10 @@ export function createSimFleetPulseServices(
       if (today) return gap('by-model');
       const h = sim.history();
       const mean = h.length ? h.reduce((a, s) => a + s.tokensPerSec, 0) / h.length : 0;
-      return ready(modelUsage(mean, sim.frame().tokensPerSec, (to - from) / 1000));
+      return ready({
+        models: modelUsage(mean, sim.frame().tokensPerSec, (to - from) / 1000),
+        subscription_cost_usd: subscriptionCost((to - from) / 1000),
+      });
     },
     sessionsBreakdown: () => {
       if (today) return gap('sessions-breakdown');

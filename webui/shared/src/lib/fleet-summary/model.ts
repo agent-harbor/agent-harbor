@@ -165,6 +165,18 @@ export interface ModelUsage {
   api_rate_equivalent_usd: number | null;
 }
 
+/** G10's whole body: the models, and what the subscriptions cost over the window. */
+export interface TokensByModel {
+  models: ModelUsage[];
+  /**
+   * The subscriptions' cost over the window (USD): each subscription's price
+   * per billing period, prorated to the window's days (`price × days /
+   * period days`), from the recorded cost inputs (Fleet-Economics.md, cost
+   * lineage `realUsd`); `null` when no price is recorded.
+   */
+  subscription_cost_usd: number | null;
+}
+
 /** G11, `GET /api/v1/sessions/breakdown?group_by=project,agent`: sessions now, per project and agent. */
 export interface SessionsBreakdown {
   groups: Array<{ project: string; agent: string; working: number; waiting: number }>;

@@ -31,7 +31,13 @@ import type {
 import { createFleetSim, type FleetSim, type SimScenario } from './fleet-sim';
 import { simBalance, simHistory, simRemedies } from './fleet-sim-balance';
 import { attentionSteps, awayInputs, policiesCodified, responseSteps } from './fleet-sim-operator';
-import { gitActivity, modelUsage, responseHistogram, sessionsBreakdown } from './fleet-detail-data';
+import {
+  gitActivity,
+  modelUsage,
+  responseHistogram,
+  sessionsBreakdown,
+  subscriptionCost,
+} from './fleet-detail-data';
 
 export const FIXTURE_SEED = 11;
 export const FIXTURE_SCENARIOS = ['calm', 'busy', 'overloaded', 'away', 'limit', 'today'] as const;
@@ -270,6 +276,7 @@ function tokensByModel(sim: FleetSim) {
     from: iso(sim.now() - WEEK),
     to: iso(sim.now()),
     models: modelUsage(mean, sim.frame().tokensPerSec, WEEK / 1000),
+    subscription_cost_usd: subscriptionCost(WEEK / 1000),
   };
 }
 

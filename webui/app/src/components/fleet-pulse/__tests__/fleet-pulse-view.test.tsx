@@ -168,9 +168,9 @@ describe('the dialog', () => {
       expect(
         within(indicators).getByTestId(`fleet-indicator-${id}`).hasAttribute('data-focused'),
       ).toBe(false);
-    expect(within(dialog).getByTestId('fleet-chart-sessions')).toBeTruthy();
-    expect(within(dialog).getByTestId('fleet-chart-burn')).toBeTruthy();
-    await within(dialog).findByTestId('fleet-chart-cpu');
+    expect(within(dialog).getByTestId('fleet-tile-chart-sessions')).toBeTruthy();
+    expect(within(dialog).getByTestId('fleet-tile-chart-burn')).toBeTruthy();
+    await within(dialog).findByTestId('fleet-tile-chart-cpu');
     // The verdict, then the remedies as outcomes.
     expect(within(dialog).getByTestId('fleet-headline').textContent).toBe(
       'The current bottleneck is ready work: 6 sessions can run; 14 could without it.',
@@ -200,21 +200,21 @@ describe('the dialog', () => {
     const { strip } = mount('above');
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
     fireEvent.click(strip());
-    await screen.findByTestId('fleet-chart-cpu');
+    await screen.findByTestId('fleet-tile-chart-cpu');
     fireEvent.click(screen.getByTestId('fleet-cpu-view-machines'));
     expect(screen.getByTestId('fleet-cpu-view-machines').getAttribute('aria-checked')).toBe('true');
-    const bars = await screen.findByTestId('fleet-chart-cpu-machines');
+    const bars = await screen.findByTestId('fleet-tile-cpu-machines');
     const svg = bars.querySelector('svg')!;
     expect(Number(svg.dataset['bars'])).toBe(6);
     fireEvent.keyDown(svg, { key: 'Home' });
     // The most loaded machine first: its name, load, pressure and cores.
-    expect(screen.getByTestId('fleet-chart-cpu-machines-readout').textContent).toMatch(
+    expect(screen.getByTestId('fleet-tile-cpu-machines-readout').textContent).toMatch(
       /^mac-01: load 172%, busy 97%, pressure \d+%, 10 cores, overloaded$/,
     );
     expect(svg.getAttribute('aria-description')).toMatch(/^mac-01: load 172%/);
     expect(localStorage.getItem('ah.ui.fleet.cpuView')).toBe('machines');
     fireEvent.click(screen.getByTestId('fleet-cpu-view-series'));
-    await screen.findByTestId('fleet-chart-cpu');
+    await screen.findByTestId('fleet-tile-chart-cpu');
   });
 
   it('summarizes you over the last 7 days, and opens your activity on demand', async () => {
@@ -241,27 +241,38 @@ describe('the dialog', () => {
     const { strip } = mount('onTarget');
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
     fireEvent.click(strip().querySelector<HTMLElement>('[data-cell="burn"]')!);
-    // The burn's details take the place of your numbers.
+    // The tile is highlighted, its details closed so the verdict stays above the fold.
+    expect((await screen.findByTestId('fleet-indicator-burn')).hasAttribute('data-focused')).toBe(
+      true,
+    );
+    expect(screen.queryByTestId('fleet-area-burn')).toBeNull();
+    fireEvent.click(screen.getByTestId('fleet-node-burn'));
+    // The burn's details open below the indicators, above your numbers and the verdict.
     const area = await screen.findByTestId('fleet-area-burn');
-    expect(screen.queryByTestId('fleet-operator-summary')).toBeNull();
+    expect(screen.getByTestId('fleet-operator-summary')).toBeTruthy();
+    expect(within(area).getByTestId('fleet-chart-burn')).toBeTruthy();
     await within(area).findByTestId('fleet-burn-models');
     expect(within(area).getAllByRole('row').length).toBeGreaterThan(2);
     expect(within(area).getByTestId('fleet-burn-equivalent').textContent).toMatch(/at API rates/);
+    expect(within(area).getByTestId('fleet-burn-savings').textContent).toMatch(
+      /^Your subscriptions saved \$[\d.]+k? vs API rates over the last 7 days\.$/,
+    );
     expect(screen.getByTestId('fleet-trail').textContent).toContain('Token burn');
-    // Closing it brings your numbers back; a number opens below its row, a repository below that.
+    // A number opens below its row, a repository below that.
     fireEvent.click(screen.getByTestId('fleet-area-close-burn'));
     fireEvent.click(await screen.findByTestId('fleet-node-commits'));
     const repo = await screen.findByTestId('fleet-node-repo:agent-harbor');
     fireEvent.click(repo);
     await screen.findByTestId('fleet-repo-agent-harbor-languages');
     expect(screen.getByTestId('fleet-dialog').dataset['path']).toBe('commits/repo:agent-harbor');
+    expect(screen.getByTestId('fleet-lines-languages')).toBeTruthy();
+    // Escape closes the deepest node, not the dialog.
+    fireEvent.keyDown(screen.getByTestId('fleet-repo-agent-harbor-languages'), { key: 'Escape' });
+    expect(screen.getByTestId('fleet-dialog').dataset['path']).toBe('commits');
     // Opening a sibling closes the other: one open node per level.
-    fireEvent.click(screen.getByTestId('fleet-node-lines'));
+    fireEvent.click(screen.getByTestId('fleet-node-active'));
     expect(screen.queryByTestId('fleet-area-commits')).toBeNull();
-    await screen.findByTestId('fleet-lines-languages');
-    // Escape closes the deepest node, not the dialog; Collapse all closes the rest.
-    fireEvent.keyDown(screen.getByTestId('fleet-lines-languages'), { key: 'Escape' });
-    expect(screen.queryByTestId('fleet-area-lines')).toBeNull();
+    await screen.findByTestId('fleet-area-active');
     expect(screen.getByTestId('fleet-dialog')).toBeTruthy();
     fireEvent.click(screen.getByTestId('fleet-node-capacity'));
     fireEvent.click(screen.getByTestId('fleet-collapse-all'));
@@ -272,6 +283,7 @@ describe('the dialog', () => {
     const { strip } = mount('onTarget');
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
     fireEvent.click(strip());
+    fireEvent.click(await screen.findByTestId('fleet-node-cpu'));
     const day = await screen.findByTestId('fleet-indicator-range-24h');
     fireEvent.click(day);
     expect(day.getAttribute('aria-checked')).toBe('true');

@@ -60,7 +60,7 @@ import {
   type Feed,
   type FleetGap,
   type GitActivity,
-  type ModelUsage,
+  type TokensByModel,
   type OperatorAttention,
   type OperatorHistory,
   type PoliciesCodified,
@@ -248,7 +248,7 @@ export interface FleetPulseVM {
   /** Opens a whole path (a deep link: `agent-harbor://fleet/<path>`). */
   openPath(path: readonly string[]): void;
   /** Tokens per model over the activity span (G10). */
-  tokensByModel: Accessor<Feed<ModelUsage[]>>;
+  tokensByModel: Accessor<Feed<TokensByModel>>;
   /** Sessions per project and agent now (G11). */
   sessionsBreakdown: Accessor<Feed<SessionsBreakdown>>;
   /** The answer-time distribution over the activity span (G12). */
@@ -316,7 +316,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
       ? (p[1].slice('factor:'.length) as Factor)
       : 'overview';
   });
-  const [tokensByModel, setTokensByModel] = createSignal<Feed<ModelUsage[]>>(LOADING);
+  const [tokensByModel, setTokensByModel] = createSignal<Feed<TokensByModel>>(LOADING);
   const [breakdown, setBreakdown] = createSignal<Feed<SessionsBreakdown>>(LOADING);
   const [histogram, setHistogram] = createSignal<Feed<ResponseHistogram>>(LOADING);
   const [git, setGit] = createSignal<Feed<GitActivity>>(LOADING);
@@ -326,8 +326,12 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const [accountHistory, setAccountHistory] = createSignal<Feed<AccountUsageSeries[]>>(LOADING);
   const [operatorHistory, setOperatorHistory] = createSignal<Feed<OperatorHistory>>(LOADING);
   const INDICATORS: readonly string[] = ['sessions', 'burn', 'cpu'];
+  // The indicator the dialog opened on (its tile was clicked): highlighted,
+  // its details closed so the verdict stays above the fold; an open
+  // indicator node counts too.
+  const [focusSignal, setFocusSignal] = createSignal<Indicator | null>(null);
   const focus = createMemo<Indicator | null>(() =>
-    INDICATORS.includes(path()[0] ?? '') ? (path()[0] as Indicator) : null,
+    INDICATORS.includes(path()[0] ?? '') ? (path()[0] as Indicator) : focusSignal(),
   );
   const [indicatorRange, setIndicatorRangeSignal] = createSignal<IndicatorRange>('1h');
   const [dayActivity, setDayActivity] = createSignal<Feed<ActivitySample[]>>(LOADING);
@@ -792,7 +796,8 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     open(next: DialogView = 'overview', at: Indicator | null = null) {
       batch(() => {
         setClock(now());
-        setPath(at ? [at] : next === 'overview' ? [] : ['capacity', `factor:${next}`]);
+        setFocusSignal(at);
+        setPath(next === 'overview' ? [] : ['capacity', `factor:${next}`]);
         setOpen(true);
       });
       readDay();
