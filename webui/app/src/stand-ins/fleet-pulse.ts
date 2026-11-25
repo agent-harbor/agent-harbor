@@ -476,6 +476,39 @@ export function standInBalance(
   };
 }
 
+/** What a fleet bound by the operator is offered (Operator-Remedies.md § Catalogue). */
+const OPERATOR_REMEDIES: RemedySummary[] = [
+  {
+    id: 'rem_unblock',
+    kind: 'backlog',
+    action: 'backlog.unblock',
+    pool: 'any',
+    summary: 'Get 3 sessions moving again by answering them',
+    runs_inline: true,
+    href: '/',
+  },
+  {
+    id: 'rem_delegate',
+    kind: 'operator',
+    action: 'operator.delegate',
+    pool: 'any',
+    summary:
+      'Make Agent Harbor more autonomous by letting the manager answer routine permission prompts',
+    runs_inline: false,
+    href: '/settings',
+  },
+  {
+    id: 'rem_interview',
+    kind: 'operator',
+    action: 'operator.interview',
+    pool: 'any',
+    summary:
+      'Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week',
+    runs_inline: false,
+    href: '/',
+  },
+];
+
 const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
   onTarget: [
     {
@@ -483,7 +516,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'backlog',
       action: 'backlog.unblock',
       pool: 'any',
-      summary: 'Review 2 plans waiting on you',
+      summary: 'Keep the fleet busy by reviewing the 2 plans waiting on you',
       runs_inline: true,
       href: '/',
     },
@@ -492,7 +525,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'backlog',
       action: 'backlog.hunt',
       pool: 'any',
-      summary: 'Start a spec-review hunt in agent-harbor',
+      summary: 'Keep the fleet busy by starting a spec-review hunt in agent-harbor',
       runs_inline: false,
       href: '/',
     },
@@ -501,7 +534,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'backlog',
       action: 'backlog.intake',
       pool: 'any',
-      summary: 'Import 14 untriaged issues from the tracker',
+      summary: 'Keep the fleet busy by importing 14 untriaged issues from the tracker',
       runs_inline: false,
       href: '/',
     },
@@ -512,7 +545,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'compute',
       action: 'compute.reclaim_disk',
       pool: 'any',
-      summary: 'Reclaim 180 GiB of build caches on build-02',
+      summary: 'Get more throughput by reclaiming 180 GiB of build caches on build-02',
       runs_inline: true,
       href: '/',
     },
@@ -521,7 +554,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'compute',
       action: 'compute.rent_managed',
       pool: 'any',
-      summary: 'Rent a managed 16-core executor (adds about 4 sessions)',
+      summary: 'Get more throughput by renting a managed 16-core executor (about 4 more sessions)',
       runs_inline: false,
       href: '/',
     },
@@ -532,7 +565,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'inference',
       action: 'inference.relogin',
       pool: 'any',
-      summary: 'Sign in to review-pool again',
+      summary: 'Get more quota by signing in to review-pool again',
       runs_inline: false,
       href: '/portal/account-limits',
     },
@@ -541,7 +574,7 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'inference',
       action: 'inference.upgrade_plan',
       pool: 'any',
-      summary: 'Upgrade team-pool-a to the next tier (adds about 6 sessions)',
+      summary: 'Get more quota by upgrading team-pool-a to the next tier (about 6 more sessions)',
       runs_inline: false,
       href: '/',
     },
@@ -738,7 +771,11 @@ export function createStandInFleetPulseServices(
       scenario === 'loading'
         ? pending()
         : synthetic
-          ? ready(REMEDIES[scenario as 'onTarget' | 'above' | 'below'])
+          ? ready(
+              standInBalance(scenario, now(), options.balance).pools[0]!.state.includes('operator')
+                ? OPERATOR_REMEDIES
+                : REMEDIES[scenario as 'onTarget' | 'above' | 'below'],
+            )
           : gap('remedies'),
     balanceHistory: range =>
       scenario === 'loading'

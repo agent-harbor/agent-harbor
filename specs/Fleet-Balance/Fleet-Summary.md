@@ -3,7 +3,7 @@ status: Draft
 last_updated: 2026-11-25
 ---
 
-<!-- cspell:words AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi Recalc fleetdialogconcepts -->
+<!-- cspell:words AREQ AREQs sparkline sparklines fleetpulse Δsteal Δpsi Recalc Fritsch -->
 
 # Fleet Summary
 
@@ -14,18 +14,14 @@ last_updated: 2026-11-25
 > [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown)
 > and [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup);
 > ☐ amended (proposed 2026-11-24; operator answers of 2026-11-25 recorded in
-> [Operator-Capacity.md](Operator-Capacity.md); dialog under redesign) for
+> [Operator-Capacity.md](Operator-Capacity.md)) for
 > [FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity):
-> four capacities and the [balance square](#the-balance-square). The WebUI
-> dialog implements them (2026-11-24): the square
-> (`webui/shared/src/components/charts/BalanceSquare.tsx`), the four factor
-> rows and the operator's drill-down; the tray popup's 96 px square is ☐
-> planned. No server computes the balance or the operator supply yet (G2, G3,
-> G7, G8), so production shows their designed unavailable states.
-> ☐ **Under redesign (2026-11-25):** the dialog's and the tray popup's
-> visualization ([§ What the summary is for](#what-the-summary-is-for) is
-> the brief), and the strip's CPU tile, now a time series
-> ([§ The top row](#the-top-row)).
+> four capacities. The dialog's layout is settled (the operator,
+> 2026-11-25, [§ The dialog](#the-dialog)) and implemented in the WebUI the
+> same day; the CPU tile as a time series is accepted (2026-11-25). The tray
+> popup's presentation is ☐ being built (STL-M12 to STL-M14). No server
+> computes the balance or the operator supply yet (G2, G3, G7, G8), so
+> production shows their designed unavailable states.
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. The WebUI presentation
 > is implemented against the data the server serves today; every read below
 > marked **gap** shows its designed unavailable state until the server adds it.
@@ -43,38 +39,53 @@ still deciding, or has superseded it. "Proposed" in the spec column means the
 owning spec still awaits the operator's approval, but no open design question
 touches the part named here.
 
-| Area                                                                                                                                                                                   | Status                                                                                                                                               | Where                                                                                                                                                                                                                     | What the tray popup does today                                                                                                                                  |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Purpose: the six questions, who opens the popup and when, the constraints                                                                                                              | **Settled** (2026-11-25)                                                                                                                             | [§ What the summary is for](#what-the-summary-is-for)                                                                                                                                                                     | Judge every section against the six questions; answer questions 1 and 2 at the top.                                                                             |
-| Window, opening and closing, anchoring, platform behaviour, footprint, the daemon asleep                                                                                               | **Settled** (approved 2026-11-18)                                                                                                                    | [Fleet-Popup.md → Opening and closing](Fleet-Popup.md#opening-and-closing), [Window](Fleet-Popup.md#window), [When the daemon is asleep](Fleet-Popup.md#when-the-daemon-is-asleep), [Footprint](Fleet-Popup.md#footprint) | Build as written: 360 px, borderless, up to 560 px tall.                                                                                                        |
-| Data sources A1 to A5 and gaps G1 to G8: endpoints, request parameters and response shapes, including G4's `…/executors/cpu/history`                                                   | **Settled**                                                                                                                                          | [§ Data sources and gaps](#data-sources-and-gaps), [Fleet-Popup.md → Data feed](Fleet-Popup.md#data-feed)                                                                                                                 | Read every source at its specified path in every build, so a server that adds a read is presented without a client change.                                      |
-| Unavailable states: `404`/`405`/`501`, `401`/`403` or a body without the shape is that read's gap; no invented number, estimate or zero; the state names what is missing               | **Settled**                                                                                                                                          | [§ Data sources and gaps](#data-sources-and-gaps) (last paragraph), [Design principles](#design-principles) 4                                                                                                             | Build now: today's servers serve A1 to A5 only, so most sections show these states.                                                                             |
-| Vital signs: working and waiting sessions, burn rate and target, the burn grade (the tray classifier's thresholds), breadth and `degraded`                                             | **Settled**                                                                                                                                          | [§ Vital signs](#vital-signs)                                                                                                                                                                                             | Build the header line in words, as the tooltip gives it, with the waiting count.                                                                                |
-| Operator response latency: the median answer time over 24 h, the longest wait until G6 is served                                                                                       | **Settled** (Operator-Capacity.md proposed)                                                                                                          | [§ Operator response latency](#operator-response-latency), [Operator-Capacity.md → S1](Operator-Capacity.md#s1-response-latency)                                                                                          | Build: "answer 4m", else "longest wait 12m"; never derive answer times from items that disappear.                                                               |
-| Operator capacity: the signals, presence, the verdict and privacy                                                                                                                      | **Settled** (Operator-Capacity.md proposed)                                                                                                          | [Operator-Capacity.md](Operator-Capacity.md)                                                                                                                                                                              | Read G6 to G8 as specified; attention data only from the operator's own daemon.                                                                                 |
-| The balance's content: four supplies in sustainable sessions, the binding state, throughput, deficit, other pools, perishable surplus                                                  | **Settled** (Balance-Model.md proposed)                                                                                                              | [§ Balance](#balance), [Balance-Model.md](Balance-Model.md)                                                                                                                                                               | Read G2 and show its unavailable state; present the numbers as text only (see the visual row).                                                                  |
-| The balance's headline wording ("Limited by backlog: 6 of 14 sessions")                                                                                                                | **Moving**: the concepts word the limit in the operator's terms ("Limited by your answers")                                                          | [§ Balance](#balance), [§ The dialog](#the-dialog)                                                                                                                                                                        | Use the current headline function's wording; expect it to change with the visual concept.                                                                       |
-| Losses per factor and their names                                                                                                                                                      | **Settled**                                                                                                                                          | [§ Losses](#losses)                                                                                                                                                                                                       | Nothing in the popup: losses are drill-down content in the app.                                                                                                 |
-| Remedies: the server's one-line `summary`, `href`, `runs_inline`, the ranking, two in the tray                                                                                         | **Settled** (Remedies.md proposed)                                                                                                                   | [§ Remedies](#remedies), [Fleet-Popup.md → Remedies](Fleet-Popup.md#remedies)                                                                                                                                             | Build the list of two lines with one action each; where they sit may move.                                                                                      |
-| Fleet rows' content: machines online and their verdicts, accounts usable or at a limit or needing sign-in, work running, ready, waiting                                                | **Settled**                                                                                                                                          | [§ Fleet rows](#fleet-rows)                                                                                                                                                                                               | Build as text rows.                                                                                                                                             |
-| CPU semantics: per-executor load = util + pressure; overload by PSI, load per core or steal; the 75 % ideal                                                                            | **Settled**                                                                                                                                          | [§ Fleet CPU profile](#fleet-cpu-profile) (Per executor, Overloaded)                                                                                                                                                      | Use these definitions for any CPU number the popup prints.                                                                                                      |
-| CPU over time: the average, highest and lowest load of the online executors per sample against the ideal; the executors as a green count when all are online, else a red offline count | **Settled** (2026-11-25)                                                                                                                             | [§ Fleet CPU over time](#fleet-cpu-over-time)                                                                                                                                                                             | If the popup draws CPU, draw this series with this encoding (not the profile); whether it draws CPU at all follows the visual concept.                          |
-| The per-machine CPU profile (one point per executor, sorted)                                                                                                                           | **Moving**: out of the strip since 2026-11-25; kept only in the WebUI dialog's compute view                                                          | [§ Fleet CPU profile](#fleet-cpu-profile) (Drawing)                                                                                                                                                                       | Do not build the 120 × 16 px profile in the Machines row; print "N/M executors" and the overloaded count.                                                       |
-| Drill-downs: each factor opens the app on its drill-down (`agent-harbor://fleet/<factor>`)                                                                                             | **Settled**                                                                                                                                          | [§ Drill-downs](#drill-downs), [Fleet-Popup.md → Balance](Fleet-Popup.md#balance)                                                                                                                                         | Build the deep links; the drill-down plots stay in the app.                                                                                                     |
-| Updates in real time: stepwise redraw at the data's cadence, no animation for its own sake, pause while hidden, the `ui.motion` setting                                                | **Settled**                                                                                                                                          | [§ Updates in real time](#updates-in-real-time)                                                                                                                                                                           | Redraw per frame; honour `ui.motion` (System follows the OS's reduced-motion preference).                                                                       |
-| Accessibility: never colour alone, never dollars, names that carry the values                                                                                                          | **Settled**                                                                                                                                          | [§ Accessibility](#accessibility), [Design principles](#design-principles) 5                                                                                                                                              | Build as written.                                                                                                                                               |
-| Metrics for Prometheus and Grafana                                                                                                                                                     | **Settled** (Fleet-Observability.md planned)                                                                                                         | [Fleet-Observability.md §5.2](../Fleet-Observability.md#52-fleet-balance-and-operator-capacity-metrics)                                                                                                                   | Nothing in the popup.                                                                                                                                           |
-| **The popup's and the dialog's visual concept**: layout, sections and their order, how the limit, the slack and the day are drawn                                                      | **Moving**: concepts A (verdict first), B (the pipe) and C (the day) await the operator's pick; the recommendation is A with C's "what changed" line | [§ The dialog](#the-dialog), [§ Tray presentation](#tray-presentation)                                                                                                                                                    | Build the window and the settled content as a plain stack in the approved order (header, balance as text, fleet rows, remedies, footer); no custom graphic yet. |
-| The balance square and the four factor rows beside it                                                                                                                                  | **Moving: superseded** by the redesign (2026-11-25)                                                                                                  | [§ The balance square](#the-balance-square)                                                                                                                                                                               | Do not build.                                                                                                                                                   |
-| The three factor bars of the approved popup (2026-11-18)                                                                                                                               | **Moving: superseded** (by the square, now by the redesign)                                                                                          | [Fleet-Popup.md → Balance](Fleet-Popup.md#balance)                                                                                                                                                                        | Do not build.                                                                                                                                                   |
-| The header's 24 px burn sparkline                                                                                                                                                      | **Moving**: none of the concepts keeps it in the header                                                                                              | [Fleet-Popup.md → Header](Fleet-Popup.md#header)                                                                                                                                                                          | Skip it until the concept is chosen.                                                                                                                            |
-| The WebUI strip's tiles (sessions, tok/s, cpu) and + New                                                                                                                               | **Settled**, WebUI only                                                                                                                              | [§ The top row](#the-top-row)                                                                                                                                                                                             | Not part of the popup.                                                                                                                                          |
+| Area                                                                                                                                                                                                            | Status                                                                                           | Where                                                                                                                                                                                                                     | What the tray popup does                                                                                                                                                                        |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | --------------------------------------------------------------- |
+| Purpose: the six questions, who opens the popup and when, the constraints                                                                                                                                       | **Settled** (2026-11-25)                                                                         | [§ What the summary is for](#what-the-summary-is-for)                                                                                                                                                                     | Judge every section against the six questions.                                                                                                                                                  |
+| Window, opening and closing, anchoring, platform behaviour, footprint, the daemon asleep                                                                                                                        | **Settled** (approved 2026-11-18)                                                                | [Fleet-Popup.md → Opening and closing](Fleet-Popup.md#opening-and-closing), [Window](Fleet-Popup.md#window), [When the daemon is asleep](Fleet-Popup.md#when-the-daemon-is-asleep), [Footprint](Fleet-Popup.md#footprint) | Build as written: 360 px, borderless, up to 560 px tall.                                                                                                                                        |
+| **The popup's and the dialog's layout**: header; the three indicators; the bottleneck sentence and what would help; capacity now; going to waste; what changed (the app only)                                   | **Settled** (the operator, 2026-11-25)                                                           | [§ The dialog](#the-dialog), [§ Tray presentation](#tray-presentation)                                                                                                                                                    | Build the tray's version: header, three 24 px indicator plots of the hour, the bottleneck sentence, two remedies, the four capacity rows without trends, the first perishable line, the footer. |
+| The indicators: sessions working and waiting with the response time, the burn against its target, the CPU's three loads with the executors' status; a click opens the app's dialog with that indicator in focus | **Settled** (2026-11-25)                                                                         | [§ The dialog](#the-dialog) (Indicators), [§ Fleet CPU over time](#fleet-cpu-over-time)                                                                                                                                   | Build them from A1, A4, A5, G4 and G6; the link `agent-harbor://fleet?focus=<sessions                                                                                                           | burn | cpu>` is ☐ not yet handled by the app (to build with the tray). |
+| The bottleneck sentence: "The current bottleneck is … : n sessions can run; m could without it.", balanced, nothing can run, unknown, not measured                                                              | **Settled** (2026-11-25)                                                                         | [§ Balance](#balance)                                                                                                                                                                                                     | Use these exact wordings (`bottleneckSentence`); without G2, "The current bottleneck is not measured yet." and the gap's need.                                                                  |
+| Remedies: the summary line "<outcome> by <action>" per kind, `href`, `runs_inline`, the ranking, two in the tray                                                                                                | **Settled** (2026-11-25; Remedies.md proposed)                                                   | [Remedies.md → The summary line](Remedies.md#the-summary-line), [§ Remedies](#remedies)                                                                                                                                   | Show the server's `summary` as given; the fixtures carry the copy.                                                                                                                              |
+| Capacity now: you, accounts, machines, ready work as bars on one scale with the throughput rule; a row opens the drill-down; without the balance, what each reports today                                       | **Settled** (2026-11-25)                                                                         | [§ The dialog](#the-dialog) (Capacity now)                                                                                                                                                                                | Build the rows without trends; a row opens `agent-harbor://fleet/<factor>` (☐ not yet handled by the app).                                                                                      |
+| Going to waste: perishable surplus and other pools in deficit                                                                                                                                                   | **Settled**                                                                                      | [§ Balance](#balance), [§ The dialog](#the-dialog)                                                                                                                                                                        | Show the first perishable entry.                                                                                                                                                                |
+| What changed: the bottleneck's last changes, each held 15 minutes                                                                                                                                               | **Settled** (2026-11-25), the app only                                                           | [§ The dialog](#the-dialog)                                                                                                                                                                                               | Nothing in the popup.                                                                                                                                                                           |
+| Data sources A1 to A5 and gaps G1 to G8: endpoints, request parameters and response shapes, including G4's `…/executors/cpu/history`                                                                            | **Settled**                                                                                      | [§ Data sources and gaps](#data-sources-and-gaps), [fixtures](fixtures/README.md)                                                                                                                                         | Read every source at its specified path in every build; render the fixtures' scenarios.                                                                                                         |
+| Unavailable states: `404`/`405`/`501`, `401`/`403` or a body without the shape is that read's gap; no invented number, estimate or zero; the state names what is missing                                        | **Settled**                                                                                      | [§ Data sources and gaps](#data-sources-and-gaps), [Design principles](#design-principles) 4                                                                                                                              | Build now: today's servers serve A1 to A5 only.                                                                                                                                                 |
+| Vital signs: working and waiting sessions, burn rate and target, the burn grade (the tray classifier's thresholds), breadth and `degraded`                                                                      | **Settled**                                                                                      | [§ Vital signs](#vital-signs)                                                                                                                                                                                             | Build the header line in words, as the tooltip gives it.                                                                                                                                        |
+| Operator response latency: the median answer time over 24 h, the longest wait until G6 is served                                                                                                                | **Settled** (Operator-Capacity.md proposed)                                                      | [§ Operator response latency](#operator-response-latency)                                                                                                                                                                 | "answer 4m", else "longest wait 12m"; never derive answer times from items that disappear.                                                                                                      |
+| Operator capacity: the signals, presence, the verdict and privacy                                                                                                                                               | **Settled** (Operator-Capacity.md proposed)                                                      | [Operator-Capacity.md](Operator-Capacity.md)                                                                                                                                                                              | Read G6 to G8 as specified; attention data only from the operator's own daemon.                                                                                                                 |
+| The balance's content: four supplies in sustainable sessions, the binding state, throughput, deficit, other pools, perishable surplus                                                                           | **Settled** (Balance-Model.md proposed)                                                          | [§ Balance](#balance), [Balance-Model.md](Balance-Model.md)                                                                                                                                                               | Read G2; show its unavailable state.                                                                                                                                                            |
+| Losses per factor and their names                                                                                                                                                                               | **Settled**                                                                                      | [§ Losses](#losses)                                                                                                                                                                                                       | Nothing in the popup: drill-down content.                                                                                                                                                       |
+| CPU semantics: per-executor load = util + pressure; overload by PSI, load per core or steal; the 75 % ideal                                                                                                     | **Settled**                                                                                      | [§ Fleet CPU profile](#fleet-cpu-profile) (Per executor, Overloaded)                                                                                                                                                      | Use these for every CPU number.                                                                                                                                                                 |
+| The CPU tile: the average load at one side, the executors at the other (a green count when all are online, else a red offline count after a dashed circle), the three loads as lines against the ideal          | **Settled** (accepted by the operator, 2026-11-25)                                               | [§ Fleet CPU over time](#fleet-cpu-over-time), [§ The top row](#the-top-row)                                                                                                                                              | The popup's CPU indicator uses the same encoding.                                                                                                                                               |
+| Drill-downs: each factor opens the app on its drill-down                                                                                                                                                        | **Settled**                                                                                      | [§ Drill-downs](#drill-downs)                                                                                                                                                                                             | The plots stay in the app.                                                                                                                                                                      |
+| Motion: no animation for its own sake; every transition and scroll follows `ui.motion` (System, On, Off) and `ui.motionSpeed`, the OS reduce-motion setting where `ui.motion` is System                         | **Settled** (the operator, 2026-11-25: motion settings apply to all surfaces, the tray included) | [§ Updates in real time](#updates-in-real-time), [Design-System.md → Motion](../Design-System/Design-System.md)                                                                                                           | Follow `ui.motion` and `ui.motionSpeed` from the account's settings; the OS's reduce-motion where unset or System.                                                                              |
+| Updates in real time: stepwise redraw at the data's cadence, pause while hidden                                                                                                                                 | **Settled**                                                                                      | [§ Updates in real time](#updates-in-real-time)                                                                                                                                                                           | Redraw per frame; nothing while hidden.                                                                                                                                                         |
+| Chart rendering: anti-aliased paths, monotone curves for rates, step lines for counts, 1 px rules on whole device pixels; no device-pixel sizing (vector)                                                       | **Settled** (2026-11-25)                                                                         | [§ Charts](#charts)                                                                                                                                                                                                       | Draw the same way in Slint: anti-aliased paths, rules snapped to device pixels.                                                                                                                 |
+| Accessibility: never colour alone, never dollars, names that carry the values                                                                                                                                   | **Settled**                                                                                      | [§ Accessibility](#accessibility)                                                                                                                                                                                         | Build as written.                                                                                                                                                                               |
+| Metrics for Prometheus and Grafana                                                                                                                                                                              | **Settled** (Fleet-Observability.md planned)                                                     | [Fleet-Observability.md §5.2](../Fleet-Observability.md#52-fleet-balance-and-operator-capacity-metrics)                                                                                                                   | Nothing in the popup.                                                                                                                                                                           |
+| The per-machine CPU profile (one point per executor, sorted)                                                                                                                                                    | **Settled**, the app's compute drill-down only                                                   | [§ Fleet CPU profile](#fleet-cpu-profile)                                                                                                                                                                                 | Do not build in the popup.                                                                                                                                                                      |
+| The balance square, its factor rows, the three factor bars of 2026-11-18, the header's burn sparkline, the fleet rows as a section                                                                              | **Superseded** (2026-11-25); the square is removed from the code                                 | [§ The balance square](#the-balance-square), [§ The dialog](#the-dialog) (Dropped)                                                                                                                                        | Do not build.                                                                                                                                                                                   |
+| The WebUI strip's tiles and + New                                                                                                                                                                               | **Settled**, WebUI only                                                                          | [§ The top row](#the-top-row)                                                                                                                                                                                             | Not part of the popup.                                                                                                                                                                          |
 
 **Log.**
 
 - 2026-11-25: the table created. The operator released the popup's and the
   dialog's visualization requirements; the CPU indicator became a time
   series of the average, highest and lowest load.
+- 2026-11-25: the operator accepted the CPU tile ("I like the new CPU
+  indicators, so you can consider them accepted with the red/green way of
+  displaying the fleet counts and the CPU percentage on the other side").
+- 2026-11-25: the operator chose the dialog's layout: the indicators in
+  detail at the top, the bottleneck sentence ("the current bottleneck is
+  …"), remedies phrased as outcomes, then the capacities, the waste and what
+  changed. The balance square, its factor rows and the fleet rows are
+  superseded; the tray follows the same layout at its size.
+- 2026-11-25: motion settings apply to every surface, the tray included
+  (`ui.motion`, `ui.motionSpeed`, the OS's reduce-motion as the fallback).
+- 2026-11-25: chart rendering settled: monotone curves for rates, rules on
+  whole device pixels, no device-pixel sizing for SVG.
 
 ## Summary
 
@@ -376,8 +387,8 @@ highest line turning red, the whole fleet overloaded as the average doing
 so.
 
 **Lines rather than a band.** Both were drawn at the strip's 10 px in every
-CPU scenario (the temporary `experiments-fleetdialogconcepts--cpu-tile-variants`
-story). Three lines are what the operator described and keep the strip's
+CPU scenario (a temporary comparison story, deleted once the operator
+accepted the tile on 2026-11-25). Three lines are what the operator described and keep the strip's
 one style; a band between the highest and the lowest floods the slot when
 the spread is wide (500 machines from 5 % to 147 %: the band covers the
 whole height and the ideal line disappears under it), while the two thin
@@ -506,117 +517,44 @@ The [balance model](Balance-Model.md)'s snapshot of the pool `any`, as
 [Fleet-Popup.md → Balance](Fleet-Popup.md#balance) defines it and every
 presentation draws it:
 
-- **Headline**: "Limited by backlog: 6 of 14 sessions", "Balanced: 9
-  sessions", "Balance unknown: 3 accounts not checked"
-  ([Balance-Model.md → Snapshot additions](Balance-Model.md#snapshot-additions-statusproposed)).
-- _Amended 2026-11-24:_ **the balance square** and **four factor rows**. The
-  [square](#the-balance-square) is the glance graphic of the four
-  capacities (inference, compute, backlog, operator); beside it one row per
-  factor gives its name and value in sustainable sessions, the binding one
-  marked "limiting". **Each factor row, and each corner of the square, is a
-  control that opens its drill-down.** (Before 2026-11-24: one bar per
-  factor on one scale with a rule at the throughput.)
+- **The bottleneck sentence** (_settled 2026-11-25_, replacing the headline
+  "Limited by backlog: 6 of 14 sessions"): "The current bottleneck is ready
+  work: 6 sessions can run; 14 could without it." Two at once: "…is
+  accounts and machines: …"; balanced: "There is no bottleneck: the four
+  capacities are balanced at 9 sessions."; nothing can run: "The current
+  bottleneck is ready work: nothing can run."; unknown: "The current
+  bottleneck is not known: operator not measured." The capacities are named
+  in the operator's words: your answers (operator), accounts (inference),
+  machines (compute), ready work (backlog). `bottleneckSentence` in
+  `webui/shared/src/lib/fleet-summary/model.ts` renders it.
+- **The capacities** as rows on one scale with the throughput rule
+  ([§ The dialog](#the-dialog), Capacity now). _Superseded 2026-11-25:_ the
+  balance square and its factor rows (2026-11-24), which had replaced the
+  three bars (2026-11-18).
 - **Other pools** in deficit, worst first, up to two.
-- **Perishable surplus**: the first qualifying entry (quota resetting within
-  24 h, rented compute idle over an hour), in the warning colour with a ⚠ glyph.
+- **Perishable surplus**: every qualifying entry in the dialog, the first one
+  in the tray (quota resetting within 24 h, rented compute idle over an
+  hour), in the waiting colour with a ⚠ glyph.
 
 #### The balance square
 
-> **Under redesign (2026-11-25).** The operator released the earlier
-> visualization requirements of the dialog and the tray popup ("You can drop
-> the specific requirements I had for how to visualize it"), the balance
-> square and the factor rows included. Candidate concepts are in the
-> temporary `experiments-fleetdialogconcepts--*` stories; until the operator
-> chooses one, the implemented dialog described here stays as it is, and the
-> [purpose](#what-the-summary-is-for) is the brief every concept answers.
-
-_Implemented in the WebUI dialog (152 px) on 2026-11-24; under redesign
-(2026-11-25); the tray's 96 px one planned._ The operator asked:
-
-<!-- cspell:disable -->
-
-> The 4 capacities can be drawn as a diagram that ideally looks like a
-> square, but a deficit in one area or excess in another make the square
-> uneven (does this make sense?).
-
-<!-- cspell:enable -->
-
-**It does**, because the four capacities are in one unit
-([Balance-Model.md → The common unit](Balance-Model.md#the-common-unit)): four
-equal supplies are a balanced fleet, and four equal lengths drawn from one
-centre are a square. The geometry that makes the shape mean exactly that:
-
-```text
-corner of f   (±x_f, ±x_f) from the centre, in f's quadrant
-x_f         = h × min(s_f / T, 2.5)          s_f: f's supply, T = min of the four
-h           = W / 5                          W: the side of the square box
-dashed      = the square at x = h            the throughput T
-box edge    = x = 2.5 h                      2.5 T; beyond it, a chevron
-
-balanced     I 9, C 9, B 9, O 9    → T 9: all four corners on the dashed square
-example      I 22, C 14, B 6, O 16 → T 6: backlog 1.0 h (on the dashed square,
-             limiting), compute 2.33 h, operator and inference 2.5 h + chevron
-```
-
-- **Axes.** The four factors sit on the four diagonals of a square box of
-  side `W`, centred: **operator** top left, **inference** top right,
-  **compute** bottom right, **backlog** bottom left. The right half is the
-  capacity the operator buys (quota, machines); the left half is the capacity
-  people and planning make (attention, ready work). The top row pairs the two
-  that think (the operator and the model), the bottom row the two that do
-  (the work and the machines that run it).
-- **Corners.** Factor `f`'s corner is at `(±x_f, ±x_f)` from the centre, in
-  its quadrant, with `x_f = h × min(s_f / T, 2.5)` and `h = W / 5`. The polygon
-  joins the corners in the order operator, inference, compute, backlog.
-- **The throughput square** is drawn dashed at `x = h`: what the fleet
-  actually delivers. Every corner lies on it or outside it, because `T` is
-  the smallest supply. The box's edge is `2.5 T`; a supply beyond it is drawn
-  on the edge with an outward chevron and its value printed.
-- **Balanced** (every supply within the tolerance of `T`): the polygon is,
-  within the tolerance, the dashed square itself, an even square.
-- **Uneven.** A deficit in one capacity and an excess in the others are the
-  same fact seen from two sides: the binding corner stays on the dashed
-  square and the others reach out by their slack (a corner at `x = 1.5 h`
-  has half again the sessions the fleet runs). One binding factor makes a
-  kite pinned at one corner; two binding factors pin a side; three pin three
-  corners and the fourth reaches out. A shape that leans right says bought
-  capacity outruns attention and ready work; one that leans left says buy.
-- **How to read it.** Read the **corners against the dashed square**, not
-  the area: the area grows with the square of the slack and depends on which
-  factors are adjacent, so it exaggerates. The corner on the dashed square
-  is the limit (it carries the accent colour and a dot, and the headline
-  names it); the distance of every other corner beyond the dashed square is
-  that factor's slack. The printed values beside the square carry the exact
-  numbers.
-- **Special cases.** `T = 0`: the binding corners sit at the centre and every
-  factor with a supply at the box edge, under the headline "Nothing can run:
-  limited by …". An `unknown` factor's corner is hollow, drawn on the dashed
-  square with "?", and the two sides that reach it are dashed. An operator
-  supply reported `capped` ([Balance-Model.md → Operator supply](Balance-Model.md#operator-supply-o))
-  is on the edge with its chevron.
-- **Why the scale is throughput.** Scaling by the mean of the four would
-  pull a deficit inward and push an excess outward from a "balanced" square,
-  but that square would move whenever any factor changed and would stand for
-  no number. Scaling by the burn-rate target answers a different question,
-  which the burn grade already answers. The throughput is the number the
-  operator gets, so it is the square to compare against.
-- **Why a square and not bars**, which the approved popup chose over a radar
-  chart because lengths on a common axis compare at a glance
-  ([Fleet-Popup.md → Balance](Fleet-Popup.md#balance)): every corner is still
-  a length from one centre on one scale, measured against one reference, so
-  that property holds; what a radar chart loses (area, comparing axes that
-  are not adjacent) is what the dashed square and the printed values put
-  back. The square adds what four bars do not show at a glance: whether the
-  fleet is even.
-- **Initials.** Each factor's initial (O, I, C, B) sits outside the box at
-  its corner, in the secondary text colour at 9 px, so the square reads
-  without the rows beside it; the rows and the accessible name carry the
-  full names.
-- **A glance graphic.** No axes, ticks, grid lines or history in it. Its
-  sizes: 96 px in the tray popup, 152 px in the WebUI dialog. It is not in the
-  sidebar strip (the operator removed the balance cell, 2026-11-24).
+_Superseded 2026-11-25 and removed from the code:_ the operator chose a
+dialog whose capacities are rows on one scale ([§ The dialog](#the-dialog)).
+The square drew the four capacities from one centre with the throughput as a
+dashed square (proposed 2026-11-24 for
+[FBAL-AREQ12](Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity),
+whose question, "The 4 capacities can be drawn as a diagram that ideally
+looks like a square, but a deficit in one area or excess in another make the
+square uneven (does this make sense?)", the rows now answer: equal bars on
+the rule are an even fleet, a short one is the bottleneck, the length past
+the rule is slack). Neither the WebUI nor the tray draws it.
 
 ### Fleet rows
+
+_Since 2026-11-25 not a section of the dialog:_ machines are in the Fleet
+CPU indicator's executor status, accounts in the Accounts capacity row and
+the inference drill-down, work in the Sessions indicator and the Ready work
+row. The table defines those numbers.
 
 | Row          | Content                                                                              | Source (today → when served)                                                                            |
 | ------------ | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
@@ -635,8 +573,10 @@ policy's view) replaces "usable" once the snapshot is served.
 The highest-ranked offered [remedies](Remedies.md#ranking), each one line with
 one action: the tray popup shows two, the WebUI dialog three (the
 `fleet.balance.remedies.offer-count` default). The line is the remedy's
-**`summary`**, rendered by the server ("Review 2 plans waiting on you"), so
-every presentation says the same words; the action is the remedy's **`href`**
+**`summary`**, rendered by the server as an outcome first ("Keep the fleet
+busy by reviewing the 2 plans waiting on you",
+[Remedies.md → The summary line](Remedies.md#the-summary-line)), so every
+presentation says the same words; the action is the remedy's **`href`**
 (its page) unless `runs_inline` (no money, no decision) lets it run from the
 summary. A remedy without a summary is not listed. With no offered remedy the
 section says so (the popup omits it, per Fleet-Popup.md).
@@ -845,35 +785,32 @@ read is presented without a client change.
 
 ## Tray presentation
 
-> **Under redesign (2026-11-25).** The operator released the earlier
-> visualization requirements of the dialog and the tray popup ("You can drop
-> the specific requirements I had for how to visualize it"), the balance
-> square and the factor rows included. Candidate concepts are in the
-> temporary `experiments-fleetdialogconcepts--*` stories; until the operator
-> chooses one, the presentation described here stays as specified, and the
-> [purpose](#what-the-summary-is-for) is the brief every concept answers.
-
-The tray popup ([Fleet-Popup.md](Fleet-Popup.md)) presents this content in a
-360 px window and stays a glance surface (no time axes, no drill-down in the
-window):
+_Settled 2026-11-25_ (the dialog's layout, [§ The dialog](#the-dialog), at
+the tray's size). The tray popup ([Fleet-Popup.md](Fleet-Popup.md)) presents
+this content in a 360 px window, top to bottom:
 
 - **Header**: the vital signs in words, as the tooltip gives them with its
-  `degraded` suffix, plus the waiting count and the operator response latency ("12 active
-  · 3 waiting · answer 4m", then "3.4k tok/s · 88% on 5 machines"); under it a
-  24 px sparkline of the last hour's burn with the target as a thin solid line
-  at two thirds of its height, from the frames the Background Process receives
-  while the popup is open (G1 extends it to the hour before). The working and
-  waiting lines stay in the WebUI, where there is room for two series.
-- **Balance**: the headline, the [balance square](#the-balance-square) at
-  96 px and the four factor rows beside it (_amended 2026-11-24_; before, the
-  three factor bars). Each row is a control:
-  it opens the app on the WebUI fleet dialog's drill-down for that factor
-  (`agent-harbor://fleet/<factor>`), because the drill-down's plots need more
-  room than the window.
-- **Fleet rows**: Machines ("N/M executors" and `▲n` overloaded; no CPU
-  profile in this row since 2026-11-25, see the status table above; the
-  profile is drawn only in the WebUI dialog's compute view), Accounts, Work.
-- **Remedies** (two) and the footer.
+  `degraded` suffix ("12 active · 3 waiting · answer 4m", then "3.4k tok/s ·
+  88% on 5 machines").
+- **Indicators**: the three, each a 24 px plot of the last hour (no window
+  switch, no axes: the numbers are printed above each plot), the sessions'
+  two lines, the burn against its target line, the CPU's three loads against
+  the ideal with the executors' status ("6" in green, "◌1" in red); from the
+  frames and reads the Background Process receives while the popup is open
+  (G1 and G4's history extend them to the hour before). A click on one opens
+  the app's dialog with that indicator in focus
+  (`agent-harbor://fleet?focus=<sessions|burn|cpu>`).
+- **The bottleneck sentence** and **what would help**: two remedies, their
+  summary lines, each a button.
+- **Capacity now**: the four rows with their bars and the throughput rule,
+  no trends; a row opens the app on its drill-down
+  (`agent-harbor://fleet/<factor>`).
+- **Going to waste**: the first perishable entry.
+- The footer. **What changed** stays in the app (the window has no room for
+  history beyond the indicators' hour).
+
+☐ The app does not yet handle `agent-harbor://fleet?focus=…` or
+`agent-harbor://fleet/<factor>`; they are built with the tray popup.
 
 ## WebUI presentation
 
@@ -916,11 +853,12 @@ The operator, 2026-11-24 (verbatim):
   (`--spacing-pulse`, the operator, 2026-11-24: "a little bit of padding
   around the indicators (the same amount of distance they have to the + New
   button)"), so the row reads [sessions] [tok/s] [cpu] [+ New] evenly
-  spaced. A tile opens the fleet dialog on its factor's drill-down:
-  **sessions** on the operator, **tok/s** on inference, **cpu** on compute;
-  a click in a gap between the tiles opens the overview (a pointer
-  convenience: the tiles are the keyboard's way in, and every drill-down
-  has its way back to the overview). The tiles, left to
+  spaced. A tile opens the fleet dialog with **its own indicator in focus**
+  at the top, larger and with axes (_since 2026-11-25_, the operator: "there
+  is natural expectation that clicking on the indicators will reveal
+  more"; [§ The dialog](#the-dialog)); a click in a gap between the tiles
+  opens the dialog with none in focus (a pointer convenience: the tiles are
+  the keyboard's way in). The tiles, left to
   right, each a value line over a 10 px graphic, the three graphics alike:
   **lines** (1.5 px, straight segments; the session counts as steps), a
   thin solid reference line where there is one, and whatever rises above
@@ -1051,8 +989,16 @@ it animates:
   its lines move one step at each read and nothing animates between reads.
   The dialog's CPU profile re-sorts only at a read, and its points do not
   animate between orders.
-- **Reduced motion.** Nothing animates in the strip in any case; with
-  motion off (Design-System.md § Motion) the loading skeleton's pulse stops too.
+- **Motion.** Nothing in the strip or the dialog animates for its own sake.
+  The one movement, the dialog scrolling its focused indicator into view,
+  and the loading skeletons' pulse follow `ui.motion` (System, On, Off) and
+  `ui.motionSpeed`, the OS's reduce-motion setting where `ui.motion` is
+  System ([Design-System.md → Motion](../Design-System/Design-System.md)).
+  The operator, 2026-11-25: motion settings apply to every surface,
+  including the tray.
+- **The dialog.** Its indicators are the strip's series, so they update with
+  every frame and CPU read while the dialog is open; the 24 h window reads
+  the day once when chosen and appends the live samples after it.
 - **Hidden pages.** While the page is hidden (`document.visibilityState`)
   frames are still recorded but nothing is redrawn and nothing is re-read;
   the strip is redrawn once when the page shows again.
@@ -1091,70 +1037,90 @@ it animates:
 
 ### The dialog
 
-> **Under redesign (2026-11-25).** The operator released the earlier
-> visualization requirements of the dialog and the tray popup ("You can drop
-> the specific requirements I had for how to visualize it"), the balance
-> square and the factor rows included. Candidate concepts are in the
-> temporary `experiments-fleetdialogconcepts--*` stories; until the operator
-> chooses one, the implemented dialog described here stays as it is, and the
-> [purpose](#what-the-summary-is-for) is the brief every concept answers.
+_Settled 2026-11-25._ The operator chose among the three concepts of the
+redesign (2026-11-25, verbatim):
 
-**The concepts** (`webui/app/src/components/fleet-pulse/FleetDialogConcepts.stories.tsx`,
-on the simulated fleet's live balance in four scenarios and on a server of
-today; ☐ awaiting the operator's choice):
+<!-- cspell:disable -->
 
-- **A · Verdict first.** One sentence answers what limits the fleet ("Limited
-  by your answers: 9 sessions can run; 14 could without this limit"), with
-  the waiting sessions and the top two remedies as its buttons; then the four
-  capacities in the operator's words (You, Accounts, Machines, Ready work) as
-  bars on one scale with the throughput rule and each one's day as a
-  sparkline; what goes to waste; the day as four lanes marking when each
-  capacity limited the fleet. It answers the six questions top to bottom,
-  in the order they are asked, and every row degrades to what is served
-  today (the waiting sessions, the usable accounts, the machines up).
-- **B · The pipe.** The fleet as the path work takes: ready work → you →
-  accounts → machines → running, each stage as tall as the sessions it can
-  sustain and the flow through all of them as wide as the narrowest; the
-  slack of the other stages hatched, the perishable part marked ⚠. The
-  constraint is a shape before it is a word; the remedies, the waste and a
-  one-line account of the day follow.
-- **C · The day.** The last 24 h first: what could run, what ran and what
-  waited on the operator, four lanes of which capacity limited it when, and
-  the limit's last changes ("10:35 limited by your answers"); then the four
-  capacities now, the remedies and the waste. It answers "better or worse"
-  and "since when" best.
+> Verdict sentence near the top, but the claim should be "the current
+> bottleneck is ...". I think the top of the popup should still show a more
+> detailed version of the indicators as there is natural expectation that
+> clicking on the indicators will reveal more. The remedies should also be
+> described in a different language such as "Make agent harbor more autonous
+> by ..."
 
-**Recommendation: A**, borrowing C's "what changed" line. It is the only
-one that answers the questions in the order they are asked, and the
-verdict and its button are what the strip's tile click and the tray glance
-come for. It reads in a 360 px tray as well as the 520 px dialog, because
-its rows only stack. It also says the most on today's server, where it
-still answers questions 1 and 2 and shows each capacity's served proxy. B
-is the most memorable but says almost nothing until the balance is served,
-and its labels crowd at tray width. C makes the operator read a chart before
-they get the verdict.
+<!-- cspell:enable -->
 
 The shared `Modal` frame (POP-19 to POP-24), `md` (672 px), titled **Fleet**,
 its subtitle the tray header line ("12 active on 5 machines · 3.4k tok/s · 88%
 of target", with the `degraded` suffix when the feed fell back). Escape, the
 backdrop and × close it; focus returns to the strip.
 
-**Overview**, top to bottom, sections with POP-22's 11 px uppercase labels:
+**Overview**, top to bottom, in the order of the questions of
+[§ What the summary is for](#what-the-summary-is-for):
 
-1. **Vital signs**: three tiles (sessions: working and waiting with their two
-   lines and the operator response latency in words; burn rate with the grade's glyph and
-   words; fleet CPU with the profile and its counts), then the plot of the
-   last hour's burn with the target line.
-2. **Balance**: the headline, the [balance square](#the-balance-square) at
-   152 px with the four factor rows beside it (each a button with a `›` that
-   opens its drill-down; _amended 2026-11-24_, before the three factor
-   bars), the throughput note, other pools, perishable surplus. With the
-   balance unavailable: the gap's sentence, the square as its dashed outline
-   only, and the four factors as rows without values, **still clickable**,
-   because their drill-downs show the sources that exist (account windows,
-   sessions per machine, the inbox's waits).
-3. **Remedies**: up to three lines, each a button to its `href`.
-4. **Fleet**: Machines, Accounts (Open › the account limits page), Work.
+1. **Indicators** (questions 1, 2 and 6): the strip's three tiles in detail,
+   each a plot 96 px tall with a value axis and the window's start, middle
+   and end times, under a **1h / 24h** window switch (a radio group; 1 h is
+   the strip's own window, 24 h reads G1 and G4's history, averaged into
+   5-minute buckets, the CPU's highest and lowest kept as the bucket's
+   extremes):
+   - **Sessions**: working (solid step line) and waiting on you (dashed step
+     line in the waiting colour) on one scale, headed by "14 working · 3
+     waiting on you · you answer in 4m (median of 37 in 24 h)";
+   - **Token burn**: tokens per second as a monotone curve over a faint
+     area, the target a 1 px rule with its legend ("Target 3.9k tok/s"),
+     headed by the grade's glyph, the rate and the grade in words;
+   - **Fleet CPU**: the tile's three loads (§ Fleet CPU over time) with a
+     load axis (0 %, the 75 % ideal, 112 %), headed by the average, the
+     highest and the lowest and the executors' status ("6 executors, all
+     online" in the success colour, "1 of 6 executors offline" in the error
+     colour), with a visually hidden table of the latest samples.
+
+   **The tile that opened the dialog is in focus**: its panel is outlined in
+   the brand colour on the inset surface and scrolled into view (the scroll
+   follows `ui.motion`, [Design-System.md → Motion](../Design-System/Design-System.md)),
+   so clicking a tile visibly zooms into it; opened otherwise, no panel is
+   in focus. Where the history is a gap, a panel draws what the page has
+   recorded and says "Since this page opened." with the gap's need.
+
+2. **The bottleneck** (question 3): one sentence,
+   [the bottleneck sentence](#balance) ("The current bottleneck is your
+   answers: 9 sessions can run; 14 could without it."), then **what would
+   help** (question 5): up to three remedies, each its
+   [summary line](Remedies.md#the-summary-line), an outcome first ("Make
+   Agent Harbor more autonomous by letting the manager answer routine
+   permission prompts"), the first one highlighted, each a button to its
+   `href`. Without the balance: "The current bottleneck is not measured
+   yet." and the gap's need; without remedies, their unavailable panel.
+3. **Capacity now** (question 3, the slack behind question 4): you,
+   accounts, machines and ready work, one row each in that order, the name in
+   the operator's words (the technical name in the tooltip and the
+   drill-down's title), a bar of its sustainable sessions on one scale with
+   the throughput as a rule across it (the bottleneck's bar in the brand
+   colour, the others light), its number, its trend over the drill-down's
+   range as a sparkline, and `›`. **A row opens its drill-down.** Without
+   the balance a row shows, in a dashed frame, what the capacity reports
+   today ("3 waiting, the longest 12m", "4 of 5 accounts usable", "4 of 6
+   machines up", "ready work not reported"), and still opens its drill-down.
+4. **Going to waste** (question 4): every perishable entry (quota that
+   resets unused within 24 h, a rented machine idle over an hour) with ⚠ in
+   the waiting colour, then other pools in deficit, worst first, up to two.
+5. **What changed** (question 6): the bottleneck's last three changes over
+   the range, latest first, each with its time ("10:35 the bottleneck became
+   your answers"); a change counts when the new bottleneck held for 15
+   minutes, so a fleet hovering between two does not fill the list. "The
+   same bottleneck throughout." when it did not change.
+
+**Dropped, and why** (2026-11-25): the vital-sign tiles (the indicators
+replace them, larger and with axes); the balance square and its factor rows
+(superseded by the capacity rows: lengths on one scale with the throughput
+rule answer "what limits it and how much slack" without a shape to learn);
+the fleet rows (machines are in the CPU indicator's executor status,
+accounts in the Accounts row and the inference drill-down, work in the
+Sessions indicator and the Ready work row); the burn plot under the tiles
+(the Token burn indicator is that plot); concept A's day lanes (What changed
+and each row's trend carry the day); concepts B (the pipe) and C (the day).
 
 **A factor's drill-down** replaces the body in place (the title becomes "Fleet
 · Compute"): **‹ Overview** at the left and the **1h / 24h / 7d** range
@@ -1199,7 +1165,8 @@ library), in `webui/shared/src/components/charts/`:
   End move the crosshair, Escape hides it. A visually hidden table carries up
   to 24 evenly picked samples.
 - **CpuLoadChart**: the [fleet CPU over time](#fleet-cpu-over-time) in the
-  strip's CPU tile: the average a 1.5 px line with a latest-sample dot, the
+  strip's CPU tile (10 px) and the dialog's Fleet CPU indicator (96 px, with
+  an axis beside it): the average a 1.5 px line with a latest-sample dot, the
   highest and lowest 1 px lines at 45 %, the ideal a thin `--text-secondary`
   line, everything above the ideal in a `--status-warning` to
   `--status-error` gradient (clipped at the ideal); an `img` named with the
@@ -1212,12 +1179,6 @@ library), in `webui/shared/src/components/charts/`:
   gradient from `--status-warning` to `--status-error`, the offline end a
   dotted `--text-secondary` baseline; an `img` with the fleet's numbers as
   its name, and in the dialog a readout per point and a hidden table.
-- **BalanceSquare**: the [balance square](#the-balance-square) at 96 and
-  152 px, the polygon in `--brand-primary` over a faint fill of it, the dashed
-  throughput square in `--text-secondary`, the binding corners a larger
-  `--brand-primary` dot, the other corners a small `--text-secondary` dot,
-  the initials outside the corners; each corner a focusable control in the
-  dialog; an `img` whose name is the four values and the binding factor.
 - **Anti-aliasing.** The operator, 2026-11-24: "It's quite important for
   both the lines and this filled areas to be properly anti-aliased in order
   to look their best". Every line and area is an SVG path drawn with the
@@ -1227,11 +1188,32 @@ library), in `webui/shared/src/components/charts/`:
   `vector-effect="non-scaling-stroke"` with round joins and caps, so a plot
   stretched to its tile (`preserveAspectRatio="none"`) keeps its 1.5 px line,
   and the latest-sample dot is a zero-length round-capped line so it stays
-  round. Series are straight segments between samples (step lines for
-  counts). CpuProfile measures its box in CSS pixels and centres each
-  machine column on a half pixel. ☐ Not built: monotone curves between
-  samples, half-pixel alignment of the horizontal reference lines, and
-  sizing to the device pixel ratio (fleet-pulse agent).
+  round. CpuProfile measures its box in CSS pixels and centres each machine
+  column on a half pixel.
+- **Curves.** Rates (tokens per second, CPU loads) are **monotone cubic
+  curves** (Fritsch–Carlson, `smooth` in `series-geometry.ts`): they pass
+  through every sample and never overshoot between two, so a rate never
+  appears to dip below zero or peak above what was measured. Counts
+  (sessions working and waiting) stay step lines, because a count holds
+  until it changes.
+- **Crisp rules.** A 1 px horizontal or vertical rule (a target, the ideal,
+  a grid line, the crosshair) is placed so it covers whole device pixels
+  (`crispPosition`): at a device-pixel ratio of 1 on a half pixel (10.5), at
+  2 on any half CSS pixel. The position snapped is where the rule lands on
+  the screen: every plot measures the fraction of a pixel its drawing starts
+  at (a plot centred in a tile often starts at 10.4 px), and a stretched plot
+  (Sparkline, CpuLoadChart) also its rendered height, since its user units
+  are not pixels. Measured in the dialog's stories: every rule's centre at
+  _n_ + 0.5 device pixels at a ratio of 1 and on a whole device pixel at 2. Curves and areas are left anti-aliased: snapping them would bend
+  them.
+- **Device-pixel ratio.** Nothing is sized to the ratio, because nothing
+  needs to be: SVG is vector, and the browser rasterizes it at the screen's
+  ratio, so a plot is as sharp at 2× as at 1× without a larger backing store
+  (that is a canvas's concern, and no chart here uses a canvas). The ratio
+  enters only in the snapping of rules, read when a rule is placed; a window
+  moved to a screen of another ratio re-snaps at its next resize or rescale,
+  and until then a rule can be half a device pixel off, softened, never
+  misplaced.
 - **Small multiples** for many entities (executors, accounts): one row each,
   name, a sparkline on a shared scale, the latest value. No categorical
   palette is needed, and a ninth entity is one more row.
@@ -1243,11 +1225,9 @@ library), in `webui/shared/src/components/charts/`:
 ## Accessibility
 
 - The strip's name and every sparkline's name carry their values; the dialog's
-  plots have hidden tables; the factor rows expose "Backlog: 6 sessions,
-  limiting" as the popup's do, and the balance square's name reads "Balance
-  square: inference 22, compute 14, backlog 6, operator 16 sustainable
-  sessions; limited by backlog; the others reach 3.7, 2.3 and 2.7 times the
-  throughput".
+  plots have hidden tables; each capacity row is a button named "Ready work: 6
+  sessions, the bottleneck. Show the backlog details"; the focused
+  indicator's panel is named and outlined, not only coloured.
 - State is never colour alone: the burn glyph and words, the binding factor in
   the headline and the bar's weight, ⚠ on perishable surplus, dashed frames on
   unavailable data.
@@ -1294,10 +1274,13 @@ library), in `webui/shared/src/components/charts/`:
   under-used, overloaded, 500 machines with a tenth offline, 3 machines none
   offline, all offline, unavailable), the dialog in each scenario and each
   drill-down (compute also on 500 and on a healthy fleet; the operator's), the
-  balance square (`square-balanced`, `-operator-bound`, `-two-binding`,
-  `-unknown-operator`, `-zero`, `-over-edge`, and `square-sizes` at 96 and
-  152 px with the unavailable outline), and `strip-fits`, in the `dark` and
+  bottleneck's cases (`bottleneck-balanced`, `-operator`, `-two`, `-unknown`,
+  `-zero`), the dialog opened from each tile (`dialog-from-sessions`,
+  `-burn`, `-cpu`), the dialog over the simulated fleet live
+  (`dialog-simulated`) and on a server of today
+  (`dialog-simulated-today`), and `strip-fits`, in the `dark` and
   `light` themes and one further theme of the registry, for the visual review
   ([left-sidebar.md § 9](../Design-System/WebUI/left-sidebar.md#9-review-groups-and-captures)).
-- **Tray**: Fleet-Popup.md's testing strategy, plus a factor bar opening the
-  app on that drill-down.
+- **Tray**: Fleet-Popup.md's testing strategy, rendering every scenario of
+  the [fixtures](fixtures/README.md), plus a capacity row opening the app on
+  that drill-down and an indicator opening the dialog with it in focus.

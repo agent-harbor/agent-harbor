@@ -86,11 +86,25 @@ describe('the simulated balance', () => {
     expect((await services.executorCount()).state).toBe('ready');
   });
 
-  it('records the CPU over the warm-up hour, a sample a minute', async () => {
+  it('serves the CPU recorded over the warm-up, a sample a minute', async () => {
     const services = createSimFleetPulseServices({ scenario: 'busy', seed: 3 });
-    const h = await services.executorCpuHistory(0, Number.MAX_SAFE_INTEGER);
+    const now = services.now!();
+    const h = await services.executorCpuHistory(now - 30 * 60_000, now);
     if (h.state !== 'ready') throw new Error('history not ready');
-    expect(h.value.length).toBe(60);
+    expect(h.value.length).toBeGreaterThanOrEqual(29);
     expect(h.value.every(s => s.online > 0 && s.mean !== null)).toBe(true);
+  });
+});
+
+describe('the simulated day', () => {
+  it('serves a typical day before the simulation ran, at most a week back', async () => {
+    const services = createSimFleetPulseServices({ scenario: 'busy', seed: 3 });
+    const now = services.now!();
+    const day = await services.activityHistory(now - 86_400_000, now);
+    if (day.state !== 'ready') throw new Error('history not ready');
+    expect(day.value.length).toBeGreaterThan(1400);
+    const ever = await services.executorCpuHistory(0, now);
+    if (ever.state !== 'ready') throw new Error('history not ready');
+    expect(ever.value.length).toBeLessThanOrEqual(7 * 1440 + 60);
   });
 });

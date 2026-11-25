@@ -3,6 +3,8 @@ status: Draft
 last_updated: 2026-11-24
 ---
 
+<!-- cspell:ignore autonous -- the operator's verbatim quote keeps its typo -->
+
 # Remedies
 
 > **Status:** ☐ Proposed, 2026-11-09. Serves
@@ -62,6 +64,40 @@ retiring. They are generated from perishable surplus and from
 such as buying a machine, likewise come from an
 [acquisition review](Fleet-Economics.md#acquisition-reviews) of the history
 (`compute.acquire`), never from a single deficit.
+
+## The summary line
+
+Every offered remedy carries a **`summary`**: one line, rendered by the
+server in the operator's words, that the fleet summary's presentations list
+under the bottleneck ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog)).
+The operator, 2026-11-25 (verbatim): "The remedies should also be described
+in a different language such as "Make agent harbor more autonous by ..."".
+So a summary names **the outcome the operator wants first, then the
+action**:
+
+```text
+summary = <outcome> " by " <what Agent Harbor or the operator does, as a gerund phrase>
+```
+
+One outcome per kind (and `backlog.unblock`, whose outcome is the sessions it
+frees), so a glance at the list says what each line buys:
+
+| Remedies                      | Outcome                           | Example                                                                                    |
+| ----------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------ |
+| `operator.*`                  | Make Agent Harbor more autonomous | Make Agent Harbor more autonomous by letting the manager answer routine permission prompts |
+| `backlog.unblock`             | Get _n_ sessions moving again     | Get 13 sessions moving again by answering them                                             |
+| the other `backlog.*`         | Keep the fleet busy               | Keep the fleet busy by planning the next milestone: 3 approved specs wait for a plan       |
+| `inference.*`                 | Get more quota                    | Get more quota by signing in to review-pool again                                          |
+| `compute.*` (adding machines) | Get more throughput               | Get more throughput by renting a managed executor (16 cores) for 4 h                       |
+| `compute.acquisition_review`  | Decide how to grow the fleet      | Decide how to grow the fleet by reviewing the last month's compute-bound hours             |
+| `release.*`                   | Stop paying for idle capacity     | Stop paying for idle capacity by stopping rent-01, idle 1.4 h                              |
+
+The rules: no price in the line (prices stay on the remedy's page,
+[§ Prices](#prices)); at most about 100 characters; the action's own numbers
+where they say what it buys ("about 4 more sessions"); the same words in
+every presentation, because the server renders them. The phrases of the
+operator's own actions are in
+[Operator-Remedies.md → Catalogue](Operator-Remedies.md#catalogue).
 
 ## Lifecycle
 

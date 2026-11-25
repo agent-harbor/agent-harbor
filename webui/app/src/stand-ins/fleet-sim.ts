@@ -37,7 +37,15 @@ import type {
   ActivitySink,
   FleetPulseServices,
 } from '../components/fleet-pulse/fleet-pulse-services';
-import { simAccounts, simBalance, simHistory, simRemedies, simSample } from './fleet-sim-balance';
+import {
+  simAccounts,
+  simBalance,
+  simHistory,
+  simRemedies,
+  simSample,
+  syntheticActivity,
+  syntheticCpu,
+} from './fleet-sim-balance';
 
 export type SimScenario = 'calm' | 'busy' | 'overloaded' | 'away';
 
@@ -433,6 +441,9 @@ export function createFleetSim(
  * One simulation fans out to every subscriber, so side-by-side strips show
  * the same fleet.
  */
+/** How far back the simulated history reaches before the simulation ran: a week. */
+const PAST_MS = 7 * 86_400_000;
+
 export function createSimFleetPulseServices(
   options: {
     scenario?: SimScenario;
@@ -480,7 +491,20 @@ export function createSimFleetPulseServices(
         }
       };
     },
-    activityHistory: () => (today ? gap('activity-history') : ready(sim.history())),
+    // Before the simulation recorded, the scenario's typical day (a minute a sample).
+    activityHistory: (from, to) => {
+      if (today) return gap('activity-history');
+      const recorded = sim.history();
+      const first = recorded[0]?.t ?? to;
+      const past: ActivitySample[] = [];
+      for (
+        let t = Math.ceil(Math.max(from, first - PAST_MS) / 60_000) * 60_000;
+        t < first;
+        t += 60_000
+      )
+        past.push(syntheticActivity(scenario, t));
+      return ready([...past, ...recorded.filter(s => s.t >= from && s.t <= to)]);
+    },
     balance: () => (today ? gap('balance') : ready(simBalance(sim.state()))),
     remedies: () =>
       today ? gap('remedies') : ready(simRemedies(simBalance(sim.state()), sim.state())),
@@ -499,10 +523,20 @@ export function createSimFleetPulseServices(
       return ready({ available: rows.filter(r => r.online).length, total: rows.length });
     },
     executorCpu: () => (today ? gap('executor-cpu') : ready(sim.executors())),
-    executorCpuHistory: (from, to) =>
-      today
-        ? gap('executor-cpu-history')
-        : ready(sim.cpuHistory().filter(s => s.t >= from && s.t <= to)),
+    executorCpuHistory: (from, to) => {
+      if (today) return gap('executor-cpu-history');
+      const recorded = sim.cpuHistory();
+      const first = recorded[0]?.t ?? to;
+      const machines = sim.executors().length;
+      const past: CpuStat[] = [];
+      for (
+        let t = Math.ceil(Math.max(from, first - PAST_MS) / 60_000) * 60_000;
+        t < first;
+        t += 60_000
+      )
+        past.push(syntheticCpu(scenario, t, machines));
+      return ready([...past, ...recorded.filter(s => s.t >= from && s.t <= to)]);
+    },
     navigate: options.navigate ?? (() => {}),
     now: () => sim.now(),
     // The CPU samples and answer times are re-read every 10 s of wall time.

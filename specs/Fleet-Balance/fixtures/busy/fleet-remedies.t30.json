@@ -1,11 +1,11 @@
 {
   "items": [
     {
-      "id": "rem_answer",
-      "kind": "operator",
-      "action": "operator.answer",
+      "id": "rem_unblock",
+      "kind": "backlog",
+      "action": "backlog.unblock",
       "pool": "any",
-      "summary": "Answer 10 sessions waiting on you",
+      "summary": "Get 10 sessions moving again by answering them",
       "runs_inline": true,
       "href": "/"
     },
@@ -14,7 +14,7 @@
       "kind": "operator",
       "action": "operator.delegate",
       "pool": "any",
-      "summary": "Let the manager answer routine permission prompts",
+      "summary": "Make Agent Harbor more autonomous by letting the manager answer routine permission prompts",
       "runs_inline": false,
       "href": "/settings"
     },
@@ -23,7 +23,7 @@
       "kind": "operator",
       "action": "operator.interview",
       "pool": "any",
-      "summary": "Take the operator interview: 9 questions from last week",
+      "summary": "Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week",
       "runs_inline": false,
       "href": "/"
     }

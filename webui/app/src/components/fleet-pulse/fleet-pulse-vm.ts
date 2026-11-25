@@ -46,21 +46,32 @@ import {
   LOADING,
   fmtDuration,
   RANGE_MS,
-  balanceHeadline,
+  bottleneckSentence,
   poolAny,
   type AccountUsageSeries,
   type ActivityFrame,
   type BalanceHistory,
   type BalancePool,
   type BalanceSnapshot,
+  type ActivitySample,
   type ExecutorCpuSeries,
   type Factor,
   type Feed,
+  type FleetGap,
   type OperatorHistory,
   type RemedySummary,
   type ResponseTimes,
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
+
+import {
+  INDICATOR_BUCKET_MS,
+  INDICATOR_RANGE_MS,
+  bucketActivity,
+  bucketCpu,
+  joinHistory,
+  type IndicatorRange,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/indicators';
 
 import type { FleetPulseServices } from './fleet-pulse-services';
 
@@ -86,6 +97,18 @@ export interface BurnView {
 
 export type DialogView = 'overview' | Factor;
 
+/** The strip's three indicators, which the dialog shows in detail. */
+export type Indicator = 'sessions' | 'burn' | 'cpu';
+
+/** One indicator's series over the dialog's window, and where they come from. */
+export interface IndicatorData<T> {
+  samples: T[];
+  /** `history`: the server's history fills the window; `since-open`: only this page's samples. */
+  coverage: 'history' | 'since-open';
+  /** The history read's gap when it is not served. */
+  gap: FleetGap | null;
+}
+
 export interface FleetPulseVM {
   activityState: Accessor<ActivityState>;
   /** The latest frame, `null` before the first. */
@@ -106,7 +129,7 @@ export interface FleetPulseVM {
   balance: Accessor<Feed<BalanceSnapshot>>;
   /** The pool `any` of a ready balance. */
   pool: Accessor<BalancePool | undefined>;
-  /** The balance headline, `null` until the balance is ready. */
+  /** The verdict, "The current bottleneck is …", `null` until the balance is ready. */
   headline: Accessor<string | null>;
   /** The strip's balance word: the binding resource, "Balanced", "Unknown". */
   balanceWord: Accessor<string | null>;
@@ -147,7 +170,18 @@ export interface FleetPulseVM {
 
   // The dialog.
   isOpen: Accessor<boolean>;
-  open(view?: DialogView): void;
+  /** Opens the dialog on `view`, the indicator `focus` highlighted (the tile that was clicked). */
+  open(view?: DialogView, focus?: Indicator | null): void;
+  /** The indicator the dialog opened on, `null` from the overview. */
+  focus: Accessor<Indicator | null>;
+  /** The indicators' window. */
+  indicatorRange: Accessor<IndicatorRange>;
+  setIndicatorRange(range: IndicatorRange): void;
+  indicatorSpan: Accessor<{ from: number; to: number }>;
+  /** The activity over the window, bucketed (sessions, waiting, burn). */
+  indicatorActivity: Accessor<IndicatorData<ActivitySample>>;
+  /** The fleet CPU over the window, bucketed. */
+  indicatorCpu: Accessor<IndicatorData<CpuStat>>;
   close(): void;
   view: Accessor<DialogView>;
   select(view: DialogView): void;
@@ -197,6 +231,17 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   const [executorHistory, setExecutorHistory] = createSignal<Feed<ExecutorCpuSeries[]>>(LOADING);
   const [accountHistory, setAccountHistory] = createSignal<Feed<AccountUsageSeries[]>>(LOADING);
   const [operatorHistory, setOperatorHistory] = createSignal<Feed<OperatorHistory>>(LOADING);
+  const [focus, setFocus] = createSignal<Indicator | null>(null);
+  const [indicatorRange, setIndicatorRangeSignal] = createSignal<IndicatorRange>('1h');
+  const [dayActivity, setDayActivity] = createSignal<Feed<ActivitySample[]>>(LOADING);
+  const [dayCpu, setDayCpu] = createSignal<Feed<CpuStat[]>>(LOADING);
+  const readDay = () => {
+    const to = now();
+    const from = to - INDICATOR_RANGE_MS['24h'];
+    const fail = (e: unknown) => ({ state: 'error' as const, message: String(e) });
+    void services.activityHistory(from, to).catch(fail).then(setDayActivity);
+    void services.executorCpuHistory(from, to).catch(fail).then(setDayCpu);
+  };
 
   // Updates in real time (Fleet-Summary.md § Updates in real time): every
   // frame is recorded, but the page is redrawn only while it is visible; a
@@ -329,7 +374,7 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
   });
   const headline = createMemo(() => {
     const p = pool();
-    return p ? balanceHeadline(p) : null;
+    return p ? bottleneckSentence(p) : null;
   });
   const balanceWord = createMemo(() => {
     const p = pool();
@@ -464,6 +509,45 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     onCleanup(() => clearInterval(timer));
   }
 
+  const indicatorSpan = createMemo(() => {
+    const to = clock();
+    return { from: to - INDICATOR_RANGE_MS[indicatorRange()], to };
+  });
+  const gapOf = (f: Feed<unknown>): FleetGap | null => (f.state === 'unavailable' ? f.gap : null);
+  const indicatorActivity = createMemo<IndicatorData<ActivitySample>>(() => {
+    const live = samples();
+    if (indicatorRange() === '1h')
+      return {
+        samples: live,
+        coverage: historyFrom() !== null ? 'history' : 'since-open',
+        gap: historyFrom() !== null ? null : 'activity-history',
+      };
+    const day = dayActivity();
+    const joined = day.state === 'ready' ? joinHistory(day.value, live) : live;
+    return {
+      samples: bucketActivity(joined, INDICATOR_BUCKET_MS['24h']),
+      coverage: day.state === 'ready' ? 'history' : 'since-open',
+      gap: gapOf(day),
+    };
+  });
+  const indicatorCpu = createMemo<IndicatorData<CpuStat>>(() => {
+    const live = cpuStats();
+    const range = indicatorRange();
+    const day = dayCpu();
+    if (range === '1h')
+      return {
+        samples: live,
+        coverage: live.length > 1 && live[0]!.t <= clock() - 50 * 60_000 ? 'history' : 'since-open',
+        gap: day.state === 'unavailable' ? day.gap : null,
+      };
+    const joined = day.state === 'ready' ? joinHistory(day.value, live) : live;
+    return {
+      samples: bucketCpu(joined, INDICATOR_BUCKET_MS['24h']),
+      coverage: day.state === 'ready' ? 'history' : 'since-open',
+      gap: gapOf(day),
+    };
+  });
+
   const rangeSpan = createMemo(() => {
     const to = clock();
     return { from: to - RANGE_MS[range()], to };
@@ -527,12 +611,25 @@ export function createFleetPulseVM(services: FleetPulseServices): FleetPulseVM {
     cpuMaxGapMs: Math.max(3 * services.pollMs, 180_000),
     cpuWords,
     isOpen,
-    open(next: DialogView = 'overview') {
+    focus,
+    indicatorRange,
+    setIndicatorRange(next) {
+      if (next === indicatorRange()) return;
+      setIndicatorRangeSignal(next);
+      setClock(now());
+      if (next === '24h') readDay();
+    },
+    indicatorSpan,
+    indicatorActivity,
+    indicatorCpu,
+    open(next: DialogView = 'overview', at: Indicator | null = null) {
       batch(() => {
         setClock(now());
         setView(next);
+        setFocus(at);
         setOpen(true);
       });
+      readDay();
       void services
         .accounts()
         .catch(e => ({ state: 'error', message: String(e) }) as const)

@@ -24,13 +24,10 @@ import { StorybookProviders } from '../../stories/MockProviders';
 import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
 import { createWorkspaceSidebarVM } from '../sidebar/workspace-sidebar-vm';
-import type { DialogView } from './fleet-pulse-vm';
+import type { DialogView, Indicator } from './fleet-pulse-vm';
 import { createFleetPulseVM } from './fleet-pulse-vm';
 import { FleetPulseStrip, NewConversationButton, TOP_ROW_HEIGHT } from './FleetPulseStrip';
 import { stripOverflows } from './strip-fit';
-import { BalanceSquare } from '@agent-harbor/webui-shared/components/charts/BalanceSquare';
-import { balanceHeadline } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
-import { standInBalance } from '../../stand-ins/fleet-pulse';
 import { createSimFleetPulseServices, type SimScenario } from '../../stand-ins/fleet-sim';
 import {
   createStandInFleetPulseServices,
@@ -55,6 +52,8 @@ function sidebar(
   options: {
     width?: number;
     open?: DialogView;
+    /** The indicator in focus when the dialog opens (the tile that was clicked). */
+    focus?: Indicator;
     live?: boolean;
     cpu?: StandInCpu;
     noResponseTimes?: boolean;
@@ -73,7 +72,7 @@ function sidebar(
     }),
     { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
   );
-  if (options.open) onMount(() => vm.fleet?.open(options.open));
+  if (options.open) onMount(() => vm.fleet?.open(options.open, options.focus ?? null));
   return (
     <StorybookProviders>
       <div
@@ -120,13 +119,24 @@ export const SidebarWide: Story = { render: () => sidebar('onTarget', { width: 6
 export const SidebarLive: Story = { render: () => sidebar('onTarget', { live: true }) };
 
 /** The sidebar over a simulated fleet streaming in real time (`stand-ins/fleet-sim.ts`). */
-function simSidebar(scenario: SimScenario, speed: number, width = 288) {
+function simSidebar(
+  scenario: SimScenario,
+  speed: number,
+  width = 288,
+  dialog?: { focus?: Indicator; today?: boolean },
+) {
   const vm = createWorkspaceSidebarVM(
     createStandInWorkspaceSidebarServices({
-      fleetServices: createSimFleetPulseServices({ scenario, speed, seed: 7 }),
+      fleetServices: createSimFleetPulseServices({
+        scenario,
+        speed,
+        seed: 7,
+        ...(dialog?.today ? { today: true } : {}),
+      }),
     }),
     { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
   );
+  if (dialog) onMount(() => vm.fleet?.open('overview', dialog.focus ?? null));
   return (
     <StorybookProviders>
       <div
@@ -353,94 +363,66 @@ export const StripFits: Story = {
   },
 };
 
-// ---- The balance square --------------------------------------------------------
+// ---- The bottleneck in the dialog ---------------------------------------------
 
-/** Balanced: every supply within the tolerance of the throughput, the dashed square itself. */
-export const SquareBalanced: Story = {
+/** Balanced: "There is no bottleneck", every capacity bar on the rule. */
+export const BottleneckBalanced: Story = {
   render: () => sidebar('onTarget', { open: 'overview', balance: 'balanced' }),
 };
 
-/** Operator-bound: the top-left corner pinned to the dashed square, a kite. */
-export const SquareOperatorBound: Story = {
+/** Your answers are the bottleneck. */
+export const BottleneckOperator: Story = {
   render: () => sidebar('onTarget', { open: 'overview', balance: 'operatorBound' }),
 };
 
-/** Two binding factors (backlog and compute): the bottom side pinned. */
-export const SquareTwoBinding: Story = {
+/** Two bottlenecks at once (ready work and machines). */
+export const BottleneckTwo: Story = {
   render: () => sidebar('onTarget', { open: 'overview', balance: 'twoBinding' }),
 };
 
-/** The operator not measured: a hollow "?" corner, the sides reaching it dashed. */
-export const SquareUnknownOperator: Story = {
+/** The operator not measured: the bottleneck is not known. */
+export const BottleneckUnknown: Story = {
   render: () => sidebar('onTarget', { open: 'overview', balance: 'unknownOperator' }),
 };
 
-/** T = 0: no ready work, nothing can run; the limit at the centre, the rest at the edge. */
-export const SquareZero: Story = {
+/** No ready work: nothing can run. */
+export const BottleneckZero: Story = {
   render: () => sidebar('onTarget', { open: 'overview', balance: 'zero' }),
 };
 
-/** Inference and a capped operator past 2.5 T: on the edge, with chevrons and their values. */
-export const SquareOverEdge: Story = {
-  render: () => sidebar('onTarget', { open: 'overview', balance: 'overEdge' }),
+// ---- The dialog opened from a tile ---------------------------------------------
+
+/** Clicking the sessions tile: the sessions indicator in focus at the top. */
+export const DialogFromSessions: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', focus: 'sessions' }),
+};
+
+/** Clicking the tok/s tile. */
+export const DialogFromBurn: Story = {
+  render: () => sidebar('above', { open: 'overview', focus: 'burn' }),
+};
+
+/** Clicking the cpu tile, on an overloaded fleet. */
+export const DialogFromCpu: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', focus: 'cpu', cpu: 'overloaded' }),
+};
+
+/** The dialog over the simulated fleet, live; controls: the scenario and the speed. */
+export const DialogSimulated: StoryObj<SimArgs> = {
+  args: { scenario: 'busy', speed: 10 },
+  argTypes: {
+    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away'] },
+    speed: { control: 'inline-radio', options: [1, 10] },
+  },
+  render: args => simSidebar(args.scenario, Number(args.speed), 288, { focus: 'cpu' }),
+};
+
+/** The simulated busy fleet on a server of today: every gap's designed state, the indicators since the page opened. */
+export const DialogSimulatedToday: Story = {
+  render: () => simSidebar('busy', 10, 288, { today: true }),
 };
 
 /** The operator's drill-down: supply, response latency, waiting, capacity waiting on you, who answered. */
 export const DrillOperator: Story = {
   render: () => sidebar('onTarget', { open: 'operator', balance: 'operatorBound' }),
-};
-
-/** Every square shape at the tray's 96 px and the dialog's 152 px, with the unavailable outline. */
-export const SquareSizes: Story = {
-  render: () => {
-    const shapes: StandInBalanceShape[] = [
-      'balanced',
-      'operatorBound',
-      'twoBinding',
-      'unknownOperator',
-      'zero',
-      'overEdge',
-    ];
-    const input = (shape: StandInBalanceShape) => {
-      const snap = standInBalance('onTarget', undefined, shape);
-      const p = snap.pools[0]!;
-      return {
-        label: balanceHeadline(p),
-        value: {
-          supplies: {
-            operator: p.operator ?? null,
-            inference: p.inference,
-            compute: p.compute,
-            backlog: p.backlog,
-          },
-          state: p.state,
-          capped: { operator: snap.operator?.capped === true },
-        },
-      };
-    };
-    return (
-      <StorybookProviders>
-        <div class="flex flex-wrap gap-6 bg-surface-popup p-6" data-testid="square-sizes">
-          <For each={shapes}>
-            {shape => (
-              <div class="space-y-2">
-                <div class="text-[11px] text-secondary">{input(shape).label}</div>
-                <div class="flex items-end gap-4">
-                  <BalanceSquare input={input(shape).value} size={96} />
-                  <BalanceSquare input={input(shape).value} size={152} />
-                </div>
-              </div>
-            )}
-          </For>
-          <div class="space-y-2">
-            <div class="text-[11px] text-secondary">Not reported</div>
-            <div class="flex items-end gap-4">
-              <BalanceSquare input={null} size={96} />
-              <BalanceSquare input={null} size={152} />
-            </div>
-          </div>
-        </div>
-      </StorybookProviders>
-    );
-  },
 };

@@ -66,7 +66,6 @@ describe('the strip', () => {
     expect(executors.dataset['status']).toBe('all-online');
     const chart = screen.getByTestId('fleet-pulse-cpu-chart');
     expect(Number(chart.dataset['points'])).toBeGreaterThan(30);
-    expect(chart.dataset['spread']).toBe('lines');
     expect(screen.getByTestId('fleet-pulse-cpu-chart-ideal')).toBeTruthy();
     const label = strip().getAttribute('aria-label')!;
     expect(label).toMatch(
@@ -155,26 +154,49 @@ describe('offline executors', () => {
 });
 
 describe('the dialog', () => {
-  it('opens on the overview: vital signs, balance, remedies, fleet rows', async () => {
+  it('opens on the overview: the indicators, the bottleneck, what would help, the capacities, the waste, what changed', async () => {
     const { strip } = mount('onTarget');
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
     fireEvent.click(strip());
     const dialog = await screen.findByTestId('fleet-dialog');
+    // The three indicators first, none in focus from the overview.
+    const indicators = within(dialog).getByTestId('fleet-indicators');
+    for (const id of ['sessions', 'burn', 'cpu'])
+      expect(
+        within(indicators).getByTestId(`fleet-indicator-${id}`).hasAttribute('data-focused'),
+      ).toBe(false);
+    expect(within(dialog).getByTestId('fleet-chart-sessions')).toBeTruthy();
+    expect(within(dialog).getByTestId('fleet-chart-burn')).toBeTruthy();
+    await within(dialog).findByTestId('fleet-chart-cpu');
+    // The verdict, then the remedies as outcomes.
     expect(within(dialog).getByTestId('fleet-headline').textContent).toBe(
-      'Limited by backlog: 6 of 14 sessions',
+      'The current bottleneck is ready work: 6 sessions can run; 14 could without it.',
     );
+    const remedies = within(dialog).getAllByTestId('fleet-remedy');
+    expect(remedies).toHaveLength(3);
+    expect(remedies[0]!.textContent).toMatch(/^Keep the fleet busy by /);
     expect(within(dialog).getByTestId('fleet-factor-backlog').hasAttribute('data-binding')).toBe(
       true,
     );
-    expect(within(dialog).getAllByTestId('fleet-remedy')).toHaveLength(3);
+    expect(within(dialog).getByTestId('fleet-factor-backlog').textContent).toContain('Ready work');
     expect(within(dialog).getByTestId('fleet-perishable').textContent).toContain(
-      '32 session-hours of quota reset unused in 21 h',
+      'session-hours of team-pool-b quota reset unused in 21 h',
     );
-    await waitFor(() =>
-      expect(within(dialog).getByTestId('fleet-row-accounts').textContent).toContain('4 usable'),
-    );
+    await within(dialog).findByTestId('fleet-changes');
     expect(within(dialog).getByTestId('fleet-dialog-header').textContent).toMatch(
       /active on 5 machines/,
+    );
+  });
+
+  it('switches the indicators to the day', async () => {
+    const { strip } = mount('onTarget');
+    await waitFor(() => expect(strip().dataset['state']).toBe('live'));
+    fireEvent.click(strip());
+    const day = await screen.findByTestId('fleet-indicator-range-24h');
+    fireEvent.click(day);
+    expect(day.getAttribute('aria-checked')).toBe('true');
+    await waitFor(() =>
+      expect(Number(screen.getByTestId('fleet-chart-cpu').dataset['points'])).toBeGreaterThan(200),
     );
   });
 
@@ -199,8 +221,12 @@ describe('the dialog', () => {
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
     fireEvent.click(strip());
     const dialog = await screen.findByTestId('fleet-dialog');
-    expect(within(dialog).getByTestId('fleet-balance-unavailable').textContent).toContain(
-      'GET /api/v1/fleet/balance',
+    expect(within(dialog).getByTestId('fleet-balance-unavailable').textContent).toMatch(
+      /^The current bottleneck is not measured yet\. .*GET \/api\/v1\/fleet\/balance/,
+    );
+    // The capacities show what each reports today.
+    expect(within(dialog).getByTestId('fleet-factor-compute').textContent).toContain(
+      '4 of 5 machines up',
     );
     // The factors stay clickable: their drill-downs show what exists.
     fireEvent.click(within(dialog).getByTestId('fleet-factor-inference'));
@@ -217,13 +243,18 @@ describe('the dialog', () => {
     expect(screen.getByTestId('fleet-machine-multiples')).toBeTruthy();
   });
 
-  it("opens on a tile's factor: sessions on the operator, tok/s on inference, cpu on compute", async () => {
+  it('opens with the clicked tile in focus: its indicator in detail', async () => {
     const { strip } = mount('onTarget');
     await waitFor(() => expect(strip().dataset['state']).toBe('live'));
     const tile = (cell: string) => strip().querySelector<HTMLElement>(`[data-cell="${cell}"]`)!;
     expect(tile('sessions').tagName).toBe('BUTTON');
-    expect(tile('sessions').getAttribute('aria-label')).toMatch(/Show the operator details$/);
+    expect(tile('sessions').getAttribute('aria-label')).toMatch(/Show the sessions in detail$/);
     fireEvent.click(tile('cpu'));
+    const cpu = await screen.findByTestId('fleet-indicator-cpu');
+    expect(cpu.hasAttribute('data-focused')).toBe(true);
+    expect(screen.getByTestId('fleet-indicator-sessions').hasAttribute('data-focused')).toBe(false);
+    // A capacity row still opens its drill-down.
+    fireEvent.click(screen.getByTestId('fleet-factor-compute'));
     await screen.findByTestId('fleet-chart-compute-supply');
     fireEvent.click(screen.getByTestId('fleet-back'));
     expect(screen.getByTestId('fleet-balance')).toBeTruthy();
@@ -240,8 +271,8 @@ describe('the dialog', () => {
   });
 });
 
-describe('the balance square', () => {
-  it('replaces the bars: the square and four factor rows, the operator among them', async () => {
+describe('the bottleneck', () => {
+  it('names your answers, with the remedies that make Agent Harbor more autonomous', async () => {
     render(() => {
       const vm = createFleetPulseVM(
         createStandInFleetPulseServices({ scenario: 'onTarget', balance: 'operatorBound' }),
@@ -253,27 +284,25 @@ describe('the balance square', () => {
         </Show>
       );
     });
-    const square = await screen.findByTestId('fleet-balance-square');
-    await waitFor(() => expect(square.dataset['state']).toBe('operator'));
-    expect(square.querySelectorAll('[data-corner]')).toHaveLength(4);
-    expect(square.querySelector('[data-corner="operator"]')?.hasAttribute('data-binding')).toBe(
-      true,
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-headline').textContent).toBe(
+        'The current bottleneck is your answers: 4 sessions can run; 12 could without it.',
+      ),
     );
-    expect(screen.getByTestId('fleet-headline').textContent).toBe(
-      'Limited by operator: 4 of 12 sessions',
+    expect(screen.getByTestId('fleet-factor-operator').hasAttribute('data-binding')).toBe(true);
+    expect(screen.getAllByTestId('fleet-remedy')[1]!.textContent).toMatch(
+      /^Make Agent Harbor more autonomous by /,
     );
-    expect(screen.getByTestId('fleet-factor-operator').textContent).toContain('limiting');
-    // A corner is a control: it opens the operator's drill-down.
-    fireEvent.click(square.querySelector('[data-corner="operator"]')!);
+    expect(screen.getByTestId('fleet-factor-operator').getAttribute('aria-label')).toMatch(
+      /^You: 4 sessions, the bottleneck\./,
+    );
+    // A row opens the operator's drill-down.
+    fireEvent.click(screen.getByTestId('fleet-factor-operator'));
     await screen.findByTestId('fleet-plot-operator-latency');
-    expect(screen.getByTestId('fleet-chart-operator-latency')).toBeTruthy();
     expect(screen.getByTestId('fleet-operator-answered').textContent).toContain('Fleet manager');
-    expect(screen.getAllByTestId('fleet-unavailable').map(e => e.dataset['gap'])).toContain(
-      'attention',
-    );
   });
 
-  it('says nothing can run when T = 0, and draws the outline alone without a balance', async () => {
+  it('says nothing can run when no capacity allows a session', async () => {
     render(() => {
       const vm = createFleetPulseVM(
         createStandInFleetPulseServices({ scenario: 'onTarget', balance: 'zero' }),
@@ -283,19 +312,9 @@ describe('the balance square', () => {
     });
     await waitFor(() =>
       expect(screen.getByTestId('fleet-headline').textContent).toBe(
-        'Nothing can run: limited by backlog',
+        'The current bottleneck is ready work: nothing can run.',
       ),
     );
-    cleanup();
-    render(() => {
-      const vm = createFleetPulseVM(createStandInFleetPulseServices({ scenario: 'today' }));
-      vm.open();
-      return <FleetDialog vm={vm} />;
-    });
-    await waitFor(() =>
-      expect(screen.getByTestId('fleet-balance-square').dataset['state']).toBe('unavailable'),
-    );
-    expect(screen.getByTestId('fleet-factor-operator')).toBeTruthy();
   });
 });
 

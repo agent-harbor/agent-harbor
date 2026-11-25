@@ -352,6 +352,52 @@ export function balanceHeadline(pool: BalancePool): string {
   return `Limited by ${names}: ${fmtSessions(pool.throughput)} of ${fmtSessions(next)} sessions`;
 }
 
+/**
+ * The capacities in the operator's words (the dialog's rows and the
+ * bottleneck sentence; the technical name stays in the drill-down's title).
+ */
+export const CAPACITY_NAME: Record<Factor, string> = {
+  operator: 'You',
+  inference: 'Accounts',
+  compute: 'Machines',
+  backlog: 'Ready work',
+};
+/** A capacity as the bottleneck sentence names it. */
+export const BOTTLENECK_PHRASE: Record<Factor, string> = {
+  operator: 'your answers',
+  inference: 'accounts',
+  compute: 'machines',
+  backlog: 'ready work',
+};
+
+/**
+ * The verdict (Fleet-Summary.md § The dialog → The bottleneck; the operator,
+ * 2026-11-25: "the claim should be "the current bottleneck is ..."): "The
+ * current bottleneck is your answers: 9 sessions can run; 14 could without
+ * it." Balanced: "There is no bottleneck: …". Nothing can run, unknown: said
+ * so.
+ */
+export function bottleneckSentence(pool: BalancePool): string {
+  const names = (state: string) =>
+    state
+      .split('+')
+      .map(f => BOTTLENECK_PHRASE[f as Factor] ?? f)
+      .join(' and ');
+  if (pool.state === 'unknown') {
+    const headline = balanceHeadline(pool);
+    const reason = headline.replace(/^Balance unknown:?\s*/, '');
+    return `The current bottleneck is not known${reason ? `: ${reason}` : ''}.`;
+  }
+  if (pool.throughput === 0)
+    return pool.state === 'balanced'
+      ? 'Nothing can run: every capacity is at zero.'
+      : `The current bottleneck is ${names(pool.state)}: nothing can run.`;
+  if (pool.state === 'balanced')
+    return `There is no bottleneck: the four capacities are balanced at ${fmtSessions(pool.throughput)} sessions.`;
+  const next = pool.throughput + (pool.deficit_sessions ?? 0);
+  return `The current bottleneck is ${names(pool.state)}: ${fmtSessions(pool.throughput)} sessions can run; ${fmtSessions(next)} could without it.`;
+}
+
 /** A session count as the summary prints it: whole numbers, one decimal under 10. */
 export function fmtSessions(n: number): string {
   if (!Number.isFinite(n)) return '–';
