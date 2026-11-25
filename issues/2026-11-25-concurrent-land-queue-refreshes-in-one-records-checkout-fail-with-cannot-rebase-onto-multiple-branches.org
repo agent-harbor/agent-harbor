@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-25
+  :resolved: 2026-11-25
   :observed_in: home-pc, workspace /home/zahary/ah/bg-packaging, shared .repro/records checkout
   :area: scripts/land_queue.py (Store.refresh and the write loop)
   :END:
@@ -62,3 +63,27 @@
     the same time.
   - The landing queue's owner should fix it in that plan. It is recorded here
     from BPP, which hit it.
+
+* Resolution (2026-11-25, landing-queue owner)
+
+  Fixed in =scripts/land_queue.py= by =b60fe198c4= (branch =land-queue=),
+  taking both proposals:
+
+  - =Store.refresh= and =Store.write= sync by fetching into the
+    remote-tracking ref with an explicit refspec and rebasing onto that ref.
+    They no longer run =git pull=, so =FETCH_HEAD= is never read.
+  - Each refresh and each write holds an =flock= on a file in the checkout's
+    git directory (=land-queue-store.lock=), released when its holder dies,
+    so writers in one checkout no longer rebase or =reset --hard= the work
+    tree under each other. Windows takes no lock: only the clippy gate reads
+    the store there.
+
+  The regression test
+  =test_writers_sharing_one_store_checkout_do_not_break_each_others_refresh=
+  runs six processes against one shared checkout while the remote moves.
+  Against the old code it fails with "Cannot rebase onto multiple branches"
+  in three runs out of three; with the fix it passes three out of three.
+  The policy states the rule in metacraft-dev-guidelines
+  =policies/agents-landing-queue.md= §1 (=48888d7=). The fix reaches a
+  workspace's own =land-status= and =register= once its checkout has
+  =agents= with it; the queue on the gate host takes it at its next restart.

@@ -62,9 +62,15 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
+
+try:  # POSIX only; on Windows (the clippy gate loads this module there) the store is not locked
+    import fcntl
+except ImportError:  # pragma: no cover - exercised on Windows only
+    fcntl = None  # type: ignore[assignment]
 
 #: The branch the queue lands on, and the only push destination the
 #: whole-workspace gate still runs for on a session's host (§1).
@@ -324,8 +330,61 @@ class Store:
     def branch(self) -> str:
         return git_out(self.path, "symbolic-ref", "--short", "HEAD")
 
+    #: How long a writer waits for another one in the same checkout.
+    LOCK_TIMEOUT_SECONDS = 300.0
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Serialises this module's fetch-rebase-commit-push cycles in one store checkout.
+
+        Several processes share a checkout (a workspace's sessions registering
+        branches, ``land-status``, the queue): two overlapping ``git pull`` runs
+        left two entries in FETCH_HEAD and failed with "Cannot rebase onto
+        multiple branches" (BPP drivers, 2026-11-25, 35 times in 15 rounds),
+        and two writers would rebase or reset one work tree under each other.
+        The lock is an ``flock`` on a file in the checkout's git directory, so
+        it is released when its holder dies. Reprobuild's own writes to the
+        store do not take it; ``_sync`` does not read FETCH_HEAD, so they cannot
+        break it that way.
+        """
+
+        if fcntl is None:
+            yield
+            return
+        path = Path(git_out(self.path, "rev-parse", "--path-format=absolute", "--git-path", "land-queue-store.lock"))
+        with open(path, "a", encoding="utf-8") as handle:
+            deadline = time.monotonic() + self.LOCK_TIMEOUT_SECONDS
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise LandQueueError(
+                            f"another writer has held the record store at {self.path} for over "
+                            f"{self.LOCK_TIMEOUT_SECONDS:.0f} s ({path})"
+                        ) from None
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def _sync(self, branch: str) -> None:
+        """Brings the checkout to the remote's ``branch``, replaying local commits on top.
+
+        Fetches into the remote-tracking ref by an explicit refspec and rebases
+        onto that ref, never onto FETCH_HEAD (which ``git pull`` reads, and a
+        concurrent fetch in the same checkout appends to).
+        """
+
+        tracking = f"refs/remotes/{self.remote}/{branch}"
+        git(self.path, "fetch", "-q", self.remote, f"+refs/heads/{branch}:{tracking}")
+        git(self.path, "rebase", "-q", "--autostash", tracking)
+
     def refresh(self) -> None:
-        git(self.path, "pull", "-q", "--rebase", "--autostash", self.remote, self.branch())
+        with self.locked():
+            self._sync(self.branch())
 
     def registrations(self) -> list[Registration]:
         base = self.root / "branches"
@@ -376,21 +435,24 @@ class Store:
         """Runs ``apply`` (which writes files and returns their paths) and publishes them by CAS."""
 
         branch = self.branch()
-        for attempt in range(self.attempts):
-            git(self.path, "pull", "-q", "--rebase", "--autostash", self.remote, branch)
-            paths = [str(p.relative_to(self.path)) for p in apply()]
-            if not paths:
-                return
-            git(self.path, "add", "--", *paths)
-            if git(self.path, "diff", "--cached", "--quiet", check=False).returncode == 0:
-                return
-            git(self.path, "commit", "-q", "--no-verify", "-m", message, "--", *paths)
-            pushed = git(self.path, "push", "-q", "--no-verify", self.remote, f"HEAD:refs/heads/{branch}", check=False)
-            if pushed.returncode == 0:
-                return
-            # Someone else published first: drop ours and re-apply on theirs.
-            git(self.path, "reset", "-q", "--hard", "HEAD~1")
-            time.sleep(min(0.2 * 2**attempt, 5))
+        with self.locked():
+            for attempt in range(self.attempts):
+                self._sync(branch)
+                paths = [str(p.relative_to(self.path)) for p in apply()]
+                if not paths:
+                    return
+                git(self.path, "add", "--", *paths)
+                if git(self.path, "diff", "--cached", "--quiet", check=False).returncode == 0:
+                    return
+                git(self.path, "commit", "-q", "--no-verify", "-m", message, "--", *paths)
+                pushed = git(self.path, "push", "-q", "--no-verify", self.remote, f"HEAD:refs/heads/{branch}", check=False)
+                if pushed.returncode == 0:
+                    return
+                # Someone else published first: drop ours and re-apply on theirs.
+                # Safe under the lock: no other writer of this module has a
+                # commit on top of ours in this checkout.
+                git(self.path, "reset", "-q", "--hard", "HEAD~1")
+                time.sleep(min(0.2 * 2**attempt, 5))
         raise LandQueueError(f"could not publish to the record store after {self.attempts} attempts: {message}")
 
     def put_registration(self, reg: Registration, message: str) -> None:
