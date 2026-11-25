@@ -28,6 +28,11 @@ last_updated: 2026-11-24
 > [Fleet-Summary.md → What the summary is for](Fleet-Summary.md#what-the-summary-is-for),
 > and the candidate concepts are in [Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog).
 > The layout below stays until the operator chooses one.
+>
+> **For implementers:** what is settled and what is still moving, and what
+> this popup should do today in each case, is
+> [Fleet-Summary.md → Design status for implementers](Fleet-Summary.md#design-status-for-implementers),
+> kept current with every operator decision.
 
 ## Summary
 
