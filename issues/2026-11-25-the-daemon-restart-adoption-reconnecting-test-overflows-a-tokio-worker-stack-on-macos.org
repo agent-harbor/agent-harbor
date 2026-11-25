@@ -23,6 +23,13 @@
   It failed on every run: twice on the AQ6 tree (once in the =ah-server=
   package run, once alone) and once on the clean worktree.
 
+  A later =ah-server= package run, on the AQ6 tree merged with
+  origin/agents 9f6a708781, overflowed two more tests the same way, and
+  each overflows alone on a clean worktree of origin/agents 9f6a708781:
+
+  - =daemon_restart_adoption::without_startup_reconciliation_only_a_live_recorder_reads_reconnecting=
+  - =lifecycle_resync_resume::deletions_before_two_pages_in_a_row_lose_no_session=
+
 * Expected
 
   The test completes in a debug build. It is the same class of failure as

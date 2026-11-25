@@ -1310,7 +1310,16 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   type-check clean; =cargo clippy -p ah-ipc -p ah-server -p
   ah-hub-loadgen --all-targets -- -D warnings= and the same for =ah-cli=
   clean; prek on every changed file passes, clippy hook included; every
-  commit's hooks ran in full.
+  commit's hooks ran in full. Again after merging origin/agents
+  9f6a708781 (which fixed the =ah-hub-loadgen= import itself; its
+  version is kept): the new Rust test and =ah-ipc codesign= 3 of 3,
+  =ah-ipc= 24 of 24, the Electron remote-view files 14 of 14 three times,
+  type-check clean; =ah-server= 409 of 415, all six failures worker-stack
+  overflows that also fail on a clean origin/agents and are filed (the
+  three issues above, plus
+  =without_startup_reconciliation_only_a_live_recorder_reads_reconnecting=
+  and =deletions_before_two_pages_in_a_row_lose_no_session=, added to the
+  daemon-restart-adoption overflow issue).
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
