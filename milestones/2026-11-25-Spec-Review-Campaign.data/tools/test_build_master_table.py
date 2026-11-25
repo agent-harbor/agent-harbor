@@ -201,6 +201,30 @@ class Rendering(unittest.TestCase):
         self.assertEqual(b.k(999), "999")
 
 
+class JsonDump(unittest.TestCase):
+    def test_round_trips_and_inlines_small_containers(self) -> None:
+        obj = {"a": [1, 2, 3], "files": [{"path": "x" * 80, "bytes": 1}, {"path": "y" * 80, "bytes": 2}], "e": {}}
+        text = b.dump_json(obj)
+        self.assertEqual(json.loads(text), obj)
+        self.assertIn('"a": [1, 2, 3]', text)
+        self.assertGreater(text.count("\n"), 3)
+
+
+class JsonForm(unittest.TestCase):
+    def test_files_round_trip_through_the_compact_form(self) -> None:
+        r = {"files": [{"checkout": "~/a", "path": "x.md", "bytes": 8},
+                       {"checkout": "~/a", "path": "milestones/y.org", "bytes": 4},
+                       {"checkout": "~/b", "path": "z.md", "bytes": 12, "derived": "L1"}],
+             "primer": [], "moved": [{"from": "o.md", "to": "n.md"}],
+             "exclude_ledgers": {"files": ["milestones/y.org"], "est_tokens": 1}}
+        out = b.to_json_form({"clusters": [r]})["clusters"][0]
+        self.assertEqual(b.files_of(out), [("~/a", "x.md", 8), ("~/a", "milestones/y.org", 4), ("~/b", "z.md", 12)])
+        self.assertEqual(out["files"]["~/a"][1], ["milestones/y.org", 4, "L"])
+        self.assertEqual(out["files"]["~/b"][0], ["z.md", 12, "D"])
+        self.assertEqual(out["moved"], [["o.md", "n.md"]])
+        self.assertEqual(out["exclude_ledgers"], {"count": 1, "est_tokens": 1})
+
+
 class CommittedTable(unittest.TestCase):
     """The committed table is internally consistent; paths resolve where checkouts exist."""
 
@@ -232,11 +256,11 @@ class CommittedTable(unittest.TestCase):
     def test_listed_paths_resolve_in_recorded_checkouts(self) -> None:
         checked = 0
         for c in self.t["clusters"]:
-            for f in c["files"] + c["primer"]:
-                root = b.untilde(f["checkout"])
+            for co, path, _ in b.files_of(c) + b.files_of(c, "primer"):
+                root = b.untilde(co)
                 if not root.exists():
                     continue
-                self.assertTrue((root / f["path"]).exists(), f"{c['name']}: {f['checkout']}::{f['path']}")
+                self.assertTrue((root / path).exists(), f"{c['name']}: {co}::{path}")
                 checked += 1
         if not checked:
             self.skipTest("no checkout of the table exists on this machine")
@@ -244,7 +268,7 @@ class CommittedTable(unittest.TestCase):
     def test_recomputed_tokens_match_file_sizes(self) -> None:
         for c in self.t["clusters"]:
             if c["est_source"].startswith("bytes"):
-                self.assertEqual(c["est_tokens"], sum(f["bytes"] for f in c["files"]) // 4, c["name"])
+                self.assertEqual(c["est_tokens"], sum(n for _, _, n in b.files_of(c)) // 4, c["name"])
 
 
 if __name__ == "__main__":

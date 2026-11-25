@@ -1407,9 +1407,63 @@ def render_md(t: dict) -> str:
     return "\n".join(L).rstrip("\n") + "\n"
 
 
+def dump_json(obj: object, indent: int = 0, inline_limit: int = 150) -> str:
+    """JSON where any container that fits ``inline_limit`` characters stays on one line.
+
+    Keeps the file list entries one per line, so the table stays diffable and
+    under the repository's 1 MB large-file guard.
+    """
+    flat = json.dumps(obj, ensure_ascii=False)
+    if not isinstance(obj, (dict, list)) or not obj or len(flat) + indent <= inline_limit:
+        return flat
+    pad = " " * (indent + 1)
+    if isinstance(obj, dict):
+        body = [f"{pad}{json.dumps(k, ensure_ascii=False)}: {dump_json(v, indent + 1, inline_limit)}"
+                for k, v in obj.items()]
+        return "{\n" + ",\n".join(body) + "\n" + " " * indent + "}"
+    body = [pad + dump_json(v, indent + 1, inline_limit) for v in obj]
+    return "[\n" + ",\n".join(body) + "\n" + " " * indent + "]"
+
+
+def to_json_form(t: dict) -> dict:
+    """Compact on-disk form (the repository refuses files over 1 MB).
+
+    ``files`` and ``primer`` become ``{checkout: [[path, bytes, flag...], ...]}``
+    in the order of the cluster; a trailing ``"L"`` marks a status, milestone
+    or issue ledger that decision D2 excludes from the review size and
+    ``"D"`` a derived excerpt. ``moved`` becomes ``[from, to]`` pairs.
+    ``files_of`` reads the form back.
+    """
+    out = dict(t)
+    out["file_format"] = ("files and primer: {checkout: [[path, bytes, flags]]}; flags: L = ledger "
+                          "(excluded from est_review_tokens by D2), D = derived excerpt; "
+                          "moved: [[from, to]] (primer entries last)")
+    cls = []
+    for r in t["clusters"]:
+        r = dict(r)
+        for key in ("files", "primer"):
+            grouped: dict[str, list] = {}
+            for f in r[key]:
+                flags = (["L"] if is_ledger_path(f["path"]) and not f.get("derived") else []) \
+                    + (["D"] if f.get("derived") else [])
+                grouped.setdefault(f["checkout"], []).append([f["path"], f["bytes"], *flags])
+            r[key] = grouped
+        r["moved"] = [[m["from"], m["to"]] for m in r["moved"]]
+        r["exclude_ledgers"] = {"count": len(r["exclude_ledgers"]["files"]),
+                                "est_tokens": r["exclude_ledgers"]["est_tokens"]}
+        cls.append(r)
+    out["clusters"] = cls
+    return out
+
+
+def files_of(cluster: dict, key: str = "files") -> list[tuple[str, str, int]]:
+    """(checkout, path, bytes) of a cluster read back from master-table.json."""
+    return [(co, e[0], e[1]) for co, entries in cluster[key].items() for e in entries]
+
+
 def write(table: dict | None = None) -> None:
     t = table or build()
-    (DATA / "master-table.json").write_text(json.dumps(t, indent=1, ensure_ascii=False) + "\n")
+    (DATA / "master-table.json").write_text(dump_json(to_json_form(t)) + "\n")
     (DATA / "master-table.md").write_text(render_md(t))
 
 
