@@ -113,12 +113,15 @@ impl Drop for DetachedRemoteSession {
             // not keep the remote daemon's idle clock paused: release the
             // hold so the idle timeout still bounds the remote side.
             session.release_hold();
-            // Detach: keep the forwards alive for the detached agent. The
-            // `ssh -N -L` children survive this process's exit (they are
-            // separate processes); the remote daemon's idle-timeout reaps only
-            // the remote side. We `forget` rather than `drop` so
-            // `RemoteSession`'s own Drop (which tears the forwards down) does
-            // not run. Agent-exit supervision must own eventual local cleanup.
+            // Detach: keep the forwards alive for the detached agent. Their
+            // listeners live in the backgrounded ControlMaster (the
+            // `ssh -N -L` clients exit once they hand them over), which
+            // survives this process's exit and persists at least as long as
+            // the daemon's idle timeout (`RemoteSession::open`); the remote
+            // daemon's idle-timeout reaps only the remote side. We `forget`
+            // rather than `drop` so `RemoteSession`'s own Drop (which tears
+            // the forwards down) does not run. Agent-exit supervision must
+            // own eventual local cleanup.
             std::mem::forget(session);
             tracing::debug!(
                 "Detached remote session; forwards left alive for the detached agent, \

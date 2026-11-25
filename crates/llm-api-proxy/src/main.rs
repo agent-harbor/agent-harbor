@@ -1628,6 +1628,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `process::exit`, which runs no destructor, so the file gets their last
     // records.
     let logging_guard = init_logging(&cli);
+    // SDS3: this proxy runs outside an agent's sandbox and opens the daemon's
+    // `daemon.sqlite` (limit observations, the account ledger, the session
+    // queue). The `ah_local_db` openers load the daemon key themselves when
+    // the file is encrypted (an existing key only: this binary does not read
+    // `[history] key-storage`); the notification store's own pool is keyed
+    // the same way through its connect hook.
+    ah_notification_routing::store::install_sqlite_connect_hook(
+        ah_local_db::daemon_db_key::key_sqlite_connect_options_or_log,
+    );
 
     match cli.command {
         Commands::Proxy {

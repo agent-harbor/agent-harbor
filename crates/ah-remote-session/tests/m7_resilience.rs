@@ -675,3 +675,123 @@ async fn held_session_outlives_idle_timeout_until_its_first_command() {
 
     let _ = session.close().await;
 }
+
+/// The forwarded local sockets must keep accepting for as long as the remote
+/// daemon may still be serving them, also when nothing holds the session
+/// (SSH-Remote-Sessions §7 "Session hold", §9 "Detached `ah task --remote`
+/// local transport").
+///
+/// The local end of each forward is a listener inside the SSH ControlMaster:
+/// the `ssh -N -L` process that requests it hands it to the master and exits.
+/// A master with `ControlPersist` exits once that long has passed with no
+/// channel open, and takes the listeners with it while their socket files stay
+/// behind, so the next connect is refused (`ECONNREFUSED`) although the daemon
+/// is alive. That was the remote agent matrix's qwen failure (2026-11-18,
+/// resolved with this test; see the 2026-11-03 remote-agent-matrix issue's
+/// qwen row): before the session hold, a
+/// session whose first routed command came more than the test transport's 30 s
+/// `ControlPersist` after its last exec found its command-exec socket refused.
+/// The hold keeps one channel open, but a released session (the detached
+/// `ah task --remote` launcher) still has none between commands.
+///
+/// The session's master is started with a 2 s `ControlPersist` and a 120 s
+/// idle timeout; the hold is released and nothing connects for 4x the persist
+/// time. The command-exec socket must still accept and run a command on the
+/// remote disk.
+///
+/// @tag ah-remote-session ssh-remote-sessions m7 loopback layer2 lifecycle forwards
+/// @spec specs/SSH-Remote-Sessions.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn released_session_forwards_outlive_control_persist() {
+    let mut log = TestLog::new("released_session_forwards_outlive_control_persist");
+    use_short_socket_tmpdir();
+    let sshd = LocalSshd::start().expect("local sshd fixture");
+    let daemon = require_daemon();
+
+    let workdir = tempfile::Builder::new()
+        .prefix("ah-m7-persist-")
+        .tempdir_in("/tmp")
+        .expect("create remote workdir");
+    let workdir_path = workdir.path().canonicalize().expect("canonical workdir");
+
+    const CONTROL_PERSIST: Duration = Duration::from_secs(2);
+    let mut ssh_config = sshd.ssh_config();
+    ssh_config.control_master_persist = CONTROL_PERSIST;
+    let mut session = RemoteSession::open(RemoteSessionConfig {
+        host: sshd.remote_host(),
+        ssh_config,
+        daemon_binary: daemon,
+        fs_shim_binary: None,
+        // Far longer than the wait below: the daemon itself stays up.
+        idle_timeout_secs: Some(120),
+        mode: ServerMode::InPlace,
+        workdir: Some(workdir_path.display().to_string()),
+        provision_source: Default::default(),
+        command_exec_nonce: None,
+    })
+    .await
+    .expect("open remote session");
+    let local_cmd = session.local_command_exec_socket().to_path_buf();
+    log.record(format!(
+        "opened pid={} workdir={} local_cmd={}",
+        session.daemon_pid(),
+        workdir_path.display(),
+        local_cmd.display()
+    ));
+
+    // What the detached launcher does before handing the session over.
+    session.release_hold();
+    tokio::time::sleep(4 * CONTROL_PERSIST).await;
+    log.record(format!(
+        "after {:?} with no channel: master healthy={} socket file present={}",
+        4 * CONTROL_PERSIST,
+        session.is_connected().await,
+        local_cmd.exists()
+    ));
+
+    let connected = UnixStream::connect(&local_cmd).await;
+    log.record(format!("connect: {:?}", connected.as_ref().map(|_| ())));
+    let mut stream = connected.unwrap_or_else(|e| {
+        panic!(
+            "the command-exec forward stopped accepting {:?} after the hold was released \
+             (the daemon's idle timeout is 120 s): {e}",
+            4 * CONTROL_PERSIST
+        )
+    });
+    let marker = workdir_path.join("persist-marker");
+    {
+        let req = SpawnRequest::new(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf persisted > persist-marker".to_string(),
+            ],
+            &[],
+            None,
+            80,
+            24,
+        );
+        let (mut rd, mut wr) = stream.split();
+        req.write_to(&mut wr).await.expect("send SpawnRequest");
+        let ack = SpawnAck::read_from(&mut rd).await.expect("read SpawnAck");
+        log.record(format!(
+            "spawn ack ok={} error={:?}",
+            ack.ok,
+            ack.error_str()
+        ));
+        assert!(ack.ok, "remote spawn must succeed: {}", ack.error_str());
+    }
+    let marker_deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < marker_deadline && !marker.exists() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let contents = fs::read_to_string(&marker).unwrap_or_default();
+    log.record(format!("marker contents: {contents:?}"));
+    assert_eq!(
+        contents, "persisted",
+        "the command must run through the daemon"
+    );
+    drop(stream);
+
+    let _ = session.close().await;
+}

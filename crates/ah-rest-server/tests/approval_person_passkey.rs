@@ -657,8 +657,12 @@ fn text(body: &Value) -> String {
 // ---------------------------------------------------------------------------
 // The decision route
 
-#[tokio::test]
-async fn hosted_decision_requires_passkey_with_user_verification() {
+#[test]
+fn hosted_decision_requires_passkey_with_user_verification() {
+    on_entrypoint_stack(hosted_decision_requires_passkey_with_user_verification_body);
+}
+
+async fn hosted_decision_requires_passkey_with_user_verification_body() {
     let mut log = FailureLog::new(
         "approval-person-passkey",
         "hosted-decision-requires-passkey-with-user-verification",
@@ -874,8 +878,12 @@ impl Hosted {
 /// and lower are refused, 0 after 0 is not). None of the failed ones
 /// confirms the person, and none but the counter disables the passkey: a
 /// genuine assertion afterwards still decides the request.
-#[tokio::test]
-async fn hosted_assertion_refuses_each_failed_relying_party_check() {
+#[test]
+fn hosted_assertion_refuses_each_failed_relying_party_check() {
+    on_entrypoint_stack(hosted_assertion_refuses_each_failed_relying_party_check_body);
+}
+
+async fn hosted_assertion_refuses_each_failed_relying_party_check_body() {
     let mut log = FailureLog::new(
         "approval-person-passkey",
         "hosted-assertion-refuses-each-failed-relying-party-check",
@@ -1154,8 +1162,12 @@ impl Hosted {
     }
 }
 
-#[tokio::test]
-async fn payment_capability_grantable_hosted_only_with_passkey() {
+#[test]
+fn payment_capability_grantable_hosted_only_with_passkey() {
+    on_entrypoint_stack(payment_capability_grantable_hosted_only_with_passkey_body);
+}
+
+async fn payment_capability_grantable_hosted_only_with_passkey_body() {
     let mut log = FailureLog::new(
         "approval-person-passkey",
         "payment-capability-grantable-hosted-only-with-passkey",
@@ -1300,4 +1312,23 @@ async fn payment_capability_grantable_hosted_only_with_passkey() {
     ));
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(text(&body).contains("relying party"), "{body}");
+}
+
+/// Run a test body on `ah_core`'s entrypoint stack, with a two-worker runtime
+/// whose workers get the same stack. A test that starts a hosted server from
+/// its body overflows the default 2 MiB test-thread stack in a debug build
+/// (`issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org`);
+/// this is that issue's workaround, as `evaluation_scheduler_rest.rs` uses it,
+/// until the harness or the router is fixed.
+fn on_entrypoint_stack<F: std::future::Future<Output = ()> + 'static>(body: fn() -> F) {
+    ah_core::async_entrypoint::run_on_entrypoint_stack("passkey-test", move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+            .enable_all()
+            .build()
+            .expect("build the test's runtime")
+            .block_on(Box::pin(body()));
+    })
+    .expect("start the test's thread");
 }
