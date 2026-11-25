@@ -1873,14 +1873,56 @@ impl ZfsProvider {
                 // intent `running` — indistinguishable from "the owner chose
                 // to keep this workspace" — so the obligation was silently
                 // dropped instead of retried.
+                //
+                // First, keep every branch that depends on this one (WA3b D1,
+                // `specs/CLI/snapshot.md` § `delete`): the daemon promotes
+                // the dependent clone of the newest depended-on snapshot, so
+                // those snapshots move to it, and reports this branch's own
+                // snapshots and the origin a promote charged to it, which go
+                // with the clone.
+                let teardown = {
+                    let provider = delete_provider.clone();
+                    let (target, branch, lease) =
+                        (clone.clone(), delete_branch.clone(), delete_lease.clone());
+                    tokio::task::spawn_blocking(move || {
+                        provider.daemon_client.prepare_zfs_clone_teardown_exact(
+                            &target,
+                            Self::exact_resource_policy(
+                                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                                &branch,
+                                &lease,
+                            ),
+                        )
+                    })
+                    .await
+                    .map_err(|error| anyhow::anyhow!("ZFS teardown worker failed: {error}"))?
+                    .map_err(|error| {
+                        anyhow::anyhow!("failed to prepare the teardown of {clone}: {error}")
+                    })?
+                };
+                if let Some(promoted) = &teardown.promoted {
+                    tracing::info!(
+                        component = LOG_COMPONENT,
+                        clone = %clone,
+                        promoted = %promoted,
+                        "promoted the dependent clone before deleting its parent"
+                    );
+                }
+                delete_provider
+                    .delete_exact_targets(&teardown.own_snapshots, &delete_branch, &delete_lease)
+                    .await?;
                 delete_provider.cleanup_workspace_retained_children(store, &clone).await?;
+                let origin = teardown.origin.clone();
+                let after = delete_provider.clone();
+                let (after_branch, after_lease) = (delete_branch.clone(), delete_lease.clone());
                 tokio::task::spawn_blocking(move || {
                     delete_provider
                         .cleanup_workspace_exact(&delete_token, &delete_branch, &delete_lease)
                         .map_err(anyhow::Error::from)
                 })
                 .await
-                .map_err(|error| anyhow::anyhow!("ZFS cleanup worker failed: {error}"))?
+                .map_err(|error| anyhow::anyhow!("ZFS cleanup worker failed: {error}"))??;
+                after.delete_exact_targets(origin.as_slice(), &after_branch, &after_lease).await
             },
             move || async move {
                 tokio::task::spawn_blocking(move || {
@@ -1949,6 +1991,43 @@ impl ZfsProvider {
             );
         }
         Ok(promoted)
+    }
+
+    /// Delete each of `targets` under the exact identity of a workspace
+    /// closure (`branch_id`, `lease_id`), in order.
+    async fn delete_exact_targets(
+        &self,
+        targets: &[String],
+        branch_id: &str,
+        lease_id: &str,
+    ) -> anyhow::Result<()> {
+        for target in targets {
+            let provider = self.clone();
+            let (target, branch, lease) =
+                (target.clone(), branch_id.to_string(), lease_id.to_string());
+            tokio::task::spawn_blocking(move || {
+                timed_zfs_operation("zfs_delete", &target, || {
+                    provider
+                        .daemon_client
+                        .delete_zfs_exact(
+                            &target,
+                            Self::exact_resource_policy(
+                                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                                &branch,
+                                &lease,
+                            ),
+                        )
+                        .map_err(|error| {
+                            ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                                "failed to delete ZFS target {target}: {error}"
+                            ))
+                        })
+                })
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("ZFS delete worker failed: {error}"))??;
+        }
+        Ok(())
     }
 
     /// Delete retained snapshots living on a workspace clone ahead of its

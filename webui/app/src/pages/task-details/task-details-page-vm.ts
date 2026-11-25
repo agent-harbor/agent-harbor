@@ -49,6 +49,7 @@ import {
 import { ApiClientError, isLinkSpansEvent } from '@agent-harbor/rest-client';
 import type {
   BranchMaintenanceStatusResponse,
+  ExecutionContractRecord,
   StartingPointImageGcStatusResponse,
 } from '@agent-harbor/rest-client';
 import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
@@ -151,6 +152,7 @@ import { buildTaskDetailsStartingPointSummary } from '@agent-harbor/webui-shared
 import { buildTaskDetailsStartingPointMaintenanceStatus } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-maintenance-vm';
 import { buildTaskDetailsStartingPointImageGcStatus } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-image-gc-vm';
 import { buildStartingPointEvent } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-event-vm';
+import { buildContractionPanel } from '@agent-harbor/webui-shared/viewmodel/task-details-contraction-vm';
 import { sessionUpgradeState } from '@agent-harbor/webui-shared/viewmodel/session-upgrade-state-vm';
 import {
   isTaskDetailsRouteResolving,
@@ -1595,6 +1597,38 @@ export function createTaskDetailsPageVM(
     { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
   );
 
+  // The focused session's contraction record (specs/WebUI-Task-Details-Page.md,
+  // "The contraction record"): read once per focused session from its admitted
+  // contract (`GET /api/v1/sessions/{id}/execution-contract`,
+  // `contract.contraction`), never polled. A session without a contract (404),
+  // or a refused read, shows no panel; a session that does not start from a
+  // named starting point has no `contraction` and shows none either.
+  const contractionReadKey = createMemo(() => (clientMounted() ? focusedSessionId() : undefined));
+  // A signal, not a resource: the timeline must not wait (suspend) on it.
+  const [executionContractData, setExecutionContractData] =
+    createSignal<ExecutionContractRecord | null>(null);
+  createEffect(
+    on(contractionReadKey, sessionId => {
+      setExecutionContractData(null);
+      if (!sessionId) return;
+      let current = true;
+      onCleanup(() => (current = false));
+      // `Promise.resolve().then` so a client without the read (a partial
+      // fake) is a refused read, not a thrown effect.
+      Promise.resolve()
+        .then(() => services.api.getSessionExecutionContract(sessionId))
+        .then(
+          value => current && setExecutionContractData(value),
+          () => undefined,
+        );
+    }),
+  );
+  const contractionPanel = createMemo(
+    () => buildContractionPanel(executionContractData()),
+    undefined,
+    { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
+  );
+
   /**
    * Parse a unified diff string into a map of file path -> diff content.
    * Splits on `diff --git a/` boundaries and extracts the file path from
@@ -2620,6 +2654,8 @@ export function createTaskDetailsPageVM(
     contextReconstructionHint,
     /** The starting point as the activity timeline's first event; null when none. */
     startingPointEvent,
+    /** The focused session's contraction record, after the starting point; null when none. */
+    contractionPanel,
     displayedDiffSummary,
     domainApprovals,
     exportError,

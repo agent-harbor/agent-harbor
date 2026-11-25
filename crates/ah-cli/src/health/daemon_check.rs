@@ -58,6 +58,7 @@ impl HealthCheck for DaemonCheck {
                             ));
                         }
                     }
+                    findings.extend(file.as_ref().and_then(run_socket_finding));
                     let daemon = file.and_then(|file| file.build);
                     let client = BuildIdentity::current();
                     if let Some(detail) = ah_server::client::describe_build_identity_mismatch(
@@ -103,5 +104,46 @@ impl HealthCheck for DaemonCheck {
             section: None,
             findings,
         }
+    }
+}
+
+/// The finding for an `AH_HOME` daemon that serves no `run/task-manager/`
+/// socket because its directory was refused (`specs/Auto-Daemonization.md`
+/// AD-AREQ10): it serves the transition path alone, so a sandboxed launch on
+/// a direct route cannot reach it.
+fn run_socket_finding(file: &ah_server::pidfile::DaemonPidFile) -> Option<Finding> {
+    let problem = file.task_manager_run_sock_problem.as_ref()?;
+    Some(Finding {
+        id: "daemon.task-manager-run-socket-refused".to_string(),
+        severity: Severity::Warning,
+        summary: "The Agent Harbor daemon serves its task-manager socket only at the transition \
+                  path: its run/task-manager/ directory was refused, so sandboxed agents on a \
+                  direct route cannot reach it."
+            .to_string(),
+        detail: Some(problem.clone()),
+        fix: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AD-AREQ10, the manager's ruling of 2026-11-25: the `daemon` health
+    /// check reports a refused `run/task-manager/` directory, with the
+    /// daemon's reason (which names the path), and reports nothing for a
+    /// daemon without that problem. Pure: the PID file is built in memory.
+    #[test]
+    fn the_daemon_check_reports_a_refused_run_socket_directory() {
+        let reason = "refusing the task-manager socket directory /h/run/task-manager: its mode is 755, not 700";
+        let refused = ah_server::pidfile::DaemonPidFile {
+            task_manager_run_sock_problem: Some(reason.to_string()),
+            ..Default::default()
+        };
+        let finding = run_socket_finding(&refused).expect("a finding");
+        assert_eq!(finding.id, "daemon.task-manager-run-socket-refused");
+        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(finding.detail.as_deref(), Some(reason));
+        assert!(run_socket_finding(&ah_server::pidfile::DaemonPidFile::default()).is_none());
     }
 }

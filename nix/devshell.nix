@@ -555,6 +555,20 @@
         # `xcrun --sdk macosx --show-sdk-path` while the system tools
         # remain visible via /usr/bin in PATH.
 
+        # macOS 15 ships no `/usr/lib/libbz2` stub -- the library lives in
+        # the dyld shared cache -- and `apple-sdk_15` above carries no
+        # `libbz2.tbd` either, so `-lbz2` cannot be resolved from the SDK.
+        # `sherpa-onnx-sys`'s build script links the `bzip2` crate (it
+        # unpacks a `.tar.bz2`), so every build or lint whose package
+        # selection reaches `ah-voice` with `--all-features` -- which the
+        # pre-commit clippy hook uses on a macOS host that has macFUSE --
+        # died in `ld: library not found for -lbz2` while compiling that
+        # build script, before any of the crate's own code. With the library
+        # here the build script links, runs and needs no download (the Nix
+        # `onnxruntime` it finds is already on the rpath), and
+        # `cargo check -p ah-voice --features sherpa-onnx-runtime` is clean.
+        pkgs.bzip2
+
         # macOS-specific tools
         pkgs.lima # Linux virtual machines on macOS
         # Xcode project generation (uses cached version to avoid building Swift)

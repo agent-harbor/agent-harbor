@@ -1028,6 +1028,28 @@ impl AhrEventWriterRegistry {
         self.write_raw_records_locked(session_id, records)
     }
 
+    /// [`Self::write_raw_records`] if `precondition` still holds once the
+    /// session's events lock is held: `None`, with nothing written, when it
+    /// does not. The check runs under the lock every writer and every
+    /// generation change of the session takes (HHP-M5: an append re-checks
+    /// that its session's facts did not change since it read them,
+    /// [`crate::ingest_facts`]). Blocking.
+    pub fn write_raw_records_if(
+        &self,
+        session_id: &str,
+        records: Vec<Record>,
+        precondition: impl FnOnce() -> bool,
+    ) -> Option<(usize, Option<anyhow::Error>)> {
+        let _file_lock = match self.lock_session_events(session_id) {
+            Ok(lock) => lock,
+            Err(error) => return Some((0, Some(error))),
+        };
+        if !precondition() {
+            return None;
+        }
+        Some(self.write_raw_records_locked(session_id, records))
+    }
+
     /// [`Self::write_raw_record`] for a caller that holds the events lock.
     fn write_raw_record_locked(&self, session_id: &str, record: Record) -> Result<()> {
         match self.write_raw_records_locked(session_id, vec![record]) {

@@ -11,9 +11,19 @@
  * perishable surplus.
  *
  * - **Compute**: each online machine hosts `(ideal − base load) / session
- *   cost` sessions at the ideal CPU; the fleet's compute is their sum.
+ *   cost` sessions at the ideal CPU; the fleet's compute is their sum, less
+ *   the CPU the sessions waiting for input hold (a sixth of a working one's
+ *   each, as fleet-sim.ts draws it), at most 1.3 × the scenario's
+ *   concurrency cap (the fleet never runs more sessions than its cap, so
+ *   room beyond it is not capacity it can use). So an overloaded fleet's
+ *   "can run" is below the sessions working, as its CPU above the ideal says.
  * - **Inference**: about six sessions per usable account (not at a limit,
- *   signed in).
+ *   signed in), at most 1.5 × the cap.
+ *
+ * The hours before the simulation recorded follow the scenario's typical
+ * supplies, derived the same way from its own cap, machines and accounts
+ * (all online and usable), so the away hours' unused capacity fits the
+ * fleet on screen.
  * - **Backlog**: the work there is: sessions running or waiting, plus ready
  *   work.
  * - **Operator**: the sessions the operator keeps supplied at their pace:
@@ -27,6 +37,7 @@ import type { AccountsSummary } from '@agent-harbor/webui-shared/lib/fleet-summa
 import type { CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 import {
   RANGE_MS,
+  fmtDuration,
   type ActivitySample,
   type BalanceHistory,
   type BalanceSample,
@@ -37,9 +48,16 @@ import {
   type SummaryRange,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
-import type { SimScenario, SimState } from './fleet-sim';
+import { simFleetShape, type SimScenario, type SimState } from './fleet-sim';
 
 const SESSIONS_PER_ACCOUNT = 6;
+/** Compute and inference beyond these multiples of the concurrency cap are room the fleet cannot use. */
+const COMPUTE_CAP_FACTOR = 1.3;
+const INFERENCE_CAP_FACTOR = 1.5;
+
+/** The sessions a machine hosts at the ideal CPU. */
+const machineSessions = (cores: number, sessionCost: number) =>
+  Math.max(0, CPU_TARGET - 0.08) / (sessionCost * (16 / cores));
 const TARGET_RESPONSE_S = 900;
 const ORDER: Factor[] = ['operator', 'inference', 'compute', 'backlog'];
 
@@ -52,8 +70,9 @@ export function simSupplies(s: SimState): Supplies {
   let compute = 0;
   for (const e of s.executors) {
     if (!e.online) continue;
-    compute += Math.max(0, CPU_TARGET - 0.08) / (s.sessionCost * (16 / e.cores));
+    compute += machineSessions(e.cores, s.sessionCost);
   }
+  compute = Math.min(Math.max(0, compute - s.waiting / 6), s.cap * COMPUTE_CAP_FACTOR);
   const usable = s.accounts.filter(a => a.limitedUntil <= s.t && !a.signedOut).length;
   const median = s.medianAnswerSeconds ?? 300;
   let operator = s.away
@@ -69,7 +88,7 @@ export function simSupplies(s: SimState): Supplies {
     );
   return {
     compute: round1(compute),
-    inference: usable * SESSIONS_PER_ACCOUNT,
+    inference: Math.min(usable * SESSIONS_PER_ACCOUNT, s.cap * INFERENCE_CAP_FACTOR),
     backlog: s.working + s.waiting + s.ready,
     operator: round1(operator),
   };
@@ -87,14 +106,33 @@ export function stateOf(sup: Supplies): { state: string; throughput: number; nex
   return { state: binding.join('+'), throughput, next };
 }
 
-/** The scenario's typical supplies, for the hours before the simulation recorded. */
-const TYPICAL: Record<SimScenario, Supplies> = {
-  calm: { compute: 27, inference: 30, backlog: 8, operator: 36 },
-  busy: { compute: 27, inference: 22, backlog: 26, operator: 30 },
-  overloaded: { compute: 15, inference: 34, backlog: 40, operator: 34 },
-  away: { compute: 27, inference: 30, backlog: 22, operator: 3 },
-  limit: { compute: 30, inference: 36, backlog: 30, operator: 14 },
+/** The operator's typical supply per scenario (their pace, not the fleet's size); 3 at night. */
+const TYPICAL_OPERATOR: Record<SimScenario, number> = {
+  calm: 36,
+  busy: 30,
+  overloaded: 34,
+  away: 3,
+  limit: 14,
+  'remedies-left': 14,
+  capped: 30,
 };
+
+/**
+ * The scenario's typical supplies, for the hours before the simulation
+ * recorded: derived from its own cap, machines and accounts like the live
+ * supplies (every machine online, every account usable), and its ready work
+ * on top of the sessions a cap-bound fleet keeps running.
+ */
+function typical(scenario: SimScenario): Supplies {
+  const f = simFleetShape(scenario);
+  const machines = f.machines.reduce((n, m) => n + machineSessions(m.cores, f.sessionCost), 0);
+  return {
+    compute: round1(Math.min(machines, f.cap * COMPUTE_CAP_FACTOR)),
+    inference: Math.min(f.accounts * SESSIONS_PER_ACCOUNT, f.cap * INFERENCE_CAP_FACTOR),
+    backlog: Math.round(f.cap * 0.8 + f.readyBase),
+    operator: TYPICAL_OPERATOR[scenario],
+  };
+}
 
 function drift(t: number, seed: number): number {
   const h = t / 3_600_000;
@@ -105,19 +143,53 @@ function drift(t: number, seed: number): number {
   );
 }
 
+/**
+ * The hour (UTC) each scenario's operator starts the day: their own
+ * schedule, so each fleet's bottleneck changes at its own time. `limit` and
+ * `remedies-left` are the same fleet and share it. Everyone stops at 22:00.
+ */
+export const DAY_START_HOUR: Record<SimScenario, number> = {
+  calm: 8,
+  busy: 7,
+  overloaded: 6,
+  away: 7,
+  limit: 8,
+  'remedies-left': 8,
+  capped: 9,
+};
+
+/** Whether the scenario's operator is away (asleep) in the hour holding `t`. */
+export function simNight(scenario: SimScenario, t: number): boolean {
+  const hour = new Date(t).getUTCHours();
+  return hour < DAY_START_HOUR[scenario] || hour >= 22;
+}
+
 /** A past sample of the scenario: its typical supplies with a daily rhythm (the operator away at night). */
 export function syntheticSample(scenario: SimScenario, t: number): BalanceSample {
-  const base = TYPICAL[scenario];
-  const hour = new Date(t).getUTCHours();
-  const night = hour < 7 || hour >= 22;
+  const base = typical(scenario);
+  const night = simNight(scenario, t);
+  // At its end state (`limit`) the manager runs away-hours work: the nights
+  // seldom wait on the operator, so the fleet runs nearly as far as its
+  // machines and inference allow; the operator (the manager on their
+  // behalf) is still the bottleneck, as in `remedies-left`.
+  const awayWork = night && scenario === 'limit';
+  const compute = round1(base.compute * (1 + 0.12 * drift(t, 1)));
+  const inference = Math.max(0, Math.round(base.inference * (1 + 0.22 * drift(t, 2))));
   const sup: Supplies = {
-    compute: round1(base.compute * (1 + 0.12 * drift(t, 1))),
-    inference: Math.max(0, Math.round(base.inference * (1 + 0.22 * drift(t, 2)))),
+    compute,
+    inference,
     backlog: Math.max(0, Math.round(base.backlog * (1 + 0.25 * drift(t, 3)))),
-    operator: round1(night ? 3 : base.operator * (1 + 0.2 * drift(t, 4))),
+    operator: round1(
+      awayWork
+        ? 0.7 * Math.min(compute, inference)
+        : night
+          ? 3
+          : base.operator * (1 + 0.2 * drift(t, 4)),
+    ),
   };
   const st = stateOf(sup);
   const running = Math.max(0, Math.round(st.throughput * (0.85 + 0.1 * drift(t, 5))));
+  const waitShare = awayWork ? 0.04 : night ? 0.4 : 0.12;
   return {
     t,
     ...sup,
@@ -125,7 +197,7 @@ export function syntheticSample(scenario: SimScenario, t: number): BalanceSample
     state: st.state,
     running,
     ready: Math.max(0, Math.round(sup.backlog - running)),
-    waiting_on_operator: night ? Math.round(running * 0.4) : Math.round(running * 0.12),
+    waiting_on_operator: Math.round(running * waitShare),
   };
 }
 
@@ -145,7 +217,9 @@ export function syntheticActivity(scenario: SimScenario, t: number): ActivitySam
 /** A past CPU sample of the scenario: the fleet's loads follow its running sessions. */
 export function syntheticCpu(scenario: SimScenario, t: number, machines: number): CpuStat {
   const b = syntheticSample(scenario, t);
-  const busy = Math.min(1.6, 0.1 + (b.running / Math.max(1, b.compute)) * 0.7);
+  // A session waiting for input idles at a sixth of a working one's CPU (fleet-sim.ts).
+  const sessions = b.running - b.waiting_on_operator + b.waiting_on_operator / 6;
+  const busy = Math.min(1.6, 0.1 + (sessions / Math.max(1, b.compute)) * 0.7);
   const mean = Math.max(0.05, busy * (1 + 0.05 * drift(t, 7)));
   const max = Math.min(2, mean * (1.3 + 0.1 * drift(t, 8)));
   return {
@@ -174,20 +248,35 @@ export function simSample(s: SimState): BalanceSample {
   };
 }
 
+/**
+ * Each scenario's account whose weekly window resets with quota unused, and
+ * the hour (UTC, Wednesday) it resets: its own, so the fleets differ.
+ * `limit` and `remedies-left` are the same fleet and share it.
+ */
+const QUOTA_RESET: Record<SimScenario, { account: number; hour: number }> = {
+  calm: { account: 2, hour: 3 },
+  busy: { account: 1, hour: 7 },
+  overloaded: { account: 3, hour: 9 },
+  away: { account: 4, hour: 5 },
+  limit: { account: 0, hour: 8 },
+  'remedies-left': { account: 0, hour: 8 },
+  capped: { account: 1, hour: 6 },
+};
+
 /** The perishable surplus now: quota resetting unused, a rented machine idling. */
 function perishable(s: SimState, sup: Supplies, throughput: number): PerishableEntry[] {
   const out: PerishableEntry[] = [];
   const spare = sup.inference - throughput;
   if (spare >= 4) {
-    // The weekly windows reset on Wednesday 07:00 UTC.
-    const reset = Date.UTC(2026, 10, 25, 7, 0);
+    const q = QUOTA_RESET[s.scenario];
+    const reset = Date.UTC(2026, 10, 25, q.hour, 0);
     const hours = Math.max(
       1,
       (reset > s.t ? reset - s.t : reset + 7 * 86_400_000 - s.t) / 3_600_000,
     );
     out.push({
       kind: 'quota_resetting_unused',
-      account: s.accounts[1]?.name ?? 'team-pool-b',
+      account: s.accounts[q.account % s.accounts.length]?.name ?? 'team-pool-b',
       window: 'weekly',
       session_hours: round1(Math.min(spare, 12) * Math.min(hours, 24) * 0.25),
       resets_at: new Date(s.t + hours * 3_600_000).toISOString(),
@@ -246,6 +335,11 @@ export function simBalance(s: SimState): BalanceSnapshot {
       unknown: { executors: 0, accounts: 0 },
     },
     perishable: perishable(s, sup, st.throughput),
+    // The capped fleet's workspace buys no more subscriptions (its policy).
+    inference:
+      s.scenario === 'capped'
+        ? { acquisition: 'capped', reason: 'policy' }
+        : { acquisition: 'open', reason: null },
     operator: {
       verdict: s.away ? 'away' : st.state.includes('operator') ? 'overwhelmed' : 'ok',
       basis: 'measured',
@@ -305,10 +399,43 @@ export function simHistory(
   return { from, to: now, step_seconds: step / 1000, pool: 'any', samples, waste: [] };
 }
 
-/** The remedies offered for what binds now, the perishable surplus first. */
-export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
+/**
+ * The remedies offered for what binds now, ranked as Remedies.md § Ranking
+ * and Away-Hours.md § Ranking say: while the operator binds, the remedies
+ * that need none of the operator's time first (delegation, the other
+ * capacities' remedies, a `release.*` of perishable surplus), then the
+ * away-hours remedy (a few minutes of conversation), then those that need
+ * the operator's time (answering, the interview). While another capacity
+ * binds, its remedies, the release, then the away-hours remedy. The top
+ * three are offered. (At `remedies-left` the dialog lists the away-hours
+ * remedy first, operator-numbers.ts `remediesLeft`.)
+ */
+export function simRemedies(
+  b: BalanceSnapshot,
+  s: SimState,
+  away?: { summary: string } | null,
+): RemedySummary[] {
   const pool = b.pools[0]!;
   const out: RemedySummary[] = [];
+  // The away-hours remedy (Away-Hours.md): offered while the evidence
+  // away-capacity-unused holds; accepting it opens a Manager conversation.
+  // At the end state (`limit`) the steering-reduction remedies are
+  // addressed: the interview taken, routine prompts delegated.
+  const addressed = s.scenario === 'limit';
+  // While the workspace caps acquisition only the free inference remedies
+  // are offered (Inference-Remedies.md § Acquisition open or capped).
+  const capped = b.inference?.acquisition === 'capped';
+  const awayRemedy: RemedySummary | null = away
+    ? {
+        id: 'rem_away',
+        kind: 'operator',
+        action: 'operator.away_work',
+        pool: 'any',
+        summary: away.summary,
+        runs_inline: true,
+        href: '/',
+      }
+    : null;
   // The summary is "<outcome> by <doing what>" (Remedies.md § The summary line).
   const r = (
     id: string,
@@ -331,24 +458,26 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
             true,
           ),
         );
-      out.push(
-        r(
-          'rem_delegate',
-          'operator',
-          'operator.delegate',
-          'Make Agent Harbor more autonomous by letting the manager answer routine permission prompts',
-          '/settings',
-        ),
-      );
-      out.push(
-        r(
-          'rem_interview',
-          'operator',
-          'operator.interview',
-          'Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week',
-          '/',
-        ),
-      );
+      if (!addressed)
+        out.push(
+          r(
+            'rem_delegate',
+            'operator',
+            'operator.delegate',
+            'Make Agent Harbor more autonomous by letting the manager answer routine permission prompts',
+            '/settings',
+          ),
+        );
+      if (!addressed)
+        out.push(
+          r(
+            'rem_interview',
+            'operator',
+            'operator.interview',
+            'Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week',
+            '/',
+          ),
+        );
     } else if (f === 'inference') {
       const signedOut = s.accounts.find(a => a.signedOut);
       if (signedOut)
@@ -362,22 +491,23 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
             true,
           ),
         );
-      out.push(
-        r(
-          'rem_upgrade',
-          'inference',
-          'inference.upgrade_plan',
-          'Get more quota by upgrading team-pool-a to the next plan',
-          '/portal/account-limits',
-        ),
-      );
+      if (!capped)
+        out.push(
+          r(
+            'rem_upgrade',
+            'inference',
+            'inference.upgrade_plan',
+            `Get more quota by upgrading team-pool-a to the next plan (about ${SESSIONS_PER_ACCOUNT} more sessions)`,
+            '/portal/account-limits',
+          ),
+        );
     } else if (f === 'compute') {
       out.push(
         r(
           'rem_rent',
           'compute',
           'compute.rent_managed',
-          'Get more throughput by renting a managed executor (16 cores) for 4 h',
+          `Get more throughput by renting a managed 16-core machine for 4h (about ${Math.round(machineSessions(16, s.sessionCost))} more sessions)`,
           '/portal/executors',
         ),
       );
@@ -418,9 +548,17 @@ export function simRemedies(b: BalanceSnapshot, s: SimState): RemedySummary[] {
         'rem_stop',
         'release',
         'release.stop_rented',
-        `Stop paying for idle capacity by stopping ${idle.executor}, idle ${idle.idle_hours} h`,
+        `Stop paying for idle capacity by stopping ${idle.executor}, idle ${fmtDuration(idle.idle_hours * 3600)}`,
         '/portal/executors',
       ),
     );
-  return out.slice(0, 3);
+  // Those that need the operator's time rank after the away-hours remedy.
+  const needsOperator = (x: RemedySummary) =>
+    x.action === 'backlog.unblock' || x.action === 'operator.interview';
+  const ranked = [
+    ...out.filter(x => !needsOperator(x)),
+    ...(awayRemedy ? [awayRemedy] : []),
+    ...out.filter(needsOperator),
+  ];
+  return ranked.slice(0, 3);
 }

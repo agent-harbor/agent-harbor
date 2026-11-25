@@ -11,7 +11,7 @@ import { Show, createSignal } from 'solid-js';
 import { cleanup, fireEvent, render, waitFor } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ActivityFeed } from '../ActivityFeed';
+import { ActivityFeed, type ForkSlot } from '../ActivityFeed';
 import type { SessionEvent } from '~/lib/api';
 import { ActivityTimelineVM } from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 
@@ -1298,9 +1298,76 @@ describe('ActivityFeed WebUI wrapper', () => {
     ]);
   });
 
-  it('draws the host-owned pending fork: the marker after its card, the rows past it dimmed, none once cleared', async () => {
+  it('keeps an agent question and its answer controls one row: fork points only between rows, the feed isolated', async () => {
+    // The operator (2026-11-25): the "fork here" UI appeared on the line
+    // between a question's choices and its submit button. A question is one
+    // feed row; the branch points stand between top-level rows only.
+    const sessionId = 'session-question-row';
+    render(() => (
+      <ActivityFeed
+        sessionId={sessionId}
+        sessionStatus="running"
+        initialEvents={[
+          {
+            type: 'tool_execution',
+            sessionId,
+            tool_name: 'bash',
+            tool_args: { command: 'printf before' },
+            ts: '2026-07-13T20:00:01.000Z',
+          } as SessionEvent,
+          {
+            type: 'agent_question',
+            sessionId,
+            request: 'q-release',
+            kind: 'single_choice',
+            prompt: 'Tag v0.4.0 now, or wait?',
+            options: [
+              { id: 'tag', label: 'Tag now' },
+              { id: 'wait', label: 'Wait', recommended: true },
+            ],
+            ts: '2026-07-13T20:00:02.000Z',
+          } as unknown as SessionEvent,
+          {
+            type: 'tool_execution',
+            sessionId,
+            tool_name: 'bash',
+            tool_args: { command: 'printf after' },
+            ts: '2026-07-13T20:00:03.000Z',
+          } as SessionEvent,
+        ]}
+        subscribeToSessionEvents={() => vi.fn()}
+        verbosity={2}
+        onBranch={() => {}}
+        onAnswerQuestion={async () => {}}
+      />
+    ));
+
+    const card = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>(
+        '.af-page-card[data-card-type="agent-question"]',
+      );
+      expect(element).not.toBeNull();
+      expect(element!.textContent).toContain('Tag v0.4.0 now, or wait?');
+      expect(element!.textContent).toContain('Tag now');
+      return element!;
+    });
+    const points = [...document.querySelectorAll('[data-testid="branch-insertion-point"]')];
+    expect(points.length).toBeGreaterThan(0);
+    // None inside the question: its prompt, choices and actions are one unit.
+    expect(card.querySelector('[data-testid="branch-insertion-point"]')).toBeNull();
+    // Each point is a sibling of the top-level rows, never inside a row.
+    for (const point of points) expect(point.closest('[data-card-id], .af-page-card')).toBeNull();
+    // The feed is its own stacking context: its fork points (z-20) cannot
+    // paint or take the pointer over what the page lays over the feed (the
+    // open question strip). jsdom has no hit testing; Storybook checks it.
+    expect(document.querySelector('[data-testid="activity-timeline"]')!.classList).toContain(
+      'isolate',
+    );
+  });
+
+  it("gives the host-owned pending fork its slot after its card (the composer's place), the rows past it dimmed, none once cleared", async () => {
     const [forkCardId, setForkCardId] = createSignal<string | null>(null);
-    const onCancelFork = vi.fn(() => setForkCardId(null));
+    const slots: (ForkSlot | null)[] = [];
     const call = (command: string, second: number) =>
       ({
         type: 'tool_execution',
@@ -1319,7 +1386,7 @@ describe('ActivityFeed WebUI wrapper', () => {
         verbosity={2}
         onBranch={() => {}}
         forkCardId={forkCardId()}
-        onCancelFork={onCancelFork}
+        onForkSlot={slot => slots.push(slot)}
       />
     ));
 
@@ -1330,28 +1397,40 @@ describe('ActivityFeed WebUI wrapper', () => {
       );
       expect(ids).toHaveLength(3);
     });
-    const marker = () => document.querySelector<HTMLElement>('[data-testid="fork-marker"]');
+    const slotElements = () =>
+      document.querySelectorAll<HTMLElement>('[data-testid="fork-composer-slot"]');
     const dimmedCount = () => document.querySelectorAll('[data-dimmed]').length;
-    expect(marker()).toBeNull();
+    expect(slotElements()).toHaveLength(0);
     expect(dimmedCount()).toBe(0);
 
-    // After the first card: two rows past it.
+    // After the first card: the slot stands where its point was, two rows past it.
     setForkCardId(ids[0]!);
-    await waitFor(() => expect(marker()).not.toBeNull());
+    await waitFor(() => expect(slotElements()).toHaveLength(1));
     expect(dimmedCount()).toBe(2);
     expect(
       document.querySelector('[data-testid="branch-insertion-point"][data-position="1"]'),
     ).toBeNull();
+    const first = slots.at(-1)!;
+    expect(first.element).toBe(slotElements()[0]);
+    expect(first.edge()).toBe('inline');
+    expect(first.at).toMatch(/^\d{2}:\d{2}$/);
+    // The slot is before the second row, in the feed's list (sticky in the scroller).
+    const second = document.querySelector<HTMLElement>(`[data-card-id="${ids[1]}"]`)!;
+    expect(
+      first.element.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
 
-    // Moved after the second: one marker, one row past it.
+    // Moved after the second: one slot, one row past it; the host hears the new one.
     setForkCardId(ids[1]!);
     await waitFor(() => expect(dimmedCount()).toBe(1));
-    expect(document.querySelectorAll('[data-testid="fork-marker"]')).toHaveLength(1);
+    expect(slotElements()).toHaveLength(1);
+    expect(slots.at(-1)).not.toBe(first);
+    expect(slots.at(-1)?.element).toBe(slotElements()[0]);
 
-    // Its × reports the cancel; the host clears it and the feed is normal.
-    fireEvent.click(marker()!.querySelector('button')!);
-    expect(onCancelFork).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(marker()).toBeNull());
+    // Cleared by the host: no slot (reported as null), nothing dimmed.
+    setForkCardId(null);
+    await waitFor(() => expect(slotElements()).toHaveLength(0));
+    expect(slots.at(-1)).toBeNull();
     expect(dimmedCount()).toBe(0);
   });
 

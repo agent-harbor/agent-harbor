@@ -11278,7 +11278,7 @@ async fn test_launch_auto_selects_tracked_branch_image() -> anyhow::Result<()> {
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let err = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await
         .expect_err("local runtime must fail closed after selecting image artifact");
     let base_snapshot = internal
@@ -11371,7 +11371,7 @@ async fn test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_lo
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?;
     assert_eq!(
@@ -11445,6 +11445,103 @@ async fn test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_lo
     Ok(())
 }
 
+/// NSP-AREQ12 (`specs/Named-Starting-Points.md` § "Eligibility at admission
+/// (NSP5)"): a session prepared from a named starting point works in its view.
+/// `provision_workspace` runs no starting-point selection for it: the
+/// automatic selection by its repository, which picks the recorded
+/// image-backed starting point for the same session otherwise (the control
+/// below), is not run and the image launcher is never called; and a session
+/// that still selects a starting point explicitly is refused.
+///
+/// The image launcher is `M64FakeImageLauncher`, as in the M64 tests above: a
+/// provider-native image launch would start a real container or VM, and what
+/// is under test is only whether the executor asks for one.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_named_starting_point_session_selects_no_other_starting_point() -> anyhow::Result<()> {
+    let repo_url = "https://example.test/nsp5-named-view.git";
+    let commit = "abc123nsp5namedview";
+    let tenant = TenantContext::default();
+    let source_dir = tempfile::tempdir()?;
+    let remote_workspace_root = tempfile::tempdir()?;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    store
+        .record_layer4_branch_starting_point_artifact(&layer4_params_created_at_for_environment(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            "clean",
+            "mock/layer4:nsp5-named-view",
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                name: "devcontainer".to_string(),
+            },
+            chrono::Utc::now(),
+        ))
+        .await?;
+    let launcher = M64FakeImageLauncher::remote_rest_access_point(
+        "http://127.0.0.1:65530".to_string(),
+        remote_workspace_root.path().join("remote").to_string_lossy().to_string(),
+    );
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+        .with_provider_native_image_launcher(launcher.clone());
+    let session = |from_snapshot: Option<&str>| {
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            from_snapshot.map(str::to_string),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        request
+    };
+
+    // The automatic selection by repository: skipped for a named view.
+    let ids = session_store.create_session(&session(None)).await?;
+    let mut internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+    let outcome = executor.provision_workspace(&mut internal.session, true).await?;
+    assert_eq!(outcome, WorkspaceProvisioningOutcome::local(None));
+    assert!(internal.session.starting_point_selection.is_none());
+    assert!(
+        launcher.requests().await.is_empty(),
+        "no image launch for a named view"
+    );
+
+    // An explicit selection on a named view: refused, nothing launched.
+    let ids = session_store.create_session(&session(Some("clean"))).await?;
+    let mut internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+    let error = executor
+        .provision_workspace(&mut internal.session, true)
+        .await
+        .expect_err("a named view with another starting point is refused");
+    assert!(
+        format!("{error:#}").contains("prepared from a named starting point"),
+        "{error:#}"
+    );
+    assert!(
+        launcher.requests().await.is_empty(),
+        "no image launch for a named view"
+    );
+
+    // Control: the same session not prepared from a named starting point is
+    // launched from the recorded image by the automatic selection.
+    let ids = session_store.create_session(&session(None)).await?;
+    let mut internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+    let outcome = executor.provision_workspace(&mut internal.session, false).await?;
+    assert!(
+        matches!(
+            outcome,
+            WorkspaceProvisioningOutcome::RemoteRestExecution { .. }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(launcher.requests().await.len(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome() -> anyhow::Result<()>
@@ -11498,7 +11595,7 @@ async fn test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome() ->
     let session_ids = session_store.create_session(&request).await?;
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-    let outcome = executor.provision_workspace(&mut internal.session).await?;
+    let outcome = executor.provision_workspace(&mut internal.session, false).await?;
 
     assert_eq!(
         outcome,
@@ -13045,7 +13142,7 @@ async fn test_launch_clean_builds_layer4_on_miss_and_fails_closed() -> anyhow::R
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let err = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await
         .expect_err("local runtime must fail closed after selecting built image artifact");
     let records = store.list_by_repo(repo_url).await?;
@@ -13143,7 +13240,7 @@ async fn test_launch_clean_same_key_build_requests_share_layer4_artifact() -> an
     let first_executor = Arc::clone(&executor);
     let first = tokio::spawn(async move {
         let err = first_executor
-            .provision_workspace(&mut first_internal.session)
+            .provision_workspace(&mut first_internal.session, false)
             .await
             .expect_err("first launch should fail closed after image selection");
         Ok::<_, anyhow::Error>((first_internal, err.to_string()))
@@ -13176,7 +13273,7 @@ async fn test_launch_clean_same_key_build_requests_share_layer4_artifact() -> an
     let second = tokio::spawn(async move {
         let _ = second_started_tx.send(());
         let err = second_executor
-            .provision_workspace(&mut second_internal.session)
+            .provision_workspace(&mut second_internal.session, false)
             .await
             .expect_err("second launch should fail closed after image selection");
         let _ = second_finished_tx.send(());
@@ -13305,7 +13402,7 @@ async fn test_launch_clean_build_failure_sets_explicit_fallback_without_image_me
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?;
     assert!(
@@ -13383,7 +13480,7 @@ async fn test_launch_clean_sets_fallback_reason_when_image_artifact_missing() ->
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?;
     assert!(
@@ -13466,7 +13563,7 @@ async fn test_launch_specific_image_backed_starting_point() -> anyhow::Result<()
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let err = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await
         .expect_err("local runtime must fail closed after selecting specific image artifact");
     let base_snapshot = internal
@@ -13546,7 +13643,7 @@ async fn test_launch_specific_image_backed_starting_point_rejects_runtime_mismat
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let err = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await
         .expect_err("runtime-incompatible exact image ID must fail closed");
     assert!(
@@ -13629,7 +13726,7 @@ async fn test_launch_specific_image_backed_starting_point_with_injected_launcher
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?;
     assert_eq!(
@@ -13772,7 +13869,7 @@ async fn test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_
             .await?
             .expect("multi-agent session exists");
         let workspace = executor
-            .provision_workspace(&mut internal.session)
+            .provision_workspace(&mut internal.session, false)
             .await?
             .into_local_workspace()?
             .expect("provider-native image launcher should return a workspace path");
@@ -14086,7 +14183,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_success() -> anyh
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?
         .expect("cross-environment dirty launch should return a materialized workspace");
@@ -14314,7 +14411,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_uses_remote_rest_
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?
         .expect("cross-environment dirty launch should return a materialized workspace");
@@ -14655,7 +14752,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed() ->
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let err = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await
         .expect_err("cross-environment dirty images must fail closed until delta launch is wired");
     let base_snapshot = internal
@@ -14732,7 +14829,7 @@ async fn test_launch_dirty_cross_environment_without_dirty_image_fails_closed() 
     let session_ids = session_store.create_session(&request).await?;
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-    let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+    let err = executor.provision_workspace(&mut internal.session, false).await.expect_err(
         "cross-environment dirty must not fall back to legacy filesystem dirty selector",
     );
 
@@ -14811,7 +14908,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_with
     let session_ids = session_store.create_session(&request).await?;
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-    let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+    let err = executor.provision_workspace(&mut internal.session, false).await.expect_err(
         "cross-environment dirty launch must fail closed without provider-native launcher",
     );
     let base_snapshot = internal
@@ -14901,7 +14998,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_with
     let session_ids = session_store.create_session(&request).await?;
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-    let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+    let err = executor.provision_workspace(&mut internal.session, false).await.expect_err(
         "cross-environment dirty launch must fail closed without source-only delta applier",
     );
     let base_snapshot = internal

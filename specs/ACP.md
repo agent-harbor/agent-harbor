@@ -502,12 +502,12 @@ sequence number, which join the recorder's recording.
 the `AH_DAEMON_*` coordinates from its environment (`INTERNAL_ENV_VARS`), and
 hands the wrapper what the route needs:
 
-| Route                             | When                                                                                                                                                          | What the wrapper is handed                                                                                                                                                                                                                                                   |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Direct, as requested              | The caller set `AH_TASK_MANAGER_DIRECT_SOCKET=1` (the REST executor, a harness that owns the socket)                                                          | Nothing more; the caller owns the socket                                                                                                                                                                                                                                     |
-| Direct to the daemon              | The recorder's task-manager socket is the daemon's own                                                                                                        | `AH_TASK_MANAGER_DIRECT_SOCKET=1` and the daemon's PID file (`AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE`), so it waits for a socket the daemon is still binding, and `AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED=1` when the launch could observe that daemon's state |
-| Direct to the daemon's own socket | The recorder's socket is another one, e.g. the short-lived one of a local `ah task create`, and a daemon is running or being started at the launch's PID file | The same variables, and the daemon's own socket as its `--task-manager-socket` in place of the recorder's: the one the daemon's PID file publishes, or, while the daemon has not published one, the one the recorder's daemon start binds                                    |
-| Daemon-client                     | The daemon runs and publishes no task-manager socket, or the recorder's socket is not the daemon's and no daemon is running or being started                  | The daemon's PID file and control socket (`AH_ACP_CLIENT_DAEMON_PID_FILE`, `AH_ACP_CLIENT_DAEMON_CONTROL_SOCK`), which the wrapper's daemon discovery uses instead of its own environment                                                                                    |
+| Route                             | When                                                                                                                                                          | What the wrapper is handed                                                                                                                                                                                                                                                                          |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Direct, as requested              | The caller set `AH_TASK_MANAGER_DIRECT_SOCKET=1` (the REST executor, a harness that owns the socket)                                                          | Nothing more; the caller owns the socket                                                                                                                                                                                                                                                            |
+| Direct to the daemon              | The recorder's task-manager socket is the daemon's own                                                                                                        | `AH_TASK_MANAGER_DIRECT_SOCKET=1` and the daemon's PID file (`AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE`), so it waits for a socket the daemon is still binding, and `AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED=1` when the launch could observe that daemon's state                        |
+| Direct to the daemon's own socket | The recorder's socket is another one, e.g. the short-lived one of a local `ah task create`, and a daemon is running or being started at the launch's PID file | The same variables, and the daemon's own socket as its `--task-manager-socket` in place of the recorder's: the one the daemon's PID file publishes (`task_manager_run_sock` first, then `task_manager_sock`), or, while the daemon has not published one, the one the recorder's daemon start binds |
+| Daemon-client                     | The daemon runs and publishes no task-manager socket, or the recorder's socket is not the daemon's and no daemon is running or being started                  | The daemon's PID file and control socket (`AH_ACP_CLIENT_DAEMON_PID_FILE`, `AH_ACP_CLIENT_DAEMON_CONTROL_SOCK`), which the wrapper's daemon discovery uses instead of its own environment                                                                                                           |
 
 Requirements:
 
@@ -538,6 +538,30 @@ Requirements:
   unless the launch observed the daemon's state
   (`AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED`). Then the wrapper's own
   view is one its sandbox hides, and it waits as for a daemon being started.
+- **A sandboxed wrapper can reach the socket it is handed.** On the direct
+  routes the wrapper is handed the daemon's own socket, and a sandbox carries
+  the directory of each task-manager socket the workload is handed (on Linux
+  read-only, [Local-Sandboxing-on-Linux.md §5.4.1](Sandboxing/Local-Sandboxing-on-Linux.md);
+  on macOS each socket by its exact path). For a daemon under `AH_HOME` that
+  socket is `$AH_HOME/run/task-manager/task-manager.sock`, the one its PID
+  file names in `task_manager_run_sock` (or that a daemon being started
+  binds), so the Linux sandbox carries `$AH_HOME/run/task-manager/`, an
+  owner-only leaf that holds that socket only, never `$AH_HOME/run/` (which
+  holds other runtime state) or `$AH_HOME` (which holds the agents' writable
+  managed homes and which the sandbox refuses to carry), and the macOS
+  sandbox admits that socket by its exact path
+  ([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ10). Under an
+  `AH_HOME` too deep for that path to fit `sun_path`, the daemon serves the
+  transition path alone, and that is the socket handed. Before
+  2026-11-25 the socket was `$AH_HOME/task-manager.sock`, and a sandboxed
+  wrapper waited its whole connect budget for it and failed. A recorder
+  handed either of that daemon's sockets (the `run/task-manager/` one or the
+  transition path an older build computes) is reporting over the daemon's
+  own. Tests:
+  `an_ah_home_daemons_direct_route_hands_run_and_the_sandbox_carries_only_run`
+  (`crates/ah-cli/src/agent/start_tests.rs`) and, end to end on Linux,
+  `test_a_sandboxed_recorded_acp_launch_reaches_an_ah_home_daemons_own_socket`
+  (`tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs`).
 - **Daemon-client: both or neither.** A wrapper given one coordinate without
   the other uses its own discovery, which is what an unrecorded wrapper
   does. If the launch's daemon is not running when the wrapper's first event

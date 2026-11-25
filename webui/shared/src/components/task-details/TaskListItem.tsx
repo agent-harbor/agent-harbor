@@ -43,7 +43,8 @@ export interface TaskListItemProps {
   /** The handle the server sent, shown as a second muted line (WSID-AREQ1). */
   handle?: SessionHandleDisplay;
   /**
-   * The session's compact cost chip (M12a; WUI-AREQ1 exception): the figure alone, no
+   * The session's compact cost chip (M12a; WUI-AREQ1: its cost, in subscription-equivalent
+   * dollars by default): the figure alone, no
    * rate and no popup. Absent or `null` when the session's list item has no `cost`.
    */
   costChip?: CompactCostChip | null;
@@ -123,6 +124,7 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
               class="flex-shrink-0 font-mono text-[10px] text-muted"
               data-testid={`task-list-item-cost-${props.sessionId}`}
               aria-label={chip().ariaLabel}
+              title={chip().title}
             >
               {chip().text}
             </span>

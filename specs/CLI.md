@@ -88,6 +88,7 @@ The anchors below ensure existing cross-references from specs, contributor guide
 - <a id="ah-session-view"></a>**ah session view**: see [session.md](CLI/session.md#ah-session-view)
 - <a id="ah-session-audit"></a>**ah session audit**: see [session.md](CLI/session.md#ah-session-audit)
 - <a id="ah-session-timeline"></a>**ah session timeline**: see [session.md](CLI/session.md#ah-session-timelinetime-travelbranching)
+- **ah session contract**: see [session.md](CLI/session.md#ah-session-contract)
 - <a id="ah-session-children"></a><a id="ah-session-tree"></a>**ah session children / ah session tree**: see [session.md](CLI/session.md#ah-session-children--ah-session-tree)
 - <a id="ah-session-branches"></a>**ah session branches**: see [session.md](CLI/session.md#the-session-dag-and-the-branch-dag-are-two-different-graphs)
 - <a id="ah-branch"></a>**ah branch**: see [snapshot.md](CLI/snapshot.md#ah-branch)
