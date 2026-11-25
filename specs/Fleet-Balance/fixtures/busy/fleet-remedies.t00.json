@@ -1,15 +1,6 @@
 {
   "items": [
     {
-      "id": "rem_unblock",
-      "kind": "backlog",
-      "action": "backlog.unblock",
-      "pool": "any",
-      "summary": "Get 13 sessions moving again by answering them",
-      "runs_inline": true,
-      "href": "/"
-    },
-    {
       "id": "rem_delegate",
       "kind": "operator",
       "action": "operator.delegate",
@@ -19,12 +10,21 @@
       "href": "/settings"
     },
     {
-      "id": "rem_interview",
+      "id": "rem_away",
       "kind": "operator",
-      "action": "operator.interview",
+      "action": "operator.away_work",
       "pool": "any",
-      "summary": "Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week",
-      "runs_inline": false,
+      "summary": "Use the hours you're away by asking the manager to plan for them (about 180 session-hours a night)",
+      "runs_inline": true,
+      "href": "/"
+    },
+    {
+      "id": "rem_unblock",
+      "kind": "backlog",
+      "action": "backlog.unblock",
+      "pool": "any",
+      "summary": "Get 13 sessions moving again by answering them",
+      "runs_inline": true,
       "href": "/"
     }
   ]

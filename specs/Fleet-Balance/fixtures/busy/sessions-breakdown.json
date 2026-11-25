@@ -1,0 +1,23 @@
+{
+  "at": "2026-11-24T11:30:00Z",
+  "groups": [
+    {
+      "project": "agent-harbor",
+      "agent": "claude",
+      "working": 6,
+      "waiting": 6
+    },
+    {
+      "project": "agent-harbor",
+      "agent": "codex",
+      "working": 3,
+      "waiting": 3
+    },
+    {
+      "project": "web-portal",
+      "agent": "claude",
+      "working": 2,
+      "waiting": 1
+    }
+  ]
+}

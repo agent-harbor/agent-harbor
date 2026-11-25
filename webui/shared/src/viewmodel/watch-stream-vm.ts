@@ -38,7 +38,7 @@ import type {
   SessionWatchHandlers,
   SessionWatchLevel,
 } from '@agent-harbor/rest-client';
-import { APPROXIMATE_MARK, formatMicroUsd, selectedFigure } from './cost-figures';
+import { APPROXIMATE_MARK, formatMicroUsd, labelledFigure, selectedFigure } from './cost-figures';
 
 /** The client's cap on concurrent watch streams per page (REST-Service/API.md § Limits). */
 export const WATCH_MAX_STREAMS_PER_PAGE = 64;
@@ -294,6 +294,8 @@ export class SessionCardWatchVM {
 export interface CompactCostChip {
   text: string;
   ariaLabel: string;
+  /** What an API-rate figure is (WUI-AREQ1), else none. */
+  title?: string | undefined;
 }
 
 /**
@@ -309,8 +311,13 @@ export function compactCostChip(
   const figure = selectedFigure(showRealCost);
   const approximate = figure === 'real' && cost.realApproximate;
   const micro = figure === 'real' ? cost.realMicroUsd : cost.apiEquivalentMicroUsd;
-  const text = `${approximate ? APPROXIMATE_MARK : ''}${formatMicroUsd(micro)}`;
-  return { text, ariaLabel: `Session cost ${text}` };
+  // An API-rate figure carries its label and tooltip (WUI-AREQ1).
+  const { text, title } = labelledFigure(
+    `${approximate ? APPROXIMATE_MARK : ''}${formatMicroUsd(micro)}`,
+    figure,
+  );
+  const basis = figure === 'api-equivalent' ? ' (API-rate equivalent)' : '';
+  return { text, title, ariaLabel: `Session cost ${text}${basis}` };
 }
 
 /**

@@ -219,25 +219,55 @@ impl SameBuildCli {
 
 /// The decision an unsigned or ad-hoc-signed daemon (no team identifier)
 /// makes about a validly signed peer: it is "signed like the daemon" when it
-/// is the daemon's own executable, or when it is the recorded same-build CLI.
+/// runs **the daemon's own code**, or when it is the recorded same-build CLI.
 ///
+/// "The daemon's own code" is decided by the code-directory hash, not by
+/// the executable's path. Both cdhashes come from the kernel's view of the
+/// running code (`kSecCodeInfoUnique`, read after `SecCodeCheckValidity`
+/// accepted each side), so the comparison does not depend on which file of
+/// the build either process was started from, or how its path was spelled.
+/// One build often lives at several paths: a Cargo target directory holds
+/// `debug/ah` and a byte-identical `debug/deps/ah-<hash>` (two files once a
+/// copied target directory breaks their hard link), and the path rule this
+/// replaces refused the daemon's own build started from the other one
+/// (`issues/2026-11-25-an-unsigned-daemon-refuses-its-own-build-run-from-another-path.org`).
+/// It is no weaker than the path rule it replaces: a different build has a
+/// different cdhash, a file rebuilt in place at the daemon's own path is now
+/// refused too, and a byte-identical copy elsewhere runs exactly the code the
+/// daemon runs, which its own user could start from the original anyway.
+///
+/// `own_executable` and `peer_executable` are used only to find the record
+/// and to name the peer in a refusal. `own_cdhash` and `peer_cdhash` yield
+/// the running cdhashes; an error from either is `Unknown`, never a match.
 /// `load_record` finds the record for `own_executable`
-/// ([`SameBuildCli::load_beside`] in production); `peer_cdhash` yields the
-/// peer's running cdhash and is called only when a record has to be compared.
-/// This is the single place the rule lives; `super::macos::attest` supplies
-/// the inputs from the Security framework.
+/// ([`SameBuildCli::load_beside`] in production) and is called only when the
+/// cdhashes differ. This is the single place the rule lives;
+/// `super::macos::attest` supplies the inputs from the Security framework.
 pub fn attest_unsigned_peer(
     own_executable: &Path,
     peer_executable: &Path,
+    own_cdhash: impl FnOnce() -> Result<Vec<u8>, String>,
     load_record: impl FnOnce(&Path) -> Result<Option<SameBuildCli>, String>,
     peer_cdhash: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> CodeSignatureAttestation {
-    if own_executable == peer_executable {
+    let peer_cdhash = match peer_cdhash() {
+        Ok(cdhash) => cdhash,
+        Err(reason) => return CodeSignatureAttestation::Unknown(reason),
+    };
+    let own_cdhash = match own_cdhash() {
+        Ok(cdhash) => cdhash,
+        Err(reason) => return CodeSignatureAttestation::Unknown(reason),
+    };
+    // An empty hash identifies nothing; `cdhash` never returns one, but the
+    // rule must not admit two unreadable identities as equal.
+    if !own_cdhash.is_empty() && peer_cdhash == own_cdhash {
         return CodeSignatureAttestation::SameSigner;
     }
     let refusal = format!(
-        "this unsigned build accepts only its own executable, not {}",
-        peer_executable.display()
+        "this unsigned build accepts only its own executable (code with cdhash {}), not {} (cdhash {})",
+        hex(&own_cdhash),
+        peer_executable.display(),
+        hex(&peer_cdhash)
     );
     let record = match load_record(own_executable) {
         Ok(Some(record)) => record,
@@ -248,11 +278,7 @@ pub fn attest_unsigned_peer(
             ));
         }
     };
-    let cdhash = match peer_cdhash() {
-        Ok(cdhash) => cdhash,
-        Err(reason) => return CodeSignatureAttestation::Unknown(reason),
-    };
-    match record.admits(peer_executable, &cdhash) {
+    match record.admits(peer_executable, &peer_cdhash) {
         Ok(()) => CodeSignatureAttestation::SameSigner,
         Err(reason) => CodeSignatureAttestation::Mismatch(format!(
             "this unsigned build accepts only its own executable and its same-build CLI: {reason}"
@@ -651,39 +677,54 @@ mod tests {
         let cli = fixture.file("store/abc/bin/.ah-wrapped");
         let other = fixture.file("store/xyz/bin/.ah-wrapped");
         let record = fixture.record_for(&cli);
-        let no_hash = || -> Result<Vec<u8>, String> { panic!("no cdhash is needed here") };
-
-        // Its own executable: admitted without a record or a hash.
-        assert_eq!(
-            attest_unsigned_peer(&daemon, &daemon, |_| Ok(None), no_hash),
-            CodeSignatureAttestation::SameSigner
-        );
-        // No record: the previous rule, with the previous message.
-        let CodeSignatureAttestation::Mismatch(reason) =
-            attest_unsigned_peer(&daemon, &cli, |_| Ok(None), no_hash)
-        else {
-            panic!("a peer is refused without a record");
+        let own_hash = || -> Result<Vec<u8>, String> { Ok(vec![0xd0; CDHASH_LEN]) };
+        let no_record = |_: &Path| -> Result<Option<SameBuildCli>, String> {
+            panic!("no record is consulted for the daemon's own code")
         };
-        assert_eq!(
-            reason,
-            format!(
-                "this unsigned build accepts only its own executable, not {}",
-                cli.display()
-            )
-        );
+
+        // Its own code: admitted without a record, whatever path names it.
+        // The peer path here deliberately differs from the daemon's (the
+        // same build reached through another spelling of its path).
+        for peer in [&daemon, &cli, &other] {
+            assert_eq!(
+                attest_unsigned_peer(&daemon, peer, own_hash, no_record, own_hash),
+                CodeSignatureAttestation::SameSigner,
+                "{}",
+                peer.display()
+            );
+        }
+        // Other code is refused without a record, even at the daemon's own
+        // path (a file rebuilt in place), naming both identities.
+        for peer in [&daemon, &cli] {
+            let CodeSignatureAttestation::Mismatch(reason) =
+                attest_unsigned_peer(&daemon, peer, own_hash, |_| Ok(None), || Ok(hash_bytes()))
+            else {
+                panic!("other code is refused without a record");
+            };
+            assert_eq!(
+                reason,
+                format!(
+                    "this unsigned build accepts only its own executable (code with cdhash {}), \
+                     not {} (cdhash {HASH})",
+                    "d0".repeat(CDHASH_LEN),
+                    peer.display()
+                )
+            );
+        }
         // The record is looked up for the daemon's own executable.
         let lookup = |own: &Path| {
             assert_eq!(own, daemon.as_path());
             Ok(Some(record.clone()))
         };
         assert_eq!(
-            attest_unsigned_peer(&daemon, &cli, lookup, || Ok(hash_bytes())),
+            attest_unsigned_peer(&daemon, &cli, own_hash, lookup, || Ok(hash_bytes())),
             CodeSignatureAttestation::SameSigner
         );
         assert!(matches!(
             attest_unsigned_peer(
                 &daemon,
                 &other,
+                own_hash,
                 |_| Ok(Some(record.clone())),
                 || Ok(hash_bytes())
             ),
@@ -693,24 +734,50 @@ mod tests {
             attest_unsigned_peer(
                 &daemon,
                 &cli,
+                own_hash,
                 |_| Ok(Some(record.clone())),
                 || Ok(vec![0; 20])
             ),
             CodeSignatureAttestation::Mismatch(_)
         ));
-        // An unusable record refuses; an unreadable cdhash is not a match.
-        assert!(matches!(
-            attest_unsigned_peer(&daemon, &cli, |_| Err("damaged".to_string()), no_hash),
-            CodeSignatureAttestation::Mismatch(reason) if reason.contains("damaged")
-        ));
+        // An unusable record refuses.
         assert!(matches!(
             attest_unsigned_peer(
                 &daemon,
                 &cli,
-                |_| Ok(Some(record.clone())),
-                || Err("no cdhash".to_string())
+                own_hash,
+                |_| Err("damaged".to_string()),
+                || Ok(hash_bytes())
+            ),
+            CodeSignatureAttestation::Mismatch(reason) if reason.contains("damaged")
+        ));
+        // An unreadable cdhash, on either side, is not a match; nor are two
+        // empty ones.
+        assert!(matches!(
+            attest_unsigned_peer(&daemon, &daemon, own_hash, no_record, || Err(
+                "no cdhash".to_string()
+            )),
+            CodeSignatureAttestation::Unknown(_)
+        ));
+        assert!(matches!(
+            attest_unsigned_peer(
+                &daemon,
+                &daemon,
+                || Err("own code changed".to_string()),
+                no_record,
+                || Ok(hash_bytes())
             ),
             CodeSignatureAttestation::Unknown(_)
+        ));
+        assert!(matches!(
+            attest_unsigned_peer(
+                &daemon,
+                &daemon,
+                || Ok(Vec::new()),
+                |_| Ok(None),
+                || Ok(Vec::new())
+            ),
+            CodeSignatureAttestation::Mismatch(_)
         ));
     }
 }

@@ -1,7 +1,7 @@
 ---
 title: Scheduled Tasks
 status: Draft
-last_updated: 2026-10-11
+last_updated: 2026-11-25
 ---
 
 # Scheduled Tasks
@@ -1364,3 +1364,30 @@ The flagship scheduled workflow pattern is the **CEO / Executive Trajectory Revi
    (`ah session rewind`, `FM-AREQ31`), and the executive summary entry in
    `.ah/manager-journal/` — is committed to Git so the entire company trajectory has an
    auditable version-control trail.
+
+## Planned Changes: Away-Hours Work
+
+☐ Proposed 2026-11-25 ([Away-Hours.md](Fleet-Balance/Away-Hours.md)). When
+compute or inference goes unused while the operator is away, the
+`operator.away_work` remedy asks the fleet manager to set up away-hours work,
+and a scheduled task is one of the building blocks it may choose
+([`ah-lib/guides/Away-Hours-Work.md`](../ah-lib/guides/Away-Hours-Work.md)).
+Nothing in the scheduler changes; this section says how the two relate.
+
+- **Time against presence.** A schedule fires at a time; the
+  `fleet.away_spare` condition holds while the operator is away and capacity
+  is spare. For an operator with regular hours, a schedule in their timezone
+  (`Forbid` concurrency, misfire `skip`) is the simpler and more predictable
+  choice; for irregular hours, weekends and travel, a trigger binding on the
+  condition covers what a calendar cannot.
+- **The away check.** A scheduled away-hours task's first step reads
+  `GET /api/v1/fleet/away` and ends when the state is `inactive`, so an
+  evening the operator works late costs one short run. A trigger binding with
+  a `schedule` source and a filter on the away state declares the same thing
+  in one place ([Trigger-Bindings.md](Trigger-Bindings.md#source-adapters)).
+- **Origin.** A run's task records its origin as `scheduled_task`, which the
+  away evidence counts under `worked`, so the operator sees that the schedule
+  used the hours.
+- **No privilege.** An away-hours schedule is an ordinary scheduled task with
+  the manager's grants and an execution profile's budget; being away grants
+  nothing more.

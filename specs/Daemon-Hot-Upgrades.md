@@ -936,7 +936,30 @@ it). The mechanism is `ah_server::exec_handover`; the daemon's side is
    it clears, and writes their numbers by role to `<pid file>.exec-state`. The
    new image adopts each by role instead of binding: the sockets never stop
    listening and their paths never disappear, so a client connecting across the
-   exec waits in the listen queue and is never refused. Accepted connections
+   exec waits in the listen queue and is never refused.
+   A Unix-domain socket is keyed by its role and the path it is bound to
+   (`getsockname(2)`), and the state names that path in an optional `path`
+   field: an `AH_HOME` daemon has two task-manager sockets
+   ([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ10), and both are
+   registered, both stop accepting before the exec, and both pass. An image
+   adopts a passed socket only where the socket itself says it is bound. The
+   daemon binds every socket in a private staging directory beside its final
+   path (`<dir>/.<random>/s`, then linked to `<dir>/<name>`), and the kernel
+   keeps reporting the staging path, so for such a socket the check is the
+   directory it was bound in; no two sockets of one role share a directory.
+   A socket it needs that was not passed (`$AH_HOME/run/task-manager/`'s,
+   after an image that predates it) it binds afresh, creating that
+   directory owner-only first. When the directory exists and is not a
+   `0700` directory of this user's, it binds nothing there but still
+   starts, serving the transition path alone and reporting why
+   (AD-AREQ10). A passed socket it did not take is closed once it is ready,
+   so nothing listens with nobody accepting. The sockets are listed in
+   the order registered, the transition path `$AH_HOME/task-manager.sock`
+   first, so an image that predates `path` and takes the first socket of a
+   role takes the one it knows; a current client skips the other, which
+   accepts nothing until that image closes it (Auto-Daemonization.md
+   § Sockets and ports). There is no new role: an image that predates it
+   could not decode the state and would adopt nothing. Accepted connections
    end at the exec; their clients reconnect as after any hand-over. That
    includes the session runners' established connections: a runner's control
    link and event uplink to the task-manager socket do not survive the exec;
@@ -1446,6 +1469,10 @@ The old daemon:
 - Closes or drains accepted client connections.
 - Removes only generation-specific upgrade sockets. It must not unlink
   listener paths now owned by the new daemon.
+- Never removes a socket's directory. It unlinks only a socket path that is
+  still the inode it bound itself, and leaves `$AH_HOME/run/task-manager/`
+  (and every other socket directory) in place for the new daemon, whose own
+  socket stays ([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ10).
 - Exits before the drain deadline.
 
 ### Phase 7: Rollback
@@ -1725,8 +1752,13 @@ Recommended layout:
   bin/llm-api-proxy
   share/agent-harbor/ah-lib
 /var/lib/agent-harbor/current -> versions/<version>
+/var/lib/agent-harbor/users/<uid>/           # one user's live references and pins
 /usr/bin/ah                                  # stable launcher
 ```
+
+<!-- The users/<uid>/ line (S5), approved by Zahary Karadjov, 2026-11-25
+(bpp-answers-2026-11-25.md Part 12, AS3); not implemented until BPP-M2q. The
+rules are Packaging.md § Store access by other users. -->
 
 For systemd-managed per-user daemon installs, package a user `.socket` and
 `.service` pair. Use socket activation for `control_sock`, `task_manager_sock`,
@@ -1830,7 +1862,9 @@ Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md, IS-M6 Q3: "D1: approve,
 from bpp-is-m6-q3-deadline-question.md. Amended with the implementation
 (2026-11-25): how `upgrade` tells "replaced" from "deferred" (the PID file's
 inode; the last two sentences of the "Upgrade request" rule) and that a
-starting image removes an earlier image's state file. -->
+starting image removes an earlier image's state file. These implementation
+amendments (QA1-QA4) were Approved by Zahary Karadjov, 2026-11-25
+(bpp-answers-2026-11-25.md Part 13). -->
 
 OpenRC has no socket activation. `supervise-daemon` starts the daemon, the
 daemon binds the socket itself, and once it exits nothing accepts

@@ -56,7 +56,23 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+#: How many shim probes to run at once. Each probe is one `bash dev-bin/cargo`
+#: spawn that blocks on I/O, so threads (not processes) are enough: the GIL is
+#: released for the whole of `subprocess.run`. The cap keeps a shared
+#: development host usable -- this runs inside a pre-commit hook, where several
+#: agents may be committing at once -- and is deliberately not `cpu_count()`.
+#:
+#: This matters more than it looks. A process spawn in an Agent Harbor session
+#: carries the command-trace shim, which costs ~0.3-0.5 s per `exec` and
+#: dominates everything these probes do: the shim scripts themselves run in
+#: ~1.3 s of shell, while one `bash dev-bin/cargo` invocation measures 8-22 s
+#: wall-clock. The battery below is ~21 spawns and the hook's test suite runs
+#: it once per case, so serialising it made the `verify-test-daemon-selection`
+#: hook take over 50 minutes (issue #699).
+_PROBE_WORKERS = 8
 
 VAR = "AH_DEV_MODE"
 
@@ -276,12 +292,28 @@ def _run_cargo_shim(root: Path, *arguments: str, guard: bool = True) -> str:
 def check_cargo_shims(root: Path) -> list[str]:
     errors = []
     if sys.platform != "win32":
+        # Every probe below is independent -- a separate `dev-bin/cargo` run in
+        # its own scratch directory -- so they are started together and judged
+        # afterwards. The verdicts are read back in the order the spellings are
+        # declared, so the probes being concurrent changes neither which
+        # violations are reported nor the order they are reported in.
+        probes: dict[tuple[tuple[str, ...], bool], str] = {}
+        jobs = [(spelling, guard) for spelling in CARGO_TEST_SPELLINGS for guard in (True, False)]
+        jobs += [(spelling, True) for spelling in CARGO_NON_TEST_SPELLINGS]
+        with ThreadPoolExecutor(max_workers=min(_PROBE_WORKERS, len(jobs))) as pool:
+            futures = {
+                (spelling, guard): pool.submit(_run_cargo_shim, root, *spelling, guard=guard)
+                for spelling, guard in jobs
+            }
+            for key, future in futures.items():
+                probes[key] = future.result()
+
         for spelling in CARGO_TEST_SPELLINGS:
             command = " ".join(("cargo", *spelling))
-            seen = _run_cargo_shim(root, *spelling)
+            seen = probes[(spelling, True)]
             if seen != "1":
                 errors.append(f"dev-bin/cargo: an admitted `{command}` runs with {VAR}={seen!r}, not '1'")
-            seen = _run_cargo_shim(root, *spelling, guard=False)
+            seen = probes[(spelling, False)]
             if not seen.startswith("<exit 1"):
                 errors.append(
                     f"dev-bin/cargo: `{command}` without AH_TEST_RESOURCE_GUARD=1 was not refused "
@@ -289,7 +321,7 @@ def check_cargo_shims(root: Path) -> list[str]:
                 )
         for spelling in CARGO_NON_TEST_SPELLINGS:
             command = " ".join(("cargo", *spelling))
-            seen = _run_cargo_shim(root, *spelling)
+            seen = probes[(spelling, True)]
             if seen != "<unset>":
                 errors.append(f"dev-bin/cargo: `{command}` runs with {VAR}={seen!r}; only tests may select it")
     windows = root / "dev-bin" / "cargo.cmd"
@@ -318,12 +350,21 @@ def check_cargo_shims(root: Path) -> list[str]:
 
 
 def find_violations(root: Path) -> list[str]:
-    return (
-        check_no_global_selection(root)
-        + check_scripts_select(root)
-        + check_nextest(root)
-        + check_cargo_shims(root)
-    )
+    # The four checks read disjoint evidence and never write to the checkout,
+    # so they are started together. Two of them spend their whole time waiting
+    # on spawned processes -- `check_nextest` on one `bash` and
+    # `check_cargo_shims` on the battery it fans out -- and a spawn costs ~17 s
+    # inside an Agent Harbor session, so overlapping them takes a case from the
+    # sum of the two to the larger of them (issue #699).
+    #
+    # The results are concatenated in the order the checks are declared, so
+    # this reports exactly what the sequential version reported, in the same
+    # order. An exception raised by any check still propagates, from
+    # `.result()`.
+    checks = (check_no_global_selection, check_scripts_select, check_nextest, check_cargo_shims)
+    with ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        running = [pool.submit(check, root) for check in checks]
+        return [violation for future in running for violation in future.result()]
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -82,9 +82,12 @@ differ, Fleet-Summary.md's content and this document's presentation hold.
   ([Slint-Tier1-Launcher-PRD.md → Visual Requirements](../Slint-Tier1-Launcher-PRD.md#visual-requirements)):
   neutral surfaces, one accent, amber for warnings and red for errors, macOS
   translucency, system light and dark themes, no nested cards.
-- No dollar figure appears anywhere in the popup
-  ([WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)). Offers that
-  cost money show their price on the offer page they open
+- Money follows
+  [WUI-AREQ1](../WebUI-PRD.md#wui-areq1) (amended 2026-11-25): what the
+  subscriptions saved against API rates, the subscription spend where there is
+  room, and API-rate equivalents labelled as such, in the Token burn details
+  ([Fleet-Summary.md → The tree of details](Fleet-Summary.md#the-tree-of-details)).
+  Offers that cost money show their price on the offer page they open
   ([Remedies.md → Prices](Remedies.md#prices)).
 
 ## Layout
@@ -146,6 +149,18 @@ remedies phrased as outcomes and the four capacity rows of the amended
 layout ([Fleet-Summary.md → Tray presentation](Fleet-Summary.md#tray-presentation));
 the headline, bars and square below are superseded and kept as the approved
 record.
+_Amended 2026-11-25_ ([FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
+the section reads in three states, `normal`, `remedies-left` (the bottleneck
+sentence, then "What's left before the practical limit" without
+`backlog.unblock`, the first highlighted) and `near-practical-limit` (the
+reassurance and "Nothing to do: this is a healthy load."), and, while
+inference is capped, ends the sentence "Inference is at the workspace's
+limit." ([Fleet-Summary.md → Balance](Fleet-Summary.md#balance)).
+_Amended 2026-11-25_ (the operator): the capacities are named You,
+**Inference**, Machines and Ready work ("Accounts" is no longer a capacity
+name), and a `release.*` remedy is never one of the two remedies: it has
+its own "Going to waste" line under them, in every state
+([Fleet-Summary.md → Remedies](Fleet-Summary.md#remedies)).
 
 - **Headline.** It names the state of the pool `any` from the
   [balance model](Balance-Model.md#binding-resource-and-state): "Limited by
@@ -183,7 +198,7 @@ record.
 ### Fleet
 
 _Amended 2026-11-25:_ superseded as a section: machines are in the Fleet CPU
-indicator's executor status, accounts in the Accounts capacity row, work in
+indicator's executor status, accounts in the Inference capacity row, work in
 the Sessions indicator and the Ready work row.
 
 Three rows, each linking to its page:

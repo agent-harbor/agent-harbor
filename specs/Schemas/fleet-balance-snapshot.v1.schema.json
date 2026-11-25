@@ -38,9 +38,7 @@
       },
       "contains": {
         "type": "object",
-        "required": [
-          "pool"
-        ],
+        "required": ["pool"],
         "properties": {
           "pool": {
             "const": "any"
@@ -79,6 +77,23 @@
     "operator": {
       "description": "Proposed 2026-11-24 (Fleet-Balance/Operator-Capacity.md): the operator-capacity block.",
       "$ref": "#/$defs/operator_block"
+    },
+    "inference": {
+      "description": "Proposed 2026-11-25 (Fleet-Balance/Inference-Remedies.md, Acquisition open or capped; FBAL-AREQ16): whether the workspace can buy more inference. While capped, the bottleneck names inference as the workspace's limit and only the free inference remedies are offered. Optional until approved; absent reads as open.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["acquisition", "reason"],
+      "properties": {
+        "acquisition": {
+          "type": "string",
+          "enum": ["open", "capped"]
+        },
+        "reason": {
+          "description": "Why acquisition is capped: policy (fleet.balance.inference.acquisition or monthly-limit), authority (no spend.approve holder has room), supply (no option for the ready work's agent families), rule (the operator's standing \"Don't suggest this again\"); null while open.",
+          "type": ["string", "null"],
+          "enum": ["policy", "authority", "supply", "rule", null]
+        }
+      }
     }
   },
   "$defs": {
@@ -181,10 +196,7 @@
       "if": {
         "properties": {
           "state": {
-            "enum": [
-              "balanced",
-              "unknown"
-            ]
+            "enum": ["balanced", "unknown"]
           }
         }
       },
@@ -207,13 +219,7 @@
       "description": "Work that waits on the operator and is not in the backlog supply (Balance-Model.md, Backlog supply), by kind.",
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "specs",
-        "plans",
-        "initiatives",
-        "inbox",
-        "issues"
-      ],
+      "required": ["specs", "plans", "initiatives", "inbox", "issues"],
       "properties": {
         "specs": {
           "description": "Specs awaiting approval.",
@@ -242,13 +248,7 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "kind",
-            "account",
-            "window",
-            "session_hours",
-            "resets_at"
-          ],
+          "required": ["kind", "account", "window", "session_hours", "resets_at"],
           "properties": {
             "kind": {
               "const": "quota_resetting_unused"
@@ -275,13 +275,7 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "kind",
-            "executor",
-            "ownership",
-            "idle_hours",
-            "auto_stop_at"
-          ],
+          "required": ["kind", "executor", "ownership", "idle_hours", "auto_stop_at"],
           "properties": {
             "kind": {
               "const": "rented_compute_idling"
@@ -291,10 +285,7 @@
               "minLength": 1
             },
             "ownership": {
-              "enum": [
-                "managed",
-                "cloud"
-              ]
+              "enum": ["managed", "cloud"]
             },
             "idle_hours": {
               "description": "Hours run with no session in the last fleet.balance.window, projected to the auto-stop.",
@@ -320,11 +311,7 @@
       "description": "The Fleet popup's three rows (Fleet-Popup.md, Layout, Fleet). Proposed 2026-11-19.",
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "machines",
-        "accounts",
-        "work"
-      ],
+      "required": ["machines", "accounts", "work"],
       "properties": {
         "machines": {
           "$ref": "#/$defs/machines"
@@ -341,14 +328,7 @@
       "description": "Executors by host-room verdict (Fleet-Capacity.md, Signal 1). offline and unknown together are Signal 1's unknown verdict: offline is the part with no heartbeat within the liveness window, which the popup draws hollow; unknown is the rest. Each executor is counted once.",
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "room",
-        "ok",
-        "full",
-        "unknown",
-        "offline",
-        "executors"
-      ],
+      "required": ["room", "ok", "full", "unknown", "offline", "executors"],
       "properties": {
         "room": {
           "$ref": "#/$defs/count"
@@ -374,23 +354,14 @@
               "items": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": [
-                  "name",
-                  "status"
-                ],
+                "required": ["name", "status"],
                 "properties": {
                   "name": {
                     "type": "string",
                     "minLength": 1
                   },
                   "status": {
-                    "enum": [
-                      "room",
-                      "ok",
-                      "full",
-                      "unknown",
-                      "offline"
-                    ]
+                    "enum": ["room", "ok", "full", "unknown", "offline"]
                   }
                 }
               }
@@ -406,12 +377,7 @@
       "description": "Accounts as the selection policy sees them (Credentials-Management.md, Multi-Account Selection Policy; Fleet-Capacity.md, Signal 2).",
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "in_rotation",
-        "exhausted",
-        "soonest_reset_at",
-        "needs_login"
-      ],
+      "required": ["in_rotation", "exhausted", "soonest_reset_at", "needs_login"],
       "properties": {
         "in_rotation": {
           "description": "Accounts the selection policy may pick, exhausted ones included.",
@@ -442,11 +408,7 @@
       "description": "Fleet-wide work counts, each unit counted once across pools.",
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "running",
-        "ready",
-        "waiting_on_operator"
-      ],
+      "required": ["running", "ready", "waiting_on_operator"],
       "properties": {
         "running": {
           "description": "running_work: live implementation, fix and hunting sessions, excluding sessions blocked in the inbox.",
@@ -507,10 +469,7 @@
     "unknown": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "executors",
-        "accounts"
-      ],
+      "required": ["executors", "accounts"],
       "properties": {
         "executors": {
           "$ref": "#/$defs/count"
@@ -527,11 +486,7 @@
     "account_row": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "account",
-        "sessions",
-        "verdict"
-      ],
+      "required": ["account", "sessions", "verdict"],
       "properties": {
         "account": {
           "type": "string",
@@ -543,24 +498,14 @@
         },
         "verdict": {
           "description": "Fleet-Capacity.md, Signal 2.",
-          "enum": [
-            "surplus",
-            "ok",
-            "exhausted",
-            "unknown"
-          ]
+          "enum": ["surplus", "ok", "exhausted", "unknown"]
         }
       }
     },
     "executor_row": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "executor",
-        "sessions",
-        "verdict",
-        "ownership"
-      ],
+      "required": ["executor", "sessions", "verdict", "ownership"],
       "properties": {
         "executor": {
           "type": "string",
@@ -572,20 +517,10 @@
         },
         "verdict": {
           "description": "Host-room verdict with offline split out: the same values as fleet.machines.executors[].status.",
-          "enum": [
-            "room",
-            "ok",
-            "full",
-            "unknown",
-            "offline"
-          ]
+          "enum": ["room", "ok", "full", "unknown", "offline"]
         },
         "ownership": {
-          "enum": [
-            "owned",
-            "managed",
-            "cloud"
-          ]
+          "enum": ["owned", "managed", "cloud"]
         }
       }
     },
@@ -603,25 +538,20 @@
         "capped"
       ],
       "properties": {
+        "near_limit": {
+          "description": "Proposed 2026-11-25 (Fleet-Balance/Remedies.md, Near the practical limit; FBAL-AREQ16): how far the fleet is from its end state. near-practical-limit: the operator binds, resolved without them is at least fleet.balance.operator.near-limit-autonomy over at least 20 answers, their active time is at least fleet.balance.operator.healthy-active-hours, and the reasonable remedies are exhausted; remedies-left: the first three hold and remedies remain; otherwise normal. Optional until approved; a presentation computes it while absent.",
+          "type": "string",
+          "enum": ["normal", "remedies-left", "near-practical-limit"]
+        },
         "verdict": {
           "description": "Operator-Capacity.md, The verdict.",
           "type": "string",
-          "enum": [
-            "room",
-            "ok",
-            "overwhelmed",
-            "away",
-            "unknown"
-          ]
+          "enum": ["room", "ok", "overwhelmed", "away", "unknown"]
         },
         "basis": {
           "description": "What O was computed from: measured (attention signals), responses_only (response latency and waiting), priors.",
           "type": "string",
-          "enum": [
-            "measured",
-            "responses_only",
-            "priors"
-          ]
+          "enum": ["measured", "responses_only", "priors"]
         },
         "attention_per_session_minutes": {
           "description": "a: operator attention one session needs per session-hour, in minutes.",
