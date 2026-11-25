@@ -3642,15 +3642,15 @@
     };
     "0.7.7" = {
       sourceHash = "sha256-DyP/mLU7tBAKFRMxsEjIG/i6SEnv3iMk6SWUXo9A9sA=";
-      npmDepsHash = "sha256-x6Dtx6qs464rvCw9gOd++UdFGWKSTL0PICoQFK5PlVA=";
+      npmDepsHash = "sha256-UjMGFk5TLt/46CEl7HydRYDRZQKmIdsIL8N/bMK0490=";
     };
     "0.7.8" = {
       sourceHash = "sha256-9JfwK6wPj8itN5HVnognIIaEq0Zr7JTNdwJZTRn1c1o=";
-      npmDepsHash = "sha256-AHD2JLBWkoDEGzOKAV+SMepBmI/N7o3uqn3D5UO2034=";
+      npmDepsHash = "sha256-ipyoucE00+KELMiVWceCsJ3/iSADG65yYaEUoVUt894=";
     };
     "0.7.9" = {
       sourceHash = "sha256-r031nVvGPXFyLOemJ1g7CNsm0dZsUzMKdXayWsjE81g=";
-      npmDepsHash = "sha256-1hehNbTF2s+rbkJYhx3rVzloGcBkwzrq5JdOyquNcr4=";
+      npmDepsHash = "sha256-w+Gm1P4rSUYHV9rFs0z5zUyhQfT57fbwvwqnS3KVYYw=";
     };
   };
 
