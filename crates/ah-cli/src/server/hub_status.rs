@@ -460,8 +460,14 @@ pub fn collect(
             status.drift = boot_drift(&outputs);
         }
         RecordRead::Missing => {
+            // The record is readable and absent: before the first selection of
+            // a volume, or after `ah server hub-select --reset` (which removes
+            // the record and leaves this boot's tmpfs outputs alone). Either
+            // way there is no recorded choice for a drift file of the boot to
+            // be a drift from, and "the recorded choice stays in force" would
+            // be false, so none is reported. Only a record this user cannot
+            // read or that is unusable falls back to the boot's drift above.
             status.record_problem = Some("no record has been written".to_string());
-            status.drift = boot_drift(&outputs);
         }
     }
 
