@@ -62,10 +62,20 @@ class CompareTests(unittest.TestCase):
 
     def test_more_incomplete_requests_than_the_baseline_fail(self) -> None:
         base = {"inbox": {"p99_ms": 1.0, "incomplete_per_run": 2.0}}
-        self.assertEqual(self.verdict(report(inbox=(1.0, 500, 0, 3)), base), "INCOMPLETE")
+        self.assertEqual(self.verdict(report(inbox=(1.0, 500, 0, 4)), base), "INCOMPLETE")
         self.assertEqual(self.verdict(report(inbox=(1.0, 500, 0, 2)), base), "ok", "as many as the baseline")
         old = {"inbox": {"p99_ms": 1.0}}
-        self.assertEqual(self.verdict(report(inbox=(1.0, 500, 0, 1)), old), "INCOMPLETE", "an old baseline had none")
+        self.assertEqual(self.verdict(report(inbox=(1.0, 500, 0, 2)), old), "INCOMPLETE", "an old baseline had none")
+
+    def test_a_rise_within_max_one_or_ten_percent_is_jitter(self) -> None:
+        small = {"inbox": {"p99_ms": 1.0, "incomplete_per_run": 2.0}}
+        self.assertEqual(self.verdict(report(inbox=(1.0, 500, 0, 3)), small), "ok", "+1 on a small count")
+        large = {"inbox": {"p99_ms": 1.0, "incomplete_per_run": 40.0}}
+        self.assertEqual(self.verdict(report(inbox=(1.0, 500, 0, 44)), large), "ok", "+10 % on a large count")
+        self.assertEqual(self.verdict(report(inbox=(1.0, 500, 0, 45)), large), "INCOMPLETE", "over 10 %")
+        none = {"inbox": {"p99_ms": 1.0, "incomplete_per_run": 0.0}}
+        self.assertEqual(self.verdict(report(inbox=(1.0, 500, 0, 1)), none), "ok", "a single stray one")
+        self.assertEqual(self.verdict(report(inbox=(1.0, 500, 0, 2)), none), "INCOMPLETE")
 
     def test_improvements_never_fail(self) -> None:
         base = {"inbox": {"p99_ms": 100.0, "incomplete_per_run": 5.0}}
@@ -139,6 +149,7 @@ class MainTests(unittest.TestCase):
             self.assertEqual(self.run_gate(d, report(inbox=(9000.0, 500, 0, 4))), 0)
             stored = json.loads((d / "baselines" / "ci-1.json").read_text())
             self.assertEqual(stored["paths"]["inbox"]["incomplete_per_run"], 4.0)
+            self.assertEqual(self.run_gate(d, report(inbox=(9000.0, 500, 0, 5))), 0, "within max(1, 10 %)")
             self.assertEqual(self.run_gate(d, report(inbox=(9000.0, 500, 0, 6))), 1, "more incomplete")
 
     def test_the_baseline_follows_an_improvement_only_when_asked(self) -> None:

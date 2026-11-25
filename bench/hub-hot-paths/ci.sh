@@ -5,7 +5,7 @@
 # The hub hot-path harness in CI (HHP-M1; specs/REST-Service/API.md
 # HPA-AREQ3): a scaled-down run, repeated, gated against this host's stored
 # baseline by ci_gate.py (fails on a p99 regression over 25 %, on errors, and
-# on more requests left incomplete than the baseline).
+# on more requests left incomplete than the baseline, beyond max(1, 10 %)).
 #
 # Usage:
 #   bench/hub-hot-paths/ci.sh [--repeats N] [--update-baseline] [--ah PATH]

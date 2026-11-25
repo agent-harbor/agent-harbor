@@ -1850,7 +1850,8 @@ Rules:
   that it did, when the path is not absolute, not a regular file, owned by
   neither root nor the daemon's own user, or writable by group or others. (A
   file the daemon's own user owns grants nothing that user lacks; under the
-  OpenRC service the daemon runs as root, so only root's files pass.) It
+  OpenRC service the daemon runs as root, so only root's files pass.
+  Amendment AM1, the daemon's own user, approved by Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md).) It
   ignores the flag, and logs that it
   did, when a service manager owns its socket. There, idle exit applies. The
   OpenRC service passes `--replace-via /usr/bin/ah-fs-snapshots-daemon`; the

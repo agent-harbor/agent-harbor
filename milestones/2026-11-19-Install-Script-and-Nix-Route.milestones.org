@@ -418,7 +418,7 @@
       sections: Privileged Snapshot Daemon Replacement (S1a: the idle-exit paragraph names idle re-exec; S1b: new subsection "Under OpenRC: idle re-exec")
       summary: Under OpenRC the daemon is started with --replace-via the stable launcher; SIGHUP (rc-service ah-fs-snapshots-daemon upgrade, run by the package hook after activation) requests a replacement; at its first moment with no live work it stops accepting, re-checks, probes the launcher's --version and execve's it with its own arguments, keeping its PID and its listening socket (named to the next image in AH_FS_SNAPSHOTS_DAEMON_LISTEN_FD/_PID, adopted only after the PID, socket-kind, listening and bound-path checks); a failed probe or exec resumes the old image. Scope: OpenRC only (Q4). The deadline on the wait (Q3) is not specified: the landed text says it awaits approval. Amended with the implementation (2026-11-23, reported to the operator): the launcher may be owned by root or by the daemon's own user, not root only, since that user gains nothing from it and the process-level test then runs unprivileged without a test-only switch; under OpenRC the daemon is root, so only root's files pass.
       commits: 1aebb37a40d
-      approval: Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 2: S1 to S3, Q1, Q2, Q4), except the Q3 part, which he changed; that part is the next entry
+      approval: Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md Part 2: S1 to S3, Q1, Q2, Q4), except the Q3 part, which he changed; that part is the next entry; the amendment (the launcher may be owned by the daemon's own user), AM1, approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md)
     - spec: specs/Daemon-Hot-Upgrades.md
       sections: Privileged Snapshot Daemon Replacement, "Under OpenRC: idle re-exec" (the "Deadline" rule after "Idle predicate"; "Upgrade request"; Tests)
       summary: The approved Q3 text replaces "await approval": a request live work holds for --replacement-deadline (24 h by default) is overdue; the daemon keeps serving on the old binary and keeps the request; it logs replacement_overdue at error level (versions, time waited, live work by kind and count), repeated every 24 h; keeps pending, overdue or failed in /run/agentharborfsd/replacement-status.json (0640 root:agent-harbor), removed once replaced; ah health shows pending as information and overdue or failed as a failing check; rc-service ... upgrade waits up to 5 s and exits 0 replaced or deferred, 1 overdue, failed or not replaceable, and the package hook never fails for it; the Alpine installer warns. Amended with the implementation (2026-11-25, reported to the operator): the state file sits in the socket's directory and takes its owner and group, its activated version is the launcher's --version, and a starting image removes an earlier image's state; every image renames its PID file into place, and upgrade reads the new inode as "replaced" (the "Upgrade request" rule); the Tests list gains the deadline cases.
@@ -802,12 +802,12 @@
       sections: Windows Install Script step 5 and Error Handling (R3); Windows Packaging, Distribution Formats and Key Source Files (WQ8)
       commits: 53e40a18cef
       summary: A WinFsp download that cannot be fetched exits 1 before anything is installed (R3 (a)); the MSI appends resources\cli to the user Path and its uninstall removes it (WQ8, the decision approved 2026-11-21, written as spec text).
-      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; R3 (a) of bpp-is-m11-review-question.md; WQ8 approved 2026-11-21)
+      approval: approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr; R3 (a) of bpp-is-m11-review-question.md; WQ8 approved 2026-11-21); the wording of R3's message (AM3) and the text that writes WQ8 down (AM4) approved by Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md)
     - spec: specs/Packaging.md
       sections: Installation Method Selection (the POSIX script on Git Bash, MSYS2 or Cygwin)
       commits: 53e40a18cef
-      summary: The POSIX script on a Windows shell stops with exit status 1 before any change and prints the PowerShell line. The IS-M11 body's deliverable and the draft's Hosting item 6 (not part of W1 to W11), with Cygwin added. An amendment found during implementation, reported to the operator 2026-11-23.
-      approval: pending
+      summary: The POSIX script on a Windows shell stops with exit status 1 before any change and prints the PowerShell line. The IS-M11 body's deliverable and the draft's Hosting item 6 (not part of W1 to W11), with Cygwin added. An amendment found during implementation, reported to the operator 2026-11-23 (AM2).
+      approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, bpp-answers-2026-11-25.md: AM2)
 
     - spec: specs/Repository-Layout.md
       sections: tree (install/); Native CLI/daemon installs

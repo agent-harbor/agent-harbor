@@ -2988,6 +2988,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-intents"
+version = "0.6.17"
+dependencies = [
+ "ah-config-types",
+ "ah-link-surface",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-ipc"
 version = "0.6.17"
 dependencies = [
@@ -4813,11 +4822,16 @@ dependencies = [
  "ah-domain-types",
  "ah-fs-snapshots",
  "ah-local-db",
+ "ah-proc-contain",
  "ah-recorder",
  "anyhow",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "which 7.0.3",
 ]
 
