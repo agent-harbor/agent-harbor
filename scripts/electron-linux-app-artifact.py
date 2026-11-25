@@ -30,7 +30,11 @@ hand-over:
   package and refuse one whose
   `usr/lib/agent-harbor/pkg/<version>/opt/agent-harbor/electron/` tree does
   not have the manifest's content digest (packaging/nfpm/agent-harbor.yaml
-  maps `${ELECTRON_DIR}/` there).
+  maps `${ELECTRON_DIR}/` there). The package carries the app's CLI as
+  links into its own `bin/` (scripts/stage-nfpm-electron-tree.sh, BPP-M2p
+  size follow-up), so a link that leaves the app is read as the package file
+  it resolves to: the tree is compared as the app sees it, and the package
+  passes exactly when those files have the bytes the manifest recorded.
 
 The tree digests are SHA-256 over one record per entry, in path order:
 `tree_sha256` covers directories, regular files and symlinks with their type,
@@ -47,6 +51,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import shutil
 import stat
@@ -386,6 +391,9 @@ def package_records(package: Path) -> tuple[str, dict[str, tuple[str, int, str]]
     versions: set[str] = set()
     records: dict[str, tuple[str, int, str]] = {}
     seen: dict[str, str] = {}
+    # Links that leave the Electron tree, resolved once every file is seen:
+    # relative path in the tree -> (package path, link target).
+    leaving: dict[str, tuple[str, str]] = {}
     try:
         # ignore_zeros: an .apk's segments each end in their own end-of-archive blocks.
         with tarfile.open(fileobj=stream, mode="r|", ignore_zeros=True) as tar:
@@ -404,7 +412,11 @@ def package_records(package: Path) -> tuple[str, dict[str, tuple[str, int, str]]
                 if member.isdir():
                     continue
                 if member.issym():
-                    records[relative] = ("l", 0, member.linkname)
+                    target = PurePosixPath(member.linkname)
+                    if not target.is_absolute() and _escapes(target, len(PurePosixPath(relative).parts) - 1):
+                        leaving[relative] = (name.rstrip("/"), member.linkname)
+                    else:
+                        records[relative] = ("l", 0, member.linkname)
                 elif member.isreg():
                     records[relative] = ("f", 0, seen[name])
                 elif member.islnk():
@@ -425,6 +437,12 @@ def package_records(package: Path) -> tuple[str, dict[str, tuple[str, int, str]]
             process.stderr.close()
             if process.wait() != 0:
                 raise ArtifactError(f"cannot read {package}: {stderr.strip()[-2000:]}")
+    for relative, (name, target) in sorted(leaving.items()):
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+        if resolved.startswith("../") or resolved not in seen:
+            raise ArtifactError(f"{package.name}: {relative} links to {target}, which is not a file the package "
+                                f"carries ({resolved})")
+        records[relative] = ("f", 0, seen[resolved])
     if len(versions) != 1:
         raise ArtifactError(f"{package.name}: expected one usr/lib/agent-harbor/pkg/<version>/opt/agent-harbor/"
                             f"electron/ tree, found {len(versions)} ({sorted(versions)})")

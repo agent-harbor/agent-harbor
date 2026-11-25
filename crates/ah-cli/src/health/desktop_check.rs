@@ -119,16 +119,27 @@ fn status_of(findings: &[Finding]) -> CheckStatus {
 pub fn grant_findings(read: &GrantRead) -> Vec<Finding> {
     match read {
         GrantRead::Snapshot(snapshot) => {
-            let mut findings = Vec::new();
-            if !snapshot.eligible {
-                findings.push(Finding {
-                    id: "desktop.daemon-not-eligible".to_string(),
-                    severity: Severity::Error,
-                    summary: "The Agent Harbor daemon was not started the way the OS needs to give it its own permissions.".to_string(),
-                    detail: Some("Run `ah health fix-daemon`.".to_string()),
-                    fix: Some(FixRef::health("fix-daemon", true, false)),
-                });
+            // No finding for how the daemon was started: on macOS a daemon
+            // that launchd did not start is handed over to one it did before
+            // it serves a desktop request (DMI-AREQ1 decision D6), so that
+            // state never reaches the user.
+            // A daemon that does not run the app bundle's daemon binary
+            // cannot hold the grants at all (a Mac without the Agent Harbor
+            // app bundle): the one finding names the operator's action
+            // (`app-bundle-required`, operator decision of 2026-11-21).
+            if let Some(message) = &snapshot.app_bundle_required {
+                return vec![Finding {
+                    id: "desktop.app-bundle-required".to_string(),
+                    severity: Severity::Warning,
+                    summary: "Desktop automation needs the Agent Harbor app bundle: the daemon runs \
+                              a build that cannot hold the macOS Accessibility and Screen \
+                              Recording permissions."
+                        .to_string(),
+                    detail: Some(message.clone()),
+                    fix: None,
+                }];
             }
+            let mut findings = Vec::new();
             if snapshot.accessibility != ah_core::desktop_input::GrantState::Granted {
                 findings.push(grant_missing(Grant::Accessibility));
             }
@@ -200,4 +211,42 @@ fn dependency_findings(report: &CapabilityReport) -> Vec<Finding> {
             fix: None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_core::desktop_input::{GrantSnapshot, GrantState};
+
+    /// A daemon that cannot hold the grants (a Mac without the Agent Harbor
+    /// app bundle) is reported as one explicit finding naming the operator's
+    /// action, not as two missing grants the user could never give.
+    #[test]
+    fn a_daemon_without_the_app_bundle_is_one_finding_naming_the_app_bundle() {
+        let snapshot = |required: Option<&str>| GrantSnapshot {
+            accessibility: GrantState::Denied,
+            screen_recording: GrantState::Denied,
+            holder: "ah".to_string(),
+            automating: false,
+            app_bundle_required: required.map(str::to_string),
+        };
+        let findings = grant_findings(&GrantRead::Snapshot(snapshot(Some(
+            "install the Agent Harbor app bundle",
+        ))));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].id, "desktop.app-bundle-required");
+        assert!(
+            findings[0]
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("install the Agent Harbor app bundle")),
+            "{findings:?}"
+        );
+        let findings = grant_findings(&GrantRead::Snapshot(snapshot(None)));
+        assert_eq!(
+            findings.len(),
+            2,
+            "the grants are reported as usual: {findings:?}"
+        );
+    }
 }

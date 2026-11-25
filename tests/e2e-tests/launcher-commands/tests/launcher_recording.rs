@@ -206,8 +206,22 @@ fn test_all_agent_launchers_exist() {
     let ah_bin = resolve_ah_bin();
 
     let agents = [
-        "codex", "claude", "copilot", "gemini", "goose", "grok", "muse", "zcode", "amp", "cursor",
-        "opencode", "qwen", "agy",
+        "codex",
+        "claude",
+        "copilot",
+        "gemini",
+        "goose",
+        "grok",
+        "muse",
+        "zcode",
+        // MiniMax Code (campaign M6), under its name and its `mcode` alias.
+        "minimax-code",
+        "mcode",
+        "amp",
+        "cursor",
+        "opencode",
+        "qwen",
+        "agy",
     ];
 
     for agent in agents {

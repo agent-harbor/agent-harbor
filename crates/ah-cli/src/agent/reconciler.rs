@@ -1794,7 +1794,7 @@ pub fn spawn_reconciler(
     deployment_mode: ah_rest_server::config::DeploymentMode,
     interval: Duration,
     budget: Option<Arc<ah_local_db::ConnectionBudget>>,
-    sandbox_jobs: Option<Arc<ah_rest_server::sandbox_jobs::SandboxJobManager>>,
+    sandbox_jobs: ah_rest_server::state::SandboxJobsSlot,
     max_session_lifetime: Duration,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<ReconcileMetrics>> + Send + 'static>> {
     Box::pin(async move {
@@ -1841,13 +1841,9 @@ pub fn spawn_reconciler(
             PresenceLiveness::new(presence, deployment_mode) as Arc<dyn SessionLiveness>;
         // AH6: a sandbox-job lease is live exactly while the job ledger has its
         // job live (Direct-Sandbox-Launch.md § The `cloud-vm` substrate).
-        let liveness = match sandbox_jobs {
-            Some(manager) => {
-                crate::sandbox_jobs_cloud_vm::SandboxJobLiveness::new(manager, presence_liveness)
-                    as Arc<dyn SessionLiveness>
-            }
-            None => presence_liveness,
-        };
+        let liveness =
+            crate::sandbox_jobs_cloud_vm::SandboxJobLiveness::new(sandbox_jobs, presence_liveness)
+                as Arc<dyn SessionLiveness>;
         // "Orchestrators without configured credentials are simply not
         // inventoried" (Durable-Execution-State-and-HA §3). `nomad-job` with
         // `NOMAD_ADDR` unset resolved to the local agent's default address

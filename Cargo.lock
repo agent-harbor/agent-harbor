@@ -1104,10 +1104,10 @@ dependencies = [
 name = "ah-areq-ledger"
 version = "0.6.17"
 dependencies = [
+ "ah-domain-types",
  "ah-process-output",
  "ah-rest-api-contract",
  "chrono",
- "fs2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2881,6 +2881,22 @@ name = "ah-hosted-catalog"
 version = "0.6.17"
 dependencies = [
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-hub-loadgen"
+version = "0.6.17"
+dependencies = [
+ "ah-recorder",
+ "ah-rest-api-contract",
+ "anyhow",
+ "chrono",
+ "clap",
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

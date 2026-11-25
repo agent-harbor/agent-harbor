@@ -378,6 +378,12 @@ fn test_hang_in_exit_handler_if_requested() {
 }
 
 fn release_owned_endpoints(endpoints: &OwnedEndpoints) {
+    // A daemon that execs in place keeps its endpoints for the next image
+    // (`super::exec_in_place`): a stuck sequence before the exec exits, and
+    // the next start finds them as a crash leaves them.
+    if super::exec_in_place::endpoints_retained() {
+        return;
+    }
     let still_named = read_pid_file_opt(&endpoints.pid_file)
         .ok()
         .flatten()

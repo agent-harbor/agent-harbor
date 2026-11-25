@@ -45,7 +45,8 @@ use crate::error::{ServerError, ServerResult};
 use crate::handlers::session_llm_traffic::recording_tail;
 use crate::handlers::sessions::{
     LoadedSessionEvents, load_session_events_with_ahr, request_extensions_admit_proxy_usage_only,
-    require_tenant_session, session_launcher_in_org, usage_bound_to_caller, viewer_scope_redacts,
+    require_tenant_session_row, session_launcher_in_org, usage_bound_to_caller,
+    viewer_scope_redacts,
 };
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
@@ -94,7 +95,7 @@ pub(crate) async fn authorize(
             announced: true,
         });
     }
-    match require_tenant_session(state, tenant_ctx, session_id).await {
+    match require_tenant_session_row(state, tenant_ctx, session_id).await {
         Ok(_) => {}
         Err(ServerError::SessionNotFound(missing)) => {
             return if usage_bound_to_caller(state, tenant_ctx, extensions, session_id) {

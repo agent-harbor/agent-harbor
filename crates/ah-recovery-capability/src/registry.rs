@@ -929,6 +929,14 @@ fn dangling(software: AgentSoftware) -> DanglingToolCalls {
             Dangling::SessionCorrupts,
             declared("OpenCode 1.2.27: upstream issue anomalyco/opencode#21326"),
         ),
+        AgentSoftware::Zcode => (
+            Dangling::SynthesizeAbortedResult,
+            declared(
+                "ZCode 0.18.0 (tag v4.0.0): source analysis of packages/core/src/agent/\
+                 session-history-hydrator.ts addToolResultsFromParts(), which answers a tool \
+                 part left pending or running with INTERRUPTED_TOOL_RESULT",
+            ),
+        ),
         _ => (
             Dangling::NotApplicable,
             Declared::undeclared("agent.rs records no dangling-tool-call behavior for this agent"),

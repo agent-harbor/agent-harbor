@@ -10,7 +10,7 @@ use crate::format::{AhrBlockHeader, REC_AGENT_EVENT, RecHeader, Record};
 use byteorder::{ByteOrder, LittleEndian};
 // use byteorder::{LittleEndian, ReadBytesExt}; // Unused
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::ahr_events::*;
@@ -381,5 +381,96 @@ mod tests {
                 (3, 8, EVENT_TAG_SESSION_INFO, session_payload_len)
             ]
         );
+    }
+}
+
+/// Where one complete block of an AHR stream lies, and what it holds.
+///
+/// Every block of an `AHRC` stream is compressed on its own, so a reader can
+/// start at any block boundary: [`AhrReader::block_at`] finds a block from its
+/// offset, [`AhrReader::read_block_records`] decodes only that block. A
+/// consumer that follows a growing recording keeps the offset it reached and
+/// reads only what was appended since, instead of decoding the whole file
+/// again (`specs/Process-Memory-Bounds.md` PMB-AREQ1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AhrBlockSpan {
+    /// Byte offset of the block's header in the stream.
+    pub offset: u64,
+    /// Byte offset just past the block's payload, where the next block starts.
+    pub end: u64,
+    /// The records the block holds, as its header states.
+    pub record_count: u32,
+    /// The header's `uncompressed_len`: what decoding the block allocates.
+    uncompressed_len: u32,
+    /// The header's `compressed_len`.
+    compressed_len: u32,
+}
+
+impl<R: Read + Seek> AhrReader<R> {
+    /// The block whose header starts at `offset`, if the whole block lies
+    /// within the first `limit` bytes of the stream.
+    ///
+    /// `Ok(None)` means there is no complete block there yet: `offset` is at
+    /// or past `limit`, or the block's header or payload is cut short because
+    /// its writer is still appending it. A later call with a larger `limit`
+    /// finds it. Only the header is read.
+    pub fn block_at(&mut self, offset: u64, limit: u64) -> io::Result<Option<AhrBlockSpan>> {
+        if offset >= limit {
+            return Ok(None);
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        let header = match self.read_block_header() {
+            Ok(header) => header,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let end = self.file.stream_position()? + u64::from(header.compressed_len);
+        if end > limit {
+            return Ok(None);
+        }
+        Ok(Some(AhrBlockSpan {
+            offset,
+            end,
+            record_count: header.record_count,
+            uncompressed_len: header.uncompressed_len,
+            compressed_len: header.compressed_len,
+        }))
+    }
+
+    /// Decode the records of `block`, a span [`Self::block_at`] returned for
+    /// this stream. Fails when the block does not hold the number of records
+    /// its header states.
+    pub fn read_block_records(&mut self, block: &AhrBlockSpan) -> io::Result<Vec<Record>> {
+        let payload = block.end - u64::from(block.compressed_len);
+        self.file.seek(SeekFrom::Start(payload))?;
+        let mut compressed = vec![0u8; block.compressed_len as usize];
+        self.file.read_exact(&mut compressed)?;
+        let decompressed = self.decompress_block(&compressed, block.uncompressed_len as usize)?;
+        drop(compressed);
+        let mut records = Vec::with_capacity(block.record_count as usize);
+        let mut offset = 0;
+        while offset < decompressed.len() {
+            let (record, consumed) = Record::parse_from_bytes(&decompressed[offset..])?;
+            if consumed == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "record parser consumed zero bytes",
+                ));
+            }
+            offset += consumed;
+            records.push(record);
+        }
+        if records.len() != block.record_count as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the block at {} states {} records and holds {}",
+                    block.offset,
+                    block.record_count,
+                    records.len()
+                ),
+            ));
+        }
+        Ok(records)
     }
 }

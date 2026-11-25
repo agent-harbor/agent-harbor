@@ -33,7 +33,7 @@
 //! decided for. Like [`crate::launch_account`], the functions here are pure so
 //! the REST server's validation, its launcher and the tests read one rule.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -90,6 +90,116 @@ pub struct ManagerFeedLaunch {
     /// the baseline's own id. `None` keeps a launch from a host that names
     /// none as it was.
     pub fork_conversation: Option<String>,
+    /// Where and how the process runs, when the Manager was launched from the
+    /// command line (`launchConfig`): every process of one baseline carries the same
+    /// one (`specs/Manager-Agent.md` § "The seed script", "One launch
+    /// configuration"). `None` keeps a launch from a host that names none as
+    /// it was: the host's fixed directory, the server's environment.
+    pub launch_config: Option<ManagerLaunchConfig>,
+}
+
+/// The launch configuration a baseline and every fork of it share
+/// (`specs/Manager-Agent.md` § "The seed script", "One launch
+/// configuration"; `FM-AREQ4`, `FM-AREQ33`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagerLaunchConfig {
+    /// The working directory (`workdir`), absolute: the launch's own, where
+    /// Claude Code keeps the baseline's conversation. `None`: the host's.
+    pub workdir: Option<PathBuf>,
+    /// Variables the process runs with (`env`), on top of the server's agent
+    /// environment; the launcher's own variables still win.
+    pub env: BTreeMap<String, String>,
+    /// The Manager's system prompt file (`appendSystemPromptFile`),
+    /// absolute: Claude Code's `--append-system-prompt-file`.
+    pub append_system_prompt_file: Option<PathBuf>,
+    /// The executor that must run the process (`pinnedExecutor`), skipping
+    /// executor selection: a resume or fork finds the baseline's transcript
+    /// only on the host and in the directory that wrote it.
+    pub pinned_executor: Option<String>,
+}
+
+/// Whether `name` can be an environment variable's name.
+fn is_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+impl ManagerLaunchConfig {
+    fn from_value(value: &Value) -> Result<Self, ManagerFeedLaunchError> {
+        let bad = |what: &'static str| ManagerFeedLaunchError::InvalidLaunchConfig(what);
+        let object = value.as_object().ok_or(bad("must be an object"))?;
+        for key in object.keys() {
+            if !["workdir", "env", "appendSystemPromptFile", "pinnedExecutor"]
+                .contains(&key.as_str())
+            {
+                return Err(bad("has an unknown key"));
+            }
+        }
+        let path = |key: &str, what: &'static str| -> Result<Option<PathBuf>, _> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_str()
+                    .map(PathBuf::from)
+                    .filter(|path| crate::manager_feed::is_normal_state_dir(path))
+                    .map(Some)
+                    .ok_or(bad(what)),
+            }
+        };
+        let workdir = path("workdir", "workdir must be an absolute path")?;
+        let append_system_prompt_file = path(
+            "appendSystemPromptFile",
+            "appendSystemPromptFile must be an absolute path",
+        )?;
+        let mut env = BTreeMap::new();
+        match object.get("env") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(vars)) => {
+                for (name, value) in vars {
+                    let value = value.as_str().ok_or(bad("env values must be strings"))?;
+                    if !is_env_name(name) || value.contains('\0') {
+                        return Err(bad("env holds an invalid variable"));
+                    }
+                    env.insert(name.clone(), value.to_string());
+                }
+            }
+            Some(_) => return Err(bad("env must be an object")),
+        }
+        let pinned_executor = match object.get("pinnedExecutor") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or(bad("pinnedExecutor must be a non-empty string"))?
+                    .to_string(),
+            ),
+        };
+        Ok(Self {
+            workdir,
+            env,
+            append_system_prompt_file,
+            pinned_executor,
+        })
+    }
+
+    fn to_value(&self) -> Value {
+        let mut value = serde_json::json!({});
+        if let Some(workdir) = &self.workdir {
+            value["workdir"] = Value::String(workdir.to_string_lossy().into_owned());
+        }
+        if !self.env.is_empty() {
+            value["env"] = serde_json::to_value(&self.env).unwrap_or(Value::Null);
+        }
+        if let Some(file) = &self.append_system_prompt_file {
+            value["appendSystemPromptFile"] = Value::String(file.to_string_lossy().into_owned());
+        }
+        if let Some(executor) = &self.pinned_executor {
+            value["pinnedExecutor"] = Value::String(executor.clone());
+        }
+        value
+    }
 }
 
 /// Why a `managerFeed` setting cannot be used.
@@ -106,11 +216,16 @@ pub enum ManagerFeedLaunchError {
     /// `forkConversation` is not a UUID, is the baseline's own id, or is on a
     /// launch that is not a fork.
     InvalidForkConversation,
+    /// `launchConfig` is not a usable launch configuration; says which part.
+    InvalidLaunchConfig(&'static str),
 }
 
 impl fmt::Display for ManagerFeedLaunchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let what = match self {
+            Self::InvalidLaunchConfig(what) => {
+                return write!(f, "settings.{SETTING_MANAGER_FEED}: launchConfig: {what}");
+            }
             Self::NotAnObject => "must be an object",
             Self::InvalidConversation => "conversation must be a UUID",
             Self::InvalidLaunch => "launch must be one of start, resume, fork",
@@ -170,11 +285,16 @@ impl ManagerFeedLaunch {
                     .ok_or(ManagerFeedLaunchError::InvalidForkConversation)?,
             ),
         };
+        let launch_config = match object.get("launchConfig") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(ManagerLaunchConfig::from_value(value)?),
+        };
         Ok(Some(Self {
             conversation,
             launch,
             state_dir,
             fork_conversation,
+            launch_config,
         }))
     }
 
@@ -189,6 +309,9 @@ impl ManagerFeedLaunch {
         // one reads exactly as it did before forks named their own.
         if let Some(fork) = &self.fork_conversation {
             setting["forkConversation"] = Value::String(fork.clone());
+        }
+        if let Some(launch) = &self.launch_config {
+            setting["launchConfig"] = launch.to_value();
         }
         setting
     }
@@ -264,7 +387,37 @@ impl ManagerFeedLaunch {
                 }
             }
         }
+        if let Some(file) = self
+            .launch_config
+            .as_ref()
+            .and_then(|launch| launch.append_system_prompt_file.as_ref())
+        {
+            args.extend([
+                "--append-system-prompt-file".to_string(),
+                file.to_string_lossy().into_owned(),
+            ]);
+        }
         Ok(args)
+    }
+
+    /// The executor every process of this baseline must run on, when its
+    /// launch configuration pins one: placement uses it verbatim and skips
+    /// executor selection.
+    pub fn pinned_executor(&self) -> Option<&str> {
+        self.launch_config.as_ref()?.pinned_executor.as_deref()
+    }
+
+    /// The working directory its launch configuration names, if any.
+    pub fn workdir(&self) -> Option<&std::path::Path> {
+        self.launch_config.as_ref()?.workdir.as_deref()
+    }
+
+    /// The variables its launch configuration adds to the process's
+    /// environment, in name order.
+    pub fn launch_env(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.launch_config
+            .iter()
+            .flat_map(|launch| launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
     }
 }
 
@@ -575,6 +728,91 @@ mod tests {
                 "{setting:?}"
             );
             assert!(error.to_string().starts_with("settings.managerFeed: "));
+        }
+    }
+
+    /// A launch configuration survives the setting's round trip, adds its
+    /// system prompt file after the agent's own arguments, and names its
+    /// directory, variables and pinned executor.
+    #[test]
+    fn a_launch_configuration_round_trips_and_renders() {
+        let setting = settings(serde_json::json!({
+            "conversation": ID, "launch": "fork", "stateDir": "/state",
+            "forkConversation": FORK,
+            "launchConfig": {
+                "workdir": "/home/op/dotfiles",
+                "env": { "PATH": "/tools/bin:/usr/bin", "SSH_AUTH_SOCK": "/run/a.sock" },
+                "appendSystemPromptFile": "/state/system-prompt.md",
+                "pinnedExecutor": "exec-1",
+            },
+        }));
+        let launch = ManagerFeedLaunch::from_settings(&setting).unwrap().unwrap();
+        assert_eq!(
+            launch.workdir(),
+            Some(std::path::Path::new("/home/op/dotfiles"))
+        );
+        assert_eq!(launch.pinned_executor(), Some("exec-1"));
+        assert_eq!(
+            launch.launch_env().collect::<Vec<_>>(),
+            vec![
+                ("PATH", "/tools/bin:/usr/bin"),
+                ("SSH_AUTH_SOCK", "/run/a.sock")
+            ]
+        );
+        assert_eq!(
+            launch.cli_args(claude_resume),
+            Ok(expected_args(&[
+                "--",
+                "--resume",
+                ID,
+                "--fork-session",
+                "--session-id",
+                FORK,
+                "--append-system-prompt-file",
+                "/state/system-prompt.md",
+            ]))
+        );
+        assert_eq!(
+            ManagerFeedLaunch::from_settings(&settings(launch.to_setting())),
+            Ok(Some(launch.clone()))
+        );
+        let none = ManagerFeedLaunch::from_settings(&settings(serde_json::json!({
+            "conversation": ID, "launch": "start", "stateDir": "/state",
+        })))
+        .unwrap()
+        .unwrap();
+        assert_eq!(none.launch_config, None);
+        assert!(none.to_setting().get("launchConfig").is_none());
+        assert_eq!(none.pinned_executor(), None);
+        assert_eq!(none.launch_env().count(), 0);
+    }
+
+    /// A launch configuration that is not usable is refused, saying which
+    /// part, so no Manager process starts somewhere other than named.
+    #[test]
+    fn an_unusable_launch_configuration_is_refused() {
+        for config in [
+            serde_json::json!("dotfiles"),
+            serde_json::json!({ "workdir": "relative" }),
+            serde_json::json!({ "workdir": "/a/../b" }),
+            serde_json::json!({ "appendSystemPromptFile": "prompt.md" }),
+            serde_json::json!({ "env": { "1BAD": "x" } }),
+            serde_json::json!({ "env": { "A=B": "x" } }),
+            serde_json::json!({ "env": { "PATH": 7 } }),
+            serde_json::json!({ "env": ["PATH"] }),
+            serde_json::json!({ "pinnedExecutor": "" }),
+            serde_json::json!({ "cwd": "/x" }),
+        ] {
+            let setting = settings(serde_json::json!({
+                "conversation": ID, "launch": "start", "stateDir": "/state",
+                "launchConfig": config,
+            }));
+            let error = ManagerFeedLaunch::from_settings(&setting).unwrap_err();
+            assert!(
+                matches!(error, ManagerFeedLaunchError::InvalidLaunchConfig(_)),
+                "{config}: {error:?}"
+            );
+            assert!(error.to_string().starts_with("settings.managerFeed: launchConfig: "));
         }
     }
 }

@@ -269,6 +269,42 @@ struct AhrBlockHeader {
 
 Immediately after the header, `compressed_len` bytes of Brotli payload follow.
 
+#### 5.1.3 Tail hint (`<recording>.tail`)
+
+<!-- cspell:words AHRTAIL -->
+
+A writer that appends to an existing recording must know where its complete
+blocks end and the PTY byte offset after them. Without help that means decoding
+every block, which is seconds for a recording of hundreds of MB and is paid on
+every reopen. A writer configured with `WriterConfig::with_tail_hint(true)` (the
+hub's event writers) keeps a **tail hint** next to the recording, in a file named
+after it with `.tail` appended (`events.ahr.tail`):
+
+```
+struct AhrTailHint {      // 56 bytes, little-endian
+  u8  magic[8];           // "AHRTAIL1"
+  u64 device, inode;      // the recording's identity; 0, 0 where there is none
+  u64 verified_len;       // the prefix made only of complete, valid blocks
+  u64 last_block_offset;  // where the prefix's last block starts
+  u64 byte_off;           // the PTY byte offset after the prefix
+  u64 checksum;           // 64-bit FNV-1a of the 48 bytes before it
+}
+```
+
+- **A hint, not an authority.** A reopen uses the hint only when it decodes, names
+  the same file, the file is at least `verified_len` long, and the block at
+  `last_block_offset` is complete and ends exactly at `verified_len`. It then
+  validates the blocks after `verified_len` as a full scan would, torn-tail
+  handling included. Otherwise it scans the whole file. A missing, torn, stale or
+  copied hint costs a full scan, never a wrong append position.
+- **When it is written.** After a flush, at most once per MiB appended; on close
+  and on finalize after the recording is synced; and on open after a scan that
+  went past the old hint. It is never synced and never creates a directory. A
+  writer whose file grew behind its back (another writer appended) stops writing
+  hints, because it no longer knows the file's PTY byte offset. The last hint
+  stays a valid checkpoint.
+- **Removal.** Creating (truncating) a recording removes its hint.
+
 #### 5.1.2 Records Segment (uncompressed, then Brotli-compressed)
 
 Each segment is a concatenation of simple fixed/length-prefixed records. **Absolute timestamps** are used for simplicity; deltas may be added later.

@@ -31,7 +31,7 @@ use axum::{
 };
 
 use crate::error::{ServerError, ServerResult};
-use crate::handlers::sessions::require_tenant_session;
+use crate::handlers::sessions::require_tenant_session_row;
 use crate::state::AppState;
 
 /// `GET /api/v1/sessions/{id}/sudo-approvals`
@@ -46,7 +46,7 @@ pub async fn list_sudo_approvals(
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SudoApprovalListResponse>> {
     // Enforce tenant ownership of the session (404 on cross-tenant / unknown).
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
 
     let items = state.sudo_approvals.list_pending(&session_id).unwrap_or_default();
     Ok(Json(SudoApprovalListResponse { items }))
@@ -67,7 +67,7 @@ pub async fn resolve_sudo_approval(
     Path((session_id, request_id)): Path<(String, u64)>,
     Json(body): Json<ResolveSudoApprovalRequest>,
 ) -> ServerResult<Json<ResolveSudoApprovalResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
 
     match state.sudo_approvals.resolve(&session_id, request_id, &body) {
         Ok(true) => Ok(Json(ResolveSudoApprovalResponse {

@@ -1,0 +1,41 @@
+#+TITLE: Two displacement tests of daemon_live_upgrade_m2 fail on macOS at origin/agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-18
+  :observed_in: an Apple Silicon macOS host, origin/agents 47e81b908b, clean worktree, `just test-rust-package-focused ah-cli --test daemon_live_upgrade_m2`
+  :area: crates/ah-cli/tests/daemon_live_upgrade_m2.rs, crates/ah-cli/src/daemon/displacement.rs
+  :related: [[file:2026-11-04-replaced-primary-daemons-keep-running-for-hours.org][2026-11-04-replaced-primary-daemons-keep-running-for-hours]]
+  :END:
+
+* Observed
+
+  Found while running the daemon tests for AQ7 (Agent-Driven Acquisition
+  Gaps). Both fail the same way with and without the AQ7 change, on a clean
+  worktree of =origin/agents= 47e81b908b:
+
+  - =a_daemon_whose_pid_file_names_another_live_process_leaves= panics at
+    =daemon_live_upgrade_m2.rs:982=: "the daemon kept running while its PID
+    file named another process" (after about 34 to 52 s).
+  - =a_displaced_daemon_without_children_exits= fails with "the second
+    daemon did not publish the PID file" (after about 64 s).
+
+  The other seven tests of the file pass on the same host. Every test that
+  uses the displacement rule of the related issue is affected, so the rule
+  (or its test fixture) does not hold on macOS.
+
+* Next step
+
+  Run one of the two with its evidence directory kept and read the daemon
+  logs there: whether the displaced daemon never notices the PID file change
+  on macOS, or the second daemon never starts because of the fixture.
+
+* Observed again (2026-11-25)
+
+  Same host, the AQ7 review tree (=aq7-wt= merged with =origin/agents=
+  fc9a98c407), =just test-rust-package ah-cli -E 'binary(daemon_live_upgrade_m2) | …'=:
+  the same two fail the same way
+  (=a_daemon_whose_pid_file_names_another_live_process_leaves= after 37.5 s,
+  =a_displaced_daemon_without_children_exits= after 39.3 s); the other
+  tests of the file pass.
