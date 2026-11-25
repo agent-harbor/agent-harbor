@@ -1928,10 +1928,18 @@ function ExecutiveSummary(props: {
   /** The turn's events unfold BELOW the expand row (the summary is read first and never moves). */
   const entries = (
     <div class="af-exec-entries" aria-label={`This turn's ${events()}`}>
-      {/* The summary carries the turn's mark; its entries do not repeat it. */}
+      {/* The summary carries the turn's mark; its entries do not repeat it.
+          The entries are inside one conversation event (the turn), so no fork
+          point stands between them (TDP-AREQ7): fork points are only between
+          top-level rows. */}
       <RowList
         items={props.turn.entries}
-        ctx={Object.create(props.ctx, { marked: { value: () => false } }) as Ctx}
+        ctx={
+          Object.create(props.ctx, {
+            marked: { value: () => false },
+            beforeRow: { value: undefined },
+          }) as Ctx
+        }
       />
     </div>
   );

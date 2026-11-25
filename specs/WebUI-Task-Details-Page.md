@@ -530,7 +530,8 @@ height and the hit area below are kept.
     never inside a row, and never inside a question. A question (its prompt,
     its choices or field, the agent's custom form and the Send) is one row
     in the feed and one row in the question strip, with no fork point in
-    it. The feed is its own stacking context (`isolate` on
+    it. In the Executive style, a finished turn unfolded shows its events
+    inside the turn's row, with no fork point between them. The feed is its own stacking context (`isolate` on
     `activity-timeline`), so its fork points never come up through what the
     page lays over the feed, such as an open question growing over it
     ([feedback.md](Design-System/WebUI/feedback.md) FB-27). The operator,

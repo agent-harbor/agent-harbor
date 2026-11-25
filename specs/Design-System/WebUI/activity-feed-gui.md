@@ -1029,15 +1029,18 @@ make it pretty".
   is dimmed.
   **Placement.** Fork points (and so the marker) stand only between
   top-level rows (`beforeRow`), never inside one: an agent question's card
-  (prompt, choices, answer field, Send) is one row. The feed's root is its
-  own stacking context (`isolate`), so a point (z-20) never paints or takes
+  (prompt, choices, answer field, Send) is one row. In Executive, a finished turn's
+  unfolded entries (FST-B-19) are inside that turn's row: their list has
+  no `beforeRow`, so no fork point stands between them. The feed's root is
+  its own stacking context (`isolate`), so a point (z-20) never paints or takes
   the pointer over the question strip growing over the feed. The operator,
   2026-11-25: "There is an issue within the dialogs. The "fork here" UI
   appears when the mouse is on the line that separates the content/choices
   from the submit button": a feed point under the open question had won the
   strip's z-20 by document order.
   _Check:_ `ActivityFeed.test.tsx` (marker, move, dismiss; the question is
-  one row, the feed isolated), `task-details-questions.test.tsx` (no fork
+  one row, the feed isolated), `activity-feed.test.tsx` (an expanded
+  Executive turn has no fork point between its entries), `task-details-questions.test.tsx` (no fork
   point in an open question, the custom form included),
   `BranchInsertionPoint.test.tsx`, `task-details-fork.test.tsx`; stories
   `pages-taskdetails--card-fork-mode` (pending) and
