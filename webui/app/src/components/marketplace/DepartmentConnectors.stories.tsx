@@ -10,55 +10,23 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import type { ConnectorProposalListResponse } from '@agent-harbor/rest-client';
-import { DepartmentConnectors, type DepartmentConnectorsTabServices } from './DepartmentConnectors';
+import { createStandInDepartmentConnectorsServices } from '../../stand-ins/marketplace';
+import { DepartmentConnectors } from './DepartmentConnectors';
 import {
-  APPROVED_BY_WEBUI,
   CONNECTORS,
-  CREDENTIAL_STATUSES,
-  EXECUTED_REFUND,
-  PENDING_REFUND,
-  PRESETS,
   REJECTED_BY_WEBUI,
+  STRIPE_WRITE_KEY_MISSING,
 } from '~/test/fixtures/department-connectors';
 
-/** The fixture status of `name`, or the 404 of a connector with none. */
-async function credentialStatus(name: string) {
-  const status = CREDENTIAL_STATUSES[name];
-  if (!status) throw Object.assign(new Error('Not Found'), { status: 404 });
-  return status;
-}
-
-function services(
-  overrides: Partial<DepartmentConnectorsTabServices> = {},
-): DepartmentConnectorsTabServices {
-  return {
-    listSaasConnectors: async () => CONNECTORS,
-    listDepartmentPresets: async () => PRESETS,
-    getExtensionCredentialStatus: credentialStatus,
-    listConnectorProposals: async query => ({
-      proposals: [PENDING_REFUND, EXECUTED_REFUND].filter(
-        p => query.status === undefined || p.status === query.status,
-      ),
-    }),
-    // Decisions answer as the server would for the fixture refund.
-    decideConnectorProposals: {
-      approve: async () => APPROVED_BY_WEBUI,
-      reject: async () => REJECTED_BY_WEBUI,
-    },
-    ...overrides,
-  };
-}
+/** The stand-in services, with a story's overrides. */
+const services = createStandInDepartmentConnectorsServices;
 
 const never = <T,>() => new Promise<T>(() => {});
 
 export default {
   title: 'Components/Marketplace/DepartmentConnectors',
   component: DepartmentConnectors,
-  parameters: {
-    backgrounds: {
-      options: { dark: { name: 'dark', value: '#030712' } },
-    },
-  },
+  parameters: {},
   globals: { backgrounds: { value: 'dark' } },
 } satisfies Meta<typeof DepartmentConnectors>;
 
@@ -66,9 +34,10 @@ type Story = StoryObj<typeof DepartmentConnectors>;
 
 /**
  * The built-in-like catalog with a pending refund in the queue, and each
- * credential health state: Connected (Stripe), Token Expired (HubSpot), Needs
- * Setup (DocuSign & PandaDoc), no credentials (Mercury), a locked vault
- * (Notion) and no status (the installed HR connector).
+ * credential health state: Connected (Stripe, both roles sealed), Token
+ * Expired (HubSpot), Needs Setup (DocuSign & PandaDoc, and QuickBooks, whose
+ * only credential is the executor's), no credentials (Mercury), a locked
+ * vault (Notion) and no status (the installed HR connector).
  */
 export const Loaded: Story = { args: { services: services() } };
 
@@ -93,6 +62,18 @@ export const WithProblems: Story = {
         ...CONNECTORS,
         problems: ['Extension acme-broken: extension.toml: missing field `version`'],
       }),
+    }),
+  },
+};
+
+/** Stripe's session key sealed and its executor write key not: Needs Setup. */
+export const ExecutorCredentialMissing: Story = {
+  args: {
+    services: services({
+      getExtensionCredentialStatus: async name =>
+        name === 'stripe-finance'
+          ? STRIPE_WRITE_KEY_MISSING
+          : services().getExtensionCredentialStatus(name),
     }),
   },
 };

@@ -946,12 +946,15 @@ mod live {
         );
         assert_eq!(
             outcome.call.code,
-            Some(130),
+            Some(119),
             "the tool call reports the synthetic exit code: {}",
             outcome.diagnostics()
         );
         assert!(
-            outcome.call.text.contains("[AH-ANTI-HALT] Process moved to background")
+            outcome
+                .call
+                .text
+                .contains("[AH-ANTI-HALT] Command detached - still running, not a failure")
                 && outcome.call.text.contains("CLASSIFICATION: ")
                 && outcome.call.text.contains("ah agent pty-snapshot "),
             "the model is shown the block and what it may now do: {}",

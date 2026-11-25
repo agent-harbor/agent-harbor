@@ -126,7 +126,7 @@ describe('Fleet-Connect M12 — read-only terminal', () => {
     await waitFor(() => expect(xtermState.onDataRegistered).toBe(true));
   });
 
-  it('shows no banner when read-only but the caller gave no reason', async () => {
+  it('says it is watching only when read-only and the caller gave no reason', async () => {
     render(() => (
       <TerminalPanel
         sessionId="s-3"
@@ -137,9 +137,10 @@ describe('Fleet-Connect M12 — read-only terminal', () => {
     ));
 
     await screen.findByTestId('terminal-panel');
-    // Better an unadorned read-only terminal than an invented explanation:
-    // the panel does not know why, and guessing would mislead.
-    expect(screen.queryByTestId('terminal-readonly-reason')).toBeNull();
+    // The state in words (VIEW-8), without inventing why: the panel does not
+    // know the reason, only that nothing typed is sent.
+    const banner = await screen.findByTestId('terminal-readonly-reason');
+    expect(banner.textContent).toBe('Watching only: what you type is not sent.');
     await waitFor(() => expect(xtermState.disableStdin).toBe(true));
   });
 });

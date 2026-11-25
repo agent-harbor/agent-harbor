@@ -298,7 +298,7 @@ impl Interceptor {
             );
         }
         match decision {
-            ConnectorToolDecision::ReadOnly => LineAction::Forward(message.to_string()),
+            ConnectorToolDecision::ReadOnly(_) => LineAction::Forward(message.to_string()),
             ConnectorToolDecision::Forbidden(reason) => tool_error(
                 id,
                 format!("{} The tool was not executed.", reason.describe(tool)),
@@ -525,7 +525,7 @@ impl ToolsListFilter {
     pub fn advertises(&self, tool: &str) -> bool {
         matches!(
             evaluate_connector_tool(&self.policy, tool),
-            ConnectorToolDecision::ReadOnly | ConnectorToolDecision::WriteGated(_)
+            ConnectorToolDecision::ReadOnly(_) | ConnectorToolDecision::WriteGated(_)
         )
     }
 
@@ -1115,6 +1115,7 @@ mod tests {
                         "status": "pending", "execution": { "state": "not_started" }
                     }))
                     .unwrap(),
+                    policy_revision: Some(1),
                 })
         }
     }

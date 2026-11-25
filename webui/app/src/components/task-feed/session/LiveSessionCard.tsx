@@ -12,15 +12,16 @@
  * renders it as its session cards when it is widened (WHOME-AREQ3).
  */
 
-import { Show, createMemo, createResource, createSignal } from 'solid-js';
+import { Show, createMemo, createResource, createSignal, type JSX } from 'solid-js';
+import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
 
 import { type Session } from '../../../lib/api.js';
 import { useSessionCardServices } from '../../../contexts/SessionCardServicesContext';
 import { useSessionLiveActivity } from './useSessionLiveActivity';
 import { useSessionCardWatch } from './useSessionCardWatch';
-import { SessionCardView } from './SessionCardView';
-import { SessionCardVM } from '../../../viewmodel/session-card-vm';
-import { formatDiffSummary } from '../../../viewmodel/task-diff-summary-vm';
+import { SessionCardView } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { SessionCardVM } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
+import { formatDiffSummary } from '@agent-harbor/webui-shared/viewmodel/task-diff-summary-vm';
 
 export interface LiveSessionCardProps {
   session: Session;
@@ -30,6 +31,8 @@ export interface LiveSessionCardProps {
   onCancel: () => void;
   /** A notice for the person (the dashboard's toasts); absent: none. */
   notify?: (kind: 'success' | 'error', message: string) => void;
+  /** Rows shown inside the card, under its actions (the left sidebar's sub-sessions). */
+  footer?: JSX.Element;
 }
 
 type ShareScope = 'branch' | 'snapshot';
@@ -252,148 +255,124 @@ export const LiveSessionCard = (props: LiveSessionCardProps) => {
         {...viewProps()}
         costChip={cardWatch.costChip()}
         rootRef={cardWatch.rootRef}
+        footer={props.footer}
       />
       <Show when={shareDialog()}>
         {dialog => (
-          <div
-            class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 px-4"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby={`share-task-title-${session().id}`}
-            data-testid="share-task-dialog"
-            onClick={event => {
-              if (event.currentTarget === event.target) {
-                setShareDialog(null);
-              }
-            }}
-          >
-            <div class="popup-surface w-full max-w-md p-4">
-              <div class="mb-4 flex items-start justify-between gap-3">
-                <div>
-                  <h2
-                    id={`share-task-title-${session().id}`}
-                    class="text-sm font-semibold text-primary"
-                  >
-                    Share task
-                  </h2>
-                  <p class="mt-1 text-xs text-muted">{session().prompt}</p>
-                </div>
+          <Modal
+            title="Share task"
+            subtitle={session().prompt}
+            onClose={() => setShareDialog(null)}
+            size="sm"
+            testId="share-task-dialog"
+            closeLabel="Close share dialog"
+            footer={
+              <>
                 <button
                   type="button"
-                  class="rounded border border-bdr px-2 py-1 text-xs text-secondary hover:bg-surface-hover"
-                  aria-label="Close share dialog"
-                  onClick={() => setShareDialog(null)}
+                  class="btn btn-secondary"
+                  disabled={dialog().isCreating}
+                  onClick={() => void createShareUrl()}
+                  data-testid="share-create-button"
                 >
-                  Close
+                  {dialog().isCreating ? 'Creating...' : 'Create URL'}
                 </button>
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  disabled={!dialog().url}
+                  onClick={() => void copyShareUrl()}
+                  data-testid="share-copy-button"
+                >
+                  {dialog().copied ? 'Copied' : 'Copy'}
+                </button>
+              </>
+            }
+          >
+            <div class="space-y-4">
+              <div>
+                <label class="mb-1 block text-xs font-medium text-secondary" for="share-scope">
+                  Scope
+                </label>
+                <select
+                  id="share-scope"
+                  data-testid="share-scope-picker"
+                  class="w-full"
+                  value={dialog().scope}
+                  onChange={event =>
+                    setShareDialog({
+                      ...dialog(),
+                      scope: event.currentTarget.value as ShareScope,
+                      url: undefined,
+                      copied: false,
+                      error: undefined,
+                    })
+                  }
+                >
+                  <option value="branch" disabled={!shareableScopes().branch}>
+                    Branch
+                  </option>
+                  <option value="snapshot" disabled={!shareableScopes().snapshot}>
+                    Snapshot
+                  </option>
+                </select>
               </div>
 
-              <div class="space-y-4">
-                <div>
-                  <label class="mb-1 block text-xs font-medium text-secondary" for="share-scope">
-                    Scope
+              <div>
+                <div class="mb-1 flex items-center justify-between gap-3">
+                  <label class="text-xs font-medium text-secondary" for="share-ttl">
+                    TTL
                   </label>
-                  <select
-                    id="share-scope"
-                    data-testid="share-scope-picker"
-                    class="w-full rounded border border-bdr bg-surface-page px-2 py-1.5 text-sm text-primary"
-                    value={dialog().scope}
-                    onChange={event =>
-                      setShareDialog({
-                        ...dialog(),
-                        scope: event.currentTarget.value as ShareScope,
-                        url: undefined,
-                        copied: false,
-                        error: undefined,
-                      })
-                    }
-                  >
-                    <option value="branch" disabled={!shareableScopes().branch}>
-                      Branch
-                    </option>
-                    <option value="snapshot" disabled={!shareableScopes().snapshot}>
-                      Snapshot
-                    </option>
-                  </select>
+                  <span class="text-xs text-muted" data-testid="share-ttl-value">
+                    {dialog().ttlHours}h
+                  </span>
                 </div>
-
-                <div>
-                  <div class="mb-1 flex items-center justify-between gap-3">
-                    <label class="text-xs font-medium text-secondary" for="share-ttl">
-                      TTL
-                    </label>
-                    <span class="text-xs text-muted" data-testid="share-ttl-value">
-                      {dialog().ttlHours}h
-                    </span>
-                  </div>
-                  <input
-                    id="share-ttl"
-                    data-testid="share-ttl-slider"
-                    type="range"
-                    min="0"
-                    max={TTL_OPTIONS_HOURS.length - 1}
-                    step="1"
-                    value={TTL_OPTIONS_HOURS.indexOf(
-                      dialog().ttlHours as (typeof TTL_OPTIONS_HOURS)[number],
-                    )}
-                    class="w-full"
-                    onInput={event =>
-                      setShareDialog({
-                        ...dialog(),
-                        ttlHours:
-                          TTL_OPTIONS_HOURS[Number.parseInt(event.currentTarget.value, 10)] ?? 24,
-                        url: undefined,
-                        copied: false,
-                        error: undefined,
-                      })
-                    }
-                  />
-                </div>
-
-                <Show when={dialog().url}>
-                  {url => (
-                    <textarea
-                      data-testid="share-url-output"
-                      readOnly
-                      rows="3"
-                      class="w-full resize-none rounded border border-bdr bg-surface-page p-2 font-mono text-xs text-primary"
-                    >
-                      {url()}
-                    </textarea>
+                <input
+                  id="share-ttl"
+                  data-testid="share-ttl-slider"
+                  type="range"
+                  min="0"
+                  max={TTL_OPTIONS_HOURS.length - 1}
+                  step="1"
+                  value={TTL_OPTIONS_HOURS.indexOf(
+                    dialog().ttlHours as (typeof TTL_OPTIONS_HOURS)[number],
                   )}
-                </Show>
-
-                <Show when={dialog().error}>
-                  {message => (
-                    <p class="rounded border border-red-500/30 bg-red-500/10 px-2 py-1.5 text-xs text-red-300">
-                      {message()}
-                    </p>
-                  )}
-                </Show>
-
-                <div class="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    class="rounded border border-bdr px-3 py-1.5 text-sm text-secondary hover:bg-surface-hover"
-                    disabled={dialog().isCreating}
-                    onClick={() => void createShareUrl()}
-                    data-testid="share-create-button"
-                  >
-                    {dialog().isCreating ? 'Creating...' : 'Create URL'}
-                  </button>
-                  <button
-                    type="button"
-                    class="rounded border border-brand/40 bg-brand/15 px-3 py-1.5 text-sm text-primary hover:bg-brand/25 disabled:cursor-not-allowed disabled:opacity-60"
-                    disabled={!dialog().url}
-                    onClick={() => void copyShareUrl()}
-                    data-testid="share-copy-button"
-                  >
-                    {dialog().copied ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
+                  class="w-full"
+                  onInput={event =>
+                    setShareDialog({
+                      ...dialog(),
+                      ttlHours:
+                        TTL_OPTIONS_HOURS[Number.parseInt(event.currentTarget.value, 10)] ?? 24,
+                      url: undefined,
+                      copied: false,
+                      error: undefined,
+                    })
+                  }
+                />
               </div>
+
+              <Show when={dialog().url}>
+                {url => (
+                  <textarea
+                    data-testid="share-url-output"
+                    readOnly
+                    rows="3"
+                    class="w-full resize-none rounded-md border border-bdr-interactive bg-surface-input p-2 font-mono text-xs text-primary"
+                  >
+                    {url()}
+                  </textarea>
+                )}
+              </Show>
+
+              <Show when={dialog().error}>
+                {message => (
+                  <p class="rounded-md border border-status-error/40 bg-status-error-bg px-2 py-1.5 text-xs text-status-error-text">
+                    {message()}
+                  </p>
+                )}
+              </Show>
             </div>
-          </div>
+          </Modal>
         )}
       </Show>
     </>

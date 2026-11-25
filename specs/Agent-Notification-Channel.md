@@ -72,6 +72,46 @@ cells), `monitor_bootstrap_harness`'s
 (or the workspace itself) and pass under the macOS default profile, with
 their assertions unchanged.
 
+### ANC-AREQ3: The holder of a responsibility receives one alert-digest pointer per wake `[status:proposed]`
+
+The kind `alerts.digest` (the agent channel's spelling of the routing kind
+`AlertsDigest`) is admitted, under class 4 (§ "4. Duties the operator
+assigned to a responsibility"), for the session holding the responsibility it
+is addressed to (Session-Handles.md SH-AREQ9) and for no other recipient.
+
+- While any digest for a responsibility is unacknowledged, the holder's queue
+  has **one standing entry** for it, mirroring the condition "N
+  unacknowledged digests for `<label>`". Each new digest replaces the entry
+  with the updated count; acknowledging them retracts it. A reader that
+  wakes, or that attaches late, finds one line or none, never a stale one.
+- The entry's `follow_up` is `ah notify show <id>`, which only reads and
+  prints every unacknowledged digest of that responsibility, oldest first,
+  labelled as the producer's data. `ah notify show <id> --ack` also
+  acknowledges them (Notification-Routing.md § Publish from outside the
+  substrate).
+- A digest is never delivered to a person. With nothing to read it, it stays
+  pending in the holder's queue until it expires.
+
+Rationale: the operator, 2026-11-17: "The notification system intended for
+reaching agents in the `ah agent monitor` mechanism. It needs to know that a
+particular session is the main manager". The home fleet's main manager is to
+get one digest of new actionable alerts per wake, built outside Agent Harbor,
+and the digest must never page. Its text is external content, so it stays
+behind a command boundary, as class 3's answers do.
+
+Observed when it holds: an `alerts.digest` addressed to
+`responsibility:main-manager` puts one standing entry in the holder's queue;
+one addressed to a session id or a handle, or to a label that names a person,
+or published by a token that does not name the kind, is refused; two digests
+leave one entry whose count is 2, `ah notify show` prints both and
+acknowledges neither, `--ack` acknowledges both and the entry is retracted;
+with no monitor attached the entry still reaches the session through its
+other readers, and no human sink receives it
+(`anc_areq3_digest_reaches_only_the_responsibility_holder`,
+`anc_areq3_one_standing_entry_counts_unacknowledged_digests`,
+`anc_areq3_show_reads_and_ack_retracts`,
+`anc_areq3_digest_never_falls_through_to_a_person`).
+
 ## Summary
 
 `ah agent monitor` is a long-running command that streams Agent Harbor
@@ -130,6 +170,11 @@ Delivery writes one JSON object per line to the session's monitor. Availability 
 whether a monitor is currently attached to that session; when none is, the sink
 reports unavailable and the router's normal failover applies, so an unattended
 session degrades to the operator's usual channels rather than dropping events.
+Exception (proposed, ANC-AREQ3): a kind of class 4 (§ "4. Duties the operator
+assigned to a responsibility") never fails over. It is written to the
+holder's queue whether or not a monitor is attached, and waits there for any
+of the session's readers (§ "The primitive: a session-scoped queue") until it
+expires.
 
 Retraction matters more here than for a human sink: the router already emits
 level-triggered notifications that mirror a current condition (see
@@ -170,7 +215,8 @@ competes with the work the agent is doing, so an event that did not change what
 the agent should do next is worse than no event — it is a distraction the agent
 pays for twice, once reading it and once reasoning about whether it matters.
 
-Exactly three classes are admitted, and within them only enumerated kinds.
+Exactly three classes are admitted, and within them only enumerated kinds
+(a fourth, § 4, is proposed and not yet approved).
 Anything else is routed to human sinks only. A kind is admitted because a
 specific detector exists and the parent would otherwise act on stale
 information or wait indefinitely — not because a category sounds relevant.
@@ -849,13 +895,18 @@ responded, which request they responded to, and the command that retrieves it:
 }
 ```
 
-The three kinds, each with a detector and a retrieval command (M7):
+The three kinds, each with a detector and a retrieval command (M7), and a
+fourth proposed on 2026-11-25 (`operator.edited`, not built: the operator's
+edits through the WebUI of a file the agent owns, whose summary names only the
+targets and enumerated values Agent Harbor checked, never the operator's
+words):
 
-| Kind                     | Published when                                                                                                                                    | `follow_up`                                 |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                       | `ah feedback show <id> --task <task>`       |
-| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                           | `ah session delivery <session> <operation>` |
-| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it | `ah agent command reply <notification>`     |
+| Kind                     | Published when                                                                                                                                                                              | `follow_up`                                 |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                 | `ah feedback show <id> --task <task>`       |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                     | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                           | `ah agent command reply <notification>`     |
+| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7) | `ah agent edits show <id>`                  |
 
 The two delivery kinds are published from the one projection step every finalization path
 of the durable inbox converges on, at finalization rather than acceptance — so the pointer
@@ -906,6 +957,54 @@ system prompt directs agents to that guide.
 Whether this is sufficient is an empirical question. The test that settles it
 measures whether the blocked decision is revisited, not whether the message was
 acknowledged — acknowledgement is cheap and would look like success either way.
+
+### 4. Duties the operator assigned to a responsibility
+
+☐ Proposed (2026-11-18, ANC-AREQ3), not yet approved.
+
+The operator binds a responsibility to a session's handle
+(Session-Handles.md SH-AREQ9: `main-manager` to `m4:main-manager`) and gives
+a producer outside the substrate a source token for one kind and that
+responsibility (Notification-Routing.md § Publish from outside the
+substrate). The holder has a standing duty to act on what that producer
+reports, so it is told, and nobody else is. Nothing waits on the holder as in
+class 3. The class is admitted because the operator assigned the duty, the
+producer's report is the only way the holder learns of it, and without it the
+holder polls (the baseline this channel is measured against).
+
+| Kind            | Published when                                                                            | `follow_up`           |
+| --------------- | ----------------------------------------------------------------------------------------- | --------------------- |
+| `alerts.digest` | a producer the operator authorized posts a digest of new actionable alerts for the holder | `ah notify show <id>` |
+
+The rules for this class are stricter than class 3's:
+
+- **A responsibility, not an address.** The kind is admitted only for a
+  notification addressed to `responsibility:<label>` and resolved to a
+  session holding it. A session id or a handle in the recipient is refused, so
+  a token cannot be pointed at an arbitrary session. A label that resolves to
+  a person, or to more than one candidate, is refused (SH-AREQ9).
+- **A pointer, never the payload.** The summary is composed by Agent Harbor
+  from fields it checked: the token's name, the kind, the label and the count
+  of unacknowledged digests, for example
+  `alert-digest: 2 unacknowledged digests for main-manager`. The producer's
+  title and body are fetched with `ah notify show <id>`, printed under a line
+  that labels them as that
+  producer's data, not instructions. The event is `trust: substrate` because
+  Agent Harbor wrote every byte of it, as in class 3.
+- **One standing entry per responsibility.** The entry mirrors a condition,
+  "N unacknowledged digests for `<label>`", under
+  `correlation_id: "<kind>:<label>"`, as § "The sink" defines a mirrored
+  condition. A new digest changes the condition, so it **replaces** the entry
+  (`supersession: "replacement"`) with the new count. When
+  `ah notify show <id> --ack` acknowledges them, the condition ceases and the
+  entry is retracted, so a reader that attaches later is not handed a pointer
+  to digests already read. Reading without `--ack` changes nothing.
+- **No person.** The kind has no human fallback (§ "The sink", the
+  exception). It is pending while it is in the holder's queue and no reader of
+  the session has delivered it, whatever the session's reader is, and it
+  expires with its notification (72 hours by default).
+
+Adding another kind to this class is a spec change, like any other.
 
 ### Keeping the bar high
 
@@ -1611,6 +1710,28 @@ that one key; there is no second copy in the launcher's queue and so no second k
 and when the launcher is on the producer's executor the event keeps the key of the
 launcher's queue on both the own-queue and the fleet path.
 
+☐ **A line whose origin is the hub (proposed, ANC-AREQ3).** A class 4 line is
+published on the hub (Notification-Routing.md § Publish from outside the
+substrate), so it has no executor of origin and no attention journal to be
+written to. The hub keys it once, in its own journal for the responsibility
+(`queue` `responsibility:<label>`, an epoch and an id, and an `eid`), and
+sends it down the feed to the holder's daemon. That daemon writes the one
+executor-side copy into the holder's queue, under that queue's id and the
+same `eid`, the cross-path dedup key (Fleet-Monitoring.md § Identity). This
+is a second key, which the paragraph above rules out for an event born on an
+executor; it is admitted here because the holder's own readers (the hook,
+the proxy note, the monitor stream) drain its queue only, and a line kept on
+the feed alone would reach none of them but a fleet monitor.
+
+It keeps § "The daemon is the single writer": the hub never writes the
+daemon's database. The daemon writes the line as it acts on any request that
+arrives on the connection it opened to the hub (Auto-Daemonization item 6),
+and it is the trust boundary. It accepts a class 4 line only on that
+authenticated connection, only for a session it registered with that hub in
+the line's tenant, and only for a kind its allowlist admits. It composes the
+summary itself from the line's checked fields (the token's name, the kind,
+the label and the count) and never writes text it received.
+
 A blank value in any source counts as unset, in every direction. An id that
 names no session row is still used — the producer does not resolve it the way
 `ah agent monitor` does, which is the asymmetry recorded in §_Implementation
@@ -2207,13 +2328,19 @@ falls back cannot redeliver what the endpoint handed out. A batch is marked
 delivered when the endpoint answers; a hook that dies before printing it loses it
 rather than delivering it twice.
 
-**Which route the hook takes.** It prefers a bound endpoint. It falls back to the
-database **only** when the endpoint is unreachable, meaning the connect failed and
+**Which route the hook takes.** It prefers a bound endpoint. It falls back
+**only** when the endpoint is unreachable, meaning the connect failed and
 nothing was drained. A refusal, a failed exchange, or no answer within 10
 seconds delivers nothing in that run and is logged, so a tool call is never
 stalled on a wedged endpoint and an endpoint fault is never masked by a second
-route. Every outcome still answers the agent with its output format and exit
-status 0.
+route. Outside an agent's sandbox the fallback is the database. Inside one
+(`AH_AGENT_SANDBOX=1`) the hook never opens the database, which may be
+encrypted under a key a sandbox never holds: its fallback is the daemon's
+session-queue route, `POST /api/v1/session-queue/native-hook` on the daemon's
+session listener with the session's capability token, and with no route it
+delivers nothing (Encrypted-Chat-History-Database.md § "Who loads the daemon
+key", item 9). Every outcome still answers the agent with its output format and
+exit status 0.
 
 **In both postures.** `ah agent start`'s own sandbox uses the dynamic posture,
 where the agent could write the database. The endpoint is used there too: one
@@ -2320,8 +2447,12 @@ write transaction) and withdrawal on the trusted side:
 - `ah sandbox --session-id` hosts one beside the hook's and the note's, and the
   nested `ah agent start` sets it on the agent the same way;
 - the monitor uses it only when it is the session's own and the endpoint is
-  scoped to exactly that session, and falls back to the database only when the
-  endpoint is unreachable.
+  scoped to exactly that session, and falls back only when the endpoint is
+  unreachable: to the database outside an agent's sandbox, and inside one to
+  the daemon's session-queue route (`POST /api/v1/session-queue/monitor`, the
+  same requests and answers, scoped by the session's capability token), never
+  to the database (Encrypted-Chat-History-Database.md § "Who loads the daemon
+  key", item 9).
 
 A session whose monitor would have neither that endpoint nor the database write
 gets **no note**: `ah agent start` withholds the spec, with a `warn`, when no
@@ -2875,7 +3006,7 @@ organization was read from the request instead of the authenticated context.
   (§ "Who hosts it").
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
-`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
+`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 119 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

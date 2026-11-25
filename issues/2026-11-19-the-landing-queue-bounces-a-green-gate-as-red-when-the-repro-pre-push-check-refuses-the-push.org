@@ -46,3 +46,29 @@
   The failing check concerns the gate host's =repro.lock= and the workspace
   lock records, not the candidate's change. Each later candidate may hit
   the same refusal until the lock is refreshed on the gate host.
+
+* Seen again, 2026-11-22 (branch =cloud-launchers=)
+
+  - Candidate =859c756f0f71= was bounced =red= at 2026-11-22T05:41:25Z with
+    detail =error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'=
+    and the gate log on the gate host, which this checkout cannot read. The
+    same tree run through the real pre-push hook on the candidate's own
+    host (scratch ref name, so the registered-branch skip does not apply)
+    passed every hook, including =clippy (whole workspace)= in 706 s, and
+    exited 0.
+  - The same refusal occurred on the branch's own host earlier that day,
+    before any landing attempt (push of =bf3c06d46368=): every prek hook passed, the output ended with
+    =repro check: committed_lock_sibling_pin_stale=, "lock coherence is
+    ADVISORY: nothing was blocked or changed", and
+    =error: failed to push some refs=. The pushed =repro.lock= pinned
+    =reprobuild-packages= at =92100803eb=, which a merge of =origin/agents=
+    had brought in, while the workspace's =../reprobuild-packages= checkout
+    was four commits behind it. Fast-forwarding that checkout to the pin
+    (=git merge --ff-only 92100803eb= there; no change to =repro.lock=) made
+    the same push succeed. So the check does fail the push although it
+    calls itself advisory, and the remedy it prints (=repro lock refresh=)
+    would have re-pinned the lock backwards.
+  - Hypothesis, not verified: the gate host's =reprobuild-packages=
+    checkout lags the pin the same way. To check on the gate host:
+    =git -C <workspace>/reprobuild-packages rev-parse HEAD= against the
+    revision of =reprobuild-packages= in the pushed tree's =repro.lock=.

@@ -82,6 +82,7 @@ const COMMAND_EXEC_DROP_ENV_KEYS: &[&str] = &[
     "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT",
     "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION",
     "AH_CMDTRACE_CONNECT_REDIRECTS",
+    "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS",
     "AH_CMDTRACE_CONNECT_REDIRECT_SHIM",
     "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
     "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
@@ -863,6 +864,10 @@ mod tests {
             (
                 "AH_CMDTRACE_CONNECT_REDIRECTS".to_string(),
                 "api.example.test=127.0.0.1:443".to_string(),
+            ),
+            (
+                "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS".to_string(),
+                "api.example.test:443=127.0.0.1:4000".to_string(),
             ),
             ("AH_NODE_CONNECT_REDIRECTS".to_string(), "rules".to_string()),
             ("AH_REQUEST_CAPTURE_ACTIVE".to_string(), "1".to_string()),

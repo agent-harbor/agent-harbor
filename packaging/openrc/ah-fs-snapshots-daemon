@@ -35,9 +35,22 @@
 # Differences from the systemd unit, each forced by OpenRC:
 # - No --idle-exit-after. The daemon honours it only under socket activation,
 #   where the service manager keeps the socket and starts the new binary on
-#   the next connection; here nothing would. After a package upgrade the
-#   running daemon keeps the old binary until
-#   `rc-service ah-fs-snapshots-daemon restart`.
+#   the next connection; here nothing would. The daemon is hot-upgraded by
+#   idle re-exec instead (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle
+#   re-exec"): it is started with --replace-via naming this service's stable
+#   launcher, and `rc-service ah-fs-snapshots-daemon upgrade`, which the
+#   package's upgrade hook runs after activating the new payload, sends it
+#   SIGHUP. At its first moment without live work the daemon executes the
+#   launcher in its own process, keeping its PID and its listening socket, so
+#   supervise-daemon sees no exit and no connection is refused. Changes to
+#   /etc/conf.d/ah-fs-snapshots-daemon still need
+#   `rc-service ah-fs-snapshots-daemon restart`, since the re-executed daemon
+#   keeps the arguments it was started with. Live work that holds the
+#   replacement past --replacement-deadline (24 h by default; set it in
+#   AH_FS_SNAPSHOTS_DAEMON_OPTS) does not force it: the daemon keeps serving,
+#   logs replacement_overdue to daemon.err, and keeps the state in
+#   ${socket_dir}/replacement-status.json, which `upgrade` below and
+#   `ah health` read.
 # - No sd_notify readiness: supervise-daemon starts the process and
 #   supervises it; the daemon's notify calls are no-ops outside systemd.
 # - The systemd sandboxing options (LockPersonality=, RestrictRealtime=,
@@ -58,7 +71,7 @@ socket_dir="/run/agentharborfsd"
 command="/usr/bin/ah-fs-snapshots-daemon"
 # OpenRC word-splits command_args, so the options set in conf.d become
 # separate arguments.
-command_args="--socket-path ${socket_dir}/ah-fs-snapshots-daemon ${AH_FS_SNAPSHOTS_DAEMON_OPTS:-}"
+command_args="--socket-path ${socket_dir}/ah-fs-snapshots-daemon --replace-via ${command} ${AH_FS_SNAPSHOTS_DAEMON_OPTS:-}"
 supervisor="supervise-daemon"
 # Restart=on-failure, RestartSec=5 in the unit.
 respawn_delay=5
@@ -67,6 +80,11 @@ retry="TERM/30/KILL/5"
 # StandardOutput=journal, SyslogIdentifier=ah-fs-snapshots-daemon in the unit.
 output_logger="logger -t ah-fs-snapshots-daemon -p daemon.info"
 error_logger="logger -t ah-fs-snapshots-daemon -p daemon.err"
+# `rc-service ah-fs-snapshots-daemon upgrade`: request idle re-exec.
+extra_started_commands="upgrade"
+description_upgrade="Replace the daemon with the activated version once it has no live work"
+# How long `upgrade` waits for the daemon to report the outcome.
+replacement_report_wait="${replacement_report_wait:-5}"
 
 depend() {
   need localmount
@@ -84,4 +102,103 @@ start_pre() {
 stop_post() {
   # RemoveOnStop=true in the socket unit.
   rm -f "${socket_dir:?}/ah-fs-snapshots-daemon"
+}
+
+# The PID file's inode. Every daemon image renames a fresh PID file into
+# place when it starts, so an idle re-exec in the same process changes it.
+_pid_file_identity() {
+  stat -c '%i' "${socket_dir}/ah-fs-snapshots-daemon.pid" 2>/dev/null || true
+}
+
+# A string field of the daemon's replacement-status.json, which it writes as
+# one line of compact JSON (crates/ah-fs-snapshots-daemon/src/replacement.rs,
+# ReplacementStatus); empty when there is no file or no such field.
+_replacement_field() {
+  sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "${socket_dir}/replacement-status.json" 2>/dev/null | head -n 1
+}
+
+# A numeric field of the same file.
+_replacement_number() {
+  sed -n "s/.*\"$1\":\([0-9][0-9]*\).*/\1/p" "${socket_dir}/replacement-status.json" 2>/dev/null | head -n 1
+}
+
+# Seconds as "N h", "N h M min" or "N s".
+_as_duration() {
+  if [ -z "$1" ]; then
+    echo "an unknown time"
+  elif [ "$1" -ge 3600 ] && [ $(($1 % 3600 / 60)) -eq 0 ]; then
+    echo "$(($1 / 3600)) h"
+  elif [ "$1" -ge 3600 ]; then
+    echo "$(($1 / 3600)) h $(($1 % 3600 / 60)) min"
+  else
+    echo "$1 s"
+  fi
+}
+
+# `rc-service ah-fs-snapshots-daemon upgrade` (specs/Daemon-Hot-Upgrades.md,
+# "Under OpenRC: idle re-exec", "Upgrade request" and "Deadline"): signal a
+# daemon started with --replace-via, wait up to ${replacement_report_wait}
+# seconds, and say whether it was replaced or is deferred, and by what. Exits
+# 0 when replaced or deferred, and 1 when its replacement is overdue or has
+# failed, or the daemon cannot be replaced. The package hook prints this and
+# never fails the transaction for it.
+upgrade() {
+  # The daemon writes its PID beside its socket. Only a daemon started with
+  # --replace-via handles SIGHUP as an upgrade request; any other build
+  # ignores it, so signalling one would only hide that it was not replaced.
+  pid=""
+  if [ -r "${socket_dir}/ah-fs-snapshots-daemon.pid" ]; then
+    read -r pid < "${socket_dir}/ah-fs-snapshots-daemon.pid" || pid=""
+  fi
+  if [ -z "${pid}" ] || [ ! -r "/proc/${pid}/cmdline" ]; then
+    ewarn "${RC_SVCNAME} is not running; its next start runs the activated version"
+    return 0
+  fi
+  if ! tr '\0' '\n' < "/proc/${pid}/cmdline" | grep -qx -- '--replace-via'; then
+    eerror "The running ${RC_SVCNAME} was started without hot-upgrade support, so it cannot be replaced;"
+    eerror "it runs the activated version after: rc-service ${RC_SVCNAME} restart"
+    return 1
+  fi
+  before="$(_pid_file_identity)"
+  ebegin "Requesting ${RC_SVCNAME} replacement once it has no live work"
+  supervise-daemon "${RC_SVCNAME}" --signal HUP
+  if ! eend $?; then
+    return 1
+  fi
+  waited=0
+  while [ "${waited}" -lt "${replacement_report_wait}" ]; do
+    sleep 1
+    waited=$((waited + 1))
+    after="$(_pid_file_identity)"
+    if [ -n "${after}" ] && [ "${after}" != "${before}" ]; then
+      einfo "${RC_SVCNAME} replaced, now $("${command}" --version 2>/dev/null || echo 'the activated version')"
+      return 0
+    fi
+  done
+  state="$(_replacement_field state)"
+  live_work="$(_replacement_field live_work_text)"
+  deadline="$(_as_duration "$(_replacement_number deadline_secs)")"
+  case "${state}" in
+  pending)
+    einfo "${RC_SVCNAME} deferred by live work (${live_work}); replaced when it ends; reported as overdue after ${deadline}"
+    return 0
+    ;;
+  overdue)
+    eerror "${RC_SVCNAME} replacement is overdue: live work (${live_work}) has held it for $(_as_duration "$(_replacement_number waited_secs)"), past its ${deadline} deadline;"
+    eerror "it still runs the old binary and is replaced when that work ends."
+    eerror "To replace it now, stopping that work: rc-service ${RC_SVCNAME} restart"
+    return 1
+    ;;
+  failed)
+    reason="$(_replacement_field reason)"
+    eerror "${RC_SVCNAME} replacement failed${reason:+ (${reason})}; it still runs the old binary."
+    eerror "Its log says why (idle_reexec_failed). To replace it now: rc-service ${RC_SVCNAME} restart"
+    return 1
+    ;;
+  *)
+    ewarn "${RC_SVCNAME} has not been replaced within ${replacement_report_wait} seconds and reports no live work;"
+    ewarn "it replaces itself at its first moment without live work; its log says what it is doing"
+    return 0
+    ;;
+  esac
 }

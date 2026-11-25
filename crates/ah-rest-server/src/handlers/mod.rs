@@ -28,6 +28,7 @@ pub mod chat_rooms;
 pub mod chat_test;
 pub mod chat_tools;
 pub mod chat_webhook;
+pub mod cloud_sessions;
 pub mod config_reload;
 pub mod connector_catalog;
 pub mod connector_credentials;
@@ -40,6 +41,8 @@ pub mod screen_activity;
 pub mod approval_surfaces;
 pub mod approvals;
 pub mod areqs;
+pub mod capability_policy;
+pub mod composer;
 pub mod compute_orders;
 pub mod credentials;
 pub mod delegated_agent_drafts;
@@ -99,6 +102,7 @@ pub mod session_continuation;
 pub mod session_import;
 pub mod session_lifecycle;
 pub mod session_llm_traffic;
+pub mod session_question_answer;
 pub mod session_search;
 pub mod site_pack_approvals;
 // SC32 — RemoteRunningAgent REST endpoints (input/model/permissions).
@@ -136,6 +140,7 @@ pub mod whatsapp_oauth;
 /// Graph-Workflows GW4 — durable workflow-graph runs: admission, the
 /// controller's committed steps and the progress driver's run pass.
 pub mod workflow_runs;
+pub mod workspace_index;
 pub mod workspace_org_chart;
 pub mod workspace_template_apply;
 pub mod workspace_templates;

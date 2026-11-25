@@ -122,7 +122,7 @@ def summarize(rows: list[dict]) -> dict:
 
 def score_row(item: dict, transcript: str) -> dict:
     rb = corpus.READBACKS[item["readback"]]
-    result = A.parse(transcript, rb)
+    result = A.parse(transcript, rb, A.Config(confirm_words=corpus.CONFIRM_WORDS))
     right = parsed_right(result, item["expected"])
     rounds = measured_rounds(result, item["expected"], item["rounds"], right)
     return {"id": item["id"], "readback": item["readback"], "text": item["text"], "transcript": transcript,

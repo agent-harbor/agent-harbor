@@ -19,7 +19,7 @@
  */
 
 import { createContext, useContext, createSignal, type Component, type JSX } from 'solid-js';
-import type { TokenUsageLevel } from '../viewmodel/token-usage-vm';
+import type { TokenUsageLevel } from '@agent-harbor/webui-shared/viewmodel/token-usage-vm';
 
 // =============================================================================
 // Types

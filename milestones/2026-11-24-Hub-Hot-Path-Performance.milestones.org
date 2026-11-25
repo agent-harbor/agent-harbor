@@ -1,0 +1,513 @@
+#+TITLE: Hub Hot-Path Performance Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: HHP-M1 (hub-perf-obs), HHP-M2 (hub-perf-quick) and HHP-M4 (hub-perf-fanout, the ActiveSession interface first) are running since 2026-11-24. The lead builds the harness and measures the baseline at aab7e28ff0 (the tip before any HHP-M2 fix), so nothing waits for it. When HHP-M4's interface lands, the lead tells agent-upgrades, who launches hub-perf-roster (HHP-M3) and hub-perf-ingest (HHP-M5). HHP-M6 follows HHP-M4 and HHP-M5 on hub-perf-fanout. HHP-M0 is decided (targets approved; SQLite stays FULL until batching is measured); HPA-AREQ3 (the harness and its CI gate) awaits the operator's approval.
+  :last_updated: 2026-11-24
+  :current_milestone: HHP-M2
+  :executive_summary: The hub on macbook-2012 spends 3.3 of its 4 cores and reads about 1,400 bytes per byte it ingests, to serve 37 KB/s of appends. Its common requests rebuild whole session histories: every session-list row, every watch card every 2 s, every authorization of a session request, every SSE (re)connect. They also walk the process table on async workers, and run full-history SQL over 40 GB SQLCipher databases through a 10-connection pool that requests wait seconds for (p50 3.0 s). The plan replaces this with a chat-server architecture: an in-memory topic per active session, per-topic fan-out serialized once, a ring buffer plus indexed log for late joiners, group-committed writes, push instead of poll, and timing on every request and job.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement HPA-AREQ1 (approved 2026-11-24): the hub's hot paths (ingest, load, follow, list, the inbox and session-list polls, daemon streams) work from in-memory state for active sessions, with chat-server performance; measure them against HPA-AREQ2's targets with HPA-AREQ3's harness.
+  :related_specs: [[file:../specs/REST-Service/API.md::#### Hot-path performance architecture][REST-Service/API.md § Hot-path performance architecture]], [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md]], [[file:../specs/Fleet-Observability.md][Fleet-Observability.md]], [[file:../specs/CLI/server.md][CLI/server.md]]
+  :END:
+
+  Operator requirement (2026-11-24), verbatim, recorded as HPA-AREQ1 in
+  =specs/REST-Service/API.md= § "Hot-path performance architecture": "I've
+  tried to interact with the hub as currently deployed on macbook-2012 and
+  it feels very sluggish. [...] the hub is just a glorified chat server IMO.
+  It receives events associated with certain topics and it fans them out to a
+  changing set of subscribers to these topics. All of these hot paths should
+  work with in-memory representations for sessions that are still active.
+  [...]"
+
+  Owner: =high-mem-server:hub-perf-lead@agent-upgrades= (lead, harness,
+  measurements, coordination). Manager: agent-upgrades.
+
+** Production readings (macbook-2012, 2026-11-24 ~14:10 UTC, read-only)
+
+   Hub =ah server start= (pid 1514358, up 63 min, the hot fix for the
+   writer-registry stall already deployed), on NixOS, 4 cores, 16 GB, load
+   average 10.5, CPU pressure (PSI some) 75 %. All readings from =/proc=,
+   =ss= and file stats; nothing was paused, signalled or traced.
+
+   | Reading                               | Value                                                                                         |
+   |---------------------------------------+-----------------------------------------------------------------------------------------------|
+   | Hub CPU                               | 353 % at the reading; 206 CPU-minutes in 63 minutes (3.3 cores average)                       |
+   | Where the CPU goes (10 s per-thread)  | 5 Tokio workers at 31–50 % each (2.1 cores); 12 =sqlx-sqlite-worker= threads at 10–17 % (1.8 cores) |
+   | Read syscalls since start             | 189 GB in 63 min (50 MB/s), 220 M calls; 46 GB from disk                                      |
+   | Hottest reader (10 s)                 | one Tokio worker: 347,000 reads/s averaging 19 B (the =/proc/<pid>/cmdline= walk, F3)        |
+   | SQLite files                          | daemon.sqlite 41.9 GB (+87 MB WAL), history.sqlite 40.0 GB (+59 MB WAL), ~50 open connections whose read offsets cross the whole file within 5 s |
+   | Recordings                            | 18,750 (43.9 GB); 98 written in the last hour: p50 0.6 MB, p90 5.5 MB, max 562 MB             |
+   | Ingest                                | 13 sessions growing in 30 s, 37 KB/s in all, 15.7 KB/s at most per session                    |
+   | Connections                           | 322 established on :39030 from 16 hosts; ~50 KB/s out, ~85 KB/s in                            |
+   | RSS                                   | 4.9 GB (high-water 5.7 GB)                                                                    |
+   | Hub log (=acp-access-point.log.1=, 13:23–14:01 UTC) | 18,557 =sqlx::pool::acquire= slow-acquire warnings (8/s): p50 3.0 s, p90 4.7 s, p99 8.1 s, max 102.5 s; 130 responses 500 (26 "pool timed out") |
+
+   After the recording-lock hot fix (deployed 20:45 local; system 3gdfzzyv,
+   agent-harbor bae9ce0581 + 965909c570), read at 21:52 after 67 minutes
+   up. This is the baseline HHP-M2 is measured against:
+
+   | Reading                        | Morning (pre-fix, 63 min up)    | Hot fix (67 min up)           |
+   |--------------------------------+---------------------------------+-------------------------------|
+   | Hub CPU, average               | 3.3 cores                       | 3.6 cores                     |
+   | CPU pressure (some, avg10)     | 75 %                            | 90 %                          |
+   | Read syscalls                  | 50 MB/s                         | 56 MB/s (225 GB in 67 min)    |
+   | RSS                            | 4.9 GB                          | 6.6 GB                        |
+   | Slow pool acquires             | 8.1/s; p50 3.0 s, p99 8.1 s, max 102 s | 5.6/s; p50 2.8 s, p99 7.9 s, max 12 s |
+   | HTTP 500s, pool timeouts       | 130, 26 in 38 min               | 0, 0 in 68 min                |
+
+   The hot fix removed the stall tail (the 102 s acquire, the 500s); the
+   steady cost (X1, X2, L1, F8) is unchanged.
+
+   After X1 and X2 were deployed (system zb4dd5qx, hub restarted
+   2026-11-25 09:32 local), read at 10:02 after 30 minutes up:
+
+   | Reading                     | Hot fix (21:52)                       | X1 + X2 (10:02)                         |
+   |-----------------------------+---------------------------------------+-----------------------------------------|
+   | Hub CPU                     | 3.6 cores                             | 3.58 cores                              |
+   | CPU pressure (some, avg10)  | 90 %                                  | 79–84 %                                 |
+   | Host load, swap             | ~30                                   | 12, 0                                   |
+   | Read syscalls               | 56 MB/s; 347 k/s of 19 B (/proc walk) | 76 MB/s; 17 k/s of 4 KB (SQLite pages)  |
+   | Slow pool acquires          | 5.6/s; p50 2.8 s, p99 7.9 s, max 12 s | 10.2/s; p50 2.8 s, p99 6.5 s, max 8.3 s |
+   | HTTP 500s                   | 0                                     | 0                                       |
+
+   X2 removed the process-table walk. CPU is unchanged because of L1.
+   Requests per minute, from the hub's per-request audit lines since the
+   restart, and the history rebuilds each one costs:
+   - =GET /sessions=: 29/min. Each 200-row page still loads every row's
+     history in =attach_list_costs=, so about 5,800 history rebuilds a
+     minute. An authenticated =ah session list= took 27.8 s.
+   - =GET /sessions/{id}/events= (SSE connects and reconnects): 47/min, at
+     2–3 rebuilds each, so about 140 a minute (F2).
+   - =account-limits/sync/windows=: 192/min. Indexed and cheap, but it
+     takes a pool connection three times a second.
+   L1 is therefore the next production fix, then L3 and F8.
+
+   So the hub does three orders of magnitude more work than its traffic
+   needs: ingest is 37 KB/s, but the hub reads 50 MB/s and burns 3.3 cores.
+   Requests queue for the SQLite pool for seconds, and that queue is the
+   sluggishness the operator feels.
+
+** The audit (code on =agents= at aab7e28ff0, read 2026-11-24)
+
+   Each row is a hot-path step. "Cost" is per request unless stated.
+   N = active sessions, H = historical sessions, M = subscribers, P = rows
+   in a list page. File paths are under =crates/= unless they start with
+   =webui/=. =sessions.rs= is =ah-rest-server/src/handlers/sessions.rs=. The
+   fix column names the milestone that owns the fix.
+
+*** Cross-cutting
+
+    | #  | Step                                     | What it does now (file:line)                                                                                                                                                                                                                                                                                                   | Cost                                                                                         | Chat-server design                                        | Gap                                                               | Fix                                                                                                                         |
+    |----+------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------+-----------------------------------------------------------+-------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------|
+    | X1 | Authorizing a session request            | =require_tenant_session= (=sessions.rs:2358=), 101 call sites: clones the cached =InternalSession= with its =events= (=ah-rest-server/src/models.rs:5211=), refreshes it from the DB, then =load_session_events= (=sessions.rs:2372=): every SQL event row decoded (=models.rs:4455=), the whole =events.ahr= brotli-decoded (=ahr_events.rs:1525=), merged, deduped by serialized JSON (=sessions.rs:14039=), sorted | One full history rebuild, O(recording), per authorization                                   | Authorization is an O(1) ACL/row check                     | Authorization coupled to history reconstruction                   | HHP-M2: =require_tenant_session_row= (=sessions.rs:7848=) for every caller that needs no events                            |
+    | X2 | Process liveness                         | =live_agent_record_out_file= / =_session_ids= walk every =/proc/<pid>/cmdline= on Linux (=sessions.rs:3066-3080=), =ps -axo command== on macOS (=sessions.rs:3178=), synchronously on the async worker, from =list_sessions= (=:5063=), =load_ahr_session_events= (=:3776=), =get_session= (=:2972=), =load_terminal_log_entries= (=:11926=) and every history load (cache warmth, evaluation scheduler, inbox, budget) | A whole process-table walk per call (one fork on macOS, ~40 ms per =sessions.rs:5450=); production: 347 k reads/s of 19 B on one worker | Presence from the hub's own launch/recorder registry       | Blocking walk on async workers, per row and per load              | HHP-M2: one snapshot refreshed on the blocking pool (or the launch registry), read in memory                               |
+    | X3 | SQLite configuration                     | Pool of 10, 30 s acquire timeout (=ah-local-db/src/connection.rs:1542=), read pool 4 (=:1716=); every connection =synchronous=FULL=, =fullfsync=ON=, =busy_timeout=60000=, =wal_autocheckpoint=100= (=:79-84=)                                                                                                                       | Production: pool waits p50 3.0 s; a checkpoint every ~400 KB of WAL inside whichever commit crosses it | Few long transactions; group commit; background checkpoint | Queues behind the O(H) and O(recording) work of X1, L1–L5; per-commit flushes | HHP-M2 removes the load; HHP-M5: group commit and batching, a larger checkpoint interval, the checkpoint off the request path; =synchronous= stays =FULL= (HHP-M0) |
+    | X4 | Runtime                                  | =new_multi_thread().enable_all()= with defaults (=ah-cli/src/main.rs:266-270=): 4 workers, 512 blocking threads, no metrics                                                                                                                                                                                                       | Any blocking call removes 25 % of capacity                                                    | Workers only poll; blocking work on a capped, named pool  | No cap, no stall detection                                        | HHP-M1: =max_blocking_threads=, thread names, a stall watchdog                                                             |
+    | X5 | Observability                            | =TraceLayer= at DEBUG without latency (=ah-rest-server/src/server.rs:1037=); INFO filter; tracing goes to =acp-access-point.log=; "Server listening" is a =println!= (=server.rs:125=); =HISTORY_LOADS=, =PROCESS_TABLE_READS= counters test-only (=sessions.rs:3019,3745=)                                                             | No request or job timing anywhere                                                            | Per-route histograms, slow-request log, job timing        | Blind                                                             | HHP-M1                                                                                                                      |
+    | X6 | Response compression                     | =CompressionLayer::new()= br/gzip/zstd at defaults (=server.rs:1047=); AHR downloads recompressed (inferred)                                                                                                                                                                                                                    | Brotli of large JSON lists on the worker                                                     | Cheap or offloaded compression                            | No level cap; already-compressed bodies recompressed               | HHP-M2: fastest level, exclude =application/x-ahr=                                                                         |
+
+*** Ingest (append of session data)
+
+    | #  | Step                                     | What it does now (file:line)                                                                                                                                                                                                                                                               | Cost                                                                                         | Chat-server design                                      | Gap                                                              | Fix                                                                                         |
+    |----+------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------+---------------------------------------------------------+------------------------------------------------------------------+---------------------------------------------------------------------------------------------|
+    | I1 | Session existence                        | =require_recording_session= (=ah-rest-server/src/handlers/recording.rs:101=) → =get_session= (=models.rs:5153=): collects all cache keys, clones the full =InternalSession=, 3 DB reads (=models.rs:3637,3657=), the global =sessions= RwLock for write, two more clones                                                       | O(N) allocation + 3 history clones + 3 DB reads + a global write lock per append            | O(1) lookup in the in-memory topic map                  | History-sized work per append                                   | HHP-M5 (cheap =session_exists=), HHP-M4 (topic map)                                       |
+    | I2 | Per-request DB reads                     | Direct-origin check in a tenant transaction (=direct_sessions.rs:222=); recording generation 1–2 transactions (=recording.rs:742,767=); upload-token placement (=recording_upload_auth.rs:478=)                                                                                                                         | 2–4 DB transactions per append                                                              | Cached per topic, invalidated on change                 | DB round trips on every append                                   | HHP-M5                                                                                      |
+    | I3 | Recordings index row and high-water mark | =ensure_row= =INSERT … ON CONFLICT DO NOTHING= + SELECT (=ah-local-db/src/models.rs:3726-3752=) and =bump_acknowledged_seq= UPDATE (=:3758=), per append                                                                                                                                                               | Two write-lock acquisitions and a durable commit per append                                | High-water mark in memory, persisted in batches         | Serializes all sessions on SQLite's single writer               | HHP-M5                                                                                      |
+    | I4 | Parse and validate                       | Body copied (=recording.rs:1052=), every record parsed (=:1169=), agent-event payloads JSON-parsed (=:807=) and again for badges (=:403=), cloned for the index (=:607=), on the worker; body limit 64 MiB                                                                                                                | O(body) CPU and 2–3 copies on the worker                                                     | Parse once, zero-copy =Bytes=                           | Copies; large batches on the worker                              | HHP-M5                                                                                      |
+    | I5 | Writer registry                          | Hot fix in: =open_append= and =recover_append_tail= run outside the registry mutex (=ah-rest-server/src/ahr_events.rs:385=), writes on the blocking pool (=recording.rs:622=). Still: =get_or_create_writer= per record takes the registry-wide std =Mutex= + a =stat= (=ahr_events.rs:351-357=); eviction (=:405,1135=), stale removal (=:368=) and replaced-writer close (=:417=) run under it, and a closed writer's =Drop= calls =sync_all= (=ah-recorder/src/writer.rs:656=) | An fsync under the lock every append session waits on; cap =MAX_CACHED_WRITERS = 64= (=ahr_events.rs:55=) with N ≈ 100 in production | No global lock across I/O                               | Same failure class as the hot-fixed stall                        | HHP-M5: writer per topic (no global map lookup per record), close/sync after unlocking, cap from N |
+    | I6 | Writer reopen                            | =recover_append_tail= decodes and parses every block of the file (=writer.rs:491-525,578=)                                                                                                                                                                                                                      | O(recording): seconds for the 562 MB recording; with N > 64, LRU thrash makes this per append | Recover the last block from a persisted verified offset | Full rescans                                                     | HHP-M5                                                                                      |
+    | I7 | AHR block per record                     | =write_raw_record_locked=: =append_record= then =flush_current_block()= per record (=ahr_events.rs:945-955=): a brotli block (q4) per record                                                                                                                                                                | A brotli encoder and a =write(2)= per record; poor compression; every reader pays per-block setup | One block per batch (group commit)                      | =WriterConfig='s 256 KiB / 250 ms batching defeated              | HHP-M5                                                                                      |
+    | I8 | Session index                            | =index_appended_frames= (=ah-rest-server/src/session_index.rs:978=) → =build_session_index_append= decrypts the whole entry, merges, reseals (JSON + AES-GCM + HMAC) and tokenizes (=ah-local-db/src/chat_history/session_index.rs:1364-1390=) on the worker, then commits; up to 3 attempts                                     | O(entry) CPU per append, O(n²) over a session; a commit per append                          | Append-only index rows, batched and asynchronous        | CPU-heavy work on the async worker                               | HHP-M5 (with sds3-fix)                                                                      |
+    | I9 | Publish                                  | =append_and_broadcast_event= (=models.rs:3996=): global =event_append_locks=, then a per-session lock across pushes into the global =events= and =sessions= caches, SQL insert (=:4399=), AHR write (=:4296=), =ensure_row=, =bump_acknowledged_seq=; broadcast last (=:4040=); parent projection inline (=models.rs:4255=)                       | Live delivery waits for 3 SQL round trips and the AHR write                                  | Ring push and broadcast first; persist in batches       | Durability in front of fan-out; unbounded in-memory history     | HHP-M4                                                                                      |
+    | I10 | Summary fold                            | =fold_until_current= (=ah-rest-server/src/recording_summaries.rs:534=): 2 DB reads, tail decode, write under the global =row_writes= tokio Mutex (=:339=)                                                                                                                                                               | A commit per append burst, serialized across sessions; off the request path                 | Batched background projection                           | Serialized globally                                              | HHP-M5                                                                                      |
+    | I11 | Finalize                                | Generation path calls =guard.finalize()= on the worker (=recording.rs:888=): fsync on the worker; =recorded_badge_attribution= decodes the whole recording (=:411=); =schedule_rebuild= re-indexes it all (=session_index.rs:1045=)                                                                                                      | O(recording) twice + an fsync on the worker                                                  | Seal the tail; state already incremental                | Whole-file re-reads                                              | HHP-M5                                                                                      |
+    | I12 | QUIC ingest                             | =registry.write_raw_record= synchronously in async code per record (=ah-rest-server/src/quic_recording_ingest.rs:150=); only tests call it today                                                                                                                                                                           | Latent worker stall                                                                          | —                                                       | Must not be wired into production as is                          | HHP-M5                                                                                      |
+
+*** Load (late joiners) and follow (fan-out)
+
+    | #  | Step                                     | What it does now (file:line)                                                                                                                                                                                                                                       | Cost                                                                                        | Chat-server design                                                 | Gap                                                    | Fix                                                                                            |
+    |----+------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------+--------------------------------------------------------------------+--------------------------------------------------------+------------------------------------------------------------------------------------------------|
+    | F1 | =GET /sessions/:id=                      | =require_tenant_session= (X1), =cache_warmth.session_warmth= (another load if cold, =ah-rest-server/src/cache_warmth.rs:1076=), =get_session_for_tenant= again (=sessions.rs:6015=), a process walk (X2)                                                                                             | 1–2 full history rebuilds for a metadata answer                                             | Snapshot of the in-memory topic                                    | History load for metadata                              | HHP-M2 (X1), HHP-M3 (roster)                                                                   |
+    | F2 | SSE open and reconnect (=/events=, =/s/:id=) | =stream_session_events= (=sessions.rs:13693=): X1, then =build_session_event_sse= subscribes (good) and loads the full history again (=:13885=); =after= applied by filtering the full Vec (=:13892=); legacy AHR tail starts at offset 0 and decodes again (=:15712=, =ahr_events.rs:1750=)          | 2–3 full decodes per connect; every EventSource auto-reconnect repeats them                 | Subscribe, snapshot the ring from =Last-Event-ID=, live tail by seq | Cursor applied after a full load; no seq                | HHP-M4                                                                                         |
+    | F3 | Live dedupe                              | =history_replay_filter= keys a =HashMap= by the full JSON of every history event, held for the connection's life; each live event re-serialized for its key (=sessions.rs:14013-14022=)                                                                                                       | Memory O(M × history); a JSON encode per event per subscriber                               | Dedupe by integer sequence number                                  | Content-hash dedupe                                    | HHP-M4                                                                                         |
+    | F4 | SSE serialization                        | =session_event_to_sse_inner= builds a =Value= and a =String= per event per subscriber (=sessions.rs:15841=)                                                                                                                                                                       | O(events × M) JSON                                                                         | Serialize once per (event, redaction policy), share =Bytes=        | Per subscriber                                         | HHP-M4                                                                                         |
+    | F5 | Event bus                                | Per-session =broadcast::channel(128)= in a global =tokio::RwLock<HashMap>= (=models.rs:2762,4777,5111=), removed only on delete (=:5612=)                                                                                                                                          | Right shape; small capacity; never shrinks                                                  | Per-topic broadcast, evicted when the topic ends                   | No eviction; 128 events is one tool-output burst       | HHP-M4                                                                                         |
+    | F6 | Slow consumers                           | =Lagged= dropped silently (=Err(_) => None=, =sessions.rs:13924=): a gap with no resync and no log (the terminal WebSocket repaints on lag, =:14646=)                                                                                                                              | Silent timeline gaps                                                                        | Tell the consumer, resume from history by seq                      | Not handled                                            | HHP-M4                                                                                         |
+    | F7 | Global warmth side channel               | Every SSE connection subscribes to one global =cache_warmth= channel (capacity 256, =cache_warmth.rs:63=) and filters by session (=sessions.rs:13990=)                                                                                                                              | Every warmth update wakes every stream: O(updates × all M)                                  | Per-topic only                                                     | Global fan-out                                         | HHP-M4                                                                                         |
+    | F8 | =/watch= cards                           | =handlers/watch.rs:163=: X1 via =authorize= (=ah-rest-server/src/usage_summary.rs:97=), a full load (=watch.rs:196=), and =compute()= → facts reader → =require_tenant_session= (=watch.rs:129=) again every =SUMMARY_INTERVAL= = 2 s (=usage_summary.rs:39=) while dirty or ticking; the WebUI opens one per visible card (=webui/…/useSessionCardWatch.ts=) | 3 rebuilds per card open, then one full rebuild every 2 s per visible active card          | Status pushed from the topic's in-memory state                     | Polls by rebuilding history                            | HHP-M2 (facts from the row), HHP-M4 (from the topic)                                           |
+    | F9 | =/events/history=, =/timeline=, JSON download | =sessions.rs:15964=: X1 + =load_session_events= to return 200 events; =build_timeline_data= (=:4115=) 2–3 loads; the JSON download =serde_json::to_vec= of the whole body (=:7994=)                                                                                                                 | 2–3 full loads per page; paging back P pages costs O(P × history)                          | Cursor range read from the ring or an indexed log                  | Full load per page                                     | HHP-M6                                                                                         |
+    | F10 | AHR download                            | =download_session_recording_ahr= → =read_session_file=: blocking =std::fs::read= of the whole file on the worker under the session's events lock (=sessions.rs:7873-7892=, =ahr_events.rs:994-1018=)                                                                                                  | A worker and the session's writers blocked for the read; whole file in RAM                  | Streamed body read off the worker                                  | Blocking, unbounded                                    | HHP-M2                                                                                         |
+    | F11 | Recording RPCs (moments, seek, history) | =load_local_recording= (=ah-rest-server/src/handlers/recording_rpc.rs:257=) synchronously in the handler: =replay_ahr_file= decodes the whole recording (=ah-recorder/src/replay.rs:49=) and replays it through a terminal emulator with 10 k lines of scrollback; seek replays from the start (=recording_rpc.rs:355=); no cache. Keyframes (=:1463,1630=) do it right | Seconds of CPU on an async worker per request                                               | Keyframe index; seek forward from the nearest keyframe off the worker | Not using the keyframes that exist                     | HHP-M2 (=spawn_blocking=), HHP-M6 (keyframe seek, cache)                                       |
+
+*** List, inbox and the polls
+
+    Polls: the WebUI sidebar =GET /sessions?perPage=200= every 5 s per visible tab (=webui/app/src/components/sidebar/live-services.ts:59=, =HOME_POLL_MS= =webui/app/src/pages/home/config.ts:46=); =SessionContext= =perPage=50= every 30 s; =GET /inbox= on every list change (=webui/app/src/contexts/InboxContext.tsx=, no inbox stream); the TUI inbox at =nextChangeAt= (≥ 1 s, =ah-tui/src/view_model/agents_selector_model.rs:4110=); daemons page the whole list on every lifecycle resync (=ah-server/src/lifecycle_sync.rs:114,796=).
+
+    | #  | Step                                   | What it does now (file:line)                                                                                                                                                                                                                                  | Cost                                                                                     | Chat-server design                                      | Gap                                               | Fix                                                                                                  |
+    |----+----------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------+---------------------------------------------------------+---------------------------------------------------+------------------------------------------------------------------------------------------------------|
+    FM25 (mgr-substrate@fm-mgr, 2026-11-24; spec dc271a609e on
+    =mgr-substrate-wip=, approval pending) adds load to these paths:
+    - Each evaluation scheduler with a fleet (m4's daemon first, later a few
+      user daemons, plus the hub's own) reads =GET /inbox= every 15 s
+      (=FLEET_INBOX_POLL=), on wake-ups, and 5 s after a failed read: 1–5
+      hosts near term.
+    - Per evaluated item (a handful a minute fleet-wide): claim, renew
+      before =expiresAt=, release (=/inbox/items/{id}/claim=), one
+      =/events/history=, and a fresh =/inbox= before delivery.
+    - S3 adds =POST /sessions/{id}/manager-decision=, relayed down the
+      daemon channel for direct sessions (kinds
+      =managerDecision=/=claimItem=/=releaseClaim=).
+    So L6, L7 and F9 grow with the number of scheduler hosts. Constraints
+    for HHP-M3: claims stay keyed by item id with =expiresAt= leases; an
+    item's wait-start is the origin's clock, never re-derived by the hub; the
+    new optional item fields (=requestId=, =manager=, =managerRole=) are
+    carried. The inbox SSE stream's shape goes to mgr-substrate when it
+    exists, so the scheduler can drop its 15 s poll.
+
+    | L1 | Per-row cost                         | =attach_list_costs= (=ah-rest-server/src/handlers/usage_summary.rs:175-198=): for every row, =authorize= (X1: a full history rebuild) and =load_session_events_with_ahr= (another), each with a process walk (X2)                                                                                     | Per row 2 full rebuilds + 2 process walks + ~4 queries: for P = 200, 400 rebuilds per sidebar poll, every 5 s per tab | Cost kept per session, updated by usage events          | N+1 at its worst                                  | HHP-M2: cost from the folded recording summary (one batched query); HHP-M3: from the topic            |
+    | L2 | "Running" filter                       | Single-user with a recordings dir: =status== drops the SQL filter and limit (=sessions.rs:5066-5085,5321=), decodes every row of the history, merges with the cache and summaries, then filters                                                                                                       | O(H) per request                                                                         | Roster of active topics, O(N)                           | The worst match for the question                  | HHP-M3                                                                                               |
+    | L3 | Store query                            | =list_filtered_prefix= (=ah-local-db/src/models.rs:1999=): =COUNT(*) … WHERE CAST(org_id AS TEXT)=?= then rows =ORDER BY started_at DESC LIMIT end= (=:1911=); page k decodes k·P rows (=sessions.rs:5294,5221=)                                                                                      | The =CAST= defeats =idx_sessions_tenant*=: a full scan per request; resync O(H²/200)     | Indexed keyset pagination                               | Scan per poll; quadratic paging                    | HHP-M2 (the =CAST=), HHP-M3 (keyset)                                                                 |
+    | L4 | Session cache                          | =merge_persisted_records_over_cache= deep-clones the whole =sessions= map, then takes its write lock to =extend= it with every listed row (=models.rs:3710,3754=); also =list_session_prefix_for_team= (=:5847=); no eviction                                                                                  | O(cache) clone (with each entry's events) and a global write lock per list; cache grows to H | Bounded roster of N, =Arc= entries                      | Global lock and clone on a read path              | HHP-M3                                                                                               |
+    | L5 | Per-row report files                   | =attach_local_report_outcomes=: =metadata= + =read= (≤ 4 MB) + parse per row (=sessions.rs:5819,5833=)                                                                                                                                                                                                      | P file reads per request                                                                 | Outcome stored when the session settles                 | Per-row file I/O                                  | HHP-M3                                                                                               |
+    | L6 | =/inbox=                               | =waiting_sessions_from_rows= (=ah-rest-server/src/inbox.rs:1200=): =status_drift= over all wait-state rows ⨝ sessions with write transactions on drift (=ah-local-db/src/session_wait_state.rs:569=); =waiting(pool, None)= without =org_id= (inferred scan); =progress()= =COUNT= over a =UNION= (in-memory temp b-tree, TEMP_STORE=2); =listable_session_ids(None, None)= reads all summary ids (=sessions.rs:5626=); per-item spend reads (=inbox.rs:1350,1393=); fleet fan-out HTTP (=inbox.rs:1867=) | 3–4 O(H) queries + writes on a read path, per poll                                      | Waiting set in memory; changes pushed                   | O(H) per poll; no push                            | HHP-M3                                                                                               |
+    | L7 | Inbox claim                            | =item_is_waiting= rebuilds the whole inbox to check one id (=ah-rest-server/src/handlers/inbox.rs:62=)                                                                                                                                                                                                         | A full inbox per claim                                                                   | O(1) membership                                         | Wasteful                                          | HHP-M3                                                                                               |
+    | L8 | =/sessions/resolve=                    | Indexed lookups (=ah-rest-server/src/session_handles.rs:209-447=), then =get_session= with a full history load and a process walk (=sessions.rs:5912=)                                                                                                                                                        | A full rebuild per name lookup                                                           | Metadata only                                           | History for a name                                | HHP-M2                                                                                               |
+    | L9 | =/session-lifecycle/events=            | In-memory journal (4096) + broadcast (1024) (=ah-rest-server/src/session_lifecycle.rs:41-46,137=) — the model to copy; but =session_executor_id= (router, else a DB read) and a team-scope read per frame per subscriber (=handlers/session_lifecycle.rs:73-109,183-200=); the epoch is in memory, so every daemon fully resyncs after a hub restart (=session_lifecycle.rs:309-330=) | O(1) per event + 1–2 reads per subscriber; full resync storm on restart                  | Resolve once at publish; persistent cursor              | Per-subscriber lookups; volatile epoch            | HHP-M3                                                                                               |
+
+*** Daemon streams
+
+    | #  | Step                         | What it does now (file:line)                                                                                                                     | Cost                                           | Chat-server design | Gap                         | Fix     |
+    |----+------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------+--------------------+-----------------------------+---------|
+    | D1 | =/daemon-channel=            | SSE, 15 s keep-alive, unbounded mpsc (=ah-rest-server/src/daemon_channel.rs:427=), short std =Mutex= sections (=:402=); one DB pass per stream open | Cheap per message                              | Same               | Unbounded queue             | HHP-M4  |
+    | D2 | =PUT /sessions/:id/direct=   | Tenant transaction, upsert, commit, lifecycle publish (=handlers/direct_sessions.rs:457=)                                                          | One durable commit per (re)registration         | Same               | None unless re-registered in a loop | HHP-M1 (timing confirms) |
+    | D3 | Executor heartbeat, presence | In-memory =tokio::RwLock= registry (=ah-rest-server/src/executor_presence.rs:771=), periodic checkpoint (=:820-860=)                               | Cheap                                          | Same               | None                        | —       |
+    | D4 | Auth middleware              | Constant-time key compare, JWT/SDK token, no DB (=ah-rest-server/src/middleware/tenant.rs:853-900=); an INFO =ah_audit= event per authenticated request (=:370=) | Cheap; production log: 1,040 "selected team does not own requested session" and 541 rejections in 38 min | Same | Log volume | HHP-M1 |
+
+** Where the production CPU goes (the reading of the audit against production)
+
+   The three findings that explain the 3.3 cores are each per-poll
+   multipliers of a full history rebuild (X1) and a process walk (X2):
+   L1 (400 rebuilds per sidebar poll, every 5 s per tab), F8 (a rebuild every
+   2 s per visible watch card) and F2 (2–3 rebuilds per SSE connect and
+   reconnect, with 322 connections). Each rebuild reads the session's SQL
+   rows from a 40 GB SQLCipher database, which is the 10–17 % per
+   =sqlx-sqlite-worker= and the pool queue, and decodes its AHR file. The
+   process walk is the 347,000 reads/s of 19 bytes. HHP-M2 removes these
+   multipliers without the new architecture. HHP-M3 to HHP-M6 then make the
+   hot paths independent of history.
+
+* Plan
+
+  The work splits into five tracks that share one interface, the in-memory
+  topic of an active session (=ActiveSession=: live metadata, broadcast
+  channel, ring of recent events with sequence numbers, recording writer,
+  durable offset). HHP-M4 lands that interface first, as a small change
+  with no behaviour, so that HHP-M3 and HHP-M5 can build on it in parallel.
+
+** Executors
+
+   | Milestone | Track                                   | Executor                            | Starts                                         | Runs in parallel with   | Coordinates with                                              |
+   |-----------+-----------------------------------------+-------------------------------------+------------------------------------------------+-------------------------+---------------------------------------------------------------|
+   | HHP-M0    | Targets and durability decision         | the operator (decided 2026-11-24)   | done                                           | everything              | —                                                             |
+   | HHP-M1    | Observability and the harness           | =high-mem-server:hub-perf-obs@agent-upgrades= (timing, metrics, watchdog); lead (harness, baseline) | running                                         | HHP-M2                  | observability-mgr (metrics export, alerts)                     |
+   | HHP-M2    | Stop the bleeding                       | =gpu-server-002:hub-perf-quick@agent-upgrades= | running; each fix lands on =agents= when ready | HHP-M1, HHP-M4          | home-pc:hub-defects@agent-upgrades (the hub's open defects); agent-upgrades deploys through nixos-ci-bare-003:manual-deploy-lane@agent-upgrades, in pin 25's hub deploy or ahead of it |
+   | HHP-M3    | Roster, list and inbox                  | =hub-perf-roster= (to launch)       | after HHP-M4's interface lands                 | HHP-M4, HHP-M5          | mgr-substrate@fm-mgr (FM25 fleet inbox and claims); WebUI owners |
+   | HHP-M4    | Topics, fan-out and follow              | =high-mem-server:hub-perf-fanout@agent-upgrades= | running (interface first)                      | HHP-M3, HHP-M5          | —                                                             |
+   | HHP-M5    | Ingest and group commit                 | =hub-perf-ingest= (to launch)       | after HHP-M4's interface lands                 | HHP-M3, HHP-M4          | hub-defects (writer registry), sds3-fix (session index, migrations) |
+   | HHP-M6    | Late-joiner history and the AHR format  | =hub-perf-fanout= (continues)        | after HHP-M4 and HHP-M5                        | HHP-M3                  | sds3-fix                                                      |
+   | HHP-M7    | Verification on reference hardware      | lead                                | after HHP-M2, and again after HHP-M6           | —                       | agent-upgrades (deploy to macbook-2012)                       |
+
+   Briefs (each executor reads this file first, works in its own
+   worktree from =agents=, lands through the landing queue, and reports
+   to =high-mem-server:hub-perf-lead@agent-upgrades=):
+   - =hub-perf-quick= (HHP-M2): the deliverables of HHP-M2, one commit
+     each, in the order X1, X2, L1, F8, L3, F10/F11, L8, X6. Each comes
+     with the test named in its verification. Do not redesign; the
+     architecture is HHP-M3 to HHP-M6. Each fix lands on =agents= when
+     ready; agent-upgrades deploys them to macbook-2012 through the manual
+     lane.
+   - =hub-perf-obs= (HHP-M1, without the harness): request timing,
+     job timing, the runtime watchdog, the SQLite and counter metrics.
+     The metric names and their export are agreed with observability-mgr.
+   - =hub-perf-fanout= (HHP-M4, then HHP-M6): the =ActiveSession=
+     interface first, alone, announced to hub-perf-roster and
+     hub-perf-ingest when it lands; then the deliverables of HHP-M4.
+   - =hub-perf-roster= (HHP-M3): after the interface; the WebUI and TUI
+     changes in the same milestone; FM25's constraints (list and inbox
+     section above) hold.
+   - =hub-perf-ingest= (HHP-M5): after the interface; the SQLite pragma
+     stays =synchronous=FULL= (HHP-M0), so batching carries the append
+     targets; the session index with sds3-fix.
+
+   Five executors at once at most (HHP-M1 to HHP-M5); HHP-M6 reuses
+   =hub-perf-fanout=. Every executor measures its change with the harness
+   (=bench/hub-hot-paths/=) before and after, and puts the two tables in its
+   commit message.
+
+* Milestones
+
+** HHP-M0: The targets and the durability decision are approved
+   :PROPERTIES:
+   :status: done
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] HPA-AREQ2's targets approved by the operator as proposed (2026-11-24, relayed by agent-upgrades); marked =[status:approved]= in the spec.
+    - [ ] HPA-AREQ3 (the harness and its CI gate): approval pending.
+    - [X] Durability: the hub's SQLite keeps =synchronous=FULL=. The operator's words (2026-11-24): "Let's try batching first and reassess". HHP-M5's group commit and batching must reach the append targets under =FULL=. =NORMAL= is reconsidered only with measurements after batching.
+
+*** Verification
+    - test_name: hpa_areq2_marked_approved_in_the_spec
+      description: specs/REST-Service/API.md carries HPA-AREQ2 as [status:approved] with the operator's approval date, and the synchronous=FULL decision in the operator's words.
+      status: passed
+
+** HHP-M1: Every request and job is timed, and the harness measures the targets
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] Export (observability-mgr, 2026-11-24): Prometheus pull, not OTel. =GET /metrics= in Prometheus text format on its own listener, =--metrics-listen=, default off (the NixOS module binds it to loopback; infra opens it to the Prometheus host). Names exactly as metacraft-pm =infrastructure/fleet-observability.md= §4.7 and infra =docs/Hub-Profiling-Agent-Harbor-Handoff.md= give them, so the gated scrape job, the recording rule =fleet:ah_hub_db_pool:occupancy= and the dashboards work unedited: =ah_hub_http_requests_total{method,route,status_class}=, =ah_hub_http_request_duration_seconds{method,route}= (5 ms .. 60 s), =ah_hub_http_requests_in_flight{route}= (an SSE stream counts when it ends and is in flight while open), =ah_hub_db_pool_connections{pool,state}=, =ah_hub_db_pool_max_connections{pool}=, =ah_hub_db_pool_acquire_duration_seconds{pool,workload}=, =ah_hub_db_pool_acquire_timeouts_total{pool,workload}=, =ah_hub_db_budget_in_flight{workload}= / =ah_hub_db_budget_limit{workload}=, =ah_hub_db_admission_shed_total{class}=. =route= is the matched template, never a raw path or a session id; base units; counters end in =_total=. Landed in agents 9f8f05e3c2 (hub-perf-obs d2e71681a7). Deviations sent to observability-mgr: =stalls_total= has =detector=tick|poll=; =acquire_timeouts_total= is =pool=unknown=; =db_budget_*= absent; extra =runtime_*= and =build_info=; 1 ms and 2.5 ms buckets.
+    - [X] Requests: one structured line per request slower than its route's HPA-AREQ2 target (default 250 ms) at INFO on stdout/stderr, so it reaches the journal and Loki (not only =acp-access-point.log=, which nothing ships): route template, method, status, duration, pool-wait share, request id. Landed in 9f8f05e3c2.
+    - [X] Jobs: every periodic and background job (summary folds, session index, cache warmth, evaluation scheduler, GC, migrations, checkpoints) logs its name and duration when slower than 1 s, and exports =ah_hub_job_duration_seconds{job,outcome}= (=job= a fixed enum). Landed: summary_fold, evaluation_scheduler, cache_warmth, session_index in 9f8f05e3c2; gc, migration, reconciler in 2c4262e09b.
+    - [X] Runtime: named threads, =max_blocking_threads= capped; a watchdog task ticking every 100 ms logs at WARN when a tick is more than 100 ms late (a blocked worker) and exports =ah_hub_runtime_watchdog_lateness_seconds= (1 ms .. 30 s) and =ah_hub_runtime_stalls_total{threshold}= (="100ms"=, ="1s"=); =tokio-metrics= worker busy ratio and blocking-pool queue depth exported. Landed in 9f8f05e3c2 (=max_blocking_threads= 256, =AH_MAX_BLOCKING_THREADS=; per-poll blocked-worker WARNs as well as the tick).
+    - [ ] SQLite: =ah_hub_db_commit_duration_seconds{pool}=, =ah_hub_db_checkpoint_duration_seconds{pool,mode}=; =HISTORY_LOADS= and =PROCESS_TABLE_READS= exported as =ah_hub_history_loads_total{source}=, =ah_hub_history_load_events_total=, =ah_hub_process_walks_total= and =ah_hub_process_walk_duration_seconds=. Counters and the recording API landed in 9f8f05e3c2; the commit and checkpoint call sites come with HHP-M5.
+    - [ ] Handoff: when the build that exports =/metrics= is pinned on macbook-2012, its pin goes to observability-mgr. It enables the gated scrape job and its day-one alerts (OBS-AREQ7 noise budget): PAGE on the DB-pool deadlock signature and on runtime stalls over 1 s for 5 min. DIGEST on watchdog lateness p99 over 100 ms for 15 min, and on a route's p99 over its target for 15 min at ≥ 0.1 req/s. Pool wait over 1 s starts as a dashboard and rule only, until HHP brings its p99 under about 2 s. A missing scrape for 10 min warns.
+    - [X] "Server listening" and the log file's path printed through tracing as well as stdout; the log path stated in =specs/CLI/server.md= § =ah server start=. Landed in 9f8f05e3c2.
+    - [ ] Harness (lead): =crates/ah-hub-loadgen= and =bench/hub-hot-paths/= per HPA-AREQ3: seeds a hub, replays the reference workload (appends, SSE followers, late joiners, watch cards, the sidebar, =SessionContext=, inbox and TUI polls), reports p50/p99/p99.9 per target, and samples the hub's CPU, read bytes, RSS and the watchdog's lateness.
+    - [X] Baseline (lead): the harness run on =agents= at the tip before HHP-M2, recorded in this file.
+
+      Measured 2026-11-25 08:20–08:27 local on xps-nixos (12 cores, load
+      3.7 at the start; the hub pinned to cores 0–3, the load generator to
+      4–7). The hub was =agents= aab7e28ff0, before any HHP-M2 fix. The
+      load generator was hub-hot-path-perf c7aca9a109, including the
+      start-time measurement of 00f87d1bd2. Scale 0.05: 1,000 historical
+      and 100 active sessions, 20 appending, 50 followers, 20 WebUI clients
+      with 3 watch cards each, 30 CLI pollers, 5 FM25 schedulers; 30 s
+      warm-up, 300 s measured.
+
+      | Path               | count | errors | incomplete |    p50 |    p99 | target p99 |
+      |--------------------+-------+--------+------------+--------+--------+------------|
+      | append             |  3231 |      0 |          0 | 735 ms | 3.49 s |      10 ms |
+      | fanout             |  8143 |      0 |          0 | 786 ms | 3.31 s |      20 ms |
+      | follow_first_event |    39 |      0 |          1 | 484 ms | 60.9 s |      50 ms |
+      | load_get_session   |    39 |      0 |          0 | 702 ms | 4.31 s |     100 ms |
+      | load_recent        |    59 |      0 |          0 | 518 ms | 3.24 s |     100 ms |
+      | list_running       |   903 |      0 |          0 | 791 ms | 3.69 s |      20 ms |
+      | list_page_50       |   201 |      0 |          0 | 16.6 s | 22.2 s |     100 ms |
+      | list_sidebar_200   |   100 |     78 |          0 | 60.0 s | 60.0 s |     100 ms |
+      | inbox              |  3122 |      0 |          0 | 147 ms | 1.09 s |      50 ms |
+      | watch_first_frame  |   237 |      0 |          0 | 750 ms | 4.39 s |      50 ms |
+
+      Whole hub:
+      - CPU 3.89 of 4 pinned cores.
+      - Read syscalls 99.6 MB/s, nearly all served from the page cache
+        (disk 0.01 MB/s).
+      - Ingest 36.9 KB/s, so 2,632 bytes read per byte ingested.
+      - Max RSS 2.1 GB.
+
+      78 of the 100 sidebar polls (=perPage=200=) timed out at the 60 s
+      request timeout: per-row history rebuilds (L1, X1). Every target is
+      missed by one to three orders of magnitude, as in production on
+      2026-11-24 (3.3 cores, about 1,400 bytes read per byte ingested).
+      JSON report: xps-nixos:/var/tmp/hub-perf-baseline/report-20261125T062022Z.json.
+    - [ ] CI: a scaled-down harness run (factor 0.05) in CI, failing on a regression of more than 25 % against the CI host's stored baseline. Owner: hub-perf-obs (branch hub-perf-obs-ci-wip). =bench/hub-hot-paths/ci_gate.py= takes the median p99 of 3 repeats, gates paths with ≥ 50 samples, and fails on > 25 % and > 2 ms over the runner host's baseline, or on an error rate > 1 %. It lands report-only (=HUB_PERF_GATE= unset) and blocks once HPA-AREQ3 is approved (=HUB_PERF_GATE=enforce=). Decided 2026-11-25:
+      - Errors over 1 % on a gated path keep any baseline from being stored; they mean a broken harness or setup.
+      - Incomplete requests are stored with the first baseline, because on today's hub they are what is being tracked. A rise in a path's incomplete count fails the gate, the same as a p99 regression.
+      - The baseline is lowered after a fix only by =workflow_dispatch= =update_baseline=, never automatically.
+      - Landed report-only in agents 3bb4db3096 (hub-perf-obs 69b801123b, 2026-11-25). Its gate tests pass 20/20. The tolerance follows as e8e23416c1 (merged as 8b2d7cfa72). Incomplete counts get a tolerance: the gate fails only when a path's per-run mean rises by more than max(1, 10 %).
+
+*** Verification
+    - test_name: slow_request_is_logged_at_info_with_route_and_latency
+      description: A hub with a test route that sleeps past its target logs one INFO line naming the matched route template, the status and the latency; a fast request logs nothing at INFO.
+      status: pending
+    - test_name: blocked_worker_is_reported_by_the_watchdog
+      description: A test handler that blocks a worker for 300 ms makes the watchdog log one WARN with the lateness, and the exported lateness metric records it.
+      status: pending
+    - test_name: harness_reports_every_target
+      description: ah-hub-loadgen at factor 0.01 against a local hub completes and its JSON report has p50/p99/p99.9 for every HPA-AREQ2 target and the whole-hub samples.
+      status: pending
+
+** HHP-M2: Stop the bleeding — no history rebuild or process walk per poll
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   Small, independent changes that remove the multipliers behind today's
+   CPU (X1, X2, L1, F8). They land through the manual lane with
+   hub-defects' hot fixes, before the architecture work.
+
+*** Deliverables
+    - [ ] X1: every caller of =require_tenant_session= that reads no events uses =require_tenant_session_row=; =authorize= in =usage_summary.rs= and the watch facts reader among them. The callers that keep it are listed in the commit with why.
+    - [ ] X2: one process-liveness snapshot, refreshed on the blocking pool at most every 2 s (or from the hub's own launch registry), read in memory by all six call sites; no process walk on an async worker.
+    - [ ] L1: =attach_list_costs= reads each row's cost from the folded recording summaries in one batched query; no history load per row.
+    - [ ] F8: the watch facts reader reads status and awaiting-input from the session row.
+    - [ ] L3: =WHERE org_id = ?= (no =CAST=), using =idx_sessions_tenant*=; the exact =COUNT(*)= cached or dropped for the sidebar.
+    - [ ] F10, F11: the AHR download streamed with =ReaderStream= after copying the flushed length under the lock; the recording RPCs' =load_local_recording= on =spawn_blocking=, with a cache keyed by (path, length, mtime).
+    - [ ] L8: =/sessions/resolve= answers from metadata, without a history load.
+    - [ ] X6: compression at the fastest level; =application/x-ahr= and SSE excluded.
+
+*** Verification
+    - test_name: session_list_page_loads_no_history
+      description: GET /sessions?perPage=200 over 200 sessions with recordings leaves HISTORY_LOADS and PROCESS_TABLE_READS unchanged.
+      status: pending
+    - test_name: watch_card_tick_loads_no_history
+      description: An open /watch stream on a running session over 10 summary intervals leaves HISTORY_LOADS unchanged.
+      status: pending
+    - test_name: authorizing_a_session_request_loads_no_history
+      description: Each converted caller of require_tenant_session_row authorizes without a history load (HISTORY_LOADS), and still refuses another tenant's session.
+      status: pending
+    - test_name: no_process_walk_on_async_workers
+      description: With the process-table reader instrumented to record its thread, list, get, resolve and history loads never read it on a Tokio worker thread.
+      status: pending
+    - harness: sidebar poll p99, CPU and bytes read per byte ingested before and after, in the commit message.
+
+** HHP-M3: The roster of active sessions answers the list and the inbox
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HHP-M4 (the ActiveSession interface)
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] The roster: the map of =ActiveSession= topics (sharded, no registry-wide lock), entered on a session's first event or registration and left a bounded time after it ends; =GET /sessions?status=running= and the sidebar's first page answered from it, O(N), with no database query.
+    - [ ] History pages: keyset pagination on =(started_at, id)= with a bounded page; the =sessions= cache bounded to the roster, entries =Arc=-shared, no clone of the map and no write lock on a read path (L4).
+    - [ ] Per-row data stored when it changes, not read per request: cost (L1), reported outcome (L5).
+    - [ ] Inbox: the waiting set held in memory and updated from wait-state changes; =GET /inbox= O(waiting items) with no O(H) query; drift repair and =progress()= off the request path; an inbox SSE stream; claims check the one item (L6, L7). FM25's constraints hold (claims keyed by item id with =expiresAt= leases, the origin's wait-start, the new optional item fields); the stream's shape is sent to mgr-substrate@fm-mgr so the evaluation scheduler drops its 15 s poll.
+    - [ ] Lifecycle feed: executor and team resolved once at publish into =LifecycleRecord=; the journal epoch and cursor persisted, so a hub restart does not resync every daemon (L9).
+    - [ ] WebUI and TUI: the sidebar, =SessionContext= and the inbox follow the lifecycle and inbox streams, and poll only as a fallback at ≥ 60 s.
+    - [ ] Account limits, the hub side of ah-redundancy-audit R4 (=specs/Auto-Daemonization.md= § R4; its RA-M3 moves the wrappers onto the daemon's relay, one upstream per host). Production on 2026-11-25 (11:03–12:51 UTC): =GET /account-limits= at 597/min, the hub's busiest route, plus =sync/windows= at 279/min and =observations:batch= at 104/min. Two changes:
+      - =GET /account-limits= is answered from an in-memory view of the windows, kept current by their writes, so it costs O(accounts) with no query per request.
+      - =/account-limits/events= gets a resumable cursor (=Last-Event-ID=, =epoch:seq=, as the inbox stream has) and a usage filter, so a reconnect resumes instead of replaying the history, and the daemon relay holds one upstream per host.
+      The harness models this with =--wrappers= (default 300, polling every 30 s) and =--wrapper-streams= (default 70, each reconnecting every 5–15 min).
+
+*** Verification
+    - test_name: running_list_is_constant_in_history
+      description: With 10 running sessions and 10,000 historical sessions, GET /sessions?status=running issues no SQL query and returns the 10 running sessions.
+      status: pending
+    - test_name: inbox_read_is_independent_of_history
+      description: GET /inbox with 5 waiting sessions among 10,000 historical ones issues no query over the sessions or recording_summaries tables.
+      status: pending
+    - test_name: hub_restart_does_not_force_a_full_resync
+      description: A daemon following the lifecycle feed reconnects after a hub restart with its cursor and receives only the records it missed, without paging GET /sessions.
+      status: pending
+    - harness: list running, list history page and inbox p50/p99 at the reference workload.
+
+** HHP-M4: A topic per active session, fanned out once, resumed by sequence number
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] First, alone: the =ActiveSession= interface (metadata, =broadcast= of =Arc<EncodedEvent>=, ring of the last K events with monotonic per-session sequence numbers, the writer handle, the durable offset) and the sharded topic map, with no behaviour change. HHP-M3 and HHP-M5 start when it lands. Landed in agents cad3a05782 (hub-perf-fanout a6499ea2be, 41a45b5704, db30ac34a5; 2026-11-24T20:19:53Z).
+    - [ ] Publish: an accepted event gets its sequence number (the store's per-session seq; for daemon-uploaded sessions the daemon's =event_idx=), is pushed to the ring and broadcast at once; persistence (SQL, AHR) follows in batches through ingest's =append_events= (I9). Daemon-uploaded direct sessions, macbook-2012's dominant path, publish through the topic in this milestone; only legacy uploads whose positional history disagrees with =event_idx= stay on the history path, counted by a metric. No unbounded =events= vectors in the global caches.
+    - [ ] Numbering (decided 2026-11-24): each topic has one source, fixed at entry. STORE topics (hub-numbered sessions) use =session_events.seq=; PRODUCER topics (recorder uploads) use the producer's =event_idx=. On a PRODUCER topic the hub's own events take compound ids =p.k= (=p= the producer seq they follow, =k= counting from 1), go into the ring, and persist their anchor =p=, so history reconstruction gives the same ids. =Last-Event-ID= accepts =p= or =p.k= and resumes strictly after it. In-VM and import uploads, and any producer gap or renumbering, stay history-only, counted by =ah_hub_topic_history_only_total{reason}=. The id format is documented in the spec as opaque, ordered and resumable.
+    - [ ] Serialize once: each event's SSE frame is encoded once per redaction policy and shared as =Bytes= (F4).
+    - [ ] Late join and reconnect: =Last-Event-ID= (and =?after==) served from the ring when it covers the cursor; older history through HHP-M6's indexed read (until then, the current load, once). Subscribe before the read; dedupe by sequence number, not JSON (F2, F3).
+    - [ ] Slow consumers: on =Lagged=, the stream sends a =lagged= event (data ={"after": <seq reached>}=, as the spec names it) and continues from history; logged and counted (F6). Capacity sized by bytes.
+    - [ ] Per-topic warmth instead of the global channel (F7); topics evicted after their session ends (F5); the daemon channel's queue bounded (D1).
+    - [ ] Watch cards from the topic's metadata (F8).
+
+*** Verification
+    - test_name: reconnect_with_last_event_id_is_served_from_the_ring
+      description: A follower that disconnects and reconnects with Last-Event-ID within the ring receives exactly the missed events, with no history load (HISTORY_LOADS unchanged) and no duplicate.
+      status: pending
+    - test_name: late_joiner_has_no_gap_and_no_duplicate_under_concurrent_appends
+      description: A subscriber joining while 1,000 events are appended concurrently receives every sequence number exactly once, in order.
+      status: pending
+    - test_name: slow_consumer_is_told_lagged_and_does_not_stall_others
+      description: A subscriber that stops reading receives a lagged event once it reads again; a second subscriber's latency stays under 20 ms throughout; the publisher never waits.
+      status: pending
+    - test_name: event_is_serialized_once_for_many_subscribers
+      description: With 50 subscribers of one redaction policy, one appended event is JSON-encoded once (an encode counter).
+      status: pending
+    - harness: fan-out, follow-first-event and load-recent p50/p99 at M = 50.
+
+** HHP-M5: Ingest costs the appended bytes, with group commit
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HHP-M4 (the ActiveSession interface)
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Session existence and per-request state from the topic: no =get_session= clone, no direct-origin, generation or placement query per append (I1, I2).
+    - [ ] The topic owns its writer: no registry-wide lock per record; writers closed and synced after unlocking; the writer cap sized from N (I5).
+    - [ ] One brotli block per batch (or per 250 ms), not per record (I7).
+    - [ ] The verified length and last block's offset persisted; a reopen recovers the last block only (I6).
+    - [ ] Measured 2026-11-25 (hub-perf-ingest, debug, nixos-ci-bare-001; 100 appends, 10 sessions): about 38 ms per append, of which =index_row= (the =recordings_index= row read in =ensure_row=) is 28 ms of waiting, =hwm_commit= 5.1 ms (group commit under =FULL=), =write= 2.1 ms, =session_lookup= 1.2 ms, the session index only 0.8 ms. The row state therefore moves into memory first. A second run (WIP 2b3f423c25: debounced session index, boxed append paths) moved the ~30 ms wait into =hwm_commit= (26.4 ms, from 5.1): another SQLite writer holds the write lock. The recording-summary fold, which commits per append (I10), is the prime suspect; the next run separates lock wait from fsync.
+    - [ ] =ensure_row= only on a topic's first sight; the high-water mark kept in the topic and persisted in batches (I3); summary folds of several sessions in one transaction (I10).
+    - [ ] Session index: appends debounced per session and built on the blocking pool; index rows append-only instead of reseal-the-entry (I8), with sds3-fix.
+    - [ ] Parse once, zero-copy; batches over 1 MiB parsed on the blocking pool (I4).
+    - [ ] Finalize: off the worker on the generation path; badge attribution collected during appends (I11).
+    - [ ] SQLite under =synchronous=FULL= (HHP-M0): every derived-state write batched into few commits; =wal_autocheckpoint= ≥ 4,000 pages with a passive checkpoint on a background task (X3). The harness tables before and after batching go to agent-upgrades for the operator's reassessment of =NORMAL=.
+    - [ ] The QUIC ingest batched and on the blocking pool before it is wired into production (I12).
+
+*** Verification
+    - test_name: append_takes_no_registry_wide_lock_across_io
+      description: With one session's writer blocked in a slow fsync (a test hook), appends to 20 other sessions complete within their p99 target.
+      status: pending
+    - test_name: append_writes_one_block_per_batch
+      description: A batch of 50 records produces one AHR block, and a reader decodes all 50.
+      status: pending
+    - test_name: reopen_recovers_only_the_tail
+      description: Reopening a 100 MB recording after a clean close decodes one block (a decode counter), and after a torn final block truncates only that block.
+      status: pending
+    - test_name: bumps_arriving_together_share_a_commit
+      description: ah-local-db group commit, deterministic. 100 high-water-mark bumps queued while one commit is in flight take at most 5 commits. (How many appends share a commit end to end depends on fsync time against the arrival rate, so the handful is asserted here, not over HTTP.)
+      status: pending
+    - test_name: append_commits_are_grouped
+      description: Over HTTP, appends to 10 sessions make no more commits than appends (a commit counter). Every acknowledged frame is in the recording exactly once after a restart. Retransmits are filtered by the committed marks.
+      status: pending
+    - harness: append p50/p99/p99.9 and CPU at the reference workload, including the 600 MB recording.
+
+** HHP-M6: Late joiners read the recent past from memory and older history by index
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HHP-M4, HHP-M5
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] A sequence-number-to-block-offset index for each recording (in the AHR block index or beside it), written at append; a history page of K events reads at most the blocks that hold them, and one more (F9).
+    - [ ] =/events/history=, =/timeline= and SSE back-fill served by cursor from the ring or that index; the timeline and moment index kept incrementally at append.
+    - [ ] Recording RPCs: seek from the nearest keyframe; moments from the persisted moment index; replays cached by (path, length, mtime) (F11).
+    - [ ] The AHR format reviewed against the targets: block size, brotli level and window, measured with the harness on the 600 MB recording; a format change, if any, through =specs/AHR-Event-Fusion.md= and the recorder's compatibility rules.
+    - [ ] The SQL event rows: the recordings are the log, so the event payloads the databases hold (daemon.sqlite and history.sqlite are 40 GB each) are evaluated with sds3-fix: keep an index (sequence number, kind, time, offset) in SQL and the payload in the recording, or justify the duplication.
+
+*** Verification
+    - test_name: history_page_cost_is_independent_of_offset
+      description: A page of 500 events at the start, middle and end of a 600 MB recording decodes at most two blocks each (a decode counter).
+      status: pending
+    - test_name: seek_starts_from_nearest_keyframe
+      description: Seeking to a moment late in a long recording replays only from the keyframe before it.
+      status: pending
+    - harness: load-recent and load-older-history p50/p99, independent of recording size.
+
+** HHP-M7: The targets hold on reference hardware and in production
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HHP-M2 (first pass), HHP-M6 (final)
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The full harness run (factor 1.0) on reference-class hardware after HHP-M2 and after HHP-M6, tables recorded here.
+    - [ ] Production readings on macbook-2012 after each deploy (the same read-only readings as the introduction, plus the new latency histograms): CPU, bytes read per byte ingested, RSS, pool waits, watchdog lateness.
+    - [ ] HPA-AREQ2's targets marked met or not met, each with its reading.
+
+*** Verification
+    - harness: the full run (factor 1.0) on reference-class hardware meets every HPA-AREQ2 p99 target and whole-hub target; its JSON report and table are recorded here with the host, the load and both commits.
+    - production: a read-only reading on macbook-2012 after the HHP-M6 deploy shows the whole-hub targets (CPU, bytes read per byte ingested, RSS, no stall over 100 ms in the watchdog's histogram, pool wait p99) met for an hour of normal use.

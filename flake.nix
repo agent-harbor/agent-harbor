@@ -101,42 +101,29 @@
   # of the submodule content differs between local checkouts and CI environments.
   # Always reference the upstream GitHub URL directly (e.g., `github:owner/repo`).
   inputs = {
-    nixos-modules.url = "github:metacraft-labs/devops-modules";
+    nixos-modules = {
+      url = "github:metacraft-labs/devops-modules";
+      # See `metacraft-github-actions` below: Reprobuild comes from the pin.
+      inputs.reprobuild.follows = "";
+    };
 
-    # The `repro` the tests run (WA2b: the Reprobuild project materializer
-    # needs `repro ws projects resolve --at`, `repro ws restore` and the
-    # clone-object policies, which Reprobuild 0.2.13 introduced). It is the
-    # revision the workspace flake pins, taken the way that flake takes it:
-    # through `devops-modules`, the single source of truth for the Reprobuild
-    # revision across these repos. `nixos-modules` above pins an older
-    # Reprobuild (0.2.10) that has none of those commands, and moving it would
-    # rebuild the dev shell's world, so this second pin is used for `repro`
-    # alone. Roll it forward to the workspace flake's `devops-modules` revision
-    # (`nix flake update repro-pin`); the adapter's tests refuse a `repro`
-    # older than the minimum they name.
-    repro-pin.url = "github:metacraft-labs/devops-modules/88e4d74b07f58f341be48f2c4ddc0a28991a9028";
-
-    # NSP8 (the Reprobuild cache backend) runs `repro cache key`, `repro cache
-    # explain` and `repro cache sharing`, which Reprobuild landed on its
-    # `agents` branch on 2026-11-20 (RBC4 and RBC5 of its cache-sharing
-    # campaign). The `devops-modules` revision above pins Reprobuild
-    # 84b459ad (0.2.24 + 67 commits), which has none of them, and no
-    # `devops-modules` revision carries a Reprobuild that has `sharing` yet.
-    # So the Reprobuild input of that pin is moved to an `agents` revision.
-    # It is `4a182514ce` (0.2.33 + 92 commits). It carries `ad5041e85e`: a
-    # workspace bundle's captured shell no longer gives every activation a
-    # fresh temporary directory, which NSP7's delivered builds need to hit
-    # the cache after a restore (before it, `ah-activate.sh` had to pin
-    # TMPDIR). It also carries `c7daf6781`: `repro hooks ensure` from this
-    # dev shell bakes the Nix wrapper (`bin/reprobuild`) into the managed
-    # git hooks instead of the hidden `.reprobuild-wrapped` image. A hook
-    # that ran the hidden image had no `REPROBUILD_SOURCE_ROOT`, so on an
-    # interface-extraction cache miss the pre-push gate refused pushes with
-    # `cannot open file: repro_interface_artifacts`. The override goes once
-    # `devops-modules` takes a Reprobuild at or past this revision (the
-    # backend's tests refuse a `repro` older than 0.2.29; the NSP7 delivery
-    # tests fail on one without the bundle fix, as a compile misses).
-    repro-pin.inputs.reprobuild.url = "github:metacraft-labs/reprobuild/4a182514ce18c8a24942e2af2c07a2bf1febf64f";
+    # The `repro` the dev shell and the tests run is the organisation's
+    # single Reprobuild pin, metacraft-github-actions `pins/reprobuild.json`
+    # (nix/devshell.nix reads it with `builtins.getFlake pins.reprobuild.flakeRef`,
+    # which is pure: the reference carries `rev` and `narHash`). This
+    # repository names no Reprobuild revision of its own. The pin must stay at
+    # or past what the tests need: `ws projects resolve --at`, `ws restore`
+    # and the clone-object policies (WA2b, 0.2.13), `repro cache key`,
+    # `explain` and `sharing` (NSP8, RBC4/RBC5), `ad5041e85e` (NSP7's
+    # restored bundles hit the cache) and `c7daf6781` (`repro hooks ensure`
+    # bakes the Nix wrapper into the managed hooks); the pin has carried all
+    # of them since it was introduced (0.2.34). It is read directly rather
+    # than through `nixos-modules`, whose older revision this flake keeps for
+    # the rest of the build: moving it would rebuild the dev shell's world.
+    # That revision's own `reprobuild` input is not evaluated here, so
+    # `nixos-modules` above points it at this flake (`follows = ""`) instead
+    # of fetching it, and the lock holds no Reprobuild node.
+    metacraft-github-actions.url = "github:metacraft-labs/metacraft-github-actions/dev";
 
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
 

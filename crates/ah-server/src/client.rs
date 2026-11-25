@@ -237,6 +237,11 @@ pub struct EnsureDaemonOptions {
     /// session.
     pub version_match: PayloadVersionMatch,
     pub overall_timeout: Duration,
+    /// The per-user LaunchAgent to register when none is, for the launchd
+    /// start of macOS (DMI-AREQ1 decision D6, [`crate::launchd_start`]). Only
+    /// the `ah` CLI knows the recipe (`ah server autostart`'s); a caller
+    /// without it starts the registration on disk as it is.
+    pub launchd_registration: Option<ah_core::resident::autostart::AutostartSpec>,
 }
 
 impl EnsureDaemonOptions {
@@ -249,6 +254,7 @@ impl EnsureDaemonOptions {
             expected_version: None,
             version_match: PayloadVersionMatch::Exact,
             overall_timeout: daemon_discovery_timeout(),
+            launchd_registration: None,
         }
     }
 }
@@ -303,6 +309,51 @@ where
     .await
 }
 
+/// A way to start the daemon that is not this module's own fork+exec: the
+/// launchd start of macOS (DMI-AREQ1 decision D6,
+/// `specs/Computer-Use/Computer-Use.md` § "Which process holds the grant"),
+/// which lives with the caller that knows the LaunchAgent to start.
+///
+/// The discovery, the spawn lock, the replacement of a daemon of another
+/// build and the wait for the PID file and the control socket are this
+/// module's, unchanged, whichever spawner starts the daemon
+/// ([`ensure_daemon_running_with_spawner`]).
+pub trait DaemonSpawner: Send + Sync {
+    /// Start the daemon `opts` describes and return without waiting for it.
+    /// The daemon must publish the PID file and bind the control socket that
+    /// `opts` names; readiness is observed by polling them. An error is
+    /// returned to the caller as it is: there is no fallback to another way of
+    /// starting the daemon.
+    fn start_daemon(&self, opts: &EnsureDaemonOptions) -> Result<()>;
+}
+
+struct ExternalSpawner<'a>(&'a dyn DaemonSpawner);
+
+impl Spawner for ExternalSpawner<'_> {
+    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
+        // The in-process test mode must never start a real daemon, whoever
+        // would start it (the same refusal as [`ProductionSpawner`]).
+        if std::env::var(INPROC_ENV_VAR).is_ok() {
+            bail!(
+                "{} is set but no in-process daemon entry was provided; \
+                 use ensure_daemon_running_for_tests in test code",
+                INPROC_ENV_VAR
+            );
+        }
+        self.0.start_daemon(opts)?;
+        Ok(None)
+    }
+}
+
+/// [`ensure_daemon_running`], with `spawner` starting the daemon when none is
+/// usable instead of this module's fork+exec of `spawn_args`.
+pub async fn ensure_daemon_running_with_spawner(
+    opts: EnsureDaemonOptions,
+    spawner: &dyn DaemonSpawner,
+) -> Result<BoxedIpcStream> {
+    ensure_daemon_running_inner(opts, ExternalSpawner(spawner)).await
+}
+
 trait Spawner {
     /// Spawn the daemon. Returns `Some(waiter)` when the spawn established an
     /// event-driven readiness channel (production fork+exec path), or `None`
@@ -319,91 +370,126 @@ struct ProductionSpawner;
 
 impl Spawner for ProductionSpawner {
     fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
-        if std::env::var(INPROC_ENV_VAR).is_ok() {
-            bail!(
-                "{} is set but no in-process daemon entry was provided; \
+        let launchd = crate::launchd_start::LaunchdRoute::for_this_process(
+            opts.launchd_registration.clone(),
+        )?;
+        production_spawn(opts, launchd.as_ref())
+    }
+}
+
+/// The production start of the daemon, in order: the in-process test mode
+/// refuses; inside an agent session the session's recorder is asked
+/// (`crate::daemon_spawn_route`); on macOS launchd is asked (`launchd`,
+/// DMI-AREQ1 decision D6), with no fallback; elsewhere the daemon is
+/// fork+exec'd detached. Split out of [`ProductionSpawner`] so a test can pass
+/// a fake launchd.
+#[doc(hidden)]
+pub fn production_spawn(
+    opts: &EnsureDaemonOptions,
+    launchd: Option<&crate::launchd_start::LaunchdRoute>,
+) -> Result<Option<ReadinessWaiter>> {
+    if std::env::var(INPROC_ENV_VAR).is_ok() {
+        bail!(
+            "{} is set but no in-process daemon entry was provided; \
                  use ensure_daemon_running_for_tests in test code",
-                INPROC_ENV_VAR
-            );
-        }
-        if opts.spawn_args.is_empty() {
-            bail!("ensure_daemon_running: spawn_args must not be empty");
-        }
-        // Inside an agent session the daemon must not become part of the
-        // session's process tree (`crate::daemon_spawn_route`): the session's
-        // recorder starts it, and readiness is observed by PID-file polling.
-        if let Some(route) =
-            crate::daemon_spawn_route::DaemonSpawnRoute::for_daemon(&opts.pid_file_path)
-        {
-            route.request_spawn()?;
-            return Ok(None);
-        }
-        let prepared = PreparedSpawn::for_options(opts);
-        let opts = &EnsureDaemonOptions {
-            spawn_args: prepared.args,
-            spawn_env: prepared.env,
-            ..opts.clone()
-        };
-        // Establish a readiness channel and hand its token to the daemon via the
-        // environment. Best-effort: if channel creation fails, spawn without it
-        // and let the caller fall back to PID-file polling.
-        let channel = match ReadinessChannel::new() {
-            Ok(ch) => Some(ch),
-            Err(err) => {
-                warn!(
-                    ?err,
-                    "could not create readiness channel; falling back to PID-file polling"
-                );
-                None
-            }
-        };
-
-        // Drop any inherited stale token (its fd number / event name is
-        // meaningless to the new child) and append the fresh one last so it wins.
-        let mut env: Vec<(OsString, OsString)> = opts
-            .spawn_env
-            .iter()
-            .filter(|(k, _)| k != OsString::from(READY_TOKEN_ENV).as_os_str())
-            .cloned()
-            .collect();
-        if let Some(ch) = channel.as_ref() {
-            env.push((READY_TOKEN_ENV.into(), ch.token().into()));
-        }
-
-        let child = if prepared.exact_env {
-            crate::spawn::spawn_detached_exact_env(opts.spawn_args.clone(), env)?
-        } else {
-            crate::spawn::spawn_detached(opts.spawn_args.clone(), env)?
-        };
-
-        // After the fork+exec the child has inherited the (Unix) write FD, so we
-        // can now drop the launcher's writer copy and hand back the waiter.
-        let Some(channel) = channel else {
-            return Ok(None);
-        };
-        let mut waiter = channel.into_waiter();
-        // Arm death detection. On Unix the pipe's EOF already covers it and
-        // this is a no-op; on Windows it is what makes a daemon that exits
-        // during (or before) initialisation observable as `Died` immediately
-        // instead of only after the full discovery budget has elapsed. Failing
-        // to arm it is not fatal — we simply degrade to the timeout-only
-        // behaviour — so log and continue rather than failing the spawn.
-        if let Err(err) = waiter.watch_child(&child) {
+            INPROC_ENV_VAR
+        );
+    }
+    if opts.spawn_args.is_empty() {
+        bail!("ensure_daemon_running: spawn_args must not be empty");
+    }
+    // Inside an agent session the daemon must not become part of the
+    // session's process tree (`crate::daemon_spawn_route`): the session's
+    // recorder starts it, and readiness is observed by PID-file polling.
+    if let Some(route) =
+        crate::daemon_spawn_route::DaemonSpawnRoute::for_daemon(&opts.pid_file_path)
+    {
+        route.request_spawn()?;
+        return Ok(None);
+    }
+    if let Some(launchd) = launchd {
+        launchd.start(&opts.pid_file_path, None)?;
+        return Ok(None);
+    }
+    let prepared = PreparedSpawn::for_options(opts);
+    let opts = &EnsureDaemonOptions {
+        spawn_args: prepared.args,
+        spawn_env: prepared.env,
+        ..opts.clone()
+    };
+    // On Linux the daemon runs in a user unit of its own, which carries its
+    // memory limit, rather than in this process's cgroup (PMB-AREQ4,
+    // `crate::daemon_placement`). Readiness is then observed by PID-file
+    // polling: the readiness pipe does not cross `systemd-run`.
+    if crate::daemon_placement::start(&crate::daemon_placement::DaemonSpawn {
+        pid_file: &opts.pid_file_path,
+        args: &opts.spawn_args,
+        env: &opts.spawn_env,
+        exact_env: prepared.exact_env,
+    })?
+    .is_some()
+    {
+        return Ok(None);
+    }
+    // Establish a readiness channel and hand its token to the daemon via the
+    // environment. Best-effort: if channel creation fails, spawn without it
+    // and let the caller fall back to PID-file polling.
+    let channel = match ReadinessChannel::new() {
+        Ok(ch) => Some(ch),
+        Err(err) => {
             warn!(
                 ?err,
-                "could not watch spawned daemon for exit; a daemon that dies before \
-                 signalling readiness will surface as a timeout instead of promptly"
+                "could not create readiness channel; falling back to PID-file polling"
             );
+            None
         }
-        // Safe to drop now: `watch_child` kept its own duplicate of the handle.
-        // Dropping the detached handle neither kills the daemon nor waits for
-        // it here; it hands the daemon to a reaper thread, so a daemon that
-        // exits — during initialisation, which the retry loop below respawns,
-        // or hours later — does not stay a zombie of this launcher
-        // (`specs/Auto-Daemonization.md` § "Reaping the spawned daemon").
-        drop(child);
-        Ok(Some(waiter))
+    };
+
+    // Drop any inherited stale token (its fd number / event name is
+    // meaningless to the new child) and append the fresh one last so it wins.
+    let mut env: Vec<(OsString, OsString)> = opts
+        .spawn_env
+        .iter()
+        .filter(|(k, _)| k != OsString::from(READY_TOKEN_ENV).as_os_str())
+        .cloned()
+        .collect();
+    if let Some(ch) = channel.as_ref() {
+        env.push((READY_TOKEN_ENV.into(), ch.token().into()));
     }
+
+    let child = if prepared.exact_env {
+        crate::spawn::spawn_detached_exact_env(opts.spawn_args.clone(), env)?
+    } else {
+        crate::spawn::spawn_detached(opts.spawn_args.clone(), env)?
+    };
+
+    // After the fork+exec the child has inherited the (Unix) write FD, so we
+    // can now drop the launcher's writer copy and hand back the waiter.
+    let Some(channel) = channel else {
+        return Ok(None);
+    };
+    let mut waiter = channel.into_waiter();
+    // Arm death detection. On Unix the pipe's EOF already covers it and
+    // this is a no-op; on Windows it is what makes a daemon that exits
+    // during (or before) initialisation observable as `Died` immediately
+    // instead of only after the full discovery budget has elapsed. Failing
+    // to arm it is not fatal — we simply degrade to the timeout-only
+    // behaviour — so log and continue rather than failing the spawn.
+    if let Err(err) = waiter.watch_child(&child) {
+        warn!(
+            ?err,
+            "could not watch spawned daemon for exit; a daemon that dies before \
+                 signalling readiness will surface as a timeout instead of promptly"
+        );
+    }
+    // Safe to drop now: `watch_child` kept its own duplicate of the handle.
+    // Dropping the detached handle neither kills the daemon nor waits for
+    // it here; it hands the daemon to a reaper thread, so a daemon that
+    // exits — during initialisation, which the retry loop below respawns,
+    // or hours later — does not stay a zombie of this launcher
+    // (`specs/Auto-Daemonization.md` § "Reaping the spawned daemon").
+    drop(child);
+    Ok(Some(waiter))
 }
 
 /// Start the daemon `opts` describes, from the host's current build, without
@@ -423,6 +509,19 @@ impl Spawner for ProductionSpawner {
 /// ([`ensure_daemon_running`]), and an operator who sets it for a session sets
 /// it for the whole tree.
 pub fn spawn_daemon_for_session_tree(opts: &EnsureDaemonOptions) -> Result<()> {
+    let launchd =
+        crate::launchd_start::LaunchdRoute::for_this_process(opts.launchd_registration.clone())?;
+    spawn_daemon_for_session_tree_via(opts, launchd.as_ref())
+}
+
+/// [`spawn_daemon_for_session_tree`] with an explicit launchd route: on macOS
+/// the recorder asks launchd too, never forking the daemon (DMI-AREQ1 decision
+/// D6). Split out so a test can pass a fake launchd.
+#[doc(hidden)]
+pub fn spawn_daemon_for_session_tree_via(
+    opts: &EnsureDaemonOptions,
+    launchd: Option<&crate::launchd_start::LaunchdRoute>,
+) -> Result<()> {
     static IN_FLIGHT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if opts.spawn_args.is_empty() {
         bail!("spawn_daemon_for_session_tree: spawn_args must not be empty");
@@ -433,6 +532,9 @@ pub fn spawn_daemon_for_session_tree(opts: &EnsureDaemonOptions) -> Result<()> {
     let _one_at_a_time = IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if daemon_instance_running(&opts.pid_file_path) {
         return Ok(());
+    }
+    if let Some(launchd) = launchd {
+        return launchd.start(&opts.pid_file_path, None);
     }
     let prepared = PreparedSpawn::for_options(opts);
     // No readiness channel: the asking client polls the PID file, and an
@@ -594,9 +696,39 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
             let mismatched = opts.expected_version.as_deref().is_some_and(|expected_version| {
                 !payload_version_matches(&pf.version, expected_version, opts.version_match)
             });
+            // The previous build serving in place of this client's own build,
+            // which failed to start in place (`crate::exec_handover`'s
+            // known-bad record): replacing it would start this build's
+            // program, which execs the same previous build again
+            // (specs/Daemon-Hot-Upgrades.md § "In-place hand-over (macOS)").
+            #[cfg(unix)]
+            let substitute = if mismatched && running {
+                opts.expected_version.as_deref().and_then(|expected_version| {
+                    crate::exec_handover::serves_in_place_of_known_bad(
+                        &opts.pid_file_path,
+                        &pf.version,
+                        expected_version,
+                    )
+                })
+            } else {
+                None
+            };
+            #[cfg(not(unix))]
+            let substitute: Option<String> = None;
+            // Never displace the bundle (operator decision of 2026-11-21,
+            // specs/Computer-Use/Computer-Use.md beside decision D6): on macOS
+            // a live daemon that runs the Agent Harbor app bundle's daemon
+            // binary is never replaced by a client of another build (a
+            // Nix-store or activation-store build), whose identity the
+            // desktop grants do not follow.
+            let substitute = substitute.or_else(|| {
+                (cfg!(target_os = "macos") && mismatched && running)
+                    .then(|| bundle_daemon_keep_reason(&opts, &pf.version))
+                    .flatten()
+            });
             // A live daemon of another build is replaced only when that moves
             // the host to its current build (`crate::current_build`).
-            let replacement = if mismatched && running {
+            let replacement = if mismatched && running && substitute.is_none() {
                 let current = CurrentBuild::lookup_for_daemon(&opts.pid_file_path);
                 if let CurrentLookup::Unreadable(reason) = &current {
                     warn!(%reason, "cannot read the activation store's current build");
@@ -629,7 +761,16 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
             } else {
                 Replacement::Replace
             };
-            if mismatched && replacement != Replacement::Replace {
+            if let Some(note) = substitute {
+                warn!(
+                    pid = pf.pid,
+                    pid_version = %pf.version,
+                    expected_version = opts.expected_version.as_deref().unwrap_or_default(),
+                    "{note}"
+                );
+                live_pid_without_socket = Some(pf.pid);
+                false
+            } else if mismatched && replacement != Replacement::Replace {
                 warn!(
                     pid = pf.pid,
                     pid_version = %pf.version,
@@ -958,6 +1099,30 @@ pub fn describe_build_identity_mismatch(
         None => Some(format!(
             "daemon reports no build channel (it predates build channels); this client is {client}"
         )),
+    }
+}
+
+/// [`crate::exec_handover::app_bundle_keep_reason`] for the build the client
+/// identifies itself by (its expected payload identity, else the program it
+/// would spawn). Off Unix there is no app bundle.
+fn bundle_daemon_keep_reason(opts: &EnsureDaemonOptions, daemon_version: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let candidate = opts
+            .expected_version
+            .as_deref()
+            .and_then(crate::current_build::payload_identity_executable)
+            .or_else(|| opts.spawn_args.first().map(PathBuf::from));
+        crate::exec_handover::app_bundle_keep_reason(
+            &opts.pid_file_path,
+            daemon_version,
+            candidate.as_deref(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (opts, daemon_version);
+        None
     }
 }
 
@@ -1809,6 +1974,7 @@ mod tests {
             expected_version: None,
             version_match: PayloadVersionMatch::Exact,
             overall_timeout: Duration::from_secs(5),
+            launchd_registration: None,
         };
         let spawn_count = Arc::new(AtomicUsize::new(0));
 
@@ -1918,6 +2084,7 @@ mod tests {
             expected_version: None,
             version_match: PayloadVersionMatch::Exact,
             overall_timeout: Duration::from_secs(5),
+            launchd_registration: None,
         };
         let res = ensure_daemon_running_for_tests(opts, move |_opts| async move {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -2005,6 +2172,7 @@ mod tests {
             expected_version: None,
             version_match: PayloadVersionMatch::Exact,
             overall_timeout: Duration::from_secs(5),
+            launchd_registration: None,
         };
         let spawn_count_for_spawner = spawn_count.clone();
         let res = ensure_daemon_running_for_tests(opts, move |opts| {
@@ -2083,6 +2251,7 @@ mod tests {
             expected_version: None,
             version_match: PayloadVersionMatch::Exact,
             overall_timeout: Duration::from_secs(5),
+            launchd_registration: None,
         };
         let spawn_count_for_spawner = spawn_count.clone();
         let res = ensure_daemon_running_for_tests(opts, move |opts| {
@@ -2165,6 +2334,7 @@ mod tests {
             ),
             version_match: PayloadVersionMatch::AllowRuntimeToolDrift,
             overall_timeout: Duration::from_secs(5),
+            launchd_registration: None,
         };
         let spawn_count_for_spawner = spawn_count.clone();
         let res = ensure_daemon_running_for_tests(opts, move |opts| {
@@ -2250,6 +2420,7 @@ mod tests {
             expected_version: Some("new-build".to_string()),
             version_match: PayloadVersionMatch::AllowAny,
             overall_timeout: Duration::from_secs(5),
+            launchd_registration: None,
         };
         let spawn_count_for_spawner = spawn_count.clone();
         let res = ensure_daemon_running_for_tests(opts, move |opts| {
@@ -2296,6 +2467,188 @@ mod tests {
         let _ = accept_task.await;
     }
 
+    /// AQ7 review, defect 2: after an in-place hand-over fell back, the daemon
+    /// is the retained previous build serving in place of the build that
+    /// failed, and it publishes its own identity. A strict client of that
+    /// failed build keeps it instead of replacing it: a replacement would
+    /// start the failed build's program, which execs the same previous build,
+    /// so every client launch would restart the daemon for nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_client_of_a_build_that_failed_in_place_keeps_the_previous_build_serving() {
+        use crate::exec_handover::{BuildRecord, KnownBadBuild, previous_build_dir};
+        use std::os::unix::fs::DirBuilderExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        let control_sock = dir.path().join("daemon.sock");
+        let bundle = dir.path().join("App.app/Contents/Resources/cli/ah");
+        std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        std::fs::write(&bundle, b"the failed build").unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(previous_build_dir(&pid_file))
+            .unwrap();
+        let retained = previous_build_dir(&pid_file).join("ah-1-2");
+        std::fs::write(&retained, b"the previous build").unwrap();
+        let identity = |path: &Path| {
+            let record = BuildRecord::of_target(path).unwrap();
+            let payload = format!(
+                "0.6.17|bin:{}:{}:{}:{}:{}:{}|runtime-tools:qemu=/x",
+                path.canonicalize().unwrap().display(),
+                record.dev,
+                record.ino,
+                record.len,
+                record.mtime,
+                record.mtime_nsec
+            );
+            (record, payload)
+        };
+        let (bad, client_version) = identity(&bundle);
+        let (good, daemon_version) = identity(&retained);
+        crate::exec_handover::write_known_bad(
+            &pid_file,
+            &KnownBadBuild {
+                bad,
+                good,
+                reason: "the new build was not ready within 2s".to_string(),
+                request_id: "r".to_string(),
+                recorded_at_ms: 0,
+            },
+        )
+        .unwrap();
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .spawn()
+            .expect("spawn placeholder daemon pid");
+        let mut listener = ah_ipc::IpcListener::bind(&control_sock).unwrap();
+        let accept_task = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        crate::pidfile::write_pid_file_atomic(
+            &pid_file,
+            &crate::pidfile::DaemonPidFile {
+                pid: child.id(),
+                version: daemon_version,
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: control_sock.clone(),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+                database: None,
+                build: None,
+                commit: None,
+                log_file: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_for_spawner = spawn_count.clone();
+        let opts = EnsureDaemonOptions {
+            pid_file_path: pid_file.clone(),
+            control_sock_path: control_sock.clone(),
+            spawn_args: vec![bundle.clone().into_os_string()],
+            spawn_env: Vec::new(),
+            expected_version: Some(client_version),
+            version_match: PayloadVersionMatch::Exact,
+            overall_timeout: Duration::from_secs(5),
+            launchd_registration: None,
+        };
+        let res = ensure_daemon_running_for_tests(opts, move |_opts| {
+            spawn_count_for_spawner.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { anyhow::bail!("the test spawner must not be called") })
+        })
+        .await;
+        drop(res.expect("the previous build serving in place of the failed one is used"));
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0, "no replacement");
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "the daemon serving in place of the failed build must not be terminated"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        accept_task.abort();
+        let _ = accept_task.await;
+    }
+
+    /// Never displace the bundle (operator decision of 2026-11-21): on macOS
+    /// a strict client of a non-bundle build (here a Nix-store path; the
+    /// paths are generic and need not exist) keeps a live daemon that runs an
+    /// app bundle's daemon binary instead of replacing it.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_client_of_a_non_bundle_build_keeps_the_app_bundle_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        let control_sock = dir.path().join("daemon.sock");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .spawn()
+            .expect("spawn placeholder daemon pid");
+        let mut listener = ah_ipc::IpcListener::bind(&control_sock).unwrap();
+        let accept_task = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        crate::pidfile::write_pid_file_atomic(
+            &pid_file,
+            &crate::pidfile::DaemonPidFile {
+                pid: child.id(),
+                version: "0.6.17|bin:/Applications/Agent Harbor.app/Contents/Resources/cli/ah:1:2:3:4:5|runtime-tools:q=/x".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: control_sock.clone(),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+                database: None,
+                build: None,
+                commit: None,
+                log_file: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_for_spawner = spawn_count.clone();
+        let opts = EnsureDaemonOptions {
+            pid_file_path: pid_file.clone(),
+            control_sock_path: control_sock.clone(),
+            spawn_args: vec!["/nix/store/abc-agent-harbor/bin/ah".into()],
+            spawn_env: Vec::new(),
+            expected_version: Some(
+                "0.6.17|bin:/nix/store/abc-agent-harbor/bin/ah:6:7:8:9:10|runtime-tools:q=/x"
+                    .to_string(),
+            ),
+            version_match: PayloadVersionMatch::Exact,
+            overall_timeout: Duration::from_secs(5),
+            launchd_registration: None,
+        };
+        let res = ensure_daemon_running_for_tests(opts, move |_opts| {
+            spawn_count_for_spawner.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { anyhow::bail!("the test spawner must not be called") })
+        })
+        .await;
+        drop(res.expect("the app bundle's daemon is used"));
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0, "no replacement");
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "the app bundle's daemon must not be terminated"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        accept_task.abort();
+        let _ = accept_task.await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -2335,6 +2688,7 @@ mod tests {
             expected_version: Some("new-build".to_string()),
             version_match: PayloadVersionMatch::Exact,
             overall_timeout: Duration::from_secs(5),
+            launchd_registration: None,
         };
         let spawn_count_for_spawner = spawn_count.clone();
         let res = ensure_daemon_running_for_tests(opts, move |opts| {

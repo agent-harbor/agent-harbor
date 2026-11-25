@@ -1,0 +1,43 @@
+#+TITLE: The sandbox environment test fails under a command-traced session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor @ 33e9b62eabc (=session-archive=), gpu-server-002
+  :area: crates/sandbox-core/tests/session_sandbox_e2e.rs (=session_environment_is_exactly_the_callers=)
+  :END:
+
+* Observed
+
+  Run from a shell inside an Agent Harbor session whose commands are traced
+  (=ah agent record= with the command-trace shim: =LD_PRELOAD= of the shim,
+  =AH_CMDTRACE_SOCKET=, =POSIX_SPAWN_USEVFORK=0= in the environment),
+  =just test-rust-package-focused sandbox-core --test session_sandbox_e2e=
+  fails one test:
+
+  #+begin_example
+  FAIL sandbox-core::session_sandbox_e2e session_environment_is_exactly_the_callers
+  supervisor variables leaked in: ["AH_CMDTRACE_SOCKET", "LD_PRELOAD", "POSIX_SPAWN_USEVFORK"]
+  #+end_example
+
+  Removing the three variables with =env -u= before the run does not help:
+  the shim restores them in every process it starts, so they reach the
+  test, the sandbox's setup helper and its workload.
+
+* Expected
+
+  The test pins that a sandboxed session's environment is exactly the
+  caller's plus the sandbox's own markers. Under a traced session the
+  tracer's variables are re-added below the setup helper, which is by
+  design (tracing reaches the commands an agent runs in its sandbox). The
+  test should either run its workload outside the tracer (a clean
+  environment the shim does not re-inject into) or treat the tracer's
+  variables, when the test process itself carries them, as the caller's.
+  As it is, the test cannot pass on a host where the suite is run by a
+  recorded agent.
+
+* Notes
+
+  Found while verifying SDS3's sandbox marker (=AH_AGENT_SANDBOX=), which
+  the same test now requires; that check passes.

@@ -3,18 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 import { useLocation, type RouteSectionProps } from '@solidjs/router';
-import { Show } from 'solid-js';
 
-import { Navbar } from '../components/layout/Navbar';
-import { InboxNavigation } from '../components/common/InboxNavigation';
-import { AppFrame } from '../components/layout/AppFrame';
+import { AppShell } from '../components/layout/AppShell';
 import { HOME_PATH } from '../pages/home/config';
 import { HostedAuthGate } from '../components/platform/HostedAuthGate';
-import { InboxProvider } from '../contexts/InboxContext';
-import {
-  loadWorkspaceTemplates as loadTemplates,
-  submitWorkspaceTemplate as submitTemplate,
-} from '../lib/workspace-switcher-live';
 
 /**
  * The task details page carries its own top bar (the menu, the priority light,
@@ -26,26 +18,15 @@ const hasOwnTopBar = (pathname: string) =>
   /^\/tasks\/[^/]+/.test(pathname) ||
   // The home and Manager conversation pages share the task page's top bar.
   pathname === HOME_PATH ||
-  /^\/c\/[^/]+/.test(pathname);
+  /^\/c\/[^/]+/.test(pathname) ||
+  // The workspace index's browse page (specs/Workspace-Index.md, WSIX-AREQ4).
+  /^\/workspaces\/[^/]+\/(issues|areqs)\/?$/.test(pathname);
 
 export default function AppLayout(props: RouteSectionProps) {
   const location = useLocation();
   return (
     <HostedAuthGate>
-      <InboxProvider>
-        <AppFrame
-          navbar={
-            <Show when={!hasOwnTopBar(location.pathname)}>
-              <Navbar
-                inputRequired={<InboxNavigation />}
-                templatePicker={{ loadTemplates, onSubmit: submitTemplate }}
-              />
-            </Show>
-          }
-        >
-          {props.children}
-        </AppFrame>
-      </InboxProvider>
+      <AppShell navbar={!hasOwnTopBar(location.pathname)}>{props.children}</AppShell>
     </HostedAuthGate>
   );
 }

@@ -36,7 +36,7 @@ use sqlx::{
 };
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::Duration;
 
 // Ensure sqlx drivers are installed exactly once
@@ -66,6 +66,14 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 /// unconditionally so the policy is one value everywhere and is readable as
 /// such, instead of being platform-conditional configuration.
 ///
+/// `wal_autocheckpoint = 4000` pages (about 16 MB of WAL at 4 KiB pages). The
+/// automatic checkpoint runs inside whichever commit crosses the threshold, so
+/// a low threshold put a checkpoint in a request every ~400 KB of WAL (Hub
+/// Hot-Path Performance, audit row X3). A process that serves requests also
+/// runs [`Database::spawn_wal_checkpointer`], which checkpoints passively off
+/// the request path, and the threshold only bounds the WAL when that falls
+/// behind. The migration keeper keeps 100 pages for its bulk rewrites.
+///
 /// `journal_mode` is deliberately absent: file databases inherit the persistent
 /// WAL mode established once under the migration lock, and in-memory databases
 /// must keep their native MEMORY journal.
@@ -80,7 +88,7 @@ pub const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 4] = [
     ("busy_timeout", "PRAGMA busy_timeout = 60000"),
     ("synchronous", "PRAGMA synchronous = FULL"),
     ("fullfsync", "PRAGMA fullfsync = ON"),
-    ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 100"),
+    ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 4000"),
 ];
 
 /// Install sqlx::any drivers if not already installed.
@@ -143,10 +151,10 @@ pub async fn open_sqlite_read_only(path: &Path) -> crate::Result<AnyPool> {
             path.display()
         )));
     }
-    let key = crate::daemon_db_key::daemon_database_key(path);
-    if key.is_none() {
-        refuse_unkeyed_open_of_encrypted_file(path)?;
-    }
+    // SDS3: the daemon key this process holds or loads for the file
+    // (`crate::daemon_db_key::key_for_open`); an encrypted file it has no key
+    // for is refused here, naming the file, before anything opens it.
+    let key = crate::daemon_db_key::key_for_open_async(path).await?;
     ensure_drivers_installed();
     let url = SqliteConnectOptions::new()
         .filename(path)
@@ -546,22 +554,294 @@ const SQLITE_PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";
 /// Whether `path` is a plaintext SQLite database: a file whose header is the
 /// plain SQLite magic. A missing or empty file is not (a keyed open creates it
 /// encrypted), and neither is a SQLCipher file.
+///
+/// Safe to call while this process has the database open: the header is read
+/// through SQLite's own file layer ([`read_sqlite_file_prefix`]).
 pub fn sqlite_file_is_plaintext(path: &Path) -> std::io::Result<bool> {
-    use std::io::Read as _;
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
+    let mut header = [0u8; 16];
+    let read = match read_sqlite_file_prefix(path, &mut header) {
+        Ok(read) => read,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    let mut header = [0u8; 16];
-    let mut read = 0;
-    while read < header.len() {
-        match file.read(&mut header[read..])? {
-            0 => break,
-            n => read += n,
+    Ok(read == header.len() && &header == SQLITE_PLAINTEXT_HEADER)
+}
+
+/// Read the first `buffer.len()` bytes of the SQLite database file at `path`
+/// without disturbing the locks this process's connections hold on it, and
+/// return how many were read: `buffer.len()`, or fewer when the file is
+/// shorter. A missing file is [`std::io::ErrorKind::NotFound`].
+///
+/// SQLite's locks on Unix are POSIX advisory (`fcntl`) locks. They belong to
+/// the process and the file, not to a descriptor, so closing *any* descriptor
+/// of the file drops every lock the process holds on it
+/// (<https://www.sqlite.org/howtocorrupt.html>, § 2.2). Reading the header
+/// with `std::fs::File` and closing it again therefore silently released the
+/// shared lock that every connection to a WAL database holds for as long as it
+/// is open. Another process closing its last connection then took the
+/// exclusive lock, judged itself the last user and deleted `-wal` and `-shm`
+/// under this process's connections, which went on to read a stale snapshot,
+/// fail with `SQLITE_IOERR_SHORT_READ`, or checkpoint a second log into the
+/// file and corrupt it (issue
+/// `2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic`).
+/// The daemon opens its `daemon.sqlite` many times in one process, and each
+/// open looks at the header first ([`crate::daemon_db_key::key_for_open`]).
+///
+/// The read therefore goes through SQLite's default VFS
+/// (<https://www.sqlite.org/c3ref/vfs.html>, <https://www.sqlite.org/c3ref/io_methods.html>).
+/// Its Unix implementation tracks every descriptor of a file in the process
+/// and, when one is closed while locks are held, keeps it open until the
+/// last lock is released (`unixClose`, "If there are outstanding locks, do
+/// not actually close the file just yet"), which is exactly what a plain
+/// `close` cannot do. Windows locks belong to the handle that took them, so
+/// there a plain read is already harmless and is what is used.
+pub(crate) fn read_sqlite_file_prefix(path: &Path, buffer: &mut [u8]) -> std::io::Result<usize> {
+    // Not opened by SQLite at all: the error a plain open would report.
+    let length = std::fs::metadata(path)?.len();
+    let wanted = buffer.len().min(usize::try_from(length).unwrap_or(usize::MAX));
+    if wanted == 0 {
+        return Ok(0);
+    }
+    #[cfg(unix)]
+    {
+        read_through_sqlite_vfs(path, &mut buffer[..wanted])?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Read as _;
+        std::fs::File::open(path)?.read_exact(&mut buffer[..wanted])?;
+    }
+    Ok(wanted)
+}
+
+/// Read exactly `buffer.len()` bytes from the start of `path` through SQLite's
+/// default VFS ([`read_sqlite_file_prefix`] says why).
+#[cfg(unix)]
+fn read_through_sqlite_vfs(path: &Path, buffer: &mut [u8]) -> std::io::Result<()> {
+    let amount = std::os::raw::c_int::try_from(buffer.len())
+        .map_err(|_| std::io::Error::other("SQLite header read is too large"))?;
+    with_sqlite_vfs_main_file(path, |file, methods| {
+        // SAFETY: `file` is open with `methods`; `buffer` holds `amount`
+        // writable bytes.
+        let Some(read) = (unsafe { (*methods).xRead }) else {
+            return Err(std::io::Error::other("the SQLite VFS cannot read files"));
+        };
+        match unsafe { read(file, buffer.as_mut_ptr().cast(), amount, 0) } {
+            libsqlite3_sys::SQLITE_OK => Ok(()),
+            // Fewer bytes than the length just read: the file shrank.
+            libsqlite3_sys::SQLITE_IOERR_SHORT_READ => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("{} is shorter than its header", path.display()),
+            )),
+            code => Err(sqlite_vfs_error(path, "read", code)),
+        }
+    })
+}
+
+/// Copy the SQLite database file `from` (the main file only, not its `-wal`
+/// or `-shm`) to a new file `to`, and return the bytes copied, without
+/// dropping the locks this process's connections hold on `from`: on Unix it
+/// is read through SQLite's default VFS, for the reason
+/// [`read_sqlite_file_prefix`] gives (`std::fs::copy` opens and closes the
+/// source). `to` must not exist.
+pub(crate) fn copy_sqlite_main_file(from: &Path, to: &Path) -> std::io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+        let copied = with_sqlite_vfs_main_file(from, |file, methods| {
+            // SAFETY: `file` is open with `methods`.
+            let (Some(size_of), Some(read)) = (unsafe { ((*methods).xFileSize, (*methods).xRead) })
+            else {
+                return Err(std::io::Error::other("the SQLite VFS cannot read files"));
+            };
+            let mut size: libsqlite3_sys::sqlite3_int64 = 0;
+            // SAFETY: `size` is a valid out-pointer.
+            match unsafe { size_of(file, &mut size) } {
+                libsqlite3_sys::SQLITE_OK => {}
+                code => return Err(sqlite_vfs_error(from, "size", code)),
+            }
+            let size = u64::try_from(size).unwrap_or(0);
+            let mut chunk = vec![0u8; 1 << 16];
+            let mut offset = 0u64;
+            while offset < size {
+                let amount =
+                    usize::try_from((size - offset).min(chunk.len() as u64)).unwrap_or(chunk.len());
+                let start = libsqlite3_sys::sqlite3_int64::try_from(offset)
+                    .map_err(|_| std::io::Error::other("SQLite file offset overflows"))?;
+                // SAFETY: `chunk` holds at least `amount` writable bytes, and
+                // `amount` fits a `c_int` (at most 64 KiB).
+                let rc = unsafe { read(file, chunk.as_mut_ptr().cast(), amount as _, start) };
+                match rc {
+                    libsqlite3_sys::SQLITE_OK => {}
+                    libsqlite3_sys::SQLITE_IOERR_SHORT_READ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!("{} shrank while it was copied", from.display()),
+                        ));
+                    }
+                    code => return Err(sqlite_vfs_error(from, "read", code)),
+                }
+                output.write_all(&chunk[..amount])?;
+                offset += amount as u64;
+            }
+            Ok(offset)
+        })
+        .and_then(|copied| output.sync_all().map(|()| copied));
+        if copied.is_err() {
+            // No half-written copy is left to pass for a complete one.
+            drop(output);
+            let _ = std::fs::remove_file(to);
+        }
+        copied
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows locks belong to the handle that took them
+        // ([`read_sqlite_file_prefix`]).
+        if to.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} already exists", to.display()),
+            ));
+        }
+        std::fs::copy(from, to)
+    }
+}
+
+#[cfg(unix)]
+fn sqlite_vfs_error(path: &Path, what: &str, code: std::os::raw::c_int) -> std::io::Error {
+    std::io::Error::other(format!(
+        "SQLite could not {what} {}: error code {code}",
+        path.display()
+    ))
+}
+
+/// Open `path` through SQLite's default VFS as a read-only main database
+/// file, run `use_file` on it, and close it through the VFS, which keeps the
+/// descriptor open while this process holds locks on the file
+/// ([`read_sqlite_file_prefix`]). No lock is taken: the file object is used
+/// for reads only.
+#[cfg(unix)]
+fn with_sqlite_vfs_main_file<R>(
+    path: &Path,
+    use_file: impl FnOnce(
+        *mut libsqlite3_sys::sqlite3_file,
+        *const libsqlite3_sys::sqlite3_io_methods,
+    ) -> std::io::Result<R>,
+) -> std::io::Result<R> {
+    use libsqlite3_sys as ffi;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let sqlite_error = |what: &str, code: std::os::raw::c_int| sqlite_vfs_error(path, what, code);
+    // A NUL inside the path cannot name a file.
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a SQLite path cannot contain NUL",
+        ));
+    }
+    let mut given = Vec::with_capacity(bytes.len() + 1);
+    given.extend_from_slice(bytes);
+    given.push(0);
+
+    // SAFETY: `sqlite3_vfs_find(NULL)` returns the default VFS (it initializes
+    // the library itself) or NULL; the VFS is static for the process.
+    let vfs = unsafe { ffi::sqlite3_vfs_find(std::ptr::null()) };
+    if vfs.is_null() {
+        return Err(std::io::Error::other("SQLite has no default VFS"));
+    }
+    // SAFETY: `vfs` is non-null and points to a registered VFS.
+    let (size, max_pathname, full_pathname, open) = unsafe {
+        (
+            (*vfs).szOsFile,
+            (*vfs).mxPathname,
+            (*vfs).xFullPathname,
+            (*vfs).xOpen,
+        )
+    };
+    let full_pathname = full_pathname
+        .ok_or_else(|| std::io::Error::other("the SQLite VFS cannot resolve paths"))?;
+    let open = open.ok_or_else(|| std::io::Error::other("the SQLite VFS cannot open files"))?;
+
+    // SQLite never hands `xOpen` a main database's name as the caller spelled
+    // it: the pager passes what `xFullPathname` makes of it (`sqlite3PagerOpen`),
+    // an absolute path with symbolic links resolved, and the Unix `xOpen`
+    // relies on that (it opens with `O_NOFOLLOW` and asserts an absolute
+    // path). So resolve the name the same way; a `daemon.sqlite` reached
+    // through a symbolic link then reads the file SQLite's connections lock
+    // instead of failing to open. `SQLITE_OK_SYMLINK` is success with links
+    // followed (<https://www.sqlite.org/rescode.html#ok_symlink>).
+    let capacity = usize::try_from(max_pathname).unwrap_or(0).saturating_add(1);
+    let capacity_arg = std::os::raw::c_int::try_from(capacity)
+        .map_err(|_| std::io::Error::other("the SQLite VFS path limit is too large"))?;
+    // Room for the URI parameter list's terminating NULs after the name.
+    let mut name = vec![0u8; capacity + 4];
+    // SAFETY: `given` is NUL-terminated; `name` has `capacity` writable bytes.
+    let rc = unsafe {
+        full_pathname(
+            vfs,
+            given.as_ptr().cast(),
+            capacity_arg,
+            name.as_mut_ptr().cast(),
+        )
+    };
+    if rc != ffi::SQLITE_OK && rc != ffi::SQLITE_OK_SYMLINK {
+        return Err(sqlite_error("resolve", rc));
+    }
+    // A main-database filename may be followed by URI parameters, which SQLite
+    // reads up to an empty key (<https://www.sqlite.org/c3ref/create_filename.html>);
+    // the NULs after the name say there are none.
+    let length = name[..capacity].iter().position(|byte| *byte == 0).unwrap_or(capacity);
+    name.truncate(length);
+    name.extend_from_slice(&[0, 0, 0, 0]);
+
+    // The VFS's file object: `szOsFile` bytes, which begin with a
+    // `sqlite3_file`. `u64` words give it the alignment SQLite's structs need.
+    let words = usize::try_from(size).unwrap_or(0).div_ceil(8).max(1);
+    let mut storage = vec![0u64; words];
+    let file = storage.as_mut_ptr().cast::<ffi::sqlite3_file>();
+    let mut out_flags: std::os::raw::c_int = 0;
+    // SAFETY: `name` is NUL-terminated (with an empty URI parameter list) and
+    // outlives the file object; `file` points to `szOsFile` zeroed, aligned
+    // bytes; a read-only main-database open writes nothing to the file.
+    let rc = unsafe {
+        open(
+            vfs,
+            name.as_ptr().cast(),
+            file,
+            ffi::SQLITE_OPEN_READONLY | ffi::SQLITE_OPEN_MAIN_DB,
+            &mut out_flags,
+        )
+    };
+    // SAFETY: xOpen sets `pMethods` to a valid method table or NULL, whether
+    // or not it succeeded (<https://www.sqlite.org/c3ref/io_methods.html>).
+    let methods = unsafe { (*file).pMethods };
+    let result = if rc & 0xff == ffi::SQLITE_CANTOPEN && matches!(path.try_exists(), Ok(false)) {
+        // Removed since the length was read: the error a plain open reports,
+        // which callers take for "no database yet".
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} no longer exists", path.display()),
+        ))
+    } else if rc != ffi::SQLITE_OK {
+        Err(sqlite_error("open", rc))
+    } else if methods.is_null() {
+        Err(std::io::Error::other("the SQLite VFS opened no file"))
+    } else {
+        use_file(file, methods)
+    };
+    if !methods.is_null() {
+        // SAFETY: an opened file is closed exactly once, through its own
+        // method table. `unixClose` keeps the descriptor open while this
+        // process holds locks on the file, so no lock is dropped.
+        if let Some(close) = unsafe { (*methods).xClose } {
+            unsafe { close(file) };
         }
     }
-    Ok(read == header.len() && &header == SQLITE_PLAINTEXT_HEADER)
+    drop(storage);
+    result
 }
 
 /// `options` keyed with `key`, when there is one.
@@ -615,25 +895,6 @@ async fn convert_plaintext_sqlite_file(url: &str, key: &DatabaseKey) -> crate::R
     }
 }
 
-/// Refuse an open without a key of a SQLite file that is not plaintext: a
-/// SQLCipher file (SDS3, the encrypted `daemon.sqlite`), or a file that is not
-/// a database at all. Without this, the open would fail deep in the migration
-/// path with SQLite's "file is not a database", which names neither the file
-/// nor the remedy. A missing or empty file passes (the open creates it).
-fn refuse_unkeyed_open_of_encrypted_file(path: &Path) -> crate::Result<()> {
-    let length = match std::fs::metadata(path) {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(crate::Error::Io(error)),
-    };
-    if length == 0 || sqlite_file_is_plaintext(path).map_err(crate::Error::Io)? {
-        return Ok(());
-    }
-    Err(crate::Error::EncryptedWithoutKey {
-        path: path.to_path_buf(),
-    })
-}
-
 /// Whether the SQLite file behind `url` exists, is in WAL mode and is already
 /// at this build's schema ([`ah_db_migrations::sqlite_migrations_are_current`]),
 /// judged through one read-only connection without the migration lock. Every
@@ -673,13 +934,17 @@ async fn sqlite_file_is_current(url: &str, key: Option<&DatabaseKey>) -> bool {
         if !journal_mode.eq_ignore_ascii_case("wal") {
             return Some(false);
         }
-        ah_db_migrations::sqlite_migrations_are_current(
+        let current = ah_db_migrations::sqlite_migrations_are_current(
             &mut connection,
             &SQLITE_MIGRATOR,
             &crate::migrations::MIGRATION_CONFIG,
         )
         .await
-        .ok()
+        .ok()?;
+        if current && deferred_migrations::test_extra_migration_enabled() {
+            return deferred_migrations::test_extra_migration_applied(&mut connection).await;
+        }
+        Some(current)
     }
     .await
     .unwrap_or(false);
@@ -760,6 +1025,162 @@ fn sqlite_migration_connect_options(url: &str) -> crate::Result<SqliteConnectOpt
         .pragma("synchronous", "FULL")
         .pragma("fullfsync", "ON")
         .pragma("wal_autocheckpoint", "100"))
+}
+
+/// Migrations held back until an in-place hand-over commits
+/// (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)", step 6,
+/// "The database"; DBISO-AREQ1).
+///
+/// The image an in-place exec starts as the new build may still be replaced
+/// by the previous build until it commits; a migration it applied before that
+/// would leave the previous build a database it refuses. So such an image
+/// calls [`defer`] first: every open then leaves the schema as it finds it
+/// (it still opens the file, converts a plaintext file under the daemon key
+/// and sets WAL, none of which the previous build refuses) and records what it
+/// owes. At the commit point the image calls [`apply`], which runs them.
+pub mod deferred_migrations {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use sqlx::postgres::PgConnectOptions;
+
+    use super::{DatabaseKey, PoolConfig};
+
+    static DEFERRING: AtomicBool = AtomicBool::new(false);
+    static TEST_EXTRA_MIGRATION: AtomicBool = AtomicBool::new(false);
+
+    /// The table the test-only extra migration creates
+    /// ([`enable_test_extra_migration`]).
+    pub const TEST_EXTRA_MIGRATION_TABLE: &str = "ah_test_exec_handover_extra_migration";
+
+    enum Owed {
+        Sqlite {
+            url: String,
+            config: PoolConfig,
+            key: Option<DatabaseKey>,
+        },
+        Postgres {
+            options: Box<PgConnectOptions>,
+            connect_timeout: Duration,
+        },
+    }
+
+    static OWED: Mutex<Vec<Owed>> = Mutex::new(Vec::new());
+
+    /// Hold back every migration of this process until [`apply`].
+    pub fn defer() {
+        DEFERRING.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether migrations are held back now.
+    pub fn deferring() -> bool {
+        DEFERRING.load(Ordering::SeqCst)
+    }
+
+    /// Test hook: make every SQLite database of this process owe one more
+    /// migration, which creates [`TEST_EXTRA_MIGRATION_TABLE`], as a build
+    /// that adds a migration does. Only a test of the in-place hand-over turns
+    /// it on, and only in the image started as the new build.
+    pub fn enable_test_extra_migration() {
+        TEST_EXTRA_MIGRATION.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn test_extra_migration_enabled() -> bool {
+        TEST_EXTRA_MIGRATION.load(Ordering::SeqCst)
+    }
+
+    pub(super) async fn test_extra_migration_applied(
+        connection: &mut sqlx::SqliteConnection,
+    ) -> Option<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(TEST_EXTRA_MIGRATION_TABLE)
+        .fetch_one(connection)
+        .await
+        .ok()?;
+        Some(count > 0)
+    }
+
+    pub(super) async fn apply_test_extra_migration(
+        connection: &mut sqlx::SqliteConnection,
+    ) -> crate::Result<()> {
+        if !test_extra_migration_enabled() {
+            return Ok(());
+        }
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS {TEST_EXTRA_MIGRATION_TABLE} (applied_at INTEGER)"
+        ))
+        .execute(connection)
+        .await
+        .map_err(|e| crate::Error::generic(format!("the test extra migration failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Record the migrations of the SQLite file at `url` as owed when they
+    /// are held back; `false` (migrate now) otherwise.
+    pub(super) fn defer_sqlite(url: &str, config: &PoolConfig, key: Option<&DatabaseKey>) -> bool {
+        if !deferring() {
+            return false;
+        }
+        let mut owed = OWED.lock().unwrap_or_else(|p| p.into_inner());
+        if !owed.iter().any(|o| matches!(o, Owed::Sqlite { url: u, .. } if u == url)) {
+            owed.push(Owed::Sqlite {
+                url: url.to_string(),
+                config: config.clone(),
+                key: key.cloned(),
+            });
+        }
+        true
+    }
+
+    /// [`defer_sqlite`] for a PostgreSQL database.
+    pub(super) fn defer_postgres(options: &PgConnectOptions, connect_timeout: Duration) -> bool {
+        if !deferring() {
+            return false;
+        }
+        OWED.lock().unwrap_or_else(|p| p.into_inner()).push(Owed::Postgres {
+            options: Box::new(options.clone()),
+            connect_timeout,
+        });
+        true
+    }
+
+    /// Stop holding migrations back, and run every one owed, each under its
+    /// database's migration lock as an open does.
+    ///
+    /// # Errors
+    /// A migration fails.
+    pub async fn apply() -> crate::Result<()> {
+        DEFERRING.store(false, Ordering::SeqCst);
+        let owed = std::mem::take(&mut *OWED.lock().unwrap_or_else(|p| p.into_inner()));
+        for owed in owed {
+            match owed {
+                Owed::Sqlite { url, config, key } => {
+                    let _lock = super::acquire_sqlite_migration_lock(&url, None).await?;
+                    let pool =
+                        super::connect_sqlite_migration_pool(&url, &config, key.as_ref()).await?;
+                    {
+                        let mut connection = pool.acquire().await.map_err(|e| {
+                            crate::Error::generic(format!(
+                                "Failed to acquire SQLite migration connection: {e}"
+                            ))
+                        })?;
+                        super::run_sqlite_migrations(&mut connection, &super::SQLITE_MIGRATOR)
+                            .await?;
+                        apply_test_extra_migration(&mut connection).await?;
+                    }
+                    pool.close().await;
+                }
+                Owed::Postgres {
+                    options,
+                    connect_timeout,
+                } => super::recreate_and_migrate_postgres(*options, connect_timeout).await?,
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Open the single-connection pool the SQLite open path migrates through.
@@ -1439,6 +1860,16 @@ async fn ensure_no_hosted_security_layer(options: &PgConnectOptions) -> crate::R
     Ok(())
 }
 
+/// A `sqlx` pool log level (a `log::LevelFilter`) by name. `log` is not a
+/// dependency of this crate, whose dependency list the platform workspace's
+/// lock also records, so the type is inferred from the setter it is passed to.
+fn sqlx_level<L: std::str::FromStr>(name: &str) -> L
+where
+    L::Err: std::fmt::Debug,
+{
+    name.parse().expect("a valid log level name")
+}
+
 /// Connections in [`Database::read_pool`] of a SQLite file database. A few
 /// suffice: its reads are point lookups that take milliseconds.
 const SQLITE_READ_POOL_CONNECTIONS: u32 = 4;
@@ -1454,6 +1885,11 @@ fn sqlite_read_only_pool(connect_options: AnyConnectOptions, key: Option<Databas
         .min_connections(0)
         .max_connections(SQLITE_READ_POOL_CONNECTIONS)
         .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+        // HHP-M1: acquisitions reported at DEBUG, and slow ones (over 1 s) at
+        // WARN with that threshold, mark this pool's acquisitions as the read
+        // pool's (`ah_logging::hub_perf::pool_of_acquire`).
+        .acquire_time_level(sqlx_level("debug"))
+        .acquire_slow_threshold(Duration::from_secs(1))
         .idle_timeout(Duration::from_secs(600))
         .after_connect(move |conn, _meta| {
             let key = key.clone();
@@ -1516,6 +1952,10 @@ pub struct Database {
     /// Change notification for the account limits tables, shared by the
     /// clones of this handle (`crate::account_limit_changes`).
     account_limit_changes: Arc<crate::account_limit_changes::AccountLimitChanges>,
+    /// The group committer of recording high-water marks, started on first
+    /// use and shared by the clones of this handle
+    /// ([`Database::bump_acknowledged_seq_grouped`]).
+    hwm_committer: Arc<OnceLock<crate::group_commit::HwmCommitter>>,
 }
 
 impl Database {
@@ -1799,18 +2239,17 @@ impl Database {
                 ));
             }
 
-            // SDS3: an open of the file this process holds the daemon key for
-            // (the daemon, or a child it handed the key to) is keyed with it,
-            // whichever opener asks (`crate::daemon_db_key`). Any other
-            // unkeyed open of an encrypted file fails here, naming the file,
-            // before anything touches it.
+            // SDS3: an open of a daemon database is keyed with the daemon key
+            // this process holds, was handed, or loads now, whichever opener
+            // asks (`crate::daemon_db_key::key_for_open`). Such a key never
+            // converts a plaintext file: only a key passed explicitly (the
+            // daemon's start-time open) does. An encrypted file this process
+            // has no key for fails here, naming the file, before anything
+            // touches it.
             let mut key = key;
             if key.is_none() && backend == DatabaseBackend::Sqlite && !is_in_memory {
                 if let Some(path) = sqlite_file_path_from_url(url)? {
-                    key = crate::daemon_db_key::daemon_database_key(&path);
-                    if key.is_none() {
-                        refuse_unkeyed_open_of_encrypted_file(&path)?;
-                    }
+                    key = crate::daemon_db_key::key_for_open_async(&path).await?;
                 }
             }
 
@@ -1843,6 +2282,14 @@ impl Database {
             let already_current = backend == DatabaseBackend::Sqlite
                 && !is_in_memory
                 && sqlite_file_is_current(&migration_url, key.as_ref()).await;
+            // Only an existing file's migrations can be held back: a new file
+            // is no build's state yet, and needs its schema to be used at all.
+            let file_existed = backend == DatabaseBackend::Sqlite
+                && !is_in_memory
+                && sqlite_file_path_from_url(&migration_url)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|path| path.is_file());
 
             let _sqlite_migration_lock =
                 if backend == DatabaseBackend::Sqlite && !is_in_memory && !already_current {
@@ -1885,13 +2332,24 @@ impl Database {
                     ensure_sqlite_file_uses_wal(&sqlite_pool).await?;
                 }
 
+                // An image started by an in-place hand-over migrates only
+                // once the hand-over is committed (`deferred_migrations`).
+                if file_existed
+                    && deferred_migrations::defer_sqlite(&migration_url, config, key.as_ref())
                 {
+                    tracing::info!(
+                        url = %migration_url,
+                        "the migrations of this database are deferred until the in-place \
+                         hand-over commits"
+                    );
+                } else {
                     let mut connection = sqlite_pool.acquire().await.map_err(|e| {
                         crate::Error::generic(format!(
                             "Failed to acquire SQLite migration connection: {e}"
                         ))
                     })?;
                     run_sqlite_migrations(&mut connection, &SQLITE_MIGRATOR).await?;
+                    deferred_migrations::apply_test_extra_migration(&mut connection).await?;
                 }
 
                 // For in-memory databases, keep the pool alive to maintain the shared memory database
@@ -1911,11 +2369,10 @@ impl Database {
                 // rejects); the portable set lives in `./migrations/postgres`.
                 let pg_options = PgConnectOptions::from_str(url)
                     .map_err(|e| crate::Error::generic(format!("Invalid PostgreSQL URL: {}", e)))?;
-                recreate_and_migrate_postgres(
-                    pg_options,
-                    Duration::from_secs(config.connect_timeout),
-                )
-                .await?;
+                let connect_timeout = Duration::from_secs(config.connect_timeout);
+                if !deferred_migrations::defer_postgres(&pg_options, connect_timeout) {
+                    recreate_and_migrate_postgres(pg_options, connect_timeout).await?;
+                }
                 None
             };
 
@@ -1937,7 +2394,12 @@ impl Database {
             let mut pool_options = AnyPoolOptions::new()
                 .min_connections(config.min_connections)
                 .max_connections(config.max_connections)
-                .acquire_timeout(Duration::from_secs(config.connect_timeout));
+                .acquire_timeout(Duration::from_secs(config.connect_timeout))
+                // HHP-M1: report every acquisition at TRACE, which marks this
+                // pool's acquisitions as the main pool's
+                // (`ah_logging::hub_perf::pool_of_acquire`); nothing logs them
+                // unless the subscriber's metrics layer or `RUST_LOG` asks.
+                .acquire_time_level(sqlx_level("trace"));
 
             if let Some(max_lifetime) = config.max_lifetime {
                 pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
@@ -2033,6 +2495,7 @@ impl Database {
                 single_owner_postgres: false,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
                 account_limit_changes: Default::default(),
+                hwm_committer: Default::default(),
             })
         })
     }
@@ -2061,7 +2524,9 @@ impl Database {
         let mut pool_options = AnyPoolOptions::new()
             .min_connections(config.min_connections)
             .max_connections(config.max_connections)
-            .acquire_timeout(Duration::from_secs(config.connect_timeout));
+            .acquire_timeout(Duration::from_secs(config.connect_timeout))
+            // HHP-M1: timed as the main pool (see `Database::connect`).
+            .acquire_time_level(sqlx_level("trace"));
         if let Some(max_lifetime) = config.max_lifetime {
             pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
         }
@@ -2111,6 +2576,7 @@ impl Database {
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
+            hwm_committer: Default::default(),
         })
     }
 
@@ -2169,6 +2635,99 @@ impl Database {
     /// in-memory SQLite database, it is [`Database::pool`].
     pub fn read_pool(&self) -> &AnyPool {
         self.sqlite_read_pool.as_ref().unwrap_or(&self.pool)
+    }
+
+    /// Raise `session_id`'s recording high-water mark to `seq` (never lower
+    /// it), creating its `recordings_index` row at `events_ahr_path` if it
+    /// has none, and return once that is durable, committed together with
+    /// the bumps of every other append that arrived meanwhile (HHP-M5,
+    /// `crate::group_commit`). Must be called within a Tokio runtime; the
+    /// committer starts on the first call. When the committer's task is gone
+    /// (the runtime it started on has ended) the bump is committed alone.
+    pub async fn bump_acknowledged_seq_grouped(
+        &self,
+        session_id: &str,
+        events_ahr_path: &str,
+        seq: i64,
+    ) -> crate::Result<()> {
+        let committer = self
+            .hwm_committer
+            .get_or_init(|| crate::group_commit::HwmCommitter::spawn(self.pool.clone()));
+        match committer.bump(session_id, events_ahr_path, seq).await {
+            Some(result) => result,
+            None => {
+                let store = crate::models::RecordingsIndexStore::new(&self.pool);
+                store.ensure_row(session_id, events_ahr_path).await?;
+                store.bump_acknowledged_seq(session_id, seq).await
+            }
+        }
+    }
+
+    /// The transactions the high-water-mark group committer has committed:
+    /// 0 before its first use.
+    pub fn hwm_group_commits(&self) -> u64 {
+        self.hwm_committer.get().map_or(0, crate::group_commit::HwmCommitter::commits)
+    }
+
+    /// Where the high-water-mark group commits so far spent their time
+    /// (acquiring a connection, waiting for SQLite's write lock in their
+    /// statements, committing): what separates waiting for another writer
+    /// from the fsync itself (HHP-M5).
+    pub fn hwm_commit_breakdown(&self) -> crate::group_commit::CommitBreakdown {
+        self.hwm_committer
+            .get()
+            .map(crate::group_commit::HwmCommitter::breakdown)
+            .unwrap_or_default()
+    }
+
+    /// Start a task that runs `PRAGMA wal_checkpoint(PASSIVE)` every
+    /// `interval` on a SQLite file database, so the WAL is copied back into
+    /// the database off the request path instead of inside whichever commit
+    /// crosses `wal_autocheckpoint` (HHP-M5, audit row X3). A passive
+    /// checkpoint never waits for readers or writers. `None` on PostgreSQL
+    /// and in-memory SQLite, which have no WAL file. The task ends when the
+    /// pool closes; checkpoints slower than a second are logged.
+    pub fn spawn_wal_checkpointer(
+        &self,
+        interval: Duration,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.backend != DatabaseBackend::Sqlite || self.sqlite_read_pool.is_none() {
+            return None;
+        }
+        let pool = self.pool.clone();
+        Some(tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticks.tick().await;
+            loop {
+                ticks.tick().await;
+                if pool.is_closed() {
+                    return;
+                }
+                let started = std::time::Instant::now();
+                let outcome = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)").execute(&pool).await;
+                let elapsed = started.elapsed();
+                // Recorded as `ah_hub_db_checkpoint_duration_seconds` by the
+                // subscriber's metrics layer (`crate::group_commit`).
+                tracing::trace!(
+                    target: crate::PERF_TARGET,
+                    event = crate::group_commit::DB_CHECKPOINT_EVENT,
+                    pool = crate::group_commit::MAIN_POOL,
+                    mode = "passive",
+                    elapsed_secs = elapsed.as_secs_f64(),
+                    ok = outcome.is_ok(),
+                    "SQLite WAL checkpoint"
+                );
+                match outcome {
+                    Ok(_) if elapsed >= Duration::from_secs(1) => tracing::info!(
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        "SQLite passive WAL checkpoint was slow"
+                    ),
+                    Ok(_) => {}
+                    Err(error) => tracing::debug!(%error, "SQLite passive WAL checkpoint failed"),
+                }
+            }
+        }))
     }
 
     /// The account limits tables' change notification of this database
@@ -2575,7 +3134,9 @@ impl Database {
         let mut pool_options = AnyPoolOptions::new()
             .min_connections(config.pool.min_connections)
             .max_connections(config.pool.max_connections)
-            .acquire_timeout(Duration::from_secs(config.pool.connect_timeout));
+            .acquire_timeout(Duration::from_secs(config.pool.connect_timeout))
+            // HHP-M1: timed as the main pool (see `Database::connect`).
+            .acquire_time_level(sqlx_level("trace"));
 
         if let Some(max_lifetime) = config.pool.max_lifetime {
             pool_options = pool_options.max_lifetime(Duration::from_secs(max_lifetime));
@@ -2599,6 +3160,7 @@ impl Database {
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
+            hwm_committer: Default::default(),
         })
     }
 
@@ -3283,7 +3845,28 @@ mod tests {
         }
     }
 
+    /// The runtime pool's `wal_autocheckpoint` (`SQLITE_RUNTIME_CONNECTION_PRAGMAS`).
+    const RUNTIME_WAL_AUTOCHECKPOINT_PAGES: i64 = 4000;
+    /// The migration connections' `wal_autocheckpoint`
+    /// (`sqlite_migration_connect_options`).
+    const MIGRATION_WAL_AUTOCHECKPOINT_PAGES: i64 = 100;
+
     fn assert_runtime_sqlite_pragmas(actual: &RuntimeSqlitePragmas, expected_journal_mode: &str) {
+        assert_durable_sqlite_pragmas(
+            actual,
+            expected_journal_mode,
+            RUNTIME_WAL_AUTOCHECKPOINT_PAGES,
+        );
+    }
+
+    /// The durability policy every SQLite connection carries, with the
+    /// `wal_autocheckpoint` of its kind of connection: the runtime pool's is
+    /// raised for HHP-M5, while migrations keep a small WAL.
+    fn assert_durable_sqlite_pragmas(
+        actual: &RuntimeSqlitePragmas,
+        expected_journal_mode: &str,
+        expected_wal_autocheckpoint: i64,
+    ) {
         assert_eq!(
             actual.journal_mode.to_ascii_lowercase(),
             expected_journal_mode,
@@ -3299,8 +3882,8 @@ mod tests {
             "busy timeout must be 60 seconds"
         );
         assert_eq!(
-            actual.wal_autocheckpoint, 100,
-            "runtime WAL autocheckpoint must be 100 pages"
+            actual.wal_autocheckpoint, expected_wal_autocheckpoint,
+            "WAL autocheckpoint must be {expected_wal_autocheckpoint} pages"
         );
     }
 
@@ -3479,7 +4062,7 @@ mod tests {
                 ("busy_timeout", "PRAGMA busy_timeout = 60000"),
                 ("synchronous", "PRAGMA synchronous = FULL"),
                 ("fullfsync", "PRAGMA fullfsync = ON"),
-                ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 100"),
+                ("wal_autocheckpoint", "PRAGMA wal_autocheckpoint = 4000"),
             ],
             "runtime SQLite configuration must stay ordered and must not reassert persistent WAL mode"
         );
@@ -3679,7 +4262,11 @@ mod tests {
                             .await?,
                     };
                     log.record(format!("{mode} {phase} real migrations: {pragmas:?}"));
-                    assert_runtime_sqlite_pragmas(&pragmas, mode);
+                    assert_durable_sqlite_pragmas(
+                        &pragmas,
+                        mode,
+                        MIGRATION_WAL_AUTOCHECKPOINT_PAGES,
+                    );
                     if phase == "after" {
                         let count: i64 = sqlx::query_scalar(&format!(
                             "SELECT COUNT(*) FROM {} WHERE success = TRUE",
@@ -3712,6 +4299,60 @@ mod tests {
             .expect("open the migration lock");
         lock.lock_exclusive().expect("hold the migration lock");
         lock
+    }
+
+    /// Migrations held back for an in-place hand-over
+    /// ([`deferred_migrations`]): while deferring, an open of an existing
+    /// file that owes a migration (here the test-only extra one) leaves its
+    /// schema as it was; [`deferred_migrations::apply`] runs it. A new file is
+    /// migrated at once, deferring or not. This test changes the process-wide
+    /// state, which nextest gives each test a process of its own for.
+    ///
+    /// @tag database
+    #[tokio::test]
+    async fn deferred_migrations_leave_an_existing_schema_until_applied() {
+        let mut log = TestLog::new("sqlite-deferred-migrations");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("daemon.sqlite");
+        Database::open_sqlite_path(&db, &PoolConfig::default())
+            .await
+            .expect("create and migrate the database")
+            .close()
+            .await;
+        let has_extra = |path: std::path::PathBuf| async move {
+            let options = sqlite_connect_options(&sqlite_url_from_path(&path).unwrap())
+                .unwrap()
+                .read_only(true);
+            let mut connection = sqlx::ConnectOptions::connect(&options).await.unwrap();
+            let applied = deferred_migrations::test_extra_migration_applied(&mut connection)
+                .await
+                .unwrap();
+            let _ = sqlx::Connection::close(connection).await;
+            applied
+        };
+        deferred_migrations::enable_test_extra_migration();
+        deferred_migrations::defer();
+        let fresh = dir.path().join("fresh.sqlite");
+        for path in [&db, &fresh] {
+            Database::open_sqlite_path(path, &PoolConfig::default())
+                .await
+                .expect("open while deferring")
+                .close()
+                .await;
+        }
+        let before = (has_extra(db.clone()).await, has_extra(fresh.clone()).await);
+        deferred_migrations::apply().await.expect("apply the deferred migrations");
+        let after = has_extra(db.clone()).await;
+        log.record(format!(
+            "existing/fresh before apply: {before:?}; existing after: {after}"
+        ));
+        assert_eq!(
+            before,
+            (false, true),
+            "an existing file keeps its schema while deferring; a new file is migrated"
+        );
+        assert!(after, "apply runs the held-back migration");
+        assert!(!deferred_migrations::deferring());
     }
 
     /// An open of a file this build already migrated takes no migration lock,
@@ -4218,5 +4859,39 @@ mod tests {
         assert_eq!(sum, 3, "a read after the commit sees it");
         drop(held);
         db.close().await;
+    }
+
+    /// The header read goes through SQLite's VFS, which opens a main database
+    /// with `O_NOFOLLOW` and so must be given the resolved path, as SQLite's
+    /// pager gives it. A plaintext database reached through a symbolic link is
+    /// read (a plain `std::fs::File` followed the link, and so must this); a
+    /// missing, empty or short file is not plaintext and is no error.
+    #[cfg(unix)]
+    #[test]
+    fn the_header_read_follows_links_and_takes_short_files_for_not_plaintext() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let real = directory.path().join("real.sqlite");
+        rusqlite::Connection::open(&real)
+            .and_then(|connection| connection.execute_batch("CREATE TABLE t (x INTEGER);"))
+            .expect("create a plaintext database");
+        let link = directory.path().join("link.sqlite");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(sqlite_file_is_plaintext(&real).expect("direct header"));
+        assert!(sqlite_file_is_plaintext(&link).expect("header through a symlink"));
+
+        let missing = directory.path().join("missing.sqlite");
+        assert!(!sqlite_file_is_plaintext(&missing).expect("missing file"));
+        let empty = directory.path().join("empty.sqlite");
+        std::fs::write(&empty, b"").expect("empty file");
+        assert!(!sqlite_file_is_plaintext(&empty).expect("empty file"));
+        let short = directory.path().join("short.sqlite");
+        std::fs::write(&short, b"SQLite").expect("short file");
+        assert!(!sqlite_file_is_plaintext(&short).expect("short file"));
+        let mut prefix = [0u8; 16];
+        assert_eq!(
+            read_sqlite_file_prefix(&short, &mut prefix).expect("short prefix"),
+            6
+        );
+        assert_eq!(&prefix[..6], b"SQLite");
     }
 }

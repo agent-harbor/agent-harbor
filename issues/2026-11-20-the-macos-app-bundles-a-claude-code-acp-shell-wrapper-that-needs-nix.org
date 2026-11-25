@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fix on agents (K1 (a), 2026-11-23) fails on the signed app: the RunAsNode fuse is disabled (issues/2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org); awaiting an operator decision
   :recorded: 2026-11-20
   :observed_in: working tree on =agents= @ =80b5962029b=; inspected on =x86_64-linux= (=.#ai-coding-agents=), the =aarch64-darwin= output was not built
   :area: =Justfile= =build-ai-agents-darwin= (=scripts/stage-macos-ai-agents.sh=); =electron-app/electron-builder.yml= (=cli/claude-code-acp=); =claude-code-acp-package= in =nix/package-sets/tools.nix=
@@ -66,3 +66,34 @@
   could bundle a Node.js runtime. It also needs a decision on which =claude=
   executable =CLAUDE_CODE_EXECUTABLE= names on a Mac without Nix. Once
   decided, tighten =stage-macos-ai-agents.sh= from a warning to a failure.
+
+* Decision and fix (2026-11-23)
+
+  The operator decided K1 (a) (Zahary Karadjov, =bpp-answers-2026-11-23.md=
+  Part 2): "bundle claude-code-acp's JS and run it with Electron's own Node
+  (ELECTRON_RUN_AS_NODE=1) through a relative launcher".
+
+  =scripts/stage-macos-ai-agents.sh= now stages =cli/claude-code-acp= as a
+  =/bin/sh= launcher that execs the app's own executable on
+  =cli/claude-code-acp-runtime/launch.mjs= with =ELECTRON_RUN_AS_NODE=1=,
+  beside =claude-code-acp-runtime/package/= (the adapter's npm tree, store
+  shebangs restored, without =.bin= and the SDK's per-platform Claude Code)
+  and =claude-code-acp-runtime/claude=, the pinned Claude Code the Nix
+  wrapper's =CLAUDE_CODE_EXECUTABLE= names, which answers the question above
+  on which =claude= the bundle runs. A staged tree that still names a store
+  path, an output without the npm tree or without
+  =CLAUDE_CODE_EXECUTABLE=, and a Claude Code that is only a Nix wrapper now
+  fail the staging instead of warning. release.yml and
+  =scripts/fleet_sign_macos.py= sign the bundled Claude Code with
+  =entitlements.mac.claude-code.plist= (the set Anthropic signs it with) and
+  run =scripts/check-macos-claude-code-acp.sh= on the signed app. See
+  specs/Packaging.md, "Bundled AI agents".
+
+  Verified on Linux (=tests/macos_claude_code_acp_contract.py=, with
+  =--stage-host= the real adapter relocated and run through the launcher with
+  Node.js standing in for Electron: =--version=, an ACP =initialize=,
+  =--cli --help=). Not yet run on a Mac: the next release job's "Check bundled
+  claude-code-acp (app)" step is the first run of the launcher with the real
+  Electron executable under the hardened runtime. Delete this file when it
+  passes.
+

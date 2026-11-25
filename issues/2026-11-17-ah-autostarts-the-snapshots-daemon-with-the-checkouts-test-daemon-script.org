@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: decided 2026-11-23 (operator: stop and report; the requirement is in FS-Snapshots-Overview.md, Development Mode; implementation owner: none yet)
   :recorded: 2026-11-17
   :observed_in: agent-harbor crates/ah-cli/src/agent/workspace.rs (ensure_privileged_snapshot_daemon_with_controller, FS_SNAPSHOTS_DAEMON_START_SCRIPT)
   :area: ah-cli workspace preparation, ZFS/Btrfs snapshot daemon autostart
@@ -35,10 +35,14 @@
   requirement of 2026-11-17): the worktree's daemon is a test daemon, used only
   when running the test suite; every other =ah= reaches the production
   daemon. The spec does not say what the autostart should do instead.
-  Not specified. Proposed: outside dev mode, do not run the checkout's
-  test-daemon script; report the missing production daemon and how to enable
-  the =ah-fs-snapshots-daemon= system service (the remedy the error already
-  names when no script is found).
+  Decided by the operator on 2026-11-23 (options were: stop and report;
+  autostart only in test mode; leave it): stop and report. =ah= does not run the
+  checkout's test-daemon script outside the test harness; it fails the launch and
+  names the missing production daemon, the socket tried and how to enable the
+  =ah-fs-snapshots-daemon= system service. The requirement is written in
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= (Development Mode). Not done
+  yet: the code change in =crates/ah-cli/src/agent/workspace.rs= and a test that a
+  failed ping never starts the script.
 
 * Related
 

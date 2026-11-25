@@ -179,7 +179,7 @@ class Server:
             if self.proc.poll() is not None:
                 die(2, f"ah server exited ({self.proc.returncode}); see {self.root / 'server.out'}")
             try:
-                if http(self.base, "GET", "/api/v1/health")[0] < 500:
+                if http(self.base, "GET", "/api/v1/healthz")[0] < 500:
                     return
             except OSError:
                 pass

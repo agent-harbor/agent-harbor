@@ -135,7 +135,7 @@ echo "<ah_internal_group_gat>" | age -r $(<../recipients.txt) > gitlab_internal_
 
 The AH server's `secrets-loader` decrypts these at boot and points the
 matching `ServerConfig` fields at the resulting values. Verify by
-inspecting the server's `/api/v1/health` response once it's
+inspecting the server's `/api/v1/healthz` response once it's
 redeployed with the new secret bundle (the health endpoint includes
 a `gitlab_enabled: bool` field — `true` iff the OAuth pair is loaded).
 

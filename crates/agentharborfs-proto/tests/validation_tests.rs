@@ -61,8 +61,10 @@ fn test_valid_branch_bind_request() {
 /// Verifies that a request with an invalid protocol version is rejected by validation.
 #[test]
 fn test_invalid_version() {
-    // Create a request with invalid version by manually constructing it
-    let request = Request::SnapshotList(b"2".to_vec());
+    // Create a request with invalid version by manually constructing it.
+    // `snapshot.list` has a version 2 (the genesis facts, `wire_compat.rs`),
+    // so the first unsupported version is 3.
+    let request = Request::SnapshotList(b"3".to_vec());
 
     assert!(validate_request(&request).is_err());
 }

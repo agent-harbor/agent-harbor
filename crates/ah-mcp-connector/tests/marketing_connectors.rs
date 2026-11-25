@@ -28,7 +28,11 @@
 //!   and it reaches them only because `HTTPS_PROXY` and `SSL_CERT_FILE` say
 //!   so.
 //! - **The credentials are placeholders** (`ah_broker_ref:…`), which is also
-//!   what a brokered session would hold.
+//!   what a brokered session would hold. WordPress.com's is the executor's
+//!   `wordpress-com-write-oauth`, in a process started as the approved-call
+//!   executor starts one: the session holds no WordPress.com credential
+//!   (operator option 2, 2026-11-23; § Marketing and CRM connector handlers,
+//!   "WordPress.com: every call is an approved call").
 
 mod common;
 
@@ -41,7 +45,9 @@ const SUITE: &str = "marketing_connectors";
 const HUBSPOT_TOKEN: &str = "ah_broker_ref:hubspot:hubspot-oauth";
 const SALESFORCE_TOKEN: &str = "ah_broker_ref:salesforce:sf-oauth";
 const GOOGLE_TOKEN: &str = "ah_broker_ref:google-analytics:google-analytics-oauth";
-const WORDPRESS_TOKEN: &str = "ah_broker_ref:wordpress-com:wordpress-com-oauth";
+/// WordPress.com has no session credential: only the executor gives the
+/// connector one (operator option 2).
+const WORDPRESS_TOKEN: &str = "ah_broker_ref:wordpress-com:wordpress-com-write-oauth";
 const WEBFLOW_TOKEN: &str = "ah_broker_ref:webflow:webflow-site-token";
 const X_TOKEN: &str = "ah_broker_ref:x:x-oauth";
 const LINKEDIN_TOKEN: &str = "ah_broker_ref:linkedin:linkedin-oauth";
@@ -54,6 +60,31 @@ async fn start_session(
     env: &[(&str, &str)],
 ) -> Session {
     Session::start(SUITE, name, args, fixtures, env).await
+}
+
+/// WordPress.com serves a read only as the approved call of a process the
+/// executor started, once per process (operator option 2). Each call here
+/// therefore runs in a process of its own, started with
+/// `AH_CONNECTOR_APPROVED_CALL` and the executor's WordPress.com token as the
+/// executor starts it, and carries that key; the whole answer and what the
+/// process sent.
+async fn approved_wordpress_call(
+    name: &str,
+    arguments: Value,
+    env: &[(&str, &str)],
+) -> (Value, Vec<ah_mcp_connector::test_support::RecordedRequest>) {
+    let key = "prop_01JE0000000000000000WP0001";
+    let mut env = env.to_vec();
+    env.push((ah_mcp_connector::APPROVED_CALL_ENV, key));
+    let mut s = start_session(
+        name,
+        &["cms-social", "--mode", "write-gated"],
+        marketing_fixtures("cms-social-reads.json"),
+        &env,
+    )
+    .await;
+    let answer = s.call_keyed("wordpress.posts.list", arguments, key).await;
+    (answer, s.finish().await)
 }
 
 /// The four handlers and their packaged Extensions.
@@ -574,6 +605,11 @@ async fn ga4_and_search_console_reads_reach_each_api_and_detect_ctr_regressions(
     );
 }
 
+/// Webflow, X and LinkedIn reads run in the session's own process, each with
+/// its own session token, and the previews send nothing; WordPress.com's read
+/// (the scheduled queue here) runs only as an approved call, with the
+/// executor's token, and a session-side call of it is not executed (operator
+/// option 2).
 #[tokio::test]
 async fn cms_and_social_reads_reach_each_provider_with_its_own_token_and_previews_stay_local() {
     let mut s = start_session(
@@ -581,7 +617,6 @@ async fn cms_and_social_reads_reach_each_provider_with_its_own_token_and_preview
         &["cms-social", "--mode", "write-gated"],
         marketing_fixtures("cms-social-reads.json"),
         &[
-            ("WORDPRESS_COM_ACCESS_TOKEN", WORDPRESS_TOKEN),
             ("WEBFLOW_API_TOKEN", WEBFLOW_TOKEN),
             ("X_ACCESS_TOKEN", X_TOKEN),
             ("LINKEDIN_ACCESS_TOKEN", LINKEDIN_TOKEN),
@@ -589,12 +624,26 @@ async fn cms_and_social_reads_reach_each_provider_with_its_own_token_and_preview
     )
     .await;
 
-    let queue = s
-        .read(
+    let held = s
+        .call(
             "wordpress.posts.list",
             json!({"site": "example.wordpress.com", "status": "future", "per_page": 2}),
         )
         .await;
+    assert_eq!(held["result"]["isError"], true, "{held}");
+    assert_eq!(
+        held["result"]["structuredContent"]["details"]["executed"], false,
+        "{held}"
+    );
+
+    let (answer, wordpress_requests) = approved_wordpress_call(
+        "cms_social_wordpress_queue",
+        json!({"site": "example.wordpress.com", "status": "future", "per_page": 2}),
+        &[("WORDPRESS_COM_ACCESS_TOKEN", WORDPRESS_TOKEN)],
+    )
+    .await;
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let queue = &answer["result"]["structuredContent"];
     assert_eq!(
         queue["records"][0],
         json!({"source": "wordpress_com", "kind": "post", "source_id": 4127, "site": "example.wordpress.com", "status": "future",
@@ -663,16 +712,24 @@ async fn cms_and_social_reads_reach_each_provider_with_its_own_token_and_preview
         "<h1>Hi &lt;b&gt;</h1>\n<p>One</p>\n<p>Two</p>\n"
     );
 
+    for (index, arguments) in [
+        json!({"site": "../other"}),
+        json!({"site": "Example.wordpress.com"}),
+        json!({"site": "example.wordpress.com", "status": "trash"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (answer, sent) = approved_wordpress_call(
+            &format!("cms_social_wordpress_bad_{index}"),
+            arguments,
+            &[("WORDPRESS_COM_ACCESS_TOKEN", WORDPRESS_TOKEN)],
+        )
+        .await;
+        assert_eq!(answer["error"]["code"], -32602, "{answer}");
+        assert!(sent.is_empty(), "{sent:?}");
+    }
     for (tool, arguments) in [
-        ("wordpress.posts.list", json!({"site": "../other"})),
-        (
-            "wordpress.posts.list",
-            json!({"site": "Example.wordpress.com"}),
-        ),
-        (
-            "wordpress.posts.list",
-            json!({"site": "example.wordpress.com", "status": "trash"}),
-        ),
         ("webflow.items.list", json!({"collection_id": "a/b"})),
         ("x.posts.list", json!({"user_id": "jack"})),
         (
@@ -698,12 +755,13 @@ async fn cms_and_social_reads_reach_each_provider_with_its_own_token_and_preview
     };
     assert_eq!(
         requests.len(),
-        4,
-        "the previews sent nothing: {requests:#?}"
+        3,
+        "the previews and the session's WordPress.com call sent nothing: {requests:#?}"
     );
+    assert!(by_host("public-api.wordpress.com").is_empty());
     assert_eq!(
         assert_reads(
-            &by_host("public-api.wordpress.com"),
+            &wordpress_requests,
             "public-api.wordpress.com",
             WORDPRESS_TOKEN
         ),
@@ -780,7 +838,10 @@ async fn the_salesforce_connector_checks_queries_but_sends_nothing_without_a_ten
 
 /// Without its credential a connector still lists its tools, a call is a
 /// tool error naming the missing variable and nothing is sent; with only the
-/// X token, the X tools work and the other providers' do not.
+/// X token, the X tools work and the other providers' do not. WordPress.com's
+/// read is not served in `read-only` mode at all (it is write-gated, operator
+/// option 2), and an approved call of it without the executor's token names
+/// the variable and sends nothing.
 #[tokio::test]
 async fn a_missing_marketing_credential_is_a_tool_error_and_sends_nothing() {
     let mut s = start_session(
@@ -816,12 +877,19 @@ async fn a_missing_marketing_credential_is_a_tool_error_and_sends_nothing() {
             json!({"site": "example.wordpress.com"}),
         )
         .await;
+    assert_eq!(wordpress["error"]["code"], -32602, "{wordpress}");
+    let webflow = s
+        .call(
+            "webflow.items.list",
+            json!({"collection_id": "6501f2b8a8d6c1e5d0a1b2c3"}),
+        )
+        .await;
     assert!(
-        wordpress["result"]["content"][0]["text"]
+        webflow["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("WORDPRESS_COM_ACCESS_TOKEN is not set"),
-        "{wordpress}"
+            .contains("WEBFLOW_API_TOKEN is not set"),
+        "{webflow}"
     );
     s.read(
         "x.posts.list",
@@ -831,4 +899,19 @@ async fn a_missing_marketing_credential_is_a_tool_error_and_sends_nothing() {
     let requests = s.finish().await;
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].tunnel.as_deref(), Some("api.x.com:443"));
+
+    let (wordpress, sent) = approved_wordpress_call(
+        "no_wordpress_credential",
+        json!({"site": "example.wordpress.com"}),
+        &[],
+    )
+    .await;
+    assert!(
+        wordpress["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("WORDPRESS_COM_ACCESS_TOKEN is not set"),
+        "{wordpress}"
+    );
+    assert!(sent.is_empty(), "{sent:?}");
 }

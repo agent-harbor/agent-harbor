@@ -6,22 +6,35 @@
 #
 # On a release tag (or a manual run) this assembles the artifacts the launcher
 # buttons point at (stack.zip for OCI Resource Manager, the CloudFormation and
-# ARM templates, the Deployment Manager configuration, image-manifest.json and
-# SHA256SUMS) and uploads them as a workflow artifact, then prints the
+# ARM templates, image-manifest.json and SHA256SUMS) and uploads them as a workflow artifact, then prints the
 # publication plan of each provider's appliance image.
 #
-# What this workflow does NOT do, on purpose, until a human wires it up:
-#   - build the appliance images: no Nix derivation for the OSS Hub image
-#     exists yet (the NixOS module does; the image output does not);
+# The `oss-hub-images` job (specs/One-Click-Cloud-Launchers.md, "Release
+# Pipeline & Documentation", amended 2026-11-23) builds the release-channel OSS
+# Hub appliance images, pushes them to the attic binary cache and uploads their
+# SHA256SUMS as a workflow artifact. It runs on release-tag pushes only and
+# holds exactly four secrets (pinned by the validation test in
+# crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs): the two that
+# mint a read-only checkout token, the attic pull token and the attic push
+# token. The workflow token stays `contents: read`, so nothing here can write
+# to the repository, a release or a package.
+#
+# What this workflow does NOT do, on purpose:
 #   - publish an image or marketplace listing: that needs each cloud's
-#     credentials, which are not configured for this repository;
-#   - attach the artifacts to the GitHub release: publish-release.yml owns
-#     release uploads.
-# Each of those is an external step listed in the milestone
+#     credentials, which this workflow never holds; publishing is the external
+#     step, and a publisher fetches the image files from the attic cache;
+#   - attach anything to the GitHub release: publish-release.yml owns release
+#     uploads, and the SHA256SUMS are a workflow artifact of the tag run
+#     (spec question H, reading (a)).
+# Each external step is listed in the milestone
 # milestones/2026-10-22-One-Click-Cloud-Launchers.milestones.org (M6).
 #
-# CI capacity is scarce: both jobs are a few seconds of Python and shell on the
-# default Linux runner class, and nothing runs for a pull request.
+# CI capacity is scarce: the first two jobs are a few seconds of Python and
+# shell on the default Linux runner class, and nothing runs for a pull request.
+# The image job is the expensive one (a NixOS image build per architecture);
+# the arm64 leg is off until the repository variable OSS_HUB_IMAGE_ARM64 is
+# 'true', because what the `eph-linux-arm64` guest provides (Nix, /dev/kvm,
+# disk, attic access) is not verified.
 
 name: Cloud Launcher Release
 
@@ -35,7 +48,7 @@ on:
         description: 'Release tag the artifacts are assembled for (e.g. v0.6.1)'
         required: true
 
-# Default-deny; the jobs only read the repository.
+# Default-deny; no job writes to the repository, a release or a package.
 permissions:
   contents: read
 
@@ -87,3 +100,120 @@ jobs:
               --provider "${leg%%:*}" --arch "${leg##*:}" \
               --tag "$RELEASE_TAG" --dry-run
           done
+
+  # Release-ref ancestry, the same guard as release.yml's `release-ref-check`
+  # (specs/Local-State-Channels.md, Release refs): the image job below builds
+  # with AH_BUILD_CHANNEL=release, so before it runs, check with full history
+  # that the tagged commit is an ancestor of a branch listed in
+  # release-refs.toml and that the checkout is clean. It holds no secret and
+  # no submodule token. Pinned by tests/release_channel_ancestry_contract.py
+  # and the validation test of crates/ah-cloud-bootstrap.
+  release-ref-check:
+    name: Check release ref ancestry
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A persistent runner may keep another job's submodule worktrees, which
+      # the clean-tree check would report (see release.yml).
+      - name: Drop submodule worktrees left by earlier jobs
+        run: scripts/deinit-unrequested-submodules.sh
+
+      - name: Check release ref ancestry and a clean checkout
+        run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"
+
+  # Builds the release-channel OSS Hub images of one architecture per leg and
+  # pushes them to the attic cache. Release-tag pushes only: the `if` excludes
+  # manual runs, branches and pull requests (there is no trigger for the last
+  # two, the condition keeps it so if one is ever added).
+  oss-hub-images:
+    name: OSS Hub images (${{ matrix.system }})
+    needs: release-ref-check
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    # The arm64 leg is the infra repository's arm64 builder (runner class
+    # eph-linux-arm64, an ephemeral Tart Linux VM on m3), or the GitHub-hosted
+    # arm64 runner in the fleet's github-hosted mode, as in release.yml.
+    runs-on: ${{ matrix.system == 'aarch64-linux' && (vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64') || fromJSON('["self-hosted","linux","x64"]') }}
+    # A cold NixOS image build (kernel, closure, a VM for the qcow2) plus the
+    # cache push; release.yml's Linux jobs allow hours, this one is bounded.
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(vars.OSS_HUB_IMAGE_ARM64 == 'true' && '["x86_64-linux","aarch64-linux"]' || '["x86_64-linux"]') }}
+    env:
+      # The release channel: scripts/nix-override-shim.sh then passes Nix a
+      # reference lock file instead of --override-input, so `self.rev` survives
+      # and the release outputs accept the tagged commit.
+      AH_BUILD_CHANNEL: release
+      # One Nix job and core at a time on the arm64 guests (4 vCPUs, ~12 GiB), as
+      # in release.yml's build-linux-arm64 (it also sets CARGO_BUILD_JOBS=1).
+      AH_NIX_ARGS: ${{ matrix.system == 'aarch64-linux' && '--max-jobs 1 --cores 1' || '' }}
+    steps:
+      - name: Disable IPv6 (Tart VM NAT workaround)
+        if: matrix.system == 'aarch64-linux'
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+
+      # The `platform` submodule is private: a read-only (contents) token of
+      # the CI token provider app fetches it. Nothing here can write.
+      - name: Generate read-only token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - uses: actions/checkout@v5
+        with:
+          clean: true
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      # The pull token only: substituters for the build.
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: release
+
+      # The push token lives in this one step. nix-pkg-build.sh builds the
+      # output, pushes its closure to attic, and prints the store path last.
+      # `ah-oss-hub-images-channel-release` is `ah-oss-hub-images-release`
+      # (nix/ah-oss-hub-images.nix) with the release-channel `ah` in the image.
+      - name: Build the images and push them to attic
+        env:
+          AH_PLATFORM_DIR: ${{ github.workspace }}/platform
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+          ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
+          ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
+          ATTIC_SUBSTITUTER: ${{ vars.ATTIC_SUBSTITUTER }}
+        run: |
+          out="$(./scripts/nix-pkg-build.sh build \
+            ".#packages.${{ matrix.system }}.ah-oss-hub-images-channel-release" | tail -n 1)"
+          mkdir -p oss-hub-images
+          cp "$out/SHA256SUMS" oss-hub-images/SHA256SUMS
+          cat oss-hub-images/SHA256SUMS
+
+      # Only the checksums leave the cache: the image files
+      # are fetched from attic by the (external) provider publisher.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oss-hub-images-sha256sums-${{ matrix.system }}
+          path: oss-hub-images/SHA256SUMS
+          if-no-files-found: error

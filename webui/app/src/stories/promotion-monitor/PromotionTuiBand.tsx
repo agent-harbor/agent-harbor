@@ -16,6 +16,7 @@
 import { createSignal, onCleanup, onMount } from 'solid-js';
 import { renderTui } from '../../../../../js-libs/plugin-host/plugins/promotion-monitor/render-tui.mjs';
 import type { PanelState } from './fixtures';
+import { disposeTerminal } from '../../lib/terminal-dispose';
 
 /** Hide the cursor (DECTCEM reset): the TUI compositor draws none in a panel. */
 export const HIDE_CURSOR = '\u001b[?25l';
@@ -33,7 +34,7 @@ export interface PromotionTuiBandProps {
 /** Minimal surface of xterm's `Terminal` this component uses. */
 interface XtermLike {
   open(el: HTMLElement): void;
-  write(data: string): void;
+  write(data: string, callback?: () => void): void;
   dispose(): void;
 }
 
@@ -77,7 +78,7 @@ export function PromotionTuiBand(props: PromotionTuiBandProps) {
 
   onCleanup(() => {
     disposed = true;
-    term?.dispose();
+    if (term) disposeTerminal(term);
   });
 
   return (

@@ -56,12 +56,23 @@ import {
 // import { checkAndPromptForCliSymlink } from './cli-symlink';
 // import { checkAndActivateFskitExtension } from './fskit-extension';
 // import { checkAndPromptForDaemonInstall } from './daemon-installer';
-// import { buildInfo, longVersionString } from './build-info';
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
+import { readSourceRevision } from './app-version';
 import { openHealthWindow, setupHealthIpcHandlers } from './health/health-window';
+import { readWebuiMotion } from './ui-motion';
 import { routeWindowOpensToBrowser } from './external-links';
 import { showWhenFirstReady } from './window-show';
+import {
+  DEFAULT_TITLE_BAR_COLORS,
+  overlayTakesColors,
+  parseTitleBarColors,
+  resolveWindowFrame,
+  TITLE_BAR_COLORS_CHANNEL,
+  windowChromeOptions,
+  type TitleBarColors,
+  type WindowFrame,
+} from './window-controls';
 import { InboxNotifier, inboxItemRoute, inboxNotification } from './inbox-notifications';
 import {
   EDITORS,
@@ -356,6 +367,9 @@ const APP_NAME = 'Agent Harbor';
 const WINDOW_WIDTH = 1200;
 const WINDOW_HEIGHT = 800;
 
+/** The channel telling the WebUI the window entered or left full screen (no window controls there). */
+const WINDOW_FULL_SCREEN_CHANNEL = 'window:full-screen';
+
 /** Log tags for the `level` of a WebContents `console-message` event. */
 const CONSOLE_MESSAGE_TAGS: Readonly<Record<string, string>> = {
   debug: '[verbose]',
@@ -394,6 +408,15 @@ function restoreWindowState(): WindowState | null {
   if (!store) return null; // Skip in automation mode
   return store.get('windowState') as WindowState | null;
 }
+
+/** The main window's frame, decided when it is created (window-controls.ts). */
+let windowFrame: WindowFrame = 'overlay';
+
+/**
+ * The overlay's colours: the WebUI's theme bar colours once it reports them
+ * (kept across a re-created window), the loading page's before.
+ */
+let titleBarColors: TitleBarColors = DEFAULT_TITLE_BAR_COLORS;
 
 /**
  * The daemon credential the window was last authorized with; the account
@@ -490,6 +513,11 @@ function authorizeMainWindowForDaemon(): Promise<void> {
 function createMainWindow(): void {
   // Restore previous window state
   const windowState = restoreWindowState();
+  windowFrame = resolveWindowFrame(
+    process.platform,
+    isAutomationMode ? 'auto' : getGuiConfig().windowFrame,
+    process.env,
+  );
 
   // Create the browser window
   mainWindow = new BrowserWindow({
@@ -498,7 +526,12 @@ function createMainWindow(): void {
     x: windowState?.x,
     y: windowState?.y,
     title: APP_NAME,
-    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    // No title bar on any OS: the WebUI draws the whole window and the OS
+    // window controls are drawn over its top bar (the Window Controls
+    // Overlay; the WebUI reserves their room from its geometry), unless the
+    // `gui.windowFrame` setting or a Linux tiling WM keeps the native frame
+    // (window-controls.ts, Agent-Harbor-GUI.md § Window Management).
+    ...windowChromeOptions(process.platform, windowFrame, titleBarColors),
     // The WebUI's page colour, so no frame is ever painted in another
     // colour between the loading page and the WebUI (DAPP-AREQ2).
     backgroundColor: LOADING_PAGE_BACKGROUND,
@@ -679,6 +712,20 @@ function createMainWindow(): void {
       saveWindowState(mainWindow);
     }
   });
+
+  // In full screen every OS hides the window controls, so the WebUI drops its
+  // window-controls safe area (src/lib/window-controls.ts in the WebUI). The
+  // overlay's own geometry follows too, but late on Linux (Electron 41).
+  if (windowFrame === 'overlay') {
+    const sendFullScreen = () => {
+      if (mainWindow) {
+        mainWindow.webContents.send(WINDOW_FULL_SCREEN_CHANNEL, mainWindow.isFullScreen());
+      }
+    };
+    mainWindow.on('enter-full-screen', sendFullScreen);
+    mainWindow.on('leave-full-screen', sendFullScreen);
+    mainWindow.webContents.on('did-finish-load', sendFullScreen);
+  }
 
   mainWindow.on('maximize', () => {
     if (mainWindow) {
@@ -972,8 +1019,35 @@ ipcMain.handle('get-app-version', () => {
   return app.getVersion();
 });
 
+// The About panel shows `<version> (<revision>)`, the value the Background
+// Process status and the Health window report (specs/Packaging.md § "Version
+// and revision stamp"): macOS renders `version` in parentheses after
+// `applicationVersion`.
+app.setAboutPanelOptions({
+  applicationVersion: app.getVersion(),
+  version: readSourceRevision(app.getAppPath()),
+});
+
 ipcMain.handle('get-platform', () => {
   return process.platform;
+});
+
+// The WebUI's `ui.motion` / `ui.motionSpeed` for the wizard and the Health page,
+// `file://` pages that cannot read the WebUI's store (Design-System.md § Motion).
+ipcMain.handle('ui:motion', () => readWebuiMotion(mainWindow));
+
+// The WebUI's theme bar colours (window-controls.ts): the Windows and Linux
+// overlay is repainted with them, so the controls sit on the top bar's colour
+// in every theme. Only the main window's page is listened to.
+ipcMain.on(TITLE_BAR_COLORS_CHANNEL, (event, value: unknown) => {
+  const window = mainWindow;
+  if (!window || window.isDestroyed() || event.sender !== window.webContents) return;
+  const colors = parseTitleBarColors(value);
+  if (!colors) return;
+  titleBarColors = colors;
+  if (windowFrame === 'overlay' && overlayTakesColors(process.platform)) {
+    window.setTitleBarOverlay(colors);
+  }
 });
 
 ipcMain.handle('test-native-addon', () => {

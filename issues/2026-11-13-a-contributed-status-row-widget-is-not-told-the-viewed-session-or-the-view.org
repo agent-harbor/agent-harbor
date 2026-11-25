@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-13
   :observed_in: agent-harbor @ 4bf2c0635
   :area: =js-libs/plugin-host/src/serve.ts=, =crates/ah-rest-server/src/plugin_frames.rs=, =crates/ah-tui/src/view/plugin_feed.rs=
@@ -44,3 +44,22 @@
   Milestone M9 of =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=
   (recorded there as blocked); =specs/Plugin-Framework.md= § Box size,
   "Several viewers".
+
+* Resolution (2026-11-24, M9b part 1)
+
+  The operator decided on 2026-11-23 that the plugin is told each viewer's
+  session and view and addresses its content to that viewer.
+  =specs/Plugin-Framework.md= § Per-viewer slot content now specifies it
+  (protocol 1.4): a session viewer names itself on the TUI frame stream
+  (=?viewer=<id>=), opens each contributed widget it shows with
+  =contribution/open= (=viewer=, =session=, =view=) and again when either
+  changes, and closes it with =contribution/close=; the host delivers both
+  to the plugin's tenant-tier worker as =open= / =close= events and relays a
+  =slot/upsert= addressed to a viewer only while that viewer has the widget
+  open; the server sends it to that viewer's stream alone. Built in
+  =js-libs/plugin-host= (=viewer-opens.ts=, =serve.ts=),
+  =crates/ah-rest-server/src/plugin_frames.rs= and the supervisor, and
+  =crates/ah-tui= (=StatusWidgetFeed=, =StatusWidgetHost::sync_viewer=, the
+  live recorder, =ah session view= and the =.ahr= replay viewer).
+  Regression test: =two_viewers_of_different_sessions_each_draw_their_own_content=
+  in =crates/ah-tui/tests/status_row_contributed_widgets.rs=.

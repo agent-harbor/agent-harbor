@@ -1,0 +1,230 @@
+#+TITLE: Version 0.7.0 Release Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Wait for the dependencies of REL-M1 to REL-M4. WA3b, WA3d (Windows interpose without WinFsp) and WA3n (hosted sessions on every provider create branches) of the Workspace and Execution Profiles plan are milestones since 2026-11-25 (WA3b v5, approved by Zahary Karadjov) and are named in REL-M1's :external_prereqs:. The Windows arm64 build waits on reprobuild's native windows-aarch64 engine (Aarch64-Release-Legs WA-M9); RB1 was closed as superseded on 2026-11-25. Follow docs/contributors/how-to-prepare-a-release-milestones-file.md for everything else.
+  :last_updated: 2026-11-25
+  :current_milestone: REL-M1
+  :executive_summary: Plans the release that ships Windows ah: 0.7.0, a minor bump after v0.6.17, because Windows ah is a new feature. It waits for the Windows ah dependencies (WA3b and its Windows interpose and hosted-session branching work, Session Acquisition M10/M11, IS-M10, IS-M11), the open BPP-M2 milestones including the single package (BPP-M2p), the Windows release job (BPP-M2w) and the Windows arm64 build, and the fleet's signed macOS app (BPP-M4, PKG-AREQ8). Then the bump, a fully green dry run, and the tag. Deviations from the guide are listed per milestone. Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md).
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Publish the next Agent Harbor release, in which Windows ah works on its own: session views run on the Windows provider, branches work there with and without WinFsp, and browser sessions can be imported or acquired by interactive login. The Windows installers are built per architecture and installable through the PowerShell installer. Linux packages (x64 and arm64) carry the Background Process, Agent Harbor is one package, and the one served install script installs the native packages. The release follows the release guide and lists only its own dependencies and deviations.
+  :related_specs: [[file:../docs/contributors/how-to-prepare-a-release-milestones-file.md][How to Prepare a Release Milestones File]], [[file:../docs/Release-Checklist.md][Release Checklist]], [[file:../specs/Packaging.md][Packaging.md]], [[file:2026-10-06-Workspace-and-Execution-Profiles.milestones.org][Workspace and Execution Profiles Milestones]] (WA3b, WA3d, WA3n), [[file:Browser-Automation/Session-Acquisition.milestones.org][Session Acquisition Milestones]] (M10, M11), [[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging Milestones]] (BPP-M2 family, BPP-M2p, BPP-M2w, BPP-M4), [[file:2026-11-19-Install-Script-and-Nix-Route.milestones.org][Install Script and Nix Route Milestones]] (IS-M1 to IS-M3, IS-M10, IS-M11)
+  :END:
+
+  The version is 0.7.0. =Cargo.toml= on =agents= (the release ref under
+  the interim =release-refs.toml=) is at 0.6.17, the version of tag
+  =v0.6.17= (e02ab809652, 2026-11-08). The =Justfile= reserves =bump-patch=
+  for "bug fixes, security patches, documentation updates" and =bump-minor=
+  for "new features, backward-compatible enhancements". This release ships
+  =ah= on Windows, a new feature, so it is a minor bump: =just bump-minor=
+  (=scripts/bump-version.sh minor=) gives 0.7.0. The 17 bumps from 0.6.0 to
+  0.6.17 were all patch bumps. Decided by Zahary Karadjov on 2026-11-23
+  (V1, bpp-answers-2026-11-23.md).
+
+  Approved by Zahary Karadjov, 2026-11-23 (bpp-answers-2026-11-23.md, V4):
+  this file, the release guide and the 0.5.0 file's closing edit. The
+  dependencies decided after the draft of 2026-11-20 (WA3b's 2026-11-23
+  revision, IS-M10, IS-M11, PKG-AREQ8, the Windows arm64 build, BPP-M2p and
+  BPP-M2w) are recorded here, not in the 0.5.0 file, as the operator
+  directed.
+
+  Steps that every release repeats are in the guide, not in this file.
+
+* Milestones
+
+** REL-M1: Windows ah dependencies have landed
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :external_prereqs: Browser-Automation/Session-Acquisition.milestones.org#M10 Browser-Automation/Session-Acquisition.milestones.org#M11 2026-11-19-Install-Script-and-Nix-Route.milestones.org#IS-M10 2026-11-19-Install-Script-and-Nix-Route.milestones.org#IS-M11 2026-10-06-Workspace-and-Execution-Profiles.milestones.org#WA3b 2026-10-06-Workspace-and-Execution-Profiles.milestones.org#WA3d 2026-10-06-Workspace-and-Execution-Profiles.milestones.org#WA3n
+   :requires: os.windows
+   :END:
+
+   The operator's answers of 2026-11-23 made the Windows interpose work
+   (WA3d) campaign work rather than a deferral, and hosted-session branching
+   on every provider (D6) a milestone rather than an issue. On 2026-11-25 he
+   approved WA3b v5 (Zahary Karadjov, bpp-answers-2026-11-25.md: "WA3d blocks
+   the release: yes", "D6: approve WA3n; WA3n blocks the release: yes"), and
+   WA3b, WA3d and WA3n are now milestones of the Workspace and Execution
+   Profiles plan, named in =:external_prereqs:=.
+
+*** Deliverables
+    - [ ] WA3b is =completed= in [[file:2026-10-06-Workspace-and-Execution-Profiles.milestones.org][Workspace and Execution Profiles]]: provider selection and branch creation happen in the separable branch-creation operation, Windows sessions get their branches through a real provider, and the four daemon security defects found in its review are fixed (done 2026-11-23, =d2c29f77c01=).
+    - [ ] Windows interpose (WA3d) is =completed= in the same plan: interpose works on Windows without WinFsp, through process hooks to the local AgentHarborFS daemon, with the gaps that kept it out of production fixed in that campaign; WinFsp stays the fully working Windows transport, proven by a required Windows CI lane with its three open defects fixed.
+    - [ ] WA3n is =completed= in the same plan: hosted sessions on every provider (FUSE, FSKit, WinFsp, ZFS, Btrfs) can create branches.
+    - [ ] M10, the Windows cookie and session layer (detection and import), is =completed= in [[file:Browser-Automation/Session-Acquisition.milestones.org][Session Acquisition]]. That includes the fail-closed path for App-Bound Encryption.
+    - [ ] M11, Windows interactive login and local surfacing, is =completed= in [[file:Browser-Automation/Session-Acquisition.milestones.org][Session Acquisition]].
+    - [ ] IS-M10 is =completed= in [[file:2026-11-19-Install-Script-and-Nix-Route.milestones.org][Install Script and Nix Route]]: each of the two features behind a temporary Windows build gate has its approved behaviour and its gate lifted.
+    - [ ] IS-M11 is =completed= in [[file:2026-11-19-Install-Script-and-Nix-Route.milestones.org][Install Script and Nix Route]]: =irm https://install.agent-harbor.com/windows | iex= installs the signed MSI. It needs the Windows signing certificate, which the operator is obtaining.
+
+*** Verification
+    - test_name: Session Acquisition M10 Verification (import_windows_chromium_firefox_and_abe)
+      description: The test cited by M10 passes on Windows, as recorded in that plan.
+      status: pending
+    - test_name: Session Acquisition M11 Verification (real_browser_session_readable_by_electron_windows)
+      description: The test cited by M11 passes on Windows, as recorded in that plan.
+      status: pending
+    - test_name: Install Script and Nix Route IS-M10 and IS-M11 Verification
+      description: Every Verification entry of IS-M10 and IS-M11 is passing in that plan, including the live irm | iex install on a fresh Windows runner.
+      status: pending
+    - test_name: Workspace and Execution Profiles WA3b, WA3d and WA3n Verification
+      description: Every Verification entry of WA3b, WA3d and WA3n is passing in that plan, the Windows ones on the self-hosted Windows runner.
+      status: pending
+
+*** Deviations
+    - The release guide's acceptance gate checks that each platform's =ah= builds and serves the WebUI. In this release, Windows =ah= must also be usable on its own. So the acceptance dry run (REL-M6) also needs this milestone's dependencies to pass on Windows. Source: the operator's answer R1 of 2026-11-20 (Zahary Karadjov), which names WA3b, M10 and M11, and his answers of 2026-11-23 (bpp-answers-2026-11-23.md), which add WA3b's revision, IS-M10 and IS-M11.
+
+** REL-M2: Packaging dependencies have landed
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :external_prereqs: 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2h 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2i 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2k 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2m 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2n 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2o 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2p 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2q 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2 2026-11-19-Install-Script-and-Nix-Route.milestones.org#IS-M1 2026-11-19-Install-Script-and-Nix-Route.milestones.org#IS-M2 2026-11-19-Install-Script-and-Nix-Route.milestones.org#IS-M3
+   :END:
+
+   The BPP and IS milestones listed are those that were not =completed= or
+   =superseded= on 2026-11-23. BPP-M2a to BPP-M2g, BPP-M2j, BPP-M0, BPP-M1
+   and BPP-M3 are =completed=; BPP-M2l is =superseded= by BPP-M2o.
+   BPP-M2q was added on 2026-11-25 (operator decision AS5, Zahary
+   Karadjov, bpp-answers-2026-11-25.md Part 12): it is listed directly, not
+   only through BPP-M2p, so the dependency of 0.7.0 on it is explicit.
+
+*** Deliverables
+    - [ ] BPP-M2h is closed in its plan. It waits for a dry run in which "Build Docker image (amd64)" completes, a job that BPP-M2o (the end-user Docker image is discontinued) removes; its plan decides how it closes.
+    - [ ] BPP-M2i is =completed=: a release dry run builds the macOS and Windows packages with electron-builder 26.18.1 and they pass their existing checks (its deliverable 6).
+    - [ ] BPP-M2k is =completed=: the Linux arm64 release guests have the memory and the Docker that the jobs need, and the Linux arm64 jobs pass.
+    - [ ] BPP-M2m is =completed=: =build-linux= reuses the Electron x64 app and finishes within its time limit.
+    - [ ] BPP-M2n is =completed=: no Nix-bundler =agent-harbor= .deb, .rpm or AppImage is built, and the AppImage activation channel is retired.
+    - [ ] BPP-M2o is =completed=: the end-user Docker image is no longer built, pushed or offered as an install route.
+    - [ ] BPP-M2p is =completed=: one =agent-harbor= package combines the CLI core and the Electron app on every platform, and =agent-harbor-cli= is gone (PKG-AREQ10).
+    - [ ] BPP-M2q is =completed=: an ordinary user's =ah= and app run from the native packages' store, and cleanup counts their references.
+    - [ ] BPP-M2 is =completed=: Linux packages ship the Background Process.
+    - [ ] IS-M1 is =completed=: install/ is the one installer that is served, and the tests run it.
+    - [ ] IS-M2 is =completed=: the Nix route is retired, and NixOS hosts get the fork's NixOS module.
+    - [ ] IS-M3 is =completed=: the native path works on every listed distribution, upgrades on re-run, and shows its commands.
+
+*** Verification
+    - test_name: Background Process Packaging BPP-M2 Verification
+      description: Every Verification entry of BPP-M2 and of the BPP-M2 milestones listed above is passing in that plan.
+      status: pending
+    - test_name: Install Script and Nix Route IS-M3 Verification
+      description: Every Verification entry of IS-M1, IS-M2 and IS-M3 is passing in that plan, including the end-to-end install on every listed distribution.
+      status: pending
+
+*** Deviations
+    - *One dry run is evidence for two plans.* The REL-M6 dry run is also the dry run that BPP-M2i deliverable 6 asks for. Its run ID is recorded in both files. Source: BPP-M2i deliverable 6 (operator decision of 2026-11-16).
+    - *Expected artifacts change.* The release publishes no Nix-bundler =agent-harbor= .deb, .rpm or AppImage (BPP-M2n), no end-user Docker image (BPP-M2o), and no =agent-harbor-cli= package (BPP-M2p). The post-release checks and the Release Checklist's artifact list follow those plans.
+    - *First Linux arm64 packages.* If BPP-M2k lands, this is the first release with Linux arm64 packages. The post-release checks also cover the arm64 packages and portable tarball.
+    - *Install script.* The post-release install-script check runs the served install/ through =curl -fsSL https://install.agent-harbor.com | sh= on every distribution it lists. It does not use =--nix=. On NixOS, the script points at the fork's NixOS module and installs nothing (IS-M1, IS-M2).
+
+** REL-M3: The Windows release job and the Windows arm64 build have landed
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :external_prereqs: 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M2w
+   :requires: os.windows
+   :END:
+
+   BPP-M2w (operator decision V2 (a), 2026-11-23) owns the seven open
+   Windows release defects that the draft of 2026-11-20 listed here by
+   issue. Two of them are delivered by IS-M11 (the installer collection
+   and the anonymous download source), which BPP-M2w cites rather than
+   repeats.
+
+   The Windows arm64 build has no milestone in any plan: it waits on
+   reprobuild. The arm64 job cross-compiles from an emulated x86_64
+   =repro.exe= whose =rustc= has no =aarch64-pc-windows-msvc= standard
+   library, and the jobs' repro pin (v0.2.10) cannot read the v3
+   =repro.lock=. The route is a native windows-aarch64 =repro.exe=, which
+   selects the aarch64 =rustc= arms (reprobuild =01e7bcf6e=): reprobuild-pm
+   =milestones/2026-11-24-Aarch64-Release-Legs.milestones.org=, WA-M9.
+
+   *RB1 closed as superseded, 2026-11-25 (Zahary Karadjov).* RB1 (2026-11-23)
+   had chosen the other route, named =rust-std= archives merged into the
+   emulated x64 engine's =rustc=. The aarch64 campaign makes the Windows
+   arm64 leg native, and Distribution-And-Packaging.md §7.1 W1(c) and W8
+   reject the x64 engine under emulation, so that route has no consumer
+   here. Its reprobuild commit was not pushed and its spec text was reverted
+   (reprobuild-pm =a40badcb=). The generic cross-target need stays open,
+   with no owner, in reprobuild-pm
+   =issues/2026-11-23-cargo-package-has-no-windows-cross-target.md=.
+
+*** Deliverables
+    - [ ] BPP-M2w is =completed= in [[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]]: the Windows x64 and arm64 release jobs build only their own architecture, upload only the installers, report the release version, keep the Background Process free of the voice and semantic-index code, retry their transient downloads, and finish within their time limit.
+    - [ ] The Windows arm64 build: [[file:../issues/2026-11-22-the-windows-arm64-release-job-has-no-aarch64-rust-standard-library.org][the arm64 job has no aarch64 Rust standard library]] and [[file:../issues/2026-11-22-the-windows-release-jobs-pin-repro-0-2-10-which-cannot-read-the-v3-repro-lock-so-windows-arm64-builds-without-an-arm64-std.org][the Windows jobs pin repro 0.2.10]] are resolved: reprobuild publishes the native windows-aarch64 engine (WA-M9), the Windows jobs' repro pin moves to a release that carries it and the arm64 job installs that engine, =tests/windows_rust_target_std_contract.py= passes, and a dry run's "Build Windows installers (arm64)" job gets past =build-cli-windows-arm64=. Expected owner: reprobuild (Aarch64-Release-Legs WA-M9), then BPP-M2w for the pin move.
+
+*** Verification
+    - test_name: release.yml (dry_run) :: build-windows-x64 and build-windows-arm64
+      description: In the REL-M6 dry run, both Windows jobs pass every check step. The arm64 installers carry arm64 ah.exe and ah-background.exe. The uploaded artifacts are only the installers. The app reports the release version.
+      status: pending
+
+*** Deviations
+    - *BPP-M2u is a condition of REL-M3 only if the Windows signing certificate exists when 0.7.0 is cut* (MSI5 (a), approved by Zahary Karadjov, 2026-11-25, =bpp-answers-2026-11-25.md= Part 4). BPP-M2u ([[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]]: the MSI-only installer, signed inside the build, updated from channel 3) is a prerequisite of the first signed Windows publication on channel 3. Without the certificate nothing Windows is published there, and REL-M3 does not wait for it; with the certificate at the cut, REL-M3 also requires BPP-M2u to be =completed=, so the first public Windows installs can update themselves.
+    - *An arm64 Windows installer is published only from a real arm64 build.* Until the arm64 row above is ticked, the publish job leaves the arm64 MSI out (no =--include-arm64=) and the PowerShell installer stops on arm64 with "no arm64 build is published yet" (IS-M11, WQ5 as amended by the operator on 2026-11-21). If the release is cut before that, it ships Windows x64 only, and the release notes say so.
+
+** REL-M4: The fleet's macOS app is signed and installed in full
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :external_prereqs: 2026-11-02-Background-Process-Packaging.milestones.org#BPP-M4
+   :requires: os.macos
+   :END:
+
+*** Deliverables
+    - [ ] BPP-M4 is =completed= in [[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging]]: fleet Macs install the full, CI-signed end-user app of the pinned revision, every activation step runs and is checked, and a deploy check failure is loud (PKG-AREQ8, with the fleet signing workflow of PKG-AREQ9).
+
+*** Verification
+    - test_name: Background Process Packaging BPP-M4 Verification
+      description: Every Verification entry of BPP-M4 is passing in that plan, including the post-deploy check on m4 and m3.
+      status: pending
+
+** REL-M5: Version bump to 0.7.0
+   :PROPERTIES:
+   :status: planned
+   :depends_on: REL-M1 REL-M2 REL-M3 REL-M4
+   :END:
+
+*** Deliverables
+    - [ ] Bump the version with =just bump-minor= as the guide's step 5.3 describes, on =agents=.
+    - [ ] Record what was done about the two open bump issues: [[file:../issues/2026-11-12-a-release-bump-that-moves-the-platform-pin-has-no-documented-order-that-passes-the-hooks-and-just-repin-webui-deps.org][the platform-pin order]] and [[file:../issues/2026-11-12-bump-version-sh-rewrites-the-macos-info-plists-that-release-bumps-leave-out.org][the macOS Info.plists]].
+
+*** Verification
+    - test_name: just show-version
+      description: Prints 0.7.0 on the bump commit, which is an ancestor of =agents=.
+      status: pending
+
+** REL-M6: All-green release dry run (acceptance gate)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: REL-M5
+   :END:
+
+*** Deliverables
+    - [ ] Run the guide's step 5.4 on the REL-M5 commit. In the Verification entry, record the run ID and the result of each job.
+
+*** Verification
+    - test_name: release.yml (dry_run) — all jobs green
+      description: Every job of the dry run that is not skipped passes, including the Windows x64 and arm64 jobs, the Linux arm64 jobs and the WebUI-serve checks.
+      status: pending
+
+*** Deviations
+    - The acceptance also needs REL-M1's Windows checks, REL-M2's packaging checks and REL-M3's Windows job checks to pass on the same tree. The run ID is also recorded in BPP-M2i deliverable 6 and in BPP-M2w's Verification.
+
+** REL-M7: Tag v0.7.0 and publish
+   :PROPERTIES:
+   :status: planned
+   :depends_on: REL-M6
+   :END:
+
+*** Deliverables
+    - [ ] Run the guide's step 5.5. =public-channels-gate= passes, and the post-release checks pass for every channel, including the Windows installers on channel 3.
+    - [ ] With the 0.7.0 release, remove the CLI-only Homebrew formula from the public tap: delete =Formula/agent-harbor.rb= from =agent-harbor/homebrew-tap= and the formula steps from its =publish-release-assets.yml=, so the tap serves only the cask. Operator decision H1 (a), Zahary Karadjov, 2026-11-25 (bpp-answers-2026-11-25.md; BPP-M2p): the public channel changes when the release that supports it ships, not before. Until this step, the channel probe reports the formula as =RETIRED= and the gate stays red on it.
+    - [ ] The Arch repository install check of the release installs the full =agent-harbor= with its desktop dependencies (Arch has no optional dependencies). Operator decision H4 (a), Zahary Karadjov, 2026-11-25: that is what an Arch user gets, so the check tests it, not only that the package resolves.
+
+*** Verification
+    - test_name: release.yml (tag v0.7.0) :: public-channels-gate
+      description: The gate job of the release run passes. Record the run ID.
+      status: pending

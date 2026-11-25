@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-12
+  :resolved: 2026-11-23
   :observed_in: agent-harbor @ e02ab8096 (tag v0.6.17), release run 42434308640 attempt 2, job "Build Windows installers (x64)" 128700177585; releases v0.6.17 and v0.6.16
   :area: scripts/collect-windows-artifacts.ps1; .github/workflows/release.yml (=build-windows-x64=, =build-windows-arm64=, the publish job's =files: dist/*=)
   :END:
@@ -88,3 +89,23 @@
   - [[file:2026-11-12-the-windows-x64-release-job-also-builds-and-publishes-arm64-installers-whose-cli-binaries-are-x64.org][The Windows x64 release job also builds and publishes arm64 installers]]:
     the same job. The arm64 unpacked tree is one of the two this collector
     flattens.
+
+* Resolution (2026-11-23, IS-M11)
+
+  =scripts/collect-windows-artifacts.ps1= copies only the files at the top
+  level of =electron-app/release/<version>/= whose names are an installer's
+  (=*.msi= and =* Setup *.exe=), as suggested above. It then fails when
+  =dist/= holds any other file, naming it, and when the release directory
+  holds no installer. =latest.yml= and the =.blockmap= stay out, as before:
+  nothing published them.
+
+  =tests/collect-windows-artifacts-test= (=just test-collect-windows-artifacts=,
+  which ci.yml runs) was rewritten first with the observed tree: both unpacked
+  apps holding the seven loose files of v0.6.17, an installer-looking file
+  inside =win-unpacked/=, and the top-level x64 and arm64 MSIs and the NSIS
+  installer. Against the recursive script it failed, collecting the same loose
+  files the release did; it passes with the change.
+
+  Not done here: the loose assets already on v0.6.16 and v0.6.17 stay there,
+  and whether a standalone Windows =ah.exe= should be a named release asset is
+  still unspecified.

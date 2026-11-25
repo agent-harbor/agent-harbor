@@ -74,7 +74,7 @@ echo "<signing_secret>"   | age -r $(<../recipients.txt) > slack_signing_secret.
 ```
 
 The AH server reads these via the standard `secrets-loader` cycle on
-startup; verify by inspecting the server's `/api/v1/health` response
+startup; verify by inspecting the server's `/api/v1/healthz` response
 once it's redeployed with the new secret bundle (the health endpoint
 includes a `slack_enabled: bool` field — `true` iff all three values
 are loaded).

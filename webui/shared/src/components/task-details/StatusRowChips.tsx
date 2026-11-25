@@ -33,6 +33,14 @@ import {
   untrack,
   type JSX,
 } from 'solid-js';
+import { Portal } from 'solid-js/web';
+
+import {
+  anchoredPopupPosition,
+  anchoredPopupStyle,
+  followAnchor,
+  type AnchoredPopupPosition,
+} from '../../lib/popup-position.js';
 
 import type { AccountPickerVM } from '../../viewmodel/account-picker-vm.js';
 import type {
@@ -150,35 +158,18 @@ const POPUP_LABEL: Record<PopupKind, string> = {
 /** The tone of the runway chip: the warning color under 30 minutes, the error color while limited. */
 const TONE_CLASS: Record<RunwaySegment['tone'], string> = {
   normal: '',
-  warning: 'text-status-warning',
-  error: 'text-status-error',
+  warning: 'text-status-warning-text',
+  error: 'text-status-error-text',
 };
 
 const CHIP_CLASS =
   'inline-flex min-w-0 flex-shrink-0 items-center gap-1 rounded-full border border-bdr-subtle bg-surface-hover px-2 py-0.5 text-xs text-secondary transition-colors hover:border-brand-primary/50 hover:text-heading focus:outline-none focus:ring-1 focus:ring-brand-primary';
 
-/** The popup's width, and the gap kept to the viewport's edge. */
+/** The popup's width (POP-7). */
 const POPUP_WIDTH_PX = 352;
-const EDGE_GAP_PX = 8;
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-/** Where a popup sits: under its chip, kept inside the viewport. */
-function popupPosition(anchor: HTMLElement): PopupPosition {
-  const rect = anchor.getBoundingClientRect();
-  const viewport = typeof window === 'undefined' ? POPUP_WIDTH_PX : window.innerWidth;
-  const viewportHeight = typeof window === 'undefined' ? 0 : window.innerHeight;
-  const width = Math.min(POPUP_WIDTH_PX, Math.max(0, viewport - 2 * EDGE_GAP_PX));
-  const left = Math.min(Math.max(rect.left, EDGE_GAP_PX), viewport - width - EDGE_GAP_PX);
-  // A chip in the bottom half (the page status bar) opens its popup upward.
-  if (viewportHeight > 0 && rect.top > viewportHeight / 2) {
-    return { bottom: viewportHeight - rect.top + 4, left, width };
-  }
-  return { top: rect.bottom + 4, left, width };
-}
-
-type PopupPosition = { top?: number; bottom?: number; left: number; width: number };
 
 /** The sparkline's polyline points in a `width` x `height` box; a flat history is a flat line. */
 export function sparklinePoints(history: readonly number[], width: number, height: number): string {
@@ -203,7 +194,7 @@ function Rows(props: { rows: PopupRow[]; testId?: string }) {
             <dt class="min-w-0 truncate text-secondary" title={row().title}>
               {row().label}
             </dt>
-            <dd class="text-right font-mono text-heading">{row().value}</dd>
+            <dd class="text-right tabular-nums text-heading">{row().value}</dd>
           </>
         )}
       </Index>
@@ -214,7 +205,7 @@ function Rows(props: { rows: PopupRow[]; testId?: string }) {
 function Section(props: { section: PopupSection; testId: string }) {
   return (
     <section data-testid={props.testId}>
-      <h3 class="mt-2 text-[11px] font-semibold uppercase tracking-wide text-muted">
+      <h3 class="popup-section-label px-0 pb-1 mt-2" title={props.section.title}>
         {props.section.heading}
       </h3>
       <Show
@@ -254,29 +245,39 @@ function CostPopupBody(props: {
         {figure => (
           <div class="mt-2" data-testid={`cost-popup-figure-${figure().figure}`}>
             <div class="flex items-baseline justify-between gap-3">
-              <span class="text-secondary">{figure().name}</span>
-              <span class="font-mono text-heading">{figure().text}</span>
+              <span class="text-secondary" title={figure().title}>
+                {figure().name}
+              </span>
+              <span class="tabular-nums text-heading">{figure().text}</span>
             </div>
-            <Index each={figure().basis}>{line => <p class="pl-3 text-muted">{line()}</p>}</Index>
+            <Index each={figure().basis}>
+              {line => <p class="popup-item-meta pl-3">{line()}</p>}
+            </Index>
           </div>
         )}
       </Index>
+
+      <Show when={props.popup.savings}>
+        {savings => (
+          <div class="mt-2" data-testid="cost-popup-savings">
+            <Rows rows={[savings()]} />
+          </div>
+        )}
+      </Show>
 
       <Show when={props.popup.lineage}>
         {lineage => (
           <div class="mt-2" data-testid="cost-popup-lineage">
             <Rows rows={[lineage()]} />
             <Show when={props.popup.lineageNote}>
-              <p class="pl-3 text-muted">{props.popup.lineageNote}</p>
+              <p class="popup-item-meta pl-3">{props.popup.lineageNote}</p>
             </Show>
           </div>
         )}
       </Show>
 
       <section class="mt-2" data-testid="cost-popup-rate">
-        <h3 class="text-[11px] font-semibold uppercase tracking-wide text-muted">
-          {props.popup.rate.heading}
-        </h3>
+        <h3 class="popup-section-label px-0 pb-1">{props.popup.rate.heading}</h3>
         <Rows rows={props.popup.rate.rows} />
         <svg
           role="img"
@@ -304,7 +305,7 @@ function CostPopupBody(props: {
       </Index>
 
       <Show when={props.popup.notes.length > 0}>
-        <div class="mt-2 text-muted" data-testid="cost-popup-notes">
+        <div class="popup-item-meta mt-2" data-testid="cost-popup-notes">
           <Index each={props.popup.notes}>{note => <p>{note()}</p>}</Index>
         </div>
       </Show>
@@ -322,7 +323,7 @@ function BreakdownRows(props: { rows: BreakdownRow[]; testId: string }) {
             <dt class="min-w-0 break-all text-secondary" classList={{ 'pl-3': row().indent }}>
               {row().label}
             </dt>
-            <dd class="text-right font-mono text-heading">{row().value}</dd>
+            <dd class="text-right tabular-nums text-heading">{row().value}</dd>
           </>
         )}
       </Index>
@@ -331,11 +332,7 @@ function BreakdownRows(props: { rows: BreakdownRow[]; testId: string }) {
 }
 
 function BreakdownHeading(props: { children: string }) {
-  return (
-    <h3 class="mt-2 text-[11px] font-semibold uppercase tracking-wide text-muted">
-      {props.children}
-    </h3>
-  );
+  return <h3 class="popup-section-label px-0 pb-1 mt-2">{props.children}</h3>;
 }
 
 /**
@@ -384,7 +381,7 @@ function BreakdownBody(props: {
         <BreakdownHeading>Cache</BreakdownHeading>
         <BreakdownRows rows={props.view.cache} testId="context-breakdown-cache" />
         <Show when={props.view.footnote}>
-          <p class="mt-1 text-muted" data-testid="context-breakdown-footnote">
+          <p class="popup-item-meta mt-1" data-testid="context-breakdown-footnote">
             {props.view.footnote}
           </p>
         </Show>
@@ -392,7 +389,7 @@ function BreakdownBody(props: {
       <Show when={props.onRefresh && props.view.status !== 'idle'}>
         <button
           type="button"
-          class="mt-2 rounded border border-bdr-subtle px-2 py-0.5 text-secondary hover:text-heading focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
+          class="btn btn-secondary btn-sm mt-2"
           data-testid="context-breakdown-refresh"
           disabled={!props.view.canRefresh}
           onClick={() => props.onRefresh?.()}
@@ -417,12 +414,12 @@ function ContextPopupBody(props: {
       >
         <dl class="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5" data-testid="context-popup-usage">
           <dt class="text-secondary">Occupancy</dt>
-          <dd class="text-right font-mono text-heading" data-testid="context-popup-occupancy">
+          <dd class="text-right tabular-nums text-heading" data-testid="context-popup-occupancy">
             {props.popup.occupancy}
           </dd>
           <dt class="text-secondary">Model</dt>
           <dd
-            class="text-right font-mono text-heading"
+            class="text-right tabular-nums text-heading"
             title={props.popup.modelId ?? undefined}
             data-testid="context-popup-model"
           >
@@ -432,7 +429,7 @@ function ContextPopupBody(props: {
             {row => (
               <>
                 <dt class="text-secondary">{row().label}</dt>
-                <dd class="text-right font-mono text-heading">{row().value}</dd>
+                <dd class="text-right tabular-nums text-heading">{row().value}</dd>
               </>
             )}
           </Index>
@@ -443,15 +440,13 @@ function ContextPopupBody(props: {
         {view => <BreakdownBody view={view()} onRefresh={props.onRefresh} />}
       </Show>
       <section data-testid="context-popup-compactions">
-        <h3 class="mt-2 text-[11px] font-semibold uppercase tracking-wide text-muted">
-          Compactions
-        </h3>
+        <h3 class="popup-section-label px-0 pb-1 mt-2">Compactions</h3>
         <Show when={props.popup.compactions.length > 0} fallback={<p class="text-muted">None</p>}>
           <Rows rows={props.popup.compactions} />
         </Show>
       </section>
       <Show when={props.popup.notes.length > 0}>
-        <div class="mt-2 text-muted" data-testid="context-popup-notes">
+        <div class="popup-item-meta mt-2" data-testid="context-popup-notes">
           <Index each={props.popup.notes}>{note => <p>{note()}</p>}</Index>
         </div>
       </Show>
@@ -510,7 +505,7 @@ function AccountPopupBody(props: { account: AccountChipProps; reasonId: string }
             <Switch>
               <Match when={row().kind === 'heading'}>
                 <h3
-                  class="mt-2 text-[11px] font-semibold uppercase tracking-wide text-muted first:mt-0"
+                  class="popup-section-label px-0 pb-1 mt-2 first:mt-0"
                   data-testid="account-popup-heading"
                 >
                   {(row() as { text: string }).text}
@@ -530,7 +525,9 @@ function AccountPopupBody(props: { account: AccountChipProps; reasonId: string }
                   <span class="min-w-0 truncate text-secondary">
                     {(row() as { label: string }).label}
                   </span>
-                  <span class="font-mono text-heading">{(row() as { value: string }).value}</span>
+                  <span class="tabular-nums text-heading">
+                    {(row() as { value: string }).value}
+                  </span>
                 </div>
               </Match>
             </Switch>
@@ -568,15 +565,7 @@ function ContextPie(props: { fraction: number }) {
       data-testid="context-pie"
       data-fraction={props.fraction.toFixed(2)}
     >
-      <circle
-        cx="7"
-        cy="7"
-        r={r}
-        fill="none"
-        stroke="currentColor"
-        stroke-opacity="0.25"
-        stroke-width="2"
-      />
+      <circle cx="7" cy="7" r={r} fill="none" stroke="var(--ring-track)" stroke-width="2" />
       <circle
         cx="7"
         cy="7"
@@ -649,10 +638,11 @@ export function StatusRowChips(props: StatusRowChipsProps) {
       queueMicrotask(() => setOpen({ kind: initial, chip: chip.id }));
     }),
   );
-  const [position, setPosition] = createSignal<PopupPosition>({
+  const [position, setPosition] = createSignal<AnchoredPopupPosition>({
     top: 0,
     left: 0,
     width: POPUP_WIDTH_PX,
+    maxHeight: 0,
   });
   const chipRefs = new Map<ChipId, HTMLButtonElement>();
   let popupRef: HTMLDivElement | undefined;
@@ -687,12 +677,17 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     if (!open() || typeof document === 'undefined') return;
     const place = () => {
       const chip = anchor();
-      if (chip) setPosition(popupPosition(chip));
+      if (chip) setPosition(anchoredPopupPosition(chip, POPUP_WIDTH_PX));
     };
-    place();
+    const stopFollowing = followAnchor(anchor, place);
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && (popupRef?.contains(target) || anchor()?.contains(target))) return;
+      // The Switch Account picker is a modal, drawn on the body (Modal's portal), so
+      // its backdrop is not inside the popup's element: a click in it is not outside.
+      if (props.account?.picker && target instanceof Element) {
+        if (target.closest('[data-testid="account-picker-backdrop"]')) return;
+      }
       close(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
@@ -706,18 +701,21 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('resize', place);
-    // The popup is in the document once this effect has run; focus its first control.
+    // The popup is in the document once this effect has run; focus its first
+    // control. The cost popup's first control is a setting (Show real cost),
+    // not its action: the popup itself takes the focus, so it does not open
+    // with a ring on the checkbox; Tab reaches the checkbox first.
+    const kind = open()?.kind;
     queueMicrotask(() => {
       // A popup closed (or re-rendered) meanwhile is not focused.
       if (!popupRef?.isConnected) return;
-      const first = popupRef.querySelector<HTMLElement>(FOCUSABLE);
+      const first = kind === 'cost' ? null : popupRef.querySelector<HTMLElement>(FOCUSABLE);
       (first ?? popupRef).focus();
     });
     onCleanup(() => {
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('resize', place);
+      stopFollowing();
     });
   });
 
@@ -799,7 +797,7 @@ export function StatusRowChips(props: StatusRowChipsProps) {
             data-testid={`status-chip-${chip().id}`}
             data-tone={chip().tone}
             aria-label={chip().ariaLabel}
-            title={props.grouped && chip().id === 'context' ? chip().text : undefined}
+            title={props.grouped && chip().id === 'context' ? chip().text : chip().title}
             aria-haspopup="dialog"
             aria-expanded={open()?.chip === chip().id}
             aria-controls={
@@ -813,55 +811,51 @@ export function StatusRowChips(props: StatusRowChipsProps) {
           </button>
           <Show when={open()?.chip === chip().id ? open() : null} keyed>
             {current => (
-              <div
-                ref={element => (popupRef = element)}
-                id={popupId(current.kind)}
-                role="dialog"
-                aria-modal="true"
-                aria-label={POPUP_LABEL[current.kind]}
-                tabindex="-1"
-                data-testid={`${current.kind}-popup`}
-                class="popup-surface fixed z-50 max-h-[70vh] overflow-y-auto p-3 text-xs focus:outline-none"
-                style={{
-                  top: position().top !== undefined ? `${position().top}px` : undefined,
-                  bottom: position().bottom !== undefined ? `${position().bottom}px` : undefined,
-                  left: `${position().left}px`,
-                  width: `${position().width}px`,
-                }}
-                onKeyDown={trapTab}
-              >
-                {/* Not keyed: a new frame updates the rows in place, so the focus and the
+              // Portalled: the instruction card is a size container, which
+              // would offset a fixed popup from its chip (and clip it).
+              <Portal>
+                <div
+                  ref={element => (popupRef = element)}
+                  id={popupId(current.kind)}
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label={POPUP_LABEL[current.kind]}
+                  tabindex="-1"
+                  data-testid={`${current.kind}-popup`}
+                  class="popup-surface fixed z-50 max-h-[70vh] overflow-y-auto p-3 text-[13px] focus:outline-none"
+                  style={anchoredPopupStyle(position())}
+                  onKeyDown={trapTab}
+                >
+                  {/* Not keyed: a new frame updates the rows in place, so the focus and the
                     scroll position of an open popup survive it. */}
-                <Show when={current.kind === 'cost' && props.costPopup}>
-                  <CostPopupBody
-                    popup={props.costPopup!}
-                    onShowRealCostChange={props.onShowRealCostChange}
-                    preferenceError={props.preferenceError}
-                  />
-                </Show>
-                <Show when={current.kind === 'cost' && props.costPopupExtra}>
-                  <div
-                    class={props.costPopup ? 'mt-3 border-t border-bdr-subtle pt-2' : ''}
-                    data-testid="cost-popup-extra"
-                  >
-                    {props.costPopupExtra}
-                  </div>
-                </Show>
-                <Show when={current.kind === 'context' && props.contextPopup}>
-                  <ContextPopupBody
-                    popup={props.contextPopup!}
-                    breakdown={props.contextBreakdown}
-                    onRefresh={props.onContextRefresh}
-                  />
-                </Show>
-                <Show when={current.kind === 'account' && props.account}>
-                  <AccountPopupBody account={props.account!} reasonId={`${id}-account-reason`} />
-                  {/* Inside the popup, so a click or a key in the picker is not outside it. */}
-                  <Show when={props.account?.picker}>
-                    {picker => <AccountPickerDialog vm={picker()} />}
+                  <Show when={current.kind === 'cost' && props.costPopup}>
+                    <CostPopupBody
+                      popup={props.costPopup!}
+                      onShowRealCostChange={props.onShowRealCostChange}
+                      preferenceError={props.preferenceError}
+                    />
                   </Show>
-                </Show>
-              </div>
+                  <Show when={current.kind === 'cost' && props.costPopupExtra}>
+                    <div class={props.costPopup ? 'mt-2' : ''} data-testid="cost-popup-extra">
+                      {props.costPopupExtra}
+                    </div>
+                  </Show>
+                  <Show when={current.kind === 'context' && props.contextPopup}>
+                    <ContextPopupBody
+                      popup={props.contextPopup!}
+                      breakdown={props.contextBreakdown}
+                      onRefresh={props.onContextRefresh}
+                    />
+                  </Show>
+                  <Show when={current.kind === 'account' && props.account}>
+                    <AccountPopupBody account={props.account!} reasonId={`${id}-account-reason`} />
+                    {/* Inside the popup, so a click or a key in the picker is not outside it. */}
+                    <Show when={props.account?.picker}>
+                      {picker => <AccountPickerDialog vm={picker()} />}
+                    </Show>
+                  </Show>
+                </div>
+              </Portal>
             )}
           </Show>
         </>
@@ -872,11 +866,14 @@ export function StatusRowChips(props: StatusRowChipsProps) {
     <Show when={props.grouped} fallback={items()}>
       {grouped => (
         <div
-          class="inline-flex h-6 min-w-0 flex-none items-stretch divide-x divide-bdr-subtle overflow-hidden rounded-full border border-bdr-subtle bg-surface-hover/60"
+          // It shrinks (the model name truncates) rather than run under the
+          // composer's buttons on a narrow card (CARD-10, CARD-14); its edge is
+          // the controls' boundary, >= 3:1 (CARD-11).
+          class="inline-flex h-6 min-w-0 shrink items-stretch divide-x divide-bdr-subtle overflow-hidden rounded-full border border-bdr-interactive bg-surface-hover/60"
           data-testid="usage-chip-group"
         >
           <Show when={grouped().leading}>{grouped().leading}</Show>
-          <div class="inline-flex items-stretch">{items()}</div>
+          <div class="inline-flex flex-none items-stretch">{items()}</div>
         </div>
       )}
     </Show>

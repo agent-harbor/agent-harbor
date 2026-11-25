@@ -297,3 +297,62 @@ async fn keep_retains_a_head_deleted_on_the_remote_and_copies_from_a_checkout() 
     exercise(&mut log, MirrorFilter::None).await;
     exercise(&mut log, MirrorFilter::BlobNone).await;
 }
+
+/// A `keep` of a commit under one key racing a `release` of the same commit
+/// under another (stage 2 review item): without the per-remote keep guard the
+/// release could find no other key holding the commit, the keep pin it and
+/// record its row, and the release then delete the pin, leaving a kept
+/// commit with no ref behind it. After every race the store and the mirror
+/// agree: the commit is recorded as kept exactly when it is pinned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keep_racing_a_release_of_the_same_commit_never_leaves_a_row_without_its_pin() {
+    let mut log = TestLog::new("a_keep_racing_a_release_of_the_same_commit");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let remote = Remote::new(dir.path(), "widget");
+    let checkout = remote.clone_to(&dir.path().join("ws/widget"));
+    let db = database(dir.path()).await;
+    let fetcher = configured_fetcher(
+        Arc::clone(&db),
+        dir.path(),
+        base_environment(&dir.path().join("home"), &[]),
+        None,
+        &FetcherConfig {
+            low_priority: false,
+            ..FetcherConfig::daemon()
+        },
+        Duration::from_secs(24 * 60 * 60),
+    );
+    let id = fetcher
+        .register_checkout(ORG, &checkout, "origin", None, None)
+        .await
+        .expect("register")
+        .remote_id;
+    round(&fetcher, &id).await;
+    let commit = remote.tip("main");
+    let pin = format!("refs/rsf/keep/badges/{commit}");
+    let store = ah_local_db::RepositoryFetcherStore::new(db.pool());
+    for attempt in 0..25 {
+        fetcher.keep(ORG, &id, "badges", &commit, "old", None).await.expect("keep old");
+        let (kept, released) = tokio::join!(
+            fetcher.keep(ORG, &id, "badges", &commit, "new", None),
+            fetcher.release(ORG, &id, "badges", "old"),
+        );
+        kept.expect("keep new");
+        released.expect("release old");
+        let rows = store.keeps(ORG, &id).await.expect("keeps");
+        let pinned = fetcher
+            .mirror_reader(ORG, &id)
+            .expect("reader")
+            .text(&["for-each-ref", "--format=%(refname)", &pin])
+            .expect("refs");
+        log.record(format_args!(
+            "attempt {attempt}: rows {rows:?}, pin {pinned:?}"
+        ));
+        assert_eq!(rows.len(), 1, "attempt {attempt}: {rows:?}");
+        assert_eq!(pinned, pin, "attempt {attempt}: a kept commit lost its pin");
+        assert_eq!(
+            fetcher.release(ORG, &id, "badges", "new").await.expect("release new"),
+            vec![commit.clone()]
+        );
+    }
+}

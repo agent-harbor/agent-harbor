@@ -29,9 +29,22 @@
 # Cloud-VM-Bootstrap-Wire.md sections 4 and 9), which also writes the operator's
 # key for the break-glass user `admin`.
 #
-# Not done here (recorded in milestone M6, "Known limits"): the TLS mode is
-# fixed at build time to the internal CA, so `/etc/ah/hub-launcher.env` is not
-# read.
+# Runtime selection (specs/One-Click-Cloud-Launchers.md § Runtime Selection of
+# TLS Mode and Database; milestone M6, stages 2 to 4a of the selector): the hub
+# module's `runtimeSelection.enable` is on, so `ah-hub-selection.service` reads
+# `/etc/ah/hub-launcher.env` at every boot (or the record of the first choice on
+# the volume) and everything that depends on the choice requires it and runs
+# only for the choice made. The image realises the internal CA, the operator's
+# certificate (`custom`), SQLite and PostgreSQL (`AH_DATABASE_BACKEND`; the
+# PostgreSQL units are part of this one configuration, gated on the selection's
+# `db-postgresql` marker); a document that selects ACME makes the selection
+# fail and nothing listens (a later stage, see the milestone). The load balancer is nginx in its
+# `runtime` mode: it knows neither the domain nor the certificate, and reads
+# the certificate from the TLS slot `ah-hub-tls-slot.service` fills for the
+# selected mode. The appliance is the only image (the separate PostgreSQL
+# image variant was retired by the selection spec); the hub module's
+# build-time path (`runtimeSelection.enable = false`) remains for hosts that
+# are not this appliance.
 
 {
   config,
@@ -46,6 +59,9 @@ let
   gatewayEnvDir = "ah-hub-gateway";
   gatewayEnvFile = "/run/${gatewayEnvDir}/gateway.env";
   isAarch64 = pkgs.stdenv.hostPlatform.isAarch64;
+  # Requires= and After= of the units that must not start in a boot whose
+  # selection was refused (hub module, `runtimeSelection`).
+  selectionUnits = lib.optional hub.runtimeSelection.enable "ah-hub-selection.service";
 
   # Derives AH_EXECUTOR_GATEWAY_URL from the instance's public address, which
   # the launcher puts first in AH_TLS_SANS. The address is a runtime fact that
@@ -124,11 +140,15 @@ in
     # supplies the public address. Executors enrolled by this loopback value
     # could not reach the hub, so it is only the fallback.
     gatewayUrl = lib.mkDefault "https://127.0.0.1:${fleetPort}";
+    # The launcher's `hub-launcher.env` decides the TLS mode and the database
+    # at boot. `mkDefault`: a host that imports the appliance can turn it off.
+    runtimeSelection.enable = lib.mkDefault true;
   };
 
   systemd.services.ah-hub-gateway-env = {
     description = "Agent Harbor hub: executor gateway URL from the launcher's public address";
-    after = [ "cloud-init.service" ];
+    after = [ "cloud-init.service" ] ++ selectionUnits;
+    requires = selectionUnits;
     before = [ "ah-fleet-hub.service" ];
     requiredBy = [ "ah-fleet-hub.service" ];
     serviceConfig = {
@@ -220,7 +240,11 @@ in
   # from logging a refused start on every boot. The unit is still refused a manual
   # start, so an operator's `systemctl start` cannot bring up a daemon that is
   # known not to stay up, and the unit stays dormant as the module intends.
-  systemd.services.ah-enrollment-daemon.unitConfig.RefuseManualStart = true;
+  systemd.services.ah-enrollment-daemon = {
+    unitConfig.RefuseManualStart = true;
+    after = selectionUnits;
+    requires = selectionUnits;
+  };
 
   # The break-glass account the payload names (`creator.ssh_user = "admin"`).
   # Key-only: no password, and the key is written by `ah-bootstrap-from-carrier`
@@ -245,11 +269,16 @@ in
   systemd.services.ah-bootstrap-from-carrier = {
     description = "Agent Harbor hub first-boot bootstrap pickup";
     wantedBy = [ "multi-user.target" ];
+    # After the selection too (spec section 4): the consumer must not start in
+    # a boot whose selection was refused, and the token's `_fp_` suffix depends
+    # on the mode.
     after = [
       "cloud-init.service"
       "cloud-config.service"
       "ah-hub-volume-mount.service"
-    ];
+    ]
+    ++ selectionUnits;
+    requires = selectionUnits;
     before = [
       "ah-fleet-hub.service"
       "ah-enrollment-daemon.service"
@@ -312,9 +341,14 @@ in
     "hv_vmbus"
     "sd_mod"
   ];
+  # The kernel makes the LAST `console=` parameter /dev/console, the device
+  # systemd's `journal+console` output goes to. The serial port must therefore
+  # come last (as on Ubuntu's cloud images): with it first, the selection unit's
+  # refusal reached the virtual terminal only and no cloud's console log showed
+  # it (real image boot, milestone M6 REAL IMAGE BOOT, DECISION A).
   boot.kernelParams = [
-    (if isAarch64 then "console=ttyAMA0,115200n8" else "console=ttyS0,115200n8")
     "console=tty0"
+    (if isAarch64 then "console=ttyAMA0,115200n8" else "console=ttyS0,115200n8")
   ];
   boot.loader.timeout = lib.mkDefault 1;
   # The ESP (`disk-image.nix` mounts it at /boot by label, vfat) is mounted

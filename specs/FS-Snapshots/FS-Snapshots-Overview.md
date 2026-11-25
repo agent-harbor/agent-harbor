@@ -667,6 +667,20 @@ running a test selects it itself:
 `scripts/check_test_daemon_selection.py` (the `verify-test-daemon-selection`
 hook) fails when a dev environment sets it or a test entry point does not.
 
+**A missing production daemon is reported, never replaced by the test daemon**
+(operator decision, 2026-11-23,
+[issue](../../issues/2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org)).
+When a workspace needs the privileged snapshots daemon and its ping fails, `ah`
+does not look for or run `scripts/start-ah-fs-snapshots-daemon.sh` (the
+checkout's test-daemon script), outside the test harness and whatever
+`AH_FS_SNAPSHOTS_DAEMON_AUTOSTART` says. It fails the launch with a message that
+names the missing production daemon, the socket it tried and how to enable the
+`ah-fs-snapshots-daemon` system service. The test harness keeps starting its own
+test daemon through the test entry points above. A host whose daemon is down (for
+example after a reboot) therefore refuses snapshot-backed launches until the
+daemon is started, instead of silently working on a daemon that allows only the
+test dataset.
+
 A `release` build resolves these paths as if `AH_DEV_MODE` were unset
 ([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):
 no workspace identifier, and the production socket above. `AH_DEV_MODE` still

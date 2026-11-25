@@ -3226,15 +3226,17 @@ impl Fixture {
             PROMPT,
         ];
         argv.extend_from_slice(extra);
-        // A local task window runs with the user's *real* home, which the
-        // task manager resolves past `HOME` (`resolve_real_user_home`,
-        // `GenericLocalTaskManager::build_pane_env_vars`). Without this the
-        // window's recorder, its ACP client and everything they start ran with
-        // the developer's home: logs, dev-namespace state and, through a
-        // daemon the ACP client started, the developer's own configuration and
-        // sync servers. The test hook names the fixture's home as the real
-        // one, for `ah task create` only: the other launches here take `HOME`
-        // as given and do not need it.
+        // Under the test harness a local task window gets the task manager's
+        // own `HOME` (`GenericLocalTaskManager::build_pane_env_vars`); outside
+        // it, the user's *real* home, resolved past `HOME`
+        // (`resolve_real_user_home`). Before that rule the window's recorder,
+        // its ACP client and everything they start ran with the developer's
+        // home: logs, dev-namespace state and, through a daemon the ACP client
+        // started, the developer's own configuration and sync servers. The
+        // test hook still names the fixture's home as the real one, so the
+        // window's other real-home lookups (and a launch that loses the
+        // harness markers) stay in the fixture, for `ah task create` only: the
+        // other launches here take `HOME` as given and do not need it.
         let home = self.home.to_string_lossy().into_owned();
         let mut env = env.to_vec();
         env.push((ah_core::user_home::AH_TEST_HOME_ENV, home.as_str()));

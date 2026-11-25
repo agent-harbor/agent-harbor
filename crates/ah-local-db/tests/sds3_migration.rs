@@ -17,7 +17,9 @@ use ah_local_db::history::conversation::{
     Conversation, ConversationTranscript, ConversationUnit, HistoryAuthorRole, HistoryMessage,
     InboundMessage, MESSAGES_SOURCE,
 };
-use ah_local_db::history::migration::{backup_path_for, copy_conversations, migrate_history};
+use ah_local_db::history::migration::{
+    CopyPacing, backup_path_for, copy_conversations, copy_conversations_paced, migrate_history,
+};
 use ah_local_db::history::{
     EncryptedHistoryStore, Fts5HistoryStore, HistoryFilter, HistoryStore, SyncAccount, SyncPage,
 };
@@ -564,5 +566,221 @@ async fn a_target_minting_with_another_key_refuses_the_migration() {
         target.conversation_count().await.expect("count"),
         1,
         "nothing copied"
+    );
+}
+
+/// Hot fix (SDS3 online end step): the first open copies the legacy history
+/// into `history.sqlite` but must NOT drop the legacy tables or `VACUUM`
+/// `daemon.sqlite` (on a 44 GB database the DROP held the write lock for over
+/// an hour and every write failed). It records the completed copy in a marker
+/// so the next open does not copy again.
+#[tokio::test]
+async fn open_migrates_without_dropping_legacy_tables_and_records_a_marker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let history = ah_local_db::history::history_database_path_beside(&daemon);
+    let marker = dir.path().join("history.sqlite.sds3-migrated");
+
+    let (legacy, originals) = populate(&daemon).await;
+    drop(legacy);
+
+    let db = Database::open_sqlite_path(&daemon, &PoolConfig::default())
+        .await
+        .expect("open daemon.sqlite");
+    let sync = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("open chat store");
+    let backend = ah_local_db::history::open_history_backend(sync)
+        .await
+        .expect("first open migrates");
+    drop(backend);
+
+    // The legacy tables are still there, with their rows.
+    let legacy_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_conversations")
+        .fetch_one(db.pool())
+        .await
+        .expect("history_conversations must still exist: the open must not DROP it");
+    assert_eq!(
+        legacy_rows,
+        originals.len() as i64,
+        "the legacy rows are untouched"
+    );
+    assert!(
+        marker.exists(),
+        "the completed copy is recorded in a marker"
+    );
+
+    // The copy happened.
+    let target = Fts5HistoryStore::open(
+        &history,
+        ah_local_db::history::history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
+    )
+    .await
+    .expect("open target");
+    assert_eq!(
+        target.conversation_count().await.expect("count"),
+        originals.len() as u64
+    );
+    drop(target);
+
+    // With the marker, the legacy tables no longer trigger a migration: a
+    // second open (a new process, modelled by a fresh store) takes no
+    // migration lock and copies nothing.
+    let lock = dir.path().join("history.sqlite.migrate.lock");
+    std::fs::remove_file(&lock).ok();
+    let sync = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        SymmetricKey::from_bytes(MASTER_KEY),
+    )
+    .await
+    .expect("reopen chat store");
+    ah_local_db::history::open_history_backend(sync).await.expect("second open");
+    assert!(
+        !lock.exists(),
+        "a recorded migration is not run (or locked) again"
+    );
+}
+
+/// SDS3 specifies a WAL `history.sqlite` (every page encrypted, "including the
+/// WAL"). The store was left in SQLite's rollback journal, where a write
+/// transaction blocks the readers, so the migration, which writes one record
+/// after another, starved every history read.
+#[tokio::test]
+async fn history_sqlite_opens_in_wal_mode() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let history = dir.path().join("history.sqlite");
+    let store = Fts5HistoryStore::open(&history, SymmetricKey::from_bytes(HISTORY_KEY))
+        .await
+        .expect("open");
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(store.pool())
+        .await
+        .expect("journal mode");
+    assert!(mode.eq_ignore_ascii_case("wal"), "journal mode is {mode}");
+    drop(store);
+    // WAL is kept in the file: a second open reads it back.
+    let again = Fts5HistoryStore::open(&history, SymmetricKey::from_bytes(HISTORY_KEY))
+        .await
+        .expect("reopen");
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(again.pool())
+        .await
+        .expect("journal mode");
+    assert!(
+        mode.eq_ignore_ascii_case("wal"),
+        "journal mode after reopen is {mode}"
+    );
+}
+
+/// The background copy leaves the write lock free between records: it pauses
+/// after each copied record for at least the pacing's gap, so a writer that
+/// waits for the lock (a reimport, a finalize) gets it instead of waiting for
+/// the whole copy.
+#[tokio::test]
+async fn a_paced_copy_pauses_between_records_and_still_copies_them_all() {
+    let pacing = CopyPacing {
+        min_gap: std::time::Duration::from_millis(60),
+        idle_ratio: 0.0,
+        max_gap: std::time::Duration::from_millis(60),
+    };
+    // The gap: the longer of the minimum and the work times the ratio, capped.
+    assert_eq!(
+        CopyPacing::NONE.gap_after(std::time::Duration::from_secs(5)),
+        std::time::Duration::ZERO
+    );
+    assert_eq!(
+        CopyPacing::BACKGROUND.gap_after(std::time::Duration::ZERO),
+        CopyPacing::BACKGROUND.min_gap
+    );
+    assert_eq!(
+        CopyPacing::BACKGROUND.gap_after(std::time::Duration::from_secs(3)),
+        std::time::Duration::from_millis(750)
+    );
+    assert_eq!(
+        CopyPacing::BACKGROUND.gap_after(std::time::Duration::from_secs(300)),
+        CopyPacing::BACKGROUND.max_gap
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let (legacy, originals) = populate(&daemon).await;
+    let target = Fts5HistoryStore::open(
+        &dir.path().join("history.sqlite"),
+        SymmetricKey::from_bytes(HISTORY_KEY),
+    )
+    .await
+    .expect("open target");
+
+    let started = std::time::Instant::now();
+    let report = copy_conversations_paced(&legacy, &target, pacing).await.expect("paced copy");
+    let took = started.elapsed();
+    assert_eq!(
+        report.copied,
+        originals.len() as u64,
+        "every conversation is copied"
+    );
+    assert!(
+        took >= pacing.min_gap * u32::try_from(originals.len()).expect("count"),
+        "{} copies took {took:?}: no pause after each",
+        originals.len()
+    );
+}
+
+/// A marker whose `history.sqlite` was deleted (to migrate again) must not
+/// vouch for the empty file the next open creates: the open takes the marker
+/// away and copies again.
+#[tokio::test]
+async fn a_stale_marker_without_its_history_file_migrates_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon = dir.path().join("daemon.sqlite");
+    let history = ah_local_db::history::history_database_path_beside(&daemon);
+    let marker = dir.path().join("history.sqlite.sds3-migrated");
+    let (legacy, originals) = populate(&daemon).await;
+    drop(legacy);
+
+    let open = || async {
+        let db = Database::open_sqlite_path(&daemon, &PoolConfig::default())
+            .await
+            .expect("open daemon.sqlite");
+        let sync = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes(MASTER_KEY),
+        )
+        .await
+        .expect("open chat store");
+        let backend = ah_local_db::history::open_history_backend(sync)
+            .await
+            .expect("open the history");
+        drop(backend);
+        db.pool().close().await;
+    };
+    open().await;
+    assert!(marker.exists(), "the first open records the copy");
+    assert!(ah_local_db::history::migration_recorded_beside(&daemon));
+
+    // The operator deletes history.sqlite to migrate again; the marker stays.
+    for suffix in ["", "-wal", "-shm"] {
+        std::fs::remove_file(format!("{}{suffix}", history.display())).ok();
+    }
+    assert!(marker.exists());
+    assert!(
+        !ah_local_db::history::migration_recorded_beside(&daemon),
+        "no file: not recorded"
+    );
+    open().await;
+
+    let target = Fts5HistoryStore::open(
+        &history,
+        ah_local_db::history::history_database_key(&SymmetricKey::from_bytes(MASTER_KEY)),
+    )
+    .await
+    .expect("open target");
+    assert_eq!(
+        target.conversation_count().await.expect("count"),
+        originals.len() as u64,
+        "the history was copied again, not served empty"
     );
 }

@@ -53,6 +53,19 @@ PREREG_FILES = {
     "reader_prompt": HERE / "prompts" / "reader.txt",
     "grader_prompt": HERE / "prompts" / "grader.txt",
 }
+# Run 2 (preregistration/run2.md): only the grader prompt changes, and the
+# briefs, summaries, token counts and reader answers are reused verbatim from
+# run 1's export, whose sha256 run2.md fixes.
+RUN2_FILES = dict(PREREG_FILES, grader_prompt=HERE / "prompts" / "grader_run2.txt", run2=PREREG / "run2.md")
+# Run 3 (VUC-C9, preregistration/run3.md): the briefs are written again with
+# Expected questions and read again, then graded with run 2's grader. It is
+# bound to run 2's rules too, and to the writer prompts that wrote it.
+RUN3_FILES = dict(RUN2_FILES, run3=PREREG / "run3.md",
+                  writer_brief=HERE / "prompts" / "writer_brief.txt",
+                  writer_summary=HERE / "prompts" / "writer_summary.txt",
+                  writer_summary_shorter=HERE / "prompts" / "writer_summary_shorter.txt")
+RUN1_EXPORT = HERE / "results" / "2026-11-22-gpu-server-001-brief-coverage.json"
+RUN1_EXPORT_SHA256 = "7c24240a6efd0c74baf48fef62147aa5057d86d99b29adfd0045cc5ba35541d8"
 # The pre-registered threshold (approved 2026-11-22 by Zahary Karadjov).
 THRESHOLD = {"questions": 60, "answered_min": 48, "share_min": 0.80, "situations": 12,
              "summary_token_limit": 4000, "summaries_within_min": 12}
@@ -146,8 +159,42 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def prereg_hashes() -> dict:
-    return {name: sha256(path) for name, path in PREREG_FILES.items()}
+def run_files(run: int) -> dict:
+    """The pre-registration files a run is bound to (run 1: judging.md and
+    grader.txt; run 2: also run2.md, with grader_run2.txt as the grader;
+    run 3: also run3.md and the writer prompts)."""
+    return {2: RUN2_FILES, 3: RUN3_FILES}.get(run, PREREG_FILES)
+
+
+def prereg_hashes(run: int = 1) -> dict:
+    return {name: sha256(path) for name, path in run_files(run).items()}
+
+
+def run_of(export: dict) -> int:
+    """Run 1's export predates the field; it is run 1."""
+    return int(export.get("meta", {}).get("run", 1))
+
+
+def check_reuse(export: dict, run1: dict) -> list[str]:
+    """Run 2 must carry run 1's briefs, summaries, token counts and reader
+    answers unchanged; only the gradings (and what follows from them) differ."""
+    problems = []
+    first = {s["id"]: s for s in run1["situations"]}
+    for s in export["situations"]:
+        old = first.get(s["id"])
+        if old is None:
+            problems.append(f"{s['id']}: not in run 1's export")
+            continue
+        for key in ("kind", "brief_markdown", "summary", "summary_tokens", "brief_tokens", "within_limit"):
+            if s.get(key) != old.get(key):
+                problems.append(f"{s['id']}: {key} differs from run 1's")
+        for part in ("primary", "secondary"):
+            olds = {r["question_id"]: r for r in old[part]}
+            for r in s[part]:
+                o = olds.get(r["question_id"])
+                if o is None or r["answer"] != o["answer"]:
+                    problems.append(f"{r['question_id']} ({part}): the answer differs from run 1's")
+    return problems
 
 
 def load_situations() -> list[dict]:
@@ -219,8 +266,16 @@ def markdown(export: dict) -> str:
     s = export["summary"]
     m = export["meta"]
     lines = [
-        f"# vuc_c1_brief_coverage, {m['date']}",
+        f"# vuc_c1_brief_coverage, {m['date']}" + (f", run {m['run']}" if m.get("run", 1) != 1 else ""),
         "",
+    ]
+    if m.get("run", 1) == 2:
+        lines += [f"Run 2 (`preregistration/run2.md`): run 1's briefs, summaries and answers "
+                  f"(`{m['reused_from']['export']}`), graded again with `prompts/grader_run2.txt`.", ""]
+    if m.get("run", 1) == 3:
+        lines += ["Run 3 (`preregistration/run3.md`, VUC-C9): briefs written again with Expected questions, "
+                  "read again, and graded with `prompts/grader_run2.txt`.", ""]
+    lines += [
         f"Host {m['host']}; model `{m['props_start'].get('model_path')}` "
         f"(llama.cpp {m['props_start'].get('build_info')}) at `{m['endpoint']}`, temperature 0, seed {m['seed']}. "
         f"Export: `{m['export_name']}`; check: `python3 check_coverage.py results/{m['export_name']}`.",
@@ -281,13 +336,28 @@ def _close(a, b) -> bool:
 
 
 def check(export: dict, md_text: str | None, situations: list[dict] | None = None,
-          hashes: dict | None = None) -> list[str]:
+          hashes: dict | None = None, run1: dict | None = None, run1_sha256: str | None = None) -> list[str]:
     """Every problem with an export; empty when it holds."""
     problems = []
     if export.get("schema") != SCHEMA:
         return [f"schema {export.get('schema')!r} is not {SCHEMA}"]
     situations = situations if situations is not None else load_situations()
-    hashes = hashes if hashes is not None else prereg_hashes()
+    run = run_of(export)
+    if run not in (1, 2, 3):
+        return [f"run {run} is not a pre-registered run"]
+    hashes = hashes if hashes is not None else prereg_hashes(run)
+    if run == 2:
+        reused = export["meta"].get("reused_from", {})
+        if run1 is None:
+            run1_sha256 = sha256(RUN1_EXPORT)
+            run1 = json.loads(RUN1_EXPORT.read_text())
+        if reused.get("sha256") != RUN1_EXPORT_SHA256:
+            problems.append(f"run 2 reused an export with sha256 {reused.get('sha256')}, not run 1's "
+                            f"{RUN1_EXPORT_SHA256}")
+        if run1_sha256 != RUN1_EXPORT_SHA256:
+            problems.append(f"run 1's export now has sha256 {run1_sha256}, not the pre-registered "
+                            f"{RUN1_EXPORT_SHA256}: it must not be modified")
+        problems += check_reuse(export, run1)
     recorded = export["meta"].get("prereg_sha256", {})
     for name, digest in hashes.items():
         if recorded.get(name) != digest:
@@ -319,7 +389,9 @@ def check(export: dict, md_text: str | None, situations: list[dict] | None = Non
                     if r.get("answered") != answered(r["grader"].get("verdict"), exact):
                         problems.append(f"{r['question_id']} ({part}): recorded answered={r.get('answered')} "
                                         "differs from the recomputation")
-        for problem in tpl.check_markdown(s["brief_markdown"], pre["kind"]):
+        # Run 3's writer fills Expected questions; earlier runs' briefs predate them.
+        for problem in tpl.check_markdown(s["brief_markdown"], pre["kind"],
+                                          expected_questions_required=True if run == 3 else False):
             problems.append(f"{s['id']}: brief: {problem}")
         if s.get("within_limit") != (s["summary_tokens"] <= THRESHOLD["summary_token_limit"]):
             problems.append(f"{s['id']}: within_limit {s.get('within_limit')} contradicts "
@@ -353,7 +425,7 @@ def main(argv=None) -> int:
         return 1
     s = summarize(export, load_situations())
     print(markdown(dict(export, summary=s)))
-    print(f"{path}: all checks hold; verdict {'PASS' if s['passed'] else 'FAIL'}")
+    print(f"{path} (run {run_of(export)}): all checks hold; verdict {'PASS' if s['passed'] else 'FAIL'}")
     return 0
 
 

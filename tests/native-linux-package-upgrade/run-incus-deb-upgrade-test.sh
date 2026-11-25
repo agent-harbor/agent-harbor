@@ -93,19 +93,10 @@ expand_nfpm_config() {
   local expanded_config=$4
   local arch=$5
 
-  sed -e "s|\${VERSION}|${version}|g" \
-    -e "s|\${ARCH}|${arch}|g" \
-    -e "s|\${BINDIR}|${staging_dir}/bin|g" \
-    -e "s|\${LIBDIR}|${staging_dir}/lib|g" \
-    -e "s|\${SCRIPTS_DIR}|${REPO_ROOT}/packaging/nfpm/scripts|g" \
-    -e "s|\${LAUNCHER_DIR}|${REPO_ROOT}/packaging/nfpm/launchers|g" \
-    -e "s|\${SYSTEMD_DIR}|${REPO_ROOT}/packaging/systemd|g" \
-    -e "s|\${POLKIT_DIR}|${REPO_ROOT}/packaging/linux/polkit|g" \
-    -e "s|\${OPENRC_DIR}|${REPO_ROOT}/packaging/openrc|g" \
-    -e "s|\${AHLIB_DIR}|${REPO_ROOT}/ah-lib|g" \
-    -e "s|\${ELECTRON_DIR}|${REPO_ROOT}/electron-app/release|g" \
-    -e "s|\${DESKTOP_DIR}|${REPO_ROOT}/packaging/nfpm/desktop|g" \
-    "$REPO_ROOT/packaging/nfpm/${package}.yaml" >"$expanded_config"
+  # The real config, expanded with stand-ins for the payloads this harness
+  # does not stage and without the distribution dependencies the guests do
+  # not carry (nfpm-package-set.py; BPP-M2p).
+  python3 "$SCRIPT_DIR/nfpm-package-set.py" expand "$package" "$version" "$arch" "$staging_dir" "$expanded_config"
 }
 
 build_package() {
@@ -589,6 +580,7 @@ main() {
 
   need incus
   need nfpm
+  need python3
   need nix
   need python3
   need sed
@@ -613,9 +605,11 @@ main() {
 
   collect_portable_binaries "$staging_dir"
   build_package agent-harbor-fs "$VERSION_N" "$staging_dir" "$n_dir" "$arch"
-  build_package agent-harbor-cli "$VERSION_N" "$staging_dir" "$n_dir" "$arch"
+  build_package agent-harbor-ai-tools "$VERSION_N" "$staging_dir" "$n_dir" "$arch"
+  build_package agent-harbor "$VERSION_N" "$staging_dir" "$n_dir" "$arch"
   build_package agent-harbor-fs "$VERSION_N_PLUS_ONE" "$staging_dir" "$n_plus_one_dir" "$arch"
-  build_package agent-harbor-cli "$VERSION_N_PLUS_ONE" "$staging_dir" "$n_plus_one_dir" "$arch"
+  build_package agent-harbor-ai-tools "$VERSION_N_PLUS_ONE" "$staging_dir" "$n_plus_one_dir" "$arch"
+  build_package agent-harbor "$VERSION_N_PLUS_ONE" "$staging_dir" "$n_plus_one_dir" "$arch"
   find "$packages_root" -name '*.deb' -type f -printf '%p %s bytes\n' | sort >"$EVIDENCE_DIR/packages.txt"
   tar -C "$packages_root" -cf "$PACKAGES_TAR" .
 

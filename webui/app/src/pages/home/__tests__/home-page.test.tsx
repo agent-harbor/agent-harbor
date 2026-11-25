@@ -15,18 +15,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { HomePageView } from '../HomePageView';
 import { createHomePageVM, type HomePageVM } from '../home-page-vm';
-import { createFixtureHomeApi } from '../fixture-api';
+import { createFixtureHomeApi } from '../../../stand-ins/home';
 import type { HomeApi, HomeServices } from '../services';
 import { HomeProblemError } from '../types';
-import { createMockChangesApi } from '../../../components/changes-sidebar/changes-mock';
-import { createStandInWorkspaceSidebarServices } from '../../../components/sidebar/stand-in';
+import { createMockChangesApi } from '../../../stand-ins/changes';
+import { createStandInWorkspaceSidebarServices } from '../../../stand-ins/sidebar';
 
 afterEach(() => cleanup());
 
 function setup(
   opts: {
     conversationId?: string;
-    mocked?: string[];
     api?: Partial<HomeApi>;
     changes?: HomeServices['changes'];
     notice?: string;
@@ -37,7 +36,6 @@ function setup(
   const [conversationId, setConversationId] = createSignal(opts.conversationId);
   const services: HomeServices = {
     api,
-    mocked: () => opts.mocked ?? [],
     navigate,
     pollMs: 0,
     sidebar: createStandInWorkspaceSidebarServices({ tree: api, navigate }),
@@ -144,7 +142,8 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
       return r;
     });
     expect(row.className).toMatch(/\bpx-3\b/);
-    expect(row.className).toMatch(/\bpy-2\b/);
+    // One 32 px row (LSB-38).
+    expect(row.className).toMatch(/\bmin-h-8\b/);
     expect(row.className).toMatch(/\brounded-lg\b/);
   });
 
@@ -159,8 +158,9 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
       if (!d) throw new Error('no dot yet');
       return d;
     });
-    // Manager UX: 9/19 + 12/16 = 21/35 milestones.
-    expect(pct(dot)).toBe(60);
+    // The pie counts deliverables (the operator, 2026-11-24): Manager UX has
+    // 71/132 + 58/70 = 129/202 checked (9/19 + 12/16 = 21/35 milestones).
+    expect(pct(dot)).toBe(64);
     expect(dot.querySelector('[data-testid="progress-dot-wedge"]')).not.toBeNull();
     expect(tree.querySelector('[data-testid="progress-fill"]')).toBeNull();
     expect(tree.querySelector('.milestone-progress-bar')).toBeNull();
@@ -170,7 +170,7 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
         '[data-block="initiative"][data-id="initiative:Manager UX"] [data-testid="campaign-progress-dot"]',
       ),
     ];
-    expect(campaignDots.map(pct)).toEqual([47, 75]);
+    expect(campaignDots.map(pct)).toEqual([54, 83]);
     expect(campaignDots.map(d => d.getAttribute('data-tone'))).toEqual(['running', 'running']);
     expect(tree.querySelector('[data-testid="tree-toggle"]')).toBeNull();
   });
@@ -245,17 +245,83 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect(detail.turns[0]).toMatchObject({ author: 'operator', text: 'Plan the home page' });
   });
 
-  it('opens the Advanced Launch Task dialog with Send to from the settings icon', async () => {
+  describe('rapid fire (WHOME-AREQ10)', () => {
+    it('starts a conversation per Ctrl+Enter without leaving the page, each listed with a link', async () => {
+      const { navigate, vm } = setup();
+      const input = (await screen.findByTestId('instructions-input')) as HTMLTextAreaElement;
+      for (const text of ['Fix the flaky test', 'Draft the release notes']) {
+        fireEvent.input(input, { target: { value: text } });
+        fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+        expect(input.value).toBe('');
+      }
+      await waitFor(() => expect(screen.getAllByTestId('home-fired-link')).toHaveLength(2));
+      expect(navigate).not.toHaveBeenCalled();
+      const links = screen.getAllByTestId('home-fired-link') as HTMLAnchorElement[];
+      expect(links[0]!.textContent).toContain('Draft the release notes');
+      expect(links[0]!.getAttribute('href')).toMatch(/^\/c\//);
+      fireEvent.click(links[1]!);
+      expect(navigate).toHaveBeenCalledWith(links[1]!.getAttribute('href'));
+      expect(vm.fired().every(f => f.state === 'started')).toBe(true);
+    });
+
+    it('sends and opens on plain Enter', async () => {
+      const { navigate } = setup();
+      const input = await screen.findByTestId('instructions-input');
+      fireEvent.input(input, { target: { value: 'Open me' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await waitFor(() => expect(navigate).toHaveBeenCalled());
+      expect(screen.queryByTestId('home-fired')).toBeNull();
+    });
+
+    it('shows a failure with its reason and retries it in place', async () => {
+      let fail = true;
+      const base = createFixtureHomeApi({ replyDelayMs: 0 });
+      const { navigate } = setup({
+        api: {
+          startConversation: req =>
+            fail
+              ? Promise.reject(new Error('503 Service Unavailable'))
+              : base.startConversation(req),
+        },
+      });
+      const input = await screen.findByTestId('instructions-input');
+      fireEvent.input(input, { target: { value: 'Will fail first' } });
+      fireEvent.keyDown(input, { key: 'Enter', metaKey: true });
+      const error = await screen.findByTestId('home-fired-error');
+      expect(error.textContent).toContain('503 Service Unavailable');
+      fail = false;
+      fireEvent.click(screen.getByTestId('home-fired-retry'));
+      await screen.findByTestId('home-fired-link');
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it('is a plain send in an open conversation', async () => {
+      const { navigate } = setup({ conversationId: 'conv-areq-ledger' });
+      const input = await screen.findByTestId('instructions-input');
+      fireEvent.input(input, { target: { value: 'A reply' } });
+      fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+      await waitFor(() => expect(screen.getAllByText('A reply').length).toBeGreaterThan(0));
+      expect(screen.queryByTestId('home-fired')).toBeNull();
+      expect(navigate).not.toHaveBeenCalled();
+    });
+  });
+
+  it('opens the Advanced Launch dialog with Send to from the settings icon', async () => {
     setup();
     fireEvent.click(await screen.findByTestId('options-button'));
-    const select = (await screen.findByTestId('launch-send-to')) as HTMLSelectElement;
-    expect([...select.options].map(o => o.value)).toEqual([
-      'auto',
-      'manager',
-      'web-chat',
-      'coding-task',
+    // One title on every entry point (the dashboard's cards, the task page).
+    expect(await screen.findByRole('dialog', { name: 'Advanced Launch Options' })).toBeTruthy();
+    const group = await screen.findByTestId('launch-send-to');
+    expect(
+      [...group.querySelectorAll('[role="radio"]')].map(o => o.getAttribute('data-testid')),
+    ).toEqual([
+      'launch-send-to-auto',
+      'launch-send-to-manager',
+      'launch-send-to-web-chat',
+      'launch-send-to-coding-task',
     ]);
-    fireEvent.change(select, { target: { value: 'manager' } });
+    fireEvent.click(screen.getByTestId('launch-send-to-manager'));
+    expect(screen.getByTestId('launch-send-to-manager').getAttribute('aria-checked')).toBe('true');
     fireEvent.click(screen.getByTestId('launch-options-apply'));
     const chip = await screen.findByTestId('home-send-to-chip');
     expect(chip.textContent).toContain('Manager conversation');
@@ -302,7 +368,9 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     expect((await screen.findAllByTestId('home-tree-loading')).length).toBe(2);
     settle();
     await waitFor(() => expect(screen.queryByTestId('home-tree-loading')).toBeNull());
-    expect(screen.getByTestId('left-sidebar').textContent).toContain('No conversations yet.');
+    expect(screen.getByTestId('left-sidebar').textContent).toContain(
+      'No conversations yet. Start one',
+    );
   });
 
   it('stops showing the tree loading when the conversation list fails', async () => {
@@ -321,11 +389,6 @@ describe('the new-conversation page (WHOME-AREQ1)', () => {
     setup();
     await screen.findByTestId('left-sidebar');
     expect(screen.getByRole('complementary', { name: 'Changes' })).toBeTruthy();
-  });
-
-  it('says which data is a fixture', async () => {
-    setup({ mocked: ['conversations'] });
-    expect((await screen.findByTestId('home-mock-badge')).textContent).toContain('conversations');
   });
 });
 
@@ -388,12 +451,15 @@ describe('a Manager conversation page (TDP-AREQ17)', () => {
     setup({ conversationId: 'conv-areq-ledger' });
     fireEvent.click(await screen.findByTestId('home-conversation-settle'));
     expect((await screen.findByRole('alert')).textContent).toContain('proposal:areq-ledger-in-tui');
-    expect(
-      screen
-        .getByTestId('left-sidebar')
-        .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
-        ?.getAttribute('data-state'),
-    ).toBe('active');
+    // The tree may still be loading when the refusal shows: wait for the row.
+    await waitFor(() =>
+      expect(
+        screen
+          .getByTestId('left-sidebar')
+          .querySelector('[data-node="conversation"][data-id="conv-areq-ledger"]')
+          ?.getAttribute('data-state'),
+      ).toBe('active'),
+    );
   });
 
   it('marks an unread conversation read when it is opened', async () => {
@@ -445,9 +511,7 @@ describe('robustness (review of increment 1)', () => {
   it('a destination that is not wired yet keeps the typed text', async () => {
     const { navigate } = setup();
     fireEvent.click(await screen.findByTestId('options-button'));
-    fireEvent.change(await screen.findByTestId('launch-send-to'), {
-      target: { value: 'web-chat' },
-    });
+    fireEvent.click(await screen.findByTestId('launch-send-to-web-chat'));
     fireEvent.click(screen.getByTestId('launch-options-apply'));
     fireEvent.input(screen.getByTestId('instructions-input'), { target: { value: 'Hello web' } });
     fireEvent.click(screen.getByTestId('submit-button'));
@@ -464,6 +528,9 @@ describe('robustness (review of increment 1)', () => {
     setup({ conversationId: 'conv-missing' });
     expect(await screen.findByTestId('home-conversation-missing')).toBeTruthy();
     expect(screen.queryByTestId('home-conversation-settle')).toBeNull();
+    // Nothing to reply to: no composer; the way on is a new conversation.
+    expect(screen.queryByTestId('home-instructions-host')).toBeNull();
+    expect(screen.getByTestId('home-conversation-missing-new')).toBeTruthy();
   });
 
   it('switches to another conversation', async () => {

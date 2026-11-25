@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The third option of the task page's centre view switch, after GUI and TUI:
- * RAW LLM, the session's LLM traffic in the centre column (TDP-AREQ24,
+ * LLM, the session's LLM traffic in the centre column (TDP-AREQ24,
  * specs/LLM-Traffic-Visualizer.md). It asks the session's availability on
  * load (specs/LLM-Traffic-Sources.md LTS-AREQ2): when the server established
  * that there is no traffic (`none`) it is gray and says why on hover, focus
@@ -19,9 +19,9 @@ import { trafficButtonState, type TrafficAvailabilityCheck } from '~/viewmodel/l
 export interface LlmTrafficTabProps {
   sessionId: string;
   loadAvailability: (sessionId: string) => Promise<LlmTrafficAvailability>;
-  /** Whether RAW LLM is the view shown. */
+  /** Whether LLM is the view shown. */
   selected: boolean;
-  /** Shows RAW LLM in the centre column. */
+  /** Shows LLM in the centre column. */
   onSelect: () => void;
   /** The look of the switch's other segments, as selected or not. */
   class: string;
@@ -50,19 +50,19 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
           role="tab"
           aria-selected={props.selected}
           class={props.class}
-          title="RAW LLM: the session's LLM requests and responses"
+          title="The session's LLM requests and responses"
           data-testid="center-view-tab-raw-llm"
           onClick={() => props.onSelect()}
         >
-          {/* "RAW LLM" (the operator, 2026-11-19: GUI | TUI | RAW LLM). */}
-          RAW LLM
+          {/* "LLM" (the operator, 2026-11-23: "Let's shorter RAW LLM to just LLM"; was GUI | TUI | RAW LLM). */}
+          LLM
         </button>
       }
     >
       {/* A span, not a disabled <button>: a disabled button receives no
           click or focus, and the click is what shows the explanation. */}
       <span
-        class="relative inline-flex cursor-not-allowed items-center gap-1 rounded px-2.5 py-1 text-xs font-medium text-muted/70"
+        class="segmented-item relative"
         role="link"
         aria-disabled="true"
         tabIndex={0}
@@ -81,12 +81,12 @@ export function LlmTrafficTab(props: LlmTrafficTabProps): JSX.Element {
           }
         }}
       >
-        RAW LLM
+        LLM
         <span
           id={tooltipId()}
           role="tooltip"
           hidden={!tooltipOpen()}
-          class="absolute left-0 top-full z-20 mt-1 w-72 whitespace-normal rounded border border-bdr bg-surface-card p-2 text-left text-xs font-normal text-primary opacity-100 shadow"
+          class="popup-surface absolute left-0 top-full z-50 mt-1 w-72 whitespace-normal px-2 py-1.5 text-left text-xs font-normal leading-[1.4] text-primary"
         >
           {state().tooltip}
         </span>

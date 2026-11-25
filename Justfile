@@ -724,10 +724,6 @@ clean:
 generate-completions shell:
     cargo run --package ah-cli --bin ah -- completions --shell {{ shell }}
 
-# Verify the Homebrew formula is syntactically valid.
-verify-homebrew-formula:
-    ./scripts/verify-homebrew-formula.sh
-
 # Install the git hooks: prek's shims, wrapped so that a commit or push made
 # outside the dev shell enters it first (scripts/install-git-hooks.sh). The
 # dev shell also runs the installer on entry.
@@ -1161,6 +1157,13 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
 # Amazon plugin from pinned sources through Nix on first use.
 test-packer-session-image:
     ./tests/packer-session-image/run.sh
+
+# The AWS session image's agent CLI step (infra/packer/scripts/install-agents.sh)
+# run for real against local release archives: the pinned agent installs only
+# after its SHA-256 and version match (specs/Cloud-VM-Base-Images.md §3.0,
+# "Agent CLIs"). No network, no root.
+test-packer-install-agents:
+    python3 -I ./tests/packer-session-image/test_install_agents.py
 
 # NSP10: the AWS session base image's provisioning scripts on a real local
 # VM (Ubuntu 24.04 cloud image under QEMU/KVM), whose guest enrolls with a
@@ -2268,6 +2271,12 @@ test-native-linux-pacman-ai-tools-post-takeover-rollback-upgrade:
     AH_PACMAN_AI_TOOLS_ROLLBACK_UPGRADE_EVIDENCE_NAMESPACE=native-linux-pacman-ai-tools-post-takeover-rollback-upgrade \
     ./tests/native-linux-package-upgrade/run-pacman-ai-tools-rollback-upgrade-test.sh
 
+# Validate that the native-package upgrade harnesses and the package install
+# checks install agent-harbor with its two components, not the retired
+# CLI-only package, and that their expanded nFPM configs build (BPP-M2p).
+test-native-linux-package-upgrade-harnesses:
+    @python3 "{{root-dir}}/tests/native_linux_package_upgrade_harness_test.py"
+
 # Run the Linux-only Docker package-upgrade matrix over native package proofs.
 test-native-linux-package-upgrade-matrix:
     @./tests/native-linux-package-upgrade/run-linux-native-package-matrix.sh
@@ -2715,6 +2724,18 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
         AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=webui-term/playwright.config.ts "$@"
+
+# M12c (WPAR-AREQ3, WPAR-AREQ4) against a real hub: the WebUI's account switch
+# in a real browser, with the in-process hub, the real remote LLM proxy with two
+# enrolled accounts, the replay provider and the WebUI sidecar that the Rust
+# launcher starts (crates/ah-cli/tests/remote_llm_proxy_e2e.rs,
+# webui_account_switch_real_hub). The launcher runs the browser child
+# (webui/e2e-tests/tests/status-row-parity-account-switch.real-hub.spec.ts) and
+# asserts on the credentials the replay provider saw; it stops every process it
+# started. Builds the proxy and its probe agent first.
+webui-account-switch-real-hub:
+    cargo build --locked -p llm-api-proxy --bins
+    "{{ root-dir }}/scripts/run-test-suite.sh" cargo nextest run --locked --profile single -p ah-cli --test remote_llm_proxy_e2e webui_account_switch_real_hub --run-ignored only
 
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
@@ -3310,6 +3331,12 @@ test-fs-snapshots-unit:
 # never widens an exact destroy into a recursive operation.
 test-zfs-cleanup-scope:
     scripts/tests/test-zfs-cleanup-scope.sh
+
+# Verify that the native-tree cleanup reuses an empty, childless ZFS test tree
+# instead of failing on a destroy another mount namespace keeps busy, and still
+# destroys a tree holding data, a snapshot or an extra dataset.
+test-zfs-cleanup-empty-tree:
+    scripts/tests/test-zfs-cleanup-empty-tree.sh
 
 # Verify that umount-fuse.sh stops only the FUSE host serving the mount point it
 # was given, never every agentharborfs-fuse-host on the machine (Linux only).
@@ -4322,7 +4349,21 @@ webui-mock-server:
 webui-storybook: webui-build-libs
     ./scripts/webui-storybook-dev.sh
 
-# Capture Storybook screenshots for visual design review
+# Capture Storybook screenshots for visual design review. Review groups
+# (webui/app/scripts/design-review-groups.ts) capture stories x sizes x themes
+# into ~/.cache/ah/design-captures/<round>/ with a manifest.json; popup-open
+# stories are captured after their play function. A picture already in the
+# round (same story, size, theme, window controls) is hard-linked, not shot
+# again (--no-reuse re-shoots); --chunk <i>/<n> takes one of n slices so a run
+# stays under ~150 s, and chunks may run concurrently into one round;
+# --window-controls macos draws the macOS app's traffic lights over full-page
+# stories with the production safe area (WUI-SH-9). Examples:
+#   just webui-screenshot-stories --list-groups --storybook-url http://127.0.0.1:6062
+#   just webui-screenshot-stories --group popups --sizes 1280,1600 --themes dark,light --round r1 --storybook-url ...
+#   just webui-screenshot-stories --group shell --round r1 --chunk 2/3 --storybook-url ...
+#   just webui-screenshot-stories --group themes --window-controls macos --round r1 --storybook-url ...
+#   just webui-screenshot-stories --group shell --dry-run
+#   just webui-screenshot-stories --view pages --size desktop   # the original view groups
 webui-screenshot-stories *args:
     cd webui/app && npx tsx scripts/capture-storybook-screenshots.ts {{args}}
 
@@ -4854,11 +4895,28 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that the MSI's msiProjectCreated hook adds the CLI directory to the
+# user Path and keeps the WinFsp check (IS-M11, WQ8). Needs node (dev shell).
+test-msi-user-path-hook:
+    @python3 "{{root-dir}}/tests/msi_user_path_hook_test.py"
+
 # Validate that collecting the Electron Linux packages takes exactly each
 # architecture's AppImage, deb and rpm (electron-builder's x64 AppImage name
 # carries no architecture), and that the release verify job requires them.
 test-collect-electron-artifacts:
     @python3 "{{root-dir}}/tests/collect_electron_artifacts_test.py"
+
+# Refuse a repository input that is not one package file per format, name,
+# version and architecture, or that holds a package no packaging/nfpm/*.yaml
+# declares (PKG-AREQ10, BPP-M2p). release.yml's build-and-upload-repos runs it
+# after check-repo-package-versions.sh, before any repository is built.
+check-repo-package-names dir="dist/packages":
+    python3 -I "{{root-dir}}/scripts/check-repo-package-names.py" "{{dir}}"
+
+# Validate the package-name guard against real nFPM packages in all four
+# formats and decoys of electron-builder's agent-harbor-gui_* files (BPP-M2p).
+test-release-repo-package-names:
+    @python3 "{{root-dir}}/tests/release_repo_package_names_test.py"
 
 # Validate that Nix bundler packages never reach the APT/YUM input and that a
 # repository is only built from the release's own package files.
@@ -4895,6 +4953,15 @@ test-install-script-windows-served *ARGS:
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
 
+# Windows binaries are signed inside electron-builder (MSI4 (a)): the hook and
+# its wiring in electron-builder.yml and release.yml, its argument handling,
+# and the check that the update metadata hashes the signed installers. No
+# Windows host: signing itself is proved by the release job's checks.
+test-windows-signing:
+    @python3 "{{root-dir}}/tests/windows_signing_contract_test.py"
+    @python3 "{{root-dir}}/tests/check_windows_update_metadata_test.py"
+    @node --test "{{root-dir}}/tests/custom_sign_hook_test.cjs"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
@@ -4911,6 +4978,11 @@ test-install-script-one-dispatcher:
 # CI and the recipes run the served installer; scripts/install.sh is retired.
 test-install-script-ci-contract:
     @"{{root-dir}}/tests/install-script-ci-contract-test"
+
+# The distribution test runs nightly and on release dry runs, not on every PR
+# (operator decision H2 (a), 2026-11-25).
+test-install-script-distro-schedule-contract:
+    @python3 "{{root-dir}}/tests/install_script_distro_schedule_contract.py"
 
 # The native route: derivative distributions, prerequisites, repository lines,
 # refusals, --dry-run and per-variant verification, on faked hosts.
@@ -4969,7 +5041,7 @@ test-install-script-distro-harness:
     @"{{root-dir}}/tests/install-script-distro-test/harness-test"
 
 # This branch's bundle piped into each distribution container's own sh
-# (--yes --variant agent-harbor-fs) against the production repositories, with
+# (--yes: it installs agent-harbor) against the production repositories, with
 # the outcome tests/install-script-distro-test/distro-test.sh expects per
 # distribution (nix-ci test-distro runs one distribution per job). Needs docker.
 #   just test-install-script-distro                 # every distribution
@@ -5004,8 +5076,7 @@ test-build-oq-from-cargo-lock:
 test-nfpm-oq-conflict:
     @python3 "{{root-dir}}/tests/nfpm_oq_conflict_test.py"
 
-# Validate that the .apk of agent-harbor and agent-harbor-cli, and no other
-# package, installs the snapshot daemon's OpenRC service, and that the
+# Validate that the .apk of agent-harbor, and no other package, installs the snapshot daemon's OpenRC service, and that the
 # maintainer scripts give the OpenRC steps (real nfpm packages, IS-M6).
 # AH_OPENRC_CONTAINER_TEST=1 also loads the script with openrc-run in an
 # alpine container (needs docker).
@@ -5014,10 +5085,15 @@ test-nfpm-openrc-service:
 
 # Validate that every nFPM package with an install hook runs the same hook on
 # a pacman or apk upgrade (Arch post_upgrade(), apk .post-upgrade; IS-M9 G2).
-# AH_NFPM_UPGRADE_CONTAINER_TEST=1 also upgrades agent-harbor and
-# agent-harbor-cli with the real pacman and apk in containers (needs docker).
+# AH_NFPM_UPGRADE_CONTAINER_TEST=1 also upgrades agent-harbor and its
+# components with the real pacman and apk in containers (needs docker).
 test-nfpm-upgrade-hooks:
     @python3 "{{root-dir}}/tests/nfpm_upgrade_hooks_test.py"
+
+# Validate that the CLI-only Homebrew formula is retired: only the cask is
+# packaged and staged, and nothing maintains a formula (BPP-M2p).
+test-homebrew-formula-retired:
+    @python3 "{{root-dir}}/tests/homebrew_formula_retired_test.py"
 
 # Validate that the .deb, .rpm, .apk and Arch package of each nFPM config
 # install the same files with the same modes, and the same /usr/bin
@@ -5025,12 +5101,41 @@ test-nfpm-upgrade-hooks:
 test-nfpm-format-parity:
     @python3 "{{root-dir}}/tests/nfpm_format_parity_test.py"
 
-# Validate that agent-harbor and agent-harbor-cli declare each other a
-# conflict in every format, with the file takeover from agent-harbor-fs
-# (IS-M9). AH_NFPM_RELATIONS_CONTAINER_TEST=1 also switches variant with the
-# real apt, dnf, pacman and apk in containers (needs docker).
+# Validate the nFPM packages' relations and dependency tiers: three packages,
+# no shared path, the components at agent-harbor's own version, the Electron
+# libraries hard and the desktop stack soft (hard on Arch) (BPP-M2p).
+# AH_NFPM_RELATIONS_CONTAINER_TEST=1 also upgrades an earlier agent-harbor with
+# the real apt, dnf, pacman and apk in containers (needs docker).
 test-nfpm-package-relations:
     @python3 "{{root-dir}}/tests/nfpm_package_relations_test.py"
+
+# Validate the agent-harbor package's desktop integration (BPP-M2p): icons,
+# /usr/bin/agent-harbor-gui, the desktop entry, the AppArmor profile and the
+# RPM %posttrans in all four formats; with AH_NFPM_DESKTOP_CONTAINER_TEST=1,
+# real apt and dnf installs (chrome-sandbox mode, the stale electron-builder
+# profile, the launcher across an upgrade from electron-builder's package).
+test-nfpm-desktop-integration:
+    @python3 "{{root-dir}}/tests/nfpm_desktop_integration_test.py"
+
+# scripts/stage-nfpm-electron-tree.sh, which makes the app's copies of the CLI
+# links to the nFPM payload's bin/ (BPP-M2p size follow-up). No packaging tools.
+test-stage-nfpm-electron-tree:
+    @python3 "{{root-dir}}/tests/stage_nfpm_electron_tree_test.py"
+
+# The nFPM agent-harbor app starts under its AppArmor profile in an Ubuntu
+# 24.04 Incus VM with kernel.apparmor_restrict_unprivileged_userns=1, and does
+# not without it (BPP-M2p). Needs Incus with KVM and the three .deb files of a
+# build that carries the real Electron app in `dir`; creates and deletes its VM.
+test-nfpm-apparmor-userns-incus dir:
+    @AH_NFPM_APPARMOR_INCUS_TEST=1 AH_NFPM_APPARMOR_INCUS_PACKAGES="{{dir}}" python3 "{{root-dir}}/tests/nfpm_apparmor_userns_incus_test.py"
+
+# Install agent-harbor without recommended packages in debian:12 and
+# fedora:41 and check that ah works without the desktop stack and names what
+# browser automation is missing: sway, then a deleted Electron library
+# (BPP-M2p). Opt-in: needs docker, network, a built ah and an Electron runtime;
+# see the test's header (AH_HEADLESS_AH_BIN, AH_HEADLESS_ELECTRON_DIR).
+test-native-linux-package-headless:
+    @AH_NATIVE_LINUX_HEADLESS_TEST=1 python3 "{{root-dir}}/tests/native-linux-package-headless/headless_test.py" -v
 
 # Validate that every published ah (the nFPM packages' and the portable and
 # musl tarballs') follows AH_BUILD_CHANNEL, that release.yml builds them
@@ -5041,8 +5146,8 @@ test-lightweight-packages-release-channel:
     @python3 "{{root-dir}}/tests/lightweight_packages_release_channel_test.py"
 
 # Refuse the nFPM packages in <dist> unless each is there in all four formats
-# with identical files, agent-harbor and agent-harbor-cli put ah and oq on
-# PATH, pacman and apk upgrades run the activation, and (with
+# with identical files, no path is in two packages, agent-harbor carries the
+# Electron app and puts ah and oq on PATH, pacman and apk upgrades run the activation, and (with
 # --ah-channel=<channel>) the ah payload reports that build channel. release.yml
 # runs it on the packages it built (IS-M9).
 [positional-arguments]
@@ -5060,6 +5165,14 @@ check-tarball-ah-channel channel +tarballs:
 # each defect it exists for put into the directory (IS-M9).
 test-check-nfpm-packages:
     @python3 "{{root-dir}}/tests/check_nfpm_packages_test.py"
+
+# The packages scripts/verify-electron-linux.sh mounts into its containers are
+# readable by a container user that is not the file owner, and the guests of
+# it and verify-{deb,rpm,arch,alpine}-install.sh refuse a package they cannot
+# read instead of passing an unexpanded glob on (dry runs 45320467851 and
+# 45414257822).
+test-verify-electron-linux-staging:
+    @python3 -I "{{root-dir}}/tests/verify_electron_linux_staging_test.py"
 
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
@@ -5227,10 +5340,39 @@ test-arm64-release-parallelism-contract:
 test-windows-rust-target-std-contract:
     @python3 "{{root-dir}}/tests/windows_rust_target_std_contract.py"
 
+# The macOS app's claude-code-acp runs from the bundle with Electron as
+# Node.js (K1 (a)): the staging, the launcher, the release and fleet signing
+# wiring and the release check script, against fixtures; runs anywhere.
+test-macos-claude-code-acp-contract:
+    @python3 "{{root-dir}}/tests/macos_claude_code_acp_contract.py"
+
+# The same, plus: build this host's ai-coding-agents, stage it and run the real
+# adapter through the launcher, with the host's Node.js standing in for Electron.
+test-macos-claude-code-acp-staging:
+    @python3 "{{root-dir}}/tests/macos_claude_code_acp_contract.py" --stage-host
+
 # Pin the macOS release to the prebuilt codex and an explicit job time limit
 # (evaluates the aarch64-darwin bundle; builds nothing).
 test-macos-release-codex-contract:
     @python3 "{{root-dir}}/tests/macos_release_codex_contract.py"
+
+# The fleet-pin signing workflow (specs/Packaging.md PKG-AREQ9, BPP-M4 (a)):
+# its trigger, secrets and step order, the step helpers' decisions and the
+# fleet store script (stub rclone). Runs anywhere; the signing itself needs
+# a dispatched run on a macOS runner.
+test-macos-fleet-signing-contract:
+    @python3 "{{root-dir}}/tests/macos_fleet_signing_contract_test.py"
+
+# The post-deploy check `ah system check-macos-install` (specs/Packaging.md
+# PKG-AREQ8, BPP-M4 (c)) against a scripted Mac, and the privileged daemon's
+# installer against a temporary root (it stages the daemon out of the bundle
+# and never writes inside it). Runs anywhere; the real run is the check on a
+# fleet Mac after a deploy.
+test-macos-fleet-activation:
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-macos-install-check
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-fs-snapshots-daemon --bin ah-fs-snapshots-daemon -E 'test(/^install::/)'
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run -p ah-cli --lib -E 'test(/check_macos_install/)'
+    cd "{{root-dir}}/electron-app" && yarn exec playwright test --project=unit src/main/__tests__/daemon-binary.test.ts
 
 # The same contract, plus: build this host's ai-coding-agents, stage it with
 # build-ai-agents-darwin's staging script and run the staged codex without Nix
@@ -5262,6 +5404,11 @@ test-private-submodule-checkout-contract:
 # job exports REPROBUILD_REPO_ROOT before its first repro step.
 test-workflow-reprobuild-paths-contract:
     @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
+
+# Validate that every workflow runs metacraft-github-actions at a full commit
+# SHA, and that setup-dev-env's pin names the ref it was taken from.
+test-workflow-action-pins-contract:
+    @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
 
 # Validate that the manual release publisher keeps least-privilege tokens,
 # env-only inputs and a fail-closed expected artifact set.
@@ -5342,11 +5489,17 @@ test-reap-orphan-test-binaries:
 # nothing, and held artifacts, a live session's units and everything outside
 # the root survive. Both deleting sweeps also run through the lsof holder
 # backend macOS uses (AH_CARGO_TARGET_HOLDERS=lsof) and with their age rules.
+# Then the run bound of the two deleting scripts (CTL-AREQ11): a sweep, or a
+# unit prune holding a profile's .cargo-lock, that hangs (reproduced: a
+# subshell deadlocked on its own pipe, as on m3 in 2026-11) is stopped by
+# --max-run-seconds and releases its locks, and a lock held past its holder's
+# bound is reported, never broken; on macOS as well as Linux.
 # Last, the scheduled entry point over a whole root, and its flake package
 # outside the dev shell (`nix build .#cargo-target-prune`).
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
     @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
+    @bash "{{root-dir}}/tests/cargo-target-run-bound-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-units-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-root-test"
 
@@ -5375,6 +5528,13 @@ test-electron-linux-release-channels:
 [positional-arguments]
 test-electron-build-outputs *args:
     @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
+
+# The release jobs' read-back of the packaged app's version and revision stamp
+# (scripts/check-electron-app-stamp.py; specs/Packaging.md § "Version and
+# revision stamp"). The asar cases need the JS dependencies; AH_REQUIRE_ASAR=1
+# makes their absence a failure.
+test-electron-app-stamp-check:
+    @python3 "{{root-dir}}/tests/electron_app_stamp_check_test.py"
 
 # Release outputs stay GC-rooted until copied. Uses the real Nix store with a
 # handful of tiny fixture paths.
@@ -6066,8 +6226,8 @@ notarize-local *args:
     fi
     ./scripts/notarize-local.sh {{ args }}
 
-# Run the local Windows signing pipeline: build → sign → verify
-# Requires WIN_CSC_LINK (local dev) or AZURE_KEY_VAULT_URI (production).
+# Run the local Windows signing pipeline: build (signing inside electron-builder) → verify
+# Requires WIN_CSC_LINK (local dev) or AZURE_CODE_SIGNING_ENDPOINT (production).
 # Run `just user-setup` first to generate a self-signed certificate.
 sign-windows-local *args:
     #!/usr/bin/env bash
@@ -7872,9 +8032,10 @@ run-loop-driver *args:
 # M13/M18: Linux Package Split and Naming
 # ----------------------------------------
 # Packages are split into modular components:
-#   - agent-harbor-fs:  AgentHarborFS filesystem components
-#   - agent-harbor-cli: ah, ah-fs-snapshots-daemon, AI tools
-#   - agent-harbor:     Meta package with all components
+#   - agent-harbor-fs:       AgentHarborFS filesystem components
+#   - agent-harbor-ai-tools: codex, codex-acp, claude-code-acp
+#   - agent-harbor:          the CLI and the Electron app; depends on both
+#   (the CLI-only agent-harbor-cli is retired: BPP-M2p)
 #
 # Package naming after M18:
 #   - agent-harbor_*.deb     (lightweight, default)
@@ -7937,10 +8098,6 @@ bundle-deb:
 bundle-deb-fs:
     ./scripts/build-lightweight-packages.sh deb agent-harbor-fs
 
-# Build lightweight agent-harbor-cli .deb package
-bundle-deb-cli:
-    ./scripts/build-lightweight-packages.sh deb agent-harbor-cli
-
 # Build all lightweight .deb packages
 bundle-deb-all:
     ./scripts/build-lightweight-packages.sh deb all
@@ -7952,10 +8109,6 @@ bundle-rpm:
 # Build lightweight agent-harbor-fs .rpm package
 bundle-rpm-fs:
     ./scripts/build-lightweight-packages.sh rpm agent-harbor-fs
-
-# Build lightweight agent-harbor-cli .rpm package
-bundle-rpm-cli:
-    ./scripts/build-lightweight-packages.sh rpm agent-harbor-cli
 
 # Build all lightweight .rpm packages
 bundle-rpm-all:
@@ -7969,10 +8122,6 @@ bundle-archlinux:
 bundle-archlinux-fs:
     ./scripts/build-lightweight-packages.sh archlinux agent-harbor-fs
 
-# Build lightweight agent-harbor-cli Arch Linux package
-bundle-archlinux-cli:
-    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-cli
-
 # Build all lightweight Arch Linux packages
 bundle-archlinux-all:
     ./scripts/build-lightweight-packages.sh archlinux all
@@ -7984,10 +8133,6 @@ bundle-apk:
 # Build lightweight agent-harbor-fs Alpine package
 bundle-apk-fs:
     ./scripts/build-lightweight-packages.sh apk agent-harbor-fs
-
-# Build lightweight agent-harbor-cli Alpine package
-bundle-apk-cli:
-    ./scripts/build-lightweight-packages.sh apk agent-harbor-cli
 
 # Build all lightweight Alpine packages
 bundle-apk-all:
@@ -8657,7 +8802,8 @@ verify-electron-linux-appimage-runtime arch:
       "{{root-dir}}/electron-app/release/$(node -p "require('{{root-dir}}/electron-app/package.json').version")" \
       --toolset "$(readlink -f "{{appimage-toolset-link}}")" --arch "{{arch}}"
 
-# Build Electron app for all Linux targets (AppImage, .deb, .rpm)
+# Build the Electron app's Linux AppImage for both architectures, its only Linux
+# target (BPP-M2p: the nFPM agent-harbor package is the .deb/.rpm/Arch/.apk)
 # Includes building CLI binaries for both architectures
 # Output: electron-app/release/<version>/
 # The tools electron-builder 26 would otherwise download, which are dynamically
@@ -8668,19 +8814,7 @@ build-electron-linux: electron-build-webui stage-ah-lib-runtime build-cli-linux 
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux
     just verify-electron-linux-appimage-runtime x64
     just verify-electron-linux-appimage-runtime arm64
-    @echo "Linux packages built in electron-app/release/"
-
-# Build Electron .deb package only (includes CLI binary build)
-build-electron-linux-deb: electron-build-webui stage-ah-lib-runtime build-cli-linux build-appimage-toolset
-    @echo "Building Electron .deb package..."
-    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux deb
-    @echo ".deb package built in electron-app/release/"
-
-# Build Electron .rpm package only (includes CLI binary build)
-build-electron-linux-rpm: electron-build-webui stage-ah-lib-runtime build-cli-linux build-appimage-toolset
-    @echo "Building Electron .rpm package..."
-    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux rpm
-    @echo ".rpm package built in electron-app/release/"
+    @echo "Linux AppImages built in electron-app/release/"
 
 # Build Electron AppImage only (includes CLI binary build)
 build-electron-linux-appimage: electron-build-webui stage-ah-lib-runtime build-cli-linux build-appimage-toolset
@@ -8689,7 +8823,7 @@ build-electron-linux-appimage: electron-build-webui stage-ah-lib-runtime build-c
     just verify-electron-linux-appimage-runtime {{host-electron-arch}}
     @echo "AppImage built in electron-app/release/"
 
-# Build Electron for Linux x64 (AppImage, .deb, .rpm)
+# Build Electron for Linux x64 (the AppImage, and the linux-unpacked tree the nFPM agent-harbor carries)
 # The tools electron-builder 26 would otherwise download, which are dynamically
 # linked and do not run on NixOS, come from the dev shell or our toolset
 # instead (see `electron-builder-linux-env` above).
@@ -8706,7 +8840,7 @@ build-electron-linux-appimage: electron-build-webui stage-ah-lib-runtime build-c
 # Background Process is staged alone from its portable Nix output. Build the
 # glibc binaries with `just build-cli-linux-x64` when you need them.
 build-electron-linux-x64: electron-build-webui stage-ah-lib-runtime build-appimage-toolset
-    @echo "Building Electron app for Linux x64 (AppImage, deb, rpm)..."
+    @echo "Building Electron app for Linux x64 (AppImage)..."
     bash "{{root-dir}}/scripts/stage-linux-cli-binaries.sh" x64 --background-only
     @echo "Staging the portable musl-static CLI binaries for the Electron bundle..."
     just stage-electron-linux-portable-cli-x64
@@ -8714,10 +8848,10 @@ build-electron-linux-x64: electron-build-webui stage-ah-lib-runtime build-appima
     # build:dev is the complete build every release target runs: the shared
     # libraries first (the main process bundles @agent-harbor/webui-shared), then
     # the main process, both preloads and the onboarding and Health renderers.
-    cd electron-app && yarn generate-build-info && yarn build:dev
+    cd electron-app && yarn build:dev
     # Explicit formats keep CLI architecture selection authoritative; a bare
     # --linux lets the YAML target list re-add every configured architecture.
-    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage deb rpm --x64
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage --x64
     just verify-electron-linux-appimage-runtime x64
     @echo "Linux x64 packages built in electron-app/release/"
 
@@ -8732,7 +8866,7 @@ stage-electron-linux-portable-cli-x64 *args:
 #
 # Record the release CLI derivations the app will carry. Run on a clean tree,
 # before `build-electron-linux-x64`: the release outputs refuse a dirty tree at
-# evaluation, and the Electron build rewrites a tracked file.
+# evaluation, so they are recorded before the build writes anything.
 record-electron-linux-x64-derivations output:
     python3 "{{root-dir}}/scripts/electron-linux-app-artifact.py" derivations --output "{{output}}"
 
@@ -8757,18 +8891,18 @@ verify-unified-electron-app manifest dist="dist":
 test-electron-linux-app-artifact:
     @python3 "{{root-dir}}/tests/electron_linux_app_artifact_test.py"
 
-# Build Electron for Linux arm64 (AppImage, .deb, .rpm)
+# Build Electron for Linux arm64 (the AppImage)
 # The tools electron-builder 26 would otherwise download, which are dynamically
 # linked and do not run on NixOS, come from the dev shell or our toolset
 # instead (see `electron-builder-linux-env` above).
 build-electron-linux-arm64: electron-build-webui stage-ah-lib-runtime build-cli-linux-arm64 build-appimage-toolset
-    @echo "Building Electron app for Linux arm64 (AppImage, deb, rpm)..."
+    @echo "Building Electron app for Linux arm64 (AppImage)..."
     @echo "Compiling Electron main process and preload scripts..."
     # build:dev is the complete build every release target runs: the shared
     # libraries first (the main process bundles @agent-harbor/webui-shared), then
     # the main process, both preloads and the onboarding and Health renderers.
-    cd electron-app && yarn generate-build-info && yarn build:dev
-    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage deb rpm --arm64
+    cd electron-app && yarn build:dev
+    cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux AppImage --arm64
     just verify-electron-linux-appimage-runtime arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
@@ -8782,7 +8916,7 @@ build-electron-linux-skip-cli: electron-build-webui stage-ah-lib-runtime build-a
     cd electron-app && {{electron-builder-linux-env}} yarn electron-builder --publish never --linux
     just verify-electron-linux-appimage-runtime x64
     just verify-electron-linux-appimage-runtime arm64
-    @echo "Linux packages built in electron-app/release/"
+    @echo "Linux AppImages built in electron-app/release/"
 
 # Verify Electron Linux packages install and run correctly
 # Usage: just verify-electron-linux [path-to-package]
@@ -8790,11 +8924,11 @@ build-electron-linux-skip-cli: electron-build-webui stage-ah-lib-runtime build-a
 verify-electron-linux path="":
     ./scripts/verify-electron-linux.sh "{{path}}"
 
-# Verify Electron .deb specifically
+# Install and start the nFPM agent-harbor .deb (with its components) in Ubuntu 24.04
 verify-electron-deb path="":
     ./scripts/verify-electron-linux.sh --deb "{{path}}"
 
-# Verify Electron .rpm specifically
+# Install and start the nFPM agent-harbor .rpm (with its components) in Fedora 40
 verify-electron-rpm path="":
     ./scripts/verify-electron-linux.sh --rpm "{{path}}"
 
@@ -8903,7 +9037,11 @@ build-cli-darwin-x64:
 #   Run this target once on an arm64 host and once on an x64 host, or use
 #   cross-compilation support if available in the upstream flake inputs.
 #
-# Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp}
+# claude-code-acp is a launcher that runs the adapter's JS with the app's
+# Electron as Node.js; the JS and the pinned Claude Code it runs are staged in
+# claude-code-acp-runtime/ beside it (K1 (a), specs/Packaging.md "Bundled AI agents").
+#
+# Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp,claude-code-acp-runtime/}
 build-ai-agents-darwin:
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-ai-agents-darwin requires macOS"; \
@@ -8934,13 +9072,13 @@ build-ai-agents-darwin:
     TARGET_DIR="target/$TRIPLE/release"; \
     ./scripts/stage-macos-ai-agents.sh "$NIX_OUT" "$TARGET_DIR" || exit 1; \
     echo "Fixing /nix/store dylib references..."; \
-    for BIN in codex codex-code-mode-host codex-acp claude-code-acp; do \
+    for BIN in codex codex-code-mode-host codex-acp claude-code-acp-runtime/claude; do \
         if [ -f "$TARGET_DIR/$BIN" ]; then \
             ./scripts/fix-macos-nix-refs.sh "$TARGET_DIR/$BIN"; \
         fi; \
     done; \
     echo "AI agent binaries for $TRIPLE:"; \
-    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-code-mode-host" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" 2>/dev/null || true
+    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-code-mode-host" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" "$TARGET_DIR/claude-code-acp-runtime/claude" 2>/dev/null || true
 
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
@@ -9024,7 +9162,8 @@ build-cli-windows-arm64:
 # Electron Windows Desktop Application
 # ============================================================================
 # Build Electron-based desktop application for Windows.
-# Produces NSIS (.exe) and MSI installers.
+# Produces the MSI installer, the only Windows installer (MSI1 (b), Zahary
+# Karadjov, 2026-11-25; specs/Packaging.md § Windows Packaging).
 #
 # The Electron app bundles:
 #   - ah.exe (for spawning `ah webui` subprocess; voice features compiled in)
@@ -9044,37 +9183,23 @@ provision-voice-models-windows:
     @echo "Provisioning bundled voice models for the Windows package..."
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile windows-package
 
-# electron-builder 26 takes the NSIS toolset and signtool from variables that
+# electron-builder 26 takes signtool from a variable that
 # scripts/electron-builder-windows-toolsets.sh sets from the realized
-# electron-builder-* packages of repro.nim (see the script for the mapping).
+# electron-builder-win-code-sign package of repro.nim (see the script).
 
-# Build Electron app for Windows x64 (NSIS + MSI)
+# Build Electron app for Windows x64 (the MSI)
 build-electron-windows-x64: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron app for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --x64
     @echo "Windows packages built in electron-app/release/"
 
-# Build Electron app for Windows arm64 (NSIS + MSI)
+# Build Electron app for Windows arm64 (the MSI)
 build-electron-windows-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron app for Windows arm64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --arm64
     @echo "Windows arm64 packages built in electron-app/release/"
-
-# Build Electron NSIS installer only for Windows x64
-build-electron-windows-nsis: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
-    @echo "Building Electron NSIS installer for Windows x64..."
-    cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --x64
-    @echo "NSIS installer built in electron-app/release/"
-
-# Build Electron NSIS installer only for Windows arm64
-build-electron-windows-nsis-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
-    @echo "Building Electron NSIS installer for Windows arm64..."
-    cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --arm64
-    @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows x64
 build-electron-windows-msi: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
@@ -9633,6 +9758,19 @@ bench-ah-ci *args:
 ci-benchmark-build:
     cargo build --release -p ah-cli
     cargo build --release -p llm-api-proxy
+
+# The hub hot-path harness in CI (HHP-M1, HPA-AREQ3): release binaries, the
+# gate's tests, and the gated scaled-down run (bench/hub-hot-paths/ci.sh).
+hub-hot-paths-build:
+    # Two builds: `--bin ah` would filter ah-hub-loadgen's binary out too.
+    cargo build --release -p ah-cli --bin ah
+    cargo build --release -p ah-hub-loadgen
+
+test-hub-hot-paths-gate:
+    cd "{{root-dir}}" && python3 -I bench/hub-hot-paths/test_ci_gate.py
+
+hub-hot-paths-ci *args:
+    "{{root-dir}}/bench/hub-hot-paths/ci.sh" {{args}}
 
 # Preserve the release-mode throughput contract while entering through the shared
 # test resource guard used by every canonical test target.

@@ -86,6 +86,36 @@ pub enum CapabilityName {
     /// Maximum child resource consumption.
     #[serde(rename = "plugin.resources")]
     PluginResources,
+    /// Run the open-a-page intent forms (`specs/Intents.md` § Open a page),
+    /// scoped to one target (`task`, `account-limits`, `shared`, `portal`) per
+    /// atom.
+    #[serde(rename = "intent.open-page")]
+    IntentOpenPage,
+    /// Open a session's status-row popup (`specs/Intents.md` § Open a session
+    /// popup).
+    #[serde(rename = "intent.session.open-popup")]
+    IntentSessionOpenPopup,
+    /// Switch a session's provider account without confirmation
+    /// (`specs/Intents.md` § Switch a session's account).
+    #[serde(rename = "intent.account.switch")]
+    IntentAccountSwitch,
+    /// Prepare an input command in an input box, scoped to one command id per
+    /// atom (`specs/Intents.md` § Prepare an input command).
+    #[serde(rename = "intent.input-command.prepare")]
+    IntentInputCommandPrepare,
+}
+
+/// Which sessions an intent capability reaches (`specs/Intents.md` § The
+/// first intent forms). `any` covers `viewed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum IntentSessionReach {
+    /// Only the session the widget's viewer shows (the session the plugin was
+    /// told in `contribution/open`).
+    Viewed,
+    /// Any session of the tenant the Extension may read.
+    Any,
 }
 
 /// One structured scope atom, never a glob, shell command, or arbitrary JSON.
@@ -165,6 +195,11 @@ pub enum CapabilityScope {
     Ambient {
         /// Facility the owner must separately approve and confine.
         facility: crate::active_proxy::AmbientFacility,
+    },
+    /// The sessions an intent capability reaches.
+    IntentSessions {
+        /// `viewed` or `any`.
+        sessions: IntentSessionReach,
     },
     /// Requested resource/concurrency maximum, not an effective runtime limit.
     ResourceBudget {

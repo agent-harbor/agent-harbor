@@ -432,10 +432,18 @@ that publishes no state at all.
      connection is not attached when the stop is made (it is still
      connecting, or reconnecting) is sent the stop when it attaches within
      a minute of the stop, while the row still holds the stop (`stopping`,
-     `stopped` or `cancelled`); a row a resume has moved on since is not
-     stopped again (amended 2026-11-15 when building it: a recorder that
-     starts the daemon itself connects with backoff, and its agent can
-     already run);
+     `stopped` or `cancelled`) and no resume has recorded its start in the
+     session's log since the stop (a `resuming` status, a `session_resumed`
+     event or a local fork's attempt-started marker, the starts every
+     resume path records before the session runs again,
+     [§ A stop or a lost execution does not end a session](#a-stop-or-a-lost-execution-does-not-end-a-session));
+     a session a resume has moved on since is not stopped again, even when
+     the resumed execution's recorder attaches before the resume writes the
+     row (amended 2026-11-15 when building it:
+     a recorder that starts the daemon itself connects with backoff, and its
+     agent can already run; amended 2026-11-24: the row alone let a kept
+     stop reach a resume whose recorder attached first, and the stop cannot
+     name its recorder, which mints its own identity when it attaches);
    - every other stop the daemon makes (a stop or cancel of a session whose
      launch it signals, `DetachedOwnerStop`) writes `stopping` to the
      session row before it signals anything. A row that reads `stopping` (or
@@ -462,7 +470,10 @@ that publishes no state at all.
    stopped (decision 1) ends its execution `interrupted`, not `failed`, in
    the recorder (both backends), in a launch that runs its agent without a
    recorder, and for a remote agent (decision 4). An exit with code `0` stays
-   `completed`. An exit whose code the recorder never saw (its terminal
+   `completed`, except for a supervised session, whose exit 0 without a
+   completion proof is a wait for the manager published `interrupted`
+   ([Agent-Session-Supervision.md](Agent-Session-Supervision.md) SS-15,
+   operator decision 2026-11-23). An exit whose code the recorder never saw (its terminal
    closed first: `agent ended without reporting an exit status`) has no
    code to read, and stays `failed`. Because `interrupted` is dormant, an open question and a
    turn end both stay waits and inbox items, as for any lost execution. The
@@ -1141,8 +1152,13 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
 A single-user server keeps one `session_wait_state` row per session: the
 fold over the session's events (`WaitFold`), its projection (`state`,
 `state_source`, `state_since`, `needs_input`, and for a wait its `kind`,
-`entered_at`, `question`, `request_id` and budget pause), and the session
-status it was projected with. A multi-tenant server keeps no rows yet: its
+`entered_at`, `question`, `request_id`, `wait_source` and budget pause), and
+the session status it was projected with. `wait_source` is the request of
+the latest park of the wait that names one (a stop hook's, a question's, a
+login's or an approval's), shown as `awaiting_input_source`, as the session
+detail showed it before the rows; `request_id` is the request an
+answer to the inbox item resolves, which a login or an approval does not
+name. A multi-tenant server keeps no rows yet: its
 request and delivery logins hold no authority on the table until its hosted
 grants are designed, and its reads stay as they were.
 
@@ -1162,7 +1178,12 @@ grants are designed, and its reads stay as they were.
       restart), so its place in the file is not its place in the session's
       order. The row is marked in the transaction that commits the delivery,
       and again when the maintainer meets the projected record, whose event
-      it does not apply;
+      it does not apply. Once that fold is written the maintainer rebuilds
+      the row from the merged history itself, as one backfill step, so a
+      delivered answer leaves the inbox when its record is folded; a rebuild
+      that fails or is overtaken leaves the row to the backfill. A record is
+      a delivery's when the journal's two reserved fields are top-level keys
+      of its payload, not when its text names them;
     - a store event whose mirror into the file fails (its lock, its writer
       or its flush): the row is marked right after. A crash between the SQL
       commit and the mirror leaves the event in SQL only, unmarked, until
@@ -1219,10 +1240,18 @@ grants are designed, and its reads stay as they were.
   holds when the row is written (read in the writing transaction). So a
   row is not read with a status the session had changed before the read
   began; only the server's readers do this, and only where rows are kept.
+  The drifted rows are re-projected 256 to a transaction, so a restart that
+  interrupted thousands of sessions costs a few commits, not one each. The
+  inbox does not wait for those writes: it reads each drifted row as its
+  catch-up will write it (the same projection, with the status the
+  `sessions` table holds when the read begins) and starts the writes in the
+  background once it has answered, so they do not compete with the read.
 - **Reads.** The inbox, the session list and the session detail copy the
   row's columns and never fold or re-apply a status, so they agree by
-  construction. The list and the detail copy `awaiting_input`, `state`,
-  `state_source`, `state_since` and the counts; the session's own status
+  construction. The list and the detail copy `awaiting_input`,
+  `awaiting_input_source` (the row's `wait_source`, or its `request_id` for
+  a row written before that column), `state`, `state_source`, `state_since`
+  and the counts; the session's own status
   is still reconciled with its recording as before, but the wait is the
   row's, projected with the `sessions` status. A server whose session store
   keeps no rows (a multi-tenant one, or one over the in-memory test store)
@@ -1247,7 +1276,10 @@ grants are designed, and its reads stay as they were.
   ("inbox backfill: 4380/4612 sessions indexed, 232 not yet indexed"),
   and the WebUI's inbox line as "232 sessions not yet indexed
   (4380/4612)"; while the line shows, the bell's empty list does not say
-  "Nothing waits for you".
+  "Nothing waits for you". A read-only server (one built without the
+  task executor, to replay or inspect a database) runs no backfill: it
+  starts no background task, and a session without a row shows
+  `unknown` there.
 
 Amendments made by the M16 implementation (2026-11-18), against the design
 note and plan this section was written from:
@@ -1277,6 +1309,11 @@ note and plan this section was written from:
 11. The file is not the one stream for deliveries and failed mirrors: the
     row is marked `partial` and rebuilt from the merged history (review of
     commit `a57b201648`, findings 1, 2, 4, 5, 6).
+12. The row keeps the wait's source (`wait_source`, fold version 2); a
+    delivery is recognised by its payload's keys; the maintainer rebuilds a
+    delivered session's row at once; drifted statuses are caught up in
+    batches, and the inbox reads drifted rows re-projected in memory while
+    they are written in the background (third review of M16, 2026-11-24).
 
 ### Recording summaries are kept as recordings are written
 

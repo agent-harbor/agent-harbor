@@ -427,6 +427,14 @@ pub enum ApprovalAuditEvent {
     Cancelled,
     /// A capability policy was changed.
     PolicyChanged,
+    /// The workspace's capability policy settled the step (APR-AREQ9).
+    PolicySettled,
+    /// An `unattended` entry did not cover the step, which was outside its
+    /// limits: the step went to a person (policy outcome `limit_exceeded`).
+    LimitExceeded,
+    /// When its cancel window ended the step's capability was no longer
+    /// `unattended`: it went back to a person (APR-AREQ10).
+    ReturnedToPerson,
 }
 
 /// One append-only entry of a request's audit trail (APR-AREQ1: every
@@ -452,6 +460,53 @@ pub struct ApprovalAuditEntry {
     /// grant a use went through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// For `policy_changed`: what changed (APR-AREQ10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_change: Option<Box<PolicyChangeRecord>>,
+}
+
+/// What a `policy_changed` audit entry records (APR-AREQ10).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyChangeRecord {
+    /// The person credential presented (`ui-token`, `ui-token+os-confirmation`,
+    /// `passkey`, `jwt`).
+    pub credential: String,
+    /// The revision before the change.
+    pub revision_before: u64,
+    /// The revision after it.
+    pub revision_after: u64,
+    /// The preset before, when the change set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_before: Option<crate::capability_policy::Preset>,
+    /// The preset after, when the change set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_after: Option<crate::capability_policy::Preset>,
+    /// Every entry changed, with its old and new values.
+    #[serde(default)]
+    pub entries: Vec<PolicyEntryChange>,
+    /// The other fields the change replaced (`ceiling`, `defaults`, …).
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Every capability whose effective effect changed, per context.
+    #[serde(default)]
+    pub effective: Vec<crate::capability_policy::EffectChange>,
+}
+
+/// One entry of a policy (an effect entry, or a cap entry) a change touched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyEntryChange {
+    /// Its key.
+    pub key: String,
+    /// Its value before; absent when it was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<serde_json::Value>,
+    /// Its value after; absent when it was removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<serde_json::Value>,
 }
 
 /// How a request was answered.
@@ -487,6 +542,77 @@ pub struct ApprovalDecisionRecord {
     /// A rejection's reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Who settled it (APR-AREQ9): a person, a grant or the policy. Absent on
+    /// a record written before the policy layer; [`Self::settled_by`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DecisionKind>,
+    /// For a policy settlement, `policy:<policy id>@<revision>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// For a policy settlement, the entry that decided. Boxed: a decision is
+    /// held across awaits inside every request document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Box<PolicySettlement>>,
+}
+
+impl ApprovalDecisionRecord {
+    /// Who settled it: the recorded kind, or for an older record its
+    /// `decidedBy` (`capability-grant:<id>` was a grant).
+    pub fn settled_by(&self) -> DecisionKind {
+        self.kind.unwrap_or_else(|| {
+            if self.decided_by.starts_with("capability-grant:") {
+                DecisionKind::Grant
+            } else {
+                DecisionKind::Person
+            }
+        })
+    }
+
+    /// Who settled it, as the CLI and the cards say it: `person`,
+    /// `grant:<id>` or `policy:<id>@<revision>`.
+    pub fn settled_by_label(&self) -> String {
+        match self.settled_by() {
+            DecisionKind::Person => "person".to_string(),
+            DecisionKind::Grant => format!(
+                "grant:{}",
+                self.decided_by.strip_prefix("capability-grant:").unwrap_or(&self.decided_by)
+            ),
+            DecisionKind::Policy => self.subject.clone().unwrap_or_else(|| self.decided_by.clone()),
+        }
+    }
+}
+
+/// Who settled a request (APR-AREQ9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionKind {
+    /// A person decided it.
+    Person,
+    /// A session grant covered it.
+    Grant,
+    /// The workspace policy settled it.
+    Policy,
+}
+
+/// The entry of the workspace policy that settled a step (APR-AREQ9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PolicySettlement {
+    /// `workspace`.
+    pub scope: PolicyScope,
+    /// The workspace whose policy it was; absent for the tenant default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// The policy's revision.
+    pub revision: u64,
+    /// The entry's key.
+    pub key: String,
+    /// The context.
+    pub context: crate::capability_policy::PolicyContext,
+    /// The effect (`unattended`).
+    pub effect: crate::capability_policy::Effect,
 }
 
 /// How the person's step on an approval request's surface is known to be done
@@ -632,6 +758,11 @@ pub struct ApprovalDocument {
     /// A granted step waiting out its cancel window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_grant: Option<PendingGrant>,
+    // Boxed, as `order` is: the document is held across awaits by many
+    // request futures, and an inline settlement grows each of them.
+    /// A step the workspace policy settled, waiting out its cancel window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_policy: Option<Box<PendingPolicy>>,
     /// Categories a decider must hold besides `category` (a lease needs
     /// `legal.approve` besides `spend.approve`). One person holding all of
     /// them decides; a session covers the request alone only when it holds a
@@ -724,6 +855,19 @@ pub struct ApprovalRequest {
     /// (`withdraw`) until `runsAt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_grant: Option<PendingGrant>,
+    /// A step the workspace policy settled, waiting out its cancel window; a
+    /// person can cancel it until `runsAt` (APR-AREQ9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_policy: Option<Box<PendingPolicy>>,
+    /// Who settled it, once someone did: `person`, `grant:<id>` or
+    /// `policy:<id>@<revision>` (APR-AREQ9, APR-AREQ11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_by: Option<String>,
+    /// The current revision of the capability policy the step's workspace
+    /// reads, on the answers the server gives an agent or its gateway
+    /// (APR-AREQ11), so a change is noticed at the next exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<u64>,
     /// The audit trail.
     #[serde(default)]
     pub audit: Vec<ApprovalAuditEntry>,
@@ -1004,8 +1148,8 @@ impl PolicyScope {
     }
 }
 
-/// A capability policy: the document a policy record keeps, and the body of
-/// `PUT /api/v1/capability-policy/{scope}`.
+/// A capability policy: what a policy record keeps and the REST API serves
+/// (APR-AREQ4, APR-AREQ7 to APR-AREQ11).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -1026,6 +1170,87 @@ pub struct CapabilityPolicyBody {
     /// Workspace scope only.
     #[serde(default)]
     pub templates: std::collections::BTreeMap<String, MessageTemplate>,
+    /// The preset the entries are added to (APR-AREQ8). Workspace scope only.
+    #[serde(default)]
+    pub preset: crate::capability_policy::Preset,
+    /// The admin's entries, by key (APR-AREQ7). Workspace scope only.
+    #[serde(default)]
+    pub effects: std::collections::BTreeMap<String, crate::capability_policy::PolicyEntry>,
+    /// The organization's cap on the effects a workspace may set
+    /// (APR-AREQ9). Organization scope only.
+    #[serde(default)]
+    pub cap: std::collections::BTreeMap<String, crate::capability_policy::CapEntry>,
+}
+
+/// Body of `PUT /api/v1/capability-policy/{scope}`: a field the body leaves
+/// out keeps its value; a field it sends replaces the stored one, so an empty
+/// list clears it (APR-AREQ11).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityPolicyUpdate {
+    /// The ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling: Option<Vec<CeilingEntry>>,
+    /// The workspace defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<Vec<GrantSpec>>,
+    /// The profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<std::collections::BTreeMap<String, Vec<GrantSpec>>>,
+    /// The approved templates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub templates: Option<std::collections::BTreeMap<String, MessageTemplate>>,
+    /// The preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<crate::capability_policy::Preset>,
+    /// The entries, replaced as a whole (`PATCH` changes one at a time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<std::collections::BTreeMap<String, crate::capability_policy::PolicyEntry>>,
+    /// The organization cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<std::collections::BTreeMap<String, crate::capability_policy::CapEntry>>,
+}
+
+impl From<CapabilityPolicyBody> for CapabilityPolicyUpdate {
+    /// An update that sets every field to `body`'s.
+    fn from(body: CapabilityPolicyBody) -> Self {
+        Self {
+            ceiling: Some(body.ceiling),
+            defaults: Some(body.defaults),
+            profiles: Some(body.profiles),
+            templates: Some(body.templates),
+            preset: Some(body.preset),
+            effects: Some(body.effects),
+            cap: Some(body.cap),
+        }
+    }
+}
+
+impl CapabilityPolicyUpdate {
+    /// `current` with the fields this update names replaced.
+    pub fn apply_to(self, current: &CapabilityPolicyBody) -> CapabilityPolicyBody {
+        CapabilityPolicyBody {
+            ceiling: self.ceiling.unwrap_or_else(|| current.ceiling.clone()),
+            defaults: self.defaults.unwrap_or_else(|| current.defaults.clone()),
+            profiles: self.profiles.unwrap_or_else(|| current.profiles.clone()),
+            templates: self.templates.unwrap_or_else(|| current.templates.clone()),
+            preset: self.preset.unwrap_or(current.preset),
+            effects: self.effects.unwrap_or_else(|| current.effects.clone()),
+            cap: self.cap.unwrap_or_else(|| current.cap.clone()),
+        }
+    }
+}
+
+/// Query of the policy routes: which workspace's policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityPolicyQuery {
+    /// The workspace (`ws_<ULID>`). Absent: the tenant's default policy,
+    /// which every workspace without one of its own uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 /// A capability policy as the REST API serves it.
@@ -1035,12 +1260,44 @@ pub struct CapabilityPolicyBody {
 pub struct CapabilityPolicy {
     /// Org or workspace.
     pub scope: PolicyScope,
+    /// The workspace whose policy this is; absent for the organization's and
+    /// for the tenant default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Whether the workspace asked for has no policy of its own and this is
+    /// the tenant default it uses.
+    #[serde(default)]
+    pub inherited: bool,
+    /// The revision, raised by one on each change (APR-AREQ10); a write may
+    /// name it in `If-Match`.
+    #[serde(default)]
+    pub revision: u64,
     /// The policy.
     #[serde(flatten)]
     pub policy: CapabilityPolicyBody,
     /// Its audit trail: changes and refused grants.
     #[serde(default)]
     pub audit: Vec<ApprovalAuditEntry>,
+}
+
+/// One use of a policy entry: a step it settled (APR-AREQ9). A period cap
+/// counts the uses not cancelled, across all the workspace's sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyUse {
+    /// When.
+    pub at: String,
+    /// The approval request that carried the step.
+    pub request_id: String,
+    /// The capability it was taken under.
+    pub capability: String,
+    /// The minor units it committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_minor: Option<u64>,
+    /// Whether the step was cancelled; a cancelled use no longer counts.
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 /// The document a policy record keeps.
@@ -1050,9 +1307,20 @@ pub struct CapabilityPolicy {
 pub struct CapabilityPolicyDocument {
     /// Org or workspace.
     pub scope: PolicyScope,
+    /// The workspace (`ws_<ULID>`) this policy is kept for; absent for the
+    /// organization's and for the tenant default (every record written before
+    /// APR-AREQ11 is that default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// The revision.
+    #[serde(default)]
+    pub revision: u64,
     /// The policy.
     #[serde(flatten)]
     pub policy: CapabilityPolicyBody,
+    /// The uses of each entry, by key.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub uses: std::collections::BTreeMap<String, Vec<PolicyUse>>,
     /// The audit trail.
     #[serde(default)]
     pub audit: Vec<ApprovalAuditEntry>,
@@ -1113,6 +1381,27 @@ pub struct PendingGrant {
     /// main grant's when the step is cancelled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_grant_ids: Vec<String>,
+}
+
+/// A step the workspace policy settled, waiting out its cancel window
+/// (APR-AREQ9). When the window ends the effect is resolved again before the
+/// step runs (APR-AREQ10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPolicy {
+    /// The policy record whose entry settled it.
+    pub policy_id: String,
+    /// The entry that settled it.
+    pub settlement: PolicySettlement,
+    /// The capabilities the step is taken under.
+    pub capabilities: Vec<String>,
+    /// The entries a use was recorded on, given back if the step does not
+    /// run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<String>,
+    /// When it runs unless cancelled (ISO 8601).
+    pub runs_at: String,
 }
 
 /// Links of a grant.

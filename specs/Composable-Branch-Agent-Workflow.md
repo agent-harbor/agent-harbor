@@ -102,6 +102,10 @@ ah claude "prompt" --no-sandbox         # disable sandbox
 - If not in a branch, the named provider is used
 - `--no-snapshots` and `--fs-snapshots disable` disable snapshot creation entirely
 
+In a devcontainer, `ah branch` creates the branch in the same container. A
+session fork into a new container is specified in
+[Devcontainer-Forking.md](Devcontainer-Forking.md).
+
 ### `ah branch exec` — Execute in Branch
 
 Runs a command in the context of a branch without entering an interactive
@@ -117,14 +121,20 @@ This:
    `--name` it was created with. A handle that names no enterable working copy
    fails with exit 1, saying which case it is: unknown, ambiguous, deleted,
    reclaimed, being deleted, recorded without a path, a working copy that is not
-   there, or a branch isolated by process interposition (which a plain launcher
-   cannot enter).
+   there, or a branch isolated by process interposition that cannot be bound.
+   `CMD` enters an interpose branch bound to it, and its descendants inherit
+   the binding
+   ([snapshot.md § Branches isolated by process interposition](CLI/snapshot.md#branches-isolated-by-process-interposition)).
+   Run inside a branch, it accepts only that branch and its descendants
+   ([snapshot.md § Branches inside branches](CLI/snapshot.md#branches-inside-branches)).
 2. Sets `AH_BRANCH_ID`, `AH_BRANCH_PATH`, `AH_SNAPSHOT_PROVIDER` (plus the
    compatibility aliases above)
 3. Sets CWD to the branch path. When the branch's working copy is a CoW clone
    elsewhere, Linux builds a path-preserving view first — the clone's dataset
-   root is bind-mounted over the source dataset's mount point in a private
-   mount namespace — so the branch path **is** the repository's usual path,
+   root is bind-mounted over the source dataset's mount point in a mount
+   namespace of the command's own, whose tree is a recursive slave of the
+   caller's (the bind never leaks out; the host's later unmounts still reach the
+   view) — so the branch path **is** the repository's usual path,
    absolute paths stay valid, and the repository's siblings in the dataset are
    the branch's copies too. Agent launchers given `--branch` enter the same
    view, and a nested launch confirms by inode that it is inside the view

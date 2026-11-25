@@ -233,17 +233,33 @@ pub async fn require_direct_upload_origin(
     session_id: &str,
     headers: &HeaderMap,
 ) -> Result<(), Response> {
-    let Some(row) = direct_session(state, tenant, session_id)
+    let row = direct_session(state, tenant, session_id)
         .await
-        .map_err(IntoResponse::into_response)?
-    else {
+        .map_err(IntoResponse::into_response)?;
+    require_named_origin(
+        row.as_ref().map(|row| row.origin_device_id.as_str()),
+        session_id,
+        headers,
+    )
+    .map_err(|refusal| *refusal)
+}
+
+/// [`require_direct_upload_origin`] for a caller that knows the session's
+/// origin (`None`: not a direct session): HHP-M5's append reads it from the
+/// session's ingest slot ([`crate::ingest_facts`]).
+pub(crate) fn require_named_origin(
+    origin: Option<&str>,
+    session_id: &str,
+    headers: &HeaderMap,
+) -> Result<(), Box<Response>> {
+    let Some(origin) = origin else {
         return Ok(());
     };
     let named = headers
         .get(DIRECT_SESSION_ORIGIN_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::trim);
-    if named == Some(row.origin_device_id.as_str()) {
+    if named == Some(origin) {
         return Ok(());
     }
     warn!(
@@ -252,10 +268,13 @@ pub async fn require_direct_upload_origin(
         session_id = %loggable_id(session_id),
         "a recording upload of a direct session did not come from the session's origin"
     );
-    Err(ServerError::Forbidden(
-        "this session's recording is uploaded only by the machine that registered it".to_string(),
-    )
-    .into_response())
+    Err(Box::new(
+        ServerError::Forbidden(
+            "this session's recording is uploaded only by the machine that registered it"
+                .to_string(),
+        )
+        .into_response(),
+    ))
 }
 
 /// A direct session is never queued here: nothing on this server would run
@@ -335,6 +354,17 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
     );
     if let Some(description) = registration.description.as_deref() {
         config.insert("description".to_string(), json!(description));
+    }
+    // The Manager's consent its launch recorded, under the key every session's
+    // is persisted under, so the evaluation scheduler here enforces it as it
+    // does a task's (`specs/Manager-Agent.md` FM-AREQ8).
+    if let Some(manager) = registration.manager.as_ref() {
+        if let Ok(value) = serde_json::to_value(manager) {
+            config.insert(
+                crate::models::PERSISTED_MANAGER_REQUEST_KEY.to_string(),
+                value,
+            );
+        }
     }
     // The daemon that registered it, `{}` for one that named none: shown as
     // the session's `origin` (Fleet-Observability.md D6). Replaced by every
@@ -612,6 +642,7 @@ pub async fn register_direct_session(
                 })?;
             }
             tx.commit().await.map_err(|e| internal(e.into()))?;
+            crate::ingest_facts::invalidate(&state, &session_id);
             info!(
                 target: "ah_audit",
                 event = "direct_session_registered",
@@ -737,6 +768,7 @@ async fn update_registered(
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(|e| internal(e.into()))?;
+    crate::ingest_facts::invalidate(state, session_id);
     // The status and end time only, on the row: never through the session
     // store's lifecycle write, which records a status event of the server's
     // own in the session's recording. A direct session's recording is its

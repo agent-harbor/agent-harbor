@@ -972,9 +972,10 @@ fn native_status_row(
         }),
         // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
         // clickable switch segment docked at the right of the row. Native
-        // sessions never carry a passive ACP label.
-        view_model
-            .show_switch_affordance
+        // sessions never carry a passive ACP label. The live recorder's
+        // native view has none (SVSB-AREQ4; operator, 2026-11-21): the switch
+        // stays reachable through the leader and the command palette.
+        (view_model.show_switch_affordance && !view_model.switch_hidden_in_row)
             .then(|| {
                 StatusWidget::switch(
                     &view_model.switch_affordance_label,
@@ -983,14 +984,13 @@ fn native_status_row(
                     SessionViewerMouseAction::SwitchUi,
                 )
             })
-            .flatten()
-            .map(|switch| switch.after_leader(view_model.switch_after_leader)),
+            .flatten(),
     ];
     available.extend(shortcut_widgets(
         &view_model.status_shortcuts,
         theme,
         ShortcutHits {
-            inbox: SessionViewerMouseAction::InboxNext,
+            inbox: SessionViewerMouseAction::OpenInbox,
             next: SessionViewerMouseAction::InboxNext,
             new: SessionViewerMouseAction::NewConversation,
             help: SessionViewerMouseAction::ShowAllShortcuts,

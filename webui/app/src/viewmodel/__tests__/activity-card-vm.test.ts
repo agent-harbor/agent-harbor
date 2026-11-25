@@ -55,7 +55,7 @@ import {
   isCompletedContent,
   isUserContent,
   isPlanContent,
-} from '../activity-card-vm';
+} from '@agent-harbor/webui-shared/viewmodel/activity-card-vm';
 
 // =============================================================================
 // Test Fixtures

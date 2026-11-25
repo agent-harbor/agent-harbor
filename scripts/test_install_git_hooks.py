@@ -625,6 +625,100 @@ class InstallerTests(HookFixture):
         # creates. It keeps the slot because no dispatcher held it.
         self.assertIn(WRAPPER_MARKER, self.hook("pre-push").read_text(encoding="utf-8"), self.log.hint())
 
+    # The spellings of `default_install_hook_types` the installer reads: each
+    # declares pre-push, so each must make a missing pre-push chain count.
+    STAGE_CONFIGS = {
+        "flow list": "default_install_hook_types: [pre-commit, pre-push]\n",
+        "quoted flow list with a comment": (
+            "default_install_hook_types: ['pre-commit', \"pre-push\"]  # both\n"
+        ),
+        "block list": "default_install_hook_types:\n  - pre-commit\n  # the gate\n  - pre-push\nrepos: []\n",
+        "unindented block list": "default_install_hook_types:\n- pre-commit\n- pre-push\n",
+    }
+
+    def dispatch_both_stages(self, config: str) -> None:
+        """Both slots hold a dispatcher, as `repro hooks ensure --vcs` leaves them."""
+        (self.repo / ".pre-commit-config.yaml").write_text(config, encoding="utf-8")
+        write_executable(self.hook("pre-commit"), DISPATCHER_FIXTURE)
+        write_executable(self.hook("pre-push"), DISPATCHER_FIXTURE.replace("pre-commit", "pre-push"))
+
+    def assert_both_stages_chained(self) -> None:
+        for name in ("pre-commit", "pre-push"):
+            self.assertIn("reprobuild hook dispatcher", self.hook(name).read_text(encoding="utf-8"), self.log.hint())
+            chained = self.hook(f"{name}.repro-local")
+            self.assertIn(
+                WRAPPER_MARKER,
+                chained.read_text(encoding="utf-8"),
+                f"{name}.repro-local must be prek's wrapped shim; {self.log.hint()}",
+            )
+            self.assertTrue(os.access(chained, os.X_OK), f"{name}.repro-local must be executable; {self.log.hint()}")
+            self.assertFalse(self.hook(f"{name}.legacy").exists(), self.log.hint())
+
+    def test_a_dispatcher_with_pre_commit_chained_and_pre_push_missing_gets_pre_push_chained(self) -> None:
+        # The fleet state of 2026-11-24: `pre-commit.repro-local` present,
+        # `pre-push.repro-local` absent, so the pre-push dispatcher ran only
+        # Reprobuild's gate and none of the repository's pre-push hooks
+        # (remote-tip-current, landing-queue-check, the clippy gate), and said
+        # nothing. The installer took "some stage is chained" for "installed"
+        # and only prepared hook environments.
+        for label, config in self.STAGE_CONFIGS.items():
+            with self.subTest(config=label):
+                for leftover in self.hook("pre-commit").parent.glob("pre-*"):
+                    leftover.unlink()
+                self.dispatch_both_stages(config)
+                self.install()
+                self.assert_both_stages_chained()
+                kept = self.hook("pre-commit.repro-local").read_bytes()
+
+                self.hook("pre-push.repro-local").unlink()
+                self.prek_record.unlink(missing_ok=True)
+                self.install()
+                self.assert_both_stages_chained()
+                # The stub records no `install`; the branch that skips it calls
+                # `prepare-hooks`, and only that branch does.
+                self.assertNotIn("prepare-hooks", [c["argv"][0] for c in self.prek_calls()], self.log.hint())
+                self.assertEqual(self.hook("pre-commit.repro-local").read_bytes(), kept, self.log.hint())
+
+                # Idempotent: with every stage chained, the next entry only
+                # prepares environments and changes no hook.
+                before = {p.name: p.read_bytes() for p in self.hook("pre-commit").parent.glob("pre-*")}
+                self.prek_record.unlink(missing_ok=True)
+                self.install()
+                self.assertEqual([c["argv"][0] for c in self.prek_calls()], ["prepare-hooks"], self.log.hint())
+                after = {p.name: p.read_bytes() for p in self.hook("pre-commit").parent.glob("pre-*")}
+                self.assertEqual(after, before, self.log.hint())
+
+    def test_a_chained_shim_that_is_not_executable_is_reinstalled(self) -> None:
+        # The dispatcher runs `.repro-local` only when it is executable, so a
+        # chained shim without the bit is as good as a missing one.
+        self.dispatch_both_stages(self.STAGE_CONFIGS["flow list"])
+        self.install()
+        self.hook("pre-push.repro-local").chmod(0o644)
+        self.install()
+        self.assert_both_stages_chained()
+
+    def test_a_stage_the_config_does_not_install_is_not_chased(self) -> None:
+        # A plain "no local hook for this stage": the configuration installs
+        # only pre-commit, so a pre-push dispatcher with nothing behind it is
+        # what it should be, and reinstalling on every entry would gain nothing.
+        self.dispatch_both_stages("default_install_hook_types: [pre-commit]\n")
+        chained = "#!/bin/sh\n# File generated by prek: https://github.com/j178/prek\n"
+        write_executable(self.hook("pre-commit.repro-local"), chained)
+        self.install()
+        self.assertEqual([c["argv"][0] for c in self.prek_calls()], ["prepare-hooks"], self.log.hint())
+        self.assertFalse(self.hook("pre-push.repro-local").exists(), self.log.hint())
+
+    def test_an_unreadable_stage_list_installs_rather_than_guesses(self) -> None:
+        # A value the installer cannot read is never taken for "nothing more
+        # to chain": installing is idempotent, a wrong guess is a silent gap.
+        self.dispatch_both_stages(self.STAGE_CONFIGS["flow list"])
+        self.install()
+        (self.repo / ".pre-commit-config.yaml").write_text("default_install_hook_types: *types\n", encoding="utf-8")
+        self.prek_record.unlink(missing_ok=True)
+        self.install()
+        self.assertNotIn("prepare-hooks", [c["argv"][0] for c in self.prek_calls()], self.log.hint())
+        self.assert_both_stages_chained()
+
     @unittest.skipUnless(_real_tool("prek"), "the real prek is not on PATH")
     def test_wraps_the_real_prek_shim(self) -> None:
         real_bin = self.tmp / "real-bin"
@@ -847,6 +941,14 @@ class ConcurrentInstallTests(HookFixture):
         Returns one line per displacement seen: an install that reported moving
         a hook to `.legacy`, or a `.legacy` file left after a round.
         """
+        # A waiter that gives up on the lock fails these cases for the wrong
+        # reason: the install exits non-zero and the round never gets to look
+        # for a displacement, so a lock budget shorter than the host needs
+        # hides the very race this helper exists to catch. The window these
+        # cases race in is widened by AH_TEST_PREK_WRITE_DELAY, not by the
+        # lock wait, so a budget wide enough to outlast contention costs them
+        # no sensitivity. A caller that wants a specific budget still wins.
+        env.setdefault("AH_GIT_HOOKS_LOCK_TIMEOUT", str(COMMAND_BOUND_SECONDS))
         displaced: list[str] = []
         command = ["scripts/install-git-hooks.sh", "--install-hooks"]
         for round_index in range(rounds):
@@ -2840,7 +2942,26 @@ class RealPrekStrandedShimTests(HookFixture):
             worktree = self.tmp / f"linked-{index}"
             self.run_ok(["git", "worktree", "add", "-q", "--detach", str(worktree)], **self.real_env)
             checkouts.append(worktree)
-        env = {**self.env(), **self.real_env}
+        # Bound the lock wait explicitly rather than inheriting the
+        # installer's 30 s default. Four checkouts serialise through one lock
+        # each round, so the last waiter waits for the three real-prek installs
+        # ahead of it: measured on a loaded m4 a round costs about 33 s (20
+        # rounds in 668 s), so the default lost by a hair, on host speed. Host
+        # speed is not what this case measures -- it measures that concurrent
+        # installs strand nothing. Every case that sets this variable today
+        # sets it SHORT (1 s to 10 s) to test the timeout's own behaviour; this
+        # one needs the opposite, a budget wide enough that contention is never
+        # mistaken for a wedged holder. `install_concurrently` takes the same
+        # budget for the same reason, so no concurrency case here depends on
+        # host speed. COMMAND_BOUND_SECONDS is the
+        # budget one install already gets from `communicate` below, so a wait
+        # that outlives it is caught there as a hang instead of being reported
+        # as lock contention.
+        env = {
+            **self.env(),
+            **self.real_env,
+            "AH_GIT_HOOKS_LOCK_TIMEOUT": str(COMMAND_BOUND_SECONDS),
+        }
         for round_index in range(20):
             processes = [
                 subprocess.Popen(

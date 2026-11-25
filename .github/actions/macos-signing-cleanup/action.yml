@@ -1,0 +1,52 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Remove what ./.github/actions/macos-signing-credentials wrote: the PEM
+# bundle and temporary keychain, the provisioning profiles and the App Store
+# Connect key. Run it in an `if: always()` step with the same locations, so a
+# failed or cancelled job leaves no credential on the self-hosted runner
+# (specs/Packaging.md PKG-AREQ7 item 2, PKG-AREQ9 item 3). Every removal is
+# best effort: a file a failed job never wrote is not an error.
+
+name: 'macOS signing cleanup'
+description: 'Remove the signing credentials macos-signing-credentials prepared'
+
+inputs:
+  cert-dir:
+    description: 'The directory of the PEM bundle and keychain (default: $RUNNER_TEMP/codesign)'
+    required: false
+    default: ''
+  profile-dir:
+    description: 'The directory the profiles were written to; a leading ~/ is the home directory'
+    required: false
+    default: '~/Library/Developer/Xcode/UserData/Provisioning Profiles'
+  notary-key-path:
+    description: 'The .p8 notarytool read; a leading ~/ is the home directory'
+    required: false
+    default: '~/private_keys/AuthKey.p8'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Clean Up Credentials
+      shell: bash
+      env:
+        CERT_DIR_INPUT: ${{ inputs.cert-dir }}
+        PROFILE_DIR_INPUT: ${{ inputs.profile-dir }}
+        NOTARY_KEY_PATH_INPUT: ${{ inputs.notary-key-path }}
+      run: |
+        expand_home() {
+          if [[ "$1" == "~/"* ]]; then
+            printf '%s\n' "$HOME/${1#\~/}"
+          else
+            printf '%s\n' "$1"
+          fi
+        }
+        CERT_DIR="${CERT_DIR_INPUT:-${RUNNER_TEMP:-/tmp}/codesign}"
+        PROFILE_DIR="$(expand_home "$PROFILE_DIR_INPUT")"
+        KEY_PATH="$(expand_home "$NOTARY_KEY_PATH_INPUT")"
+        rm -rf "${CERT_DIR:?}" || true
+        rm -f "${KEY_PATH:?}" || true
+        # Remove provisioning profiles (may not exist if secrets weren't configured)
+        rm -f "${PROFILE_DIR:?}/AgentHarbor.provisionprofile" || true
+        rm -f "${PROFILE_DIR:?}/AgentHarborFS.provisionprofile" || true

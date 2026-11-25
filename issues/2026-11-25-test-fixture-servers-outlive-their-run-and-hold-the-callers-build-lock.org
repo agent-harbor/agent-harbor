@@ -1,0 +1,66 @@
+#+TITLE: Test-fixture servers outlive their nextest run and hold the caller's build lock
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: ah-rest-server package runs on nixos-ci-bare-003 (hub-perf-fanout, 2026-11-25) and nixos-ci-bare-001 (hub-perf-roster's base run, NEXTEST_RUN_ID 2297455b-0a31-4cfa-b5bd-4ce00335d67f, 2026-11-25 ~06:15 local)
+  :area: the ah-rest-server test fixtures that start mailpit and ergo (ircd) servers; scripts/run-test-suite.sh; the hosts' ~/.heavy-build.lock and campaign flock conventions
+  :END:
+
+* Observed
+
+  After an =ah-rest-server= package run ended, test servers it started were
+  still running, re-parented to init (ppid 1):
+
+  - on nixos-ci-bare-003, 10 =mailpit= and 1 =ergo= server;
+  - on nixos-ci-bare-001, an =ergo= server (PID 947028) for the test
+    =irc_install_cannot_name_another_tenant=, its working directory under
+    =~/.aht-*/run-*/.tmp*=, with the run's =NEXTEST_RUN_ID= in its
+    environment.
+
+  Each one inherited the file descriptor of the =flock= its run was started
+  under. So the lock stayed held after the run ended:
+  - on nixos-ci-bare-003, =~/.heavy-build.lock=;
+  - on nixos-ci-bare-001, =~/.hub-perf-build.lock= and =~/.hub-perf-bench.lock=.
+
+  Every later job that takes the same lock waits on a process that will
+  never exit. =lslocks= names the holder.
+
+* Expected
+
+  A test's servers end with the test (or at the latest with the run), and
+  no fixture process keeps a descriptor its test did not open for it.
+
+* Likely cause
+
+  - The fixtures spawn the servers without closing inherited descriptors.
+    Rust's =std::process::Command= keeps the descriptors that are not
+    close-on-exec, and =flock(1)= hands its lock fd to the command it runs.
+  - A test that panics, aborts (the debug-build stack overflows of
+    =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=)
+    or times out never runs the fixture's teardown, so its servers are
+    orphaned.
+
+* Proposed fix
+
+  1. Spawn fixture servers with every inherited descriptor above stderr
+     closed, either through a pre-exec =close_range(3, ~0, 0)= or by
+     marking the lock fds close-on-exec where they are opened. A regression
+     test spawns a fixture under a held =flock= and asserts that the child
+     holds no descriptor of the lock.
+  2. Put each fixture server in the test's process group (or a cgroup scope
+     per test run), and have the nextest setup script or
+     =scripts/run-test-suite.sh= reap the run's leftover processes by
+     =NEXTEST_RUN_ID= when the run ends. A regression test aborts a test
+     that started a server and asserts that the server is gone after the
+     run.
+
+* Workaround
+
+  Take build locks with =flock -o= (=--close=), so the command and its
+  children never inherit the lock's descriptor, and run each build or test
+  run in a named =systemd-run --user --scope= that is stopped when the run
+  ends, which reaps its leftover children. After a run, check =lslocks | grep -E 'heavy-build|hub-perf'=. Stop a
+  leftover from your own run by PID, after confirming its =NEXTEST_RUN_ID=
+  and working directory. Never select by process name.

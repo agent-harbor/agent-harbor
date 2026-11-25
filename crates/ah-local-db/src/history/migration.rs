@@ -13,7 +13,7 @@
 //! rules the milestone states verbatim:
 //!
 //! 1. **Keep a backup before mutating.** [`backup_before_migration`] copies the
-//!    source file (and its `-wal`/`-shm`) to a `*.pre-sds3.bak` sibling before
+//!    source file (and its `-wal`) to a `*.pre-sds3.bak` sibling before
 //!    a single row is dropped. The backup is a complete pre-migration snapshot.
 //! 2. **Idempotent.** The copy skips a conversation already present in the
 //!    target ([`Fts5HistoryStore::has_conversation`]) and upserts by id, so no
@@ -50,8 +50,10 @@ pub const DAEMON_DB_KEYCHAIN_ACCOUNT: &str = "daemon-key-v1";
 
 /// The Linux key file of the daemon key, beside `daemon.sqlite`, used under
 /// the same conditions as the chat-history key file (`[history] key-storage =
-/// "file"`, or no Secret Service).
-pub const DAEMON_DB_KEY_FILE_NAME: &str = "daemon-db.key";
+/// "file"`, or no Secret Service). Every sandbox hides it
+/// (`ah_domain_types::agent_harbor_state`, which owns the name).
+pub const DAEMON_DB_KEY_FILE_NAME: &str =
+    ah_domain_types::agent_harbor_state::DAEMON_DB_KEY_FILE_NAME;
 
 /// The loader of the daemon key for the database at `daemon_database`: the
 /// chat-history key's storage policy (SDS1: the OS store first, a `0600` file
@@ -109,20 +111,32 @@ pub struct MigrationReport {
 /// listing does.
 pub const COPY_PAGE: usize = super::MAX_SCAN;
 
-/// Copy `source` and any `-wal`/`-shm` to a `*.pre-sds3.bak` sibling, unless
-/// the backup already exists (so a resumed migration does not overwrite the
+/// Copy `source` and any `-wal` to a `*.pre-sds3.bak` sibling, unless the
+/// backup already exists (so a resumed migration does not overwrite the
 /// pristine first snapshot with a half-migrated one). Returns the backup path.
+///
+/// The daemon makes this backup while its own connections have `source` open,
+/// so no copy may close a plain descriptor of a file those connections lock:
+/// on Unix that drops every POSIX lock the process holds on the file
+/// ([`crate::connection::read_sqlite_file_prefix`]). The main file is read
+/// through SQLite's file layer
+/// ([`crate::connection::copy_sqlite_main_file`]). The `-wal` file is copied
+/// as is: SQLite takes no lock on it (a WAL database's locks are on the
+/// database file and the `-shm` wal-index;
+/// <https://www.sqlite.org/walformat.html>, "Locks"). The `-shm` file is not
+/// copied: closing a descriptor of it would drop this process's wal-index
+/// locks, and the first connection to open the backup rebuilds the index
+/// from the `-wal` it finds (<https://www.sqlite.org/walformat.html>, "Recovery").
 pub fn backup_before_migration(source: &Path) -> HistoryResult<PathBuf> {
     let backup = backup_path_for(source);
     if !backup.exists() {
-        copy_file(source, &backup)?;
-        // The journal files are part of the live database state; copy them so
-        // the backup reflects uncheckpointed pages too.
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = sidecar(source, suffix);
-            if sidecar.exists() {
-                copy_file(&sidecar, &sidecar_of(&backup, suffix))?;
-            }
+        crate::connection::copy_sqlite_main_file(source, &backup)
+            .map_err(|error| HistoryError::Index(format!("backup copy failed: {error}")))?;
+        // The WAL holds uncheckpointed pages of the live database; copy it so
+        // the backup reflects them too.
+        let wal = sidecar(source, "-wal");
+        if wal.exists() {
+            copy_file(&wal, &sidecar_of(&backup, "-wal"))?;
         }
     }
     Ok(backup)
@@ -151,6 +165,60 @@ fn copy_file(from: &Path, to: &Path) -> HistoryResult<()> {
         .map_err(|error| HistoryError::Index(format!("backup copy failed: {error}")))
 }
 
+/// How the copy shares `history.sqlite` with the processes that write it
+/// while the copy runs (a finalize indexing a recording, a reimport).
+///
+/// Each record is one write transaction. Back to back they hold the write lock
+/// nearly continuously, and a writer that waits behind one while holding a
+/// lock of its own (`complete_reimport` holds the events lock and a daemon
+/// transaction while it waits for the history write lock) can wait for the
+/// whole copy. After each copied record the copy pauses for the longer of
+/// [`Self::min_gap`] and the time the record took times [`Self::idle_ratio`],
+/// capped at [`Self::max_gap`], so the lock is free for at least that share
+/// of the time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CopyPacing {
+    /// The shortest pause after a copied record.
+    pub min_gap: std::time::Duration,
+    /// The pause as a multiple of the time the record's transaction took.
+    pub idle_ratio: f64,
+    /// The longest pause.
+    pub max_gap: std::time::Duration,
+}
+
+impl CopyPacing {
+    /// No pause: tests, and the explicit offline migration, which owns the
+    /// database.
+    pub const NONE: Self = Self {
+        min_gap: std::time::Duration::ZERO,
+        idle_ratio: 0.0,
+        max_gap: std::time::Duration::ZERO,
+    };
+
+    /// The copy a running server does in the background: a quarter of the
+    /// time a record took (so the copy takes about a quarter longer), never
+    /// less than 250 ms and never more than 5 s. A waiting writer polls the
+    /// lock every few milliseconds, so any gap of that size lets it in.
+    pub const BACKGROUND: Self = Self {
+        min_gap: std::time::Duration::from_millis(250),
+        idle_ratio: 0.25,
+        max_gap: std::time::Duration::from_secs(5),
+    };
+
+    /// The pause after a record whose transaction took `worked`.
+    #[must_use]
+    pub fn gap_after(&self, worked: std::time::Duration) -> std::time::Duration {
+        worked.mul_f64(self.idle_ratio.max(0.0)).max(self.min_gap).min(self.max_gap)
+    }
+
+    async fn pause_after(&self, worked: std::time::Duration) {
+        let gap = self.gap_after(worked);
+        if !gap.is_zero() {
+            tokio::time::sleep(gap).await;
+        }
+    }
+}
+
 /// Copy every conversation the legacy store holds into `target`, then its sync
 /// cursors.
 ///
@@ -169,6 +237,16 @@ pub async fn copy_conversations(
     legacy: &EncryptedHistoryStore,
     target: &Fts5HistoryStore,
 ) -> HistoryResult<MigrationReport> {
+    copy_conversations_paced(legacy, target, CopyPacing::NONE).await
+}
+
+/// [`copy_conversations`], pausing between records as `pacing` says, so the
+/// writers of a running server get the write lock between them.
+pub async fn copy_conversations_paced(
+    legacy: &EncryptedHistoryStore,
+    target: &Fts5HistoryStore,
+    pacing: CopyPacing,
+) -> HistoryResult<MigrationReport> {
     target.adopt_adapter_id_key(legacy.inner().keys().blind_index_key()).await?;
     // The adapter sources (SDS9). Agent Harbor's own sources are chat-session
     // records, carried by `copy_session_records`, and derived from them on
@@ -185,14 +263,16 @@ pub async fn copy_conversations(
             let Some(transcript) = legacy.transcript(id, &filter).await? else {
                 continue;
             };
+            let started = std::time::Instant::now();
             target.upsert_transcript(&transcript).await?;
             report.copied += 1;
+            pacing.pause_after(started.elapsed()).await;
         }
     }
     let (copied, dropped) = copy_sync_cursors(legacy, target).await?;
     report.cursors_copied = copied;
     report.cursors_dropped = dropped;
-    let (copied, skipped) = copy_session_records(legacy.inner(), target).await?;
+    let (copied, skipped) = copy_session_records(legacy.inner(), target, pacing).await?;
     report.sessions_copied = copied;
     report.sessions_skipped = skipped;
     Ok(report)
@@ -213,6 +293,7 @@ pub async fn copy_conversations(
 async fn copy_session_records(
     legacy: &EncryptedChatHistoryStore,
     target: &Fts5HistoryStore,
+    pacing: CopyPacing,
 ) -> HistoryResult<(u64, u64)> {
     let (mut copied, mut skipped) = (0u64, 0u64);
     for id in legacy.all_session_ids().await? {
@@ -223,8 +304,10 @@ async fn copy_session_records(
         let Some(record) = legacy.session_record(&id).await? else {
             continue;
         };
+        let started = std::time::Instant::now();
         if target.put_session_record(&record).await? {
             copied += 1;
+            pacing.pause_after(started.elapsed()).await;
         } else {
             skipped += 1;
         }
@@ -294,29 +377,62 @@ async fn copy_sync_cursors(
     Ok((copied, dropped))
 }
 
-/// Drop the SDS8 history tables from `daemon.sqlite` and `VACUUM`, reclaiming
-/// the space the now-migrated encrypted rows used. Call this only after
-/// [`copy_conversations`] has copied everything.
-pub async fn drop_legacy_history_tables(store: &EncryptedChatHistoryStore) -> HistoryResult<()> {
-    let pool = store.pool();
-    // The SDS8 payload tables, the blind index, the in-memory BM25 snapshots,
-    // the adapter sources (SDS9) and the sync cursors. `chat_history_meta`
-    // (the db_salt) and `chat_backfill_cursors` are left: the salt is harmless
-    // and backfill state is out of SDS3's scope.
-    for table in [
-        "chat_blind_index",
-        "chat_fts_snapshots",
-        "chat_sessions",
-        "history_blind_index",
-        "history_conversations",
-        "history_sync_cursors",
-    ] {
+/// The legacy SDS8 history tables of `daemon.sqlite`: the payload tables, the
+/// blind index, the in-memory BM25 snapshots, the adapter sources (SDS9) and
+/// the sync cursors. `chat_history_meta` (the db_salt) and
+/// `chat_backfill_cursors` are left: the salt is harmless and backfill state
+/// is out of SDS3's scope.
+pub const LEGACY_HISTORY_TABLES: [&str; 6] = [
+    "chat_blind_index",
+    "chat_fts_snapshots",
+    "chat_sessions",
+    "history_blind_index",
+    "history_conversations",
+    "history_sync_cursors",
+];
+
+/// Drop the legacy history tables of `daemon.sqlite`, one statement each, and
+/// do NOT `VACUUM`: the space they held is reused by SQLite and returned to
+/// the file system only by [`vacuum_database`].
+///
+/// Each `DROP TABLE` holds the database's write lock until it finishes, and
+/// on a database of tens of gigabytes one table took over an hour, during
+/// which every write failed after the busy timeout. Call this only while the
+/// server is stopped (`ah server maintenance drop-legacy-history`); the
+/// server's own open never drops anything (`open_history_backend`).
+pub async fn drop_legacy_history_tables_only(pool: &sqlx::AnyPool) -> HistoryResult<()> {
+    for table in LEGACY_HISTORY_TABLES {
         pool.execute(format!("DROP TABLE IF EXISTS {table}").as_str()).await?;
     }
-    // VACUUM cannot run inside a transaction; the pool runs it on one
-    // connection.
-    pool.execute("VACUUM").await?;
     Ok(())
+}
+
+/// `VACUUM` the database behind `pool`, with SQLite's temporary storage in a
+/// FILE, not in memory.
+///
+/// The bundled SQLCipher is compiled with `SQLITE_TEMP_STORE=2` (temporary
+/// storage in memory unless `PRAGMA temp_store` says otherwise), and `VACUUM`
+/// builds a temporary copy of every live page: on a 44 GB database that is
+/// 44 GB of memory, on a host that has far less. `temp_store = FILE` puts the
+/// copy in the directory named by `SQLITE_TMPDIR` (or `TMPDIR`), so point it
+/// at a disk with room for the database. The pragma is per connection, so
+/// both statements run on one.
+///
+/// Call this only while no server has the database open.
+pub async fn vacuum_database(pool: &sqlx::AnyPool) -> HistoryResult<()> {
+    let mut connection = pool.acquire().await?;
+    connection.execute("PRAGMA temp_store = FILE").await?;
+    connection.execute("VACUUM").await?;
+    Ok(())
+}
+
+/// Drop the SDS8 history tables from `daemon.sqlite` and `VACUUM`, reclaiming
+/// the space the now-migrated encrypted rows used. Call this only after
+/// [`copy_conversations`] has copied everything, and never from a running
+/// server (see [`drop_legacy_history_tables_only`] and [`vacuum_database`]).
+pub async fn drop_legacy_history_tables(store: &EncryptedChatHistoryStore) -> HistoryResult<()> {
+    drop_legacy_history_tables_only(store.pool()).await?;
+    vacuum_database(store.pool()).await
 }
 
 /// Migrate the whole history from `daemon_path` (opened with `master_key`, the
@@ -554,10 +670,18 @@ pub async fn encrypt_sqlite_in_place(
 /// Whether the SQLite file at `path` is in WAL mode: its header's file format
 /// write and read versions (bytes 18 and 19) are 2
 /// (<https://www.sqlite.org/fileformat2.html#the_database_header>).
+///
+/// Read through SQLite's file layer, so it does not drop the locks this
+/// process's connections hold on the file
+/// ([`crate::connection::read_sqlite_file_prefix`]).
 fn sqlite_file_is_in_wal_mode(path: &Path) -> std::io::Result<bool> {
-    use std::io::Read as _;
     let mut header = [0u8; 20];
-    std::fs::File::open(path)?.read_exact(&mut header)?;
+    if crate::connection::read_sqlite_file_prefix(path, &mut header)? < header.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("{} is shorter than a SQLite header", path.display()),
+        ));
+    }
     Ok(header[18] == 2 && header[19] == 2)
 }
 

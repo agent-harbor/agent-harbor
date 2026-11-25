@@ -1,0 +1,99 @@
+{
+  "data": [
+    {
+      "sequence_num": 3,
+      "event_type": "assistant",
+      "payload": {
+        "type": "assistant",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "I will run the tests first."
+            },
+            {
+              "type": "tool_use",
+              "id": "toolu_01",
+              "name": "Bash",
+              "input": {
+                "command": "cargo test -p example"
+              }
+            }
+          ]
+        }
+      },
+      "created_at": "2026-11-20T10:03:00Z",
+      "source": "worker",
+      "sent_by_account_id": null,
+      "event_id": "evt_0003"
+    },
+    {
+      "sequence_num": 4,
+      "event_type": "user",
+      "payload": {
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "toolu_01",
+              "content": "test result: FAILED. 1 passed; 1 failed",
+              "is_error": true
+            }
+          ]
+        }
+      },
+      "created_at": "2026-11-20T10:04:00Z",
+      "source": "worker",
+      "sent_by_account_id": null,
+      "event_id": "evt_0004"
+    },
+    {
+      "sequence_num": 5,
+      "event_type": "rate_limit_event",
+      "payload": {
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+          "status": "allowed_warning",
+          "unifiedWindows": {
+            "five_hour": {
+              "utilization": 0.82,
+              "resetsAt": 1795000000,
+              "status": "allowed_warning"
+            },
+            "seven_day": {
+              "utilization": 0.4,
+              "resetsAt": 1795400000,
+              "status": "allowed"
+            },
+            "seven_day_overage_included": {
+              "utilization": 0.4,
+              "resetsAt": 1795400000,
+              "status": "allowed"
+            }
+          }
+        }
+      },
+      "created_at": "2026-11-20T10:05:00Z",
+      "source": "worker",
+      "sent_by_account_id": null,
+      "event_id": "evt_0005"
+    },
+    {
+      "sequence_num": 6,
+      "event_type": "system",
+      "payload": {
+        "type": "system",
+        "subtype": "task_updated",
+        "task_id": "task_1"
+      },
+      "created_at": "2026-11-20T10:06:00Z",
+      "source": "worker",
+      "sent_by_account_id": null,
+      "event_id": "evt_0006"
+    }
+  ],
+  "next_cursor": "events-cursor-3"
+}

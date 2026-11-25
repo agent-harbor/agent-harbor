@@ -68,6 +68,10 @@
 //! - [`quickbooks`] has no read tier: the session holds no QuickBooks
 //!   credential (operator option 4), so its reads are write-gated too and run
 //!   only as an approved execution, like its writes.
+//! - [`cms_social`] serves its WordPress.com read the same way: the session
+//!   holds no WordPress.com credential (operator option 2), so
+//!   `wordpress.posts.list` is write-gated, listed only in `write-gated` mode
+//!   and run only as an approved execution; its other reads are a read tier.
 //! - A credential comes from the environment variable the connector's
 //!   manifest injects it as (`[[credentials]] inject_as`), and is sent only as
 //!   a bearer header value (§ The connector server, outbound HTTP rule 4). A

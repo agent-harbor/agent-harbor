@@ -235,6 +235,42 @@ pub struct ExchangeSummary {
     /// table of `ah_llm_cost`; absent without usage or for an unpriced model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// How [`Self::cost_usd`] splits by token category (uncached input,
+    /// cache read, cache write, output) at the price table's rates, and what
+    /// the prompt would have cost without the provider's prompt cache
+    /// (`specs/LLM-Traffic-Visualizer.md` LTV-AREQ10); absent when unpriced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_breakdown: Option<ExchangeCost>,
+}
+
+/// One token category of an exchange's cost: the tokens, the rate (USD per
+/// million tokens) and their product.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CostLine {
+    pub tokens: u64,
+    pub usd_per_mtok: f64,
+    pub usd: f64,
+}
+
+/// An exchange's API-equivalent cost by token category
+/// (`specs/LLM-Traffic-Visualizer.md` LTV-AREQ10): what the provider served
+/// from its prompt cache, what it wrote to it, what it billed uncached, and
+/// the output.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExchangeCost {
+    pub uncached_input: CostLine,
+    pub cache_read: CostLine,
+    /// Writes at their lifetimes' rates, summed (the rate is the tokens'
+    /// average).
+    pub cache_write: CostLine,
+    pub output: CostLine,
+    /// The prompt's every token at the uncached input rate, plus the output:
+    /// the cost without the prompt cache.
+    pub without_cache_usd: f64,
 }
 
 /// What a request added to the prompt since the previous request of its

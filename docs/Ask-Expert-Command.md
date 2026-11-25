@@ -32,9 +32,13 @@ This enables integration into scripts, pipelines, and agent workflows where expe
 
 ## Prerequisites
 
-### 1. GUI Application
+### 1. The Agent Harbor App
 
-The ask-expert command requires the Agent Harbor GUI (Electron app) to be installed, as it uses the browser automation infrastructure.
+The ask-expert command runs in the browser automation host of the Agent Harbor app (Electron), which
+every Agent Harbor package carries: `agent-harbor` on Linux, `Agent Harbor.app` (the DMG or the
+Homebrew cask) on macOS, and the MSI on Windows. On a Linux host with neither
+`WAYLAND_DISPLAY` nor `DISPLAY` the host runs in a headless `sway` session, so `sway` must be
+installed (it is a recommended dependency of `agent-harbor`).
 
 ### 2. Browser Profile
 
@@ -177,11 +181,14 @@ echo "What's the best approach for rate limiting in a REST API?" | \
 
 ## Troubleshooting
 
-### Electron Binary Not Found
+### The Automation Host Cannot Start
 
-**Error:** `Could not find Electron binary`
+**Error:** a message that names what is missing: the Agent Harbor app, a library the app links, or
+`sway` on a host without a display.
 
-**Solution:** Install the Agent Harbor GUI application. The ask-expert command requires the Electron-based browser automation.
+**Solution:** Install or repair the `agent-harbor` package (on Linux, the missing library comes back
+with `sudo apt install --reinstall agent-harbor` or `sudo dnf reinstall agent-harbor`), or install
+`sway` on a headless host. `ah health` reports the same three checks.
 
 ### Profile Not Found
 

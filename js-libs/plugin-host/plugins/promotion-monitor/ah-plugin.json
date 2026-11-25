@@ -63,6 +63,7 @@
   ],
   "capabilities": {
     "network": ["api.github.com"],
-    "secrets": ["github_token"]
+    "secrets": ["github_token"],
+    "sessions": ["read"]
   }
 }
