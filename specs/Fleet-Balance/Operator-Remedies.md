@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-25
 ---
 
 # Operator Remedies
@@ -60,17 +60,19 @@ The operator, 2026-11-24 (verbatim, typos included):
 
 ## Catalogue
 
-| #   | Action                       | When it is generated                                                                                  | Highest autonomy                          |
-| --- | ---------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| 1   | `operator.delegate`          | Waiting items the manager's autonomy policy lets it answer, or answer with a draft                    | `execute` within the autonomy policy      |
-| 2   | `operator.prefer_autonomous` | Ready work differs in its expected operator load                                                      | `execute`                                 |
-| 3   | `operator.dream`             | The operator bound for `fleet.balance.window`, or `operator.dream.interval` passed since the last one | `execute` within the dreaming budget      |
-| 4   | `operator.interview`         | An interview agenda has questions whose expected saving exceeds their asking time                     | `prepare` (the operator answers)          |
-| 5   | `operator.autonomy`          | Dreaming found an item class the operator approves unchanged nearly always                            | `prepare` (the change needs the operator) |
+| #   | Action                       | When it is generated                                                                                  | Highest autonomy                           |
+| --- | ---------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| 1   | `operator.delegate`          | Waiting items the manager's autonomy policy lets it answer, or answer with a draft                    | `execute` within the autonomy policy       |
+| 2   | `operator.prefer_autonomous` | Ready work differs in its expected operator load                                                      | `execute`                                  |
+| 3   | `operator.dream`             | The operator bound for `fleet.balance.window`, or `operator.dream.interval` passed since the last one | `execute` within the dreaming budget       |
+| 4   | `operator.interview`         | An interview agenda has questions whose expected saving exceeds their asking time                     | `prepare` (the operator answers)           |
+| 5   | `operator.autonomy`          | Dreaming found an item class the operator approves unchanged nearly always                            | `prepare` (the change needs the operator)  |
+| 6   | `operator.away_work`         | Compute or inference went unused during the operator's away windows ([Away-Hours.md](Away-Hours.md))  | `prepare` (the operator sends the request) |
 
 Their summary lines ([Remedies.md → The summary line](Remedies.md#the-summary-line))
 all say the outcome the operator wants, a fleet that needs less of them,
-then the action:
+then the action (`operator.away_work`, whose outcome is the away hours, has
+its own):
 
 | Action                       | Summary                                                                                              |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------- |
@@ -79,6 +81,7 @@ then the action:
 | `operator.dream`             | Make Agent Harbor more autonomous by learning from last week's sessions overnight                    |
 | `operator.interview`         | Make Agent Harbor more autonomous by taking the operator interview: 9 questions from last week       |
 | `operator.autonomy`          | Make Agent Harbor more autonomous by letting the manager approve dependency bumps you always approve |
+| `operator.away_work`         | Use the hours you're away by asking the manager to plan for them: 41 session-hours unused last week  |
 
 When the fleet runs [near the practical limit](Remedies.md#near-the-practical-limit)
 (the operator binds, the manager already resolves most blocked sessions and
@@ -246,6 +249,18 @@ manager decide that class, with the evidence. The edit is a wide-blast-radius
 change ([FM-AREQ29](../Manager-Agent.md#fm-areq29-at-a-glance-review-and-post-hoc-undorefinement-for-areq-and-wide-blast-radius-changes))
 and needs the operator's acceptance; it is often asked as an interview
 question instead.
+
+### 6. Away work
+
+_Proposed 2026-11-25._ When the operator's away windows leave compute or
+inference unused, measured over a week and whatever policies exist, the
+remedy asks the fleet manager to set up away-hours work: fixing filed issues,
+hunting for more, and whatever else suits the fleet. It sends the manager a
+request with the evidence and the guide
+[`ah-lib/guides/Away-Hours-Work.md`](../../ah-lib/guides/Away-Hours-Work.md),
+and stops being offered once the capacity is used, by any policy. The
+evidence, the remedy and the `fleet.away_spare` condition policies react to
+are specified in [Away-Hours.md](Away-Hours.md).
 
 ## Codification
 
