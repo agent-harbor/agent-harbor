@@ -72,6 +72,7 @@ import {
 import { AgentQuestionLifecycle } from '@agent-harbor/webui-shared/components/task-details/cards/agent-question-lifecycle';
 import {
   ActivityTimelineVM,
+  calculateDimmedCardIds,
   type ActivityCard,
 } from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 import { HeroCardVM } from '@agent-harbor/webui-shared/viewmodel/hero-card-vm';
@@ -104,6 +105,14 @@ export interface ActivityFeedProps {
   onSessionTerminal?: (status: SessionStatus) => void;
   /** A branch insertion point was chosen. */
   onBranch?: (position: number, momentId?: string) => void;
+  /**
+   * The pending fork (TDP-AREQ7), owned by the host: the card it follows. The
+   * feed marks the fork after that card ("Fork starts here") and
+   * dims the rows past it; null or absent: no pending fork.
+   */
+  forkCardId?: string | null | undefined;
+  /** The fork marker's dismiss: cancels the pending fork. */
+  onCancelFork?: () => void;
   /** A human answered an inline agent question (AQA M6). */
   onAnswerQuestion?: (requestId: string, answer: AgentQuestionAnswer) => void | Promise<void>;
   /** A detected file-path link in a card's text was clicked. */
@@ -556,13 +565,11 @@ export function ActivityFeed(props: ActivityFeedProps) {
   };
 
   const handleBranch = (position: number, momentId?: string) => {
-    const forkPosition = Math.max(0, position - 1);
-    timelineVM.setForkPosition(forkPosition);
-    triggerUpdate();
-
     // BranchInsertionPoint only reports its position. Recover the durable
     // timeline moment from the selected card so route-level branching never
     // loses the snapshot identity when the shared view invokes this adapter.
+    // The host owns the pending fork and hands it back as `forkCardId`.
+    const forkPosition = Math.max(0, position - 1);
     props.onBranch?.(position, momentId ?? timelineVM.cards[forkPosition]?.id);
   };
 
@@ -683,11 +690,20 @@ export function ActivityFeed(props: ActivityFeedProps) {
     return spans?.length && typeof text === 'string' ? { text, spans } : undefined;
   };
 
-  // The fork point (M8): rows after it are dimmed; a branch insertion point
-  // sits between top-level rows, at the position of the row's first card.
+  // The fork point (M8, TDP-AREQ7): the host's pending fork follows a card;
+  // the rows after it are dimmed and the marker stands where the fork starts.
+  // A branch insertion point sits between top-level rows, at the position of
+  // the row's first card.
+  const forkIndex = createMemo(() => {
+    void updateTrigger();
+    const id = props.forkCardId;
+    if (!id) return null;
+    const index = timeline().cards.findIndex(c => c.id === id);
+    return index < 0 ? null : index;
+  });
   const dimmed = createMemo(() => {
     void updateTrigger();
-    return timeline().dimmedCardIds;
+    return calculateDimmedCardIds(timeline().cards, forkIndex());
   });
   const isDimmedCard = (cardId: string) => dimmed().has(cardId);
   const cardPosition = (item: FeedItem): number | undefined => {
@@ -700,7 +716,14 @@ export function ActivityFeed(props: ActivityFeedProps) {
     if (props.readOnly || !props.onBranch) return null;
     const position = cardPosition(item);
     if (position === undefined) return null;
-    return <BranchInsertionPoint position={position} onBranch={handleBranch} />;
+    return (
+      <BranchInsertionPoint
+        position={position}
+        onBranch={handleBranch}
+        pending={forkIndex() === position - 1}
+        {...(props.onCancelFork ? { onCancel: props.onCancelFork } : {})}
+      />
+    );
   };
   const isDimmed = (item: FeedItem) => {
     const card = cardOf(item);

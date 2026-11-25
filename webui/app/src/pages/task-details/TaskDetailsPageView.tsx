@@ -398,6 +398,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     active,
     handleSubmitPrompt,
     handleTimelineBranch,
+    cancelPendingBranch,
+    pendingForkCardId,
     healthChips,
     historyStepUp,
     initialActivityEvents,
@@ -1470,6 +1472,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                             setStreamTerminalSessionId(focusedSessionId() ?? null)
                           }
                           onBranch={handleTimelineBranch}
+                          forkCardId={pendingForkCardId()}
+                          onCancelFork={cancelPendingBranch}
                           onOpenFileLink={handleOpenFileLink}
                           onOpenInRawLlm={openInRawLlm}
                           verbosity={verbosity()}
@@ -1657,6 +1661,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       onStop={() => void handleStopFocusedSession()}
                       isProcessing={false}
                       isForkMode={pendingBranchPoint() !== null}
+                      onCancelFork={cancelPendingBranch}
                       {...(pendingBranchPoint() !== null
                         ? { placeholder: 'Continue from selected timeline moment...' }
                         : {})}

@@ -84,8 +84,8 @@ its vital signs at a glance. Top workflows:
    occupancy, halts prevented, changes recorded, and open their popups to
    dig in.
 4. **Change the model** (or the agent software, with a confirmation).
-5. **Branch** from a point in the feed: the card becomes the fork-point
-   composer.
+5. **Fork** from a point in the feed: the card becomes the Fork
+   Instructions composer until the fork is sent or cancelled.
 6. **Draft a new task** (dashboard, new-task page): pick agents and models,
    options, see the draft saved, Go.
 
@@ -298,10 +298,23 @@ recorded (TDP-AREQ24, SVSB segments): `[ <model> | <spend> <rate> ◔ ]`
 - **CARD-35 Blocked** (the agent waits on a question or approval): the card
   says that the agent waits on a question and links to it (the question row
   at the top of the column, TDP-AREQ22); sending a message stays possible.
-- **CARD-36 Fork mode** (`--fork-mode`): the card at the fork point shows
-  "Fork point" as a label tab, a warning-hue boundary (≥ 3:1), and a
-  placeholder that says it continues from the selected moment; Escape
-  cancels the fork and returns the card to the bottom.
+- **CARD-36 Fork mode** (`--fork-mode`, TDP-AREQ7): while a fork is
+  pending the card shows a **Fork Instructions** chip on its top edge (the
+  operator, 2026-11-25: "In the instructions composer, the current "Fork
+  Point" label at the top of the composer should read Fork Instructions.
+  Both indicators should have a button that can be used to dismiss the
+  potential fork."): an edgeless chip (`bg-surface-elevated`, primary text,
+  the fork icon tinted `--status-waiting-text`) with a 24 px × named
+  "Cancel the fork". The placeholder says it continues from the selected
+  moment, and sending starts the fork. The card keeps its normal edge: no
+  warning-hue border or ring (the operator, 2026-11-25: "I don't quite
+  appreciate the design with the yellow borders for the fork
+  instructions"; Design-System.md "Borders" rules 4 and 7). The × or Esc
+  in the field (after a completion popup has taken its own Esc; the
+  handled Esc does not also leave the page) cancels the fork: the chip
+  goes, and the card returns to its normal placeholder and send target,
+  while the feed's "Fork starts here" marker goes and its rows are no
+  longer dimmed ([activity-feed-gui.md](activity-feed-gui.md) FST-B-57).
 - **CARD-37 Validation errors** (`--with-validation-errors`): each error as
   text ≥ 12 px in `--status-error` with an icon, next to the field it
   concerns, not only a red chip.
@@ -502,8 +515,9 @@ toggles); the icon buttons with the top bar's.
   `--composer-submitting` in the page, CARD-31, CARD-32.
 - `pages-taskdetails--card-session-ended` (disabled with a reason) and
   `--card-blocked-on-question`, CARD-34, CARD-35.
-- `pages-taskdetails--card-fork-mode` (the card moved to a fork point in
-  the feed), CARD-36.
+- `pages-taskdetails--card-fork-mode` (a pending fork: the feed's marker
+  and the Fork Instructions chip) and `pages-taskdetails--card-fork-dismissed`
+  (the same fork cancelled with the chip's ×: back to normal), CARD-36.
 - `pages-taskdetails--verbosity-menu-open` (once the control is not
   native), CARD-8.
 - The standalone `task-details-instructionscard--*` stories render the

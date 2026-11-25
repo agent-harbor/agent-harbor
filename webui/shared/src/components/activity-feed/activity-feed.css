@@ -1621,6 +1621,67 @@ button.af-divider-label:hover {
   opacity: 0.45;
 }
 
+/* The pending fork's marker (TDP-AREQ7): a full-width divider where the fork
+   starts, "Fork starts here", with the fork icon of the
+   composer's "Fork Instructions" chip (the only tint); its × cancels the
+   fork. A divider like the others (FST-B-5): neutral rules either side, no
+   coloured edge or accent bar. */
+.af-fork-marker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  margin-block: 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.af-fork-marker::before,
+.af-fork-marker::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--af-edge);
+}
+
+.af-fork-marker-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.af-fork-marker-label > svg {
+  flex-shrink: 0;
+  color: var(--status-waiting-text);
+}
+
+.af-fork-marker-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  margin-left: -4px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+
+.af-fork-marker-dismiss:hover {
+  color: var(--text-primary);
+  background: var(--af-hover);
+}
+
+.af-fork-marker-dismiss:focus-visible {
+  outline: 2px solid var(--af-d-focus, var(--brand-primary));
+  outline-offset: 1px;
+}
+
 /* A page card inside the feed (FST-B-54): the card's own look, the feed's column. */
 .af-page-card {
   min-width: 0;
