@@ -25,7 +25,12 @@ that directory, must fail it and be named:
 - an `ah` payload whose `--version` reports the dev channel, under
   --ah-channel release (the dev-channel defect);
 - under --electron-libraries, an Electron executable that links a library
-  the package does not depend on (ElectronLibrariesCheckTest, BPP-M2p).
+  the package does not depend on (ElectronLibrariesCheckTest, BPP-M2p);
+- an Electron tree whose CLI in resources/cli/ is a copy rather than a link
+  to the payload's bin/, or a link to anything else (ElectronCliLinksCheckTest,
+  BPP-M2p size follow-up);
+- under --stripped-ah, an `ah` payload that still has its symbol table
+  (StrippedAhCheckTest, BPP-M2p size follow-up).
 
 The script is run as release.yml runs it, a subprocess with exit status.
 
@@ -46,7 +51,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
-from nfpm_packages import CONFIGS, PACKAGERS, ROOT, build, config_text, require_tools, stage  # noqa: E402
+from nfpm_packages import (CONFIGS, ELECTRON_CLI, PACKAGERS, ROOT, build, config_text, require_tools,  # noqa: E402
+                           stage)
 
 import check_nfpm_packages  # noqa: E402  (tests/lib/nfpm_packages.py puts scripts/ on the path)
 
@@ -185,6 +191,197 @@ class ReleasePackageCheckTest(unittest.TestCase):
         self.assertIn("not channel release", result.stderr)
 
 
+
+
+class ElectronCliLinksCheckTest(unittest.TestCase):
+    """The app's CLI in the nFPM package is a link to the payload's bin/ (BPP-M2p size follow-up).
+
+    electron-builder's tree carries ah, ah-fs-snapshots-daemon, llm-api-proxy,
+    oq and ah-mcp-connector in resources/cli/, and the agent-harbor payload
+    carries the same binaries in bin/: in v0.6.17 the second copy was 304 MB
+    of a 500 MB payload. scripts/stage-nfpm-electron-tree.sh makes each copy a
+    relative link to ../../../../../bin/<name>, and check_nfpm_packages.py
+    refuses an agent-harbor whose app carries a payload binary as a regular
+    file, or links it anywhere but to that payload.
+
+    Mock justification: the payloads and the app are tests/lib/nfpm_packages.py's
+    stand-in files; the packages are real nFPM output of the real config, and
+    the links are made by the real staging script.
+    """
+
+    PAYLOAD = "usr/lib/agent-harbor/pkg/0.6.17/"
+    CLI = PAYLOAD + "opt/agent-harbor/electron/resources/cli/"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        require_tools("nfpm", "bsdtar", "dpkg-deb", "rpm", "rpm2cpio")
+        cls.work = Path(tempfile.mkdtemp(prefix="check-electron-cli-links-"))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.work, ignore_errors=True)
+
+    def packages(self, label: str, change=None) -> dict[str, Path]:
+        """agent-harbor in the four formats; `change(electron_dir)` edits the staged app first."""
+        variables = stage(self.work / f"stage-{label}", ah_script=version_ah("release"))
+        if change is not None:
+            change(Path(variables["ELECTRON_DIR"]), Path(variables["BINDIR"]))
+        return {packager: build(config_text("agent-harbor", variables), packager, self.work / "build" / label / packager)
+                for packager in PACKAGERS}
+
+    def problems(self, packages: dict[str, Path]) -> dict[str, list[str]]:
+        return {packager: check_nfpm_packages.electron_cli_link_problems(
+                    package, check_nfpm_packages.files(packager, package),
+                    check_nfpm_packages.link_targets(packager, package))
+                for packager, package in packages.items()}
+
+    def test_the_staged_links_pass_in_every_format(self) -> None:
+        packages = self.packages("linked")
+        for packager, package in packages.items():
+            with self.subTest(packager=packager):
+                # Vacuity guard: every payload copy is a link, read back with its target.
+                targets = check_nfpm_packages.link_targets(packager, package)
+                for name in ELECTRON_CLI:
+                    self.assertEqual(targets.get(self.CLI + name), f"../../../../../bin/{name}", sorted(targets))
+                # ah-background has no bin/ payload: it stays a file.
+                self.assertNotIn(self.CLI + "ah-background", targets)
+                self.assertEqual(self.problems({packager: package})[packager], [])
+
+    def test_a_copy_of_the_cli_is_refused(self) -> None:
+        def copy_back(electron: Path, bindir: Path) -> None:
+            for name in ("ah", "oq"):
+                (electron / "resources/cli" / name).unlink()
+                shutil.copy2(bindir / name, electron / "resources/cli" / name)
+
+        for packager, problems in self.problems(self.packages("copied", copy_back)).items():
+            with self.subTest(packager=packager):
+                self.assertEqual(len(problems), 2, problems)
+                self.assertIn(f"{self.CLI}ah is a regular file, not a link to {self.PAYLOAD}bin/ah", problems[0])
+                self.assertIn(f"{self.CLI}oq is a regular file", problems[1])
+
+    def test_a_link_to_anything_but_the_payload_is_refused(self) -> None:
+        def relink(electron: Path, _bindir: Path) -> None:
+            (electron / "resources/cli/ah").unlink()
+            (electron / "resources/cli/ah").symlink_to("ah-background")
+            (electron / "resources/cli/llm-api-proxy").unlink()
+            (electron / "resources/cli/llm-api-proxy").symlink_to("/usr/lib/agent-harbor/pkg/0.6.17/bin/llm-api-proxy")
+
+        for packager, problems in self.problems(self.packages("relinked", relink)).items():
+            with self.subTest(packager=packager):
+                self.assertEqual(len(problems), 2, problems)
+                self.assertIn(f"{self.CLI}ah links to ah-background, which resolves to {self.CLI}ah-background, "
+                              f"not {self.PAYLOAD}bin/ah", problems[0])
+                self.assertIn(f"{self.CLI}llm-api-proxy links to /usr/lib/agent-harbor/pkg/0.6.17/bin/llm-api-proxy, "
+                              "an absolute path", problems[1])
+
+    def test_an_app_without_its_cli_is_refused(self) -> None:
+        def remove_ah(electron: Path, _bindir: Path) -> None:
+            (electron / "resources/cli/ah").unlink()
+
+        problems = self.problems(self.packages("no-cli-ah", remove_ah))
+        for packager in PACKAGERS:
+            with self.subTest(packager=packager):
+                self.assertEqual(problems[packager],
+                                 [f"{self.packages_name(packager)}: the Electron app has no {self.CLI}ah"])
+
+    def packages_name(self, packager: str) -> str:
+        return {"deb": "agent-harbor_0.6.17-1_amd64.deb", "rpm": "agent-harbor-0.6.17-1.x86_64.rpm",
+                "archlinux": "agent-harbor-0.6.17-1-x86_64.pkg.tar.zst",
+                "apk": "agent-harbor_0.6.17-r1_x86_64.apk"}[packager]
+
+    def test_the_release_check_runs_it(self) -> None:
+        def copy_back(electron: Path, bindir: Path) -> None:
+            (electron / "resources/cli/ah").unlink()
+            shutil.copy2(bindir / "ah", electron / "resources/cli/ah")
+
+        dist = self.work / "dist-copied"
+        dist.mkdir()
+        variables = stage(self.work / "stage-dist", ah_script=version_ah("release"))
+        copy_back(Path(variables["ELECTRON_DIR"]), Path(variables["BINDIR"]))
+        for name in CONFIGS:
+            for packager in PACKAGERS:
+                package = build(config_text(name, variables), packager, self.work / "build" / "dist" / name / packager)
+                shutil.copy2(package, dist / package.name)
+        result = subprocess.run([sys.executable, "-I", str(SCRIPT), str(dist)], capture_output=True, text=True,
+                                cwd=ROOT)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr.count(f"{self.CLI}ah is a regular file"), 4, result.stderr)
+
+
+class StrippedAhCheckTest(unittest.TestCase):
+    """--stripped-ah: the packaged `ah` has no symbol table (BPP-M2p size follow-up).
+
+    v0.6.17's `ah` was 251 MB, 26 MB of it .symtab and .strtab, which nothing
+    reads at run time (Rust's release profile writes no DWARF, so the symbol
+    table is all a strip removes). nix/packages.nix strips the ah-portable
+    outputs, and the release refuses a package whose `ah` still has one.
+
+    Mock justification: `ah` is a real ELF program built by the dev shell's C
+    compiler (and a copy stripped by its `strip`), not the 225 MB Rust binary,
+    which needs the multi-hour Nix build; the check reads the section header
+    table, which every ELF linker writes the same way. It prints the release
+    channel line the real one does, so the --ah-channel check passes on it.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        require_tools("nfpm", "bsdtar", "dpkg-deb", "rpm", "rpm2cpio", "cc", "strip")
+        cls.work = Path(tempfile.mkdtemp(prefix="check-stripped-ah-"))
+        source = cls.work / "ah.c"
+        source.write_text('#include <stdio.h>\nint main(void) { puts("ah 0.6.17 (2026-11-20, channel release)");'
+                          " return 0; }\n")
+        cls.unstripped = cls.work / "ah-unstripped"
+        subprocess.run(["cc", "-O1", "-o", str(cls.unstripped), str(source)], check=True, capture_output=True)
+        cls.stripped = cls.work / "ah-stripped"
+        shutil.copy2(cls.unstripped, cls.stripped)
+        subprocess.run(["strip", "--strip-all", str(cls.stripped)], check=True, capture_output=True)
+        cls.dists = {label: cls.dist(label, binary) for label, binary in
+                     (("stripped", cls.stripped), ("unstripped", cls.unstripped))}
+
+    @classmethod
+    def dist(cls, label: str, ah: Path) -> Path:
+        variables = stage(cls.work / f"stage-{label}")
+        shutil.copy2(ah, Path(variables["BINDIR"]) / "ah")
+        dist = cls.work / f"dist-{label}"
+        dist.mkdir()
+        for name in CONFIGS:
+            for packager in PACKAGERS:
+                package = build(config_text(name, variables), packager, cls.work / "build" / label / name / packager)
+                shutil.copy2(package, dist / package.name)
+        return dist
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.work, ignore_errors=True)
+
+    def check(self, dist: Path, *options: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), *options, str(dist)], capture_output=True,
+                              text=True, cwd=ROOT)
+
+    def test_the_section_reader_sees_the_symbol_table(self) -> None:
+        # Vacuity guard: the compiler's output has a symbol table, the stripped copy none.
+        self.assertIn(".symtab", check_nfpm_packages.elf_section_names(self.unstripped.read_bytes()))
+        self.assertIn(".text", check_nfpm_packages.elf_section_names(self.stripped.read_bytes()))
+        self.assertNotIn(".symtab", check_nfpm_packages.elf_section_names(self.stripped.read_bytes()))
+        self.assertLess(self.stripped.stat().st_size, self.unstripped.stat().st_size)
+
+    def test_a_stripped_ah_passes(self) -> None:
+        result = self.check(self.dists["stripped"], "--stripped-ah", "--ah-channel", "release")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ah stripped", result.stdout)
+
+    def test_an_unstripped_ah_is_refused(self) -> None:
+        self.assertEqual(self.check(self.dists["unstripped"]).returncode, 0,
+                         "without --stripped-ah the symbol table is not checked")
+        result = self.check(self.dists["unstripped"], "--stripped-ah")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("usr/lib/agent-harbor/pkg/0.6.17/bin/ah is not stripped: it has .strtab, .symtab", result.stderr)
+
+    def test_a_stand_in_that_is_not_elf_is_refused_under_the_option(self) -> None:
+        dist = self.dist("script", self.work / "ah.c")
+        result = self.check(dist, "--stripped-ah")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("bin/ah: not an ELF file", result.stderr)
 
 
 class ElectronLibrariesCheckTest(unittest.TestCase):

@@ -1,0 +1,24 @@
+  ├──────────────────────────────────────────────────────────────────────────┤
+  │ What's new · /changelog for history                                      │
+  │ › Fixed Node.js warnings, such as the NODETLSREJECTUNAUTHORIZED notice,… │
+  │ › Fixed garbled Chinese and other non-ASCII output from native Windows … │
+  │ › When websearch or another MiniMax tool request fails, the agent is to… │
+  ╰──────────────────────────────────────────────────────────────────────────╯
+
+   › ask me a question
+
+
+
+  ╭─ Ask ─────────────────────────────────────────────────────────── 1 of 1 ─╮
+  │ Database                                                                 │
+  │ Which database should the service use?                                   │
+  │                                                                          │
+  │ › 1  PostgreSQL                                                          │
+  │   2  SQLite                                                              │
+  │   3  MongoDB                                                             │
+  │   4  Other…                                                              │
+  ├──────────────────────────────────────────────────────────────────────────┤
+  │ ↑↓ move · 1-4 select · Enter send · Esc cancel                           │
+  ╰──────────────────────────────────────────────────────────────────────────╯
+
+  work │ ◇ ask me a … │ Full access │ ✦ poc-model │ Context 100% left

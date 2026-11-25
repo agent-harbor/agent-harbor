@@ -1,0 +1,22 @@
+
+
+
+   pick a colour
+
+
+
+   Tool AskUserQuestion pending
+     questions: [1 items]
+
+
+
+ ┌─Question 1/1: Colour───────────────────────────────────────────────────────┐
+ │                                                                            │
+ │ Which colour should the invented widget be?                                │
+ │ > [x] Teal - An invented first option                                      │
+ │   [ ] Amber - An invented second option                                    │
+ │   [ ] Other - Type a custom answer                                         │
+ │ Space toggles, Enter reviews, s skips, o edits Other, Esc declines         │
+ │                                                                            │
+ │                                                                            │
+ └────────────────────────────────────────────────────────────────────────────┘

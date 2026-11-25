@@ -286,6 +286,18 @@ Precedence: for ordinary resolution the standard layer precedence applies (CLI/`
 
 **Subsystem Config Type**: `ExecutionProfileBody` (map entries of `[execution-profiles]`)
 
+### 4f. Intents (☐ not implemented yet; the plan's M9c)
+
+**Primary Crates**: `ah-config-types` and the intents resolver, read by `ah-url-handler`, `ah open` and the Electron app
+
+- `intents.from-links.session-popup` (string: `"open"` or `"ask"`, default `"open"`;
+  **security-critical**, `Ladder(["open", "ask"])`) - Whether a
+  `agent-harbor://session/<id>/popup/<popup>` link from the operating system's URL handler
+  or `ah open` asks before it opens the popup. Its layer is the user's own file; the system
+  and managed files may set or pin it; a lower-trust layer may only make it `"ask"`
+  - **CLI**: `ah config set intents.from-links.session-popup ask`
+  - **Sources**: Intents.md ("Open a session popup", INT-AREQ4)
+
 ### 5. Logging/Debug Configuration (ah-logging crate)
 
 **Primary Crate**: `ah-logging`

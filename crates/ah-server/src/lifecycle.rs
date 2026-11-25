@@ -130,6 +130,11 @@ impl Drop for SocketCleanup {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
+            // A daemon that execs in place hands its sockets to the next
+            // image: the path must stay (`crate::exec_handover`).
+            if crate::exec_handover::endpoints_retained() {
+                return;
+            }
             if self.still_owns_path() {
                 let _ = std::fs::remove_file(&self.path);
             }
@@ -260,6 +265,17 @@ impl PreBoundListeners {
 /// - pair each bound listener with its handler closure and call
 ///   [`run_bound_with_handlers`].
 pub fn bind_paths(paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
+    bind_paths_adopting(paths, |_| None)
+}
+
+/// [`bind_paths`], except that a path for which `adopt` returns a listener
+/// uses that listener (a socket passed across an in-place exec of the daemon,
+/// `crate::exec_handover`) instead of unlinking the path and binding afresh,
+/// so a client connecting meanwhile never finds the path missing.
+pub fn bind_paths_adopting(
+    paths: Vec<PathBuf>,
+    mut adopt: impl FnMut(&std::path::Path) -> Option<IpcListener>,
+) -> Result<PreBoundListeners> {
     if paths.is_empty() {
         anyhow::bail!("bind_paths requires at least one path");
     }
@@ -270,6 +286,18 @@ pub fn bind_paths(paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
     for path in paths {
         ensure_parent_dir(&path)
             .with_context(|| format!("creating parent directory for {}", path.display()))?;
+        if let Some(adopted) = adopt(&path) {
+            cleanups.push(
+                SocketCleanup::for_bound_path(path.clone()).with_context(|| {
+                    format!("recording cleanup metadata for {}", path.display())
+                })?,
+            );
+            listeners.push(PreBoundListener {
+                socket_path: path,
+                listener: adopted,
+            });
+            continue;
+        }
         #[cfg(unix)]
         if path.exists() {
             let _ = std::fs::remove_file(&path);

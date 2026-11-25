@@ -833,7 +833,7 @@ the daemon, not the CLI, performs desktop input and capture, and the user grants
 
 - **The grant state is the daemon's.** The `desktop` check sends
   `DesktopGrants` to the daemon and reports the daemon's snapshot
-  (`accessibility`, `screen-recording`, `holder`, `eligible`). The CLI process
+  (`accessibility`, `screen-recording`, `holder`). The CLI process
   never calls `AXIsProcessTrustedWithOptions` or `CGPreflightScreenCaptureAccess`
   for this purpose, so the answer is the same from any terminal, from tmux and
   from a script.

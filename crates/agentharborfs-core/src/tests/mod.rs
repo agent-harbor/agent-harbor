@@ -2759,8 +2759,10 @@ fn test_u10_overlay_pass_through_read() {
     // Verify no upper entry was created after getattr
     assert!(!core.has_upper_entry(&pid, Path::new("/file.txt")).unwrap());
 
-    // Verify no files were created in backstore
-    let backstore_entries = std::fs::read_dir(&backstore_dir).unwrap().count();
+    // Verify no files were created in the backstore's upper
+    let backstore_entries = std::fs::read_dir(crate::storage::path_mirrored_upper(&backstore_dir))
+        .unwrap()
+        .count();
     assert_eq!(backstore_entries, 0);
 }
 
@@ -3936,7 +3938,8 @@ fn test_interpose_fd_open_materializes_mkdir_directory() {
     let core = windows_interpose_test_core(&workspace_dir, &backstore_dir);
     let pid = core.register_process(1234, 0, 0, 0);
     let clone_dir = workspace_dir.path().join("clone_dst");
-    let upper_clone_dir = backstore_dir.path().join("clone_dst");
+    let upper_clone_dir =
+        crate::storage::path_mirrored_upper(backstore_dir.path()).join("clone_dst");
 
     core.mkdir(&pid, &clone_dir, 0o755).expect("mkdir through interpose metadata");
     assert!(
@@ -4067,7 +4070,7 @@ fn backstore_only_entry_is_resolvable_not_just_enumerable() {
     // VFS node behind them.
     let git_dir = workspace_dir.path().join("repo/.git");
     let fetch_head = git_dir.join("FETCH_HEAD");
-    let upper_git_dir = backstore_dir.path().join("repo/.git");
+    let upper_git_dir = crate::storage::path_mirrored_upper(backstore_dir.path()).join("repo/.git");
     std::fs::create_dir_all(&upper_git_dir).unwrap();
     std::fs::write(
         upper_git_dir.join("FETCH_HEAD"),

@@ -2059,6 +2059,8 @@ with bundled libs) or musl static binaries. These declare system dependencies li
 - Con: portable variants require glibc 2.39+ (Ubuntu 24.04+); musl static works everywhere
 - Size (v0.6.17, `.deb`): `agent-harbor` 359 MB, 1.14 GB installed;
   `agent-harbor-ai-tools` 221 MB, 0.81 GB installed; `agent-harbor-fs` 4.9 MB, 16 MB
+  installed. With the BPP-M2p size follow-ups below (one copy of the CLI, a stripped `ah`,
+  locales pruned to en-US), `agent-harbor` built from v0.6.17's payloads is 243 MB, 0.75 GB
   installed.
 - Config files: `packaging/nfpm/agent-harbor.yaml`, `agent-harbor-fs.yaml`, `agent-harbor-ai-tools.yaml`
 - Release check: before anything uploads them, the Linux packages job runs
@@ -2070,12 +2072,37 @@ with bundled libs) or musl static binaries. These declare system dependencies li
   - `agent-harbor` lacks `/usr/bin/ah`, `/usr/bin/oq` or the Electron app
     (`opt/agent-harbor/electron/agent-harbor-gui` under `/usr/lib/agent-harbor/pkg/<version>/`),
     or any `/usr/bin` entry lacks its payload under `/usr/lib/agent-harbor/pkg/<version>/bin/`;
+  - the Electron app in `agent-harbor` has no `resources/cli/ah`, or carries one of the
+    package's own `bin/` payloads in `resources/cli/` as anything but a relative link that
+    resolves to that payload (see "One copy of the CLI" below);
   - two packages install the same path, or a package other than `agent-harbor`,
     `agent-harbor-fs` and `agent-harbor-ai-tools` is present;
   - an Arch package or `.apk` has an install hook but no identical upgrade hook. pacman runs only
     `post_upgrade()` on an upgrade and apk only `.post-upgrade`, so the new version would never be
     activated ([Package Script Rules](#package-script-rules));
-  - the packaged `ah --version` does not report `channel release`.
+  - the packaged `ah --version` does not report `channel release`;
+  - the packaged `ah` still has a symbol table (`.symtab` and its string table) or debug sections
+    (`--stripped-ah`).
+- One copy of the CLI (BPP-M2p size follow-up, approved with the milestone): the Electron app
+  that electron-builder builds carries the CLI in `resources/cli/` (`ah`,
+  `ah-fs-snapshots-daemon`, `llm-api-proxy`, `oq`, `ah-mcp-connector`), and `agent-harbor`
+  carries the same binaries, from the same Nix derivations, in its payload's `bin/`. In
+  `agent-harbor` each of the app's copies of a `bin/` payload is a relative link to
+  `../../../../../bin/<name>` (`scripts/stage-nfpm-electron-tree.sh`, run by
+  `scripts/build-lightweight-packages.sh` on a copy of the tree). The link holds in the
+  package-source directory and in every activated copy, which activation makes with `cp -a`.
+  The AppImage, DMG and MSI keep their own copy: they have no payload `bin/` beside the app. The
+  release's check that the packages carry the Electron x64 app it built
+  (`scripts/electron-linux-app-artifact.py verify-unified`) reads a link that leaves the app as
+  the package file it resolves to, so it passes only when the payload's binaries have the bytes
+  the app was built with. `ah` started by the app runs as `<payload>/bin/ah`, the same file as
+  the `ah` on `PATH`.
+- Stripped `ah` (BPP-M2p size follow-up): the `ah-portable` and `ah-portable-release` outputs
+  strip the symbol table (`strip --strip-all`), so every package that ships them (the nFPM
+  packages, the Electron app's `resources/cli/`, the portable tarball) carries the stripped
+  binary. The release profile writes no DWARF, so the symbol table is all a strip removes;
+  panic backtraces show addresses only. No separate debug-symbol artifact is published: the
+  unstripped binary of a release is rebuilt from its commit as `ah-musl-release`.
 
 #### 3. Portable Tarballs
 

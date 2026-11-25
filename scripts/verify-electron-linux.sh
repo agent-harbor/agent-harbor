@@ -279,15 +279,19 @@ stage_nfpm_packages() {
   local format="$1" source="$2" dir name match
   local -a found
   [[ -f "$source" ]] && source="$(dirname "$source")"
-  dir="$(mktemp -d)"
-  # The packages are public build outputs, and the container that mounts this
-  # directory is not always the runner's own user: with a user-namespaced or
-  # rootless Docker its root maps to another uid. mktemp creates the directory
-  # 0700 and cp creates each copy with the source mode masked by the umask
-  # (0600 under a runner's umask 077), so that container sees nothing
-  # (release dry runs 45320467851 and 45414257822: apt answered "Unsupported
-  # file /pkg/*.deb given on commandline"). Make the directory and files
-  # readable; the guest also refuses a package it cannot read.
+  # Stage under the working directory, not in /tmp. The other container
+  # verifies (verify-deb-install.sh) bind-mount files from the checkout and pass
+  # on the same hosts; this one mounted a `mktemp -d` directory from /tmp and the
+  # container saw an empty /pkg, so the `/pkg/*.deb` glob stayed literal and apt
+  # answered "Unsupported file /pkg/*.deb given on commandline" (release dry runs
+  # 45320467851 and 45475743097, both on gpu-server-001-agent-harbor-001, where
+  # the directory was already world-readable in the second). The checkout is the
+  # one path every runner and its Docker daemon are known to share.
+  dir="$(mktemp -d "${PWD}/nfpm-verify-stage.XXXXXX")"
+  # The packages are public build outputs, and a container whose root maps to
+  # another uid (user-namespaced or rootless Docker) must still read them:
+  # mktemp creates the directory 0700 and cp keeps a 0600 source mode (a runner
+  # with umask 077 produces those).
   chmod 755 "$dir"
   for name in agent-harbor agent-harbor-fs agent-harbor-ai-tools; do
     found=()

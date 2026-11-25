@@ -1689,7 +1689,7 @@ pub async fn poke_daemon_reconcile(spawn: DaemonSpawn) -> Result<Option<String>>
             // ask for reads the shared login store.
             let opts = crate::rest_cli::observer_local_daemon_ensure_options()
                 .context("resolve the local daemon's control socket")?;
-            ah_server::client::ensure_daemon_running(opts)
+            crate::daemon::launchd_start::ensure_daemon_running(opts)
                 .await
                 .context("reach the per-user daemon's control socket")?
         }
