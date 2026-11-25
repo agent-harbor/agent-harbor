@@ -2,6 +2,7 @@
 
 * Document
   :PROPERTIES:
+  :manager: @nsp-mgr
   :last_updated: 2026-11-25
   :current_milestone: AWP1 (planned)
   :executive_summary: Agent Harbor launches VM-backed sessions on AWS with no human login and a bounded, layered guarantee that nothing it creates keeps costing money. The account setup is a documented contract (=specs/Cloud-VM-AWS-Account-Contract.md=), flexible for other teams; Agent Harbor ships a reference Terraform module and a doctor that checks an account; Metacraft Labs applies the module to a dedicated =agent-harbor-dev= account through its own infra workflows. NSP11's real AWS run becomes the proof run of this campaign.
