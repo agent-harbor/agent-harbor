@@ -5,20 +5,18 @@
 # Valid, timestamped Authenticode signature, or the release job fails
 # (specs/Packaging.md, Windows Packaging, Code Signing; IS-M11). Checks the
 # top-level installers in a directory (electron-builder's "Agent Harbor
-# <ver>.msi", "Agent Harbor <ver> arm64.msi" and "Agent Harbor Setup <ver>.exe")
-# and writes signed=true to $GITHUB_OUTPUT when all pass.
+# <ver>.msi" and "Agent Harbor <ver> arm64.msi"; the MSI is the only Windows
+# installer) and writes signed=true to $GITHUB_OUTPUT when all pass.
 #
 # With -Contents it also checks what the installers install: it expands each
 # one into a temporary directory and requires every PE file there (the app,
-# its DLLs, resources\cli\ah.exe, ah-background.exe, the uninstaller, ...) to
+# its DLLs, resources\cli\ah.exe, ah-background.exe, ...) to
 # be Valid and timestamped too. A signature added to a binary after the
 # installer was packed never reaches a user, so the outer signature alone
 # proves nothing about them (decision MSI4 (a), Zahary Karadjov, 2026-11-25;
 # issues/2026-11-25-the-windows-release-signs-its-installers-after-electron-builder-packs-them-so-every-binary-inside-is-unsigned.org).
-#   - an MSI is expanded with an administrative install (msiexec /a), which
-#     writes its files without registering a product;
-#   - an NSIS installer is installed silently into the temporary directory
-#     (/S /D=<dir>), checked, and uninstalled silently.
+# Each MSI is expanded with an administrative install (msiexec /a), which
+# writes its files without registering a product.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-windows-installer-signatures.ps1 -Directory dist [-Contents]
 #
@@ -59,7 +57,7 @@ function Get-AhSignatureProblem {
 function Test-AhInstallerSignatures {
     param([string] $Directory)
     $installers = @(Get-AhInstallers -Directory $Directory)
-    if ($installers.Count -eq 0) { return @("no installer (Agent Harbor *.msi or *.exe) in $Directory") }
+    if ($installers.Count -eq 0) { return @("no installer (Agent Harbor *.msi) in $Directory") }
     $problems = @()
     foreach ($f in $installers) {
         $sig = Get-AhInstallerSignature -Path $f.FullName
@@ -72,7 +70,7 @@ function Test-AhInstallerSignatures {
 
 function Get-AhInstallers {
     param([string] $Directory)
-    Get-ChildItem -LiteralPath $Directory -File | Where-Object { $_.Name -match '^Agent Harbor .*\.(msi|exe)$' }
+    Get-ChildItem -LiteralPath $Directory -File | Where-Object { $_.Name -match '^Agent Harbor .*\.msi$' }
 }
 
 # True when the file is a PE image (an .exe, .dll, .node, .sys, ... whatever
@@ -147,19 +145,7 @@ function Test-AhInstallerContents {
             $root = if ($app) { $app.DirectoryName } else { $dest }
             return @(Test-AhTreeSignatures -Root $root -Require $script:AhRequiredInstalledFiles | ForEach-Object { "$($Installer.Name): $_" })
         }
-        # NSIS: electron-builder's silent install takes /S and /D=<dir>, /D last
-        # and unquoted.
-        $code = Invoke-AhProcess -FilePath $Installer.FullName -ArgumentList @('/S', "/D=$dest")
-        if ($code -ne 0) { return @("$($Installer.Name): silent install exited $code") }
-        try {
-            return @(Test-AhTreeSignatures -Root $dest -Require $script:AhRequiredInstalledFiles | ForEach-Object { "$($Installer.Name): $_" })
-        } finally {
-            $uninstaller = Get-ChildItem -LiteralPath $dest -File -Filter 'Uninstall*.exe' | Select-Object -First 1
-            if ($uninstaller) {
-                $u = Invoke-AhProcess -FilePath $uninstaller.FullName -ArgumentList @('/S')
-                if ($u -ne 0) { Write-Warning "$($Installer.Name): silent uninstall exited $u" }
-            }
-        }
+        return @("$($Installer.Name): not an MSI; only MSI installers are built (MSI1 (b))")
     } finally {
         Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue
     }

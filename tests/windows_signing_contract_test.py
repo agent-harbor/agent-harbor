@@ -12,7 +12,7 @@ installer that was never published
 (issues/2026-11-25-the-windows-release-signs-its-installers-after-electron-builder-packs-them-so-every-binary-inside-is-unsigned.org).
 Decision MSI4 (a) of bpp-msi-only-question.md (Zahary Karadjov, 2026-11-25)
 moves signing inside electron-builder, for whichever Windows formats are
-built (today NSIS and MSI; the format choice MSI1 is still open), and adds a
+built (the MSI only, since MSI1 (b)), and adds a
 check that the update metadata covers the signed bytes
 (specs/Packaging.md § "Code Signing").
 

@@ -4,8 +4,8 @@
 // electron-app/build-resources/customSign.cjs, the Windows signing hook that
 // electron-builder calls for every file it signs (win.signtoolOptions.sign in
 // electron-builder.yml): the app executable, every .exe/.dll/.node it copies
-// into the package, elevate.exe, the NSIS uninstaller, and the NSIS and MSI
-// installers themselves, each before it is packed or hashed. Decision MSI4 (a)
+// into the package, and then the MSI installer, each before it is packed or
+// hashed. Decision MSI4 (a)
 // of bpp-msi-only-question.md (Zahary Karadjov, 2026-11-25);
 // specs/Packaging.md § "Code Signing".
 //

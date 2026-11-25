@@ -488,7 +488,7 @@ xcrun stapler validate /Volumes/AgentHarbor/AgentHarbor.app
 ## Overview
 
 Windows uses **Microsoft Authenticode** to sign executables (.exe), DLLs,
-and installers (.msi, NSIS .exe). Unsigned installers trigger **Windows
+and installers (.msi). Unsigned installers trigger **Windows
 SmartScreen** warnings that most users will not bypass.
 
 We use **Azure Artifact Signing** (formerly Azure Trusted Signing) —
@@ -652,8 +652,7 @@ update metadata electron-builder hashed (specs/Packaging.md § "Code Signing").
    `AH_WINDOWS_SIGNING_REQUIRED` set from the gate. `electron-builder.yml`
    wires `build-resources/customSign.cjs` as `win.signtoolOptions.sign`, so
    electron-builder calls it for every `.exe`, `.dll` and `.node` it copies
-   into the package, the app executable, `elevate.exe`, the uninstaller and
-   the installers, each before it is packed or hashed. The hook runs
+   into the package, the app executable and the MSI, each before it is packed or hashed. The hook runs
    `scripts/sign-windows-local.sh --sign-file <file>`, which signs with
    `signtool.exe` and the Azure dlib.
 3. "Check the update metadata covers the installers' bytes"

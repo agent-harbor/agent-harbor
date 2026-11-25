@@ -13,10 +13,9 @@
 # packed: electron-builder.yml wires build-resources/customSign.cjs as
 # win.signtoolOptions.sign, and the hook calls this script with
 # `--sign-file <path>` for each file electron-builder signs (every .exe, .dll
-# and .node in the package, the uninstaller, then the NSIS installer and the
-# MSI). Nothing signs after the build: a signature added then would reach no
-# installed binary and would leave latest.yml and the .blockmap hashing
-# unsigned bytes (specs/Packaging.md § "Code Signing"; decision MSI4 (a),
+# and .node in the package, then the MSI). Nothing signs after the build: a
+# signature added then would reach no installed binary and would leave any
+# update metadata hashing unsigned bytes (specs/Packaging.md § "Code Signing"; decision MSI4 (a),
 # Zahary Karadjov, 2026-11-25).
 #
 # Two signing modes, chosen from the environment:
@@ -36,8 +35,8 @@
 #   --sign-file F   Sign the one file F and exit (what customSign.cjs runs)
 #   --skip-build    Skip building: only verify the existing artifacts in
 #                   electron-app/release (they were signed when built)
-#   --nsis-only     Build only the NSIS installer (not MSI)
-#   --msi-only      Build only the MSI installer (not NSIS)
+#   --msi-only      Build the MSI (the default: the MSI is the only Windows
+#                   installer; kept so existing invocations keep working)
 #   --help          Show this help message
 #
 # Prerequisites:
@@ -80,8 +79,7 @@ electron-app/build-resources/customSign.cjs, which runs this script with
 Options:
   --sign-file F   Sign the one file F and exit (what customSign.cjs runs)
   --skip-build    Skip building: only verify the existing artifacts
-  --nsis-only     Build only the NSIS installer
-  --msi-only      Build only the MSI installer
+  --msi-only      Build the MSI (the default; the only Windows installer)
   --help          Show this help message
 
 Signing modes (determined by environment variables):
@@ -89,7 +87,7 @@ Signing modes (determined by environment variables):
   Production:   AZURE_CODE_SIGNING_ENDPOINT + Azure credentials
 
 Examples:
-  # Full pipeline (NSIS + MSI), local signing
+  # Full pipeline (the MSI), local signing
   ./scripts/sign-windows-local.sh
 
   # Verify the artifacts of an earlier build
@@ -107,7 +105,7 @@ EOF
 
 SKIP_BUILD=false
 SIGN_FILE=""
-BUILD_TARGET="all" # default: both NSIS + MSI
+BUILD_TARGET="all" # default: the recipe's targets, the MSI
 
 # Auto-detect host architecture as default
 ARCH="x64"
@@ -136,10 +134,6 @@ while [[ $# -gt 0 ]]; do
     ;;
   --x64)
     ARCH="x64"
-    shift
-    ;;
-  --nsis-only)
-    BUILD_TARGET="nsis"
     shift
     ;;
   --msi-only)
@@ -268,13 +262,6 @@ step_build() {
 
   cd "$PROJECT_ROOT"
   case "$BUILD_TARGET" in
-  nsis)
-    if [[ "$ARCH" == "arm64" ]]; then
-      just build-electron-windows-nsis-arm64
-    else
-      just build-electron-windows-nsis
-    fi
-    ;;
   msi)
     if [[ "$ARCH" == "arm64" ]]; then
       just build-electron-windows-msi-arm64

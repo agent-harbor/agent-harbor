@@ -1,0 +1,77 @@
+#+TITLE: winget is not a distribution channel for the Windows MSI (a possible channel, deferred)
+
+* Issue
+  :PROPERTIES:
+  :status: open (deferred by the operator: UPD5 (a), Zahary Karadjov, 2026-11-25; no owner, no milestone)
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor origin/agents 75afe21d86c (specs and release workflow); winget-pkgs searched by the updater design on 2026-11-25
+  :area: Windows distribution: [[file:../specs/Packaging.md][Packaging.md]] § "Public Release Channels" and § "Windows Packaging"; =.github/workflows/release.yml=
+  :related: [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][BPP]] BPP-M2u (the Windows updater); [[file:../milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org][IS-M8]] Q5 and P1 (winget removed from the docs because no package exists)
+  :END:
+
+  This is a record of a possible distribution channel, not a defect. The
+  operator decided on 2026-11-25 that winget is not in scope now and asked
+  that it be recorded here, so the evaluation is not lost (voice-mgr,
+  =bpp-windows-updater-question.md= § 1, UPD5).
+
+* Observed
+
+  - Agent Harbor publishes no winget manifest. winget-pkgs
+    (<https://github.com/microsoft/winget-pkgs>) has no Agent Harbor
+    package, and IS-M8 P1 (approved 2026-11-21) removed winget from the
+    docs site's install routes for that reason
+    ([[file:../specs/Docs-Site-PRD.md][Docs-Site-PRD.md]] § 2.2).
+  - The Windows MSIs are published only on channel 3
+    (=downloads.agent-harbor.com/windows/v<ver>/=), with
+    =windows/latest/SHA256SUMS= as the moving pointer that the install
+    script and the Windows updater read.
+
+* Expected
+
+  Not specified. Proposed, for a later decision: winget as an additional
+  *distribution* channel, not as the app's updater.
+  - A winget-pkgs manifest (=InstallerType: msi=, =InstallerUrl= at the
+    versioned channel-3 URL, =InstallerSha256= from =windows/v<ver>/SHA256SUMS=,
+    =Scope= user and machine) submitted by the release job for each release,
+    through one reviewed pull request to winget-pkgs per version.
+  - What it would and would not change, from the updater design's
+    evaluation:
+    - =winget upgrade= runs =msiexec= silently or with progress, so Windows
+      Installer's Restart Manager would close running applications. The
+      MSI's own guard (=MSIRESTARTMANAGERCONTROL=Disable= and
+      =AhRefuseWhileRunning=, Packaging.md § "Windows Updates") is what makes
+      a winget install or upgrade refuse, killing nothing, while Agent Harbor
+      runs; nothing in winget would add to it.
+    - winget checks only the manifest's SHA-256 (and
+      =--ignore-security-hash= exists), so the Authenticode check the install
+      script and the updater make is not repeated by winget itself; Windows
+      Installer still verifies the package signature it shows in UAC.
+    - A private source instead of winget-pkgs needs a REST server
+      (=Microsoft.Rest=) or a signed pre-indexed =source.msix=, and adding a
+      source needs administrator rights
+      (<https://learn.microsoft.com/en-us/windows/package-manager/winget/source>).
+  - Prerequisite: a signed release on channel 3 (no signing certificate
+    exists yet, Packaging.md § "Code Signing").
+
+* Evidence
+
+  - =git grep -n -i winget -- specs/Packaging.md .github/= on origin/agents
+    75afe21d86c: no match.
+  - The evaluation sources: <https://learn.microsoft.com/en-us/windows/package-manager/winget/upgrade>
+    (=--silent=, =--ignore-security-hash=);
+    <https://learn.microsoft.com/en-us/windows/win32/msi/using-windows-installer-with-restart-manager>
+    ("Silent UI level installations always shut down applications and
+    services").
+
+* Suggested direction
+
+  When Windows distribution is next planned, decide between (a) a
+  winget-pkgs submission step in =release.yml= after the channel-3 upload,
+  with its own probe row, and (b) leaving winget to the community. (a) costs
+  one external review per release and a manifest generator; (b) risks a
+  community manifest that points at the wrong file or scope.
+
+* Related
+
+  - [[file:../specs/Packaging.md][Packaging.md]] § "Windows Updates" (the package guard that covers a winget route).
+  - [[file:2026-11-25-the-per-user-daemon-has-no-atomic-stop-if-idle-so-a-session-started-between-the-check-and-the-stop-is-cut-off.org][the per-user daemon has no atomic stop-if-idle]] (filed with it, from the same decision set).

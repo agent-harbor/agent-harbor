@@ -58,7 +58,7 @@ fn verify_packaging_spec_describes_installed_version_activation() {
         "Portable tarball",
         "macOS DMG/cask",
         "Homebrew formula",
-        "Windows NSIS/MSI",
+        "Windows MSI",
     ];
     for channel in expected_channels {
         assert!(
@@ -134,7 +134,7 @@ fn verify_packaging_spec_describes_installed_version_activation() {
     );
     assert_row_mentions(
         &canonical_by_channel,
-        "Windows NSIS/MSI",
+        "Windows MSI",
         &[
             "%ProgramData%\\\\Agent Harbor\\\\versions\\\\<version>\\\\",
             "%LOCALAPPDATA%\\\\Agent Harbor\\\\versions\\\\<version>\\\\",
@@ -518,7 +518,7 @@ fn verify_current_state_gap_matrix_is_complete() {
         MatrixRequirement {
             area: "Windows Electron installers",
             current_terms: &[
-                "NSIS/MSI",
+                "The MSI",
                 "WinFsp",
                 "ProgramData/LocalAppData activation hook",
             ],
@@ -671,12 +671,6 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             ],
         },
         ReleaseGateRequirement {
-            family: "Windows NSIS",
-            milestone: "M5",
-            test_name: "vm_windows_nsis_upgrade_preserves_live_sessions",
-            description_terms: &["NSIS", "Windows VM", "locked DLLs survive"],
-        },
-        ReleaseGateRequirement {
             family: "Windows MSI",
             milestone: "M5",
             test_name: "vm_windows_msi_upgrade_preserves_live_sessions",
@@ -691,7 +685,7 @@ fn verify_every_planned_package_family_has_vm_or_container_release_gate() {
             milestone: "M6",
             test_name: "container_vm_package_upgrade_matrix_uses_real_package_managers",
             description_terms: &[
-                "dpkg/rpm/apk/pacman/Homebrew/NSIS/MSI/Nix",
+                "dpkg/rpm/apk/pacman/Homebrew/MSI/Nix",
                 "local-only simulators",
             ],
         },
@@ -3664,7 +3658,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             forced_terms: &["Stop Homebrew services", "`brew cleanup`"],
         },
         CleanupRequirement {
-            channel: "Windows NSIS/MSI",
+            channel: "Windows MSI",
             normal_terms: &[
                 "`%ProgramData%\\Agent Harbor\\versions\\<version>\\`",
                 "`%LOCALAPPDATA%\\Agent Harbor\\versions\\<version>\\`",
@@ -3719,7 +3713,6 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
             "Linux portable tarball (`linux-portable-tarball` /",
             "Homebrew",
             "macOS app bundle, DMG, or cask",
-            "Windows NSIS",
             "Windows MSI",
             "container, VM, or disposable",
             "`coverage.rollback`",
@@ -3815,7 +3808,7 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
         "portable tarball",
         "macOS DMG/cask",
         "Homebrew formula",
-        "Windows NSIS/MSI",
+        "Windows MSI",
         "Docker image",
         "M7 remains planned",
         "`just test-rust-package ah-cli --test milestone_lint_installed_version_activation_docs`",
@@ -3903,7 +3896,6 @@ fn verify_m7_operator_docs_and_cleanup_policy_locked_by_status_lint() {
         "Linux portable tarball",
         "Homebrew",
         "macOS app bundle/DMG or cask",
-        "Windows NSIS",
         "Windows MSI",
         "Docker rolling-replacement",
         "missing",
@@ -4199,7 +4191,7 @@ fn verify_user_install_upgrade_docs_describe_installed_version_model() {
         "Installing and Upgrading guide remaining package families",
         &guide,
         &[
-            "Homebrew, macOS app or cask installs, and Windows NSIS/MSI installs",
+            "Homebrew, macOS app or cask installs, and Windows MSI installs",
             "side-by-side/stable launcher behavior",
             "Package-family release evidence is required before claiming production smooth upgrade",
         ],

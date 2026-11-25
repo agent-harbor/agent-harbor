@@ -246,7 +246,7 @@ and a guest-side driver:
    - A NixOS VM or Incus system container for `nixos-rebuild switch` behavior.
    - A macOS VM or dedicated disposable macOS host for Homebrew, cask, app
      bundle, LaunchAgent, and LaunchDaemon behavior.
-   - A Windows VM for NSIS/MSI, Restart Manager, named pipes, and locked
+   - A Windows VM for the MSI, Restart Manager, named pipes, and locked
      EXE/DLL behavior.
 3. Install version N through the real package manager or installer.
 4. Start the real daemon, multiple real `ah agent record` sessions, and a
@@ -387,7 +387,7 @@ The platform package tests prove the component stance from `Packaging.md`:
   may remove unless that keg is explicitly pinned.
 - macOS app/cask: app bundle replacement does not remove active CLI or
   privileged helper payloads.
-- Windows NSIS/MSI: installer source under `resources` activates into
+- Windows MSI: installer source under `resources` activates into
   `%ProgramData%` or `%LOCALAPPDATA%`; locked EXE/DLL/model files are not
   overwritten; WinFsp detection remains enforced.
 
@@ -421,13 +421,14 @@ package execution model above.
   runtime path; they must point at a stable launcher/current pointer or document
   the remaining gap.
 - `e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets` stages
-  Windows NSIS/MSI package-source resources containing `cli/ah.exe`,
+  Windows MSI package-source resources containing `cli/ah.exe`,
   `ah_sandbox_interpose_shim.dll`, `agentharborfs-winfsp-host.exe`, Whisper, and
   Piper assets, then activates N and N+1 into the ProgramData-style store. It
   records live references for a locked CLI, mapped DLL, WinFsp host, Whisper
   model, and Piper model under N, activates N+1, and proves neither installer
   source replacement nor cleanup mutates the locked N payload. The static half
-  asserts the NSIS and MSI WinFsp prerequisite checks remain wired in.
+  asserts the MSI WinFsp prerequisite check remains wired in (the MSI is the
+  only Windows installer since 2026-11-25).
 - `e2e_electron_payload_contract_covers_cli_ahlib_voice_and_helpers` parses the
   actual `electron-app/electron-builder.yml` platform blocks and requires the
   activation-source resources needed by daemon and runner payloads:

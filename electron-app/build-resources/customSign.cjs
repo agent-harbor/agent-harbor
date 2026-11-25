@@ -8,11 +8,9 @@
 //   - every .exe, .dll and .node it copies into the package (extraResources
 //     are signed as they are copied; win.signExts adds .dll and .node);
 //   - the app executable, after its resources are edited;
-//   - elevate.exe and the NSIS uninstaller;
-//   - the NSIS installer, before electron-builder writes latest.yml and the
-//     .blockmap from it, and the MSI.
-// So the installers carry signed binaries and the update metadata hashes the
-// signed installer (specs/Packaging.md § "Code Signing"; decision MSI4 (a) of
+//   - the MSI, which is the only Windows installer (MSI1 (b)).
+// So the MSI carries signed binaries, and update metadata computed from it
+// hashes the signed installer (specs/Packaging.md § "Code Signing"; decision MSI4 (a) of
 // bpp-msi-only-question.md, Zahary Karadjov, 2026-11-25).
 //
 // The hook only decides; `scripts/sign-windows-local.sh --sign-file <path>`

@@ -15,6 +15,7 @@ checked only when present:
   that SHA-256;
 
 and the two update files electron-builder writes beside an NSIS installer
+(no longer built since MSI1 (b), but recognised should a target write them)
 while it builds, both from the installer's bytes at that moment:
 
 - ``latest.yml`` (electron-updater's metadata): ``files[].sha512`` (base64 of

@@ -6,18 +6,20 @@
 //! These tests lock in the contract between the Windows packaging spec
 //! and the actual installer payload. Models on the Linux
 //! `scripts/verify-portable-*.sh` family but adapted for the
-//! electron-builder `win-unpacked` payload and the .nsh installer config.
+//! electron-builder `win-unpacked` payload and the MSI installer config.
 //!
 //! Verification scope:
 //!
 //! 1. **electron-builder.yml** declares every binary the spec requires
 //!    in its Windows `extraResources` section.
 //!
-//! 2. **installer.nsh** (NSIS) and **msiWinFsp.cjs** (MSI) both reference
-//!    WinFsp (sandbox/AgentHarborFS hard dependency per
+//! 2. **msiWinFsp.cjs**, the MSI's project hook, references WinFsp
+//!    (sandbox/AgentHarborFS hard dependency per
 //!    specs/Sandboxing/Local-Sandboxing-on-Windows.md §3
-//!    "Windows prerequisites"). Both installer formats must detect WinFsp
-//!    and warn the user without hard-blocking the install.
+//!    "Windows prerequisites"): the installer must detect WinFsp and warn
+//!    the user without hard-blocking the install. The MSI is the only
+//!    Windows installer (MSI1 (b), Zahary Karadjov, 2026-11-25): no NSIS
+//!    target, include script or recipe exists.
 //!
 //! 3. **customSign.cjs** is wired into electron-builder.yml as
 //!    `win.signtoolOptions.sign`, so every binary is signed inside the build,
@@ -105,7 +107,7 @@ fn electron_builder_yml_declares_all_required_windows_binaries() {
     // Find end of win section: the next top-level key (matches "\n<word>:\n" at column 0)
     let after = &content[win_section_start + 1..];
     let win_end = after
-        .find("\nnsis:\n")
+        .find("\nmsi:\n")
         .or_else(|| after.find("\nlinux:\n"))
         .unwrap_or(after.len());
     let win_block = &after[..win_end];
@@ -130,7 +132,7 @@ fn win_block(content: &str) -> &str {
         .expect("electron-builder.yml is missing a top-level `win:` section");
     let after = &content[win_section_start + 1..];
     let win_end = after
-        .find("\nnsis:\n")
+        .find("\nmsi:\n")
         .or_else(|| after.find("\nlinux:\n"))
         .unwrap_or(after.len());
     &after[..win_end]
@@ -195,7 +197,7 @@ fn justfile_provisions_voice_models_for_windows_electron_build() {
     let after = &content[start..];
     let end = after
         .find("\n# ")
-        .or_else(|| after.find("\nbuild-electron-windows-nsis"))
+        .or_else(|| after.find("\nbuild-electron-windows-msi"))
         .unwrap_or(after.len());
     let recipe = &after[..end];
 
@@ -354,40 +356,11 @@ fn custom_sign_hook_exists_and_delegates_to_the_signer() {
 }
 
 #[test]
-fn installer_nsh_checks_for_winfsp() {
-    let p = workspace_root()
-        .join("electron-app")
-        .join("build-resources")
-        .join("installer.nsh");
-    let content = read(&p);
-
-    // Per specs/Sandboxing/Local-Sandboxing-on-Windows.md §3,
-    // WinFsp is a hard prerequisite — the installer must detect it.
-    assert!(
-        content.contains("WinFsp"),
-        "installer.nsh does not reference WinFsp anywhere — the WinFsp \
-         dependency check required by the Windows sandbox prerequisites \
-         is missing"
-    );
-    assert!(
-        content.contains("SOFTWARE\\WinFsp"),
-        "installer.nsh does not read the SOFTWARE\\WinFsp registry key \
-         that WinFsp installers create"
-    );
-    assert!(
-        content.contains("https://winfsp.dev"),
-        "installer.nsh does not surface the official WinFsp download URL \
-         (https://winfsp.dev) to users"
-    );
-}
-
-#[test]
 fn msi_winfsp_hook_checks_for_winfsp() {
-    // Parity with `installer_nsh_checks_for_winfsp`: the MSI installer is the
-    // MDM/Intune deployment format (specs/Packaging.md §Distribution
-    // Formats). An admin pushing the MSI onto a machine without WinFsp must
-    // get the same warning the NSIS installer shows — otherwise AgentHarborFS
-    // mounts silently fail. electron-builder's `msi` target compiles a fixed
+    // The MSI is the only Windows installer, the one users, the install
+    // script and MDM/Intune deployments run (specs/Packaging.md
+    // §Distribution Formats). A user installing it on a machine without
+    // WinFsp must be warned — otherwise AgentHarborFS mounts silently fail. electron-builder's `msi` target compiles a fixed
     // WiX template with no hook for a custom .wxs, so the WinFsp check is
     // spliced into the generated project.wxs by the `msiProjectCreated` hook
     // build-resources/msiWinFsp.cjs.
@@ -411,7 +384,7 @@ fn msi_winfsp_hook_checks_for_winfsp() {
          is missing from the MSI installer"
     );
     // The detection must read the same registry key WinFsp installers create
-    // (HKLM\SOFTWARE\WinFsp\InstallDir) — mirroring installer.nsh. The hook
+    // (HKLM\SOFTWARE\WinFsp\InstallDir), in both registry views. The hook
     // string embeds the key with an escaped backslash (`SOFTWARE\\WinFsp`).
     assert!(
         content.contains("SOFTWARE\\\\WinFsp"),
@@ -430,24 +403,28 @@ fn msi_winfsp_hook_checks_for_winfsp() {
         "msiWinFsp.cjs does not surface the official WinFsp download URL \
          (https://winfsp.dev) to users"
     );
-    // The check must be non-fatal (warn, don't hard-block) — matching the
-    // NSIS `/SD IDYES` behavior. A WiX launch <Condition> would abort the
+    // The check must be non-fatal (warn, don't hard-block), so the app still
+    // installs and can guide the user. A WiX launch <Condition> would abort the
     // install; the hook instead uses a custom action with Return="ignore".
     assert!(
         content.contains("Return=\"ignore\""),
         "msiWinFsp.cjs WinFsp warning must be non-fatal (Return=\"ignore\") \
-         so it warns without hard-blocking the install, matching installer.nsh"
+         so it warns without hard-blocking the install"
     );
 }
 
 #[test]
-fn msi_hook_puts_the_cli_on_the_user_path() {
+fn msi_hook_puts_the_cli_on_the_path_of_its_install_scope() {
     // IS-M11, WQ8 (Approved by Zahary Karadjov, 2026-11-21): the MSI, not the
     // install script, adds `<install dir>\resources\cli` (where `ah.exe` is
     // installed, see `electron_builder_yml_declares_all_required_windows_binaries`)
-    // to the user's Path, and uninstall removes it. The hook's behaviour on a
-    // generated project.wxs is tests/msi_user_path_hook_test.py's; this locks
-    // the contract into the source the MSI build reads.
+    // to Path, and uninstall removes it. A per-user install writes the
+    // user's Path (HKCU); a per-machine one (ALLUSERS=1, "everyone") the
+    // machine's (MSI1 (b), Zahary Karadjov, 2026-11-25: "Fix the per-machine
+    // Path component"). The hook's behaviour on a generated project.wxs,
+    // including which component each install scope selects, is
+    // tests/msi_user_path_hook_test.py's; this locks the contract into the
+    // source the MSI build reads.
     let content = read(
         &workspace_root()
             .join("electron-app")
@@ -460,21 +437,22 @@ fn msi_hook_puts_the_cli_on_the_user_path() {
         "Value=\"[APPLICATIONFOLDER]resources\\\\cli\"",
         "Part=\"last\"",
         "System=\"no\"",
+        "System=\"yes\"",
         "Permanent=\"no\"",
         "Root=\"HKCU\"",
+        "Root=\"HKLM\"",
+        "<Condition>",
+        "ALLUSERS",
         "<ComponentRef Id=",
         "Id=\"ProductFeature\"",
     ] {
         assert!(
             content.contains(needle),
             "msiWinFsp.cjs lacks `{needle}`: the MSI must append its CLI directory to the \
-             per-user PATH, removed on uninstall, through a component ProductFeature installs"
+             Path of its install scope (the user's per user, the machine's per machine), \
+             removed on uninstall, through components ProductFeature installs"
         );
     }
-    assert!(
-        !content.contains("System=\"yes\""),
-        "msiWinFsp.cjs must not write the machine PATH: the MSI installs per user"
-    );
 }
 
 #[test]
@@ -499,36 +477,14 @@ fn electron_builder_yml_wires_msi_winfsp_hook() {
 }
 
 #[test]
-fn electron_builder_yml_references_installer_nsh() {
-    let yml = workspace_root().join("electron-app").join("electron-builder.yml");
-    let content = read(&yml);
-
-    let nsis_start = content
-        .find("\nnsis:\n")
-        .expect("electron-builder.yml is missing a top-level `nsis:` section");
-    let after = &content[nsis_start + 1..];
-    let nsis_end = after
-        .find("\nmsi:\n")
-        .or_else(|| after.find("\nlinux:\n"))
-        .unwrap_or(after.len());
-    let nsis_block = &after[..nsis_end];
-
-    assert!(
-        nsis_block.contains("include: build-resources/installer.nsh"),
-        "nsis: block in electron-builder.yml does not reference \
-         `include: build-resources/installer.nsh` — the WinFsp \
-         dependency check will not be compiled into the installer"
-    );
-}
-
-#[test]
 fn electron_builder_yml_configures_auto_update_publish() {
     let yml = workspace_root().join("electron-app").join("electron-builder.yml");
     let content = read(&yml);
 
-    // W3 deliverable: auto-update configuration for Windows.
-    // electron-builder uses the top-level `publish:` block for all platforms;
-    // the same provider works for NSIS and MSI auto-updates on Windows.
+    // W3 deliverable: electron-builder writes the top-level `publish:` block
+    // into every platform's app-update.yml. Windows does not update through
+    // it: electron-updater cannot update an MSI, and the MSI's updater is a
+    // separate design (specs/Packaging.md, Distribution Formats).
     assert!(
         content.contains("\npublish:\n"),
         "electron-builder.yml is missing a `publish:` block, so auto-update \
@@ -570,30 +526,64 @@ fn justfile_builds_interpose_shim_for_windows() {
 }
 
 #[test]
-fn nsis_disables_one_click_install() {
-    // The spec requires user-facing onboarding (license acceptance, install
-    // dir choice, shortcuts) — that means oneClick: false. A regression to
-    // oneClick: true would silently rewrite the installer UX.
-    let yml = workspace_root().join("electron-app").join("electron-builder.yml");
-    let content = read(&yml);
-
-    let start = content.find("\nnsis:\n").expect("nsis: block missing");
-    let after = &content[start + 1..];
-    let end = after
-        .find("\nmsi:\n")
-        .or_else(|| after.find("\nlinux:\n"))
-        .unwrap_or(after.len());
-    let block = &after[..end];
-
+fn windows_ships_only_the_msi() {
+    // MSI1 (b), Zahary Karadjov, 2026-11-25 (specs/Packaging.md § Windows
+    // Packaging, Distribution Formats): the dual-purpose MSI is the only
+    // Windows installer. An NSIS target, its `nsis:` options, its include
+    // script or a recipe building it would bring back a second installer
+    // with different behaviour (the audit recorded in
+    // issues/2026-11-25-the-nsis-installer-force-kills-...).
+    let root = workspace_root();
+    let content = read(&root.join("electron-app").join("electron-builder.yml"));
+    let win = win_block(&content);
     assert!(
-        block.contains("oneClick: false"),
-        "nsis: block must have `oneClick: false` so the installer can \
-         show license acceptance, install dir, and the WinFsp warning."
+        win.contains("    - target: msi\n"),
+        "win.target must name the msi target:\n{win}"
+    );
+    let targets: Vec<&str> =
+        win.lines().filter_map(|l| l.trim().strip_prefix("- target: ")).collect();
+    assert_eq!(
+        targets,
+        ["msi"],
+        "win.target must name the MSI and nothing else"
     );
     assert!(
-        block.contains("license: ../LICENSE"),
-        "nsis: block must reference the workspace LICENSE so the installer \
-         shows it during install (legal requirement for AGPL-3.0-only)."
+        !content.contains("\nnsis:\n"),
+        "electron-builder.yml must not configure an NSIS installer (`nsis:`)"
+    );
+    assert!(
+        !root.join("electron-app/build-resources/installer.nsh").exists(),
+        "electron-app/build-resources/installer.nsh exists, but no NSIS installer is built"
+    );
+    let justfile = read(&root.join("Justfile"));
+    for line in justfile.lines() {
+        assert!(
+            !(line.starts_with("build-electron-windows-nsis") || line.contains("--win nsis")),
+            "the Justfile still builds an NSIS installer: {line}"
+        );
+    }
+}
+
+#[test]
+fn msi_is_assisted_and_dual_purpose() {
+    // The MSI is per user by default and per machine through its scope
+    // dialog or `ALLUSERS=1` (Distribution Formats). electron-builder's
+    // template gives that only to an assisted (`oneClick: false`) MSI that
+    // is not `perMachine` (app-builder-lib 26.18.1
+    // templates/msi/template.xml: ALLUSERS=2 + MSIINSTALLPERUSER=1, the
+    // InstallScopeDlg branch).
+    let content = read(&workspace_root().join("electron-app").join("electron-builder.yml"));
+    let start = content.find("\nmsi:\n").expect("msi: block missing");
+    let after = &content[start + 1..];
+    let end = after.find("\nlinux:\n").unwrap_or(after.len());
+    let block = &after[..end];
+    assert!(
+        block.contains("oneClick: false"),
+        "msi: block must have `oneClick: false` (the assisted installer with the scope and directory dialogs)"
+    );
+    assert!(
+        !block.contains("perMachine: true"),
+        "msi: block must not be perMachine: the MSI is dual-purpose, per user by default"
     );
 }
 

@@ -65,8 +65,8 @@ afterPack: ./build-resources/afterPack.cjs
 # custom .wxs. The supported extension point is the `msiProjectCreated` hook,
 # which receives the generated `project.wxs` before WiX compiles it. The hook
 # splices in a <RegistrySearch> for HKLM\SOFTWARE\WinFsp\InstallDir plus a
-# non-fatal warning dialog (winfsp.dev URL) — bringing the MSI to parity with
-# the NSIS installer's WinFsp check in build-resources/installer.nsh.
+# non-fatal warning dialog (winfsp.dev URL), and the components that put the
+# CLI on the Path of the install scope (WQ8).
 # `.cjs` because electron-app/package.json is `type: module` and the hook is
 # CommonJS. This key is ignored by every non-MSI target.
 msiProjectCreated: ./build-resources/msiWinFsp.cjs
@@ -308,8 +308,12 @@ win:
   # Each Windows recipe builds the installers of one architecture, the one
   # whose CLI it built (tests/electron_build_outputs_test.py,
   # windows_recipes_build_only_their_own_arch).
+  #
+  # The MSI is the only Windows installer (MSI1 (b), Approved by Zahary
+  # Karadjov, 2026-11-25; specs/Packaging.md § Windows Packaging): it is
+  # dual-purpose, per user by default and per machine on request, and runs
+  # unattended with `msiexec /qn`. No NSIS installer is built.
   target:
-    - target: nsis
     - target: msi
   icon: assets/icon.ico
   # Code signing, inside the build (decision MSI4 (a) of
@@ -317,10 +321,9 @@ win:
   # calls the hook for each file at the point where that file is final:
   # every .exe, .dll and .node it copies into the package (extraResources
   # are signed as they are copied), the app executable after its resources
-  # are edited, elevate.exe, the NSIS uninstaller, and the NSIS installer and
-  # the MSI. So every binary inside the installers is signed before it is
-  # packed, and latest.yml and the .blockmap, which NsisTarget writes after
-  # signing the installer, hash the signed bytes
+  # are edited, and then the MSI (MsiTarget signs it before anything hashes
+  # it). So every binary inside the MSI is signed before it is packed, and
+  # any update metadata computed from the MSI hashes the signed bytes
   # (issues/2026-11-25-the-windows-release-signs-its-installers-after-electron-builder-packs-them-so-every-binary-inside-is-unsigned.org).
   #
   # The hook runs scripts/sign-windows-local.sh --sign-file, which signs with
@@ -500,23 +503,6 @@ win:
       filter:
         - '**/*'
 
-nsis:
-  oneClick: false
-  perMachine: true
-  allowToChangeInstallationDirectory: true
-  createDesktopShortcut: always
-  createStartMenuShortcut: true
-  installerIcon: assets/icon.ico
-  uninstallerIcon: assets/icon.ico
-  license: ../LICENSE
-  runAfterFinish: true
-  # Custom NSIS script that checks for the WinFsp driver at install time.
-  # AgentHarborFS on Windows is hosted by WinFsp (see specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md
-  # and specs/Sandboxing/Local-Sandboxing-on-Windows.md §3 Prerequisites).
-  # The check is non-fatal — it warns the user and provides the install URL
-  # so the GUI still opens and tells the user what to do.
-  include: build-resources/installer.nsh
-
 msi:
   oneClick: false
   createDesktopShortcut: always
@@ -527,7 +513,9 @@ msi:
   # fixed template), so the hook patches the generated project.wxs at build
   # time. The check is non-fatal — it warns the user with the winfsp.dev URL
   # under an attended install and is suppressed under silent MDM/Intune
-  # deployments, matching the NSIS installer.nsh behavior.
+  # deployments. No `perMachine`: the MSI is dual-purpose (ALLUSERS=2 with
+  # MSIINSTALLPERUSER=1), per user by default, per machine through its
+  # scope dialog's "everyone" or `msiexec ... ALLUSERS=1`.
 
 # Linux configuration
 # Reference: https://www.electron.build/linux
