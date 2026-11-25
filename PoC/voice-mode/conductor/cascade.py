@@ -1,0 +1,233 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+"""The cascaded talker: STT -> a chat model -> TTS, as a talker (VUC-D1.4).
+
+The operator chose to compare two live responders in the staged call
+(answers of 2026-11-25, Q2 (c)): the speech-to-speech talker (MiniCPM-o,
+RealtimeTalker) and this one, a text reply passed through TTS
+(Voice-Channel.md, Persistent Voice Call Contract, step 5: "a speech-to-speech
+talker's own audio ... or a text reply passed through the configured TTS
+backend"). It implements the same interface as talkers.RealtimeTalker, so
+the conductor's turn-taking, barge-in, notes and timings are the same for
+both:
+
+- `begin_user_audio`, `append`, `commit_and_respond`: the user's turn is
+  buffered (16 kHz PCM16) and, on commit, transcribed by the STT service
+  (`POST /v1/audio/transcriptions`, OpenAI's shape).
+- `respond`: the chat model (`POST /v1/chat/completions`, server-sent
+  events, thinking off as llama.cpp's Qwen templates take it) streams the
+  reply; each finished sentence goes to TTS (`POST /v1/audio/speech`,
+  `response_format: pcm`: 24 kHz PCM16, as Kokoro-FastAPI serves it) while the
+  model goes on, and the sentences' audio is emitted in order.
+- `inject_text`: the call's system items (the brief, the opening, the
+  agent's findings) join the conversation. Only the first message may be a
+  system message in Qwen's chat template, so later system items go in as
+  "(System note: ...)" in a user turn, as the speech-to-speech talker
+  prefills them (../talker/minicpm.py).
+- `cancel`: the running reply stops at once: no audio after it; what the
+  model had said so far stays in the conversation.
+- A `response.create` while a reply runs is refused with the same error
+  the Realtime talker gives ("active response"), which the conductor already
+  handles by asking again once the reply ends.
+
+Events are talkers.TalkerEvent: committed, response_started, audio,
+transcript, response_done (completed | cancelled | failed), error, closed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import json
+import re
+
+import aiohttp
+
+from stt import HttpSTT
+from talkers import Talker
+
+NO_THINKING = {"enable_thinking": False}
+SYSTEM_NOTE = "(System note: {text})"
+AUDIO_CHUNK = 4800  # bytes of 24 kHz PCM16 per audio event (100 ms), as the Realtime talker streams
+
+
+class SentenceSplitter:
+    """Splits streamed text into sentences: ., ! or ? followed by a space
+    (so "0.9" stays whole), or whatever is left at the end."""
+
+    _END = re.compile(r"(?<=[.!?])\s+")
+
+    def __init__(self):
+        self.buffer = ""
+
+    def push(self, text: str) -> list[str]:
+        self.buffer += text
+        parts = self._END.split(self.buffer)
+        self.buffer = parts.pop()
+        return [p.strip() for p in parts if p.strip()]
+
+    def flush(self) -> list[str]:
+        rest, self.buffer = self.buffer.strip(), ""
+        return [rest] if rest else []
+
+
+class CascadedTalker(Talker):
+    input_rate = 16000  # the conductor's own rate: no resampling before STT
+    answers_superseded_requests = True
+
+    def __init__(self, *, stt_url, llm_url, tts_url, instructions, llm_model="local-default", stt_model=None,
+                 tts_model="kokoro", voice="af_heart", name=None):
+        super().__init__()
+        self.stt_url, self.llm_url, self.tts_url = stt_url, llm_url.rstrip("/"), tts_url.rstrip("/")
+        self.instructions = instructions
+        self.llm_model, self.stt_model, self.tts_model, self.voice = llm_model, stt_model, tts_model, voice
+        self.name = name or f"cascade:{llm_model}+{tts_model}"
+        self.messages: list[dict] = []  # the conversation after the system message
+        self.audio = bytearray()
+        self.pending_notes: list[str] = []
+        self.active: asyncio.Task | None = None
+        self.ids = itertools.count(1)
+        self.http: aiohttp.ClientSession | None = None
+        self.stt: HttpSTT | None = None
+        self.session = {"model": self.name, "x_clients": 1}
+
+    async def connect(self, timeout=15):
+        self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=timeout))
+        self.stt = HttpSTT(self.stt_url, self.stt_model)
+        self._emit("ready")
+
+    async def close(self):
+        if self.active is not None and not self.active.done():
+            self.active.cancel()
+            await asyncio.gather(self.active, return_exceptions=True)
+        if self.stt is not None:
+            await self.stt.close()
+        if self.http is not None:
+            await self.http.close()
+        self._emit("closed")
+
+    # -- the user's turn ------------------------------------------------------
+    async def begin_user_audio(self):
+        self.audio = bytearray()
+
+    async def append(self, pcm16k: bytes):
+        self.audio += pcm16k
+
+    async def commit_and_respond(self, respond=True):
+        pcm, self.audio = bytes(self.audio), bytearray()
+        item = f"item_{next(self.ids)}"
+        self._emit("committed", item_id=item)
+        text = ""
+        if pcm:
+            try:
+                text = (await self.stt.transcribe(pcm)).strip()
+            except Exception as e:  # noqa: BLE001 - reported as the talker's error; the turn is empty
+                self._emit("error", text=f"STT failed: {e}")
+        if text:
+            self._user(text)
+            self._emit("user_transcript", text=text, item_id=item)
+        if respond:
+            await self.respond()
+
+    # -- conversation items ---------------------------------------------------
+    def _user(self, text):
+        notes, self.pending_notes = self.pending_notes, []
+        content = "\n".join([SYSTEM_NOTE.format(text=n) for n in notes] + [text])
+        self.messages.append({"role": "user", "content": content})
+
+    async def inject_text(self, text, role="system", respond=True):
+        if role == "system":
+            self.pending_notes.append(text)
+        else:
+            self._user(text)
+        self._emit("item_created", data={"item": {"role": role}})
+        if respond:
+            await self.respond()
+
+    # -- replies ------------------------------------------------------------
+    async def respond(self):
+        if self.active is not None and not self.active.done():
+            self._emit("error", text="Conversation already has an active response")
+            return
+        if self.pending_notes:
+            notes, self.pending_notes = self.pending_notes, []
+            self.messages.append({"role": "user", "content": "\n".join(SYSTEM_NOTE.format(text=n) for n in notes)})
+        rid = f"resp_{next(self.ids)}"
+        self.active = asyncio.create_task(self._reply(rid))
+
+    async def cancel(self, response_id=None, item_id=None, audio_end_ms=None):
+        if self.active is not None and not self.active.done():
+            self.active.cancel()
+
+    async def _reply(self, rid):
+        item = f"item_{next(self.ids)}"
+        self._emit("response_started", response_id=rid)
+        said: list[str] = []
+        status = "completed"
+        sentences: asyncio.Queue[str | None] = asyncio.Queue()
+        try:
+            if not self.messages or self.messages[-1]["role"] != "user":
+                return  # nothing new to answer (an empty turn)
+            speaker = asyncio.create_task(self._speak(rid, item, sentences, said))
+            try:
+                await self._generate(sentences)
+            finally:
+                await sentences.put(None)
+            await speaker
+        except asyncio.CancelledError:
+            status = "cancelled"
+        except Exception as e:  # noqa: BLE001 - one failed reply must not end the call
+            status = "failed"
+            self._emit("error", text=f"cascaded reply failed: {e}")
+        finally:
+            for task in asyncio.all_tasks():
+                if task.get_name() == f"speak-{rid}" and not task.done():
+                    task.cancel()
+            if said:
+                self.messages.append({"role": "assistant", "content": " ".join(said)})
+            self._emit("response_done", response_id=rid, status=status,
+                       data={"response": {"id": rid, "status": status}})
+
+    async def _generate(self, sentences):
+        body = {"model": self.llm_model, "stream": True, "temperature": 0.7, "max_tokens": 200,
+                "chat_template_kwargs": NO_THINKING,
+                "messages": [{"role": "system", "content": self.instructions}, *self.messages]}
+        split = SentenceSplitter()
+        async with self.http.post(f"{self.llm_url}/chat/completions", json=body) as resp:
+            resp.raise_for_status()
+            async for raw in resp.content:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                delta = (json.loads(data).get("choices") or [{}])[0].get("delta", {}).get("content") or ""
+                for sentence in split.push(delta):
+                    await sentences.put(sentence)
+        for sentence in split.flush():
+            await sentences.put(sentence)
+
+    async def _speak(self, rid, item, sentences, said):
+        asyncio.current_task().set_name(f"speak-{rid}")
+        while (sentence := await sentences.get()) is not None:
+            body = {"model": self.tts_model, "voice": self.voice, "input": sentence, "response_format": "pcm",
+                    "stream": True}
+            first = True
+            carry = b""
+            async with self.http.post(f"{self.tts_url}/audio/speech", json=body) as resp:
+                resp.raise_for_status()
+                async for chunk in resp.content.iter_chunked(AUDIO_CHUNK):
+                    data = carry + chunk
+                    whole = len(data) - len(data) % 2  # keep 16-bit samples whole
+                    data, carry = data[:whole], data[whole:]
+                    if not data:
+                        continue
+                    if first:
+                        # The words are reported as their audio starts, so the
+                        # transcript follows what is heard, as the Realtime talker's does.
+                        self._emit("transcript", response_id=rid, item_id=item,
+                                   text=(" " if said else "") + sentence)
+                        said.append(sentence)
+                        first = False
+                    self._emit("audio", response_id=rid, item_id=item, audio=data)
