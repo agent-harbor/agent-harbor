@@ -90,3 +90,10 @@
   The three hosted tests of =crates/ah-rest-server/tests/approval_person_passkey.rs=
   overflow the same way on =agents= (=8eaf371ac7=, 4 of 4 runs) and use the
   same workaround (=on_entrypoint_stack= in that file) until the fix lands.
+
+  The thirteen tests of =tests/e2e-tests/acp-client-runs-scenario/tests/nsp5_contraction_e2e.rs=
+  (=Server::with_state= in process, not through =RestTaskHarness=) passed
+  13 of 13 on =nsp5= at =45cac3e27a= and aborted with "has overflowed its
+  stack" on the test thread once =origin/agents= =d82e7c71e3= was merged
+  (2026-11-25, nixos-ci-bare-003, debug build). They use the same
+  workaround (=on_entrypoint_stack= in that file) until the fix lands.
