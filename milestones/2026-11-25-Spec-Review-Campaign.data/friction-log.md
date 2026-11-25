@@ -84,3 +84,29 @@ Entry format:
 - Category: environment
 - Project-agnostic? no (specific to this workspace's tooling)
 - Follow-up: re-anchor the worktree with the workspace's pinned `repro`, or confirm with the operator
+
+## 2026-11-25 ah bundle: --repo ignored for paths, empty bundles reported as success (M2 probe)
+
+- Where: `crates/ah-cli/src/bundle.rs` (`BundleArgs::run`, line 102; `unmatched_patterns`, line 334)
+- What happened: with `--repo <path>` from another directory, the pilot cluster packed 87 bytes (two section comments) and exited 0; from inside the repository the same config packed 251744 bytes. A bundle whose patterns match nothing also exits 0
+- Expected: `Configuration.md` § "Repository discovery" and `Spec-Writing.md` ("a bundle whose `include` or `primer` pattern matches no file is refused")
+- Category: tool-defect
+- Project-agnostic? yes
+- Follow-up: filed `open` (measured): `issues/2026-11-25-ah-bundle-resolves-its-patterns-against-the-current-directory-and-ignores-repo.org` and `issues/2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org`. The fix needs a Rust build and test run, which needs the dev shell; see the disk entries above
+
+## 2026-11-25 ah bundle: no revision recorded per file
+
+- Where: `ah bundle` output (markdown): `<!-- name — primer -->` then `## <path>` per file
+- What happened: the packed file carries no repository commit, and a clean checkout and one with uncommitted edits pack identically
+- Expected: a review finding names the revision it was made against (this campaign's rule); `Spec-Writing.md` does not promise it, so this is a gap rather than a defect
+- Category: spec-gap
+- Project-agnostic? yes
+- Follow-up: propose in M6: a header with the repository head, a dirty flag and per-file blob ids
+
+## 2026-11-25 Issue-file section order was learned from lint failures
+
+- Where: `ah-lib/guides/Recording-Issues.md` and `ah-lib/specs/Issue-Files.md` (Required sections)
+- What happened: my first draft put `* Confirmation` before `* Related` and omitted `* Evidence` and `* Related`; `ah lint` rejected it with six errors. A measured finding is `open`, and `* Confirmation` belongs to `provisional` records only, which is not obvious from the guide's lifecycle table
+- Category: guide-gap
+- Project-agnostic? yes: a one-line "section order" template in the guide's filing section would have avoided it
+- Follow-up: candidate guide item in M7
