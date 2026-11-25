@@ -1,0 +1,31 @@
+{
+  "items": [
+    {
+      "id": "rem_rent",
+      "kind": "compute",
+      "action": "compute.rent",
+      "pool": "any",
+      "summary": "Rent a managed executor (16 cores) for 4 h",
+      "runs_inline": false,
+      "href": "/portal/executors"
+    },
+    {
+      "id": "rem_enroll",
+      "kind": "compute",
+      "action": "compute.enroll",
+      "pool": "any",
+      "summary": "Enroll the idle workstation ws-02",
+      "runs_inline": false,
+      "href": "/portal/executors"
+    },
+    {
+      "id": "rem_release",
+      "kind": "release",
+      "action": "release.quota",
+      "pool": "any",
+      "summary": "Queue ready work onto team-pool-b before its quota resets",
+      "runs_inline": false,
+      "href": "/"
+    }
+  ]
+}

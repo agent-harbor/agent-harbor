@@ -817,7 +817,8 @@ cpu_util × cores` and `sessions` at the balance sample interval with the
   block. The WebUI reads it at this path today and shows its unavailable
   panel while a server answers `404`.
 - **G8 — attention signals** (proposed 2026-11-24). Front-ends report
-  per-minute aggregates to the local daemon, which serves them here and on
+  per-minute aggregates to the local daemon, which serves them here (the
+  response shape is the one [the fixtures](fixtures/README.md) carry) and on
   its metrics surfaces; the hub never serves another person's
   ([Operator-Capacity.md → Privacy](Operator-Capacity.md#privacy-and-consent)).
 - **G5 — remedy lines.** The remedy record gains `summary` (one line in the
@@ -829,6 +830,12 @@ cpu_util × cores` and `sessions` at the balance sample interval with the
 - **Executor presence** (`available`, `degraded`, `lost`) is tracked by the
   server (`executor_presence.rs`) and not exposed; the machines row shows
   `online` from the activity frame until the snapshot's verdicts are served.
+
+**Fixtures.** Every read above, in its response shape, for the simulated
+fleet's scenarios (calm, busy, overloaded, operator away, and a server of
+today with its gaps) at fixed points in time, is in
+[`fixtures/`](fixtures/README.md), generated from the simulation the WebUI's
+stories run and checked against it by a test.
 
 A presentation detects a gap by its read answering `404`, `405` or `501`, or
 a body without the shape above; `401`/`403` is shown the same way for that
