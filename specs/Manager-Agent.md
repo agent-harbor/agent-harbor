@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-11-18
 ---
 
-<!-- cspell:ignore jornal makese overriden reivewed shoudl -->
+<!-- cspell:ignore jornal makese overriden principes reivewed shoudl -->
 
 # Manager Agent
 
@@ -2258,10 +2258,21 @@ The operator acts on a proposed AREQ in the changes sidebar
   to the conversation the AREQ came from
   ([RS-AREQ18](Task-Details-Review-Sidebar.md#rs-areq18-a-comment-on-a-selection-goes-to-the-manager-as-regarding-quote)).
 
-Every such edit lands the way any change to that repository lands: through the
-landing queue for a repository with an `agents` branch, or as a pull request to
-`latest` for a spec repository (decided, operator, 2026-11-19). The server never
-commits to a mainline directly.
+Where the edit is made (operator, 2026-11-25: "This is a general principes for
+the actions the user takes through the UI (approving or rejecting Areqs, etc)"):
+approving, rejecting and rewording are UI actions
+([UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ12).
+When a live session's workspace holds the card, the action is routed to that
+session's executor, which edits the card in place in the session's spec file
+with optimistic concurrency (a card the agent changed since the operator read
+it is a conflict the operator sees), and tells the session's agent through
+`ah agent monitor`; the card lands with the session's branch. An unreachable
+session refuses the action, and nothing is recorded. When no live session holds
+the card, the server prepares the edit itself, and it lands the way any change
+to that repository lands: through the landing queue for a repository with an
+`agents` branch, or as a pull request to `latest` for a spec repository
+(decided, operator, 2026-11-19). The server never commits to a mainline
+directly. The approval is recorded when the edit is applied or prepared.
 
 Each action appends a journal entry (FM-AREQ22), so the Manager's next fork
 knows. The Manager may not approve an AREQ: approval is the operator's.
