@@ -12,8 +12,8 @@ The user calls an open feedback request a **question** (a **notice** for an
 and the code only
 ([TDP-AREQ22](../../WebUI-Task-Details-Page.md#tdp-areq22-outstanding-feedback-requests-are-rows-at-the-top-of-the-central-column)).
 This brief covers every place a question is seen or answered: the strip of
-rows at the top of the central column, the form that drops down from a row
-(structured controls and agent-written HTML), the full-screen lightbox, the
+rows at the top of the central column, the form a row grows into when it
+opens (structured controls and agent-written HTML), the full-screen lightbox, the
 answered question in the feed, the inbox entry points, and the older
 feedback components that still have stories.
 
@@ -73,9 +73,10 @@ questions a header line (11 px) "Questions 7–9 of 12", ‹ › buttons of
   an `All N` button opening a popup list of every question (number, kind,
   asker, title; the open one marked). Choosing one opens it and pages the
   strip to it (story `…twelve-questions-seventh-open`: header 7–9 of 12).
-- **FB-5** Open row: visibly selected (the stronger tint, ▴; no accent
-  edge (Design-System.md, "Borders", rule 7)),
-  `aria-expanded="true"`; the form drops down under the strip as an overlay.
+- **FB-5** Open row: the row itself grows into its form (FB-26), not a
+  separate panel under the strip: its header (the row, in the stronger
+  tint, ▴; no accent edge (Design-System.md, "Borders", rule 7)) stays
+  where it was, `aria-expanded="true"`, and the form grows under it.
 - **FB-6** A row whose answer was not recorded shows, on the row itself,
   "Not sent: <reason>" (`role="alert"`) and a **Retry** button beside it;
   while retrying the button reads "Sending…" and is disabled
@@ -96,16 +97,33 @@ questions a header line (11 px) "Questions 7–9 of 12", ‹ › buttons of
   `…--conversation-question-open`, `…--conversation-answer-not-accepted`
   (FB-6 with `accepted: false`), `…--conversation-questions-unavailable`.
 
-### 2.2 The open form (`FeedbackResponse`, `feedback-request-form-<id>`)
+### 2.2 The open row and its form (`FeedbackResponse`, `feedback-request-form-<id>`)
 
-Current: an absolutely positioned block `inset-x-3 top-full mt-1`, max height
-"the rest of the column", `shadow-2xl`; inside, `bg-gray-900 border
-border-amber-500/30 rounded-lg p-4`; header "Question · Implementation
-session" (12 px, amber-300 semibold kind), the title 16 px semibold.
+The operator, 2026-11-25: "I don't quite appreciate the design with the
+yellow borders for the fork instructions and the way the popups for
+feedback-requests/questions are drawn. I think these popups can have more
+visual continuity with the collapsed rows of the feedback-requests/question,
+so the expansion/collapsing of the popup looks more natural".
 
-- **FB-9** Header: kind and asker on one line (12–13 px), the question title
-  below (16 px semibold), optional description as body text. A close control
-  (× or the row's ▴) is reachable without scrolling.
+Current (`QuestionStrip.tsx`, `QuestionRow`; `.question-row`,
+`.question-expand` in `app.css`): an open row is one element, the collapsed
+row grown in place. Its header is the row (kind chip, asker, the question in
+the stronger tint `--question-bg-open`, ▴), unchanged in place; under it the
+form, on `--surface-popup`; the whole row inside a 1 px `--border-popup`
+ring (a box shadow, so opening shifts nothing sideways) and no floating
+shadow. The rows after it stay in the strip, below the grown row. The strip
+grows over the feed: its slot in the column keeps the collapsed strip's
+height (`feedback-requests-slot`), so the feed does not move (FB-7); while
+grown, the strip (not the row) carries the popup shadow under its bottom
+rule, so the feed line it covers reads as under it.
+
+- **FB-9** Header: the row is the form's header, with no second header in
+  the form: the kind chip, the asker and the question on the row's first
+  line, at the place they had collapsed; open, the question is no longer
+  truncated and wraps in full under that first line (the chip, the asker and
+  ▴ stay on the first line's height). Optional description as body text in
+  the form. The close control (the row's ▴, the row itself) is the header,
+  so it never scrolls away.
 - **FB-10** Per type
   ([Feedback types](../../Agent-Feedback.md#feedback-types)):
   - `question`: a labelled multi-line field (≥ 3 lines, placeholder is not
@@ -223,26 +241,31 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   108 px, three rows plus the pager header ≤ 132 px. The strip never exceeds
   132 px at any size.
 - **FB-26** The strip's rows share the feed's left and right content edges
-  (the 12 px column gutter) and the overlay shares the rows' edges exactly
-  at every width: it is placed in the rows' own box (`inset-x-0`), not at a
-  fixed inset from the strip, whose padding grows with the capped centre
-  measure.
-- **FB-27** The overlay hangs from the rows' bottom edge (the open row's,
-  when it is the last one shown): its top edge lies on that edge, over the
-  strip's 6 px bottom padding and its bottom rule, so no gap, no second
-  edge and no sliver of feed text shows under the open row (POP-54; the old
-  overlay floated 6 px under the row, at the strip's bottom).
-- **FB-28** The overlay is as tall as its content up to the top of the
+  (the 12 px column gutter) at every width, and an open row keeps its own
+  surface, width and left edge: it is the same element as the collapsed row,
+  grown in height (the operator, 2026-11-25, quoted in §2.2). The form's
+  content starts at the header's text inset (8 px), so the field and the
+  chip share a left edge.
+- **FB-27** The form grows from the open row's header downward, inside the
+  row; the rows after it move down with it and stay visible; the strip's
+  6 px bottom padding and its bottom rule close the grown strip, so no gap,
+  no second edge and no sliver of feed text shows under the open row
+  (POP-54). Opening and closing animate the row's height only (0 to its
+  content, `grid-template-rows` 0fr → 1fr) at the motion tokens
+  (`--motion-duration-base`, 180 ms, `--motion-ease-standard`, ease-out); the
+  header never moves. With motion off (the motion setting, or
+  `prefers-reduced-motion`) the row opens and closes at once.
+- **FB-28** The open form is as tall as its content up to the top of the
   column's bottom dock (the composer and the request cards, which it never
-  covers): at full height its bottom edge lies on the dock's top, 8 px
-  above the composer's field (POP-54), so nothing of the feed under it (the
-  Working · Stop strip) shows as a sliver between the two; then it scrolls
-  inside; its actions (Submit / Approve /
-  Acknowledge) stay visible: a sticky action row at the overlay's bottom when
-  the content scrolls (current `feedback-mockups`: Submit is below the fold
-  of a 1000 px viewport — fails).
+  covers): at full height the grown strip's bottom edge lies on the dock's
+  top, 8 px above the composer's field (POP-54), so nothing of the feed under
+  it (the Working · Stop strip) shows as a sliver between the two; then the
+  form scrolls inside the row under its fixed header; its actions (Submit /
+  Approve / Acknowledge) stay visible: a sticky action row at the open row's
+  bottom when the content scrolls. An agent's own form (`custom_form`)
+  shrinks to the room and keeps its submit row at the frame's bottom.
 - **FB-29** Prose inside the form (description, option descriptions,
-  captions) has a measure of 45–75 ch: at 1920 the 788 px overlay caps text
+  captions) has a measure of 45–75 ch: at 1920 the 788 px open row caps text
   blocks at ~72 ch (≈ 600 px at 14 px); controls and media may use the full
   width.
 - **FB-30** Narrow centre (< 480 px: 900 px viewport with both sidebars): the
@@ -264,8 +287,8 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
 - **FB-34** Row: title 13 px regular `--text-heading`; asker 12 px
   `--text-secondary`; chip 11 px medium (current 10 px — below the 11 px
   minimum of the master brief). Pager header 12 px.
-- **FB-35** Form: kind/asker 12 px; title 16 px semibold, line height 1.35,
-  wraps (never truncated in the form); body 14 px / 1.5; option labels 14 px,
+- **FB-35** Open row: the header keeps the row's type (FB-34), the question
+  wrapping in full (never truncated while open); form body 14 px / 1.5; option labels 14 px,
   descriptions 13 px secondary; captions 12 px; buttons 13–14 px medium;
   field text 14 px. Mono only for code, paths and identifiers.
 - **FB-36** Lightbox toolbar 13 px; position in tabular numerals.
@@ -290,9 +313,9 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
 - **FB-41** Errors use `--status-error` derived tokens; "Not sent: …" ≥ 4.5:1
   in both themes (current light: `red-300` on the red tint ≈ 1.7:1 —
   fails).
-- **FB-42** The form is a popup surface (`--surface-popup`,
-  `--border-popup`, the shared popup shadow of
-  [modals-and-popups.md](modals-and-popups.md)), not `bg-gray-900`; in light
+- **FB-42** The open row is on the popup surface (`--surface-popup`, a 1 px
+  `--border-popup` ring around header and form; no floating popup shadow:
+  it is the row grown, not a panel over it), not `bg-gray-900`; in light
   theme it is light (current `question-plot-form` at 1280 light: a dark
   island on a white page — fails).
 - **FB-43** Primary actions use the brand tokens (`--brand-primary`,
@@ -323,8 +346,9 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
 - **FB-51** Lightbox: `←`/`→` move items, `Escape` closes and returns focus
   to the control that opened it; focus is trapped inside; the page behind
   does not scroll; arrow keys do not reach the page's own shortcuts.
-- **FB-52** Motion: the form's drop-down ≤ 150 ms ease-out; the lightbox
-  fades ≤ 150 ms; under `prefers-reduced-motion` both appear without
+- **FB-52** Motion: the open row grows and shrinks in height (FB-27) at the
+  motion tokens (180 ms ease-out); the lightbox fades ≤ 150 ms; with motion
+  off (the motion setting, or `prefers-reduced-motion`) both appear without
   animation. No pulse on rows (no infinite or attention animation,
   [PLB-AREQ9](../../WebUI-Task-Page-Load-Budget.md#plb-areq9-no-infinite-animation-runs-on-an-idle-page)).
 - **FB-53** Disabled states (‹ at page 1, Submit without a choice) are
@@ -338,8 +362,8 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
   and the error red; the form is the elevated popup surface with a visible
   1 px `--border-popup` edge.
 - **FB-55** Light (Figma): the accent is a dark amber/brown text (≥ 4.5:1 on
-  white, e.g. ≈ #b45309) on a pale tint; the form is white with the popup
-  border and shadow; no dark islands (form, disclaimer, iframe, annotation
+  white, e.g. ≈ #b45309) on a pale tint; the open row is white inside the popup
+  border; no dark islands (form, disclaimer, iframe, annotation
   list) anywhere.
 - **FB-56** The lightbox stays a dark media viewer in both themes (allowed),
   with its toolbar text ≥ 4.5:1 on the backdrop.
@@ -351,7 +375,10 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
 - A dark form, disclaimer or iframe on the light theme; a white iframe flash
   on the dark theme.
 - Amber text below 4.5:1 (the light-theme chip today).
-- Actions hidden below the fold of the overlay with no sticky action row.
+- Actions hidden below the fold of the open row with no sticky action row.
+- An open question drawn as a separate floating panel (its own header,
+  edges or shadow) instead of its row grown in place; a header that jumps
+  when the row opens or closes.
 - "FEEDBACK", "Feedback requested", "Agent is asking for input" or
   `custom_form` shown to the user.
 - A strip taller than 132 px, or more than three rows shown.
@@ -359,7 +386,7 @@ at 1280, 652 px at 1600, 812 px at 1920. Strip of two rows: 69 px.
 - Pager buttons smaller than 24 px; a focus ring hidden by the next row.
 - A mockup cropped without a way to see the rest; a derived mockup without
   its disclaimer.
-- A sliver of feed text between the strip and the overlay.
+- A sliver of feed text between the grown strip and the composer.
 - Questions shown on the task page but not on the Manager conversation page.
 
 ## 9. Review groups and captures

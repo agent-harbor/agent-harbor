@@ -1126,10 +1126,16 @@ opened feedback request/question item."
   the code.
 - **Rows at the very top.** Each open feedback request of the shown session is
   one collapsed row at the very top of the central column, above the feed or
-  the terminal, in the inbox's order. Clicking a row opens its feedback form,
-  which expands downward as an overlay over the column and stops above the
-  Instructions Card: the feed, the terminal and the card do not move.
-  `Escape` or the row again collapses it.
+  the terminal, in the inbox's order. Clicking a row (or Enter or Space on it)
+  opens it in place: the row grows into its feedback form, its header (the
+  row) staying where it was and the form growing under it, the rows after
+  it moving down with it. The grown strip lies over the column and stops
+  above the Instructions Card: the feed, the terminal and the card do not
+  move. `Escape` or the row again collapses it into the row (the operator,
+  2026-11-25: "these popups can have more visual continuity with the
+  collapsed rows of the feedback-requests/question, so the
+  expansion/collapsing of the popup looks more natural";
+  [feedback.md FB-26..FB-28](Design-System/WebUI/feedback.md#3-layout-and-density)).
 - **Too many questions.** The rows take at most three row heights (default;
   operator may revise). With more, the strip's header reads
   `Questions 1–3 of N` with ‹ and › buttons that page by whole pages of three,
