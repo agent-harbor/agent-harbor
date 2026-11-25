@@ -534,9 +534,10 @@ name, at 900 px). Capture at 900 and 1600, dark and light, and with the
   draws a blank 54 px drag band so the controls never sit on the page's
   first row. The 54 px band and the Navbar/portal insets apply to both
   edges. In full screen macOS hides the lights and the inset is dropped; in
-  a browser, and in the app with the native frame (`gui.windowFrame =
-"native"`, or `auto` on a Linux tiling compositor; Agent-Harbor-GUI.md
-  § Window Management), nothing is marked and the bar is unchanged.
+  a browser, and in the app with the native frame
+  (`gui.windowFrame = "native"`, or `auto` on a Linux tiling compositor;
+  Agent-Harbor-GUI.md § Window Management), nothing is marked and the bar
+  is unchanged.
 
 ## 4. Typography
 
