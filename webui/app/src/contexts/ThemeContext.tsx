@@ -23,6 +23,9 @@
  * (lib/theme-account-sync): the account's value is taken on at start and when
  * the page is shown again, and every choice is written to the account.
  * Without one (Storybook, tests) the theme is local only.
+ *
+ * It also starts the motion setting (`ui.motion`, `ui.motionSpeed`;
+ * @agent-harbor/webui-shared/lib/motion), which marks the same root.
  */
 
 import { createSignal, onCleanup, onMount, type JSX } from 'solid-js';
@@ -35,6 +38,7 @@ import {
   type ThemeId,
   type ThemeSetting,
 } from '@agent-harbor/webui-shared/lib/themes';
+import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
 import {
   hasThemeUrlOverride,
   readSavedThemeSetting,
@@ -164,7 +168,8 @@ const STATE: ThemeState = {
 };
 
 /**
- * Follows the OS's dark/light preference while the choice is `system`, and,
+ * Follows the OS's dark/light preference while the choice is `system` (and
+ * its reduced-motion preference while `ui.motion` is), and,
  * given `preferences`, keeps the choice in step with the account (THM-8c: at
  * start and when the page is shown again).
  */
@@ -173,6 +178,7 @@ export function ThemeProvider(props: {
   preferences?: () => ThemePreferenceService | undefined;
 }) {
   onMount(() => {
+    onCleanup(startMotion());
     show(setting());
     const service = props.preferences?.();
     if (service && startThemeAccountSync(service)) {

@@ -1,4 +1,4 @@
-<!-- cspell:words braket -->
+<!-- cspell:words braket configuraton -->
 
 # Agent Harbor Design System
 
@@ -299,6 +299,67 @@ line a few px under its own. A view in the centre column (the raw-LLM
 toolbar and filter) takes the centre's 12 px gutter, the composer's, and a
 filter box has no rule of its own a few px under it.
 
+## Motion
+
+The operator (2026-11-25): "The use of animations should be controlled by a
+configuraton value everywhere", and "We can also have a knob for animation
+speed I guess".
+
+- **One switch.** The personal UI settings `ui.motion` (`system`, the
+  default, follows the OS's `prefers-reduced-motion`; `on`; `off`) and
+  `ui.motionSpeed` (`slow` ×1.5, `normal` ×1, the default, `fast` ×0.6) live
+  with `ui.theme` in the browser's `ui.*` store (`?motion=off` /
+  `?motionSpeed=fast` override them for one page) and are chosen in Settings →
+  General ([WebUI/settings.md](WebUI/settings.md) SET-51). The root element
+  carries the resolved choice, `data-motion="on|off"`, and the speed's
+  factor, `--motion-scale`, applied where the theme is applied (the document
+  head's boot script before the first paint, the app's `ThemeProvider`,
+  Storybook's preview). Nothing reads `prefers-reduced-motion` itself.
+- **Tokens** (webui/app/src/app.css, "Motion Tokens"). Every duration in the
+  WebUI's CSS is one of these, or a multiple of `cycle`:
+
+  | Token                     | Normal | Use                                                  |
+  | ------------------------- | ------ | ---------------------------------------------------- |
+  | `--motion-duration-fast`  | 120 ms | hover, focus, colour and check feedback              |
+  | `--motion-duration-base`  | 200 ms | a panel, row or popup that opens, moves or fades     |
+  | `--motion-duration-slow`  | 300 ms | a bar that fills, a large area that changes          |
+  | `--motion-duration-cycle` | 1 s    | the period unit of a loop (spinner ×1, pulse ×1.4–2) |
+  | `--motion-ease-standard`  |        | a change in place (`cubic-bezier(0.4, 0, 0.2, 1)`)   |
+  | `--motion-ease-out`       |        | what enters, decelerating                            |
+  | `--motion-ease-in`        |        | what leaves, accelerating                            |
+
+  Each duration is its base times `--motion-scale`. Tailwind's motion
+  utilities read them: `transition` (and `transition-colors` etc.) defaults
+  to `fast` with the standard ease, `duration-fast|base|slow` are the tokens,
+  `ease-in|out|in-out` the eases, and `animate-spin|ping|pulse|bounce` run on
+  `cycle` (webui/app/src/\_\_tests\_\_/motion-tokens.test.ts).
+
+- **The guard** (webui/app/src/\_\_tests\_\_/motion-guard.test.ts) scans
+  webui/app/src and webui/shared/src (stories excluded) and fails on a
+  `'smooth'` scroll outside `lib/motion.ts`, a numeric or arbitrary Tailwind
+  duration (`duration-200`, `[animation-duration:3s]`), a raw `ms`/`s` in an
+  inline `transition`/`animation` style, and a raw `ms`/`s` in CSS anywhere
+  but a `--motion-duration-*` definition or a `0s` in a `[data-motion='off']`
+  rule. A longer loop is a multiple of a token
+  (`calc(var(--motion-duration-cycle) * 1.4)`), never a new number.
+
+- **Off means off everywhere.** Under `[data-motion='off']` the tokens are
+  0, and one rule sets every element's animation and transition to zero
+  length, one iteration, no delay, and `scroll-behavior: auto`: an animation
+  rests on its last frame (a spinner stands still; a running agent's pulse,
+  `.motion-running`, too), and third-party styles stop as well. The speed has
+  no effect while motion is off. A popup body's bottom fade (POP-8) is driven
+  by its scroll position, not by time, and stays.
+- **Script-driven motion** goes through `lib/motion.ts`
+  (@agent-harbor/webui-shared): `scrollBehavior()` (`smooth` when on, else
+  `auto`) for every `scrollIntoView` / `scrollTo`, `motionDuration(ms)` (×
+  the speed, 0 when off) for a timer or a `requestAnimationFrame` tween that
+  matches a CSS animation, and `motionEnabled()` / `motionScale()` to skip or
+  scale a tween. Each is a Solid signal read, so it is reactive in JSX and
+  effects. An inline `transition` style uses the tokens, never a number.
+- Idle pages still stop their loops after three cycles (PLB-AREQ9), and the
+  Terminal view stops them at once.
+
 ## Responsive Breakpoints
 
 - **Wide** (>=1200px): Multi-column grid layouts
@@ -307,7 +368,8 @@ filter box has no rule of its own a few px under it.
 
 ## Accessibility
 
-- Reduced motion: animations disabled under `prefers-reduced-motion: reduce`
+- Reduced motion: motion is off while `ui.motion` is `system` and the OS asks
+  for reduced motion, and always under `off` (see [Motion](#motion))
 - High contrast mode: `.high-contrast` class available
 - Focus rings: visible on keyboard navigation, hidden on mouse
 

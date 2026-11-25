@@ -83,6 +83,7 @@ import type { SessionEventSubscriber } from '@agent-harbor/webui-shared/lib/sse-
 import { isLinkSpansEvent, type LinkSpansEvent } from '@agent-harbor/rest-client';
 import type { AgentQuestionAnswer, SessionEvent, SessionStatus } from '../../lib/api';
 import { SPAN_ACTIVITY } from '@agent-harbor/webui-shared/lib/hit-test';
+import { scrollBehavior } from '@agent-harbor/webui-shared/lib/motion';
 
 export interface ActivityFeedProps {
   /** The agent's display name (the session's model, else its agent). */
@@ -757,7 +758,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
   );
   const jumpToLatest = () => {
     handleJumpToLatest();
-    stick.resume('smooth');
+    stick.resume(scrollBehavior());
   };
   // The events that arrived since following stopped: the count on Jump to latest.
   const [eventsWhenPaused, setEventsWhenPaused] = createSignal(0);
