@@ -42,7 +42,7 @@ use tracing::{debug, info, warn};
 
 use crate::native_session_owner::{ClaudeRegistration, ClaudeRegistryReader};
 use crate::recorded_native_sessions::RecordedNativeSessionsLedger;
-use crate::session_watchers::discovery_wake::DiscoveryWake;
+use crate::session_watchers::discovery_wake::{DiscoveryRoot, DiscoveryWake};
 use crate::session_watchers::session_attribution::{
     AttributionLog, AttributionReason, AttributionRecord, OtherRecordings, SessionAttribution,
     SessionAttributor, descends_from, native_session_process_map,
@@ -340,6 +340,11 @@ pub struct NativeSessionWatchPlan {
     /// of watching its roots for changes (a test of the fallback taken when
     /// the roots cannot be watched).
     discovery_polling: Option<String>,
+    /// The daemon's task-manager socket, whose native-watch hub watches for
+    /// this discovery when it can (`specs/AHR-Event-Fusion.md` § "Discovery
+    /// wakeups through the daemon"). `None`: the discovery watches for
+    /// itself.
+    native_watch_socket: Option<PathBuf>,
     /// The attribution decisions discovery takes ([`Self::attribution_log`]).
     attribution: AttributionLog,
 }
@@ -353,6 +358,8 @@ pub struct DiscoveryStats {
     directories_read: AtomicU64,
     registry_entries_read: AtomicU64,
     polling: AtomicBool,
+    watch_events: Arc<AtomicU64>,
+    daemon_watch: AtomicBool,
 }
 
 impl DiscoveryStats {
@@ -378,6 +385,21 @@ impl DiscoveryStats {
     #[must_use]
     pub fn polling(&self) -> bool {
         self.polling.load(Ordering::Relaxed)
+    }
+
+    /// Whether the daemon's native-watch hub watches for this discovery now,
+    /// in place of its own watcher.
+    #[must_use]
+    pub fn daemon_watch(&self) -> bool {
+        self.daemon_watch.load(Ordering::Relaxed)
+    }
+
+    /// File-system events the discovery's watches received, whether or not
+    /// they called for a pass: what watching costs the recorder and the
+    /// host's notification service (an FSEvents or inotify delivery each).
+    #[must_use]
+    pub fn watch_events(&self) -> u64 {
+        self.watch_events.load(Ordering::Relaxed)
     }
 }
 
@@ -422,6 +444,15 @@ impl NativeSessionWatchPlan {
     #[must_use]
     pub fn discovery_stats(&self) -> Arc<DiscoveryStats> {
         Arc::clone(&self.discovery_stats)
+    }
+
+    /// Let the daemon at the task-manager socket `socket` watch for this
+    /// discovery (`specs/AHR-Event-Fusion.md` § "Discovery wakeups through
+    /// the daemon"). Discovery watches for itself whenever the daemon cannot.
+    #[must_use]
+    pub fn with_native_watch_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.native_watch_socket = socket;
+        self
     }
 
     /// Run discovery on its timer, as when its roots cannot be watched for
@@ -2446,6 +2477,7 @@ pub fn prepare_recorder_session_watcher_resuming(
         agentless_grace: DEFAULT_AGENTLESS_LEASE_GRACE,
         discovery_stats: Arc::new(DiscoveryStats::default()),
         discovery_polling: None,
+        native_watch_socket: None,
         attribution: AttributionLog::default(),
     })
 }
@@ -5309,6 +5341,37 @@ fn native_session_side_dirs(agent: &AgentType, roots: &[PathBuf]) -> Vec<(PathBu
     }
 }
 
+/// The roots discovery watches, each narrowed to what can hold this
+/// launch's sessions (`specs/AHR-Event-Fusion.md` § "Discovery wakeups"):
+/// Claude Code writes a session, its sub-agents' transcripts and its tool
+/// output in `projects/<slug of its working directory>`, so a Claude Code
+/// root is watched only there (for the launch's working directory as given
+/// and with symlinks resolved) and for its own entries. Every other agent's
+/// root is watched whole.
+fn discovery_roots(agent: &AgentType, plan: &NativeSessionWatchPlan) -> Vec<DiscoveryRoot> {
+    plan.roots
+        .iter()
+        .map(|root| match agent {
+            AgentType::ClaudeCode => {
+                let mut names = vec![crate::claude_code::session_store::claude_project_slug(
+                    &plan.expected_cwd,
+                )];
+                let canonical = crate::claude_code::session_store::claude_project_dir_for_cwd(
+                    &plan.expected_cwd,
+                );
+                if !names.contains(&canonical) {
+                    names.push(canonical);
+                }
+                DiscoveryRoot {
+                    path: root.clone(),
+                    only: Some(names),
+                }
+            }
+            _ => DiscoveryRoot::whole(root.clone()),
+        })
+        .collect()
+}
+
 /// A rejection discovery need not repeat: the object it was made for, by
 /// its identity and its creation time (where the platform keeps one), so a
 /// new file that reuses a freed inode number is not taken for it.
@@ -5642,10 +5705,15 @@ async fn run_watch_loop(
     let stats = Arc::clone(&plan.discovery_stats);
     let side_dirs = native_session_side_dirs(&agent, &plan.roots);
     let mut wake = DiscoveryWake::new(
-        &plan.roots,
+        &discovery_roots(&agent, &plan),
         &side_dirs.iter().map(|(dir, _)| dir.clone()).collect::<Vec<_>>(),
         plan.discovery_polling.take(),
+        Arc::clone(&stats.watch_events),
     );
+    if let Some(resumed) = &plan.resumed {
+        wake.include_source(&resumed.path);
+    }
+    let mut daemon_watch_asked_at: Option<tokio::time::Instant> = None;
     let mut registry = ClaudeRegistryReader::new();
     let mut registration_lookup_deferred: bool;
     // Files a pass rejected for good: their complete ownership record names
@@ -5772,10 +5840,30 @@ async fn run_watch_loop(
         }
         let drain_requested = stop.load(Ordering::Relaxed);
 
+        // A source followed in a project directory of another name than
+        // the launch's is watched there too from now on.
+        for source in watched_sources.keys() {
+            wake.include_source(source);
+        }
+        // The daemon watches for this discovery when it can; asked again
+        // at most once per safety rescan while it does not.
+        if let Some(socket) = plan.native_watch_socket.clone() {
+            if !wake.daemon_watching()
+                && daemon_watch_asked_at
+                    .is_none_or(|at| at.elapsed() >= DISCOVERY_SAFETY_RESCAN_INTERVAL)
+            {
+                daemon_watch_asked_at = Some(tokio::time::Instant::now());
+                let session = format!("recorder {}", std::process::id());
+                if let Err(reason) = wake.subscribe_to_daemon(&socket, &session).await {
+                    debug!(%reason, "recorder session watcher: watching native session roots itself");
+                }
+            }
+        }
         // Watches first, then reads: a change after a watch is added is
         // reported, and one before it is seen by this pass.
         wake.ensure_watches();
         stats.polling.store(wake.polling(), Ordering::Relaxed);
+        stats.daemon_watch.store(wake.daemon_watching(), Ordering::Relaxed);
         stats.passes.fetch_add(1, Ordering::Relaxed);
         let pass_started_at = tokio::time::Instant::now();
         if pass_started_at.duration_since(settled_since) >= DISCOVERY_SAFETY_RESCAN_INTERVAL {
@@ -12123,7 +12211,14 @@ mod tests {
         let temp = tempfile::TempDir::new().context("create Claude fixture")?;
         let workspace = temp.path().join("workspace");
         let config = temp.path().join("claude-config");
-        let project = config.join("projects/project");
+        // Claude Code's project directory of the workspace: the only one
+        // discovery watches between passes.
+        let project =
+            config
+                .join("projects")
+                .join(crate::claude_code::session_store::claude_project_slug(
+                    &workspace,
+                ));
         let registry = config.join("sessions");
         for dir in [&workspace, &project, &registry] {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -12418,7 +12513,11 @@ mod tests {
         // One home per case: each plan holds the lease on its home and workspace.
         let home = |name: &str| -> Result<(PathBuf, Vec<(String, String)>)> {
             let config = temp.path().join(name);
-            let project = config.join("projects/project");
+            // Claude Code's project directory of the workspace: the only
+            // one discovery watches between passes.
+            let project = config.join("projects").join(
+                crate::claude_code::session_store::claude_project_slug(&workspace),
+            );
             std::fs::create_dir_all(&project).context("create Claude project")?;
             let watcher_env = env(&[(
                 "CLAUDE_CONFIG_DIR",
@@ -14676,7 +14775,7 @@ mod tests {
             first_pass(&started.stats).await?;
             tokio::time::sleep(Duration::from_secs(1)).await;
             let session_id = uuid::Uuid::new_v4().to_string();
-            let project = config.join("projects/new-project");
+            let project = own_project(&config, &workspace);
             std::fs::create_dir_all(&project).context("create the new project")?;
             let transcript = project.join(format!("{session_id}.jsonl"));
             let records = ["FIRST", "SECOND", "THIRD"]
@@ -14755,7 +14854,7 @@ mod tests {
             let mut started = start(&config, &workspace, None)?;
             first_pass(&started.stats).await?;
             let session_id = uuid::Uuid::new_v4().to_string();
-            let transcript = config.join(format!("projects/project-0/{session_id}.jsonl"));
+            let transcript = own_file(&config, &workspace, &format!("{session_id}.jsonl"))?;
             std::fs::write(&transcript, "").context("create the empty transcript")?;
             tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(1)).await;
             let passes = started.stats.passes();
@@ -14802,7 +14901,7 @@ mod tests {
             .context("stage the transcript")?;
             std::fs::rename(
                 &staged,
-                config.join(format!("projects/project-1/{session_id}.jsonl")),
+                own_file(&config, &workspace, &format!("{session_id}.jsonl"))?,
             )
             .context("rename the transcript into the root")?;
             let seen = next_message(&mut started.events, Duration::from_secs(5)).await;
@@ -14861,9 +14960,9 @@ mod tests {
             let mut started = start(&config, &workspace, None)?;
             first_pass(&started.stats).await?;
             let session_id = uuid::Uuid::new_v4().to_string();
-            let project = config.join("projects/project-0");
+            let project = own_project(&config, &workspace);
             std::fs::write(
-                project.join(format!("{session_id}.jsonl")),
+                own_file(&config, &workspace, &format!("{session_id}.jsonl"))?,
                 claude_user_message_with_lineage(&workspace, &session_id, false, None, "MAIN"),
             )
             .context("write the main transcript")?;
@@ -14913,7 +15012,7 @@ mod tests {
             first_pass(&started.stats).await?;
             tokio::time::sleep(Duration::from_secs(1)).await;
             let session_id = uuid::Uuid::new_v4().to_string();
-            let project = config.join("projects/late");
+            let project = own_project(&config, &workspace);
             std::fs::create_dir_all(&project).context("create the root")?;
             std::fs::write(
                 project.join(format!("{session_id}.jsonl")),
@@ -14972,7 +15071,7 @@ mod tests {
             // Our own session is still found.
             let session_id = uuid::Uuid::new_v4().to_string();
             std::fs::write(
-                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                own_file(&config, &workspace, &format!("{session_id}.jsonl"))?,
                 claude_user_message_with_lineage(&workspace, &session_id, false, None, "OURS"),
             )
             .context("write our transcript")?;
@@ -14986,6 +15085,406 @@ mod tests {
             anyhow::ensure!(
                 seen.as_deref() == Some("OURS"),
                 "our transcript was not found after the foreign appends: {seen:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// The project directory Claude Code keeps `workspace`'s sessions in.
+        fn own_project(config: &Path, workspace: &Path) -> PathBuf {
+            config
+                .join("projects")
+                .join(crate::claude_code::session_store::claude_project_dir_for_cwd(workspace))
+        }
+
+        /// `name` in `workspace`'s project directory, which is created.
+        fn own_file(config: &Path, workspace: &Path, name: &str) -> Result<PathBuf> {
+            let project = own_project(config, workspace);
+            std::fs::create_dir_all(&project).context("create the workspace's project")?;
+            Ok(project.join(name))
+        }
+
+        /// Other sessions of the home write all the time, each in its own
+        /// workspace's project directory: appends, new transcripts, a
+        /// sub-agent's transcript in a new directory. A recorder receives
+        /// none of it, not as a pass and not as a file-system event: on a host
+        /// of a hundred sessions, a watch that received every session's writes
+        /// cost every recorder (and macOS's fseventsd, once per watcher) a
+        /// hundred deliveries per write. A new project directory of another
+        /// workspace is an entry of `projects` the recorder may receive, and
+        /// it wakes no pass. The recorder's own session, written afterwards in
+        /// its own project directory, is still found.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn other_sessions_writes_do_not_reach_idle_discovery() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-other-sessions-writes")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 6, 2, 2)?;
+            let workspace = temp.path().join("ws");
+            let mut started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            // FSEvents delivers a second after a change: let the start's own
+            // reads and the first lease refresh go by.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let (events, passes) = (started.stats.watch_events(), started.stats.passes());
+            let elsewhere = temp.path().join("elsewhere");
+            for round in 0..10 {
+                for project in 0..6 {
+                    let dir = config.join(format!("projects/project-{project}"));
+                    let session_id = uuid::Uuid::new_v4().to_string();
+                    let line = claude_user_message_with_lineage(
+                        &elsewhere,
+                        &session_id,
+                        false,
+                        None,
+                        &format!("OTHER_{round}_{project}"),
+                    );
+                    let existing = std::fs::read_dir(&dir)
+                        .context("list another project")?
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.path())
+                        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+                        .context("another project has a transcript")?;
+                    append(&existing, &line)?;
+                    if round % 3 == 0 {
+                        std::fs::write(dir.join(format!("{session_id}.jsonl")), &line)
+                            .context("write another session's transcript")?;
+                        let subagents = dir.join(&session_id).join("subagents");
+                        std::fs::create_dir_all(&subagents)
+                            .context("create another session's sub-agent directory")?;
+                        std::fs::write(subagents.join("agent-a.jsonl"), &line)
+                            .context("write another session's sub-agent transcript")?;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let received = started.stats.watch_events() - events;
+            let woken = started.stats.passes() - passes;
+            log.append(format!("events_received={received} passes={woken}"))?;
+            anyhow::ensure!(
+                received == 0 && woken == 0,
+                "other sessions' writes reached idle discovery: {received} file-system events, \
+                 {woken} passes; {}",
+                log.failure_hint()
+            );
+            // A new project directory of another workspace wakes no pass.
+            let other = config.join("projects/-another-workspace");
+            std::fs::create_dir_all(&other).context("create another project directory")?;
+            std::fs::write(
+                other.join(format!("{}.jsonl", uuid::Uuid::new_v4())),
+                claude_user_message(&elsewhere, "ELSEWHERE"),
+            )
+            .context("write in another project directory")?;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let woken = started.stats.passes() - passes;
+            log.append(format!("passes_after_another_project={woken}"))?;
+            anyhow::ensure!(
+                woken == 0,
+                "another workspace's new project directory woke {woken} passes; {}",
+                log.failure_hint()
+            );
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let own = own_project(&config, &workspace);
+            std::fs::create_dir_all(&own).context("create our project directory")?;
+            std::fs::write(
+                own.join(format!("{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "OURS"),
+            )
+            .context("write our transcript")?;
+            let seen = next_message(&mut started.events, Duration::from_secs(5)).await;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                seen.as_deref() == Some("OURS"),
+                "our transcript was not found: {seen:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// The recorder's own project directory does not exist at launch (a
+        /// workspace Claude Code has not run in): its creation wakes
+        /// discovery, which watches it from then on, and the session in it,
+        /// and a sub-agent transcript the session starts later in a new
+        /// directory below it, are forwarded.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_project_directory_created_after_launch_wakes_idle_discovery() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-late-project-directory")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let config = claude_home(temp.path(), 2, 2, 2)?;
+            let workspace = temp.path().join("ws");
+            let mut started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let own = own_project(&config, &workspace);
+            anyhow::ensure!(
+                !own.exists(),
+                "the fixture has no project directory of ours"
+            );
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::create_dir_all(&own).context("create our project directory")?;
+            std::fs::write(
+                own.join(format!("{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "MAIN"),
+            )
+            .context("write our transcript")?;
+            let main = next_message(&mut started.events, Duration::from_secs(5)).await;
+            log.append(format!("main={main:?} passes={}", started.stats.passes()))?;
+            anyhow::ensure!(
+                main.as_deref() == Some("MAIN"),
+                "the session in the new project directory was not found: {main:?}; {}",
+                log.failure_hint()
+            );
+            let subagents = own.join(&session_id).join("subagents");
+            std::fs::create_dir_all(&subagents).context("create the sub-agent directory")?;
+            std::fs::write(
+                subagents.join("agent-a1.jsonl"),
+                claude_user_message_with_lineage(
+                    &workspace,
+                    &session_id,
+                    true,
+                    Some("a1"),
+                    "SUBAGENT",
+                ),
+            )
+            .context("write the sub-agent transcript")?;
+            let sub = next_message(&mut started.events, Duration::from_secs(5)).await;
+            started.stop.store(true, Ordering::Relaxed);
+            log.append(format!("sub={sub:?}"))?;
+            anyhow::ensure!(
+                sub.as_deref() == Some("SUBAGENT"),
+                "the sub-agent transcript was not found: {sub:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// A daemon's task-manager socket serving only native-watch
+        /// subscribers through one hub, as the daemon does
+        /// (`ah_server::recorder::RecordingAggregator`); the test stands in
+        /// for the daemon's other connections, which these tests do not
+        /// make. Dropping the returned task stops it.
+        struct TestDaemon {
+            socket: PathBuf,
+            hub: crate::session_watchers::native_watch_hub::NativeWatchHub,
+            accept: tokio::task::JoinHandle<()>,
+            served: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+        }
+
+        impl TestDaemon {
+            fn start(dir: &Path) -> Result<Self> {
+                use crate::session_watchers::native_watch_hub::{
+                    NativeWatchHub, serve_native_watch_subscriber,
+                };
+                let socket = dir.join("task-manager.sock");
+                let mut listener = ah_ipc::IpcListener::bind(&socket).context("bind the socket")?;
+                let hub = NativeWatchHub::spawn();
+                let served = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let accept = {
+                    let hub = hub.clone();
+                    let served = Arc::clone(&served);
+                    tokio::spawn(async move {
+                        while let Ok(mut stream) = listener.accept().await {
+                            let hub = hub.clone();
+                            let task = tokio::spawn(async move {
+                                if let Ok(ah_core::task_manager_wire::TaskManagerMessage::RegisterNativeWatchSubscriber(first)) =
+                                    ah_core::task_manager_wire::TaskManagerMessage::read_from(&mut stream).await
+                                {
+                                    let _ = serve_native_watch_subscriber(&hub, stream, &first).await;
+                                }
+                            });
+                            if let Ok(mut served) = served.lock() {
+                                served.push(task);
+                            }
+                        }
+                    })
+                };
+                Ok(Self {
+                    socket,
+                    hub,
+                    accept,
+                    served,
+                })
+            }
+
+            /// The daemon goes away: its listener and every subscriber
+            /// connection close.
+            fn stop(&self) {
+                self.accept.abort();
+                if let Ok(served) = self.served.lock() {
+                    for task in served.iter() {
+                        task.abort();
+                    }
+                }
+            }
+        }
+
+        fn start_with_daemon(config: &Path, workspace: &Path, socket: &Path) -> Result<Started> {
+            std::fs::create_dir_all(workspace).context("create the workspace")?;
+            let watcher_env = env(&[(
+                "CLAUDE_CONFIG_DIR",
+                config.to_str().context("UTF-8 config dir")?,
+            )]);
+            let plan =
+                prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, workspace)?
+                    .with_agent_pid(Some(std::process::id()))
+                    .with_native_watch_socket(Some(socket.to_path_buf()));
+            let stats = plan.discovery_stats();
+            let stop = Arc::new(AtomicBool::new(false));
+            let events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+                .context("Claude Code has a recorder watcher")?;
+            Ok(Started {
+                stats,
+                events,
+                stop,
+            })
+        }
+
+        /// The operator's decision (2026-11-25): the daemon watches once per
+        /// host. Three recordings of one home subscribe to the daemon: the
+        /// host holds the hub's one watcher and none of the recordings
+        /// watches for itself; another session's writes reach none of them
+        /// (not as a nudge, not as a pass); a recording's own new session
+        /// and a later write to it are still found, through the daemon.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn recordings_subscribed_to_the_daemon_share_its_one_watch() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-daemon-watch")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let base = std::fs::canonicalize(temp.path()).context("canonical fixture")?;
+            let config = claude_home(&base, 4, 2, 2)?;
+            let daemon = TestDaemon::start(&base)?;
+            let mut started = Vec::new();
+            for index in 0..3 {
+                started.push(start_with_daemon(
+                    &config,
+                    &base.join(format!("ws-{index}")),
+                    &daemon.socket,
+                )?);
+            }
+            for watcher in &started {
+                first_pass(&watcher.stats).await?;
+            }
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let subscribed = started.iter().filter(|watcher| watcher.stats.daemon_watch()).count();
+            log.append(format!(
+                "subscribed={subscribed} hub_watchers={}",
+                daemon.hub.stats().watchers()
+            ))?;
+            anyhow::ensure!(
+                subscribed == 3 && daemon.hub.stats().watchers() == 1,
+                "every recording subscribes and the host holds one watcher: {subscribed} \
+                 subscribed, {} watchers; {}",
+                daemon.hub.stats().watchers(),
+                log.failure_hint()
+            );
+            let before = started
+                .iter()
+                .map(|watcher| (watcher.stats.watch_events(), watcher.stats.passes()))
+                .collect::<Vec<_>>();
+            // Another workspace's session writes all the time.
+            let elsewhere = base.join("elsewhere");
+            let other = config.join("projects/project-0");
+            std::fs::write(
+                other.join("busy.jsonl"),
+                claude_user_message(&elsewhere, "OTHER"),
+            )
+            .context("start another session's transcript")?;
+            for index in 0..10 {
+                append(
+                    &other.join("busy.jsonl"),
+                    &claude_user_message(&elsewhere, &format!("OTHER_{index}")),
+                )?;
+            }
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            for (watcher, (events, passes)) in started.iter().zip(&before) {
+                let received = watcher.stats.watch_events() - events;
+                let woken = watcher.stats.passes() - passes;
+                anyhow::ensure!(
+                    received == 0 && woken == 0,
+                    "another session's writes reached a subscribed recording: {received} \
+                     nudges, {woken} passes; {}",
+                    log.failure_hint()
+                );
+            }
+            // Recording 0's own session, in its own project directory.
+            let workspace = base.join("ws-0");
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let transcript = own_file(&config, &workspace, &format!("{session_id}.jsonl"))?;
+            std::fs::write(
+                &transcript,
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "FIRST"),
+            )
+            .context("write our transcript")?;
+            let first = next_message(&mut started[0].events, Duration::from_secs(8)).await;
+            append(
+                &transcript,
+                &claude_user_message_with_lineage(&workspace, &session_id, false, None, "SECOND"),
+            )?;
+            let second = next_message(&mut started[0].events, Duration::from_secs(8)).await;
+            log.append(format!("first={first:?} second={second:?}"))?;
+            for watcher in &started {
+                watcher.stop.store(true, Ordering::Relaxed);
+            }
+            daemon.stop();
+            anyhow::ensure!(
+                first.as_deref() == Some("FIRST") && second.as_deref() == Some("SECOND"),
+                "the recording's own session was not followed through the daemon: \
+                 {first:?} {second:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// The daemon goes away while a recording idles: the recording
+        /// watches for itself again (one full pass), and a session written
+        /// afterwards is found by its own watch.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_recording_watches_for_itself_when_the_daemon_goes_away() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-daemon-gone")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let base = std::fs::canonicalize(temp.path()).context("canonical fixture")?;
+            let config = claude_home(&base, 2, 2, 2)?;
+            let daemon = TestDaemon::start(&base)?;
+            let workspace = base.join("ws");
+            let mut started = start_with_daemon(&config, &workspace, &daemon.socket)?;
+            first_pass(&started.stats).await?;
+            anyhow::ensure!(
+                started.stats.daemon_watch(),
+                "the daemon watches; {}",
+                log.failure_hint()
+            );
+            daemon.stop();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while started.stats.daemon_watch() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            anyhow::ensure!(
+                !started.stats.daemon_watch(),
+                "the recording did not notice the daemon go; {}",
+                log.failure_hint()
+            );
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::write(
+                own_file(&config, &workspace, &format!("{session_id}.jsonl"))?,
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "AFTER"),
+            )
+            .context("write our transcript")?;
+            let seen = next_message(&mut started.events, Duration::from_secs(8)).await;
+            started.stop.store(true, Ordering::Relaxed);
+            log.append(format!(
+                "seen={seen:?} watch_events={}",
+                started.stats.watch_events()
+            ))?;
+            anyhow::ensure!(
+                seen.as_deref() == Some("AFTER"),
+                "the session written after the daemon went was not found: {seen:?}; {}",
                 log.failure_hint()
             );
             log.append("result=ok")?;
@@ -15013,7 +15512,7 @@ mod tests {
             let timer_passes = started.stats.passes() - passes;
             let session_id = uuid::Uuid::new_v4().to_string();
             std::fs::write(
-                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                own_file(&config, &workspace, &format!("{session_id}.jsonl"))?,
                 claude_user_message_with_lineage(&workspace, &session_id, false, None, "POLLED"),
             )
             .context("write the transcript")?;
@@ -15102,7 +15601,7 @@ mod tests {
             first_pass(&started.stats).await?;
             let session_id = uuid::Uuid::new_v4().to_string();
             std::fs::write(
-                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                own_file(&config, &workspace, &format!("{session_id}.jsonl"))?,
                 claude_user_message_with_lineage(&workspace, &session_id, false, None, "MAIN"),
             )
             .context("write the main transcript")?;
@@ -15164,7 +15663,7 @@ mod tests {
             first_pass(&second.stats).await?;
             let session_id = uuid::Uuid::new_v4().to_string();
             std::fs::write(
-                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                own_file(&config, &workspace, &format!("{session_id}.jsonl"))?,
                 claude_user_message_with_lineage(&workspace, &session_id, false, None, "UNMAPPED"),
             )
             .context("write an unmapped transcript")?;
@@ -15217,7 +15716,7 @@ mod tests {
             )
             .context("register the session for another process")?;
             std::fs::write(
-                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                own_file(&config, &workspace, &format!("{session_id}.jsonl"))?,
                 claude_user_message_with_lineage(&workspace, &session_id, false, None, "ANOTHER"),
             )
             .context("write another process's transcript")?;
@@ -15258,7 +15757,7 @@ mod tests {
             first_pass(&second.stats).await?;
             let session_id = uuid::Uuid::new_v4().to_string();
             std::fs::write(
-                config.join(format!("projects/project-0/{session_id}.jsonl")),
+                own_file(&config, &workspace, &format!("{session_id}.jsonl"))?,
                 claude_user_message_with_lineage(&workspace, &session_id, false, None, "UNMAPPED"),
             )
             .context("write an unmapped transcript")?;
@@ -15308,9 +15807,9 @@ mod tests {
             let workspace = temp.path().join("ws");
             let started = start(&config, &workspace, None)?;
             first_pass(&started.stats).await?;
-            std::fs::write(config.join("projects/project-0/empty-forever.jsonl"), "")
+            std::fs::write(own_file(&config, &workspace, "empty-forever.jsonl")?, "")
                 .context("create an empty transcript")?;
-            let tool_results = config.join("projects/project-1/other-session/tool-results");
+            let tool_results = own_project(&config, &workspace).join("other-session/tool-results");
             std::fs::create_dir_all(&tool_results).context("create a tool-results directory")?;
             tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(1)).await;
             let passes = started.stats.passes();

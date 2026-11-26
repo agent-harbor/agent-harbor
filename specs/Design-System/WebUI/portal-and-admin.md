@@ -326,7 +326,14 @@ SET-1–SET-35.
 - **PORT-110** Tokens only; the component files' hard-coded palettes
   (`green-400/500`, `red-300/400/500`, `yellow-400`, `amber-400`,
   `emerald-400`, `cyan-300/400`, `gray-*`, `white/[0.02]`, `bg-black/20`,
-  `teal-600`) are each a finding.
+  `teal-600`) are each a finding. The hosted pages in `platform/src` follow the same
+  rule (migrated 2026-11-25; the operator: "You can work on platform pages,
+  sure."): status, role and plan badges are the shared `.chip .chip-<tone>`
+  (hue to role: red error, yellow/orange warning, amber waiting, green
+  success, cyan active, purple queued), banners the status `-bg` tint with
+  the `-text` tone, destructive actions `.btn-danger`; a page's heading is an
+  `h2` without mono under the top bar's title (PORT-2), and the page stories
+  render in the app's portal and admin layouts.
 - **PORT-111** Text ≥ 4.5:1 in both themes; status words never in light-tinted
   text on a tinted pill unless ≥ 4.5:1 (SET-32).
 - **PORT-112** Control and table-frame boundaries ≥ 3:1 where they delimit a
@@ -424,7 +431,7 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 `components-marketplace-marketplaceframework--with-installed` and
 `admin-fleetdashboard--healthy-fleet` at 1280 and 1600, both themes, beside
 `pages-settings--default`, the account-limits story and
-`sign-in-password--default`.
+`pages-sign-in--password`.
 
 ### Hosted consistency set (`secondary-pages`, informational)
 

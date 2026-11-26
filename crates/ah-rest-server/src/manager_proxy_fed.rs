@@ -244,6 +244,10 @@ impl ProxyFedBaselineHost {
             state_dir: baseline.state_dir.clone(),
             fork_conversation: (kind == ManagerFeedLaunchKind::Fork)
                 .then(|| uuid::Uuid::new_v4().hyphenated().to_string()),
+            // The host's own baselines run in its fixed directory with the
+            // server's environment; a baseline launched from the command
+            // line names its launch configuration.
+            launch_config: None,
         };
         let mut settings = serde_json::Map::new();
         settings.insert(SETTING_MANAGER_FEED.to_string(), launch.to_setting());

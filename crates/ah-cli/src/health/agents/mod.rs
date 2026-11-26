@@ -11,6 +11,7 @@ mod copilot;
 mod cursor;
 mod gemini;
 mod grok;
+mod minimax_code;
 
 pub use agy::check_agy_health;
 pub use amp::check_amp_health;
@@ -20,6 +21,7 @@ pub use copilot::check_copilot_health;
 pub use cursor::check_cursor_health;
 pub use gemini::check_gemini_health;
 pub use grok::check_grok_health;
+pub use minimax_code::check_minimax_code_health;
 
 use crate::health::types::AgentHealthStatus;
 use tracing::{debug, info, warn};
@@ -43,6 +45,7 @@ pub async fn collect_agent_health(supported_agents: Option<&[String]>) -> Vec<Ag
             "copilot" => check_copilot_health().await,
             "gemini" => check_gemini_health().await,
             "grok" => check_grok_health().await,
+            "minimax-code" => check_minimax_code_health().await,
             "amp" => check_amp_health().await,
             "agy" => check_agy_health().await,
             other => {
@@ -95,6 +98,7 @@ fn get_agents_to_check(supported_agents: Option<&[String]>) -> Vec<String> {
             "copilot".to_string(),
             "gemini".to_string(),
             "grok".to_string(),
+            "minimax-code".to_string(),
             "amp".to_string(),
             "agy".to_string(),
         ]
@@ -119,6 +123,16 @@ mod tests {
         assert!(
             agents.iter().any(|agent| agent == "grok"),
             "default health agent probes should include Grok Build"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn default_agent_health_checks_include_minimax_code() {
+        let agents = get_agents_to_check(None);
+        assert!(
+            agents.iter().any(|agent| agent == "minimax-code"),
+            "default health agent probes should include MiniMax Code"
         );
     }
 

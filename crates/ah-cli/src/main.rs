@@ -257,6 +257,17 @@ fn main() -> Result<()> {
     {
         std::process::exit(code);
     }
+    // The status line and the recorder-only hooks an agent runs at every
+    // update and turn edge (`ah agent status-line`, `ah agent fs snapshot
+    // --activity/--subagent`, `ah agent turn-boundary`): dispatched here, on
+    // a current-thread runtime, before the command-line grammar, the
+    // configuration, logging and the lease sweep, none of which they use
+    // (`ah_cli::hook_fast_path`; `specs/Auto-Daemonization.md` R5). After the
+    // process-start duties above: the inherited key and launch secrets are
+    // already out of this process's reach and its children's.
+    if let Some(code) = ah_cli::hook_fast_path::run_if_requested(&arguments) {
+        std::process::exit(code);
+    }
     // A daemon takes its secrets out of its own environment before anything can
     // start a thread, so that no process it starts inherits one, whatever crate
     // builds the command (`ah_proc_contain::server_secrets::take_at_server_start`;
@@ -340,6 +351,19 @@ fn main() -> Result<()> {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error}");
             std::process::exit(ah_cli::agent_manager_cmd::ManagerOnlyRefused::EXIT_STATUS);
+        }
+        // `ah cloud` prints its error in the command's output form (JSON on
+        // stdout under `--json`) and exits with the code of the spec's table
+        // (specs/3rd-Party-Agents/Claude-Code-Web.md § Commands).
+        if let Some(failed) = error.downcast_ref::<ah_cli::cloud::commands::CloudCommandFailed>() {
+            use std::io::Write as _;
+            if failed.json {
+                let _ = writeln!(std::io::stdout(), "{}", failed.to_json());
+                let _ = std::io::stdout().flush();
+            } else {
+                let _ = writeln!(std::io::stderr(), "Error: {failed}");
+            }
+            std::process::exit(failed.exit_status());
         }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
@@ -440,6 +464,18 @@ async fn run() -> Result<()> {
         // that read the environment.
         unsafe {
             std::env::set_var("AH_API_BASE_URL", api_base_url);
+        }
+    }
+
+    // The per-user daemon's in-place hand-over (`ah_server::exec_handover`,
+    // `specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)"): before
+    // anything else, an image started by an in-place exec takes the sockets
+    // passed to it, and a restart after a new build died before it was ready
+    // runs the previous build instead (this call then does not return).
+    #[cfg(unix)]
+    if let Some(Commands::Server(args)) = &cli.command {
+        if let Some(pid_file) = args.in_place_daemon_pid_file() {
+            ah_server::exec_handover::startup(&pid_file);
         }
     }
 
@@ -704,14 +740,14 @@ async fn run() -> Result<()> {
 
     // Reap what a crashed Agent Harbor left running, before this command does
     // anything of its own (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
-    // Guarantees" item 3). Bounded, because every `ah` invocation runs it: in
-    // the ordinary case — nothing crashed — it is one read of an empty
-    // directory, and a sweep that cannot finish in its budget leaves the rest
-    // for the next one rather than delaying the command the user typed.
+    // Guarantees" item 3) — when it is due: the daemon sweeps on its own
+    // period and stamps the lease directory, and without a daemon the host's
+    // processes sweep at most once per interval between them, so the ordinary
+    // cost is one `stat` (`specs/Auto-Daemonization.md` R5). Bounded: a sweep
+    // that cannot finish in its budget leaves the rest, and the directory
+    // due, for the next one rather than delaying the command the user typed.
     #[cfg(unix)]
-    ah_cli::live_anti_halting::reap_orphaned_processes(
-        ah_cli::live_anti_halting::CLI_STARTUP_REAP_BUDGET,
-    );
+    ah_cli::live_anti_halting::reap_orphaned_processes_if_due();
 
     // Helper function to get TUI dependencies for record/replay commands
     async fn get_record_tui_dependencies(
@@ -1363,6 +1399,13 @@ async fn run() -> Result<()> {
             ah_cli::inbox_cmd::handle_inbox_command(subcommand, &config_result.config, cli.json)
                 .await
         }
+        Some(Commands::Cloud { subcommand }) => ah_cli::cloud::commands::handle_cloud_command(
+            subcommand,
+            &config_result.config,
+            cli.json,
+        )
+        .await
+        .map_err(anyhow::Error::new),
         Some(Commands::Proposals { subcommand }) => {
             ah_cli::proposals_cmd::handle_proposals_command(
                 subcommand,

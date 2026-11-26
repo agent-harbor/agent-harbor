@@ -33,13 +33,19 @@ import {
 import { OpenedFileReadonly } from '../../components/task-details/OpenedFileReadonly';
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
-import { ActivityFeed } from '../../components/task-details/ActivityFeed';
+import { ActivityFeed, type ForkSlot } from '../../components/task-details/ActivityFeed';
+import { Relocatable } from './Relocatable';
 import { GuiStyleMenuButton } from '../../components/task-details/GuiStyleControl';
 import { StartingPointCard } from '@agent-harbor/webui-shared/components/task-details/cards/StartingPointCard';
+import { ContractionPanel } from '@agent-harbor/webui-shared/components/task-details/cards/ContractionPanel';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
-import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+import {
+  API_EQUIVALENT_LABEL,
+  API_EQUIVALENT_TOOLTIP,
+  withoutByModel,
+} from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import { useInbox } from '../../contexts/InboxContext';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
@@ -142,7 +148,7 @@ function ExportButton(props: {
       disabled={props.disabled}
       type="button"
       title={props.title}
-      class="inline-flex h-7 flex-none items-center gap-1 rounded-md px-2 text-xs text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50"
+      class="inline-flex h-7 flex-none items-center gap-1 rounded-md px-2 text-xs text-secondary transition-colors duration-fast hover:bg-surface-hover hover:text-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50"
       data-testid={props.testId}
     >
       <Show
@@ -363,6 +369,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     contextFilesTotalCount,
     contextReconstructionHint,
     startingPointEvent,
+    contractionPanel,
     domainApprovals,
     exportError,
     exportingFormat,
@@ -398,6 +405,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     active,
     handleSubmitPrompt,
     handleTimelineBranch,
+    cancelPendingBranch,
+    pendingForkCardId,
     healthChips,
     historyStepUp,
     initialActivityEvents,
@@ -658,6 +667,36 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // form stops above it (QuestionStrip `bottomEdge`).
   const [centerDock, setCenterDock] = createSignal<HTMLDivElement>();
 
+  // The inline fork composer (TDP-AREQ7, CARD-36, FST-B-57; the operator,
+  // 2026-11-25: "clicking fork here was supposed to move the insturction card
+  // to the position where the fork starts"). While a fork is pending at a
+  // feed row and the feed is shown, the one Instructions Card stands in the
+  // feed's slot at the fork point (moved, not remounted: the draft, the
+  // attachments and the caret come along); otherwise it is docked at the
+  // bottom. The bottom slot is left empty: the card is always on screen
+  // (inline, or stuck to an edge of the feed), so a "composing above" bar
+  // there would only repeat it.
+  const [forkSlot, setForkSlot] = createSignal<ForkSlot | null>(null);
+  const inlineFork = () =>
+    centerView() === 'activity' && pendingBranchPoint() !== null ? forkSlot() : null;
+  // Its moves, said politely (the card's place is otherwise only seen).
+  const [forkAnnouncement, setForkAnnouncement] = createSignal('');
+  createEffect(
+    on(
+      inlineFork,
+      (slot, previous) => {
+        if (slot) setForkAnnouncement(`Composing a fork from ${slot.at}`);
+        else if (previous)
+          setForkAnnouncement(
+            pendingBranchPoint() === null
+              ? 'Fork cancelled: the composer is back at the bottom'
+              : 'The fork composer is at the bottom',
+          );
+      },
+      { defer: true },
+    ),
+  );
+
   // The activity feed's verbosity (AFP-AREQ4): the user's setting
   // (`ui.activity.verbosity`); the knob's change holds for this session's view
   // until another session is shown, unless it is saved.
@@ -893,8 +932,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     <Show when={modelSwitch.spend()}>
       {rows => (
         <section aria-label="Spend per model" data-testid="spend-by-model">
-          <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-            By model, with the sub-agents
+          {/* The per-model dollars are API-rate equivalents (WUI-AREQ1): labelled as the
+              cost popup labels its API-equivalent sections. */}
+          <h3
+            class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted"
+            title={API_EQUIVALENT_TOOLTIP}
+          >
+            By model, with the sub-agents ({API_EQUIVALENT_LABEL})
           </h3>
           <For each={rows()}>
             {row => (
@@ -1445,9 +1489,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           initialEvents={initialActivityEvents}
                           initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
                           leading={
-                            <Present when={startingPointEvent()}>
-                              {event => <StartingPointCard event={event()} />}
-                            </Present>
+                            <>
+                              <Present when={startingPointEvent()}>
+                                {event => <StartingPointCard event={event()} />}
+                              </Present>
+                              <Present when={contractionPanel()}>
+                                {panel => <ContractionPanel panel={panel()} />}
+                              </Present>
+                            </>
                           }
                           class="min-h-0 flex-1"
                           onAnswerQuestion={answerOwnedQuestion(
@@ -1470,6 +1519,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                             setStreamTerminalSessionId(focusedSessionId() ?? null)
                           }
                           onBranch={handleTimelineBranch}
+                          forkCardId={pendingForkCardId()}
+                          onForkSlot={setForkSlot}
                           onOpenFileLink={handleOpenFileLink}
                           onOpenInRawLlm={openInRawLlm}
                           verbosity={verbosity()}
@@ -1649,26 +1700,46 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     classList={{ 'border-t border-bdr-subtle': centerView() !== 'activity' }}
                     data-testid="instructions-card-host"
                     data-collapsed={centerView() !== 'activity' ? '' : undefined}
+                    data-fork-inline={inlineFork() ? '' : undefined}
                   >
-                    <InstructionsCard
-                      flush
-                      onSubmit={text => void handleSubmitPrompt(text)}
-                      {...(composerAutocomplete ? { autocomplete: composerAutocomplete } : {})}
-                      onStop={() => void handleStopFocusedSession()}
-                      isProcessing={false}
-                      isForkMode={pendingBranchPoint() !== null}
-                      {...(pendingBranchPoint() !== null
-                        ? { placeholder: 'Continue from selected timeline moment...' }
-                        : {})}
-                      submissionState={promptSubmissionState()}
-                      showModelSelector={false}
-                      collapsed={centerView() !== 'activity'}
-                      leading={viewSwitch()}
-                      center={usageGroup()}
-                      composerControls={composerControls()}
-                      collapsedControls={watchOnlyToggle()}
-                      attachments={attachmentChips()}
-                    />
+                    <Relocatable
+                      to={inlineFork()?.element}
+                      focusTarget={root =>
+                        root.querySelector<HTMLElement>('[data-testid="instructions-input"]')
+                      }
+                    >
+                      <InstructionsCard
+                        flush
+                        onSubmit={text => void handleSubmitPrompt(text)}
+                        {...(composerAutocomplete ? { autocomplete: composerAutocomplete } : {})}
+                        onStop={() => void handleStopFocusedSession()}
+                        isProcessing={false}
+                        isForkMode={pendingBranchPoint() !== null}
+                        onCancelFork={cancelPendingBranch}
+                        forkEdge={inlineFork()?.edge()}
+                        forkFrom={inlineFork()?.at}
+                        onRevealFork={() => inlineFork()?.reveal()}
+                        {...(pendingBranchPoint() !== null
+                          ? { placeholder: 'Continue from selected timeline moment...' }
+                          : {})}
+                        submissionState={promptSubmissionState()}
+                        showModelSelector={false}
+                        collapsed={centerView() !== 'activity'}
+                        leading={viewSwitch()}
+                        center={usageGroup()}
+                        composerControls={composerControls()}
+                        collapsedControls={watchOnlyToggle()}
+                        attachments={attachmentChips()}
+                      />
+                    </Relocatable>
+                  </div>
+                  <div
+                    class="sr-only"
+                    role="status"
+                    aria-live="polite"
+                    data-testid="fork-composer-announcer"
+                  >
+                    {forkAnnouncement()}
                   </div>
                 </div>
               </>

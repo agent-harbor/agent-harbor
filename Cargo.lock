@@ -28,9 +28,11 @@ dependencies = [
  "ah-agent-activity",
  "ah-agents",
  "ah-analytics",
+ "ah-cache-algebra",
  "ah-cli",
  "ah-config-types",
  "ah-core",
+ "ah-credentials",
  "ah-domain-types",
  "ah-egress-broker",
  "ah-execution-profiles",
@@ -45,6 +47,7 @@ dependencies = [
  "ah-manager-agent",
  "ah-migrate",
  "ah-mux-core",
+ "ah-named-starting-points",
  "ah-notification-routing",
  "ah-platform-api",
  "ah-proc-contain",
@@ -61,6 +64,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-server",
+ "ah-session-view",
  "ah-sudo-broker",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -268,6 +272,7 @@ dependencies = [
  "anti-halting-recorded-harness",
  "anyhow",
  "async-trait",
+ "ci-skip-tracker",
  "regex",
  "serde",
  "serde_json",
@@ -965,6 +970,7 @@ dependencies = [
  "exec-image-compat",
  "flate2",
  "fs2",
+ "fsevent-sys 4.1.0",
  "futures",
  "hex",
  "inotify",
@@ -1409,6 +1415,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-claude-cloud"
+version = "0.6.17"
+dependencies = [
+ "axum 0.7.9",
+ "chrono",
+ "dirs 5.0.1",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ah-cli"
 version = "0.6.17"
 dependencies = [
@@ -1439,6 +1462,7 @@ dependencies = [
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-browser-detect",
+ "ah-claude-cloud",
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
  "ah-cmdtrace-allowlist",
@@ -1477,6 +1501,7 @@ dependencies = [
  "ah-history-adapters",
  "ah-hub-metrics",
  "ah-identity-provider",
+ "ah-intents",
  "ah-ipc",
  "ah-key-custody",
  "ah-lib-loader",
@@ -1529,6 +1554,7 @@ dependencies = [
  "ah-scheduled-tasks-runtime",
  "ah-screen-activity",
  "ah-screen-archive",
+ "ah-secret-prompt",
  "ah-semantic-index",
  "ah-server",
  "ah-session-supervision",
@@ -1926,6 +1952,13 @@ dependencies = [
 [[package]]
 name = "ah-command-trace-shim-static"
 version = "0.6.17"
+
+[[package]]
+name = "ah-composer-complete"
+version = "0.6.17"
+dependencies = [
+ "nucleo-matcher",
+]
 
 [[package]]
 name = "ah-config-types"
@@ -2478,6 +2511,7 @@ dependencies = [
  "ah-lib-loader",
  "ah-org-context",
  "ah-process-output",
+ "ah-rest-api-contract",
  "ah-vault-crypto",
  "anyhow",
  "blake3",
@@ -2884,6 +2918,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-hub-loadgen"
+version = "0.6.17"
+dependencies = [
+ "ah-recorder",
+ "ah-rest-api-contract",
+ "anyhow",
+ "chrono",
+ "clap",
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ah-hub-metrics"
 version = "0.6.17"
 dependencies = [
@@ -2950,6 +3000,15 @@ dependencies = [
  "ah-llm-cost",
  "chrono",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ah-intents"
+version = "0.6.17"
+dependencies = [
+ "ah-config-types",
+ "ah-link-surface",
  "serde_json",
 ]
 
@@ -4213,6 +4272,7 @@ dependencies = [
  "ah-cache-algebra",
  "ah-cli",
  "ah-command-trace-proto",
+ "ah-composer-complete",
  "ah-config-types",
  "ah-connectivity",
  "ah-context-channel",
@@ -4647,6 +4707,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-secret-prompt"
+version = "0.6.17"
+dependencies = [
+ "libc",
+ "nix 0.30.1",
+ "windows-sys 0.60.2",
+ "zeroize",
+]
+
+[[package]]
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
@@ -4670,6 +4740,7 @@ name = "ah-server"
 version = "0.6.17"
 dependencies = [
  "ah-activation-store",
+ "ah-agents",
  "ah-badge-attribution",
  "ah-config-types",
  "ah-connectivity",
@@ -4680,6 +4751,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-logging",
+ "ah-memory-guard",
  "ah-notification-routing",
  "ah-passthrough-protocol",
  "ah-proc-contain",
@@ -4779,11 +4851,16 @@ dependencies = [
  "ah-domain-types",
  "ah-fs-snapshots",
  "ah-local-db",
+ "ah-proc-contain",
  "ah-recorder",
  "anyhow",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "which 7.0.3",
 ]
 
@@ -5004,6 +5081,7 @@ dependencies = [
  "ah-client-api",
  "ah-command-trace-proto",
  "ah-command-trace-server",
+ "ah-composer-complete",
  "ah-config-types",
  "ah-context-channel",
  "ah-core",

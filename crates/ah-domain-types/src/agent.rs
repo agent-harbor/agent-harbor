@@ -852,7 +852,9 @@ impl AgentSoftware {
     ///   uses `fix_tool_calling()` to remove orphaned requests with logging.
     /// - `SynthesizeAbortedResult`: Agent auto-generates an error result for the
     ///   dangling call. Codex v0.118.0 uses `ensure_call_outputs_present()` to
-    ///   create "aborted" outputs before sending to the API.
+    ///   create "aborted" outputs before sending to the API; ZCode 0.18.0's
+    ///   session-history hydrator answers a tool part left pending or running
+    ///   with `[Tool execution was interrupted before resume]`.
     /// - `SessionCorrupts`: Agent includes the dangling tool_use as-is and the API
     ///   rejects it with 400, making the session permanently broken. OpenCode v1.2.27
     ///   has this bug (anomalyco/opencode#21326).
@@ -862,6 +864,8 @@ impl AgentSoftware {
     /// - Codex 0.118.0: source analysis of `normalize.rs` in codex-rs
     /// - Goose 1.23.2: source analysis of `conversation/mod.rs` (fix_tool_calling)
     /// - OpenCode 1.2.27: confirmed via upstream GitHub issue #21326
+    /// - ZCode 0.18.0 (tag v4.0.0): source analysis of
+    ///   `packages/core/src/agent/session-history-hydrator.ts`
     ///
     /// For AHR → session file conversion, always synthesize error results for dangling
     /// tool calls to ensure compatibility with all agents.
@@ -870,7 +874,7 @@ impl AgentSoftware {
             Self::Claude | Self::Goose | Self::AntiGravity => {
                 InterruptedSubAgentResumeBehavior::DropDanglingCall
             }
-            Self::Codex => InterruptedSubAgentResumeBehavior::SynthesizeAbortedResult,
+            Self::Codex | Self::Zcode => InterruptedSubAgentResumeBehavior::SynthesizeAbortedResult,
             Self::Opencode => InterruptedSubAgentResumeBehavior::SessionCorrupts,
             _ => InterruptedSubAgentResumeBehavior::NotApplicable,
         }
@@ -3898,7 +3902,7 @@ mod tests {
         assert_eq!(zcode.upstream_provider_id(), None);
         assert_eq!(
             zcode.interrupted_subagent_resume_behavior(),
-            InterruptedSubAgentResumeBehavior::NotApplicable
+            InterruptedSubAgentResumeBehavior::SynthesizeAbortedResult
         );
         let credentials = zcode.credential_switching_capability();
         assert_eq!(

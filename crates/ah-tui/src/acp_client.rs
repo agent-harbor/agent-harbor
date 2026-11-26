@@ -2116,10 +2116,22 @@ enum DirectSocketOwner {
     /// starting" is the expected state of that wait, not a sign that nothing
     /// will bind the socket.
     ///
+    /// `launch_observed` is whether `ah agent start` could observe that
+    /// daemon's state when it chose the route
+    /// ([`TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV`]). It decides what
+    /// this client makes of a view of the daemon with no lock file in it
+    /// ([`ah_server::client::DaemonStartState::Unobservable`]): with the
+    /// launch having seen the daemon's state, the view is one a sandbox hides
+    /// and is waited out like a daemon being started; without, no daemon was
+    /// ever run or started there, and it is no daemon running or being
+    /// started.
+    ///
     /// [`TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV`]: ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV
+    /// [`TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV`]: ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV
     Daemon {
         pid_file: PathBuf,
         recorder_spawns: bool,
+        launch_observed: bool,
     },
 }
 
@@ -2138,6 +2150,12 @@ impl DirectSocketOwner {
                 // (`ah_server::client::ensure_daemon_running`): set at all
                 // means set.
                 recorder_spawns: var(ah_server::client::NO_AUTOSPAWN_ENV_VAR).is_none(),
+                // Only `ah agent start` sets it, to `1`; anything else (an
+                // older launcher) is a launch that did not see the daemon.
+                launch_observed: var(
+                    ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV,
+                )
+                .is_some_and(|observed| observed == "1"),
             },
             _ => Self::Caller,
         }
@@ -2297,6 +2315,13 @@ impl DirectSocketWait {
                 ..
             }
         );
+        let launch_observed = matches!(
+            self.owner,
+            DirectSocketOwner::Daemon {
+                launch_observed: true,
+                ..
+            }
+        );
         let Some(daemon) = daemon else {
             return DirectSocketWaitStep::Retry;
         };
@@ -2321,11 +2346,12 @@ impl DirectSocketWait {
         match &daemon {
             DaemonStartState::Running {
                 published: Some(published),
-            } if !published.task_manager_sock.as_deref().is_some_and(|served| {
+            } if !published.task_manager_socks().iter().any(|served| {
+                // Either socket of an `AH_HOME` daemon (AD-AREQ10).
                 ah_core::task_manager_wire::same_socket_path(served, socket)
             }) =>
             {
-                return waited_for(match &published.task_manager_sock {
+                return waited_for(match published.preferred_task_manager_sock() {
                     Some(served) => format!(
                         "the running daemon (pid {}) serves task-manager socket {} instead",
                         published.pid,
@@ -2346,7 +2372,11 @@ impl DirectSocketWait {
                 self.daemon_active = true;
                 self.last_daemon_activity = now;
             }
-            DaemonStartState::Unobservable => {
+            // No lock file is visible from here, but the launch saw the
+            // daemon's state: a sandbox hides it from this client, which can
+            // no longer tell a daemon being started from one that is gone,
+            // and waits as for the former.
+            DaemonStartState::Unobservable if launch_observed => {
                 self.last_daemon_activity = now;
             }
             // With auto-spawn disabled the recorder waits its whole discovery
@@ -2357,8 +2387,15 @@ impl DirectSocketWait {
             // recorder does — this budget is the recorder's discovery budget —
             // instead of giving up on a launch the recorder would still
             // complete.
-            DaemonStartState::Absent if !recorder_spawns => {}
-            DaemonStartState::Absent => {
+            //
+            // An unobservable daemon the launch did not see either is one
+            // nobody has run or started at its PID file yet: no daemon running
+            // or being started, like an absent one. Waited for only through
+            // the same absence grace, which covers a recorder that has not yet
+            // taken the spawn lock; before this it was waited for until the
+            // budget, past the ACP client's watchdog.
+            DaemonStartState::Absent | DaemonStartState::Unobservable if !recorder_spawns => {}
+            DaemonStartState::Absent | DaemonStartState::Unobservable => {
                 if std::mem::take(&mut self.daemon_active) {
                     self.ended_start_attempts += 1;
                 }
@@ -2387,7 +2424,12 @@ impl DirectSocketWait {
                         ),
                         None => format!(
                             "no daemon has been running or starting for {absent_for:.1?}; the \
-                             daemon never started"
+                             daemon never started{}",
+                            if daemon == DaemonStartState::Unobservable {
+                                " (no daemon lock file exists beside its PID file)"
+                            } else {
+                                ""
+                            }
                         ),
                     });
                 }
@@ -4693,6 +4735,7 @@ mod tests {
                 super::DirectSocketOwner::Daemon {
                     pid_file: pid_file.clone(),
                     recorder_spawns: true,
+                    launch_observed: true,
                 },
                 tokio::time::Instant::now(),
             )
@@ -4810,6 +4853,7 @@ mod tests {
                 super::DirectSocketOwner::Daemon {
                     pid_file: pid_file.clone(),
                     recorder_spawns: true,
+                    launch_observed: true,
                 },
                 tokio::time::Instant::now(),
             )
@@ -4854,9 +4898,14 @@ mod tests {
         use ah_server::client::DaemonStartState::{Absent, Running, Starting, Unobservable};
         let mut log = FailureLog::new("direct-socket-wait-rules");
         let socket = PathBuf::from("/run/ah/task-manager.sock");
+        // The launch saw the daemon's state, as it does whenever the daemon
+        // is running or being started: a view with no lock file in it is one
+        // a sandbox hides (see
+        // `direct_socket_wait_gives_up_on_a_daemon_nobody_ever_started`).
         let daemon = DirectSocketOwner::Daemon {
             pid_file: PathBuf::from("/run/ah/server.pid"),
             recorder_spawns: true,
+            launch_observed: true,
         };
         let budget = Duration::from_secs(120);
         let grace = Duration::from_secs(10);
@@ -5056,6 +5105,7 @@ mod tests {
             DirectSocketOwner::Daemon {
                 pid_file: pid_file.clone(),
                 recorder_spawns: false,
+                launch_observed: false,
             },
             "the switch is read the way the recorder reads it: set at all means set"
         );
@@ -5064,6 +5114,7 @@ mod tests {
             DirectSocketOwner::Daemon {
                 pid_file: pid_file.clone(),
                 recorder_spawns: true,
+                launch_observed: false,
             }
         );
 
@@ -5114,6 +5165,177 @@ mod tests {
         assert!(
             matches!(&verdict, DirectSocketWaitStep::GiveUp(reason) if reason.contains("never started")),
             "{verdict:?}"
+        );
+    }
+
+    /// A daemon whose PID file has no lock file beside it, which the launch
+    /// did not see either, is one nobody has run or started there: the wait
+    /// for its socket gives up after the absence grace, naming the daemon,
+    /// as for an absent one. A recorder that takes the spawn lock within the
+    /// grace is still waited for, and a launch that did see the daemon's
+    /// state (a sandbox hides it from the wrapper) still waits the budget out.
+    ///
+    /// Before this an unobservable daemon was waited for until the budget
+    /// whoever had seen it, so a recorded launch whose wrapper was handed a
+    /// socket no daemon would bind sat until the ACP client's watchdog
+    /// (the resolved issue `2026-11-24-a-recorded-real-acp-cells-agent-start-waits-on-a-daemon-socket-nothing-serves`);
+    /// the first give-up assertion failed on that code.
+    ///
+    /// @tag acp
+    /// @tag recorder
+    /// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+    #[test]
+    fn direct_socket_wait_gives_up_on_a_daemon_nobody_ever_started() {
+        use super::{DirectSocketOwner, DirectSocketWait, DirectSocketWaitStep};
+        use ah_server::client::DaemonStartState::{Running, Starting, Unobservable};
+        let mut log = FailureLog::new("direct-socket-wait-never-started");
+        let socket = PathBuf::from("/run/ah/task-manager.sock");
+        let pid_file = PathBuf::from("/run/ah/server.pid");
+        let t0 = tokio::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let owner = |observed: Option<&str>| {
+            DirectSocketOwner::from_vars(|name| match name {
+                ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV => {
+                    Some(pid_file.clone().into_os_string())
+                }
+                ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_OBSERVED_ENV => {
+                    observed.map(Into::into)
+                }
+                _ => None,
+            })
+        };
+        let unseen = owner(None);
+        let seen = owner(Some("1"));
+        log.record(format!("unseen={unseen:?} seen={seen:?}"));
+        assert_eq!(
+            (&unseen, &seen),
+            (
+                &DirectSocketOwner::Daemon {
+                    pid_file: pid_file.clone(),
+                    recorder_spawns: true,
+                    launch_observed: false,
+                },
+                &DirectSocketOwner::Daemon {
+                    pid_file: pid_file.clone(),
+                    recorder_spawns: true,
+                    launch_observed: true,
+                }
+            ),
+            "the launch's observation is read from its variable; log: {}",
+            log.path.display()
+        );
+        let mut run = |owner: &DirectSocketOwner,
+                       steps: &[(u64, ah_server::client::DaemonStartState)]| {
+            let mut wait = DirectSocketWait::new(owner.clone(), t0)
+                .with_limits(Duration::from_secs(120), Duration::from_secs(10));
+            let verdicts: Vec<DirectSocketWaitStep> = steps
+                .iter()
+                .map(|(secs, state)| wait.assess(at(*secs), &socket, Some(state.clone())))
+                .collect();
+            log.record(format!("{owner:?} {steps:?} -> {verdicts:?}"));
+            verdicts
+        };
+        let retries = |verdicts: &[DirectSocketWaitStep]| {
+            verdicts.iter().all(|verdict| *verdict == DirectSocketWaitStep::Retry)
+        };
+
+        let verdicts = run(
+            &unseen,
+            &[(0, Unobservable), (9, Unobservable), (10, Unobservable)],
+        );
+        assert!(retries(&verdicts[..2]), "{verdicts:?}");
+        assert!(
+            matches!(
+                &verdicts[2],
+                DirectSocketWaitStep::GiveUp(reason)
+                    if reason.contains(&format!("(PID file {})", pid_file.display()))
+                        && reason.contains("never started")
+                        && reason.contains("no daemon lock file")
+            ),
+            "a daemon nobody started is given up on after the grace, by name: {verdicts:?}"
+        );
+
+        // The recorder takes the spawn lock within the grace: a cold start.
+        let verdicts = run(
+            &unseen,
+            &[
+                (0, Unobservable),
+                (2, Starting),
+                (3, Running { published: None }),
+                (100, Running { published: None }),
+            ],
+        );
+        assert!(retries(&verdicts), "{verdicts:?}");
+
+        // The launch saw the daemon: the wrapper's view is hidden from it.
+        let verdicts = run(&seen, &[(0, Unobservable), (119, Unobservable)]);
+        assert!(retries(&verdicts), "{verdicts:?}");
+    }
+
+    /// End to end over the real filesystem and socket connect (no fakes):
+    /// a direct route naming a PID file at which no daemon was ever run or
+    /// started, by a launch that saw none, fails within a few seconds with an
+    /// error naming that daemon, not at the two-minute budget the ACP client's
+    /// watchdog outlasts. This is the shape of
+    /// `remote_agent_matrix_qwen_real_agent_over_ssh` before its launch
+    /// stopped choosing the route
+    /// (the resolved issue `2026-11-24-a-recorded-real-acp-cells-agent-start-waits-on-a-daemon-socket-nothing-serves`).
+    ///
+    /// Before the fix the forwarder kept retrying (`state=Unobservable`) and
+    /// the bounded wait below expired.
+    ///
+    /// @tag acp
+    /// @tag recorder
+    /// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_socket_forwarder_fails_promptly_for_a_daemon_nobody_started() {
+        let mut log = FailureLog::new("direct-socket-daemon-never-started");
+        let dir = tempfile::tempdir().expect("daemon directory");
+        let socket_path = dir.path().join("task-manager.sock");
+        let pid_file = dir.path().join("server.pid");
+
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            super::spawn_direct_socket_forwarder(
+                socket_path.to_string_lossy().into_owned(),
+                "never-started-daemon-session".to_string(),
+                super::DirectSocketWait::new(
+                    super::DirectSocketOwner::Daemon {
+                        pid_file: pid_file.clone(),
+                        recorder_spawns: true,
+                        launch_observed: false,
+                    },
+                    tokio::time::Instant::now(),
+                )
+                .with_limits(
+                    super::daemon_socket_connect_budget(),
+                    Duration::from_secs(1),
+                ),
+            ),
+        )
+        .await;
+        let took = started.elapsed();
+        let outcome = match &result {
+            Err(_) => "still waiting".to_string(),
+            Ok(Ok(_)) => "connected".to_string(),
+            Ok(Err(error)) => format!("{error:#}"),
+        };
+        log.record(format!("outcome={outcome:?} after {took:?}"));
+
+        let Ok(Err(error)) = result else {
+            panic!(
+                "the route must fail promptly for a daemon nobody started: {outcome} after \
+                 {took:?}; log: {}",
+                log.path.display()
+            );
+        };
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(&format!("for the daemon (PID file {})", pid_file.display()))
+                && error.contains("never started"),
+            "the error names the daemon and why the wait gave up: {error}; log: {}",
+            log.path.display()
         );
     }
 

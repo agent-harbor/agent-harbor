@@ -1,0 +1,63 @@
+{
+  "data": [
+    {
+      "id": "session_list02",
+      "title": "Hand-made session session_list02",
+      "status": "active",
+      "status_line": "Hand-made status line",
+      "environment_kind": "anthropic_cloud",
+      "created_at": "2026-11-20T10:00:00Z",
+      "updated_at": "2026-11-20T10:05:00Z",
+      "last_event_at": "2026-11-20T10:05:00Z",
+      "user_message_count": 1,
+      "unread": false,
+      "tags": [],
+      "config": {
+        "sources": [
+          {
+            "type": "git_repository",
+            "url": "https://github.com/example-org/example-repo",
+            "revision": "main"
+          }
+        ],
+        "outcomes": []
+      },
+      "external_metadata": {
+        "current_branches": [
+          "claude/fix-tests-a1b2c3"
+        ]
+      },
+      "worker_status": "idle",
+      "status_bucket": "completed"
+    },
+    {
+      "id": "cse_list03",
+      "title": "Hand-made session cse_list03",
+      "status": "archived",
+      "status_line": "Hand-made status line",
+      "environment_kind": "anthropic_cloud",
+      "created_at": "2026-11-20T10:00:00Z",
+      "updated_at": "2026-11-20T10:05:00Z",
+      "last_event_at": "2026-11-20T10:05:00Z",
+      "user_message_count": 1,
+      "unread": false,
+      "tags": [],
+      "config": {
+        "sources": [
+          {
+            "type": "git_repository",
+            "url": "https://github.com/example-org/example-repo",
+            "revision": "main"
+          }
+        ],
+        "outcomes": []
+      },
+      "external_metadata": {
+        "current_branches": []
+      },
+      "worker_status": "idle",
+      "status_bucket": "completed"
+    }
+  ],
+  "resume_token": "resume-token-2"
+}

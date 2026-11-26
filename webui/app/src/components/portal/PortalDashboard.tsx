@@ -87,7 +87,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class={`group relative flex items-center space-x-3 rounded-lg border ${SESSION_CARD_SURFACE} px-6 py-5 transition-all duration-200 hover:bg-surface-hover`}
+      class={`group relative flex items-center space-x-3 rounded-lg border ${SESSION_CARD_SURFACE} px-6 py-5 transition-all duration-base hover:bg-surface-hover`}
     >
       <div class="flex-shrink-0">
         <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/15 text-brand group-hover:bg-brand/25">
@@ -126,7 +126,7 @@ function QuotaProgressBar(props: { label: string; used: number; limit: number | 
       <div class="h-2 w-full overflow-hidden rounded-full bg-[var(--ring-track)]">
         <Show when={!isUnlimited()}>
           <div
-            class={`h-full rounded-full transition-all duration-300 ${colorClass()}`}
+            class={`h-full rounded-full transition-all duration-slow ${colorClass()}`}
             style={{ width: `${percentage()}%` }}
           />
         </Show>

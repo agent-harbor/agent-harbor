@@ -61,6 +61,18 @@ export function groupKindsOf(item: FeedItem): WorkKind[] | undefined {
   return groupKinds.get(item);
 }
 
+/**
+ * The one call of a group of one (FST-B-39a): opening such a group shows
+ * that call's own content (its output, diff, command) at once, not a list
+ * of one row that would need a second open. Undefined for a group of N ≥ 2
+ * (it opens to its rows) and for anything that is not a group.
+ */
+export function soleCallOf(item: FeedItem): FeedItem | undefined {
+  if (item.kind !== 'group' || item.children.length !== 1) return undefined;
+  const only = item.children[0]!;
+  return workKindOf(only) ? only : undefined;
+}
+
 const PHRASES: Record<WorkKind, [verb: string, one: string, many: string]> = {
   read: ['read', 'file', 'files'],
   search: ['searched', 'pattern', 'patterns'],

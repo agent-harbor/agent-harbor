@@ -110,10 +110,14 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
         .iter()
         .find(|rule| rule.tool == "wordpress.posts.publish")
         .expect("the packaged publication rule");
-    assert_eq!(publish_rule.approval_category, "publication.approve");
+    assert_eq!(publish_rule.capability, "cms.publish.public");
+    assert_eq!(
+        publish_rule.approval_category(),
+        Some("publication.approve")
+    );
     assert_eq!(publish_rule.amount_field, None);
     assert!(
-        !policy.read_only_tools.iter().any(|tool| tool == "wordpress.posts.list"),
+        !policy.read_only_tool_names().any(|tool| tool == "wordpress.posts.list"),
         "the WordPress.com read is not read-only"
     );
 
@@ -214,7 +218,7 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    let mut expected: Vec<&str> = policy.read_only_tools.iter().map(String::as_str).collect();
+    let mut expected: Vec<&str> = policy.read_only_tool_names().collect();
     expected.extend(policy.write_gated_tools.iter().map(|rule| rule.tool.as_str()));
     assert_eq!(listed, expected);
 

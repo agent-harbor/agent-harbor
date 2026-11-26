@@ -7860,7 +7860,7 @@ async fn run_browser_child(
     log.check(
         status.success(),
         format!(
-            "the browser child passed (its output: {}, {})",
+            "the browser child exits successfully ({status}; its output: {}, {})",
             result_file.with_extension("stdout").display(),
             result_file.with_extension("stderr").display()
         ),
@@ -7888,9 +7888,25 @@ async fn run_browser_child(
 ///
 /// Vacuity guards: the two accounts' credentials differ, and the first request
 /// before any switch carries the default account's credential.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// The body's future is large (the stack of the hub, the proxy, the sidecar and
+// the browser child's helpers all live in it), so it runs on the same
+// large-stack runtime as the other tests that drive a whole stack
+// (`daemon_rest.rs`): the default 2 MiB test thread overflows its stack.
+#[test]
 #[ignore = "runs a browser and the WebUI sidecar: run by name with just webui-account-switch-real-hub"]
-async fn webui_account_switch_real_hub() {
+fn webui_account_switch_real_hub() {
+    ah_cli::on_ah_main_stack(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+            .enable_all()
+            .build()
+            .expect("build the test's tokio runtime")
+            .block_on(webui_account_switch_real_hub_body())
+    });
+}
+
+async fn webui_account_switch_real_hub_body() {
     let test = "webui_account_switch_real_hub";
     let mut log = TestLog::new(test);
     // Kept on failure: the sidecar's and the browser child's output live here,

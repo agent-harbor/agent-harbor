@@ -2,7 +2,7 @@
 
 **Inherits**: [Design-System.md](Design-System.md)
 
-This is the default Agent Harbor theme. Blue-tinted dark aesthetic with soft cyan accents, aligned to the agent-harbor.com website design tokens.
+This was the default Agent Harbor theme until 2026-11-25; the default on a dark OS is now Graphite ([Themes.md THM-5a](Themes.md#thm-5-choosing-a-theme)). Blue-tinted dark aesthetic with soft cyan accents, aligned to the agent-harbor.com website design tokens.
 
 ## Token Values
 

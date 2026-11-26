@@ -265,7 +265,9 @@ fn version_pointers(agent: SessionFileAgent) -> &'static [&'static str] {
         | SessionFileAgent::Windsurf
         | SessionFileAgent::Zed
         // ZCode keeps its version in the session row, not in a record.
-        | SessionFileAgent::Zcode => &[],
+        | SessionFileAgent::Zcode
+        // MiniMax Code records no version in its messages.
+        | SessionFileAgent::MinimaxCode => &[],
     }
 }
 

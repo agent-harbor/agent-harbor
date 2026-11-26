@@ -338,7 +338,7 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
               text-xs font-medium
               text-cmd-stop bg-cmd-stop-bg border border-cmd-stop-border
               hover:text-cmd-fail
-              transition-colors duration-200
+              transition-colors duration-base
             `}
             title="Stop command"
             aria-label="Stop running command"
@@ -356,7 +356,7 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
             e.stopPropagation();
             props.onStop?.();
           }}
-          class={`ml-1.5 px-1 text-cmd-stop hover:text-cmd-fail transition-colors duration-200 ${LINE_BUTTON}`}
+          class={`ml-1.5 px-1 text-cmd-stop hover:text-cmd-fail transition-colors duration-base ${LINE_BUTTON}`}
           title="Stop command"
           aria-label="Stop running command"
           data-testid="stop-button"

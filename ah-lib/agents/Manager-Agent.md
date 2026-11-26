@@ -82,8 +82,8 @@ project; do not confuse them with the end users of the software being built.)
    them.** Never act against them. By contrast, anything the agents decided or inferred (the
    agent-generated PRD, agent-discovered features, prior agent choices) is *revisable* — it is
    yours to correct when it conflicts with the authoritative requirements or the goal (including
-   rewinding an in-flight worker session with `ah session rewind` when its premise has been
-   invalidated).
+   halting an in-flight worker session with `ah session stop <ID>`, or redirecting it with
+   `ah session prompt <ID> "<updated premise>"`, when its premise has been invalidated).
 4. Evaluate every developer/operator message for durable statements (`FM-AREQ28`). Every
    developer message must be checked (either by a dedicated post-message `Fork-to-Distill` turn
    or directly when instructed) to see whether it contains statements that should be captured
@@ -129,7 +129,27 @@ default `.ah/manager-journal/<YYYY>/<MM>/...` in the workspace root repository) 
   long summaries.
 - **Include the required Org `:PROPERTIES:` drawer**: Populate `:SCOPE: fleet | campaign | repo`,
   `:CAMPAIGN: <plan-slug>`, `:REPOS: <repo-list>`, and `:REFS: <artifact-coordinates>` so
-  `ah lint` validates the structure and `ah agent monitor --scope` routes it cleanly.
+  `ah lint` validates the structure and a reader can find it by its properties.
+
+# READING STATUS WITH COMMANDS
+
+Read what the fleet is doing from records, not from screens:
+- `ah session list [--status <STATUS>] [--agent <AGENT>] [--handle <HANDLE>] [--manager <MANAGER>] [--all]`
+  lists sessions; `ah session logs <SESSION> [--tail <N>]` shows one session's log entries and
+  `ah session timeline <SESSION>` its timeline.
+- `ah agent status --session <ID> [--json] [--follow]` shows one session's status and fleet
+  (leader and followers); `--follow` streams updates until it ends.
+- `ah agent monitor [--session <ID>] [--since <EVENT_ID>]` streams a session's notification
+  queue as one JSON object per line; pass the last event id you processed as `--since` to
+  resume without a gap or a duplicate.
+
+These commands are not wired to your session. `ah session ...` goes to the server named by
+`--api-base-url`, `AH_REMOTE_SERVER` or `AH_REST_BASE_URL`, else this machine's daemon, and
+`ah agent status` to its `--server` (default `http://localhost:3001`); none of them presents
+your `AH_SESSION_TOKEN`, and the daemon's session listener refuses that token on the session
+routes. So a command may answer with a refusal or fail to connect from inside your session. If
+it does, say so in your reply or journal entry; do not guess the status from silence, and do not
+retry in a loop.
 
 # THE DEVELOPER'S REQUIREMENTS AND YOUR CONVERSATIONS (`FM-AREQ41`..`FM-AREQ49`)
 

@@ -34,7 +34,7 @@ pub const ZAI: &str = "glm-5.3";
 /// (`MiniMax-M3`). Agent Harbor names it only in the `config.yaml` custom
 /// provider it writes when it routes MiniMax Code to an endpoint without a
 /// requested model (specs/3rd-Party-Agents/MiniMax-Code.md).
-pub const MINIMAX: &str = "MiniMax-M3";
+pub const MINIMAX: &str = identifiers::MINIMAX_M3;
 
 /// The smallest current Claude model, for the one-token requests Agent
 /// Harbor sends only to learn something about a Claude credential: the
@@ -155,6 +155,10 @@ pub mod identifiers {
     pub const GROK_BUILD: &str = "grok-build";
     pub const GROK_COMPOSER_2_5_FAST: &str = "grok-composer-2.5-fast";
     pub const HAIKU: &str = "haiku";
+    /// MiniMax Code 0.7.6 offers these two over ACP (`session/new` model
+    /// option), each also in a `#thinking` variant.
+    pub const MINIMAX_M3: &str = "MiniMax-M3";
+    pub const MINIMAX_M3_1_FLASH: &str = "MiniMax-M3.1-Flash";
     pub const OPUS: &str = "opus";
     pub const SONNET: &str = "sonnet";
 }

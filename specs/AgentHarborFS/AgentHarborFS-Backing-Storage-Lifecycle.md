@@ -431,6 +431,16 @@ Before this section existed, neither held on Windows: the interpose sandbox back
 <base>/<name>.lease   its ownership lease
 ```
 
+Inside the root, the core keeps three things apart, as a persistent store keeps its upper beside its blobs ([AgentHarborFS-Persistence.md § The store](AgentHarborFS-Persistence.md#the-store)):
+
+```
+<root>/upper/       the path-mirrored upper: copied-up files at their workspace paths
+<root>/blobs/       content blobs (HostFsBackend)
+<root>/snapshots/   snapshots materialized by reflink
+```
+
+A branch lists the upper, and a workspace path can be any name, so nothing else may live in it: a branch would list a `blobs` or `snapshots` entry it does not have, and a workspace directory of that name would share its place on disk with the core's own data. A process outside the core that names the upper (the interpose shim's `AGENTHARBORFS_INTERPOSE_BACKSTORE_ROOT` / `AGENTHARBORFS_INTERPOSE_BACKSTORE`, the Linux sandbox's bind) names `<root>/upper`, never the root (`agentharborfs_core::storage::path_mirrored_upper`).
+
 `<base>` is chosen by `backstore_placement_for_workspace` ([AgentHarborFS-Core.md](AgentHarborFS-Core.md) placement rules; `AH_AGENTHARBORFS_BACKSTORE_BASE` overrides). Current owners:
 
 | Owner                                                  | `<name>`                                                       |

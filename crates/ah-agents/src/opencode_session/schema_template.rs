@@ -84,23 +84,14 @@ pub fn schema_template_from_binary(binary: &Path, timeout: Duration) -> Result<V
     let mut child = command
         .spawn()
         .with_context(|| format!("run `{} session list`", binary.display()))?;
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait().context("wait for `opencode session list`")? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            // The child is the one this call spawned; nothing else is
-            // signalled.
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "`{} session list` did not exit within {timeout:?} while building the schema \
-                 template",
-                binary.display()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    let Some(status) =
+        wait_with_deadline(&mut child, timeout).context("wait for `opencode session list`")?
+    else {
+        bail!(
+            "`{} session list` did not exit within {timeout:?} while building the schema \
+             template",
+            binary.display()
+        );
     };
     if !status.success() {
         let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -143,6 +134,27 @@ pub fn schema_template_from_binary(binary: &Path, timeout: Duration) -> Result<V
         .context("checkpoint the template's write-ahead log")?;
     drop(connection);
     std::fs::read(&store).with_context(|| format!("read {}", store.display()))
+}
+
+/// Wait for `child` to exit, killing it once `timeout` passes. Returns its
+/// exit status, or `None` when it was killed for running too long. Only the
+/// child this process spawned is signalled.
+pub(crate) fn wait_with_deadline(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(test)]

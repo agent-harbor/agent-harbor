@@ -1,0 +1,39 @@
+#+TITLE: A session whose agent exits with an error is briefly interrupted before it fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-22
+  :observed_in: agent-harbor nsp5 @ 432f5223568 (agents 4c62edff81e merged), with the fix of issues/2026-11-22-the-sqlite-header-check-releases-the-daemons-locks-and-another-process-deletes-its-wal.org
+  :area: session status reporting (the agent-side recorder in crates/ah-cli/src/detach.rs and the executor's failure path); tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+  :END:
+
+* Observed
+
+  =wa5_admission_e2e= =e2e_wa5_sdk_sub_session_and_gw1_operation_parity=
+  failed in 2 of 4 runs (one full-binary run and three single runs, 2026-11-22)
+  at its check that a session launched with an unknown account fails with
+  "Account 'work' not found": the session "ended interrupted". Its events show
+  =running=, then =interrupted=, then (0.6 s later) =failed= with the agent's
+  "Failed to resolve credential account" and the expected cause. The test
+  waits until every session of the task has a terminal status, and
+  =interrupted= is terminal, so it reads the session while it is still
+  =interrupted=. In the other two runs =failed= was the first terminal status.
+
+* Expected
+
+  A session whose agent exits unsuccessfully has one terminal status, =failed=
+  with the agent's error, and no terminal =interrupted= on the way: a client
+  that stops reading at the first terminal status (the test, the WebUI, an SDK
+  =wait=) should not see an interruption that did not happen.
+
+* Notes
+
+  - The =interrupted= comes from the agent side's recorder status
+    (=detach.rs=), the =failed= from the executor when the agent process
+    exits; which one lands first is a race.
+  - Not caused by NSP5: the session's contract names no starting point, the
+    NSP5 executor path (=prepares_from_named_starting_point=) and the Option R
+    refusal are not on it, and NSP5 does not change either status writer.
+  - On =agents= =0ab8878fc5d= the test aborts with a test-thread stack overflow
+    before it reaches this check, so the race cannot be observed there yet.

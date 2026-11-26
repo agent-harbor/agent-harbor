@@ -176,7 +176,7 @@ describe('HamburgerMenu', () => {
     const row = await openPanel();
     expect(row.getAttribute('aria-haspopup')).toBe('menu');
     expect(row.getAttribute('aria-expanded')).toBe('false');
-    expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('System');
+    expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('System → Graphite');
     expect(submenu()).toBeNull();
     fireEvent.click(row);
     expect(row.getAttribute('aria-expanded')).toBe('true');
@@ -265,7 +265,8 @@ describe('HamburgerMenu', () => {
     expect(root.classList.contains('light')).toBe(true);
 
     fireEvent.click(screen.getByTestId('nav-menu-theme-system'));
-    expect(root.getAttribute('data-theme')).toBe('dark');
+    // `system` on a dark OS is Graphite (Themes.md THM-5a).
+    expect(root.getAttribute('data-theme')).toBe('graphite');
     expect(root.classList.contains('light')).toBe(false);
     expect(localStorage.getItem('ah.ui.theme')).toBe('system');
 
@@ -325,9 +326,15 @@ describe('HamburgerMenu', () => {
       expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('Onyx'),
     );
     expect(localStorage.getItem('ah.ui.theme')).toBeNull();
+    // Neon Cyan is no longer what `system` shows on a dark OS (Themes.md THM-5a)...
     applyTheme('dark');
     await waitFor(() =>
-      expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('System'),
+      expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('Neon Cyan'),
+    );
+    // ...Graphite is.
+    applyTheme('graphite');
+    await waitFor(() =>
+      expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('System → Graphite'),
     );
   });
 });

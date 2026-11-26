@@ -77,6 +77,9 @@ TOOLS: Sequence[tuple[str, str, str]] = (
     ("DIY_COPILOT_VERSIONS", "copilot", "copilot"),
     ("DIY_AMP_VERSIONS", "amp", "amp"),
     ("DIY_GROK_VERSIONS", "grok", "grok"),
+    # MiniMax Code has no Windows DIY install, so no env key matches; the
+    # window is nix/agent-versions.nix's alone (MiniMax Code campaign M21).
+    ("DIY_MINIMAX_CODE_VERSIONS", "minimax-code", "minimax-code"),
 )
 
 # Known gated slugs (for the NO-JUNK unknown-slug check).

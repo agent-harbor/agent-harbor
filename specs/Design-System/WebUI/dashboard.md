@@ -229,7 +229,7 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   width.
 - **DASH-36** Maximizing animates the width in ≤ 150 ms and the reflow
   produces no intermediate frame with overlapping cards; the URL is unchanged
-  (WHOME-AREQ3). Under `prefers-reduced-motion` the change is instant.
+  (WHOME-AREQ3). With motion off (Design-System.md § Motion) the change is instant.
 - **DASH-37** The selected (route's) session card shows the selected style of
   DASH-24 in the grid as well; the nested-selected case highlights the
   ancestor card and expands it to show the row.
@@ -378,7 +378,7 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 - **DASH-64** Motion: running dots pulse at the slower period of
   [WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count);
   activity rows scroll up in ≤ 200 ms; at most one pulsing element per card;
-  under `prefers-reduced-motion` nothing pulses, shimmers or slides.
+  with motion off (Design-System.md § Motion) nothing pulses, shimmers or slides.
 
 ## 7. Themes
 
@@ -451,7 +451,7 @@ Session card states side by side with the task card and the sidebar's cards:
 `components-workspacesidebar--width-960` for DASH-20/33. Parts:
 `task-details-milestonetracker--in-progress`, `--with-blocked-milestones`,
 `--all-completed`, `--early-stage`;
-`task-details-taskprogressviewer--milestones-view`;
+`pages-taskdetails--pie-popup`;
 `task-details-featurecatalog--early-research`, `--prioritized`,
 `--in-progress`, `--interactive`, `--empty`;
 `task-details-herocard--running`, `--docked-running`, `--completed`,
@@ -502,7 +502,7 @@ the ExecutorSummary dropdown — all need popup-open stories (below).
 - Popup-open: `components-taskfeed-taskfeedheader--repo-list-open`,
   `--status-list-open`; `task-feed-taskcard--progress-popup-open`;
   `components-layout-executorsummary--dropdown-open`;
-  `task-details-taskprogressviewer--sessions-view`.
+  `pages-taskdetails--pie-popup-sessions`.
 - Breakpoint edge: `components-workspacesidebar--width-560` and
   `--width-600` (rows vs cards at the threshold);
   `components-workspacesidebar--full-screen-nested-selected`.

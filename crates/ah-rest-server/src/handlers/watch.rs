@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::sessions::{
-    history_has_terminal_status, load_session_events_with_ahr, require_tenant_session,
+    history_has_terminal_status, load_session_events_with_ahr, tenant_session_row_view,
 };
 use crate::handlers::usage_summary::{authorize, follow_sources, price_table, start_state};
 use crate::handlers::user::read_preferences;
@@ -107,8 +107,10 @@ fn credential_digest(
 }
 
 /// The reader of a card's facts: the session's status and awaits-input state
-/// as the store holds them when it is read. A session this hub holds no row
-/// for has none, so its facts are never read.
+/// as the store holds them when it is read (its row and its persisted wait
+/// state), without its history: the streamer reads them every
+/// `SUMMARY_INTERVAL` while it ticks. A session this hub holds no row for has
+/// none, so its facts are never read.
 fn facts_reader(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -126,12 +128,12 @@ fn facts_reader(
             if !has_row {
                 return None;
             }
-            match require_tenant_session(&state, &tenant_ctx, &session_id).await {
-                Ok(internal) => Some(CardFacts {
-                    status: Some(internal.session.status.clone()),
-                    awaits_input: internal.session.activity.awaiting_input,
+            match tenant_session_row_view(&state, &tenant_ctx, &session_id).await {
+                Ok(Some(session)) => Some(CardFacts {
+                    awaits_input: session.activity.awaiting_input,
+                    status: Some(session.status),
                 }),
-                Err(_) => None,
+                Ok(None) | Err(_) => None,
             }
         })
     })
@@ -227,4 +229,116 @@ pub async fn watch_session(
     Ok(Sse::new(frames)
         .keep_alive(KeepAlive::new().interval(state.config.watch_keep_alive()).text("keep-alive"))
         .into_response())
+}
+
+/// HHP-M2 F8 (`milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`).
+#[cfg(test)]
+mod facts_tests {
+    use std::sync::Arc;
+
+    use ah_rest_api_contract::{SessionAgentQuestionKind, SessionStatus};
+
+    use super::*;
+    use crate::handlers::sessions::history_loads_of;
+
+    /// A card's facts are read every summary interval while its stream ticks.
+    /// Ten reads follow the row's status and the persisted wait state, and
+    /// read none of the session's history.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn watch_card_tick_loads_no_history() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
+        let tenant = TenantContext::default();
+        let session_id = "hhp-m2-f8-watched-session";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            session_id,
+            ah_local_db::DEFAULT_TENANT_ID,
+        )
+        .await
+        .expect("a session row");
+        for at in 1..=3 {
+            state
+                .session_store
+                .add_session_event(session_id, SessionEvent::status(SessionStatus::Running, at))
+                .await
+                .expect("an event");
+        }
+
+        let before = history_loads_of(session_id);
+        let mut reader = facts_reader(&state, &tenant, session_id, true);
+        for _ in 0..10 {
+            let facts = reader().await.expect("the facts");
+            assert_eq!(
+                facts,
+                CardFacts {
+                    status: Some(SessionStatus::Running),
+                    awaits_input: false,
+                }
+            );
+        }
+
+        // The session parks on a question (its wait-state row), then its row
+        // ends: the facts follow both.
+        let parked = crate::wait_state::advance(
+            Some(crate::wait_state::WaitStateRow::empty(
+                session_id,
+                Some(ah_local_db::DEFAULT_TENANT_ID.to_string()),
+                None,
+                Some(SessionStatus::Running),
+                ah_local_db::WaitStateOrigin::Live,
+            )),
+            session_id,
+            crate::wait_state::Stream::Store,
+            1,
+            &SessionEvent::agent_question(
+                "q-1",
+                SessionAgentQuestionKind::FreeForm,
+                "Which branch?",
+                &[],
+                4,
+            ),
+            None,
+        )
+        .expect("the question parks");
+        let mut tx = state.db.pool().begin().await.expect("a transaction");
+        ah_local_db::SessionWaitStateStore::upsert_in_tx(
+            &mut tx,
+            &parked.to_record().expect("a record"),
+        )
+        .await
+        .expect("the wait-state row");
+        tx.commit().await.expect("commit");
+        let facts = reader().await.expect("the facts");
+        assert!(facts.awaits_input, "the persisted wait state: {facts:?}");
+
+        sqlx::query("UPDATE sessions SET status = 'completed' WHERE id = ?")
+            .bind(session_id)
+            .execute(state.db.pool())
+            .await
+            .expect("end the row");
+        let facts = reader().await.expect("the facts");
+        assert_eq!(
+            facts.status,
+            Some(SessionStatus::Completed),
+            "the row's status"
+        );
+
+        assert_eq!(
+            history_loads_of(session_id),
+            before,
+            "the card's facts read no history of the session"
+        );
+    }
 }

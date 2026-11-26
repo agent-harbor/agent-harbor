@@ -62,7 +62,7 @@ const TOP_BAR_POPUPS: GroupEntry[] = [
   'shell-top-bar--workspace-switcher-open',
   'shell-top-bar--strip-popup-commit',
   'shell-top-bar--strip-popup-moment',
-  { id: 'task-details-taskprogressviewer--milestones-view', sizes: COMPONENT },
+  'pages-taskdetails--pie-popup-sessions',
   { id: 'components-workspaceswitcher--with-template-picker', sizes: COMPONENT },
   {
     id: 'components-taskdetails-openinidebutton--story-task-details-open-ide-local-and-remote',
@@ -305,7 +305,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
     entries: [
       { title: 'Pages/Settings' },
       { titlePrefix: 'Pages/Auth/' },
-      { title: 'Sign In/Password' },
+      { title: 'Pages/Sign In' },
       { title: 'Pages/Arena' },
       { title: 'Pages/Leaderboard' },
       // The admin and tenant portal pages.
@@ -528,7 +528,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
   'states-auth': {
     description: 'sign-in, device verification, invite accept, verify email',
     sizes: ['900', '1280'],
-    entries: [{ titlePrefix: 'Pages/Auth/' }, { title: 'Sign In/Password' }],
+    entries: [{ titlePrefix: 'Pages/Auth/' }, { title: 'Pages/Sign In' }],
   },
 
   'states-arena-leaderboard': {

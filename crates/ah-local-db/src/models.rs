@@ -3721,13 +3721,20 @@ impl<'a> RecordingsIndexStore<'a> {
     /// Insert a fresh index row for a session (idempotent).  Used by
     /// the REST `recording/append` handler on the first batch and by
     /// tests that need to pre-register the recording.  If a row
-    /// already exists it is left untouched (other than updating the
-    /// `events_ahr_path` which is the same in normal operation).
+    /// already exists it is left untouched.
+    ///
+    /// The row is read first and inserted only when missing: an append to a
+    /// session already under way costs a read, not a write transaction on
+    /// SQLite's single writer (Hub Hot-Path Performance HHP-M5, audit row
+    /// I3).
     pub async fn ensure_row(
         &self,
         session_id: &str,
         events_ahr_path: &str,
     ) -> crate::Result<RecordingsIndexRecord> {
+        if let Some(row) = self.get(session_id).await? {
+            return Ok(row);
+        }
         let sql = portable(
             self.pool,
             r#"

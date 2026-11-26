@@ -543,7 +543,9 @@ async fn join_recording_daemon() {
     let started = std::time::Instant::now();
     match crate::run_sessions::within_launch_daemon_wait(
         "joining the daemon this launch's recorder reports to",
-        ah_server::ensure_daemon_running(ah_tui::record::recording_daemon_ensure_options()),
+        crate::daemon::launchd_start::ensure_daemon_running(
+            ah_tui::record::recording_daemon_ensure_options(),
+        ),
     )
     .await
     {
@@ -728,14 +730,18 @@ async fn daemon_row(sessions: &crate::run_sessions::RunSessions) -> DaemonRow {
 }
 
 /// Whether `socket` is the local daemon's task-manager socket, whose sessions
-/// live in the daemon database this process opens.
+/// live in the daemon database this process opens: either socket of an
+/// `AH_HOME` daemon (`specs/Auto-Daemonization.md` AD-AREQ10).
 fn is_local_daemon_socket(socket: &Path) -> bool {
-    let daemon = ah_core::task_manager_wire::task_manager_socket_path();
-    socket == daemon
-        || matches!(
-            (std::fs::canonicalize(socket), std::fs::canonicalize(&daemon)),
-            (Ok(a), Ok(b)) if a == b
-        )
+    ah_core::task_manager_wire::task_manager_socket_candidates()
+        .iter()
+        .any(|daemon| {
+            socket == daemon
+                || matches!(
+                    (std::fs::canonicalize(socket), std::fs::canonicalize(daemon)),
+                    (Ok(a), Ok(b)) if a == b
+                )
+        })
 }
 
 fn non_empty_env(name: &str) -> Option<String> {

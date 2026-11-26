@@ -1,0 +1,139 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * VUC-D1.6: the staged call page's view-model. The client is a recording
+ * double (its own behaviour is call-demo-client.test.ts's); what is under
+ * test is how server events become what the page shows.
+ */
+
+import { createRoot } from 'solid-js';
+import { describe, expect, it, vi } from 'vitest';
+import type { CallDemoClient, CallDemoEvent, CallDemoPhase } from '~/lib/voice/call-demo-client';
+import { callDemoServerUrl, createCallDemoPageVM, labsEnabled } from '../call-demo-page-vm';
+
+function setup() {
+  let emit: (e: CallDemoEvent) => void = () => undefined;
+  const client = {
+    phase: vi.fn((): CallDemoPhase => 'idle'),
+    ring: vi.fn(() => null),
+    stage: vi.fn(),
+    answer: vi.fn(async () => undefined),
+    decline: vi.fn(async () => undefined),
+    later: vi.fn(async () => undefined),
+    textMe: vi.fn(async () => undefined),
+    hangup: vi.fn(async () => undefined),
+    close: vi.fn(),
+  } satisfies CallDemoClient;
+  const vm = createRoot(() =>
+    createCallDemoPageVM(onEvent => {
+      emit = onEvent;
+      return client;
+    }),
+  );
+  return { vm, client, emit: (e: CallDemoEvent) => emit(e) };
+}
+
+describe('createCallDemoPageVM', () => {
+  it('stages with the chosen kind, delay and talker', () => {
+    const { vm, client } = setup();
+    vm.setKind('call_request');
+    vm.setTalker('cascade');
+    vm.setDelay(10);
+    vm.stage();
+    expect(client.stage).toHaveBeenCalledWith({
+      kind: 'call_request',
+      delaySeconds: 10,
+      talker: 'cascade',
+    });
+  });
+
+  it('collects the call: transcript, findings, timings, decisions, the brief and the end', () => {
+    const { vm, emit } = setup();
+    emit({ type: 'phase', phase: 'ringing' });
+    emit({
+      type: 'ring',
+      call_id: 'c',
+      kind: 'urgent',
+      talker: 'minicpm',
+      title: 'T',
+      situation: 'S',
+      why_now: 'W',
+      questions: [],
+      brief: '# Brief',
+    });
+    expect(vm.ring()?.title).toBe('T');
+    emit({ type: 'phase', phase: 'in-call' });
+    emit({ type: 'state', state: 'assistant-speaking' });
+    emit({ type: 'transcript', role: 'assistant', turn: 0, text: 'Hello.' });
+    emit({ type: 'finding', turn: 1, text: 'Found.' });
+    emit({ type: 'timing', turn: 1, what: 'reply', secs: 1.25 });
+    emit({ type: 'decision', turn: 2, text: 'A.' });
+    expect(vm.brief()).toBe('# Brief');
+    expect(vm.callState()).toBe('assistant-speaking');
+    expect(vm.entries().map(e => e.text)).toEqual(['Hello.', 'Found.']);
+    expect(vm.timings()).toEqual([{ turn: 1, what: 'reply', secs: 1.25 }]);
+    expect(vm.decisions()).toEqual([{ turn: 2, text: 'A.' }]);
+    emit({ type: 'ended', reason: 'user_requested' });
+    expect(vm.callState()).toBe('ended');
+    expect(vm.endedReason()).toBe('user_requested');
+  });
+
+  it('a new ring starts a clean call view', () => {
+    const { vm, emit } = setup();
+    emit({ type: 'transcript', role: 'user', turn: 1, text: 'old' });
+    emit({ type: 'ended', reason: 'client_closed' });
+    emit({
+      type: 'ring',
+      call_id: 'd',
+      kind: 'urgent',
+      talker: 'cascade',
+      title: 'T2',
+      situation: 'S',
+      questions: [],
+      brief: 'B2',
+    });
+    expect(vm.entries()).toEqual([]);
+    expect(vm.endedReason()).toBeUndefined();
+    expect(vm.talkerInCall()).toBe('cascade');
+  });
+
+  it('keeps the last errors for the page', () => {
+    const { vm, emit } = setup();
+    emit({ type: 'error', message: 'the talker is in use by another client' });
+    expect(vm.errors()).toEqual(['the talker is in use by another client']);
+  });
+});
+
+describe('callDemoServerUrl', () => {
+  it('is the same origin by default, ws or wss as the page', () => {
+    expect(callDemoServerUrl({ protocol: 'http:', host: 'localhost:8790', search: '' })).toBe(
+      'ws://localhost:8790/call-demo/ws',
+    );
+    expect(callDemoServerUrl({ protocol: 'https:', host: 'h:1', search: '' })).toBe(
+      'wss://h:1/call-demo/ws',
+    );
+  });
+
+  it('takes ?server= only as a ws URL', () => {
+    expect(
+      callDemoServerUrl({
+        protocol: 'http:',
+        host: 'a',
+        search: '?server=ws://127.0.0.1:9/call-demo/ws',
+      }),
+    ).toBe('ws://127.0.0.1:9/call-demo/ws');
+    expect(
+      callDemoServerUrl({ protocol: 'http:', host: 'a', search: '?server=javascript:alert(1)' }),
+    ).toBe('ws://a/call-demo/ws');
+  });
+});
+
+describe('labsEnabled', () => {
+  it('is on in development, or when the labs build flag is set', () => {
+    expect(labsEnabled({ DEV: true })).toBe(true);
+    expect(labsEnabled({ DEV: false, VITE_AH_LABS: '1' })).toBe(true);
+    expect(labsEnabled({ DEV: false })).toBe(false);
+    expect(labsEnabled({ DEV: false, VITE_AH_LABS: '0' })).toBe(false);
+  });
+});

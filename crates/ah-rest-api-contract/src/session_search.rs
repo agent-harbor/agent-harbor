@@ -135,6 +135,31 @@ pub struct SessionSearchResponse {
     #[serde(default)]
     pub truncated: bool,
     pub elapsed_ms: u64,
+    /// The index features of the store that answered (`words`,
+    /// `identifier-parts`, `vocabulary-trigrams`, `full-trigrams`); empty
+    /// from a server that predates them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_features: Vec<String>,
+    /// The parts of the query the store could not serve fully: the hits
+    /// are complete for the rest, and these say what may be missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unserved: Vec<SessionSearchUnserved>,
+    /// Did-you-mean suggestions for query words no session holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+}
+
+/// A part of a session-search query the store cannot serve fully
+/// (`specs/Encrypted-Chat-History-Database.md`, "Index features are
+/// configurable").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSearchUnserved {
+    /// The query word.
+    pub part: String,
+    /// The index feature that would serve it.
+    pub needs: String,
+    /// What the store did with it and what it cannot find.
+    pub reason: String,
 }
 
 /// The `progress` event of a streamed search: one node finished
@@ -155,6 +180,15 @@ pub struct SessionSearchDone {
     pub elapsed_ms: u64,
     #[serde(default)]
     pub truncated: bool,
+    /// As [`SessionSearchResponse::index_features`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_features: Vec<String>,
+    /// As [`SessionSearchResponse::unserved`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unserved: Vec<SessionSearchUnserved>,
+    /// As [`SessionSearchResponse::suggestions`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
 }
 
 /// One turn of an excerpt (`GET /api/v1/sessions/{id}/excerpt`).

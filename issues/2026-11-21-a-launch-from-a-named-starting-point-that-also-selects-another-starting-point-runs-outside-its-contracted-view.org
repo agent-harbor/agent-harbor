@@ -1,0 +1,93 @@
+#+TITLE: A launch from a named starting point that also selects another starting point runs outside its contracted view
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-21 (NSP5 fix round 3, branch =nsp5=)
+  :recorded: 2026-11-21
+  :observed_in: agent-harbor branch =nsp5= (NSP5 review round 2, nixos-ci-bare-003), based on =agents= @ 5b9246cdf89; found by reading the code, not reproduced
+  :area: =crates/ah-rest-server/src/admission.rs= (=named_starting_point_contraction=), =crates/ah-rest-server/src/executor.rs= (=launch=: =prepare_contract_workspace= then =provision_workspace= / =resolve_session_starting_point_launch=), =specs/Named-Starting-Points.md= § "Eligibility at admission (NSP5)"
+  :END:
+
+* Observed
+
+  The executor prepares a session admitted from a named starting point
+  through =Preparer::start_session= and sets the session's
+  =workspace.mount_path= to the root of the contracted view
+  (=prepare_named_starting_point_session=). The launch then continues into
+  =provision_workspace=, which resolves the session's *other* starting-point
+  selection before it provisions:
+
+  - =fromSnapshot= (or an execution profile's =starting-point=, which
+    =normalize::launch_request= turns back into =fromSnapshot=) becomes the
+    session's =base_snapshot= (kind =starting-point=);
+    =resolve_specific_starting_point= looks the id up in the tenant's
+    =StartingPointStore=. An image-backed record launches through the
+    provider-native image launcher (wired by =DefaultServerDependencies=),
+    and the agent runs in the workspace the launcher returns, not in the
+    view. A filesystem record (or an unknown id) is passed to
+    =ah branch create --from-snapshot <id> --cwd <view root>=.
+  - a launch with a repository source (=repo.url=, the contract's
+    =repository-source=) sets =session.vcs.repo_url=, so even without
+    =fromSnapshot= the =auto= selection (=select_auto_launch_record=) can
+    pick a recorded starting point of that repository and launch it.
+
+  Admission never looks at either field for a launch from a named starting
+  point, so it admits such a launch on a contracted view the session does
+  not work in. The workspace the agent gets is whatever the other starting
+  point holds, which can include the repositories the contraction removed
+  (and, for a snapshot of another session, that session's work).
+
+* Expected
+
+  NSP-AREQ6 / NSP-AREQ12 (=specs/Named-Starting-Points.md=): on a hosted
+  executor the contracted view is an access boundary, so the session of a
+  launch from a named starting point works in that view and nothing else.
+  A launch that also selects another starting point or a repository source
+  is refused at admission (fail closed, nothing prepared), or the executor
+  never resolves another starting point for such a session; the spec says
+  which.
+
+* Suggested fix
+
+  In =named_starting_point_contraction=, refuse (for example
+  =ambiguous-field= on =executionProfile.namedStartingPoint=, or a new
+  code) when the contract body sets =starting-point= or a
+  =repository-source= other than none; record it in § "Eligibility at
+  admission (NSP5)" and the REST API spec; add an e2e entry (a launch with
+  =fromSnapshot= and one with =repo.url= are refused and nothing is
+  prepared; negative control: the same launch without them is admitted on
+  the contracted view) with a falsifying mutation (drop the check).
+
+* Resolution
+
+  Both halves, fail closed (=specs/Named-Starting-Points.md= § "Eligibility
+  at admission (NSP5)", "The view is the session's only starting point";
+  =specs/REST-Service/API.md=):
+
+  - Admission (=named_starting_point_contraction=) refuses a launch from a
+    named starting point whose contract body sets =starting-point= --
+    =fromSnapshot=, or a profile's =starting-point=, which normalization
+    folds into the same field; any value, =auto=, =clean= and =dirty=
+    included -- with the new code
+    =named-starting-point-conflicts-with-starting-point= on
+    =executionProfile.namedStartingPoint=, before anything is read or
+    prepared.
+  - The executor (=provision_workspace=, new argument =from_named_view=, set
+    from =prepares_from_named_starting_point= of the launch's contract) runs
+    no starting-point selection for a session prepared from a named starting
+    point: neither =resolve_session_starting_point_launch= nor the automatic
+    selection by =repo.url=; the view is the workspace. A session that still
+    carries a starting-point selector there (a contract admitted before the
+    refusal existed) fails the launch. A =repo.url= is not refused.
+
+  Tests (real ZFS, =tests/e2e-tests/acp-client-runs-scenario/tests/nsp5_contraction_e2e.rs=):
+  =e2e_nsp5_named_launch_with_another_starting_point_is_refused= (=fromSnapshot=
+  and a =starting-point= override naming a recorded starting point are both
+  refused, nothing prepared; negative control: the same launch without it is
+  admitted on the contracted view) and
+  =e2e_nsp5_named_launch_with_a_repository_works_in_its_view= (=repo.url= of
+  a repository with a recorded =clean-build= starting point: admitted, the
+  session completes in its contracted view, reports no
+  =startingPointSelection=). Evidence and mutations: the NSP5 section of
+  =milestones/2026-11-13-Named-Starting-Points.milestones.org= (fix round 3).
