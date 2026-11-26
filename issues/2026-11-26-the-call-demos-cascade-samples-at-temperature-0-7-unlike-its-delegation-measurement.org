@@ -1,0 +1,30 @@
+#+TITLE: The call demo's cascade samples its replies at temperature 0.7, so the delegation measurements of it use different decoding
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =agents=, =PoC/voice-mode/conductor/cascade.py= (=_generate=)
+  :area: PoC/voice-mode/conductor/cascade.py; PoC/voice-mode/brief/cascade_cell.py
+  :END:
+
+* Observed
+
+  The call demo's cascade talker (voice-stt, then Qwen3.6-35B-A3B, then Kokoro)
+  generates its replies at temperature 0.7 (=cascade.py=, =_generate=). VUC-C9's
+  cascade cell QC (2026-11-26, pre-registration =edbd8c62969=) measured the
+  delegation contract with the prototypes' fixed settings (=brief/llm.py=:
+  temperature 0, seed 1234). So it measured a greedy version of the cascade, not
+  the demo as it runs, and recorded this as a deviation.
+
+* Expected
+
+  The cascade the operator uses, and the cascade the contract is measured on,
+  decode the same way. Either the demo's temperature is a setting that the
+  measurement records, or the demo uses the measured settings.
+
+* Evidence
+
+  - =conductor/cascade.py= =_generate=: =temperature=0.7=.
+  - =brief/results/2026-11-26-c9-cascade.md=: the deviation, and QC's FAIL (1
+    unbacked fact, 14 of 18).

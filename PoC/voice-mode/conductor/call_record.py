@@ -92,6 +92,8 @@ class CallRecord:
             self.data["timings"].append(stamped)
         elif kind == "decision":
             self.data["decisions"].append(stamped)
+        elif kind == "open":  # a promised check that found nothing (call_mode.FOLLOW_UP)
+            self.data.setdefault("open", []).append(stamped)
         elif kind == "ended":
             self.data["ended"] = event.get("reason")
             self.data["ended_at"] = stamped["t"]

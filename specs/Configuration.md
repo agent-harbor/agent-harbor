@@ -620,7 +620,7 @@ Configuration keys are therefore split into two classes:
     The daemon goes further and reads the section only from the system,
     managed and user files.
   - `[badges] merge-detector-interval` and `merge-detector-lookback`
-    (☐ badge M6, approval pending) — honoured only from trusted scopes
+    (☐ badge M6, approved 2026-11-26 by operator, relayed by fm-mgr) — honoured only from trusted scopes
     (`TrustedScopesOnly`), and read by the daemon only from the system,
     managed and user files, as `[repository-fetcher]` is: a repository could
     otherwise stop the periodic merge detector watching the user's requests
@@ -2671,7 +2671,7 @@ mirror-location = "reprobuild-clones"
 
 ☐ Badge milestone M6 (operator decision 2026-11-24, D7: make the periodic merge
 detector's cadence and lookback configurable; relayed by fm-mgr. The section
-name, the key names, the bounds and the readers below: approval pending). The
+name, the key names, the bounds and the readers below: approved 2026-11-26 by operator, relayed by fm-mgr). The
 daemon-wide settings of the
 [periodic git merge detector](Public-Telemetry-Badges.md) (`DetectorSettings`
 in `ah-rest-server`; `BadgesConfig` in `ah-config-types`).

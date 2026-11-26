@@ -83,11 +83,63 @@ impl DaemonSessionWriter {
         Arc::new(move |payload: Vec<u8>| {
             let writer = self.clone();
             Box::pin(async move {
+                // The proxy's session account ledger sends its writes through
+                // the same request (RA-M1b S3b); its payload carries a
+                // `ledger_version` field no registry request has.
+                if llm_api_proxy::session_ledger_wire::is_ledger_payload(&payload) {
+                    let reply = writer.perform_ledger(&payload).await;
+                    return serde_json::to_vec(&reply)
+                        .map_err(|error| format!("encode the ledger write reply: {error}"));
+                }
                 let reply = writer.perform(&payload).await;
                 serde_json::to_vec(&reply)
                     .map_err(|error| format!("encode the session write reply: {error}"))
             })
         })
+    }
+
+    /// Perform the proxy ledger write `payload` carries
+    /// ([`llm_api_proxy::session_ledger_wire`]).
+    pub async fn perform_ledger(
+        &self,
+        payload: &[u8],
+    ) -> llm_api_proxy::session_ledger_wire::LedgerReply {
+        use llm_api_proxy::session_ledger_wire::{
+            LEDGER_PROTOCOL_VERSION, LedgerReply, LedgerRequest, perform,
+        };
+        let request: LedgerRequest = match serde_json::from_slice(payload) {
+            Ok(request) => request,
+            Err(error) => {
+                return LedgerReply::Unsupported(format!(
+                    "this daemon cannot decode the ledger write: {error}"
+                ));
+            }
+        };
+        if request.ledger_version != LEDGER_PROTOCOL_VERSION {
+            return LedgerReply::Unsupported(format!(
+                "this daemon speaks ledger protocol {LEDGER_PROTOCOL_VERSION}, the request is \
+                 version {}",
+                request.ledger_version
+            ));
+        }
+        if !same_file(&request.database, &self.database) {
+            return LedgerReply::Unsupported(format!(
+                "this daemon owns {}, not {}",
+                self.database.display(),
+                request.database.display()
+            ));
+        }
+        if matches!(
+            request.op,
+            llm_api_proxy::session_ledger_wire::LedgerOp::Hello
+        ) {
+            return LedgerReply::Done;
+        }
+        let manager = match self.manager().await {
+            Ok(manager) => manager,
+            Err(message) => return LedgerReply::Unsupported(message),
+        };
+        perform(&request, manager.database()).await
     }
 
     /// Perform the write `payload` carries.
@@ -413,6 +465,67 @@ mod tests {
 
     /// A wrapper asks first whether the daemon performs session writes; the
     /// answer must not cost the daemon its database.
+    /// RA-M1b S3b: the proxy's ledger write reaches the daemon through the same
+    /// request, and the daemon answers it on its own pool; another database or
+    /// protocol version is declined (the proxy then writes the file itself).
+    #[tokio::test]
+    async fn a_ledger_write_is_performed_and_a_foreign_one_is_declined() {
+        use llm_api_proxy::session_ledger_wire::{
+            LEDGER_PROTOCOL_VERSION, LedgerOp, LedgerReply, LedgerRequest,
+        };
+        let directory = tempfile::tempdir().expect("a temp dir");
+        let path = directory.path().join("daemon.sqlite");
+        let writer = DaemonSessionWriter::new(&path);
+        let bytes = |database: &Path, version: u32, op: LedgerOp| {
+            serde_json::to_vec(&LedgerRequest {
+                ledger_version: version,
+                database: database.to_path_buf(),
+                session_id: "session-proxy-ledger".to_string(),
+                org_id: None,
+                op,
+            })
+            .expect("encode")
+        };
+        assert_eq!(
+            writer
+                .perform_ledger(&bytes(&path, LEDGER_PROTOCOL_VERSION, LedgerOp::Hello))
+                .await,
+            LedgerReply::Done
+        );
+        assert_eq!(
+            writer
+                .perform_ledger(&bytes(
+                    &path,
+                    LEDGER_PROTOCOL_VERSION,
+                    LedgerOp::GoverningDataSources
+                ))
+                .await,
+            LedgerReply::Sources(Vec::new()),
+            "performed on the daemon's pool, which migrated the file"
+        );
+        assert!(path.exists());
+        let other = directory.path().join("other.sqlite");
+        assert!(matches!(
+            writer
+                .perform_ledger(&bytes(
+                    &other,
+                    LEDGER_PROTOCOL_VERSION,
+                    LedgerOp::GoverningDataSources
+                ))
+                .await,
+            LedgerReply::Unsupported(_)
+        ));
+        assert!(matches!(
+            writer
+                .perform_ledger(&bytes(&path, LEDGER_PROTOCOL_VERSION + 1, LedgerOp::Hello))
+                .await,
+            LedgerReply::Unsupported(_)
+        ));
+        assert!(llm_api_proxy::session_ledger_wire::is_ledger_payload(
+            &bytes(&path, LEDGER_PROTOCOL_VERSION, LedgerOp::Hello)
+        ));
+    }
+
     #[tokio::test]
     async fn a_hello_opens_no_database() {
         let dir = tempfile::tempdir().expect("temp dir");

@@ -353,11 +353,26 @@ pub struct OutboxState {
     /// answered that it did not know it.
     #[serde(default)]
     pub reregistrations: u32,
+    /// The server has accepted the session's registration at least once.
+    /// Until then the session is unknown there: a reference to it on that
+    /// server answers `404`, so the daemon reports it as unregistered there.
+    /// An outbox written before this field existed reads as `false`; one with
+    /// an acknowledged record was registered all the same
+    /// ([`OutboxState::is_registered`]).
+    #[serde(default)]
+    pub registered: bool,
 }
 
 impl OutboxState {
     fn settled(&self) -> bool {
         self.finalized || self.abandoned.is_some()
+    }
+
+    /// The server has accepted the session's registration: this outbox says
+    /// so, or the server acknowledged a record of it, which it does only for
+    /// a session it knows (an outbox from before [`OutboxState::registered`]).
+    pub fn is_registered(&self) -> bool {
+        self.registered || self.acked > 0
     }
 }
 
@@ -425,6 +440,34 @@ pub fn servers_holding(recordings_dir: &Path, session_id: &str) -> Vec<String> {
             let server = decode_server_name(name.to_str()?.strip_suffix(".json")?)?;
             read_outbox(recordings_dir, session_id, &server)
                 .filter(|state| state.acked >= 1 && state.abandoned.is_none())
+                .map(|_| server)
+        })
+        .collect();
+    servers.sort();
+    servers.dedup();
+    servers
+}
+
+/// The servers (catalog names) that still owe `session_id` its registration:
+/// those whose outbox for it is neither settled nor registered
+/// ([`OutboxState::is_registered`]). A reference to the session on one of
+/// them answers `404` until the daemon's next pass registers it there. Read
+/// from the outboxes, so it survives a restart. Sorted; empty when the id is
+/// not a safe path component or nothing is owed.
+pub fn servers_not_registered(recordings_dir: &Path, session_id: &str) -> Vec<String> {
+    if !ah_rest_server::ahr_events::is_safe_session_id_component(session_id) {
+        return Vec::new();
+    }
+    let Ok(outboxes) = std::fs::read_dir(recordings_dir.join(session_id).join("upstream")) else {
+        return Vec::new();
+    };
+    let mut servers: Vec<String> = outboxes
+        .flatten()
+        .filter_map(|outbox| {
+            let name = outbox.file_name();
+            let server = decode_server_name(name.to_str()?.strip_suffix(".json")?)?;
+            read_outbox(recordings_dir, session_id, &server)
+                .filter(|state| !state.settled() && !state.is_registered())
                 .map(|_| server)
         })
         .collect();
@@ -1195,6 +1238,9 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
     // reported (once each).
     let mut reported_not_owed: HashSet<String> = HashSet::new();
     let mut backoff = Duration::ZERO;
+    // The session the last pass stopped at, if it stopped: the next pass
+    // starts after it ([`pass_order`]).
+    let mut stopped_at: Option<String> = None;
     // The wakes this worker has answered: a pass that starts after reading
     // the count sees what every wake counted in it announced.
     let mut answered = weak.upgrade().map_or(0, |inner| {
@@ -1245,8 +1291,19 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             continue;
         };
         let mut failed = false;
-        for session_id in tracked {
-            let Some(outbox) = outbox_of(&inner, &session_id, &server, &mut reported_not_owed)
+        // First every live session's registration, then every upload: a
+        // registration is one small request, an upload may be a long backlog,
+        // and a live session the server does not know is invisible there
+        // (AD-AREQ2). Each part goes in the order of [`pass_order`].
+        let order = pass_order(&tracked, stopped_at.as_deref());
+        let registrations = order
+            .iter()
+            .filter(|session_id| live.contains(*session_id))
+            .map(|session_id| (session_id, Step::RegisterOnly));
+        let uploads = order.iter().map(|session_id| (session_id, Step::Everything));
+        stopped_at = None;
+        for (session_id, step) in registrations.chain(uploads) {
+            let Some(outbox) = outbox_of(&inner, session_id, &server, &mut reported_not_owed)
             else {
                 continue;
             };
@@ -1257,13 +1314,14 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             if entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
                 continue;
             }
-            match pay_session(&inner, &client, &server, &session_id, outbox, entry).await {
+            match pay_session(&inner, &client, &server, session_id, outbox, entry, step).await {
                 Pass::Done => {
                     entry.retry_at = None;
                     entry.retry_backoff = Duration::ZERO;
                 }
                 Pass::Retry => {
                     failed = true;
+                    stopped_at = Some(session_id.clone());
                     break;
                 }
                 Pass::RetrySession => {
@@ -1283,6 +1341,46 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
         };
         untrack_settled(&inner);
     }
+}
+
+/// The order a pass takes `tracked` in: session-id order, starting after
+/// `stopped_at`, the session the previous pass stopped at, and wrapping
+/// around, so that session comes last.
+///
+/// A pass stops at the first request that fails as if the server were
+/// unreachable ([`Pass::Retry`]), since then every session would fail alike.
+/// A server that is up but overloaded fails that way too, yet only for some
+/// requests: a long upload times out while a registration goes through. Were
+/// every pass to start again at the first session, the sessions sorted after
+/// the first that timed out would never be reached for as long as the server
+/// stayed slow (issue
+/// `2026-11-26-live-sessions-sorted-after-a-timed-out-upload-are-never-registered-with-the-hub`).
+/// Starting after it, each pass gets one session further, and every session
+/// is tried in turn.
+fn pass_order(tracked: &BTreeSet<String>, stopped_at: Option<&str>) -> Vec<String> {
+    let Some(stopped_at) = stopped_at else {
+        return tracked.iter().cloned().collect();
+    };
+    let after = tracked.range::<str, _>((
+        std::ops::Bound::Excluded(stopped_at),
+        std::ops::Bound::Unbounded,
+    ));
+    let up_to = tracked.range::<str, _>((
+        std::ops::Bound::Unbounded,
+        std::ops::Bound::Included(stopped_at),
+    ));
+    after.chain(up_to).cloned().collect()
+}
+
+/// How much of what a session owes a pass pays now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Only the registration, if this connection has not accepted the
+    /// current one yet.
+    RegisterOnly,
+    /// The registration, the records past the server's acknowledgement and
+    /// the finalize.
+    Everything,
 }
 
 /// Forget sessions that owe nothing to any server any more.
@@ -1506,8 +1604,10 @@ fn server_lost_session(
     );
     // With `acked` back at 0 the next pass sends the recording again from its
     // first record, batch by batch (`RecordingTail::read` starts over at the
-    // file's first block).
+    // file's first block). The server no longer knows the session, so it is
+    // unregistered there until it accepts the registration again.
     outbox.acked = 0;
+    outbox.registered = false;
     if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
         warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
     }
@@ -1523,6 +1623,7 @@ async fn pay_session(
     session_id: &str,
     mut outbox: OutboxState,
     sent: &mut Sent,
+    step: Step,
 ) -> Pass {
     // A session deleted on this machine (locally, or by a server it uploads
     // to) is not uploaded anywhere again: the origin stops uploading a
@@ -1600,6 +1701,14 @@ async fn pay_session(
         match result {
             Ok(answer) => {
                 sent.registration = Some(wanted);
+                if !outbox.registered {
+                    outbox.registered = true;
+                    if let Err(err) =
+                        write_outbox(&inner.recordings_dir, session_id, server, &outbox)
+                    {
+                        warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
+                    }
+                }
                 let recovered = std::mem::take(&mut sent.registration_failing);
                 log_registered(session_id, server, &registration, local_record, recovered);
                 // SH-AREQ3: the name the server gave the session, when it is
@@ -1639,6 +1748,10 @@ async fn pay_session(
                 return retry_after(&err);
             }
         }
+    }
+
+    if step == Step::RegisterOnly {
+        return Pass::Done;
     }
 
     // Step 1: upload the records past the server's acknowledgement, a batch

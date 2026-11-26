@@ -1872,7 +1872,9 @@ files the Manager will edit (the Behavior Files, the Workspace Index,
 `standing-state.org`) are Read, never `cat`'ed through Bash: Claude Code edits only a
 file it has Read.
 
-**Assembly from the workspace** (`ah manager tui --workspace <dir>`, ◐ in progress):
+**Assembly from the workspace** (`ah manager tui --workspace <dir>`; the assembly,
+the launch of S and the operator's fork are built; ☐ the daemon adopting S, so
+events fork it):
 
 1. The system prompt file: the product's Manager role prompt
    (`ah-lib/agents/Manager-Agent.md`), then the workspace's system-prompt file when

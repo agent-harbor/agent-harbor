@@ -14356,6 +14356,13 @@ pub(crate) async fn build_session_event_sse(
                 ahr_event_count,
                 redact,
                 cursor.clone(),
+                // The session's topic tells the tail when the store recorded
+                // an event, so it need not wait for its poll (HHP-M4).
+                state
+                    .session_store
+                    .active_sessions()
+                    .and_then(|topics| topics.get(&session_id))
+                    .map(|topic| topic.watch_recorded()),
             );
             let timeline =
                 history_stream.chain(tail_stream).map(Some).chain(stream::once(async { None }));
@@ -16133,6 +16140,7 @@ fn legacy_ahr_tail_stream(
         next_cursor,
         redact,
         super::topic_event_stream::StreamCursor::default(),
+        None,
     )
 }
 
@@ -16144,6 +16152,7 @@ fn legacy_ahr_tail_stream_kept(
     next_cursor: usize,
     redact: RedactionPolicy,
     keep: super::topic_event_stream::StreamCursor,
+    wake: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> SessionSseStream {
     legacy_ahr_tail_stream_filtered(
         ahr_events::SessionEventsTail::new(events_path),
@@ -16152,6 +16161,7 @@ fn legacy_ahr_tail_stream_kept(
         redact,
         LEGACY_AHR_TAIL_POLL,
         keep,
+        wake,
     )
 }
 
@@ -16176,6 +16186,7 @@ fn legacy_ahr_tail_stream_from(
         redact,
         poll,
         super::topic_event_stream::StreamCursor::default(),
+        None,
     )
 }
 
@@ -16187,13 +16198,28 @@ fn legacy_ahr_tail_stream_filtered(
     redact: RedactionPolicy,
     poll: Duration,
     keep: super::topic_event_stream::StreamCursor,
+    wake: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> SessionSseStream {
-    let batches = stream::unfold(Some((tail, session_id, next_cursor)), move |state| {
+    let batches = stream::unfold(Some((tail, session_id, next_cursor, wake)), move |state| {
         let keep = keep.clone();
         async move {
-            let (mut tail, session_id, mut next_cursor) = state?;
+            let (mut tail, session_id, mut next_cursor, mut wake) = state?;
             loop {
-                tokio::time::sleep(poll).await;
+                // HHP-M4: read as soon as the store says an event reached the
+                // recording; the poll is the fallback (a writer outside the
+                // store, a session with no topic).
+                match wake.as_mut() {
+                    Some(recorded) => tokio::select! {
+                        changed = recorded.changed() => {
+                            if changed.is_err() {
+                                // The topic is gone (evicted): poll from now on.
+                                wake = None;
+                            }
+                        }
+                        () = tokio::time::sleep(poll) => {}
+                    },
+                    None => tokio::time::sleep(poll).await,
+                }
                 let read = match tokio::task::spawn_blocking(move || {
                     let read = tail.read_new();
                     (tail, read)
@@ -16237,7 +16263,8 @@ fn legacy_ahr_tail_stream_filtered(
                         // A terminal event ends the stream even when the filter
                         // kept none of the batch's events.
                         if !frames.is_empty() || terminal_seen {
-                            let next = (!terminal_seen).then_some((tail, session_id, next_cursor));
+                            let next =
+                                (!terminal_seen).then_some((tail, session_id, next_cursor, wake));
                             return Some((stream::iter(frames), next));
                         }
                     }
@@ -20400,6 +20427,59 @@ mod tests {
             item.is_some(),
             "recording-backed SSE tail should emit appended AHR events"
         );
+    }
+
+    /// HHP-M4: a follower on the legacy stream's recording tail gets an event
+    /// within 20 ms of the store recording it, not on its next poll: the
+    /// session's topic wakes the tail. The poll here is 10 s, so only the
+    /// wake can deliver in time.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_recording_tail_reads_an_event_within_20_ms_of_its_recording() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let session_id = "legacy-tail-wake";
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let running = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
+        registry.write_event(session_id, &running, 0).expect("seed the recording");
+
+        let topic = crate::active_session::ActiveSession::new(
+            crate::active_session::ActiveSessionMeta::new(crate::active_session::tests::session(
+                session_id,
+                SessionStatus::Running,
+            )),
+            1,
+            crate::active_session::ActiveSessionConfig::default(),
+        );
+        let events_path = crate::ahr_events::events_ahr_path(tmp.path(), session_id);
+        let mut tail = legacy_ahr_tail_stream_filtered(
+            ahr_events::SessionEventsTail::new(events_path),
+            session_id.to_string(),
+            1,
+            RedactionPolicy::None,
+            Duration::from_secs(10),
+            super::super::topic_event_stream::StreamCursor::default(),
+            Some(topic.watch_recorded()),
+        );
+        // Let the tail reach its wait, then record and wake it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let appended = SessionEvent::log(
+            SessionLogLevel::Info,
+            "hpb:wake".into(),
+            None,
+            1_700_000_001,
+        );
+        let started = std::time::Instant::now();
+        registry.write_event(session_id, &appended, 1).expect("append to the recording");
+        topic.notify_recorded();
+        let item = tokio::time::timeout(Duration::from_secs(2), tail.next())
+            .await
+            .expect("the tail reads the event long before its poll");
+        assert!(item.is_some());
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(20), "took {elapsed:?}");
     }
 
     /// The poll interval of the recording-backed tail in tests.

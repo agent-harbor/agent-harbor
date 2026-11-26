@@ -58,7 +58,8 @@
    | RA-M4     | The idle session wakes on events        | =ra-idle-floor@agent-upgrades=              | at once                                      | everything                   | =ingest-watch@ah-idle-cpu= (R3 is theirs; the same files, =record.rs=) |
    | RA-M5     | A quiet proxy                           | =ra-proxy-quiet@agent-upgrades=             | at once                                      | everything                   | the credential-broker owners (TPWI)                                   |
    | RA-M6     | No hidden process-table walks           | =ra-cli-start= (reassigned 2026-11-26)      | after RA-M5                                  | everything                   | —                                                                     |
-   | RA-M7     | The monitor and injection are pushed to | =ra-db-routing= (continues after RA-M1b)    | after RA-M1a and RA-M1b                      | M2–M6                        | notification-routing owners                                           |
+   | RA-M7a    | The monitor is pushed to (1, 2, 3a, 4)  | =ra-cli-start= (split 2026-11-26)           | at once (no RA-M1b file touched)             | everything                   | =ra-db-routing= (the drain wire); =ra-idle-floor= (3b uses 3a's wait) |
+   | RA-M7b    | The proxy's last DB reads go (5)        | =ra-db-routing= (continues after RA-M1b)    | after RA-M1a and RA-M1b                      | M2–M6                        | notification-routing owners                                           |
    | RA-M8     | Launch without unused work              | =ra-cli-start= (continues after RA-M2)      | after RA-M2                                  | everything                   | —                                                                     |
    | RA-M9     | Verified at 1, 10 and 50 sessions       | lead                                        | after each milestone, and at the end         | —                            | agent-upgrades (the pin to deploy)                                    |
    | RA-M10    | Remote traffic report on one connection | =ra-proxy-quiet= (after RA-M5)              | at once                                      | everything                   | the remote proxy's operators (deploy of =serve-remote=)               |
@@ -189,6 +190,27 @@
       description: With the writer blocked (a test hook), a recorder sends 10,000 events; all are in the database in order after the writer resumes, and the daemon's task count stays bounded.
       status: passed
     - bench: the daemon's CPU, wakeups and pool waits at 50 idle sessions, before and after. In production (nixos-ci-bare-002 or m4) after deploy: the pool-acquire warnings are gone.
+
+*** Measurements
+    The daemon bench (2026-11-26, measured by =ah-redundancy-audit=); the production reading follows the deploy.
+
+    Idle (=bench/idle-sessions/=, xps-nixos, every process from the build under test, 120 s windows after a 540 s settle, load 1.4-2.3). Daemon only, before 35c3558425 (the same daemon without RA-M1a) and after fe5e577700 (RA-M1a):
+
+    | Sessions | CPU (CPU-s/min)     | Wakeups/s         | read/write syscalls/s |
+    |----------+---------------------+-------------------+-----------------------|
+    |        1 | within noise        | within noise      | 44 -> 33              |
+    |       10 | 0.40 -> 0.32        | 171 -> 164        | 170 -> 51 (-70%)      |
+    |       50 | 1.88 -> 1.12 (-40%) | 484 -> 235 (-51%) | 307 -> 135 (-56%)     |
+
+    Under load (=LOAD=1=, 50 sessions, each appending at the rate shown; host load 2.2-2.4), daemon only, before -> after:
+
+    | Appends/s per session | CPU (CPU-s/min)     | Wakeups/s         | read/write syscalls/s |
+    |-----------------------+---------------------+-------------------+-----------------------|
+    |                     0 | 1.61 -> 0.98 (-39%) | 504 -> 232 (-54%) | 310 -> 128 (-59%)     |
+    |                    20 | 1.77 -> 1.06 (-40%) | 473 -> 206 (-56%) | 296 -> 98 (-67%)      |
+    |                   100 | 1.88 -> 1.06 (-44%) | 490 -> 219 (-55%) | 306 -> 124 (-59%)     |
+
+    In both tables the wrappers (about 50 wakeups/s each) and the proxies (about 45) do not change, as expected: RA-M1a changes only the daemon. Caveat: daemons left by earlier bench runs idled on the host during the load pass (4 during before, 6 during after; the driver's cleanup did not end the detached daemon, since fixed). They are not in any row, but they were background load, slightly more of it during after, so if anything the table understates the gain.
 
 ** RA-M1b: Only the daemon writes daemon.sqlite
    :PROPERTIES:
@@ -363,16 +385,50 @@
    :END:
 
 *** Deliverables
-    - [ ] The daemon pushes "queue S changed" to the monitor's open connection, or to the drain endpoint for a sandboxed monitor. The 250 ms poll (=monitor.rs:142=) becomes a backstop of at least 30 s.
-    - [ ] Presence is the open connection, so the 5 s heartbeat is removed.
-    - [ ] The recorder's injection peek (=notification_inject.rs:115=) waits on the same push.
-    - [ ] Delivery stays at most once (=record_delivery=).
-    - [ ] The proxy's notification injection writes its reader cursor through the daemon instead of =NotificationStore= on =daemon.sqlite=. The proxy's last read-only connection goes: cached limit windows and monitor presence come from the daemon (the windows on the daemon's account-limits stream, the one RA-M3 gives the wrappers). Then the proxy holds no descriptor on =daemon.sqlite=.
+    Split on 2026-11-26: deliverables 1, 2, 3a and 4 are RA-M7a (=ra-cli-start=); 3b, the injection peek's
+    client side in =record.rs=, is =ra-idle-floor='s inside RA-M4 (it is one of the wrapper's idle timers);
+    deliverable 5 is RA-M7b (=ra-db-routing=). Every queue write wakes a waiting monitor while the daemon is up: the daemon signals
+    its own writes, and its own 1 s =data_version= watch of the queue's SQLite file signals the ones written
+    straight to it (a write it declines with =falls_back_to_direct_write=, case (c) of ra-db-routing's survey),
+    by the rows they added. The queue is SQLite in every mode (single-owner PostgreSQL keeps it per host), so
+    the watch covers every daemon.
+    So the backstop a monitor holding waits reads at (=monitor.rs= =WAIT_BACKSTOP=) is 90 s. A monitor whose
+    wait is refused or fails polls at =POLL_INTERVAL= (250 ms) and keeps its heartbeat. S4 removes the watcher
+    only once case (c) cannot happen while the daemon is up.
+    - [X] The daemon pushes "queue S changed" to the monitor's open connection, or to the drain endpoint for a sandboxed monitor. The 250 ms poll (=monitor.rs:142=) becomes a backstop of at least 30 s.
+      Landed in d88453a7106b (82873f1fe7, e9d4ac5a3c, 374f623c83): the monitor holds a =Wait= (at most
+      =MAX_WAIT=, 8 s, per request) on the daemon's session-queue route or its drain endpoint, answered from
+      =queue_signal::QueueSignals=: per-session versions from one process-wide counter, signalled after the
+      append, supersede and retract transactions commit, so a change between a read and the next wait is not
+      lost; entries exist only while something waits. The queue foreign-write watch signals rows written
+      straight to the file. A wait for an ended session is answered at once. The backstop is 90 s
+      (=WAIT_BACKSTOP=); a refused or failed wait polls at 250 ms.
+    - [X] Presence is the open connection, so the 5 s heartbeat is removed.
+      Landed in d88453a7106b: the presence row stays (it goes in RA-M7b); the daemon refreshes it on receipt of
+      a wait, at most once per 5 s, and the monitor's own heartbeat runs only while it holds no wait.
+    - [ ] (3a, RA-M7a) The daemon side of the injection peek: a wait for the =TuiInject= reader that refreshes
+      no monitor presence (a monitor's wait would mark a monitor attached and the injector's own claims would
+      be refused =MonitorAttached=), and a =TuiInject= route in =DaemonQueueReader=.
+    - [ ] (3b, =ra-idle-floor=, inside RA-M4) The recorder's injection peek (=notification_inject.rs:115=,
+      =OFFER_INTERVAL= 500 ms) waits on 3a's wait instead of its timer.
+    - [X] Delivery stays at most once (=record_delivery=).
+      Landed in d88453a7106b: the claim path is untouched; the waits only say when to read.
+    - [ ] (RA-M7b) The proxy's notification injection writes its reader cursor through the daemon instead of =NotificationStore= on =daemon.sqlite=. The proxy's last read-only connection goes: cached limit windows and monitor presence come from the daemon (the windows on the daemon's account-limits stream, the one RA-M3 gives the wrappers). Then the proxy holds no descriptor on =daemon.sqlite=.
 
 *** Verification
     - test_name: a_queued_notification_reaches_an_idle_monitor_without_a_poll
       description: A monitor idle for 60 s makes no queue query; a notification queued then is delivered within 100 ms, once.
-      status: pending
+      status: passed
+      note: =crates/ah-cli/src/agent/monitor.rs=, on production pacing (=POLL_INTERVAL=, =WAIT_BACKSTOP=); the
+        session's end, written to its record alone, closes the stream within one wait. With it:
+        =a_direct_write_to_the_file_reaches_a_waiting_monitor_within_the_watch= (a raw INSERT on another
+        connection, delivered under 1.5 s), =a_monitor_whose_wait_is_refused_polls_and_keeps_its_heartbeat=,
+        =a_failed_wait_polls_at_the_poll_interval=, and in =ah-notification-routing=:
+        =queue_signal= unit tests (no lost wakeup, bounded map), =a_queue_write_signals_its_session_only_after_it_committed=,
+        =a_foreign_queue_write_wakes_its_sessions_waiters=, =queue_rows_are_never_deleted=.
+    - bench: test measurement, nixos-ci-bare-003. An idle monitor's queue reads 4/s -> 0 in 60 s; delivery
+      under 100 ms (under 1.5 s for a write made straight to the file); presence writes on wait receipt at
+      most once per 5 s.
 
 ** RA-M8: A launch does no work its session does not use
    :PROPERTIES:

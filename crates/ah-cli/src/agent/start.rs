@@ -6439,7 +6439,13 @@ impl AgentStartArgs {
         );
         // AL22: a wrapper on the host (sink (a)) gets the breakage outbox
         // coordinates too, while reporting is on; a sandboxed one never does.
-        if let (Some(lease), Some(crate::agent_launchers::AccountLimitsSink::Database(_))) = (
+        if let (
+            Some(lease),
+            Some(
+                crate::agent_launchers::AccountLimitsSink::Database(_)
+                | crate::agent_launchers::AccountLimitsSink::HostViaDaemon { .. },
+            ),
+        ) = (
             self.launch_affinity.breakage_outbox_lease.as_ref(),
             self.launch_affinity
                 .account_limits_recording
@@ -12773,12 +12779,37 @@ impl AgentStartArgs {
             // Sink (a): the wrapper runs on the host and writes the daemon
             // database (milestone AL2b).
             ExecutionTarget::Host => {
-                let recording = crate::agent_launchers::AccountLimitsRecording::for_launch(
-                    agent_software,
-                    projected_account,
-                    self.launch_affinity.daemon_database.as_deref(),
-                    Self::proxy_limit_device_id,
-                );
+                // RA-M1b S3: while a daemon answers it commits the proxy's
+                // observations (the capability it mints); without one the
+                // wrapper writes the database itself, as before.
+                let session_id = self
+                    .session_id
+                    .clone()
+                    .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
+                let lease = std::sync::Mutex::new(None);
+                let recording =
+                    crate::agent_launchers::AccountLimitsRecording::for_launch_via_daemon(
+                        agent_software,
+                        projected_account,
+                        self.launch_affinity.daemon_database.as_deref(),
+                        |account| async {
+                            let (capability, connection) = mint_limit_ingest_capability(
+                                session_id,
+                                account,
+                                LIMIT_INGEST_BIND_TO_CONNECTION,
+                            )
+                            .await?;
+                            if let Ok(mut slot) = lease.lock() {
+                                *slot = connection;
+                            }
+                            Some(capability)
+                        },
+                        Self::proxy_limit_device_id,
+                    )
+                    .await;
+                // Held for as long as this launch runs; dropped with it.
+                self.launch_affinity.account_limits_ingest_lease =
+                    lease.into_inner().ok().flatten();
                 // AL22: the wrapper on the host also reports breakage over the
                 // daemon's outbox route, while reporting is on.
                 if recording.is_some() {

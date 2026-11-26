@@ -4285,6 +4285,11 @@ impl DatabaseSessionStore {
     /// parents (what `publish_session_event` and `publish_session_event_at`
     /// both do after their topic step).
     async fn broadcast_upload(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        // The upload is in the recording already (recording upload writes it
+        // before it publishes): a follower tailing the recording reads it now.
+        if let Some(topic) = self.active_sessions.get(session_id) {
+            topic.notify_recorded();
+        }
         self.broadcast_session_event_only(session_id, event.clone()).await;
         if !matches!(event, SessionEvent::SubAgent(_)) {
             self.project_into_registered_parents(session_id, &event).await?;
@@ -4359,6 +4364,9 @@ impl DatabaseSessionStore {
         let stored_size = self.persist_event_to_sqlite_anchored(session_id, &event, anchor).await?;
 
         self.write_event_to_ahr_and_index(session_id, &event, event_idx).await;
+        if let Some(topic) = &topic {
+            topic.notify_recorded();
+        }
 
         if let (Some(topic), None) = (&topic, anchor) {
             let size_hint = stored_size.unwrap_or_else(|| encoded_len(&event));
@@ -6695,7 +6703,9 @@ impl SessionStore for DatabaseSessionStore {
         // place in the topic's order: its followers are served from history
         // and the broadcasters from now on. Numbered uploads come through
         // `publish_session_event_at`.
-        if let Some(topic) = self.active_sessions.get(session_id) {
+        // Entered from the row if need be: its legacy-stream followers wait
+        // on it to read the recording at once ([`Self::broadcast_upload`]).
+        if let Some(topic) = self.session_topic(session_id, None).await {
             topic.serve_from_history(crate::active_session::HistoryOnlyReason::SourceChanged);
         }
         self.broadcast_upload(session_id, event).await
@@ -7790,11 +7800,53 @@ mod tests {
         Ok(())
     }
 
-    /// HHP-M4: an upload that skips a number turns the direct session's topic
-    /// history-only; the event still reaches the live broadcaster.
+    /// HHP-M4 (the wake): every store write that reaches the recording, an
+    /// upload or the hub's own event, signals the session's topic at once,
+    /// so a follower on the legacy recording tail never waits for its poll.
+    /// The poll stays only for writers outside the store.
     #[tokio::test]
-    async fn a_gap_in_a_direct_sessions_uploads_turns_its_topic_history_only() -> anyhow::Result<()>
-    {
+    async fn every_recording_write_through_the_store_signals_the_topic_at_once()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        // A session the store has not cached, with no topic yet: the upload
+        // enters one from the row.
+        store.active_sessions.remove(&session_id);
+        store.sessions.write().await.remove(&session_id);
+        let upload = SessionEvent::log(SessionLogLevel::Info, "uploaded".into(), None, 1);
+        store.publish_session_event(&session_id, upload).await?;
+        let topic = store.active_sessions().and_then(|t| t.get(&session_id)).expect("entered");
+        let mut recorded = topic.watch_recorded();
+        assert!(
+            recorded.borrow_and_update().wrapping_add(0) > 0,
+            "the upload signalled"
+        );
+
+        let quick = std::time::Duration::from_millis(20);
+        store
+            .publish_session_event(
+                &session_id,
+                SessionEvent::log(SessionLogLevel::Info, "again".into(), None, 2),
+            )
+            .await?;
+        tokio::time::timeout(quick, recorded.changed()).await??;
+        store
+            .push_event(
+                &session_id,
+                SessionEvent::log(SessionLogLevel::Info, "from the hub".into(), None, 3),
+            )
+            .await?;
+        tokio::time::timeout(quick, recorded.changed()).await??;
+        Ok(())
+    }
+
+    /// HHP-M4 2b.1: an uploader that numbers every frame (PTY data too) has
+    /// gaps in its agent events' numbers; they are published to the topic,
+    /// which stays producer-numbered, and still reach the broadcaster.
+    #[tokio::test]
+    async fn uploads_numbered_with_gaps_stay_on_a_direct_sessions_topic() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = recording_store(tmp.path()).await?;
         let session_id =
@@ -7809,15 +7861,72 @@ mod tests {
         store.publish_session_event_at(&session_id, 1, upload(1)).await?;
         store.publish_session_event_at(&session_id, 3, upload(3)).await?;
         let topic = store.active_sessions().and_then(|t| t.get(&session_id)).expect("topic");
-        assert_eq!(
-            topic.history_only(),
-            Some(crate::active_session::HistoryOnlyReason::Gap)
-        );
+        assert_eq!(topic.history_only(), None);
+        let ids: Vec<String> =
+            topic.subscribe(None).backlog.iter().map(|e| e.id().to_string()).collect();
+        assert_eq!(ids, ["1", "3"]);
         for n in [1, 3] {
             let received =
                 tokio::time::timeout(std::time::Duration::from_secs(5), live.recv()).await??;
             assert_eq!(received, upload(n));
         }
+        Ok(())
+    }
+
+    /// HHP-M4 2b.1 (the harness floor): one uploaded event reaches a follower
+    /// of a direct session's topic within 20 ms, and no topic turns
+    /// history-only on the way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_reaches_a_topic_follower_within_20_ms() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        as_direct_session(&store, &session_id).await;
+        let history_only = || {
+            ["gap", "source_changed", "producer_restarted"]
+                .iter()
+                .map(|reason| {
+                    ah_hub_metrics::hub()
+                        .topic_history_only_total
+                        .get(&[reason])
+                        .map_or(0, |counter| counter.get())
+                })
+                .sum::<u64>()
+        };
+        let before = history_only();
+        // Numbered as the harness numbers them: every frame takes a number.
+        store
+            .publish_session_event_at(
+                &session_id,
+                4,
+                SessionEvent::log(SessionLogLevel::Info, "first".into(), None, 1),
+            )
+            .await?;
+        let topic = store.follower_topic(&session_id).await.expect("the follower's topic");
+        let mut follower = topic.subscribe(topic.last_id());
+        let started = std::time::Instant::now();
+        store
+            .publish_session_event_at(
+                &session_id,
+                9,
+                SessionEvent::log(SessionLogLevel::Info, "hpb:1".into(), None, 2),
+            )
+            .await?;
+        let delivered =
+            tokio::time::timeout(std::time::Duration::from_secs(5), follower.recv()).await?;
+        let elapsed = started.elapsed();
+        match delivered {
+            Some(crate::active_session::Delivery::Event(event)) => {
+                assert_eq!(event.id().to_string(), "9");
+            }
+            other => panic!("expected the upload, got {other:?}"),
+        }
+        assert!(
+            elapsed < std::time::Duration::from_millis(20),
+            "took {elapsed:?}"
+        );
+        assert_eq!(history_only(), before, "no topic turned history-only");
         Ok(())
     }
 

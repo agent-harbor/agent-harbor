@@ -110,6 +110,7 @@ pub mod login_acquisition;
 pub mod logout;
 pub mod manager;
 pub mod manager_seed_assembly;
+pub mod manager_seeded_launch;
 pub mod manager_session_agent;
 pub mod memory_guard;
 pub mod messages;
