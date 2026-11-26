@@ -7780,3 +7780,92 @@ test.describe('forwarding-setup window', () => {
     });
   });
 });
+
+// ============================================================================
+// `incognito` is honoured or refused, never silently dropped
+// ============================================================================
+//
+// specs/Encrypted-Chat-History-Database.md § 5.2: "Under `incognito = true`,
+// the browser adapter uses an ephemeral/temporary chat mode ... so no
+// persistent thread is created in the user's cloud sidebar." A provider with no
+// such mode therefore cannot satisfy an incognito request: the submit must
+// either open an isolated start URL or fail, and never answer from the
+// ordinary, history-keeping chat as if the request had been met. The ChatGPT
+// case is the control: it has a temporary-chat URL and succeeds.
+//
+// Electron, Playwright and the chat adapters are the bundled test-time mocks
+// of `withAutomationRpcModule`: the property is the RPC server's start-URL
+// choice and its response, which need no live provider page.
+
+test.describe('submitResearchBrief with incognito', () => {
+  async function submitIncognito(
+    provider: 'chatgpt' | 'gemini',
+    pageUrl: string,
+    id: number,
+  ): Promise<{ response: Record<string, unknown>; loadedUrls: string[] }> {
+    return withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath(`incognito-${provider}-profile`);
+      (
+        server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+      ).attachPlaywrightToBrowserInstance = async () => ({
+        waitForLoadState: async () => undefined,
+        waitForNavigation: async () => undefined,
+        url: () => pageUrl,
+        $: async () => null,
+        mainFrame: () => ({ url: () => pageUrl }),
+        addInitScript: async () => undefined,
+        reload: async () => undefined,
+        evaluate: async () => undefined,
+      });
+      try {
+        const messages = await invokeRpc(
+          server,
+          'submitResearchBrief',
+          {
+            provider,
+            profilePath,
+            researchBrief: 'Test brief',
+            options: { timeout: 300, stream: false, incognito: true },
+          },
+          id,
+        );
+        return {
+          response: rpcResponse(messages, id),
+          loadedUrls: [...(state.browserWindows[0]?.loadedUrls ?? [])],
+        };
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  }
+
+  test('a ChatGPT incognito submit opens the temporary chat (control)', async () => {
+    const { response, loadedUrls } = await submitIncognito(
+      'chatgpt',
+      'https://chatgpt.com/?temporary-chat=true',
+      2401,
+    );
+    expect(loadedUrls[0]).toBe('https://chatgpt.com/?temporary-chat=true');
+    expect(response.error).toBeUndefined();
+  });
+
+  test('a Gemini incognito submit is isolated or refused, never answered from the ordinary chat', async () => {
+    const { response, loadedUrls } = await submitIncognito(
+      'gemini',
+      'https://gemini.google.com/app',
+      2402,
+    );
+    // Compared as parsed URLs: the window normalises `https://host` to `https://host/`.
+    const ordinaryChat =
+      loadedUrls[0] !== undefined &&
+      new URL(loadedUrls[0]).href === new URL('https://gemini.google.com').href;
+    const refused = response.error !== undefined;
+    expect(
+      !ordinaryChat || refused,
+      `incognito Gemini submit loaded ${JSON.stringify(loadedUrls[0])} and answered ${JSON.stringify(
+        response.result,
+      )} instead of refusing`,
+    ).toBe(true);
+  });
+});
