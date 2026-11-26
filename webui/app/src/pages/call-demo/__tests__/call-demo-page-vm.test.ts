@@ -35,6 +35,29 @@ function setup() {
 }
 
 describe('createCallDemoPageVM', () => {
+  it('offers the inbox call only when the server has several briefs, and stages it with the arm', () => {
+    const { vm, client, emit } = setup();
+    expect(vm.itemsAvailable()).toBe(0);
+    emit({ type: 'hello', kinds: ['urgent', 'call_request'], items: 3, arms: ['reset', 'long'] });
+    expect(vm.itemsAvailable()).toBe(3);
+    expect(vm.arm()).toBe('reset');
+    vm.setArm('long');
+    vm.stage();
+    expect(client.stage).toHaveBeenCalledWith({
+      kind: 'urgent',
+      delaySeconds: 0,
+      talker: 'minicpm',
+      arm: 'long',
+    });
+  });
+
+  it('shows which item of the inbox call is being discussed', () => {
+    const { vm, emit } = setup();
+    expect(vm.item()).toBeNull();
+    emit({ type: 'item', n: 2, of: 3, title: 'Compiler ticks' });
+    expect(vm.item()).toEqual({ n: 2, of: 3, title: 'Compiler ticks' });
+  });
+
   it('stages with the chosen kind, delay and talker', () => {
     const { vm, client } = setup();
     vm.setKind('call_request');
