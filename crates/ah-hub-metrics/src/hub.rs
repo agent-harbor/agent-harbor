@@ -7,7 +7,7 @@
 //! recording rules and dashboards use them as they are, so a rename here is a
 //! change there first.
 
-use crate::registry::{Collectors, Counter, Family, Gauge, Histogram, Render};
+use crate::registry::{Collectors, Counter, Family, Gauge, Histogram, Render, SecondsCounter};
 
 /// `ah_hub_http_request_duration_seconds`: 5 ms .. 60 s, with 1 and 2.5 ms
 /// below so that the append target (p50 2 ms) is visible.
@@ -62,7 +62,7 @@ pub struct HubMetrics {
     // read at scrape time.
     pub group_commits_total: Family<Counter>,
     pub group_commit_bumps_total: Family<Counter>,
-    pub group_commit_seconds: Family<Gauge>,
+    pub group_commit_seconds_total: Family<SecondsCounter>,
     // The runtime.
     pub runtime_watchdog_lateness_seconds: Family<Histogram>,
     pub runtime_stalls_total: Family<Counter>,
@@ -190,11 +190,11 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
-            group_commit_seconds: Family::new(
-                "ah_hub_group_commit_seconds",
-                "Seconds the group commits spent since start, by phase: acquire (a connection), statements (waiting for and holding SQLite's write lock), commit (the fsync).",
+            group_commit_seconds_total: Family::new(
+                "ah_hub_group_commit_seconds_total",
+                "Seconds the group commits spent, by phase: acquire (a connection), statements (waiting for and holding SQLite's write lock), commit (the fsync).",
                 &["phase"],
-                Gauge::default,
+                SecondsCounter::default,
             ),
             db_checkpoint_duration_seconds: Family::new(
                 "ah_hub_db_checkpoint_duration_seconds",
@@ -314,7 +314,7 @@ impl HubMetrics {
             &self.fold_commit_rows,
             &self.group_commits_total,
             &self.group_commit_bumps_total,
-            &self.group_commit_seconds,
+            &self.group_commit_seconds_total,
             &self.runtime_watchdog_lateness_seconds,
             &self.runtime_stalls_total,
             &self.runtime_workers,

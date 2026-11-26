@@ -188,7 +188,10 @@ pub fn set_group_commit_totals(
         ("statements", statements),
         ("commit", commit),
     ] {
-        metrics.group_commit_seconds.with(&[phase]).set(seconds.as_secs_f64());
+        metrics
+            .group_commit_seconds_total
+            .with(&[phase])
+            .raise_to(seconds.as_secs_f64());
     }
 }
 
@@ -449,7 +452,8 @@ mod tests {
             "ah_hub_fold_commit_rows_count 1",
             "ah_hub_group_commits_total 7",
             "ah_hub_group_commit_bumps_total 21",
-            "ah_hub_group_commit_seconds{phase=\"commit\"} 0.003",
+            "ah_hub_group_commit_seconds_total{phase=\"commit\"} 0.003",
+            "# TYPE ah_hub_group_commit_seconds_total counter",
         ] {
             assert!(rendered.contains(expected), "{expected} in {rendered}");
         }
