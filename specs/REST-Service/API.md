@@ -5922,9 +5922,23 @@ deployment grants. The conversation routes and the AREQ and active-branch reads
 are allowlisted on the daemon's token-only session listener for a live session's
 capability token, so a sandboxed Manager can use them. A conversation turn's author,
 and whether a caller may start or post as the Manager, derive from that token (its
-session's `ah.manager.role` label), never from the request body: a request without an
+session), never from the request body: a request without an
 agent credential is the operator's and may not claim `author: manager` or a non-operator
 `origin` (`403`), and a session that is not the Manager's is refused (`403`).
+
+A session is the Manager's when its execution contract's launch caller kind is
+`manager`, which only the server's own Manager launch writes; the
+`ah.manager.role` label is not the marker, because any task launch can carry a
+label. The route layer makes this check on every one of these routes, so a
+session that is not the Manager's (a worker carrying the label, or one with no
+contract) is refused on all of them, on a single-user daemon too. On a
+multi-tenant hub the same routes admit the Manager's session token, acting for
+the session's own organization and team with no user and no organization role;
+the four ledger reads (`GET /areqs`, `/areqs/{key}`, `/active-branches`,
+`/initiatives`) are refused (`403`) to a session token there, because the AREQ
+ledger is one hub-wide ledger that is not tenant-scoped until FM25. (Recorded
+2026-11-26, option 1 of the Manager-marker issue; approved 2026-11-26 by
+operator, relayed by fm-mgr.)
 
 ###### `POST /api/v1/areqs/{key}/reject`
 
