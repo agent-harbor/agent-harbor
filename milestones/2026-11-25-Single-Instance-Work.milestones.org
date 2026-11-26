@@ -190,6 +190,27 @@
       status: passed
     - bench: the daemon's CPU, wakeups and pool waits at 50 idle sessions, before and after. In production (nixos-ci-bare-002 or m4) after deploy: the pool-acquire warnings are gone.
 
+*** Measurements
+    The daemon bench (2026-11-26, measured by =ah-redundancy-audit=); the production reading follows the deploy.
+
+    Idle (=bench/idle-sessions/=, xps-nixos, every process from the build under test, 120 s windows after a 540 s settle, load 1.4-2.3). Daemon only, before 35c3558425 (the same daemon without RA-M1a) and after fe5e577700 (RA-M1a):
+
+    | Sessions | CPU (CPU-s/min)     | Wakeups/s         | read/write syscalls/s |
+    |----------+---------------------+-------------------+-----------------------|
+    |        1 | within noise        | within noise      | 44 -> 33              |
+    |       10 | 0.40 -> 0.32        | 171 -> 164        | 170 -> 51 (-70%)      |
+    |       50 | 1.88 -> 1.12 (-40%) | 484 -> 235 (-51%) | 307 -> 135 (-56%)     |
+
+    Under load (=LOAD=1=, 50 sessions, each appending at the rate shown; host load 2.2-2.4), daemon only, before -> after:
+
+    | Appends/s per session | CPU (CPU-s/min)     | Wakeups/s         | read/write syscalls/s |
+    |-----------------------+---------------------+-------------------+-----------------------|
+    |                     0 | 1.61 -> 0.98 (-39%) | 504 -> 232 (-54%) | 310 -> 128 (-59%)     |
+    |                    20 | 1.77 -> 1.06 (-40%) | 473 -> 206 (-56%) | 296 -> 98 (-67%)      |
+    |                   100 | 1.88 -> 1.06 (-44%) | 490 -> 219 (-55%) | 306 -> 124 (-59%)     |
+
+    In both tables the wrappers (about 50 wakeups/s each) and the proxies (about 45) do not change, as expected: RA-M1a changes only the daemon. Caveat: daemons left by earlier bench runs idled on the host during the load pass (4 during before, 6 during after; the driver's cleanup did not end the detached daemon, since fixed). They are not in any row, but they were background load, slightly more of it during after, so if anything the table understates the gain.
+
 ** RA-M1b: Only the daemon writes daemon.sqlite
    :PROPERTIES:
    :status: planned
