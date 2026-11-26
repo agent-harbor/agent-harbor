@@ -230,12 +230,21 @@ fn inspect_upload(path: &Path) -> Result<UploadFile> {
     let (bytes, sha256, starts_like_zip) = hash_file(&mut file)
         .with_context(|| format!("--upload {}: cannot read the file", path.display()))?;
     let zip_entries = if starts_like_zip {
-        Some(zip_file_entry_count(&mut file).with_context(|| {
-            format!(
-                "--upload {} looks like a zip archive, but its directory cannot be read",
+        match zip_file_entry_count(&mut file) {
+            Ok(count) => Some(count),
+            Err(error) if error.is::<Zip64Unsupported>() => bail!(
+                "--upload {} is a Zip64 archive, which --upload does not support: its files \
+                 cannot be counted against the service's limits. Repack it as a plain zip, or \
+                 attach the files separately.",
                 path.display()
-            )
-        })?)
+            ),
+            Err(error) => {
+                return Err(error.context(format!(
+                    "--upload {} looks like a zip archive, but its directory cannot be read",
+                    path.display()
+                )));
+            }
+        }
     } else {
         None
     };
@@ -273,6 +282,18 @@ fn hash_file(file: &mut File) -> std::io::Result<(u64, String, bool)> {
     Ok((total, hex::encode(hasher.finalize()), starts_like_zip))
 }
 
+/// A Zip64 archive (APPNOTE.TXT § 4.3.14), which the entry count refuses.
+#[derive(Debug)]
+struct Zip64Unsupported;
+
+impl std::fmt::Display for Zip64Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a Zip64 archive, whose entries this check does not count")
+    }
+}
+
+impl std::error::Error for Zip64Unsupported {}
+
 /// The number of files (entries whose name does not end in `/`) a zip
 /// archive's central directory lists.
 ///
@@ -303,8 +324,16 @@ fn zip_file_entry_count<R: Read + Seek>(reader: &mut R) -> Result<usize> {
     let total_entries = le16(eocd, 10);
     let directory_size = le32(eocd, 12);
     let directory_offset = le32(eocd, 16);
-    if total_entries == 0xFFFF || directory_size == 0xFFFF_FFFF || directory_offset == 0xFFFF_FFFF {
-        bail!("a Zip64 archive, whose entries this check does not count");
+    // A Zip64 archive saturates these fields (§ 4.4.1.4) or puts a Zip64
+    // end-of-central-directory locator (§ 4.3.15, 20 bytes) right before the
+    // record.
+    let zip64_locator = eocd_at >= 20 && &tail[eocd_at - 20..eocd_at - 16] == b"PK\x06\x07";
+    if zip64_locator
+        || total_entries == 0xFFFF
+        || directory_size == 0xFFFF_FFFF
+        || directory_offset == 0xFFFF_FFFF
+    {
+        return Err(Zip64Unsupported.into());
     }
     if u64::from(directory_offset) + u64::from(directory_size) > len {
         bail!("the central directory lies outside the file");
@@ -665,6 +694,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), "python.zip", PYTHON_ZIPFILE_ARCHIVE);
         assert_eq!(inspect_uploads(&[path]).unwrap()[0].zip_entries, Some(2));
+    }
+
+    #[test]
+    fn a_zip64_archive_is_refused_as_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        // Saturated entry counts in the end-of-central-directory record.
+        let mut saturated = zip_bytes(&[("a.md", b"A")]);
+        let eocd = saturated.len() - 22;
+        saturated[eocd + 8..eocd + 12].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        // A Zip64 end-of-central-directory locator right before the record.
+        let mut located = zip_bytes(&[("a.md", b"A")]);
+        let eocd = located.len() - 22;
+        let mut locator = b"PK\x06\x07".to_vec();
+        locator.extend_from_slice(&[0u8; 16]);
+        located.splice(eocd..eocd, locator);
+        for (name, bytes) in [("saturated.zip", saturated), ("located.zip", located)] {
+            let path = write(dir.path(), name, &bytes);
+            let error = format!("{:#}", inspect_uploads(&[path]).unwrap_err());
+            assert!(
+                error.contains("is a Zip64 archive, which --upload does not support"),
+                "{error}"
+            );
+            assert!(!error.contains("cannot be read"), "{error}");
+        }
     }
 
     #[test]
