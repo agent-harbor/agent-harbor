@@ -6264,6 +6264,31 @@ impl DefaultServerDependencies {
         // (Session-Activity-States.md § "Recording summaries are kept as
         // recordings are written"): kept from here on, and backfilled now.
         crate::recording_summaries::start(&state);
+        // The session lifecycle journal continues from before the restart
+        // (HHP-M3 L9): its epoch and replay window, and the changes made to
+        // the sessions it published as active while the server was down. A
+        // daemon following the feed reconnects with its cursor instead of
+        // resyncing. Boxed: a debug build's start-up frame is near the 2 MiB
+        // stack limit (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`).
+        Box::pin(crate::session_lifecycle_persist::restore(&state)).await;
+        // The roster of active sessions (HHP-M3): the sessions active before
+        // this start, entered once (a task that ends when it has); it answers
+        // the running list from then on.
+        {
+            let seed_state = state.clone();
+            tokio::spawn(async move { crate::roster::seed(&seed_state).await });
+        }
+        // A server that runs (not a read-only replay, which starts no task and
+        // writes nothing) writes the journal beside its database as it
+        // changes, and compares the active sessions' rows with the roster for
+        // the writers that change a row without the store.
+        if start_executor {
+            let persist =
+                tokio::spawn(crate::session_lifecycle_persist::run(state.clone()));
+            background_abort_handles.push(persist.abort_handle());
+            let checks = tokio::spawn(crate::roster::run_row_checks(state.clone()));
+            background_abort_handles.push(checks.abort_handle());
+        }
         // The rows of the sessions that have none yet, or an incomplete or
         // outdated one (Session-Activity-States.md § "The wait state is kept
         // per session", "Backfill"). A read-only server runs no backfill,

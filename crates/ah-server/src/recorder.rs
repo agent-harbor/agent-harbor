@@ -5906,6 +5906,7 @@ mod tests {
                 db.pool().clone(),
                 tmp.path().to_path_buf(),
                 tokio::runtime::Handle::current(),
+                None,
             ),
         );
         let aggregator = RecordingAggregator::new(tmp.path().to_path_buf())

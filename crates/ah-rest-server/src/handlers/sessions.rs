@@ -5209,8 +5209,31 @@ pub async fn list_sessions(
         status_requires_recording_reconciliation || agent_requires_recording_reconciliation;
     let prefix_limit =
         session_list_prefix_limit(&filters, filtered_list_requires_recording_reconciliation)?;
-    let legacy_candidates =
-        legacy_recording_candidates_for_list(&state, &tenant_ctx, &filters).await;
+    // Hub Hot-Path Performance HHP-M3: a list of the active sessions is
+    // answered from the roster of active sessions, already reconciled with
+    // their recordings and the recorders running now, without the store's
+    // scan of the history; `None` when the roster cannot answer it.
+    let roster_sessions = match Box::pin(crate::roster::list_active(
+        &state,
+        &org_id,
+        team,
+        &filters,
+        &live_recorder_session_ids,
+    ))
+    .await
+    {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            warn!("listing the active sessions from the roster failed; listing from the store: {error:#}");
+            None
+        }
+    };
+    let from_roster = roster_sessions.is_some();
+    let legacy_candidates = if from_roster {
+        Vec::new()
+    } else {
+        legacy_recording_candidates_for_list(&state, &tenant_ctx, &filters).await
+    };
     let mut store_filters = filters.clone();
     if status_requires_recording_reconciliation {
         // A recording can move a persisted row both into and out of the
@@ -5228,10 +5251,25 @@ pub async fn list_sessions(
         .session_store
         .existing_session_ids_for_team(&legacy_candidates, &org_id, team, allow_unscoped)
         .await?;
-    let snapshot = state
-        .session_store
-        .list_session_prefix_for_team(&store_filters, &org_id, team, allow_unscoped, prefix_limit)
-        .await?;
+    let snapshot = match roster_sessions {
+        Some(sessions) => crate::models::SessionListSnapshot {
+            total: sessions.len(),
+            sessions,
+            persisted_agent_config_states: HashMap::new(),
+        },
+        None => {
+            state
+                .session_store
+                .list_session_prefix_for_team(
+                    &store_filters,
+                    &org_id,
+                    team,
+                    allow_unscoped,
+                    prefix_limit,
+                )
+                .await?
+        }
+    };
 
     // Sessions are already filtered by the session store. In single-user local
     // mode, also surface daemon-recorded foreground sessions that only have
@@ -5242,7 +5280,9 @@ pub async fn list_sessions(
     let store_candidate_count = filtered_sessions.len();
     let full_reconciliation = session_list_requests_full_reconciliation(&filters)
         || filtered_list_requires_recording_reconciliation;
-    if full_reconciliation {
+    if from_roster {
+        // Reconciled by the roster.
+    } else if full_reconciliation {
         reconcile_listed_sessions_with_legacy_recordings(
             &state,
             &persisted_agent_config_states,
@@ -5600,25 +5640,99 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
     let summaries = crate::recording_summaries::listed_summaries(state, &session_ids).await;
 
     for session in sessions {
-        let agent_config_authority =
-            listed_agent_config_authority(persisted_agent_config_states.get(&session.id).copied());
-        if let Some(summary) = summaries.get(&session.id) {
-            reconcile_session_with_event_summary_and_recorders(
+        match summaries.get(&session.id) {
+            Some(summary) => reconcile_listed_session_with_summary(
                 session,
                 summary,
-                agent_config_authority,
-                |id| live_recorder_session_ids.contains(id),
-            );
+                listed_agent_config_authority(
+                    persisted_agent_config_states.get(&session.id).copied(),
+                ),
+                live_recorder_session_ids,
+            ),
+            None => reconcile_with_live_recorder(session, live_recorder_session_ids, None),
         }
-        let execution_ended = summaries
-            .get(&session.id)
-            .is_some_and(LegacySessionEventSummary::recorder_ended_its_execution);
-        reconcile_session_with_live_recorder_flag(
-            session,
-            live_recorder_session_ids.contains(&session.id),
-            execution_ended,
-        );
     }
+}
+
+/// Reconcile one listed session with its recording's summary and the
+/// recorders running now: the rule the session list applies to each row of a
+/// single-user server's list ([`reconcile_listed_sessions_with_legacy_recordings`]),
+/// and the roster to each of its sessions ([`crate::roster`]).
+fn reconcile_listed_session_with_summary(
+    session: &mut Session,
+    summary: &LegacySessionEventSummary,
+    agent_config_authority: AgentConfigAuthority,
+    live_recorder_session_ids: &HashSet<String>,
+) {
+    reconcile_session_with_event_summary_and_recorders(
+        session,
+        summary,
+        agent_config_authority,
+        |id| live_recorder_session_ids.contains(id),
+    );
+    reconcile_with_live_recorder(session, live_recorder_session_ids, Some(summary));
+}
+
+/// [`reconcile_listed_session_with_summary`] for a row whose persisted agent
+/// configuration is in `agent_config` (the roster's sessions).
+pub(crate) fn reconcile_with_summary(
+    session: &mut Session,
+    summary: &LegacySessionEventSummary,
+    agent_config: PersistedAgentConfigState,
+    live_recorder_session_ids: &HashSet<String>,
+) {
+    reconcile_listed_session_with_summary(
+        session,
+        summary,
+        listed_agent_config_authority(Some(agent_config)),
+        live_recorder_session_ids,
+    );
+}
+
+/// Revive a listed session that a live recorder still runs, unless its
+/// recording (`summary`) says that recorder ended its execution.
+pub(crate) fn reconcile_with_live_recorder(
+    session: &mut Session,
+    live_recorder_session_ids: &HashSet<String>,
+    summary: Option<&LegacySessionEventSummary>,
+) {
+    reconcile_session_with_live_recorder_flag(
+        session,
+        live_recorder_session_ids.contains(&session.id),
+        summary.is_some_and(LegacySessionEventSummary::recorder_ended_its_execution),
+    );
+}
+
+/// The session a recording alone describes, reconciled with the recorders
+/// running now, before any status filter ([`recording_only_session`]).
+pub(crate) fn recording_only_projection(
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    summary: LegacySessionEventSummary,
+    live_recorder_session_ids: &HashSet<String>,
+) -> Session {
+    legacy_internal_session_from_summary_and_recorders(tenant_ctx, session_id, summary, |id| {
+        live_recorder_session_ids.contains(id)
+    })
+    .session
+}
+
+/// Whether this server lists sessions from their recordings too (a
+/// single-user server with a recordings directory), reconciling each listed
+/// row with its recording.
+pub(crate) fn lists_recordings(state: &AppState) -> bool {
+    allow_unscoped_sessions(state) && state.config.recordings_dir.is_some()
+}
+
+/// How recently a recording-only session's recording must have been written
+/// for a list under an active status filter to show it.
+pub(crate) fn active_recording_window() -> Duration {
+    ACTIVE_LEGACY_RECORDING_SCAN_WINDOW
+}
+
+/// [`recording_only_sessions_admitted`], for the roster.
+pub(crate) fn recording_only_admitted(filters: &FilterQuery, org_id: &str) -> bool {
+    recording_only_sessions_admitted(filters, org_id)
 }
 
 fn listed_agent_config_authority(state: Option<PersistedAgentConfigState>) -> AgentConfigAuthority {
@@ -5757,12 +5871,17 @@ pub(crate) async fn recording_only_inbox_sessions(
         TenantId::new(org_id)
             .map_err(|error| anyhow::anyhow!("the inbox's organization {org_id:?}: {error}"))?,
     );
-    let recorded_ids = crate::recording_summaries::listable_session_ids(state, None, None).await;
     let listed = listed.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
+    // Narrowed to `among`, the candidates are those ids, read by id below
+    // (`listed_summaries` keeps only the listable ones): never every
+    // recording summary, which grows with the history (HHP-M3, L6).
+    let recorded_ids = match among {
+        Some(among) => among.iter().map(|session_id| session_id.to_string()).collect(),
+        None => crate::recording_summaries::listable_session_ids(state, None, None).await,
+    };
     let unlisted = recorded_ids
         .into_iter()
         .filter(|session_id| !listed.contains(session_id.as_str()))
-        .filter(|session_id| among.is_none_or(|among| among.contains(session_id.as_str())))
         .collect::<Vec<_>>();
     if unlisted.is_empty() {
         return Ok(Vec::new());
@@ -18936,6 +19055,7 @@ mod tests {
             state.db.pool().clone(),
             recordings_dir.clone(),
             tokio::runtime::Handle::current(),
+            None,
         ));
         restarted.catch_up().await.expect("catch up");
         assert_eq!(
