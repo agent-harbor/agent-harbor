@@ -15,7 +15,8 @@
 # (default 8770), TALKER_GPU (default 0), and the model settings
 # TALKER_PROFILE=1, TALKER_TTS_FP16=0|1, TALKER_FLOW_STEPS=N, TALKER_TTS_CHUNK=N,
 # TALKER_FIRST_CHUNK=N, TALKER_WAV_CHUNK=N, TALKER_TRIM_RMS / TALKER_TRIM_LOOKBACK / TALKER_TRIM_MAX
-# (leading-silence trim), TALKER_NICE, TALKER_PREFILL (../README.md). The
+# (leading-silence trim), TALKER_FIRST_DELTA_MIN (least audio in the first delta after the
+# trim; default first_chunk_secs), TALKER_NICE, TALKER_PREFILL (../README.md). The
 # deployed settings and start time are in GET /health.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,7 +29,7 @@ remote_dir='~/voice-poc/talker-src'
 # Model settings passed through to the container when set (see minicpm.py).
 envs=""
 for v in TALKER_PROFILE TALKER_TTS_FP16 TALKER_FLOW_STEPS TALKER_TTS_CHUNK TALKER_FIRST_CHUNK TALKER_WAV_CHUNK TALKER_TORCH_THREADS \
-  TALKER_PREFILL TALKER_TRIM_RMS TALKER_TRIM_LOOKBACK TALKER_TRIM_MAX; do
+  TALKER_PREFILL TALKER_TRIM_RMS TALKER_TRIM_LOOKBACK TALKER_TRIM_MAX TALKER_FIRST_DELTA_MIN; do
   [[ -n "${!v:-}" ]] && envs+=" -e $v=${!v}"
 done
 
