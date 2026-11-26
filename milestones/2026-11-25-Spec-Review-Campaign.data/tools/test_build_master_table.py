@@ -225,6 +225,174 @@ class JsonForm(unittest.TestCase):
         self.assertEqual(out["exclude_ledgers"], {"count": 1, "est_tokens": 1})
 
 
+class MainlineMode(unittest.TestCase):
+    """The v2 mode (files resolved at a git ref), on a throw-away repository.
+
+    Hermetic and fast: real git on a temp directory, one history that has a
+    `spec/` relocation, a two-hop rename, an ambiguous basename, a deletion and
+    a commit that exists only locally, so every rule and every missing reason
+    is exercised without any checkout of this machine.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # one shared history: the tests only read it (each creates its own extra repos)
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.root = Path(cls.tmp.name) / "repo"
+        make_repo(cls.root, {"Kept.md": "k" * 40, "Reloc.md": "r" * 80, "Old/Renamed.md": "n" * 120,
+                              "Gone.md": "g" * 16, "a/Dup.md": "x" * 8, "b/Dup.md": "y" * 8,
+                              "deep/Only-Here.md": "o" * 200, "Hop.md": "h" * 400,
+                              "README.md": "r", "sub/README.md": "s"})
+        git(cls.root, "branch", "-m", "dev")
+        git(cls.root, "mv", "Reloc.md", "Reloc-tmp.md")
+        (cls.root / "spec").mkdir()
+        git(cls.root, "mv", "Reloc-tmp.md", "spec/Reloc.md")
+        (cls.root / "New").mkdir()
+        git(cls.root, "mv", "Old/Renamed.md", "New/Renamed-2.md")
+        git(cls.root, "mv", "Hop.md", "Hop-1.md")
+        git(cls.root, "commit", "-q", "-m", "reshuffle")
+        git(cls.root, "mv", "Hop-1.md", "Hop-2.md")
+        git(cls.root, "rm", "-q", "Gone.md")
+        git(cls.root, "commit", "-q", "-m", "second hop, delete")
+        sha = subprocess.run(["git", "-C", str(cls.root), "rev-parse", "HEAD"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        git(cls.root, "update-ref", "refs/remotes/origin/dev", sha)
+        (cls.root / "Local-Only.md").write_text("l" * 20)
+        git(cls.root, "add", "-A")
+        git(cls.root, "commit", "-q", "-m", "local only")
+        # uncommitted edit: the working tree must never leak into sizes at the ref
+        (cls.root / "Kept.md").write_text("k" * 4000)
+        cls.rr = b.RefRepo(cls.root, "origin/dev")
+
+    def test_rules_in_order(self) -> None:
+        r = self.rr.resolve("Kept.md")
+        self.assertEqual((r["status"], r["path"]), ("kept", "Kept.md"))
+        r = self.rr.resolve("Reloc.md")
+        self.assertEqual((r["status"], r["path"], r["rule"]), ("remapped", "spec/Reloc.md", "spec-prefix"))
+        r = self.rr.resolve("Old/Renamed.md")
+        self.assertEqual((r["path"], r["rule"]), ("New/Renamed-2.md", "rename-history"))
+        r = self.rr.resolve("Hop.md")  # two renames: follows the chain to the file that exists
+        self.assertEqual((r["path"], r["rule"]), ("Hop-2.md", "rename-history"))
+        r = self.rr.resolve("Only-Here.md")  # moved without history for this name: unique basename
+        self.assertEqual((r["path"], r["rule"]), ("deep/Only-Here.md", "unique-basename"))
+
+    def test_ambiguous_basename_is_listed_not_guessed(self) -> None:
+        r = self.rr.resolve("c/Dup.md")
+        self.assertEqual(r["status"], "missing")
+        self.assertEqual(sorted(r["candidates"]), ["a/Dup.md", "b/Dup.md"])
+        self.assertIn("ambiguous", r["reason"])
+
+    def test_generic_names_get_no_basename_match(self) -> None:
+        r = self.rr.resolve("other/README.md")
+        self.assertEqual(r["status"], "missing")
+        self.assertNotIn("candidates", r)
+
+    def test_missing_reasons(self) -> None:
+        self.assertIn("deleted at ref", self.rr.resolve("Gone.md")["reason"])
+        local = self.rr.resolve("Local-Only.md")
+        self.assertEqual(local["status"], "missing")
+        self.assertIn("only in the operator's checkout", local["reason"])
+        self.assertIn("1 commits ahead", local["reason"])
+        self.assertIn("not at the ref and not in", self.rr.resolve("Never.md")["reason"])
+
+    def test_sizes_come_from_the_ref_not_the_working_tree(self) -> None:
+        self.assertEqual(self.rr.size_of("Kept.md"), 40)
+        self.assertEqual((self.root / "Kept.md").stat().st_size, 4000)
+
+    def test_local_ahead_counts(self) -> None:
+        self.assertEqual(self.rr.local_ahead(), {"branch": "dev", "ref": "origin/dev", "ahead": 1, "behind": 0})
+
+    def table(self, clusters: list[dict]) -> dict:
+        return {"waves": ["w"], "first_waves": ["w"], "pilots": [], "size_rule": {}, "token_estimator": "bytes/4 over existing files",
+                "file_format": "f", "totals": {"est_review_tokens_non_skipped": 0}, "clusters": clusters}
+
+    def cluster(self, name: str, files: dict, **kw) -> dict:
+        n = sum(e[1] for v in files.values() for e in v)
+        return {"name": name, "wave": "w", "tier": "B", "status": "ready", "skip_reason": None, "flags": [],
+                "seams": [], "est_tokens": n // 4, "est_review_tokens": n // 4, "files": files, "primer": {},
+                "exclude_ledgers": {"count": 0, "est_tokens": 0}, "est_source": "bytes/4", **kw}
+
+    def test_build_v2_remaps_blocks_and_flags(self) -> None:
+        co = "~/fixture"
+        good = self.cluster("good", {co: [["Kept.md", 7], ["Reloc.md", 8], ["Old/Renamed.md", 9]]})
+        part = self.cluster("part", {co: [["Kept.md", 7], ["Gone.md", 8], ["Never.md", 9], ["Hop.md", 4]]})
+        dead = self.cluster("dead", {co: [["Gone.md", 7]]})
+        free = self.cluster("free", {"~/elsewhere": [["X.md", 400]]})
+        t = b.build_v2(self.table([good, part, dead, free]), {co: "origin/dev"}, root_of=lambda c: self.root)
+        by = {c["name"]: c for c in t["clusters"]}
+        g = by["good"]
+        self.assertEqual([(m["from"], m["to"], m["rule"]) for m in g["remapped"]],
+                         [("Reloc.md", "spec/Reloc.md", "spec-prefix"),
+                          ("Old/Renamed.md", "New/Renamed-2.md", "rename-history")])
+        self.assertEqual(g["files"][co], [["Kept.md", 40], ["spec/Reloc.md", 80], ["New/Renamed-2.md", 120]])
+        self.assertEqual(g["est_tokens"], 60)
+        self.assertFalse(g["needs_attention"])
+        self.assertEqual(g["resolved_at"][0]["ref"], "origin/dev")
+        self.assertEqual(len(g["resolved_at"][0]["commit"]), 40)
+        self.assertEqual(g["est_tokens_v1"], 6)
+        self.assertIn("+undersize", g["flag_changes"])  # 60 tokens: far under 30K
+        p = by["part"]  # 2 of 4 missing: exactly half is not "more than half"
+        self.assertTrue(p["needs_attention"])
+        self.assertEqual(p["status"], "ready")
+        self.assertEqual({m["path"] for m in p["missing_at_ref"]}, {"Gone.md", "Never.md"})
+        d = by["dead"]
+        self.assertEqual((d["status"], d["tier"], d["tier_v1"]), ("blocked", "S", "B"))
+        self.assertIn("resolves empty", d["blocked_reason"])
+        f = by["free"]  # no ref for its checkout: nothing guessed, v1 size kept and flagged
+        self.assertEqual(f["files"]["~/elsewhere"], [["X.md", 400, "U"]])
+        self.assertTrue(f["needs_attention"])
+        self.assertEqual(f["resolved_at"], [])
+        self.assertEqual(t["local_commits_not_on_origin"][co]["ahead"], 1)
+
+    def test_more_than_half_lost_blocks(self) -> None:
+        co = "~/fixture"
+        c = self.cluster("most", {co: [["Gone.md", 1], ["Never.md", 1], ["Kept.md", 1]]})
+        t = b.build_v2(self.table([c]), {co: "origin/dev"}, root_of=lambda x: self.root)
+        self.assertEqual(t["clusters"][0]["status"], "blocked")
+        self.assertIn("more than half", t["clusters"][0]["blocked_reason"])
+
+    def test_oversize_after_remap_gets_flag_and_checkout_is_untouched(self) -> None:
+        big = Path(self.tmp.name) / "big"
+        make_repo(big, {"spec/A.md": "a" * 700_000, "spec/B.md": "b" * 700_000})
+        before = subprocess.run(["git", "-C", str(big), "status", "--porcelain"], capture_output=True, text=True).stdout
+        c = self.cluster("big", {"~/big": [["A.md", 1], ["B.md", 1]]})
+        t = b.build_v2(self.table([c]), {"~/big": "HEAD"}, root_of=lambda x: big)
+        r = t["clusters"][0]
+        self.assertEqual(r["est_tokens"], 350_000)
+        self.assertIn("oversize", r["flags"])
+        self.assertIn("+oversize", r["flag_changes"])
+        self.assertTrue(r["split_proposal"])
+        after = subprocess.run(["git", "-C", str(big), "status", "--porcelain"], capture_output=True, text=True).stdout
+        self.assertEqual(before, after)
+
+    def test_coverage_lists_unlisted_spec_files_and_gained(self) -> None:
+        co = "~/fixture"
+        c = self.cluster("cov", {co: [["Kept.md", 1]]})
+        t = b.build_v2(self.table([c]), {co: "origin/dev"}, root_of=lambda x: self.root)
+        row = t["coverage"][0]
+        self.assertEqual(row["listed_in_clusters"], 1)
+        paths = {x["path"] for x in row["largest_uncovered_spec_like"]}
+        self.assertIn("spec/Reloc.md", paths)
+        self.assertNotIn("Kept.md", paths)
+        self.assertNotIn("README.md", paths)  # boilerplate is not spec-like
+
+    def test_gained_files_are_those_absent_from_operator_head(self) -> None:
+        behind = Path(self.tmp.name) / "behind"
+        make_repo(behind, {"Old.md": "o" * 40})
+        (behind / "Fresh.md").write_text("f" * 80)
+        git(behind, "add", "-A")
+        git(behind, "commit", "-q", "-m", "mainline gained a file")
+        git(behind, "update-ref", "refs/remotes/origin/dev", "HEAD")
+        git(behind, "checkout", "-q", "-b", "stale", "HEAD~1")  # the operator's checkout lags the ref
+        c = self.cluster("g", {"~/behind": [["Old.md", 1]]})
+        t = b.build_v2(self.table([c]), {"~/behind": "origin/dev"}, root_of=lambda x: behind)
+        row = t["coverage"][0]
+        self.assertEqual([(x["path"], x["gained_vs_operator_head"]) for x in row["largest_uncovered_spec_like"]],
+                         [("Fresh.md", True)])
+        self.assertEqual(row["uncovered_spec_like_not_in_operator_head"], 1)
+
+
 class CommittedTable(unittest.TestCase):
     """The committed table is internally consistent; paths resolve where checkouts exist."""
 

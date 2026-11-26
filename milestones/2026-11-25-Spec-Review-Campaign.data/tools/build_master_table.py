@@ -1467,6 +1467,690 @@ def write(table: dict | None = None) -> None:
     (DATA / "master-table.md").write_text(render_md(t))
 
 
+# --------------------------------------------------------------------------
+# Mainline mode (master table v2): resolve every listed file at the MAINLINE
+# ref of its repository instead of the operator's working tree. Read-only git
+# plumbing only (rev-parse, log, ls-tree, cat-file, rev-list): no checkout,
+# fetch, stash or reset, so the operator's checkouts are never touched.
+#
+#   python3 -I tools/build_master_table.py --mainline REFS.json
+#
+# REFS.json maps a checkout (the table's "~/..." spelling) to a git ref such
+# as "origin/dev". ``--ref CHECKOUT=REF`` adds or overrides one entry. A
+# checkout with no ref is NOT guessed (origin/HEAD is often ``stable``): its
+# files keep their v1 size, flagged "U", and the cluster is needs_attention.
+# --------------------------------------------------------------------------
+V2_SCHEMA = "spec-review-master-table/2"
+RULE_SPEC_PREFIX = "spec-prefix"
+RULE_RENAME = "rename-history"
+RULE_BASENAME = "unique-basename"
+SIZE_FLAG_PREFIXES = ("oversize", "undersize", "single-document")
+RENAME_SCAN_TIMEOUT = 900
+
+
+class RefError(Exception):
+    """The ref cannot be read (unknown ref, unreadable repository)."""
+
+
+class RefRepo:
+    """One repository read at one ref, through read-only git commands.
+
+    ``root`` is the operator's checkout (it holds the objects); nothing in
+    it is changed. Indexes are built lazily and cached because the same
+    repository serves many clusters.
+    """
+
+    def __init__(self, root: Path, ref: str) -> None:
+        self.root, self.ref = root, ref
+        r = self._run("log", "-1", "--format=%H%n%cI", ref, "--", check=False)
+        lines = r.stdout.decode("utf-8", "replace").split("\n")
+        if r.returncode != 0 or len(lines) < 2 or not lines[0]:
+            raise RefError(f"cannot resolve ref {ref!r} in {root}: "
+                           f"{r.stderr.decode('utf-8', 'replace').strip()}")
+        self.commit, self.date = lines[0], lines[1]
+        self._tree: dict[str, tuple[str, str, str]] | None = None
+        self._base: dict[str, list[str]] | None = None
+        self._renames: list[tuple[str, str]] | None = None
+        self._head_paths: set[str] | None = None
+        self.rename_scan_note = ""
+
+    def _run(self, *args: str, input: bytes | None = None, check: bool = True,
+             timeout: int = 300) -> subprocess.CompletedProcess:
+        r = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True,
+                           input=input, timeout=timeout)
+        if check and r.returncode != 0:
+            raise RefError(f"git {' '.join(args[:2])} failed in {self.root}: "
+                           f"{r.stderr.decode('utf-8', 'replace').strip()}")
+        return r
+
+    @property
+    def tree(self) -> dict[str, tuple[str, str, str]]:
+        """``path -> (mode, type, sha)`` for the whole tree at the ref (literal names)."""
+        if self._tree is None:
+            out = self._run("ls-tree", "-r", "-z", "--full-tree", self.commit).stdout
+            tree = {}
+            for rec in out.split(b"\0"):
+                if rec:
+                    meta, _, name = rec.partition(b"\t")
+                    mode, typ, sha = meta.decode("ascii").split(" ")
+                    tree[name.decode("utf-8", "surrogateescape")] = (mode, typ, sha)
+            self._tree = tree
+        return self._tree
+
+    def is_regular(self, path: str) -> bool:
+        e = self.tree.get(path)
+        return bool(e) and e[1] == "blob" and e[0] in ("100644", "100755")
+
+    def sizes(self, shas: list[str]) -> dict[str, int]:
+        """Blob sizes via ``git cat-file --batch-check`` (``git cat-file -s`` for many)."""
+        uniq = sorted(set(shas))
+        if not uniq:
+            return {}
+        out = self._run("cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+                        input=("\n".join(uniq) + "\n").encode("ascii")).stdout.decode("ascii")
+        res = {}
+        for line in out.splitlines():
+            parts = line.split(" ")
+            if len(parts) == 3 and parts[1] == "blob" and parts[2].isdigit():
+                res[parts[0]] = int(parts[2])
+        return res
+
+    def size_of(self, path: str) -> int:
+        return self.sizes([self.tree[path][2]])[self.tree[path][2]]
+
+    def by_basename(self) -> dict[str, list[str]]:
+        if self._base is None:
+            base: dict[str, list[str]] = defaultdict(list)
+            for p in self.tree:
+                if self.is_regular(p):
+                    base[p.rsplit("/", 1)[-1]].append(p)
+            self._base = base
+        return self._base
+
+    def renames(self) -> list[tuple[str, str]]:
+        """``(old, new)`` of every rename in the history of the ref, newest first.
+
+        One ``git log -M --diff-filter=R`` over the whole history, not
+        ``--follow`` per path: ``--follow`` starts from the path's name at the
+        tip and sees only the creation side of a rename, so it cannot find
+        where a path that no longer exists went.
+        """
+        if self._renames is None:
+            self._renames = []
+            try:
+                out = self._run("-c", "core.quotepath=off", "log", "-M", "--diff-filter=R",
+                                "--name-status", "--format=", self.commit,
+                                timeout=RENAME_SCAN_TIMEOUT).stdout.decode("utf-8", "replace")
+                for line in out.splitlines():
+                    f = line.split("\t")
+                    if len(f) == 3 and f[0].startswith("R"):
+                        self._renames.append((f[1], f[2]))
+            except (subprocess.SubprocessError, RefError) as e:
+                self.rename_scan_note = f"rename scan failed: {e}"
+        return self._renames
+
+    def rename_target(self, path: str) -> str | None:
+        """Follow the rename chain of ``path`` (newest rename first) to a path in the tree."""
+        ren = self.renames()
+        cur, pos = path, -1
+        for _ in range(50):
+            # entries are newest first: a later step of the chain is NEWER, so
+            # it must sit at a smaller index than the step before it.
+            cands = [(i, new) for i, (old, new) in enumerate(ren) if old == cur and (pos < 0 or i < pos)]
+            nxt = min(cands, default=None)
+            if nxt is None:
+                return None
+            pos, cur = nxt
+            if self.is_regular(cur):
+                return cur
+        return None
+
+    def last_change(self, path: str) -> str | None:
+        """Short commit that last touched ``path`` in the ref's history, if any."""
+        r = self._run("log", "-1", "--format=%h", self.commit, "--", path, check=False)
+        return r.stdout.decode().strip() or None
+
+    def head_paths(self) -> set[str]:
+        """Paths tracked at the operator checkout's HEAD (to tell what mainline gained)."""
+        if self._head_paths is None:
+            r = self._run("ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD", check=False)
+            self._head_paths = {p.decode("utf-8", "surrogateescape") for p in r.stdout.split(b"\0") if p}
+        return self._head_paths
+
+    def local_ahead(self) -> dict | None:
+        """Commits of the local branch named like the ref's branch that are not on the ref."""
+        remote, _, branch = self.ref.rpartition("/")
+        local = self._run("rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False)
+        if not branch or local.returncode != 0:
+            return None
+        ahead = self._run("rev-list", "--count", f"{self.ref}..refs/heads/{branch}", check=False)
+        behind = self._run("rev-list", "--count", f"refs/heads/{branch}..{self.ref}", check=False)
+        try:
+            return {"branch": branch, "ref": self.ref, "ahead": int(ahead.stdout), "behind": int(behind.stdout)}
+        except ValueError:
+            return None
+
+    def resolve(self, path: str) -> dict:
+        """Where ``path`` is at the ref.
+
+        ``{"status": "kept"|"remapped"|"missing", "path": ..., "rule": ...,
+        "candidates": [...], "reason": ...}``. Rules, tried in order: the
+        path itself; ``spec/<path>``; the rename history; a basename that is
+        unique among regular files of the tree. Several equally good
+        candidates are never guessed between: they are listed.
+        """
+        if self.is_regular(path):
+            return {"status": "kept", "path": path}
+        sp = "spec/" + path
+        if self.is_regular(sp):
+            return {"status": "remapped", "path": sp, "rule": RULE_SPEC_PREFIX}
+        mv = self.rename_target(path)
+        if mv:
+            return {"status": "remapped", "path": mv, "rule": RULE_RENAME}
+        base = path.rsplit("/", 1)[-1]
+        cands = [c for c in self.by_basename().get(base, []) if c != path]
+        if BOILER_RE.search(path):
+            cands_note = "generic file name (README, AGENTS, ...): no basename match attempted"
+            cands = []
+        else:
+            cands_note = ""
+        if len(cands) == 1:
+            return {"status": "remapped", "path": cands[0], "rule": RULE_BASENAME}
+        why = self.missing_reason(path)
+        res = {"status": "missing", "reason": why}
+        if len(cands) > 1:
+            res["candidates"] = cands[:8]
+            res["reason"] = f"ambiguous basename ({len(cands)} candidates); " + why
+        elif cands_note:
+            res["reason"] = cands_note + "; " + why
+        if path in self.tree:
+            res["reason"] = f"not a regular file at the ref (mode {self.tree[path][0]}, {self.tree[path][1]})"
+        return res
+
+    def missing_reason(self, path: str) -> str:
+        last = self.last_change(path)
+        if last:
+            return f"deleted at ref (last changed in {last})"
+        local = (self.root / path).exists()
+        if local:
+            adv = self.local_ahead()
+            div = (f"; repo diverged: local {adv['branch']} is {adv['ahead']} commits ahead of and "
+                   f"{adv['behind']} behind {adv['ref']}") if adv and adv["ahead"] else ""
+            return "only in the operator's checkout (never in the ref's history)" + div
+        return "not at the ref and not in the operator's checkout"
+
+
+def _flags_of(entry: list) -> list[str]:
+    return [x for x in entry[2:] if isinstance(x, str)]
+
+
+def _remap_entries(cl: dict, key: str, repos: dict[str, RefRepo | None]) -> tuple[dict, list, list, list, int]:
+    """Resolve the ``files`` or ``primer`` of one compact cluster at the refs.
+
+    Returns (new grouped entries, remapped, missing, unresolved, collapsed).
+    """
+    new: dict[str, list] = {}
+    remapped, missing, unresolved, collapsed = [], [], [], 0
+    role = "file" if key == "files" else "primer"
+    for co, entries in cl[key].items():
+        rr = repos.get(co)
+        seen: set[str] = set()
+        out: list = []
+        resolutions = [rr.resolve(e[0]) if rr else None for e in entries]
+        shas = [rr.tree[r["path"]][2] for r in resolutions if r and r["status"] != "missing"] if rr else []
+        sizes = rr.sizes(shas) if rr else {}
+        for e, res in zip(entries, resolutions):
+            flags = _flags_of(e)
+            if rr is None:
+                unresolved.append({"checkout": co, "path": e[0], "role": role})
+                out.append([e[0], e[1], *dict.fromkeys(flags + ["U"])])
+                continue
+            if res["status"] == "missing":
+                m = {"checkout": co, "path": e[0], "role": role, "reason": res["reason"]}
+                if res.get("candidates"):
+                    m["candidates"] = res["candidates"]
+                missing.append(m)
+                continue
+            path = res["path"]
+            if res["status"] == "remapped":
+                remapped.append({"checkout": co, "from": e[0], "to": path, "rule": res["rule"], "role": role})
+            if path in seen:
+                collapsed += 1
+                continue
+            seen.add(path)
+            flags = [f for f in flags if f != "L"]
+            if "D" not in flags and is_ledger_path(path):
+                flags.insert(0, "L")
+            out.append([path, sizes[rr.tree[path][2]], *flags])
+        if out:
+            new[co] = out
+    return new, remapped, missing, unresolved, collapsed
+
+
+def _tokens(grouped: dict) -> int:
+    return sum(e[1] for entries in grouped.values() for e in entries if "D" not in e[2:]) // 4
+
+
+def remap_cluster(cl: dict, repos: dict[str, RefRepo | None]) -> dict:
+    """Master-table v2 form of one compact v1 cluster (see ``build_v2``)."""
+    r = {k: v for k, v in cl.items() if k not in (
+        "repo_head", "moved", "stale", "warnings", "missing", "shared_files", "merge_candidate",
+        "split_proposal", "generated_files")}
+    nfiles_v1 = sum(len(v) for v in cl["files"].values())
+    files, remapped, missing, unresolved, collapsed = _remap_entries(cl, "files", repos)
+    primer, p_remapped, p_missing, p_unresolved, _ = _remap_entries(cl, "primer", repos)
+    derived = any("D" in e[2:] for v in files.values() for e in v)
+    r["files"], r["primer"] = files, primer
+    r["remapped"], r["missing_at_ref"] = remapped + p_remapped, missing + p_missing
+    r["unresolved_checkouts"] = sorted({u["checkout"] for u in unresolved + p_unresolved})
+    r["collapsed_duplicates"] = collapsed
+    r["est_tokens_v1"], r["est_review_tokens_v1"] = cl["est_tokens"], cl["est_review_tokens"]
+    r["status_v1"], r["tier_v1"] = cl["status"], cl["tier"]
+    if not derived:  # a derived excerpt keeps the pass's estimate, as in v1
+        r["est_tokens"] = _tokens(files)
+    r["primer_tokens"] = _tokens(primer)
+    r["est_tokens_with_primer"] = r["est_tokens"] + r["primer_tokens"]
+    led = [e for v in files.values() for e in v if "L" in e[2:]]
+    r["exclude_ledgers"] = {"count": len(led), "est_tokens": sum(e[1] for e in led) // 4}
+    r["est_review_tokens"] = max(r["est_tokens"] - r["exclude_ledgers"]["est_tokens"], 0)
+    r["generated_files"] = [e[0] for v in files.values() for e in v if GENERATED_RE.search(e[0])]
+    used = sorted(set(cl["files"]) | set(cl["primer"]))
+    r["resolved_at"] = [{"repo": co, "ref": repos[co].ref, "commit": repos[co].commit, "date": repos[co].date}
+                        for co in used if repos.get(co)]
+    nfiles = sum(len(v) for v in files.values())
+    lost = len(missing)
+    reasons = []
+    if missing:
+        reasons.append(f"{lost} of {nfiles_v1} listed files have no match at the ref")
+    if p_missing:
+        reasons.append(f"{len(p_missing)} primer files have no match at the ref")
+    if r["unresolved_checkouts"]:
+        reasons.append("no mainline ref for " + ", ".join(r["unresolved_checkouts"]) + " (v1 sizes kept)")
+    r["needs_attention"] = bool(reasons)
+    r["attention_reasons"] = reasons
+    r["blocked_reason"] = None
+    if nfiles_v1 and (nfiles == 0 or lost / nfiles_v1 > 0.5):
+        r["status"] = "blocked"
+        r["tier"] = "S"  # the v1 convention: a blocked cluster is tier S
+        r["blocked_reason"] = (f"resolves empty at the ref ({lost} of {nfiles_v1} files missing)" if nfiles == 0
+                               else f"loses {lost} of {nfiles_v1} files at the ref (more than half)")
+        r["skip_reason"] = "blocked: " + r["blocked_reason"]
+    return r
+
+
+def reflag_sizes(clusters: list[dict], v1_by_name: dict[str, dict]) -> None:
+    """Re-derive the v1 size flags, split proposals and merge candidates from the v2 sizes."""
+    for r in clusters:
+        v1 = v1_by_name[r["name"]]
+        keep = [f for f in r["flags"] if not f.startswith(SIZE_FLAG_PREFIXES)]
+        flags: list[str] = []
+        est = r["est_review_tokens"]
+        paths = [e[0] for v in r["files"].values() for e in v if "L" not in e[2:]]
+        r.pop("split_proposal", None)
+        r.pop("merge_candidate", None)
+        if r["tier"] != "S":
+            if est > MAX_TOK:
+                flags.append("oversize")
+                if len(paths) == 1:
+                    flags.append("single-document: the spec itself is too large for one reviewer; "
+                                 "needs a section-level splitter or is a finding about the spec")
+                else:
+                    r["split_proposal"] = split_proposal(
+                        [{"exists": True, "path": e[0], "bytes": e[1]} for v in r["files"].values()
+                         for e in v if "L" not in e[2:]], r["name"])
+            elif est < MIN_TOK:
+                flags.append("undersize")
+            for v in r["files"].values():
+                for e in v:
+                    if e[1] // 4 > MAX_TOK and "L" not in e[2:] and "D" not in e[2:]:
+                        flags.append(f"oversize-file: {e[0]} is {e[1] // 4 // 1000}K tokens on its own")
+        elif r["est_tokens"] > MAX_TOK:
+            flags.append("oversize")
+        r["flags"] = keep + flags
+        v1_size = {f.split(":")[0] for f in v1["flags"] if f.startswith(SIZE_FLAG_PREFIXES)}
+        now = {f.split(":")[0] for f in flags}
+        r["flag_changes"] = sorted([f"+{x}" for x in now - v1_size] + [f"-{x}" for x in v1_size - now])
+    live = [o for o in clusters if o["tier"] != "S"]
+    for r in clusters:
+        if r["tier"] != "S" and r["est_review_tokens"] < MIN_TOK:
+            cands = [o for o in live if o["name"] != r["name"] and o["wave"] == r["wave"]
+                     and o["est_review_tokens"] + r["est_review_tokens"] <= MAX_TOK]
+            cands.sort(key=lambda o: (o["name"] not in r["seams"] and r["name"] not in o["seams"],
+                                      o["est_review_tokens"], o["name"]))
+            r["merge_candidate"] = cands[0]["name"] if cands else None
+    for r in clusters:
+        v1 = v1_by_name[r["name"]]
+        if r["tier"] != "S" and r["est_review_tokens"] < MIN_TOK and "merge_candidate" not in v1:
+            r["flag_changes"].append("+merge_candidate")
+        if "split_proposal" in r and "split_proposal" not in v1:
+            r["flag_changes"].append("+split_proposal")
+        r["flag_changes"] = sorted(set(r["flag_changes"]))
+
+
+def shared_files_v2(clusters: list[dict]) -> None:
+    owners: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for r in clusters:
+        for co, v in r["files"].items():
+            for e in v:
+                owners[(co, e[0])].add(r["name"])
+    shared: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for (co, p), names in owners.items():
+        for a in names:
+            for b2 in names:
+                if a != b2:
+                    shared[a][b2].append(p)
+    for r in clusters:
+        r["shared_files"] = [{"with": w, "count": len(p), "files": sorted(p)} for w, p in sorted(shared[r["name"]].items())]
+
+
+def coverage_v2(clusters: list[dict], repos: dict[str, RefRepo | None]) -> list[dict]:
+    """Spec files at each ref that no cluster (live or skipped) lists, and what mainline gained."""
+    listed: set[tuple[str, str]] = set()
+    for r in clusters:
+        for key in ("files", "primer"):
+            for co, v in r[key].items():
+                listed.update((co, e[0]) for e in v)
+    rows = []
+    for co in sorted(repos):
+        rr = repos[co]
+        if rr is None:
+            continue
+        docs = [p for p in rr.tree if p.endswith(SPEC_EXT) and rr.is_regular(p)]
+        head = rr.head_paths()
+        un = [p for p in docs if (co, p) not in listed]
+        sizes = rr.sizes([rr.tree[p][2] for p in un])
+        cats: Counter = Counter()
+        toks: Counter = Counter()
+        spec_like = []
+        for p in un:
+            t = sizes.get(rr.tree[p][2], 0) // 4
+            c = classify_file(p)
+            cats[c] += 1
+            toks[c] += t
+            if c == "spec-like":
+                spec_like.append((t, p, p not in head))
+        spec_like.sort(key=lambda x: (-x[0], x[1]))
+        rows.append({
+            "checkout": co, "ref": rr.ref, "commit": rr.commit, "docs_at_ref": len(docs),
+            "listed_in_clusters": len(docs) - len(un), "uncovered": dict(sorted(cats.items())),
+            "uncovered_tokens": dict(sorted(toks.items())),
+            "uncovered_spec_like_files": cats.get("spec-like", 0),
+            "uncovered_spec_like_tokens": toks.get("spec-like", 0),
+            "uncovered_spec_like_not_in_operator_head": sum(1 for _, _, new in spec_like if new),
+            "largest_uncovered_spec_like": [{"path": p, "est_tokens": t, "gained_vs_operator_head": new}
+                                            for t, p, new in spec_like[:15]]})
+    rows.sort(key=lambda r: (-r["uncovered_spec_like_tokens"], r["checkout"]))
+    return rows
+
+
+def open_repos(table: dict, refs: dict[str, str], root_of=None) -> tuple[dict[str, RefRepo | None], dict[str, str]]:
+    """RefRepo (or None when no ref was given) for every checkout the table lists or refs name."""
+    root_of = root_of or untilde
+    cos = set(refs)
+    for c in table["clusters"]:
+        cos |= set(c["files"]) | set(c["primer"])
+    repos: dict[str, RefRepo | None] = {}
+    errors: dict[str, str] = {}
+    for co in sorted(cos):
+        if co not in refs:
+            repos[co] = None
+            continue
+        try:
+            repos[co] = RefRepo(root_of(co), refs[co])
+        except (RefError, OSError, subprocess.SubprocessError) as e:
+            repos[co] = None
+            errors[co] = str(e)
+    return repos, errors
+
+
+def build_v2(table: dict, refs: dict[str, str], root_of=None) -> dict:
+    """The mainline-resolved table from the compact v1 ``table`` (master-table.json)."""
+    repos, errors = open_repos(table, refs, root_of)
+    v1_by_name = {c["name"]: c for c in table["clusters"]}
+    clusters = [remap_cluster(c, repos) for c in table["clusters"]]
+    reflag_sizes(clusters, v1_by_name)
+    shared_files_v2(clusters)
+    order = {w: i for i, w in enumerate(table["waves"])}
+    clusters.sort(key=lambda r: (order[r["wave"]], r["tier"] == "S", r["name"]))
+    ahead = {co: a for co, rr in repos.items() if rr and (a := rr.local_ahead())}
+    t = {
+        "schema": V2_SCHEMA,
+        "derived_from": "master-table.json (schema spec-review-master-table/1), every listed file re-resolved at "
+                        "the mainline ref of its repository",
+        "token_estimator": table["token_estimator"].replace("existing files", "files at the ref"),
+        "size_rule": table["size_rule"], "waves": table["waves"], "first_waves": table["first_waves"],
+        "pilots": table["pilots"],
+        "file_format": (table["file_format"] + "; U = unresolved (no ref given: v1 size kept, not read at a ref). "
+                        "Paths are those at the ref; remapped lists old to new."),
+        "refs": {co: ({"ref": rr.ref, "commit": rr.commit, "date": rr.date} if rr else None)
+                 for co, rr in sorted(repos.items())},
+        "ref_errors": errors,
+        "local_commits_not_on_origin": dict(sorted(ahead.items())),
+        "clusters": clusters,
+    }
+    t["totals"] = totals(clusters)
+    t["totals_v1"] = table["totals"]
+    t["coverage"] = coverage_v2(clusters, repos)
+    t["rename_scan_notes"] = {co: rr.rename_scan_note for co, rr in repos.items() if rr and rr.rename_scan_note}
+    return t
+
+
+def v2_summary(t: dict, v1: dict) -> dict:
+    """Numbers for the report: unchanged / remapped by rule / blocked / flags / token totals."""
+    cl = t["clusters"]
+    rules: Counter = Counter()
+    clusters_by_rule: Counter = Counter()
+    for r in cl:
+        for rule in {m["rule"] for m in r["remapped"]}:
+            clusters_by_rule[rule] += 1
+        rules.update(m["rule"] for m in r["remapped"])
+    unchanged = [r for r in cl if not r["remapped"] and not r["missing_at_ref"]
+                 and not r["unresolved_checkouts"] and r["est_tokens"] == r["est_tokens_v1"]]
+    fully_unresolved = [r for r in cl if r["unresolved_checkouts"] and not r["resolved_at"]]
+    # Ranked by the change of the REVIEW size (ledgers excluded, decision D2): a
+    # multi-megabyte ledger that grew says little about the reviewer's load.
+    delta = lambda r: abs(r["est_review_tokens"] - r["est_review_tokens_v1"])  # noqa: E731
+    return {
+        "clusters": len(cl),
+        "unchanged": len(unchanged),
+        "changed_size_only": sum(1 for r in cl if not r["remapped"] and not r["missing_at_ref"]
+                                 and not r["unresolved_checkouts"] and r["est_tokens"] != r["est_tokens_v1"]),
+        "with_remapped": sum(1 for r in cl if r["remapped"]),
+        "remapped_paths_by_rule": dict(rules), "clusters_by_rule": dict(clusters_by_rule),
+        "missing_paths": sum(len(r["missing_at_ref"]) for r in cl),
+        "clusters_with_missing": sum(1 for r in cl if r["missing_at_ref"]),
+        "ambiguous_paths": sum(1 for r in cl for m in r["missing_at_ref"] if m.get("candidates")),
+        "blocked": [r["name"] for r in cl if r["status"] == "blocked"],
+        "blocked_new": [r["name"] for r in cl if r["status"] == "blocked" and r["status_v1"] != "blocked"],
+        "needs_attention": sum(1 for r in cl if r["needs_attention"]),
+        "needs_attention_missing": sum(1 for r in cl if r["missing_at_ref"] or any(
+            "primer files" in x for x in r["attention_reasons"])),
+        "needs_attention_no_ref_only": sum(1 for r in cl if r["needs_attention"] and not r["missing_at_ref"]
+                                           and not any("primer files" in x for x in r["attention_reasons"])),
+        "unresolved_clusters_all_repos": [r["name"] for r in fully_unresolved],
+        "unresolved_clusters_some_repos": sum(1 for r in cl if r["unresolved_checkouts"]),
+        "new_undersize": [r["name"] for r in cl if "+undersize" in r["flag_changes"]],
+        "new_oversize": [r["name"] for r in cl if "+oversize" in r["flag_changes"]],
+        "left_undersize": [r["name"] for r in cl if "-undersize" in r["flag_changes"]],
+        "left_oversize": [r["name"] for r in cl if "-oversize" in r["flag_changes"]],
+        "new_merge_candidates": [r["name"] for r in cl if "+merge_candidate" in r["flag_changes"]],
+        "new_split_proposals": [r["name"] for r in cl if "+split_proposal" in r["flag_changes"]],
+        "tokens_before": sum(r["est_tokens_v1"] for r in cl),
+        "tokens_after": sum(r["est_tokens"] for r in cl),
+        "review_tokens_before_non_skipped": v1["totals"]["est_review_tokens_non_skipped"],
+        "review_tokens_after_non_skipped": t["totals"]["est_review_tokens_non_skipped"],
+        "most_changed": [r["name"] for r in sorted(cl, key=lambda r: (-delta(r), r["name"]))[:20]],
+    }
+
+
+def render_v2_md(t: dict, summary: dict) -> str:
+    cl = t["clusters"]
+    L = ["<!-- cspell:disable -->", "", "# Master cluster table v2 (mainline refs)", "",
+         "Generated by `tools/build_master_table.py --mainline`; do not edit by hand. "
+         "`master-table-v2.json` is the machine-readable form. Every listed file was re-read at the mainline "
+         "ref of its repository (read-only `git ls-tree` and `git cat-file`); `master-table.md` stays as the "
+         "operator-checkout view.", "",
+         f"- Clusters: {summary['clusters']}; unchanged {summary['unchanged']}; "
+         f"estimated tokens {summary['tokens_before']:,} before, {summary['tokens_after']:,} after.",
+         f"- Remapped paths by rule: {summary['remapped_paths_by_rule']}; missing at the ref: "
+         f"{summary['missing_paths']} paths in {summary['clusters_with_missing']} clusters; "
+         f"blocked: {len(summary['blocked'])}.", "",
+         "## Refs read", ""]
+    L += md_table(["Checkout", "Ref", "Commit", "Commit date"],
+                  [[code(co), code(v["ref"]), code(v["commit"][:9]), v["date"][:10]]
+                   for co, v in t["refs"].items() if v], "llll")
+    none = [co for co, v in t["refs"].items() if not v]
+    L += ["", f"Checkouts with no mainline ref given ({len(none)}; their files keep v1 sizes, flag `U`): "
+          + ", ".join(code(c) for c in none) + ".", "", "## Clusters", ""]
+    rows = []
+    for r in cl:
+        rows.append([code(r["name"]), r["tier"], r["status"], str(r["est_tokens_v1"]), str(r["est_tokens"]),
+                     str(len(r["remapped"])), str(len(r["missing_at_ref"])),
+                     "yes" if r["needs_attention"] else "", ", ".join(r["flag_changes"])])
+    L += md_table(["Cluster", "Tier", "Status", "Tokens v1", "Tokens v2", "Remapped", "Missing",
+                   "Attention", "Flag changes"], rows, "lllrrrrll")
+    L += ["", "## Coverage at the refs: spec files in no cluster", ""]
+    L += md_table(["Checkout", "Docs at ref", "In clusters", "Uncovered spec-like", "Tokens",
+                   "Of those not in operator HEAD"],
+                  [[code(c["checkout"]), str(c["docs_at_ref"]), str(c["listed_in_clusters"]),
+                    str(c["uncovered_spec_like_files"]), str(c["uncovered_spec_like_tokens"]),
+                    str(c["uncovered_spec_like_not_in_operator_head"])] for c in t["coverage"]], "lrrrrr")
+    for c in t["coverage"][:8]:
+        L += ["", f"### {c['checkout']}: 15 largest uncovered spec-like files", ""]
+        L += md_table(["Path", "Tokens", "Gained vs operator HEAD"],
+                      [[code(x["path"]), str(x["est_tokens"]), "yes" if x["gained_vs_operator_head"] else ""]
+                       for x in c["largest_uncovered_spec_like"]], "lrl")
+    return "\n".join(L).rstrip("\n") + "\n"
+
+
+def render_report(t: dict, summary: dict) -> str:
+    cl = {r["name"]: r for r in t["clusters"]}
+    s = summary
+    L = ["<!-- cspell:disable -->", "", "# Remap report: master table v2 against the mainline refs", "",
+         "Generated by `tools/build_master_table.py --mainline`. Input: `master-table.json` (v1) and the refs file; "
+         "output: `master-table-v2.json` and `master-table-v2.md`. Only read-only git commands touched the "
+         "operator's checkouts.", "", "## Summary", ""]
+    L += md_table(["Measure", "Value"], [
+        ["Clusters", str(s["clusters"])],
+        ["Unchanged (same files, same sizes, fully resolved)", str(s["unchanged"])],
+        ["Size changed only (content differs at the ref)", str(s["changed_size_only"])],
+        ["With at least one remapped path", str(s["with_remapped"])],
+        ["Remapped paths, by rule", ", ".join(f"{k} {v}" for k, v in sorted(s["remapped_paths_by_rule"].items())) or "none"],
+        ["Clusters with a remap, by rule", ", ".join(f"{k} {v}" for k, v in sorted(s["clusters_by_rule"].items())) or "none"],
+        ["Missing paths (no match)", f"{s['missing_paths']} in {s['clusters_with_missing']} clusters"],
+        ["Of those, ambiguous (candidates listed)", str(s["ambiguous_paths"])],
+        ["Blocked", f"{len(s['blocked'])} ({len(s['blocked_new'])} newly)"],
+        ["`needs_attention`", f"{s['needs_attention']} ({s['needs_attention_missing']} with paths missing at the ref, "
+                              f"{s['needs_attention_no_ref_only']} only because a checkout has no ref)"],
+        ["Clusters touching a checkout with no ref", str(s["unresolved_clusters_some_repos"])],
+        ["New undersize (merge candidate)", str(len(s["new_undersize"]))],
+        ["New oversize", str(len(s["new_oversize"]))],
+        ["Left undersize / left oversize", f"{len(s['left_undersize'])} / {len(s['left_oversize'])}"],
+        ["New merge candidates / new split proposals",
+         f"{len(s['new_merge_candidates'])} / {len(s['new_split_proposals'])}"],
+        ["Estimated tokens, all clusters, before", f"{s['tokens_before']:,}"],
+        ["Estimated tokens, all clusters, after", f"{s['tokens_after']:,}"],
+        ["Review tokens (non-skipped, ledgers excluded), before", f"{s['review_tokens_before_non_skipped']:,}"],
+        ["Review tokens (non-skipped, ledgers excluded), after", f"{s['review_tokens_after_non_skipped']:,}"],
+    ], "ll")
+    L += ["", "Blocked clusters become tier S (the v1 convention for a blocked cluster); `tier_v1` keeps the "
+          "old tier. Pilots among them: "
+          + (", ".join(code(n) for n in s["blocked"] if cl[n]["tier_v1"] == "A") or "none") + ".", ""]
+
+    def lst(title: str, names: list[str]) -> None:
+        L.extend(["", f"### {title}", "", ", ".join(code(n) for n in names) if names else "none"])
+    L += ["## Flags"]
+    lst("Blocked", s["blocked"])
+    lst("New undersize (merge candidates)", s["new_undersize"])
+    lst("New oversize", s["new_oversize"])
+    lst("Left undersize", s["left_undersize"])
+    lst("Left oversize", s["left_oversize"])
+    lst("New split proposals", s["new_split_proposals"])
+    L += ["", "## Blocked: reasons", ""]
+    L += md_table(["Cluster", "Tier v1", "Tokens v1", "Tokens v2", "Reason"],
+                  [[code(n), cl[n]["tier_v1"], str(cl[n]["est_tokens_v1"]), str(cl[n]["est_tokens"]),
+                    cl[n]["blocked_reason"]] for n in s["blocked"]], "llrrl") if s["blocked"] else ["none"]
+    L += ["", "## The 20 most changed clusters (by absolute change of review tokens, ledgers excluded)", ""]
+    L += md_table(["Cluster", "Tier", "Review v1", "Review v2", "Total v1", "Total v2", "Remapped", "Missing", "Status"],
+                  [[code(n), cl[n]["tier"], str(cl[n]["est_review_tokens_v1"]), str(cl[n]["est_review_tokens"]),
+                    str(cl[n]["est_tokens_v1"]), str(cl[n]["est_tokens"]),
+                    str(len(cl[n]["remapped"])), str(len(cl[n]["missing_at_ref"])), cl[n]["status"]]
+                   for n in s["most_changed"]], "llrrrrrrl")
+    amb = [(n, m) for n, r in cl.items() for m in r["missing_at_ref"] if m.get("candidates")]
+    L += ["", "## Ambiguous matches (not guessed)", ""]
+    L += md_table(["Cluster", "Path", "Candidates"],
+                  [[code(n), code(m["path"]), ", ".join(code(c) for c in m["candidates"][:5])
+                    + (" ..." if len(m["candidates"]) > 5 else "")] for n, m in amb], "lll") if amb else ["none"]
+    reasons: Counter = Counter()
+    for r in cl.values():
+        for m in r["missing_at_ref"]:
+            reasons[re.sub(r"\(last changed in [0-9a-f]+\)", "", m["reason"]).split(";")[0].strip()] += 1
+    L += ["", "## Missing paths by reason", ""]
+    L += md_table(["Reason", "Paths"], [[k_, str(v)] for k_, v in reasons.most_common()], "lr") if reasons else ["none"]
+    na = [r for r in cl.values() if r["needs_attention"]]
+    L += ["", f"## `needs_attention` clusters ({len(na)})", ""]
+    L += md_table(["Cluster", "Reasons"], [[code(r["name"]), "; ".join(r["attention_reasons"])] for r in na], "ll") \
+        if na else ["none"]
+    none = [co for co, v in t["refs"].items() if not v]
+    L += ["", "## Checkouts with no ref", "",
+          "No mainline ref was supplied, so v1 sizes and paths are kept for these (flag `U`) and nothing is "
+          "guessed from `origin/HEAD`: " + (", ".join(code(c) for c in none) if none else "none") + ".",
+          ""]
+    if t["ref_errors"]:
+        L += ["Refs that could not be read: " + "; ".join(f"{code(c)}: {e}" for c, e in t["ref_errors"].items()), ""]
+    L += ["## Local commits not on origin", "",
+          "The operator's local mainline branch has commits the ref does not contain (`git rev-list --count "
+          "<ref>..<local branch>`). Files that exist only there are reported as missing.", ""]
+    adv = [(co, a) for co, a in t["local_commits_not_on_origin"].items() if a["ahead"]]
+    L += md_table(["Checkout", "Local branch", "Ref", "Ahead of ref", "Behind ref"],
+                  [[code(co), code(a["branch"]), code(a["ref"]), str(a["ahead"]), str(a["behind"])]
+                   for co, a in sorted(adv, key=lambda x: -x[1]["ahead"])], "lllrr") if adv else ["none"]
+    L += ["", "## Coverage: spec files at the refs in no cluster", ""]
+    L += md_table(["Checkout", "Docs at ref", "In clusters", "Uncovered spec-like", "Tokens", "Not in operator HEAD"],
+                  [[code(c["checkout"]), str(c["docs_at_ref"]), str(c["listed_in_clusters"]),
+                    str(c["uncovered_spec_like_files"]), str(c["uncovered_spec_like_tokens"]),
+                    str(c["uncovered_spec_like_not_in_operator_head"])] for c in t["coverage"]], "lrrrrr")
+    L += ["", "The 15 largest uncovered spec-like files per checkout are in `master-table-v2.json` "
+          "(`coverage`) and, for the eight checkouts with most uncovered tokens, in `master-table-v2.md`.", ""]
+    return "\n".join(L).rstrip("\n") + "\n"
+
+
+def write_v2(refs: dict[str, str], v1_path: Path | None = None, out_dir: Path | None = None,
+             report_path: Path | None = None) -> dict:
+    v1 = json.loads((v1_path or DATA / "master-table.json").read_text())
+    t = build_v2(v1, refs)
+    s = v2_summary(t, v1)
+    out_dir = out_dir or DATA
+    (out_dir / "master-table-v2.json").write_text(dump_json(t) + "\n")
+    (out_dir / "master-table-v2.md").write_text(render_v2_md(t, s))
+    rp = report_path or DATA / "experiment" / "remap-report.md"
+    rp.write_text(render_report(t, s))
+    return s
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    p = argparse.ArgumentParser(description="Build the spec-review master table (v1 from the checkouts, "
+                                            "v2 from the mainline refs).")
+    p.add_argument("--mainline", type=Path, metavar="REFS.json",
+                   help="build master-table-v2 from this checkout-to-ref map instead of v1")
+    p.add_argument("--ref", action="append", default=[], metavar="CHECKOUT=REF",
+                   help="add or override one ref (with --mainline)")
+    args = p.parse_args(argv)
+    if args.mainline is None:
+        write()
+        print("wrote", DATA / "master-table.json", "and", DATA / "master-table.md", file=sys.stderr)
+        return 0
+    refs = json.loads(args.mainline.read_text())
+    for kv in args.ref:
+        co, _, ref = kv.partition("=")
+        if not co or not ref:
+            p.error(f"--ref expects CHECKOUT=REF, got {kv!r}")
+        refs[co] = ref
+    s = write_v2(refs)
+    print(json.dumps(s, indent=1), file=sys.stderr)
+    return 0
+
+
 if __name__ == "__main__":
-    write()
-    print("wrote", DATA / "master-table.json", "and", DATA / "master-table.md", file=sys.stderr)
+    sys.exit(main())

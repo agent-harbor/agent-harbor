@@ -428,3 +428,12 @@ Entry format:
 - Category: guide-gap (precision gate for a program check), tool-gap (the checker needs `--snapshot-rev` like the bundle generator)
 - Project-agnostic? yes: a team that turns on an automatic finder needs a rule for when its output is filed, sampled, or discarded
 - Follow-up: M7; re-run on the master table v2 snapshots, then file the measured ones (filed `open`, with the check's command as the reproduction) per the guide
+
+## 2026-11-26 At mainline the reprobuild pilot is 149K review tokens, not 63K: the protocol's size ladder is wrong
+
+- Where: `master-table-v2.json` (resolved at mainline refs) against `experiment/protocol.md` §2 and `tools/ladder_check.py` (RS 62,808, LD2 141,667, LD3 398,288 tokens, computed from the stale v1 table)
+- What happened: the spec files of `rb-store-and-local-caching` are 2 to 5 times larger at `origin/latest` (`Caching-Architecture.md` 25 KB to 136 KB, `Action-Cache-Per-Edge-Store.md` 45 KB to 108 KB), so its review size is 149,416 tokens, at the top of the reviewable range, and the whole 246-cluster review total rises from 21.2M to 22.1M. 532 paths were remapped (407 spec-prefix, 101 rename-history, 24 unique-basename); 0 ambiguous; 21 missing in 6 clusters; 40 checkouts have no mainline ref yet so 81 clusters are only partly resolved; 13 recorder repos hold 131 to 210 local commits that are not on origin. The experiment's ladder (RS/LD2/LD3) and the pilot choice must be recomputed from v2 before any input is built
+- Expected: protocol sizes are derived from the same table the bundles are built from
+- Category: tool-gap (`ladder_check.py` reads one table version), spec-gap (the protocol's numbers are hard-coded in prose)
+- Project-agnostic? yes: size figures in a protocol should be generated, not typed
+- Follow-up: refs for the 40 repos, then v2 final, then ladder and pilot recompute; protocol numbers become generated text
