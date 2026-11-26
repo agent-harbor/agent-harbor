@@ -1511,7 +1511,7 @@ impl Server {
             // POST /tasks/{id}/feedback/{fid}/respond - submit response
             .route(
                 "/tasks/:id/feedback/:fid/respond",
-                post(handlers::feedback::respond_to_feedback),
+                post(crate::manager_consent::guarded::respond_to_feedback),
             )
             // DELETE /tasks/{id}/feedback/{fid} - withdraw request
             .route(
@@ -2203,7 +2203,7 @@ impl Server {
             )
             .route(
                 "/sessions/:id/sudo-approvals/:rid/decision",
-                post(handlers::sudo_approvals::resolve_sudo_approval),
+                post(crate::manager_consent::guarded::resolve_sudo_approval),
             )
             // Configurable Egress (Domain) Broker (EG1): list a session's pending
             // domain approvals and resolve one with a DomainDecision (no
@@ -2214,7 +2214,7 @@ impl Server {
             )
             .route(
                 "/sessions/:id/domain-approvals/:rid/decision",
-                post(handlers::domain_approvals::resolve_domain_approval),
+                post(crate::manager_consent::guarded::resolve_domain_approval),
             )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
@@ -2236,7 +2236,7 @@ impl Server {
             .merge(budget_approval_routes())
             .route(
                 "/sessions/:id/prompt",
-                post(handlers::sessions::prompt_session),
+                post(crate::manager_consent::guarded::prompt_session),
             )
             .route(
                 "/sessions/:id/delivery-operations/:operation_id",
@@ -2265,7 +2265,7 @@ impl Server {
             // SC32 RunningAgent — typed input, model selection, permission responses
             .route(
                 "/sessions/:id/input",
-                post(handlers::running_agent::post_input),
+                post(crate::manager_consent::guarded::post_input),
             )
             .route(
                 "/sessions/:id/model",
@@ -2273,13 +2273,13 @@ impl Server {
             )
             .route(
                 "/sessions/:id/permissions/:req_id",
-                post(handlers::running_agent::post_respond_permission),
+                post(crate::manager_consent::guarded::post_respond_permission),
             )
             // AQA-AREQ1: a person's answer to a question the session is held
             // on, a feedback request or a question its recorder parked.
             .route(
                 "/sessions/:id/feedback/:request/respond",
-                post(handlers::session_question_answer::respond_to_session_question),
+                post(crate::manager_consent::guarded::respond_to_session_question),
             )
             // Logs and events
             .route(
