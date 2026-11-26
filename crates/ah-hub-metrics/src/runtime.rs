@@ -30,23 +30,39 @@ pub fn max_blocking_threads() -> usize {
         .unwrap_or(DEFAULT_MAX_BLOCKING_THREADS)
 }
 
-/// A multi-thread runtime builder with every driver enabled, `workers` async
-/// workers (when `None`: `TOKIO_WORKER_THREADS`, as Tokio reads it, or the
-/// number of CPUs), named threads and the blocking pool capped at
-/// [`max_blocking_threads`].
+/// The environment variable that sets every runtime's worker count, over
+/// what the caller asked for: Tokio's own name for it.
+pub const WORKER_THREADS_ENV: &str = "TOKIO_WORKER_THREADS";
+
+/// The worker count of a runtime: [`WORKER_THREADS_ENV`] when it holds a
+/// positive number, else `requested`, else the number of CPUs; at least one.
+///
+/// The variable wins over `requested` so that it stays the operator's
+/// fallback when a size chosen in code turns out too small for a command
+/// (`ah_cli::RuntimeSize`, RA-M8).
+#[must_use]
+pub fn resolve_workers(requested: Option<usize>, env: Option<&str>, cpus: Option<usize>) -> usize {
+    env.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .or(requested)
+        .or(cpus)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// A multi-thread runtime builder with every driver enabled, the
+/// [`resolve_workers`] count of async workers (`workers` when the environment
+/// does not set one; `None` for one per CPU), named threads and the blocking
+/// pool capped at [`max_blocking_threads`].
 ///
 /// Tokio starts its workers when the runtime is built, before any blocking
 /// thread exists, so the first `workers` threads it names are the workers.
 pub fn multi_thread_builder(workers: Option<usize>) -> tokio::runtime::Builder {
-    let workers = workers
-        .or_else(|| {
-            std::env::var("TOKIO_WORKER_THREADS")
-                .ok()
-                .and_then(|value| value.trim().parse::<usize>().ok())
-        })
-        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
-        .unwrap_or(1)
-        .max(1);
+    let workers = resolve_workers(
+        workers,
+        std::env::var(WORKER_THREADS_ENV).ok().as_deref(),
+        std::thread::available_parallelism().ok().map(usize::from),
+    );
     let started = Arc::new(AtomicUsize::new(0));
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder
@@ -87,5 +103,25 @@ mod tests {
             "{worker}"
         );
         assert!(blocking.unwrap().starts_with(BLOCKING_PREFIX));
+    }
+
+    /// `TOKIO_WORKER_THREADS` wins over the size asked for in code (the
+    /// operator's fallback); without it the request stands, and without a
+    /// request the CPUs decide. Nothing yields zero workers.
+    #[test]
+    fn the_environment_overrides_the_requested_worker_count() {
+        assert_eq!(resolve_workers(Some(2), Some("8"), Some(32)), 8);
+        assert_eq!(resolve_workers(Some(2), Some(" 3 "), Some(32)), 3);
+        assert_eq!(resolve_workers(Some(2), None, Some(32)), 2);
+        assert_eq!(resolve_workers(None, None, Some(32)), 32);
+        for unusable in ["", "0", "many", "-1"] {
+            assert_eq!(
+                resolve_workers(Some(2), Some(unusable), Some(32)),
+                2,
+                "{unusable:?}"
+            );
+        }
+        assert_eq!(resolve_workers(None, None, None), 1);
+        assert_eq!(resolve_workers(Some(0), None, Some(32)), 1);
     }
 }
