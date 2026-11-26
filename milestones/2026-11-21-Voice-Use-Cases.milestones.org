@@ -1075,19 +1075,20 @@
 
 ** VUC-R1: Read-back latency (Voice-Read-Back.md)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-T1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The read-back shown in a fixture page and in the CLI, and spoken to a WAV (no playback)
+    - [x] The read-back shown in a fixture page and in the CLI, and spoken to a WAV (no playback): =PoC/voice-mode/readback/r1_readback.py= (turn end, voice-stt, T4, compose, page and CLI render, voice-tts to WAV), bench =r1_bench.py=, pre-registered in 4190133e125 (=readback/r1_prereg.json=)
 
 *** Verification
-    - test_name: vuc_r1_readback_latency
-      description: From the end of speech to the read-back shown and to its first audio sample, p50 and p90, with a per-stage breakdown (turn end, STT, correction, compose, TTS)
+    - test_name: python3 PoC/voice-mode/readback/check_r1_results.py PoC/voice-mode/readback/results/2026-11-26-m1-mini-r1-latency.json
+      description: vuc_r1_readback_latency. From the end of speech to the read-back shown and to its first audio sample, p50 and p90, with a per-stage breakdown (turn end, STT, correction, compose, TTS)
       threshold: read-back shown p50 ≤ 1.5 s and p90 ≤ 2.5 s after the true end of speech; first audio sample p50 ≤ 2.5 s and p90 ≤ 4.0 s; the per-stage breakdown reported, no stage threshold. Host: m1-mini under its everyday load (load guard, .noindex checkout), STT and TTS on gpu-server-002, written to WAV only and never played; correction is T4 alone, the only strategy current evidence keeps live; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: passing 2026-11-26 on m1-mini under its everyday load (checker exit 0; 1-minute load 4.6-26.0 over 43 readings, memory pressure warning, 30-43 % free, two guard pauses; gpu-server-002 load 34-139). T1's 120 utterances, two rounds, the conductor's 0.6 s turn end deciding as pre-registered (240 records): read-back shown median 1.29 s (p10 1.06, p90 1.47), first audio sample median 1.48 s (p10 1.25, p90 1.72); per stage turn end 0.64 s, STT 0.64 s, TTS first byte 0.19 s, correction, compose and render under 3 ms together. Reported, not deciding: with the spec's 1500 ms end-of-input silence, read-back shown median 2.16 s (p90 2.37), over the 1.5 s median; first audio 2.34 s. 0 early read-backs; 240 of 240 transcripts equal to T1's. The page is rendered in-process (written to disk), not painted in a browser. The run is under the guard's original swap rule (since the first check); the rolling 10-minute window decided 2026-11-26 by Zahary Karadjov applies to later benches (a1ef81f8b6a). Open for the operator: which end of input R1's threshold is defined on (vuc-second-wave-results-2026-11-26.md, R1-1)
+      allowed_mocks: none for the run; unit tests fake the endpoints (tests/test_r1.py header)
 
 ** VUC-R2: End of input (Voice-Read-Back.md, Q-B8)
    :PROPERTIES:

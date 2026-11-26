@@ -16398,7 +16398,7 @@
             "items": {
               "type": "string"
             },
-            "description": "What the proxy may do beyond introspection and registration. The one\nscope is `account-limits:write` (post limit observations to\n`POST /api/v1/account-limits/observations:batch`,\n`specs/Account-Limits-Dashboard.md` § REST API). None when omitted."
+            "description": "What the proxy may do beyond introspection and registration:\n`account-limits:write` (post limit observations to\n`POST /api/v1/account-limits/observations:batch`,\n`specs/Account-Limits-Dashboard.md` § REST API), `account-limits:read`\n(read `GET /api/v1/account-limits/{account_id}/history` only,\n`specs/Loss-Metrics.md` § Design) and `llm-usage:write` (post usage\nrecords, `specs/LLM-Request-Capture.md` LRC-AREQ1). None when omitted."
           }
         },
         "additionalProperties": false
@@ -17776,7 +17776,7 @@
             "items": {
               "type": "string"
             },
-            "description": "A service token's scopes (`account-limits:write`); empty for device\ntokens."
+            "description": "A service token's scopes (`account-limits:write`,\n`account-limits:read`, `llm-usage:write`); empty for device tokens."
           },
           "token_id": {
             "type": "string",
