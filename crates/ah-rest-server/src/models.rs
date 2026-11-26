@@ -5239,8 +5239,9 @@ impl SessionStore for DatabaseSessionStore {
             })
             .collect::<HashMap<_, _>>();
         let task_store = self.db_task_store(&tenant);
-        let sessions =
-            self.merge_persisted_records_over_cache(records, &task_store, Some(org_id)).await?;
+        let sessions = self
+            .merge_persisted_records_over_cache(records, &task_store, Some(org_id))
+            .await?;
         let mut rows = Vec::with_capacity(sessions.len());
         for (session_id, session) in sessions {
             let cached_team = self.session_team_ids.read().await.get(&session_id).cloned();

@@ -1439,7 +1439,7 @@ test-sandboxed-session-suites-linux *args:
 # prerequisites (`just create-test-filesystems`,
 # `just start-ah-fs-snapshots-daemon`), so only this recipe runs them, on a
 # host that has them; the Git cells of the same file run anywhere.
-BRANCH_TREE_HOST_FS_TESTS := "tree_deleting_a_parent_keeps_its_children_zfs|tree_deleting_a_parent_keeps_its_children_btrfs|tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse"
+BRANCH_TREE_HOST_FS_TESTS := "tree_deleting_a_parent_keeps_its_children_zfs|tree_deleting_a_parent_keeps_its_children_btrfs|tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse|tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs|wa3b_snapshot_create_without_rest_target_captures_locally_zfs|wa3b_snapshot_create_without_rest_target_captures_locally_btrfs|wa3b_snapshot_create_without_rest_target_captures_locally_agentharborfs_fuse"
 
 [positional-arguments]
 test-branch-tree-host-fs *args: clean-ci-skipped-tests
