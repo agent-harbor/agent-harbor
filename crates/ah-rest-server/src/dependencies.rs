@@ -6562,6 +6562,12 @@ async fn backfill_recordings_index_from_events_ahr(
     };
 
     let store = RecordingsIndexStore::new(db.pool());
+    // Each recording is decoded on the blocking pool, one at a time, and the
+    // pass rests after each, yielding to the hub's requests
+    // (crate::background_pace): run back to back on an async worker over
+    // every recording, these decodes held the runtime for minutes after a
+    // start (25.2 staging, 2026-11-27).
+    let pace = crate::background_pace::Pace::new(Some(db.pool().clone()));
     let mut backfilled = 0usize;
     let mut scanned = 0usize;
     let mut non_regular_candidates = 0usize;
@@ -6606,7 +6612,17 @@ async fn backfill_recordings_index_from_events_ahr(
             continue;
         }
 
-        let event_count = match ahr_events::visit_session_info_events(&events_path, |_| {}) {
+        let decode_started = std::time::Instant::now();
+        let decoded = {
+            let events_path = events_path.clone();
+            tokio::task::spawn_blocking(move || {
+                ahr_events::visit_session_info_events(&events_path, |_| {})
+            })
+            .await
+            .unwrap_or_else(|error| Err(anyhow::anyhow!("the decode task failed: {error}")))
+        };
+        pace.rest_after(decode_started.elapsed()).await;
+        let event_count = match decoded {
             Ok(0) => continue,
             Ok(count) => count as i64,
             Err(err) => {
@@ -7689,6 +7705,122 @@ mod tests {
         );
         db.close().await;
         Ok(())
+    }
+
+    /// 25.2 staging (2026-11-27): the recordings-index backfill decoded every
+    /// recording on an async worker, back to back, so the hub's requests
+    /// starved for minutes after a start. It now decodes them on the blocking
+    /// pool, one at a time, paced (crate::background_pace). On a runtime of one
+    /// worker, a probe that sleeps 5 ms in a loop is never late by a third of
+    /// one recording's decode while the backfill decodes 8 large recordings
+    /// (decoded on the async worker, each holds the one worker that long), and
+    /// every one of them gets its index row.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn recordings_index_backfill_decodes_off_the_async_worker() -> anyhow::Result<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir()?;
+            let recordings_dir = tmp.path().join("recordings");
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut noise = |len: usize| -> String {
+                (0..len)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        char::from(b'a' + (state % 26) as u8)
+                    })
+                    .collect()
+            };
+            let sessions: Vec<String> = (0..8).map(|n| format!("backfilled-{n}")).collect();
+            for session_id in &sessions {
+                let events_path = ahr_events::events_ahr_path(&recordings_dir, session_id);
+                let mut writer = AhrWriter::create(&events_path, WriterConfig::default())?;
+                writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+                    1_700_000_000_000_000_000,
+                    1,
+                    EVENT_TAG_SESSION_INFO,
+                    serde_json::to_vec(&SessionEvent::status(SessionStatus::Running, 1))?,
+                )))?;
+                for n in 0..1000_u32 {
+                    writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+                        1_700_000_000_000_000_000 + u64::from(n),
+                        n + 2,
+                        EVENT_TAG_SESSION_INFO,
+                        serde_json::to_vec(&SessionEvent::log(
+                            ah_rest_api_contract::SessionLogLevel::Info,
+                            noise(8 * 1024),
+                            None,
+                            u64::from(n),
+                        ))?,
+                    )))?;
+                }
+                writer.finalize()?;
+            }
+            let database_path = tmp.path().join("daemon.sqlite");
+            let db = Database::open(
+                &format!("sqlite:{}", database_path.display()),
+                &Default::default(),
+            )
+            .await?;
+            // What one recording's decode costs here: the bound below is in
+            // proportion to it, and it must be large enough to tell a held
+            // worker from scheduling noise.
+            let decode = {
+                let events = ahr_events::events_ahr_path(&recordings_dir, &sessions[0]);
+                tokio::task::spawn_blocking(move || {
+                    let started = std::time::Instant::now();
+                    ahr_events::visit_session_info_events(&events, |_| {}).expect("decode");
+                    started.elapsed()
+                })
+                .await?
+            };
+            assert!(
+                decode >= std::time::Duration::from_millis(60),
+                "premise: a recording decodes in {decode:?}, too fast to tell a held worker"
+            );
+
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probe = tokio::spawn({
+                let stop = Arc::clone(&stop);
+                async move {
+                    let mut worst = std::time::Duration::ZERO;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let asked = std::time::Instant::now();
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        worst = worst.max(
+                            asked.elapsed().saturating_sub(std::time::Duration::from_millis(5)),
+                        );
+                    }
+                    worst
+                }
+            });
+            // On the runtime's one worker, beside the probe: `block_on` runs
+            // its own future on the test's thread, which no probe shares.
+            let backfilled = tokio::spawn({
+                let (db, recordings_dir) = (db.clone(), recordings_dir.clone());
+                async move { backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await }
+            })
+            .await??;
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let worst = probe.await?;
+            assert_eq!(backfilled, sessions.len(), "every recording is indexed");
+            assert!(
+                worst < decode / 3,
+                "an async worker was held {worst:?} while the backfill decoded the recordings \
+                 (one decode takes {decode:?})"
+            );
+            let store = RecordingsIndexStore::new(db.pool());
+            for session_id in &sessions {
+                assert!(store.get(session_id).await?.is_some(), "{session_id}'s row");
+            }
+            db.close().await;
+            Ok(())
+        })
     }
 
     #[tokio::test]
