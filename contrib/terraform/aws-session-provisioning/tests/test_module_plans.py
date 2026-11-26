@@ -33,6 +33,10 @@ query, with thresholds equal to `limits.vcpus` and `limits.instances` (the
 defaults, 8 and 4, and the `limits-custom` configuration's 6 and 3, so a
 threshold that ignored the variable would be caught).
 
+Every role and user each plan creates must have a permissions boundary
+(`boundary_findings`), so a team that lets a deployment role create only
+bounded principals can apply the module.
+
 Each planned policy is also checked against IAM's size limits (6144
 characters for a managed policy, 10240 for a role's inline policies, 2048
 for a user's and for a trust policy, whitespace excluded:
@@ -123,6 +127,7 @@ DEFAULT_RESOURCES = {
     'aws_cloudwatch_metric_alarm.reaper_metric["deleted"]', 'aws_cloudwatch_metric_alarm.reaper_metric["failed"]',
     'aws_cloudwatch_metric_alarm.reaper_metric["unreapable"]', "aws_cloudwatch_metric_alarm.reaper_not_running",
     "aws_cloudwatch_metric_alarm.vcpus", "aws_cloudwatch_metric_alarm.instances", "aws_iam_policy.boundary[0]", "aws_iam_policy.deny_create",
+    "aws_iam_policy.reaper_boundary", "aws_iam_policy.budget_action_boundary",
     "aws_iam_policy.user_boundary[0]", "aws_iam_role.budget_action", "aws_iam_role.provisioner", "aws_iam_role.reaper",
     "aws_iam_role_policy.budget_action", "aws_iam_role_policy.provisioner", "aws_iam_role_policy.reaper",
     "aws_iam_user.provisioner[0]", "aws_iam_user_policy.provisioner[0]", "aws_lambda_function.reaper",
@@ -265,6 +270,21 @@ def limit_alarm_findings(plan: dict, limits: dict) -> list[str]:
     return findings
 
 
+def boundary_findings(plan: dict) -> list[str]:
+    """Every role and user the plan creates has a permissions boundary (set,
+    or an ARN known only after apply), so a deployment role that may create
+    only bounded principals (`iam:PermissionsBoundary`) can apply the module."""
+    findings = []
+    for rc in plan.get("resource_changes", []):
+        if rc["type"] not in ("aws_iam_role", "aws_iam_user") or "create" not in rc["change"]["actions"]:
+            continue
+        after = rc["change"].get("after") or {}
+        unknown = rc["change"].get("after_unknown") or {}
+        if not after.get("permissions_boundary") and unknown.get("permissions_boundary") is not True:
+            findings.append(f"{rc['address']}: no permissions boundary")
+    return findings
+
+
 def run_config(tools, log, parent, endpoint, args, mutate=None) -> tuple[int, dict | None, str, harness.Workspace]:
     ws = harness.Workspace(tools, log, parent)
     if mutate:
@@ -301,7 +321,7 @@ def main() -> int:
                     continue
                 planned += 1
                 limits = {**DEFAULT_LIMITS, **(args.get("limits") or {})}
-                for f in scan_plan(plan) + policy_sizes(plan) + limit_alarm_findings(plan, limits):
+                for f in scan_plan(plan) + policy_sizes(plan) + limit_alarm_findings(plan, limits) + boundary_findings(plan):
                     problems.append(f"{name}: {f}")
                 created = {rc["address"].removeprefix("module.ah.") for rc in plan["resource_changes"] if "create" in rc["change"]["actions"]}
                 if name == "default" and created != DEFAULT_RESOURCES:
