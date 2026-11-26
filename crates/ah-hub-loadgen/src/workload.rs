@@ -266,10 +266,12 @@ fn filler(rng: &mut Prng, len: usize) -> String {
     out
 }
 
-/// A batch of about `target` bytes: PTY data records (most bytes in
-/// production recordings) and agent events, ending with an agent event that
-/// carries the send-time marker. Every frame takes one sequence number.
-fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize) -> Batch {
+/// A batch of about `target` bytes ending with an agent event that carries
+/// the send-time marker. Every frame takes one sequence number. With
+/// `with_pty`, about 70 % of the bytes are PTY data records first (an in-VM
+/// session's recording, and the seeded history); without it, every frame is
+/// an agent event, so `event_idx` is gapless (a fleet daemon's live upload).
+fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize, with_pty: bool) -> Batch {
     let mut bytes = Vec::with_capacity(target + 1024);
     let mut frame_count = 0usize;
     let push = |record: &Record, bytes: &mut Vec<u8>| {
@@ -280,7 +282,7 @@ fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize) -> Batc
     };
     let ts = now_ns();
     // About 70 % of the bytes as PTY output, in chunks of up to 16 KB.
-    let mut pty_left = target * 7 / 10;
+    let mut pty_left = if with_pty { target * 7 / 10 } else { 0 };
     while pty_left > 0 {
         let len = pty_left.min(rng.range(512, 16 * 1024));
         let data = filler(rng, len).into_bytes();
@@ -292,7 +294,11 @@ fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize) -> Batc
         pty_left -= len;
     }
     // The rest as agent events: tool results and log lines.
-    let mut event_left = target.saturating_sub(target * 7 / 10);
+    let mut event_left = if with_pty {
+        target.saturating_sub(target * 7 / 10)
+    } else {
+        target
+    };
     loop {
         let last = event_left <= 4096;
         let len = if last {
@@ -354,7 +360,7 @@ pub async fn seed(hub: &Arc<Hub>, plan: &Plan, args: &Args) -> Result<()> {
                 let mut left = session.seed_bytes;
                 while left > 0 {
                     let size = left.min(SEED_BATCH_BYTES);
-                    let batch = make_batch(&mut cursor, &mut rng, size);
+                    let batch = make_batch(&mut cursor, &mut rng, size, true);
                     let status = hub.append(&session, &batch).await?;
                     if !status.is_success() {
                         bail!("seeding {}: append answered {status}", session.id);
@@ -625,6 +631,7 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
         } else {
             session.seed_bytes as u64
         };
+        let with_pty = args.upload_shape == crate::UploadShape::InVm;
         // A fresh session has no history: its producer numbers from 1.
         let first_seq = if args.fresh_appending {
             1
@@ -644,7 +651,7 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
                 let burst = if rng.range(0, 50) == 0 { 16.0 } else { 1.0 };
                 let size =
                     ((per_session_rate * interval.max(0.05) * burst) as usize).clamp(256, 1 << 20);
-                let batch = make_batch(&mut cursor, &mut rng, size);
+                let batch = make_batch(&mut cursor, &mut rng, size, with_pty);
                 let ticket = recorder.begin(target::APPEND);
                 let measured = recorder.in_window(ticket.started);
                 let ok =
@@ -1250,7 +1257,7 @@ mod tests {
             pty_offset: 0,
         };
         let mut rng = Prng::new(3);
-        let batch = make_batch(&mut cursor, &mut rng, 20_000);
+        let batch = make_batch(&mut cursor, &mut rng, 20_000, true);
         assert_eq!(batch.last_seq, cursor.next_seq - 1);
         assert_eq!(batch.last_seq - 10 + 1, batch.frame_count as u64);
         // Walk the frames: the last is an agent event carrying last_seq.
@@ -1268,5 +1275,29 @@ mod tests {
             }
             other => panic!("the last frame is not an agent event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_daemon_shaped_batch_holds_only_agent_events_numbered_without_gaps() {
+        let mut cursor = SessionCursor {
+            next_seq: 1,
+            pty_offset: 0,
+        };
+        let mut rng = Prng::new(4);
+        let batch = make_batch(&mut cursor, &mut rng, 20_000, false);
+        assert_eq!(batch.last_seq, batch.frame_count as u64);
+        let mut i = 0;
+        let mut expected = 1u64;
+        while i < batch.bytes.len() {
+            let len = u32::from_le_bytes(batch.bytes[i..i + 4].try_into().unwrap()) as usize;
+            let (record, _) = Record::parse_from_bytes(&batch.bytes[i + 4..i + 4 + len]).unwrap();
+            match record {
+                Record::AgentEvent(event) => assert_eq!(u64::from(event.event_idx), expected),
+                other => panic!("a daemon upload holds only agent events, not {other:?}"),
+            }
+            expected += 1;
+            i += 4 + len;
+        }
+        assert_eq!(expected - 1, batch.last_seq);
     }
 }
