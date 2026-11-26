@@ -35,6 +35,23 @@ pub struct AnthropicCompatibleApi {
     pub china_base_url: Option<&'static str>,
 }
 
+/// A companion field a credential may carry, and the values it accepts; the
+/// first is the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptionalCompanion {
+    /// The field name.
+    pub name: &'static str,
+    /// The accepted values, default first.
+    pub values: &'static [&'static str],
+}
+
+/// MiniMax's region companion: `global` (`minimax.io`, the default) or `cn`
+/// (`minimaxi.com` / `minimax.cn`), whose accounts and keys are separate.
+pub const MINIMAX_REGION_COMPANION: &str = "region";
+
+/// The value of [`MINIMAX_REGION_COMPANION`] for a China-region key.
+pub const MINIMAX_REGION_CHINA: &str = "cn";
+
 /// How to obtain, validate and re-mint a coding plan's credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodingPlanRecipe {
@@ -46,6 +63,10 @@ pub struct CodingPlanRecipe {
     pub fallback: Option<AuthMode>,
     /// Field names a credential must carry besides the key (MiniMax needs `group_id`).
     pub required_companions: &'static [&'static str],
+    /// Fields a credential may carry besides the key, each with the values it
+    /// accepts (MiniMax's `region`, [`MINIMAX_REGION_COMPANION`]). An absent
+    /// one takes its first value.
+    pub optional_companions: &'static [OptionalCompanion],
     /// Dashboard URLs where the key is minted and plans are upgraded, in preference order.
     pub dashboard_urls: &'static [&'static str],
     /// The provider's own usage endpoint, when one exists. `None` means
@@ -73,6 +94,7 @@ const KIMI_CODE: CodingPlanRecipe = CodingPlanRecipe {
     primary: AuthMode::StaticKey,
     fallback: Some(AuthMode::OAuthSession),
     required_companions: &[],
+    optional_companions: &[],
     dashboard_urls: &[KIMI_CODE_CONSOLE, "https://www.kimi.com/code"],
     usage_probe: None,
     anthropic_api: Some(AnthropicCompatibleApi {
@@ -93,6 +115,7 @@ const KIMI_PLATFORM: CodingPlanRecipe = CodingPlanRecipe {
     primary: AuthMode::StaticKey,
     fallback: Some(AuthMode::OAuthSession),
     required_companions: &[],
+    optional_companions: &[],
     dashboard_urls: &[
         "https://platform.moonshot.ai",
         "https://platform.moonshot.cn",
@@ -118,6 +141,7 @@ const ZAI: CodingPlanRecipe = CodingPlanRecipe {
     primary: AuthMode::StaticKey,
     fallback: Some(AuthMode::OAuthSession),
     required_companions: &[],
+    optional_companions: &[],
     dashboard_urls: &["https://z.ai", "https://open.bigmodel.cn"],
     usage_probe: Some("api/monitor/usage/quota/limit"),
     anthropic_api: None,
@@ -129,6 +153,10 @@ const MINIMAX: CodingPlanRecipe = CodingPlanRecipe {
     primary: AuthMode::StaticKey,
     fallback: Some(AuthMode::OAuthSession),
     required_companions: &["group_id"],
+    optional_companions: &[OptionalCompanion {
+        name: MINIMAX_REGION_COMPANION,
+        values: &["global", MINIMAX_REGION_CHINA],
+    }],
     dashboard_urls: &["https://platform.minimax.io", "https://api.minimax.chat"],
     usage_probe: Some("token_plan/remains"),
     anthropic_api: None,
@@ -163,6 +191,37 @@ pub fn validate_companions(
             return Err(MissingCompanion {
                 field,
                 dashboard_url: recipe.dashboard_urls.first().copied().unwrap_or(""),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// An optional companion field holds a value its recipe does not accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidCompanion {
+    /// The companion field.
+    pub field: &'static str,
+    /// The values it accepts.
+    pub allowed: &'static [&'static str],
+}
+
+/// Check that each optional companion a credential carries holds a value its
+/// recipe accepts (compared trimmed and case-insensitively). An absent one is
+/// fine: it takes its default.
+pub fn validate_optional_companions(
+    recipe: &CodingPlanRecipe,
+    fields: &BTreeMap<String, String>,
+) -> Result<(), InvalidCompanion> {
+    for companion in recipe.optional_companions {
+        let Some(value) = fields.get(companion.name) else {
+            continue;
+        };
+        let value = value.trim();
+        if !companion.values.iter().any(|allowed| allowed.eq_ignore_ascii_case(value)) {
+            return Err(InvalidCompanion {
+                field: companion.name,
+                allowed: companion.values,
             });
         }
     }
@@ -234,6 +293,21 @@ mod tests {
     }
 
     #[test]
+    fn minimax_region_is_optional_and_limited_to_global_and_cn() {
+        let recipe = recipe_for(ProviderFamily::MiniMax).unwrap();
+        assert!(validate_optional_companions(recipe, &BTreeMap::new()).is_ok());
+        for value in ["global", "cn", " CN "] {
+            assert!(
+                validate_optional_companions(recipe, &fields(&[("region", value)])).is_ok(),
+                "{value}"
+            );
+        }
+        let err = validate_optional_companions(recipe, &fields(&[("region", "eu")])).unwrap_err();
+        assert_eq!(err.field, "region");
+        assert_eq!(err.allowed, &["global", "cn"]);
+    }
+
+    #[test]
     fn kimi_and_glm_need_only_the_key() {
         for family in [
             ProviderFamily::KimiCode,
@@ -242,6 +316,7 @@ mod tests {
         ] {
             let recipe = recipe_for(family).unwrap();
             assert!(recipe.required_companions.is_empty());
+            assert!(recipe.optional_companions.is_empty());
             assert!(validate_companions(recipe, &BTreeMap::new()).is_ok());
         }
     }

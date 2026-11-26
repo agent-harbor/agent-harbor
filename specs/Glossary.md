@@ -976,6 +976,28 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Notes**: See [Remedies.md](Fleet-Balance/Remedies.md). Kinds: inference,
   compute, backlog, operator (proposed 2026-11-24) and release.
 
+**Away Window**
+
+- **Definition**: A stretch of at least two hours (any length within quiet
+  hours) in which the operator verdict is `away`: no front-end activity and
+  no answer from the operator.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Away-Hours.md → Away windows](Fleet-Balance/Away-Hours.md#away-windows).
+  The `away-capacity-unused` evidence measures the compute and inference
+  left unused in them, and the `fleet.away_spare` condition holds in them
+  while capacity is spare.
+
+**Away-Hours Policy**
+
+- **Definition**: How a fleet uses the operator's away windows: the work,
+  its mechanisms (trigger bindings on `fleet.away_spare`, scheduled tasks or
+  the fleet manager's own wakes), its guards and its morning report, kept by
+  the fleet manager in `.ah/manager/away-hours.md`.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Away-Hours-Work.md](../ah-lib/guides/Away-Hours-Work.md) and its
+  template. The `operator.away_work` remedy asks the manager to write one and
+  measures only whether the capacity is used, not whether a policy exists.
+
 **Purchase Request**
 
 - **Definition**: A durable inbox request in which a person completes a
@@ -1038,7 +1060,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   Built only from prices and charges the operator pays.
 - **Code**: Planned. No code yet.
 - **Notes**: See [Fleet-Economics.md → Measures](Fleet-Balance/Fleet-Economics.md#measures).
-  Not an API-price estimate, which WUI-AREQ1 keeps off every surface.
+  Not an API-rate equivalent, which WUI-AREQ1 allows only labelled as one.
 
 **Issue-Hunting Campaign**
 
@@ -1047,7 +1069,32 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   audit, review sweep, test gap or QA session.
 - **Code**: Planned. No code yet.
 - **Notes**: See [Issue-Hunting-Campaigns.md](Fleet-Balance/Issue-Hunting-Campaigns.md).
-  It stops when its yield of confirmed issues falls below its floor.
+  It stops when its yield of confirmed issues falls below its floor. It is
+  started by an issue-hunting trigger or by hand, never by a remedy on its
+  own (amended 2026-11-26).
+
+**Issue-Hunting Trigger**
+
+- **Definition**: A trigger binding or scheduled task in a workspace that
+  starts issue-hunting campaigns, set up by the fleet manager with the
+  operator's agreement, for example when ready work falls below a level, at
+  night while the operator is away, or when quota is about to reset unused.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Issue-Hunting-Triggers.md](../ah-lib/guides/Issue-Hunting-Triggers.md)
+  and [Backlog-Remedies.md → Hunt](Fleet-Balance/Backlog-Remedies.md#6-hunt).
+  Recorded in `.ah/manager/issue-hunting.md`.
+
+**Low-Backlog Alert** (`fleet.backlog_low`)
+
+- **Definition**: A default fleet condition raised when ready work runs
+  quite low (by default at most 0.8 times what compute and inference could
+  run, for 4 hours) after a period of plenty (at least 1.5 times, for 24
+  hours within 14 days). It prompts the fleet manager to start a
+  conversation with the operator about hunting triggers.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Backlog-Remedies.md → The low-backlog condition](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low).
+  It never pages a person; it wakes the fleet manager and feeds trigger
+  bindings. A new period of plenty re-arms it.
 
 **Provisional Issue**
 
@@ -1088,9 +1135,10 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   throughput drawn as a dashed square. A balanced fleet draws an even square;
   the binding corner touches the dashed square and the others reach out by
   their slack.
-- **Code**: Planned. No code yet.
-- **Notes**: See [Fleet-Summary.md → The balance square](Fleet-Balance/Fleet-Summary.md#the-balance-square).
-  Read the corners, not the area.
+- **Code**: None: superseded on 2026-11-25 (the fleet dialog draws the four
+  capacities as bars on one scale with the throughput rule).
+- **Notes**: See [Fleet-Summary.md → The balance square](Fleet-Balance/Fleet-Summary.md#the-balance-square)
+  and [The dialog](Fleet-Balance/Fleet-Summary.md#the-dialog).
 
 **Operator Interview**
 

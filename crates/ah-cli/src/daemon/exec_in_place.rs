@@ -215,23 +215,29 @@ pub(crate) fn log_startup() {
     }
 }
 
-/// Whether the exec that started this image passed a socket of `role`.
-pub(crate) fn adopted(role: ListenerRole) -> bool {
+/// Whether the exec that started this image passed a socket of `role` bound
+/// at `path` (as the socket itself says): one bound elsewhere is never taken
+/// for `path` ([`adopt_ipc_listener`]), so `path` is cleaned and bound afresh.
+pub(crate) fn adopted(role: ListenerRole, path: &Path) -> bool {
     #[cfg(unix)]
     {
-        ah_server::exec_handover::adopted_roles().contains(&role)
+        ah_server::exec_handover::adopted_listener_at(role, path)
     }
     #[cfg(not(unix))]
     {
-        let _ = role;
+        let _ = (role, path);
         false
     }
 }
 
-/// The Unix listening socket of `role` the exec passed, as a listener.
+/// The Unix listening socket of `role` bound at `path` the exec passed, as a
+/// listener. A passed socket of the role bound elsewhere is not taken: an
+/// image that predates `$AH_HOME/run/` passes its task-manager socket at
+/// `$AH_HOME/task-manager.sock`, which must not become the `run/` socket
+/// (`specs/Auto-Daemonization.md` AD-AREQ10).
 #[cfg(unix)]
-pub(crate) fn adopt_ipc_listener(role: ListenerRole) -> Option<ah_ipc::IpcListener> {
-    let fd = ah_server::exec_handover::take_listener(role)?;
+pub(crate) fn adopt_ipc_listener(role: ListenerRole, path: &Path) -> Option<ah_ipc::IpcListener> {
+    let fd = ah_server::exec_handover::take_listener(role, Some(path))?;
     match ah_ipc::IpcListener::from_std_unix(std::os::unix::net::UnixListener::from(fd)) {
         Ok(listener) => {
             tracing::info!(
@@ -255,7 +261,7 @@ pub(crate) fn adopt_tcp_listener(
     host: std::net::IpAddr,
     port: Option<u16>,
 ) -> Option<tokio::net::TcpListener> {
-    let fd = ah_server::exec_handover::take_listener(role)?;
+    let fd = ah_server::exec_handover::take_listener(role, None)?;
     let listener = std::net::TcpListener::from(fd);
     let address = listener.local_addr().ok()?;
     if address.ip() != host || port.is_some_and(|port| port != 0 && port != address.port()) {
@@ -277,7 +283,7 @@ pub(crate) fn adopt_tcp_listener(
 
 /// The Unix listening socket of `role` the exec passed (never, off Unix).
 #[cfg(not(unix))]
-pub(crate) fn adopt_ipc_listener(_role: ListenerRole) -> Option<ah_ipc::IpcListener> {
+pub(crate) fn adopt_ipc_listener(_role: ListenerRole, _path: &Path) -> Option<ah_ipc::IpcListener> {
     None
 }
 

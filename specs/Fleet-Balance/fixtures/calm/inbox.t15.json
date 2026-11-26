@@ -1,0 +1,72 @@
+{
+  "items": [
+    {
+      "id": "inbox-sim-0026",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0026",
+        "title": "Review the cache eviction plan",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 1,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:08:05Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0025",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0025",
+        "title": "Add retry to the uploader",
+        "host": "rent-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 2,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:11:15Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0027",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0027",
+        "title": "Port the parser to the new API",
+        "host": "build-03",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 3,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T11:13:56Z"
+    },
+    {
+      "id": "inbox-sim-0028",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0028",
+        "title": "Write the migration for accounts",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 4,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:14:35Z",
+      "question": "Which of the two approaches should I take?"
+    }
+  ],
+  "generatedAt": "2026-11-24T11:15:00Z"
+}

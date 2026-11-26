@@ -408,6 +408,10 @@ fn eg3_acp_launch_allowlists_the_adapters_own_provider() {
         egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/agy acp --flag")),
         AgentSoftware::AntiGravity
     );
+    assert_eq!(
+        egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/mcode acp")),
+        AgentSoftware::MinimaxCode
+    );
     // A native launch and an unknown adapter are unchanged.
     assert_eq!(
         egress_agent_software(AgentSoftware::Claude, Some("codex-acp")),
@@ -8275,6 +8279,7 @@ async fn test_mcp_config_tilde_expansion() {
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,
@@ -8431,6 +8436,7 @@ async fn test_mcp_config_absolute_path() {
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,
@@ -9547,7 +9553,7 @@ fn recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves_i
     };
     let mut lines = Vec::new();
     let mut route = |state: ah_server::client::DaemonStartState, recorder_socket: &Path| {
-        let sockets = daemon_task_manager_sockets(&state, cold_start.clone());
+        let sockets = daemon_task_manager_sockets(&state, vec![cold_start.clone()]);
         let route = recorded_acp_event_route(
             false,
             recorded_acp_requests_direct_route(
@@ -9707,9 +9713,90 @@ fn the_linux_sandbox_carries_the_directory_of_the_socket_the_agent_is_handed() {
     );
 }
 
+/// AD-AREQ10: on the direct route to an `AH_HOME` daemon's own socket the
+/// wrapper is handed `$AH_HOME/run/task-manager/task-manager.sock`, and the
+/// Linux sandbox carries `$AH_HOME/run/task-manager/`, never `$AH_HOME`
+/// (which holds the agents' writable managed homes, so sandbox-core refuses
+/// to carry it) nor `$AH_HOME/run/` (which holds other runtime state). The daemon's
+/// PID file names both of its sockets; a daemon being started is taken to
+/// bind both. A recorder handed either is reporting over the daemon's own.
+///
+/// Before the move the daemon's only socket was `$AH_HOME/task-manager.sock`,
+/// and the directory requested was `$AH_HOME`, which the sandbox refused, so
+/// the wrapper waited its whole connect budget (issue
+/// `2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed`).
+///
+/// Real directories, no mocks: the helpers' only input from the world is
+/// whether each directory exists.
+///
+/// @tag acp
+/// @tag sandbox
+/// @spec specs/Auto-Daemonization.md#sockets-and-ports
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+#[test]
+#[serial_test::parallel(env)]
+fn an_ah_home_daemons_direct_route_hands_run_and_the_sandbox_carries_only_run() {
+    use ah_server::client::DaemonStartState::{Running, Starting};
+    let log = create_test_log("ah-home-direct-route-carries-run");
+    let root = tempfile::tempdir().expect("scratch directory");
+    let ah_home = root.path().join("ah-home");
+    let layout = ah_core::task_manager_wire::AhHomeTaskManagerSockets::of(&ah_home);
+    // The socket's own leaf, inside `run/`, which holds other runtime state.
+    let run_dir = ah_home.join("run").join("task-manager");
+    let recorder_dir = root.path().join("ah-task-create");
+    for dir in [&run_dir, &recorder_dir, &ah_home.join("agents").join("own")] {
+        std::fs::create_dir_all(dir).expect("directory");
+    }
+    let recorder_socket = recorder_dir.join("tm-4242-0.sock");
+    let published = Running {
+        published: Some(Box::new(ah_server::pidfile::DaemonPidFile {
+            pid: 4242,
+            version: "test".into(),
+            started_at: "now".into(),
+            control_sock: ah_home.join("daemon.sock"),
+            task_manager_sock: Some(layout.legacy.clone()),
+            task_manager_run_sock: Some(layout.run.clone()),
+            ..Default::default()
+        })),
+    };
+    let mut lines = Vec::new();
+    for state in [published, Starting] {
+        let sockets = daemon_task_manager_sockets(&state, layout.candidates());
+        let carried =
+            sandbox_task_manager_socket_dirs(Some(&recorder_socket), sockets.own_socket.as_deref());
+        lines.push(format!("{state:?} -> {sockets:?} -> carried {carried:?}"));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        assert_eq!(
+            sockets.own_socket.as_deref(),
+            Some(layout.run.as_path()),
+            "the wrapper is handed the run/task-manager/ socket; log: {}",
+            log.display()
+        );
+        assert_eq!(
+            carried,
+            vec![recorder_dir.clone(), run_dir.clone()],
+            "the sandbox carries run/task-manager/, never run/ or AH_HOME; log: {}",
+            log.display()
+        );
+        for handed in [&layout.run, &layout.legacy] {
+            assert!(
+                recorded_acp_requests_direct_route(
+                    AgentSoftware::Acp,
+                    true,
+                    Some(handed),
+                    &sockets.candidates
+                ),
+                "a recorder handed {} reports over the daemon's own socket; log: {}",
+                handed.display(),
+                log.display()
+            );
+        }
+    }
+}
+
 /// The macOS sandbox admits a connect to exactly the task-manager sockets the
 /// workload is handed — the recorder's and, on the direct route to the
-/// daemon's own socket, the daemon's `$AH_HOME/task-manager.sock` — each as
+/// daemon's own socket, the daemon's `$AH_HOME/run/task-manager/task-manager.sock` — each as
 /// given and as Seatbelt resolves it (`/private/var/folders/…` for the
 /// temporary directory's `/var/folders/…`), and never a directory, the
 /// daemon's control socket or its ACP socket, even through a symbolic link.
@@ -9738,10 +9825,11 @@ fn the_macos_sandbox_admits_exactly_the_task_manager_sockets_the_workload_is_han
     std::os::unix::fs::symlink(&real, &linked).expect("link to the real directory");
     let ah_home = linked.join("ah-home");
     let recorder_dir = linked.join("ah-task-create");
-    std::fs::create_dir_all(&ah_home).expect("AH_HOME");
+    std::fs::create_dir_all(ah_home.join("run").join("task-manager"))
+        .expect("AH_HOME/run/task-manager");
     std::fs::create_dir_all(&recorder_dir).expect("recorder socket directory");
     let recorder_socket = recorder_dir.join("tm-4242-0.sock");
-    let daemon_socket = ah_home.join("task-manager.sock");
+    let daemon_socket = ah_home.join("run").join("task-manager").join("task-manager.sock");
     let control_socket = ah_home.join("daemon.sock");
     let custom_control_socket = ah_home.join("c.sock");
     let acp_socket = recorder_dir.join("acp.sock");
@@ -9863,7 +9951,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         ..Default::default()
     };
     let observe = |label: &str| {
-        let sockets = observe_daemon_task_manager_sockets(&pid_file, cold_start.clone());
+        let sockets = observe_daemon_task_manager_sockets(&pid_file, vec![cold_start.clone()]);
         let candidates = &sockets.candidates;
         let direct_for_cold_start = recorded_acp_requests_direct_route(
             AgentSoftware::Acp,
@@ -12132,6 +12220,7 @@ fn vm_orch_test_args(
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,

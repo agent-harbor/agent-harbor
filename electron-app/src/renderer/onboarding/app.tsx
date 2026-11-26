@@ -10,7 +10,13 @@ import type {
   WizardState,
   OnboardingStatus,
 } from '../../main/onboarding-wizard/wizard-state';
-import { stepNumberIn } from '../../main/onboarding-wizard/step-plan';
+import { stepNumberIn, wizardTheme } from '../../main/onboarding-wizard/step-plan';
+import { parseThemeSetting } from '@agent-harbor/webui-shared/lib/themes';
+import { ThemeProvider, useTheme } from '../../../../webui/app/src/contexts/ThemeContext';
+
+import { followWebuiMotion } from '../ui-motion';
+
+import './wizard.css';
 
 import { WelcomeScreen } from './welcome-screen';
 import { SystemSetupScreen } from './system-setup-screen';
@@ -18,6 +24,7 @@ import { FskitActivationScreen } from './fskit-activation-screen';
 import { AgentSetupScreen } from './agent-setup-screen';
 import { ConnectAccountScreen } from './connect-account-screen';
 import { RunModesScreen } from './run-modes-screen';
+import { ThemeScreen } from './theme-screen';
 import { BrowserMigrationScreen } from './browser-migration-screen';
 import { CompletionScreen } from './completion-screen';
 
@@ -27,11 +34,20 @@ const WizardApp = () => {
   const [browserProfiles, setBrowserProfiles] = createSignal<BrowserProfileBody[]>([]);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
+  const theme = useTheme();
 
   onMount(async () => {
+    // The WebUI's `ui.motion` / `ui.motionSpeed` (ThemeProvider marks the root).
+    void followWebuiMotion((window as any).electron?.uiMotion);
     try {
       const result = await (window as any).electron.wizardGetState();
       if (result.success) {
+        // Drawn in the run's theme, else the account's, else `system` (Graphite
+        // on a dark OS), before any step renders (User-Onboarding.md § Step 3).
+        const startTheme = parseThemeSetting(
+          wizardTheme(result.state?.themeSetting, result.state?.accountTheme),
+        );
+        if (startTheme !== theme.setting()) theme.setSetting(startTheme);
         setState(result.state);
         setStatus(result.status);
         setBrowserProfiles(result.browserProfiles ?? []);
@@ -154,6 +170,15 @@ const WizardApp = () => {
             />
           </Show>
 
+          <Show when={currentStep() === 'theme'}>
+            <ThemeScreen
+              state={state()!}
+              status={status()!}
+              onNext={nextStep}
+              onBack={previousStep}
+            />
+          </Show>
+
           <Show when={currentStep() === 'run-modes'}>
             <RunModesScreen
               state={state()!}
@@ -181,4 +206,11 @@ const WizardApp = () => {
   );
 };
 
-render(() => <WizardApp />, document.getElementById('root')!);
+render(
+  () => (
+    <ThemeProvider>
+      <WizardApp />
+    </ThemeProvider>
+  ),
+  document.getElementById('root')!,
+);

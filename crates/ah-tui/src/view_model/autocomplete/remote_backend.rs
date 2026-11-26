@@ -461,6 +461,7 @@ mod tests {
                     .collect(),
             ),
             commands: None,
+            workspace_terms_ghost: None,
         }
     }
 

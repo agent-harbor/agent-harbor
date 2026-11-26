@@ -767,6 +767,62 @@ fn test_grok_openai_tool_call_format() {
     tracing::info!("✓ Grok tool profile maps scenario readFile → read_file");
 }
 
+/// Documents MiniMax Code's Anthropic-compatible scenario proxy style (MiniMax
+/// Code campaign M20).
+///
+/// MiniMax Code speaks Anthropic Messages to the custom provider the adapter
+/// writes (`POST <baseURL>/v1/messages`, specs/3rd-Party-Agents/MiniMax-Code.md
+/// § Measured behaviour), with its own lower-case tool names (`read`,
+/// `write`, `edit`, `bash`, …) and argument keys (`path`, not `file_path`).
+#[test]
+fn test_minimax_code_anthropic_tool_call_format() {
+    init();
+    tracing::info!("M20: MiniMax Code uses Anthropic-compatible scenario proxy tool_use");
+
+    use acp_client_runs_scenario::{agent_types::AgentType, config_gen::ApiStyle};
+    use llm_api_proxy::scenario::tool_profiles::{AgentSoftware, ToolProfiles};
+    use std::collections::HashMap;
+
+    assert_eq!(
+        AgentType::MinimaxCode.preferred_api_style(),
+        ApiStyle::Anthropic,
+        "MiniMax Code scenario proxy traffic must use Anthropic-compatible playback"
+    );
+    assert_eq!(
+        AgentType::MinimaxCode.proxy_agent_type(),
+        "minimax-code",
+        "MiniMax Code must use its own scenario tool profile"
+    );
+
+    let profiles = ToolProfiles::new();
+    for tool in ["read", "write", "edit", "bash", "grep", "glob", "ask_user"] {
+        assert!(
+            profiles.is_valid_tool(AgentSoftware::MinimaxCode, tool),
+            "MiniMax Code declares {tool}"
+        );
+    }
+
+    let args: HashMap<String, serde_yaml::Value> = [("file_path", "config.json")]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), serde_yaml::Value::String(v.to_string())))
+        .collect();
+    let call = profiles
+        .map_tool_call(AgentSoftware::MinimaxCode, "readFile", &args)
+        .expect("readFile should map to MiniMax Code read");
+    assert_eq!(call.name, "read");
+    assert!(
+        call.args["path"].as_str().is_some_and(|path| path.ends_with("config.json")),
+        "MiniMax Code read takes `path`: {:?}",
+        call.args
+    );
+    assert!(
+        !call.args.contains_key("file_path"),
+        "MiniMax Code read uses `path`, not `file_path`"
+    );
+
+    tracing::info!("✓ MiniMax Code tool profile maps scenario readFile → read");
+}
+
 // Helper function to create OpenAI streaming chunks
 #[allow(deprecated)]
 fn create_openai_chunk(

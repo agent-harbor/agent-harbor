@@ -192,6 +192,18 @@ const TRANSPARENT_AHR_CASES: &[AhrCaptureCase] = &[
         expected_output_tokens: 12,
         expected_total_tokens: 43,
     },
+    // MiniMax Code on a Token Plan key: MiniMax's Anthropic-compatible API,
+    // mounted under `/anthropic` (specs/3rd-Party-Agents/MiniMax-Code.md
+    // § Credential switching).
+    AhrCaptureCase {
+        agent: "minimax-code",
+        origin_host: "api.minimax.io",
+        request_path: "/anthropic/v1/messages",
+        response_body: r#"{"id":"msg_minimax","type":"message","role":"assistant","model":"MiniMax-M3","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":37,"output_tokens":13}}"#,
+        expected_input_tokens: 37,
+        expected_output_tokens: 13,
+        expected_total_tokens: 50,
+    },
 ];
 
 #[test]

@@ -2502,6 +2502,15 @@ impl Fixture {
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
+            // No managed layer from the host (`/etc/agent-harbor/users/…`),
+            // so a host whose file declares a fleet server does not have this
+            // fixture's daemon sign in to it with the host's declared API key
+            // (`private_daemon::no_managed_config` says why the file must not
+            // exist).
+            .env(
+                private_daemon::MANAGED_CONFIG_ENV,
+                private_daemon::absent_managed_config(&self.ah_home),
+            )
             // This fixture's daemon, not whichever one already listens at the
             // default location (see `launcher_empty_start.rs`).
             .env("AH_DAEMON_PID_FILE", self.ah_home.join("server.pid"))

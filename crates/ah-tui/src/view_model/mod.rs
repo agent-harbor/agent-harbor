@@ -83,6 +83,7 @@ pub mod moment_source;
 pub mod picker;
 pub mod plan_modal;
 pub mod repository_selector_model;
+pub mod session_contraction;
 pub mod session_indicators;
 pub mod session_viewer_model;
 pub mod settings_dialog;

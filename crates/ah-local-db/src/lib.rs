@@ -18,6 +18,8 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod cloud_session_watch;
+pub mod cloud_sessions;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
@@ -48,6 +50,7 @@ pub mod executor_gateways;
 pub mod executor_policy;
 pub mod executor_team_authorizations;
 pub mod fork_sessions;
+pub mod group_commit;
 pub mod history;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
@@ -225,6 +228,18 @@ pub enum Error {
         /// The live session holding it.
         holder_session_id: String,
     },
+
+    /// CLD-AREQ1: two copies of a cloud session's record hold different
+    /// values of one launch fact. The merge names the session and the field,
+    /// and nothing was written (`cloud_sessions::CloudSessionStore`).
+    #[error("{0}")]
+    CloudSessionConflict(ah_domain_types::cloud_session::MergeConflict),
+
+    /// CLD-AREQ1: a cloud session record that may not be stored (an invalid
+    /// session id, a field that is not one short line, secret-looking text).
+    /// Nothing was written.
+    #[error("{0}")]
+    CloudSessionInvalid(ah_domain_types::cloud_session::InvalidRecord),
 }
 
 impl Error {
@@ -319,6 +334,11 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The cloud-session watcher's rows, event log and sink checkpoints
+/// (Claude-Code-Web.md § Design: events and waiting states, CLD-M4).
+pub use cloud_session_watch::{CloudWatchRow, CloudWatchStore, NewCloudEvent, StoredCloudEvent};
+/// The cloud-session registry (Claude-Code-Web.md § Registry, CLD-AREQ1).
+pub use cloud_sessions::{CloudSessionStore, StoredCloudSession};
 pub use credential_pool_claims::{
     CredentialPoolClaimStore, NewPoolClaim, PoolClaim, PoolClaimRelease, PoolClaimState,
     ReserveOutcome,
@@ -348,10 +368,10 @@ pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
 pub use llm_proxy::{
-    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LLM_USAGE_WRITE_SCOPE, LlmProxyStore,
-    NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow,
-    RevokedDeviceRow, SERVICE_TOKEN_SCOPES, SESSION_LAUNCHERS_CHUNK, session_launchers_on,
-    session_launchers_sql,
+    ACCOUNT_LIMITS_READ_SCOPE, ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal,
+    LLM_USAGE_WRITE_SCOPE, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
+    ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow, SERVICE_TOKEN_SCOPES, SESSION_LAUNCHERS_CHUNK,
+    session_launchers_on, session_launchers_sql,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -475,7 +495,7 @@ pub use imported_sessions::{
 pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
-    RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
+    RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord, RecordingUsageFold,
 };
 pub use repository_fetcher::{
     BackoffSettings, BranchMove, CheckoutActivity, CheckoutRemote, InterestRecord, KeepRecord,

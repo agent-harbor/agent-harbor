@@ -201,6 +201,12 @@ pub enum SessionCommands {
     /// node here — a count that is right about the ledger can be lower than the
     /// number of agents running. See `specs/CLI/session.md`.
     Children(SessionChildrenArgs),
+    /// The execution contract a session launched under, from the REST
+    /// server; for a session started from a named starting point, its
+    /// contraction record: each removed repository and why, and what it
+    /// keeps (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"). `--json` prints the whole contract record.
+    Contract(SessionContractArgs),
     /// Walk the SESSION DAG downward from one session, children of children
     /// included.
     ///
@@ -361,6 +367,35 @@ pub struct SessionShowArgs {
     /// With `--around`: turns shown on each side of a match (default 2).
     #[arg(long, value_name = "N", requires = "around")]
     pub context: Option<usize>,
+}
+
+/// Args for `ah session contract` (NSP5).
+#[derive(Args, Clone)]
+pub struct SessionContractArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session.
+    pub session_id: String,
+}
+
+/// The lines `ah session contract` prints for `record`: the contract's
+/// identity, then its contraction record as every surface shows it
+/// (`ContractContraction::display_lines`), or that the session did not
+/// start from a named starting point.
+pub fn session_contract_lines(
+    record: &ah_rest_api_contract::ExecutionContractRecord,
+) -> Vec<String> {
+    let mut lines = vec![format!("contract {} ({})", record.id, record.digest)];
+    match &record.contract.contraction {
+        Some(contraction) => {
+            lines.push("contraction:".to_string());
+            lines.extend(contraction.display_lines().into_iter().map(|line| format!("  {line}")));
+        }
+        None => {
+            lines.push("contraction: none (not started from a named starting point)".to_string())
+        }
+    }
+    lines
 }
 
 /// Args for `ah session children` and `ah session tree` (milestone M2).
@@ -650,6 +685,21 @@ pub struct SessionJoinArgs {
     /// else a generated id).
     #[arg(long = "as", value_name = "USER")]
     pub as_user: Option<String>,
+    /// Where the link being joined came from (`os` or `surface`), as the
+    /// process that started the joiner states it: the dashboard's joiner
+    /// window and `ah open` pass `os`. A `drive` join from `os` asks in this
+    /// terminal before it steers (`specs/Intents.md` § Joining a shared
+    /// session to drive it). Without the flag the join is the user's own
+    /// command and does not ask. Not for people to type, so hidden.
+    #[arg(long = "intent-origin", value_name = "ORIGIN", hide = true, value_parser = parse_intent_origin)]
+    pub intent_origin: Option<ah_intents::OriginKind>,
+}
+
+/// Read `--intent-origin`: `os` or `surface`. `extension` is not accepted, as
+/// only the core states an Extension's origin.
+fn parse_intent_origin(value: &str) -> std::result::Result<ah_intents::OriginKind, String> {
+    ah_intents::OriginKind::from_arg(value)
+        .ok_or_else(|| format!("{value:?} is not an intent origin (os or surface)"))
 }
 
 /// `ah session viewer-exited` — the tmux `pane-died` hook a viewer arms its
@@ -1868,6 +1918,19 @@ pub async fn handle_session_command(
         // `Children --recursive` with the flag implied, one implementation.
         SessionCommands::Children(args) => handle_session_children(config, json, args, false).await,
         SessionCommands::Tree(args) => handle_session_children(config, json, args, true).await,
+        SessionCommands::Contract(args) => {
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let record =
+                target.rest_client().get_session_execution_contract(&args.session_id).await?;
+            if json {
+                write_stdout_line(serde_json::to_string_pretty(&record)?)?;
+            } else {
+                for line in session_contract_lines(&record) {
+                    write_stdout_line(line)?;
+                }
+            }
+            Ok(())
+        }
         SessionCommands::Summarize(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -2156,6 +2219,7 @@ fn session_id_slots(
         SessionCommands::Children(a) | SessionCommands::Tree(a) => {
             slots.push(same(&a.rest, &mut a.session_id));
         }
+        SessionCommands::Contract(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Summarize(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Recording(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Plan(a) | SessionCommands::Loop(a) => {
@@ -2636,6 +2700,8 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                 None,
                 args.read_only,
                 None,
+                // `ah session attach <link>` is the user's own command.
+                ah_intents::OriginKind::Surface,
             )
             .await;
         }
@@ -3028,6 +3094,7 @@ async fn handle_session_join(config: &Config, args: SessionJoinArgs) -> Result<(
                 mode_hint,
                 args.read_only,
                 args.as_user.clone(),
+                args.intent_origin.unwrap_or(ah_intents::OriginKind::Surface),
             )
             .await
         }
@@ -3064,6 +3131,9 @@ pub async fn join_from_open_url(config: &Config, url: String) -> Result<()> {
         predict: crate::show_execution::PredictionMode::Auto,
         predict_threshold_ms: 15,
         as_user: None,
+        // `ah open` delivers with origin `os` (`specs/Intents.md` § Origins, D1):
+        // an agent or a script can run it as easily as the user can.
+        intent_origin: Some(ah_intents::OriginKind::Os),
     };
     handle_session_join(config, args).await
 }
@@ -3100,6 +3170,7 @@ async fn join_remote_share(
     mode_hint: Option<ah_rest_api_contract::sharing::ShareMode>,
     read_only: bool,
     as_user: Option<String>,
+    intent_origin: ah_intents::OriginKind,
 ) -> Result<()> {
     use ah_core::session_event_from_contract;
     use ah_rest_api_contract::sharing::{GranteeIdentity, ShareMode};
@@ -3147,6 +3218,48 @@ async fn join_remote_share(
     let mut effective = descriptor.clone();
     if read_only {
         effective.mode = ShareMode::View;
+    }
+
+    // A `drive` join from a link asks first (`specs/Intents.md` § Joining a
+    // shared session to drive it, D4): before the roster registration and
+    // before the composer is enabled. The resolved grant decides, never the
+    // link's `scope=` hint or `--mode`.
+    let resolved_grant = match effective.mode {
+        ShareMode::View => ah_intents::JoinGrant::View,
+        ShareMode::Suggest => ah_intents::JoinGrant::Suggest,
+        ShareMode::Drive => ah_intents::JoinGrant::Drive,
+    };
+    if ah_intents::drive_join_asks(intent_origin, resolved_grant) {
+        let prompt = crate::drive_join_confirm::DriveJoinPrompt {
+            session_id: session_id.clone(),
+            description: descriptor.description.clone(),
+            server: base_url.clone(),
+        };
+        let choice = crate::drive_join_confirm::ask_on_terminal(&prompt)
+            .context("asking before joining the shared session to drive it")?;
+        tracing::info!(
+            session_id = %session_id,
+            origin = %intent_origin,
+            choice = ?choice,
+            "intent form=open-page target=shared: drive join confirmation answered"
+        );
+        use crate::drive_join_confirm::DriveJoinChoice;
+        match choice {
+            DriveJoinChoice::Drive => {}
+            DriveJoinChoice::ReadOnly => effective.mode = ShareMode::View,
+            DriveJoinChoice::Cancelled => {
+                bail!("not joined: you cancelled joining session {session_id} to drive it")
+            }
+            DriveJoinChoice::TimedOut => bail!(
+                "not joined: the confirmation to drive session {session_id} was not answered \
+                 within 60 seconds"
+            ),
+            DriveJoinChoice::NoTerminal => bail!(
+                "not joined: session {session_id} is shared with steering rights, and a link \
+                 must be confirmed in a terminal first; open it in a terminal, or join with \
+                 --read-only"
+            ),
+        }
     }
     let interactive = effective.mode >= ShareMode::Suggest;
     tracing::info!(

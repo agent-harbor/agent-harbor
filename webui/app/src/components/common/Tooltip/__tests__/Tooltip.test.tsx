@@ -192,8 +192,8 @@ describe('M14: Tooltip Component Tests', () => {
         </Tooltip>
       ));
 
-      const trigger = screen.getByTestId('tooltip-trigger');
-      await fireEvent.focus(trigger);
+      // Focus lands on the trigger's child; focusin bubbles to the trigger.
+      screen.getByRole('button').focus();
 
       await waitFor(() => {
         expect(screen.getByTestId('tooltip-popup')).toBeTruthy();
@@ -207,14 +207,14 @@ describe('M14: Tooltip Component Tests', () => {
         </Tooltip>
       ));
 
-      const trigger = screen.getByTestId('tooltip-trigger');
-      await fireEvent.focus(trigger);
+      // Focus lands on the trigger's child; focusin bubbles to the trigger.
+      screen.getByRole('button').focus();
 
       await waitFor(() => {
         expect(screen.getByTestId('tooltip-popup')).toBeTruthy();
       });
 
-      await fireEvent.blur(trigger);
+      screen.getByRole('button').blur();
 
       await waitFor(() => {
         expect(screen.queryByTestId('tooltip-popup')).toBeFalsy();

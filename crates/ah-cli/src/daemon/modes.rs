@@ -20,8 +20,11 @@
 use std::path::PathBuf;
 
 use ah_core::resident::{
-    AutostartEngine, AutostartError, AutostartSpec, AutostartStatus, DAEMON_APP, ModeStatus,
-    ModeUnavailable, ResidentMode, daemon_identity_environment,
+    AutostartEngine, AutostartError, AutostartSpec, AutostartStatus, BACKGROUND_APP, DAEMON_APP,
+    ModeStatus, ModeUnavailable, ResidentMode,
+    autostart::LEGACY_TIER1_APP,
+    daemon_identity_environment,
+    start_at_startup::{LoginTargets, set_start_at_startup},
 };
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
@@ -86,6 +89,39 @@ pub struct AutostartReport {
     pub status: AutostartStatus,
     /// The same state in the shared shape the onboarding front-ends consume.
     pub mode_status: ModeStatus,
+    /// The Background Process's login registration, which the same toggle
+    /// writes and removes (Q5, operator, 2026-11-18). Absent for `status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_process: Option<BackgroundProcessReport>,
+}
+
+/// The Background Process half of `ah server autostart`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackgroundProcessReport {
+    /// What happened to the registration; absent when nothing was done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<&'static str>,
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registration: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// The Background Process binary this `ah` goes with: `AH_BACKGROUND_BIN`, or
+/// `ah-background` beside the running `ah`. `None` on a host that has none (a
+/// headless server), which then registers the daemon alone.
+fn background_program() -> Option<PathBuf> {
+    let named = std::env::var_os("AH_BACKGROUND_BIN")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let beside = || {
+        std::env::current_exe().ok().and_then(|exe| {
+            exe.parent()
+                .map(|dir| dir.join(format!("ah-background{}", std::env::consts::EXE_SUFFIX)))
+        })
+    };
+    named.or_else(beside).filter(|path| path.is_file())
 }
 
 /// What `ah server remote-tasks` prints.
@@ -149,6 +185,12 @@ impl AutostartArgs {
             for note in &report.status.notes {
                 out.push_str(&format!("\n{note}"));
             }
+            if let Some(background) = &report.background_process {
+                out.push_str(&format!("\nbackground process: {}", background.state));
+                if let Some(note) = &background.note {
+                    out.push_str(&format!("\n{note}"));
+                }
+            }
             out
         })
     }
@@ -208,8 +250,12 @@ pub const AT_STARTUP_FLAG: &str = "--at-startup";
 ///   rewrites a stale registration AH owns) and starts it now **only when no
 ///   daemon is running**: beside a running daemon a start would just find the
 ///   instance lock held and exit.
-/// * `disable` writes `daemon.autostart = false` and registers the service the
-///   same way without starting it. It removes nothing and stops nothing.
+/// * `disable` writes `daemon.autostart = false` and removes the login
+///   registrations: the daemon's, and the Background Process's with it (one
+///   "Start at startup" toggle, operator 2026-11-18). It stops nothing that is
+///   running. A registration an installer owns is left to the installer; only
+///   the setting changes for it. `enable` writes both registrations (the
+///   Background Process's only where this host has one).
 /// * `status` writes nothing.
 ///
 /// The setting is written **before** the registration is touched, because a
@@ -224,6 +270,7 @@ pub(crate) fn run_autostart(verb: ModeVerb, config: &ConfigResult) -> Result<Aut
     let key = ResidentMode::Autostart.config_key();
 
     let mut start_deferred = false;
+    let mut background_process = None;
     let (action, status, run_at_startup, config_file) = match verb {
         ModeVerb::Status => (
             None,
@@ -262,13 +309,38 @@ pub(crate) fn run_autostart(verb: ModeVerb, config: &ConfigResult) -> Result<Aut
             // Say so rather than roll it back: the setting is what the user
             // asked for, and the next `enable`/`disable` or the installer's
             // own registration makes it effective.
-            let outcome = engine.enable(&spec.with_start_now(start_now)).map_err(|err| {
+            // One toggle, two registrations (Q5): the daemon's and the
+            // Background Process's are written together and removed together.
+            let background_engine = AutostartEngine::for_current_host(BACKGROUND_APP)
+                .context("resolve the Background Process login registration paths")?;
+            let legacy_engine = AutostartEngine::for_current_host(LEGACY_TIER1_APP)
+                .context("resolve the legacy Background Process registration paths")?;
+            let daemon_spec = spec.clone().with_start_now(start_now);
+            let program = background_program();
+            let both = set_start_at_startup(
+                desired,
+                &LoginTargets {
+                    daemon: &engine,
+                    daemon_spec: &daemon_spec,
+                    background: &background_engine,
+                    legacy: &legacy_engine,
+                    background_program: program.as_deref(),
+                },
+            )
+            .map_err(|err| {
                 naming_error(err).context(format!(
-                    "{key} = {desired} was saved in {}, but the startup service could not be \
-                     registered, so the setting has no effect at login until it is",
+                    "{key} = {desired} was saved in {}, but the login registrations could not \
+                     all be changed, so the setting may not take full effect at login",
                     target.display()
                 ))
             })?;
+            let outcome = both.daemon;
+            background_process = Some(BackgroundProcessReport {
+                action: both.background.action.map(|action| action.as_str()),
+                state: both.background.status.state.as_str(),
+                registration: both.background.status.registration.clone(),
+                note: both.background.note,
+            });
             (
                 Some(outcome.action.as_str()),
                 outcome.status,
@@ -307,6 +379,7 @@ pub(crate) fn run_autostart(verb: ModeVerb, config: &ConfigResult) -> Result<Aut
         action,
         mode_status,
         status,
+        background_process,
     })
 }
 

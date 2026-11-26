@@ -1028,6 +1028,28 @@ impl AhrEventWriterRegistry {
         self.write_raw_records_locked(session_id, records)
     }
 
+    /// [`Self::write_raw_records`] if `precondition` still holds once the
+    /// session's events lock is held: `None`, with nothing written, when it
+    /// does not. The check runs under the lock every writer and every
+    /// generation change of the session takes (HHP-M5: an append re-checks
+    /// that its session's facts did not change since it read them,
+    /// [`crate::ingest_facts`]). Blocking.
+    pub fn write_raw_records_if(
+        &self,
+        session_id: &str,
+        records: Vec<Record>,
+        precondition: impl FnOnce() -> bool,
+    ) -> Option<(usize, Option<anyhow::Error>)> {
+        let _file_lock = match self.lock_session_events(session_id) {
+            Ok(lock) => lock,
+            Err(error) => return Some((0, Some(error))),
+        };
+        if !precondition() {
+            return None;
+        }
+        Some(self.write_raw_records_locked(session_id, records))
+    }
+
     /// [`Self::write_raw_record`] for a caller that holds the events lock.
     fn write_raw_record_locked(&self, session_id: &str, record: Record) -> Result<()> {
         match self.write_raw_records_locked(session_id, vec![record]) {
@@ -1753,6 +1775,18 @@ pub fn visit_session_events(
     events_ahr_path: &Path,
     mut visit: impl FnMut(SessionEvent),
 ) -> Result<usize> {
+    visit_indexed_session_events(events_ahr_path, |_, event| visit(event))
+}
+
+/// [`visit_session_events`] with each record's `event_idx`, the number its
+/// writer gave it (HHP-M4: an uploaded event's id on its session's
+/// producer-numbered topic). The hub's own events mirrored into the
+/// recording carry the hub's count instead, which can repeat a producer
+/// number: a reader matches those to the session's stored rows.
+pub fn visit_indexed_session_events(
+    events_ahr_path: &Path,
+    mut visit: impl FnMut(u32, SessionEvent),
+) -> Result<usize> {
     if !events_ahr_path.exists() {
         debug!(
             path = %events_ahr_path.display(),
@@ -1792,20 +1826,26 @@ pub fn visit_session_events(
 }
 
 /// Decode the [`SessionEvent`] records among one block's events, in order,
-/// passing each to `visit`. A record that fails to deserialize is skipped
-/// with a warning. Returns how many were visited.
+/// passing each to `visit` with the record's `event_idx` (the number its
+/// writer gave it: an upload's producer sequence number, or the hub's own
+/// count for an event it appended; not unique across writers). A record
+/// that fails to deserialize is skipped with a warning. Returns how many
+/// were visited.
 fn visit_block_session_events(
     events_ahr_path: &Path,
     block_events: Vec<ah_recorder::ahr_events::AhrEvent>,
-    visit: &mut impl FnMut(SessionEvent),
+    visit: &mut impl FnMut(u32, SessionEvent),
 ) -> usize {
     let mut count = 0;
     for ahr_event in block_events {
-        if let ah_recorder::ahr_events::AhrEvent::AgentEvent { payload, .. } = ahr_event {
+        if let ah_recorder::ahr_events::AhrEvent::AgentEvent {
+            payload, event_idx, ..
+        } = ahr_event
+        {
             match serde_json::from_slice::<SessionEvent>(&payload) {
                 Ok(event) => {
                     count += 1;
-                    visit(event);
+                    visit(event_idx, event);
                 }
                 Err(e) => {
                     warn!(
@@ -1986,7 +2026,7 @@ impl SessionEventsTail {
                 count = 0;
             }
             TailBlock::Block(block_events) => {
-                count += visit_block_session_events(&path, block_events, &mut |event| {
+                count += visit_block_session_events(&path, block_events, &mut |_, event| {
                     events.push(event)
                 });
             }

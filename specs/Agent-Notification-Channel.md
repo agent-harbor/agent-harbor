@@ -895,13 +895,18 @@ responded, which request they responded to, and the command that retrieves it:
 }
 ```
 
-The three kinds, each with a detector and a retrieval command (M7):
+The three kinds, each with a detector and a retrieval command (M7), and a
+fourth proposed on 2026-11-25 (`operator.edited`, not built: the operator's
+edits through the WebUI of a file the agent owns, whose summary names only the
+targets and enumerated values Agent Harbor checked, never the operator's
+words):
 
-| Kind                     | Published when                                                                                                                                    | `follow_up`                                 |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                       | `ah feedback show <id> --task <task>`       |
-| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                           | `ah session delivery <session> <operation>` |
-| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it | `ah agent command reply <notification>`     |
+| Kind                     | Published when                                                                                                                                                                              | `follow_up`                                 |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                 | `ah feedback show <id> --task <task>`       |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                     | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                           | `ah agent command reply <notification>`     |
+| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7) | `ah agent edits show <id>`                  |
 
 The two delivery kinds are published from the one projection step every finalization path
 of the durable inbox converges on, at finalization rather than acceptance — so the pointer
@@ -2323,13 +2328,19 @@ falls back cannot redeliver what the endpoint handed out. A batch is marked
 delivered when the endpoint answers; a hook that dies before printing it loses it
 rather than delivering it twice.
 
-**Which route the hook takes.** It prefers a bound endpoint. It falls back to the
-database **only** when the endpoint is unreachable, meaning the connect failed and
+**Which route the hook takes.** It prefers a bound endpoint. It falls back
+**only** when the endpoint is unreachable, meaning the connect failed and
 nothing was drained. A refusal, a failed exchange, or no answer within 10
 seconds delivers nothing in that run and is logged, so a tool call is never
 stalled on a wedged endpoint and an endpoint fault is never masked by a second
-route. Every outcome still answers the agent with its output format and exit
-status 0.
+route. Outside an agent's sandbox the fallback is the database. Inside one
+(`AH_AGENT_SANDBOX=1`) the hook never opens the database, which may be
+encrypted under a key a sandbox never holds: its fallback is the daemon's
+session-queue route, `POST /api/v1/session-queue/native-hook` on the daemon's
+session listener with the session's capability token, and with no route it
+delivers nothing (Encrypted-Chat-History-Database.md § "Who loads the daemon
+key", item 9). Every outcome still answers the agent with its output format and
+exit status 0.
 
 **In both postures.** `ah agent start`'s own sandbox uses the dynamic posture,
 where the agent could write the database. The endpoint is used there too: one
@@ -2436,8 +2447,12 @@ write transaction) and withdrawal on the trusted side:
 - `ah sandbox --session-id` hosts one beside the hook's and the note's, and the
   nested `ah agent start` sets it on the agent the same way;
 - the monitor uses it only when it is the session's own and the endpoint is
-  scoped to exactly that session, and falls back to the database only when the
-  endpoint is unreachable.
+  scoped to exactly that session, and falls back only when the endpoint is
+  unreachable: to the database outside an agent's sandbox, and inside one to
+  the daemon's session-queue route (`POST /api/v1/session-queue/monitor`, the
+  same requests and answers, scoped by the session's capability token), never
+  to the database (Encrypted-Chat-History-Database.md § "Who loads the daemon
+  key", item 9).
 
 A session whose monitor would have neither that endpoint nor the database write
 gets **no note**: `ah agent start` withholds the spec, with a `warn`, when no

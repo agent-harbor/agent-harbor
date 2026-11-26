@@ -1,0 +1,43 @@
+#+TITLE: A daemon started under an isolated HOME and XDG_* writes its log to the user's real agent-harbor.log
+
+* Issue
+  :PROPERTIES:
+  :status: open (no owner, no milestone; found by ra-db-routing@agent-upgrades during RA-M1b; agent-upgrades asked that it be recorded: "the log should follow AH_HOME")
+  :recorded: 2026-11-25
+  :observed_in: fleet pin 0.6.17-dev (=ah --version=), the installed =ah= on xps-nixos; the code read on =origin/agents= 92faa74486
+  :area: logging: =crates/ah-logging/src/lib.rs= (=daemon_log_path_with=, =get_standard_log_path_for_component=, =get_standard_log_path=)
+  :related: [[file:../milestones/2026-11-25-Single-Instance-Work.milestones.org][Single-Instance-Work]] (the bench and the RA-M1b descriptor scan run sessions in an isolated home)
+  :END:
+
+* Observed
+
+  - A session launched as =env HOME=$run/home XDG_CONFIG_HOME=... XDG_DATA_HOME=$run/home/.local/share XDG_STATE_HOME=... XDG_RUNTIME_DIR=... ah claude ...=
+    auto-started a daemon. Its databases and pid file were under =$run/home=,
+    as intended (=daemon.sqlite= and =server.pid=), but its command line was
+    =ah --log-file /home/<user>/.local/share/agent-harbor/agent-harbor.log daemon serve --daemon-child --pid-file $run/home/.local/state/agent-harbor/server.pid ...=.
+    The log file is the user's real one, so an isolated run appends to it.
+  - The documentation of =get_standard_log_path()= says the Linux path is
+    =${XDG_DATA_HOME:-~/.local/share}/agent-harbor/agent-harbor.log=, which
+    would have followed the isolation; the path the spawner passed did not.
+    Whether the cause is the standard-path function reading the passwd home
+    rather than =XDG_DATA_HOME=, or the spawner resolving it before the
+    environment is applied, is not established here.
+  - Two overrides are honored today: =AH_LOG_FILE= (every component) and,
+    for the daemon only, =AH_HOME= (=daemon.log= in it, =daemon_log_path_with=).
+    The isolated run set neither.
+
+* Expected
+
+  A process run under an isolated home logs under that home. At least the
+  daemon's log follows =AH_HOME= and the isolating =XDG_*= variables; no
+  isolated run writes the user's own log.
+
+* Workaround
+
+  Set =AH_LOG_FILE= (a path inside the run directory) in an isolated run. The
+  RA-M1b descriptor scan does.
+
+* Verification (for whoever fixes it)
+
+  - test_name: an_isolated_daemon_does_not_log_to_the_users_log
+    description: with HOME and XDG_DATA_HOME in a temporary directory and no AH_HOME or AH_LOG_FILE, the log path the daemon spawner passes is inside the temporary directory.

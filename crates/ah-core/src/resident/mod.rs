@@ -27,6 +27,8 @@
 //!   treat both-modes-off as something to nag about.
 
 pub mod autostart;
+pub mod launcher_control;
+pub mod start_at_startup;
 
 use serde::{Deserialize, Serialize};
 
