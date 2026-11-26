@@ -8932,6 +8932,7 @@ impl AgentStartArgs {
             )),
             sub_session_launch: None,
             priority: Some(priority),
+            origin_front_end: None,
             allowed_tools: None,
         })
     }

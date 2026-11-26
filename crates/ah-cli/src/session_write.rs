@@ -125,6 +125,10 @@ pub struct LaunchWire {
     pub agent: Option<AgentSoftware>,
     pub workers: Vec<String>,
     pub priority: SessionPriority,
+    /// Absent from a launcher that predates it, whose session then reads
+    /// `unknown` (FES-AREQ10).
+    #[serde(default)]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
     pub description: Option<String>,
     pub name: Option<crate::run_sessions::RequestedName>,
     pub manager: Option<ah_rest_api_contract::ManagerRequest>,

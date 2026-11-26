@@ -353,6 +353,35 @@ and in every `lifecycle` frame of `GET /api/v1/session-lifecycle/events`
 A session recorded before the field existed reads `unknown`; a front-end shows
 no label for it rather than guessing. Serves: FES-AREQ10.
 
+_Amendment (FES-M2, proposed by the FES-M2 driver 2026-11-26, awaiting the
+operator's approval):_ how a session learns its origin.
+
+- **Spelling.** A built-in value as above, or an extension's front-end id: 1
+  to 64 lower-case ASCII letters, digits, `-`, `_` or `.`, starting with a
+  letter or a digit. A built-in name always means the built-in front-end. A
+  request naming a malformed value is refused; a stored value that
+  does not parse reads `unknown`.
+- **Who names it.** The request that creates the session: `originFrontEnd` on
+  `POST /api/v1/tasks`, `POST /api/v1/sessions` and `PUT
+/api/v1/sessions/{id}/direct` (only the first registration's is kept). A
+  request naming none records the origin of the session `parentSessionId`
+  names (a child, branch, fork or continuation records its parent's), else
+  `unknown`. The WebUI's client names `webui`, the TUI `tui`, and the
+  sessions the Manager host launches `manager`.
+- **The launchers.** An `ah` launcher (`ah <agent>`, `ah session new`, `ah
+task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
+  and sends it with the session's direct registrations. `ai --ah-lite` sets
+  `AH_ORIGIN_FRONT_END=ah-lite`. The launcher takes the variable out of its
+  agent's environment, so a session the agent starts records `cli`, not the
+  front-end that started the agent. The exception is `manager`, which stays:
+  the server puts it in the agent environment of a session the Manager host
+  launched, and `ah manager run` and the Manager's ACP host set it, so every
+  worker a Manager starts, with any launcher, records `manager`.
+- **The launcher app.** The `ah-background` launcher (Slint) names
+  `ah-background`, in the extension-id form, rather than a new built-in value.
+  This is a provisional manager decision (Note 368, 2026-11-26, under
+  ACI-AREQ4), awaiting the operator's approval.
+
 **Decisions (operator, 2026-11-26).**
 
 1. `session_removed` is emitted when the server deletes the row, not when the

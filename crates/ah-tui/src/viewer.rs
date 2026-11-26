@@ -623,6 +623,7 @@ pub(crate) async fn launch_task_from_instruction(
 
         let task_id = uuid::Uuid::new_v4().to_string();
         let params = match ah_core::TaskLaunchParams::builder()
+            .origin_front_end(ah_domain_types::OriginFrontEnd::Tui)
             .starting_point(ah_core::task_manager::StartingPoint::FilesystemSnapshot {
                 snapshot_id: snapshot.anchor_byte.to_string(),
             })
