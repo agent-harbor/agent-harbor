@@ -48,8 +48,9 @@ this repository before the session moves on.** A session that restarts reads
 5. **Codify.** The winning delivery format and the loop become the behaviour of
    =ah bundle=, =ah ask=, =ah spec refine= and the issue-hunting workflow.
 6. **Improve the guide.** The provisional-issue guide and prompts are drafts.
-   Each point where they failed this campaign is a friction-log entry, and the
-   project-agnostic ones become guide changes.
+   The campaign runs them as written, logs each point where they failed, and
+   only after the review waves turns the project-agnostic friction into guide
+   changes (operator, 2026-11-26).
 
 ** Non-goals
 
@@ -72,6 +73,10 @@ this repository before the session moves on.** A session that restarts reads
   first or together with the code. Every amendment is reported to the operator
   with its file, section, new text and reason. An agent does not approve a spec:
   amendments carry status =Proposed= until a named human approves.
+- **The guide is changed after the waves, not during them (operator, 2026-11-26).**
+  Run the current provisional-issue guide and prompts as written. When one is
+  wrong or silent, do what the task needs, log the point in the friction log with
+  the finding it occurred on, and leave the guide alone until M7.
 - **Only deep-think reviews count (operator, 2026-11-25).** Every online review
   runs with =ah ask --deep-think= (alias =--pro=: ChatGPT Pro Extended and
   Gemini Deep Think). Nothing weaker is run, not even as a pilot, a retry, a
@@ -301,27 +306,6 @@ Spec amendments first, then code. Approved amendments only.
       description: an =ah spec refine= dry run on a pilot cluster emits the delivery shape the analysis chose
       status: pending
 
-** M7: Provisional-issue guide and prompts
-   :PROPERTIES:
-   :status: planned
-   :depends_on: M0
-   :END:
-
-Runs alongside M2-M6 and again after the first waves. The input is the
-friction log, filtered for entries marked project-agnostic.
-
-*** Deliverables
-    - [ ] Pilot the guide on a first batch of real findings (the =spec-review= kind): note where =hunt.md=, =check.md=, =confirm.md= and the campaign prompt were ambiguous or wrong
-    - [ ] Questions the pilot must answer: how a finding about a specification, rather than code, is confirmed; how duplicates are searched against hundreds of existing records; what a checker can do without running anything; what happens at the =max-unconfirmed= bound; how findings that depend on a decision are recorded
-    - [ ] Guide changes in =ah-lib/guides/Provisional-Issues.md= and =ah-lib/workflows/issue-hunting/=, **project-agnostic**: no repository names, paths or tooling of this workspace; an example is acceptable only if it reads naturally for a project that has none of ours
-    - [ ] Spec amendments to =Issue-Hunting-Campaigns.md= where a bound or role changes (reported)
-    - [ ] A read of the changed guide by a sub-agent told only to act as a user of an unrelated project, listing every sentence it could not apply
-
-*** Verification
-    - test_name: guide-has-no-workspace-specifics
-      description: a grep of the changed guide files for this workspace's repository and host names returns nothing
-      status: pending
-
 ** M8: Wave 1 (pilot clusters to convergence)
    :PROPERTIES:
    :status: planned
@@ -361,11 +345,38 @@ infra; dev-guidelines policies.
 *** Deliverables
     - [ ] One ledger per wave, committed after every round
     - [ ] Per wave: issues filed in the owning repositories, questions for the operator in a single digest
-    - [ ] After the first two waves, re-read the delivery rules and prompts against what was learned, and loop the changes back through M6 and M7
+    - [ ] After the first two waves, re-read the delivery rules and prompts against what was learned, and loop tool and spec changes back through M6; guide changes wait for M7
 
 *** Verification
     - test_name: every-cluster-has-verdict
       description: every non-skipped cluster in master-table.md has a converged verdict, or a recorded reason it did not converge
+      status: pending
+
+** M7: Provisional-issue guide and prompts
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+Runs **after the review waves** (operator, 2026-11-26): the guide is improved from
+the experience of running it, not from expectations. Its input is the friction
+log, the findings and issues the waves produced, and what the checkers and
+confirmers could and could not do from the records. Until then the campaign
+follows the current draft guide and prompts unchanged and logs every point where
+they fail; it does not edit them mid-wave, so the friction is honest.
+M7 starts when M8 is done **and** at least the first two M9 waves have
+finished, so the guide rests on more than the three pilot clusters.
+
+*** Deliverables
+    - [ ] Collect the friction from the waves (M8, M9): where =hunt.md=, =check.md=, =confirm.md= and the campaign prompt were ambiguous or wrong, with the finding or issue each one occurred on, and the yield, cost and outcome of each role (finder, checker, confirmer)
+    - [ ] Questions the waves must have answered: how a finding about a specification, rather than code, is confirmed; how duplicates are searched against hundreds of existing records; what a checker can do without running anything; what happens at the =max-unconfirmed= bound; how findings that depend on a decision are recorded
+    - [ ] Guide changes in =ah-lib/guides/Provisional-Issues.md= and =ah-lib/workflows/issue-hunting/=, **project-agnostic**: no repository names, paths or tooling of this workspace; an example is acceptable only if it reads naturally for a project that has none of ours
+    - [ ] Spec amendments to =Issue-Hunting-Campaigns.md= where a bound or role changes (reported)
+    - [ ] A read of the changed guide by a sub-agent told only to act as a user of an unrelated project, listing every sentence it could not apply
+
+*** Verification
+    - test_name: guide-has-no-workspace-specifics
+      description: a grep of the changed guide files for this workspace's repository and host names returns nothing
       status: pending
 
 ** M10: Oversized and ledger documents
@@ -388,7 +399,7 @@ Only if D2 is answered "build a splitter".
 ** M11: Final report
    :PROPERTIES:
    :status: planned
-   :depends_on: M9
+   :depends_on: M9, M7
    :END:
 
 *** Deliverables

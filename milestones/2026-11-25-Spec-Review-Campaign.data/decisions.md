@@ -18,6 +18,7 @@ when), `assumed` (the manager proceeded on a default; revisit if wrong).
 | S7  | Only `--deep-think` (alias `--pro`) reviews are reliable. Nothing weaker is run by anyone: no plain `ah ask`, no `--instant`, no `--deep-research`. Answers from another modality are discarded and re-run                                                                   | Operator, 2026-11-25 | Session |
 | S8  | Work may run on other hosts, and sessions may be sent to fix the defects the campaign finds, in parallel: they do not block progress. Findings are filed in the repository that owns the spec: its own `issues/` folder or its `-pm` repository, depending on the repository | Operator, 2026-11-26 | Session |
 | S9  | `ah ask` takes very little CPU and memory, so review sessions are placed by where an authenticated browser profile is, not by spare capacity                                                                                                                                 | Operator, 2026-11-26 | Session |
+| S10 | The review waves come before the guide improvements: the guide and prompts are changed from the experience of running them. During the waves they are followed as written and every failure is logged, not fixed in place                                                    | Operator, 2026-11-26 | Session |
 
 ## Open
 
