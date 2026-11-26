@@ -5,7 +5,8 @@
 # The hub hot-path harness in CI (HHP-M1; specs/REST-Service/API.md
 # HPA-AREQ3): a scaled-down run, repeated, gated against this host's stored
 # baseline by ci_gate.py (fails on a p99 regression over 25 %, on errors, and
-# on more requests left incomplete than the baseline, beyond max(1, 10 %)).
+# on more requests left incomplete or timed out than the baseline, beyond
+# max(1, 10 %)).
 #
 # Usage:
 #   bench/hub-hot-paths/ci.sh [--repeats N] [--update-baseline] [--ah PATH]
@@ -74,8 +75,10 @@ if [[ $(nproc) -ge 16 ]]; then
   [[ $loadgen_cpus != none ]] && pin+=(--loadgen-cpus "$loadgen_cpus")
 fi
 
-# Scale 0.05 of the reference workload (the loadgen's default scale).
-common=(--scale 0.05 "${extra[@]}")
+# Scale 0.05 of the reference workload (the loadgen's default scale), with a
+# fleet daemon's upload shape (AH_HUB_PERF_UPLOAD_SHAPE: daemon or in-vm), the
+# one whose followers take the live fan-out path.
+common=(--scale 0.05 --upload-shape "${AH_HUB_PERF_UPLOAD_SHAPE:-daemon}" "${extra[@]}")
 
 echo "seeding (scale 0.05) in $work; gate mode: $mode; pinning: ${pin[*]:-none}" >&2
 "$here/run.sh" --work "$work" --keep "${bins[@]}" "${pin[@]}" -- "${common[@]}" --seed-only

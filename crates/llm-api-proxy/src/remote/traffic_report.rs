@@ -28,7 +28,6 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ah_rest_api_contract::llm_traffic_sources::{
@@ -37,6 +36,7 @@ use ah_rest_api_contract::llm_traffic_sources::{
     SourcesDeclaration, TrafficSourceEvent,
 };
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::relay::{CaptureRecordsReader, RecordsReadError};
@@ -88,7 +88,7 @@ fn chunks<T>(mut records: Vec<T>) -> Vec<(Vec<T>, bool)> {
 /// The notification socket the relay reports on, and its server task.
 pub struct ReportSocket {
     tx: broadcast::Sender<ExpectedEventRequest>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: CancellationToken,
     clients: TaskTracker,
     server: tokio::task::JoinHandle<()>,
 }
@@ -111,7 +111,7 @@ impl ReportSocket {
             }
         }
         let tx = server.event_sender();
-        let shutdown = server.shutdown_flag();
+        let shutdown = server.shutdown_token();
         let clients = server.client_tracker();
         let server = tokio::spawn(async move {
             if let Err(error) = server.run().await {
@@ -133,7 +133,7 @@ impl ReportSocket {
 
     /// Let connected recorders take what is queued, then stop.
     pub async fn finish(self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.cancel();
         self.clients.close();
         if tokio::time::timeout(DRAIN_TIMEOUT, self.clients.wait()).await.is_err() {
             tracing::warn!("device relay: notification drain timed out; records may be lost");

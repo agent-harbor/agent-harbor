@@ -45,6 +45,27 @@ pub struct Hub {
     http: reqwest::Client,
     base: String,
     authorization: Option<String>,
+    /// The credential for the hub's data endpoints ([`is_data_endpoint`]),
+    /// from [`DATA_AUTHORIZATION_ENV`].
+    data_authorization: Option<String>,
+}
+
+/// Environment variable holding the `Authorization` value for the hub's data
+/// endpoints, e.g. `AhUiToken <token>` from `ah webui --gui-token`
+/// (`bench/hub-hot-paths/run.sh --data-credential` sets it). It is read from
+/// the environment rather than a flag so the secret never appears in a
+/// process listing.
+pub const DATA_AUTHORIZATION_ENV: &str = "AH_LOADGEN_DATA_AUTHORIZATION";
+
+/// Whether `path` (below `/api/v1`) is an SDS5 data endpoint the load
+/// generator calls. A data endpoint never takes the unauthenticated
+/// tenant-zero path (`ah_rest_server::data_auth`, SDS-AREQ5), so without a
+/// data credential every request to it is refused at the auth check and its
+/// handler never runs.
+fn is_data_endpoint(path: &str) -> bool {
+    path == "/account-limits"
+        || path.starts_with("/account-limits/")
+        || path.starts_with("/account-limits?")
 }
 
 impl Hub {
@@ -57,12 +78,20 @@ impl Hub {
             http,
             base,
             authorization: args.authorization.clone(),
+            data_authorization: std::env::var(DATA_AUTHORIZATION_ENV)
+                .ok()
+                .filter(|value| !value.is_empty()),
         })
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         let mut request = self.http.request(method, format!("{}/api/v1{path}", self.base));
-        if let Some(value) = &self.authorization {
+        let authorization = if is_data_endpoint(path) {
+            self.data_authorization.as_ref().or(self.authorization.as_ref())
+        } else {
+            self.authorization.as_ref()
+        };
+        if let Some(value) = authorization {
             request = request.header(reqwest::header::AUTHORIZATION, value);
         }
         request
@@ -237,10 +266,12 @@ fn filler(rng: &mut Prng, len: usize) -> String {
     out
 }
 
-/// A batch of about `target` bytes: PTY data records (most bytes in
-/// production recordings) and agent events, ending with an agent event that
-/// carries the send-time marker. Every frame takes one sequence number.
-fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize) -> Batch {
+/// A batch of about `target` bytes ending with an agent event that carries
+/// the send-time marker. Every frame takes one sequence number. With
+/// `with_pty`, about 70 % of the bytes are PTY data records first (an in-VM
+/// session's recording, and the seeded history); without it, every frame is
+/// an agent event, so `event_idx` is gapless (a fleet daemon's live upload).
+fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize, with_pty: bool) -> Batch {
     let mut bytes = Vec::with_capacity(target + 1024);
     let mut frame_count = 0usize;
     let push = |record: &Record, bytes: &mut Vec<u8>| {
@@ -251,7 +282,7 @@ fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize) -> Batc
     };
     let ts = now_ns();
     // About 70 % of the bytes as PTY output, in chunks of up to 16 KB.
-    let mut pty_left = target * 7 / 10;
+    let mut pty_left = if with_pty { target * 7 / 10 } else { 0 };
     while pty_left > 0 {
         let len = pty_left.min(rng.range(512, 16 * 1024));
         let data = filler(rng, len).into_bytes();
@@ -263,7 +294,11 @@ fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize) -> Batc
         pty_left -= len;
     }
     // The rest as agent events: tool results and log lines.
-    let mut event_left = target.saturating_sub(target * 7 / 10);
+    let mut event_left = if with_pty {
+        target.saturating_sub(target * 7 / 10)
+    } else {
+        target
+    };
     loop {
         let last = event_left <= 4096;
         let len = if last {
@@ -325,7 +360,7 @@ pub async fn seed(hub: &Arc<Hub>, plan: &Plan, args: &Args) -> Result<()> {
                 let mut left = session.seed_bytes;
                 while left > 0 {
                     let size = left.min(SEED_BATCH_BYTES);
-                    let batch = make_batch(&mut cursor, &mut rng, size);
+                    let batch = make_batch(&mut cursor, &mut rng, size, true);
                     let status = hub.append(&session, &batch).await?;
                     if !status.is_success() {
                         bail!("seeding {}: append answered {status}", session.id);
@@ -375,6 +410,7 @@ pub struct Recorder {
     samples: Mutex<HashMap<&'static str, Vec<u64>>>,
     errors: Mutex<HashMap<&'static str, u64>>,
     incomplete: Mutex<HashMap<&'static str, u64>>,
+    timed_out: Mutex<HashMap<&'static str, u64>>,
     ingested_bytes: AtomicU64,
 }
 
@@ -427,6 +463,20 @@ impl Recorder {
             if !ok {
                 *self.errors.lock().expect("errors lock").entry(ticket.target).or_default() += 1;
             }
+        }
+    }
+
+    /// The request of `ticket` hit the client's request timeout
+    /// (`--request-timeout-secs`). The hub was too slow, which is what the
+    /// harness measures, so it is timed at its elapsed time and counted as
+    /// timed out, not as an error: errors are real failures (a 4xx or 5xx, a
+    /// broken connection). A consumer such as the CI gate treats it like an
+    /// incomplete request.
+    fn finish_timed_out(&self, ticket: Ticket) {
+        self.inflight.lock().expect("inflight lock").remove(&ticket.id);
+        if self.in_window(ticket.started) {
+            self.push(ticket.target, ticket.started.elapsed());
+            *self.timed_out.lock().expect("timed_out lock").entry(ticket.target).or_default() += 1;
         }
     }
 
@@ -490,6 +540,8 @@ pub struct Outcome {
     pub errors: HashMap<&'static str, u64>,
     /// Measured requests still in flight when the drain ended.
     pub incomplete: HashMap<&'static str, u64>,
+    /// Measured requests that hit the client's request timeout.
+    pub timed_out: HashMap<&'static str, u64>,
     pub ingested_bytes: u64,
     pub measured: Duration,
     pub proc_start: Option<ProcSample>,
@@ -534,14 +586,40 @@ pub mod target {
     ];
 }
 
+/// `--fresh-appending`: register one new running direct session per seeded
+/// appending session, on the same device, with an id unique to this run, so
+/// that it has no history before the run. Returns the new sessions.
+async fn register_fresh_sessions(hub: &Hub, seeded: &[SessionSpec]) -> Result<Vec<SessionSpec>> {
+    let run_tag = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut fresh = Vec::with_capacity(seeded.len());
+    for session in seeded {
+        let spec = fresh_session_spec(session, run_tag);
+        hub.register(&spec, SessionStatus::Running).await?;
+        fresh.push(spec);
+    }
+    Ok(fresh)
+}
+
+/// The fresh counterpart of a seeded session (see [`register_fresh_sessions`]).
+fn fresh_session_spec(seeded: &SessionSpec, run_tag: u64) -> SessionSpec {
+    SessionSpec {
+        id: format!("{}-fresh-{run_tag}", seeded.id),
+        device: seeded.device.clone(),
+        seed_bytes: 0,
+    }
+}
+
 /// Run the workload: warm up, then measure for the configured duration.
 pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
     let recorder = Arc::new(Recorder::default());
     let stop = Arc::new(AtomicBool::new(false));
     let mut tasks = tokio::task::JoinSet::new();
 
-    let appending: Vec<SessionSpec> =
+    let mut appending: Vec<SessionSpec> =
         plan.active.iter().take(args.appending.max(1)).cloned().collect();
+    if args.fresh_appending {
+        appending = register_fresh_sessions(&hub, &appending).await?;
+    }
     // On a re-run against a seeded hub, sequence numbers must exceed the
     // hub's high-water mark: start from a time-based base (the hub accepts
     // a gap above it).
@@ -570,10 +648,17 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
         } else {
             session.seed_bytes as u64
         };
+        let with_pty = args.upload_shape == crate::UploadShape::InVm;
+        // A fresh session has no history: its producer numbers from 1.
+        let first_seq = if args.fresh_appending {
+            1
+        } else {
+            seq_base + seeded_frames / 64 + 1_000
+        };
         tasks.spawn(async move {
             // Seeded frames are at most one per 64 bytes; this lands above them.
             let mut cursor = SessionCursor {
-                next_seq: seq_base + seeded_frames / 64 + 1_000,
+                next_seq: first_seq,
                 pty_offset: 1 << 40,
             };
             while !stop.load(Ordering::Relaxed) {
@@ -583,7 +668,7 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
                 let burst = if rng.range(0, 50) == 0 { 16.0 } else { 1.0 };
                 let size =
                     ((per_session_rate * interval.max(0.05) * burst) as usize).clamp(256, 1 << 20);
-                let batch = make_batch(&mut cursor, &mut rng, size);
+                let batch = make_batch(&mut cursor, &mut rng, size, with_pty);
                 let ticket = recorder.begin(target::APPEND);
                 let measured = recorder.in_window(ticket.started);
                 let ok =
@@ -838,10 +923,12 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
     let samples = std::mem::take(&mut *recorder.samples.lock().expect("samples lock"));
     let errors = std::mem::take(&mut *recorder.errors.lock().expect("errors lock"));
     let incomplete = std::mem::take(&mut *recorder.incomplete.lock().expect("incomplete lock"));
+    let timed_out = std::mem::take(&mut *recorder.timed_out.lock().expect("timed_out lock"));
     Ok(Outcome {
         samples,
         errors,
         incomplete,
+        timed_out,
         ingested_bytes: recorder.ingested_bytes.load(Ordering::Relaxed),
         measured,
         proc_start,
@@ -877,14 +964,18 @@ fn spawn_poller(
 
 async fn timed_get(hub: &Hub, recorder: &Recorder, target: &'static str, path: &str) {
     let ticket = recorder.begin(target);
-    let ok = match hub.request(Method::GET, path).send().await {
+    let outcome = match hub.request(Method::GET, path).send().await {
         Ok(response) => {
             let ok = response.status().is_success();
-            ok && response.bytes().await.is_ok()
+            response.bytes().await.map(|_| ok)
         }
-        Err(_) => false,
+        Err(error) => Err(error),
     };
-    recorder.finish(ticket, ok);
+    match outcome {
+        Ok(ok) => recorder.finish(ticket, ok),
+        Err(error) if error.is_timeout() => recorder.finish_timed_out(ticket),
+        Err(_) => recorder.finish(ticket, false),
+    }
 }
 
 /// Follow a session's SSE stream: time to the first event, then the
@@ -1001,7 +1092,11 @@ async fn watch(
             return;
         }
         _ => {
+            // A failure (e.g. a hub without the watch route answers 404):
+            // back off like `hold_stream`, or the card's loop retries at once
+            // and floods the hub with failing requests.
             recorder.finish(ticket, false);
+            tokio::time::sleep(Duration::from_secs(5)).await;
             return;
         }
     };
@@ -1103,6 +1198,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_timed_out_request_is_timed_and_counted_apart_from_errors() {
+        let recorder = Recorder::default();
+        recorder.open_window();
+        let slow = recorder.begin(target::LIST_SIDEBAR);
+        recorder.finish_timed_out(slow);
+        let failed = recorder.begin(target::LIST_SIDEBAR);
+        recorder.finish(failed, false);
+        recorder.close_window();
+        assert_eq!(
+            recorder.samples.lock().unwrap().get(target::LIST_SIDEBAR).map(Vec::len),
+            Some(2),
+            "both are timed"
+        );
+        assert_eq!(
+            recorder.timed_out.lock().unwrap().get(target::LIST_SIDEBAR),
+            Some(&1)
+        );
+        assert_eq!(
+            recorder.errors.lock().unwrap().get(target::LIST_SIDEBAR),
+            Some(&1)
+        );
+        assert_eq!(recorder.measured_inflight(), 0);
+    }
+
+    #[test]
+    fn a_fresh_session_keeps_its_device_and_has_no_seeded_history() {
+        let seeded = SessionSpec {
+            id: "hpb-a-000003".to_string(),
+            device: "hpb-device-03".to_string(),
+            seed_bytes: 123_456,
+        };
+        let fresh = fresh_session_spec(&seeded, 1_795_000_000);
+        assert_eq!(fresh.id, "hpb-a-000003-fresh-1795000000");
+        assert_eq!(fresh.device, seeded.device);
+        assert_eq!(fresh.seed_bytes, 0);
+        assert_ne!(fresh_session_spec(&seeded, 1_795_000_001).id, fresh.id);
+    }
+
+    #[test]
+    fn only_account_limits_paths_take_the_data_credential() {
+        for path in [
+            "/account-limits",
+            "/account-limits/events",
+            "/account-limits?x=1",
+        ] {
+            assert!(is_data_endpoint(path), "{path}");
+        }
+        for path in [
+            "/account-limitsx",
+            "/sessions",
+            "/inbox",
+            "/sessions/a/account-limits",
+        ] {
+            assert!(!is_data_endpoint(path), "{path}");
+        }
+    }
+
+    #[test]
     fn requests_are_measured_by_their_start_inside_the_window() {
         let recorder = Recorder::default();
         // Started before the window: never measured, even if it ends inside.
@@ -1152,7 +1305,7 @@ mod tests {
             pty_offset: 0,
         };
         let mut rng = Prng::new(3);
-        let batch = make_batch(&mut cursor, &mut rng, 20_000);
+        let batch = make_batch(&mut cursor, &mut rng, 20_000, true);
         assert_eq!(batch.last_seq, cursor.next_seq - 1);
         assert_eq!(batch.last_seq - 10 + 1, batch.frame_count as u64);
         // Walk the frames: the last is an agent event carrying last_seq.
@@ -1170,5 +1323,29 @@ mod tests {
             }
             other => panic!("the last frame is not an agent event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_daemon_shaped_batch_holds_only_agent_events_numbered_without_gaps() {
+        let mut cursor = SessionCursor {
+            next_seq: 1,
+            pty_offset: 0,
+        };
+        let mut rng = Prng::new(4);
+        let batch = make_batch(&mut cursor, &mut rng, 20_000, false);
+        assert_eq!(batch.last_seq, batch.frame_count as u64);
+        let mut i = 0;
+        let mut expected = 1u64;
+        while i < batch.bytes.len() {
+            let len = u32::from_le_bytes(batch.bytes[i..i + 4].try_into().unwrap()) as usize;
+            let (record, _) = Record::parse_from_bytes(&batch.bytes[i + 4..i + 4 + len]).unwrap();
+            match record {
+                Record::AgentEvent(event) => assert_eq!(u64::from(event.event_idx), expected),
+                other => panic!("a daemon upload holds only agent events, not {other:?}"),
+            }
+            expected += 1;
+            i += 4 + len;
+        }
+        assert_eq!(expected - 1, batch.last_seq);
     }
 }

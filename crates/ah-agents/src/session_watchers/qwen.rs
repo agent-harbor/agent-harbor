@@ -60,7 +60,7 @@ use uuid::Uuid;
 
 use super::{
     DEFAULT_POLL_INTERVAL, IgnoredRecordReason, IncrementalJsonlParser, SessionEntryType,
-    SessionFileEvent, SessionFileWatcher, SessionWatcherResult,
+    SessionFileEvent, SessionFileWatcher, SessionWatcherResult, TailWake,
 };
 
 /// Flatten a single Google `Content` part object into plain text. Only `text`
@@ -110,6 +110,9 @@ pub struct QwenSessionWatcher {
     running: Arc<AtomicBool>,
     /// Current byte offset in the file.
     offset: Arc<AtomicU64>,
+    /// How the watch loop waits at the end of the file for more
+    /// ([`SessionFileWatcher::set_tail_wake`]).
+    tail_wake: TailWake,
     /// Shutdown signal sender.
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -121,6 +124,7 @@ impl QwenSessionWatcher {
             session_path,
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
+            tail_wake: TailWake::polling(),
             shutdown_tx: None,
         }
     }
@@ -233,6 +237,7 @@ impl QwenSessionWatcher {
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
+        tail_wake: TailWake,
     ) {
         let mut parser = IncrementalJsonlParser::new(0);
         let mut buffer = vec![0u8; 8192];
@@ -254,7 +259,7 @@ impl QwenSessionWatcher {
                         "QwenSessionWatcher: File not found, waiting: {}",
                         session_path.display()
                     );
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    tail_wake.wait().await;
                 }
                 Err(e) => {
                     warn!(
@@ -299,7 +304,7 @@ impl QwenSessionWatcher {
 
             match file.read(&mut buffer).await {
                 Ok(0) => {
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    tail_wake.wait().await;
                 }
                 Ok(bytes_read) => {
                     let data = &buffer[..bytes_read];
@@ -353,6 +358,9 @@ impl QwenSessionWatcher {
 /// [`super::signal_watch_task_stop`].
 impl Drop for QwenSessionWatcher {
     fn drop(&mut self) {
+        if self.shutdown_tx.is_some() {
+            self.tail_wake.interrupt();
+        }
         super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
     }
 }
@@ -387,6 +395,7 @@ impl SessionFileWatcher for QwenSessionWatcher {
         let session_path = self.session_path.clone();
         let running = self.running.clone();
         let offset = self.offset.clone();
+        let tail_wake = self.tail_wake.clone();
 
         tokio::spawn(async move {
             Self::watch_loop(
@@ -396,6 +405,7 @@ impl SessionFileWatcher for QwenSessionWatcher {
                 event_tx,
                 shutdown_rx,
                 start_from_end,
+                tail_wake,
             )
             .await;
         });
@@ -415,6 +425,7 @@ impl SessionFileWatcher for QwenSessionWatcher {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(()).await;
         }
+        self.tail_wake.interrupt();
         debug!(
             "QwenSessionWatcher: Stopped watching {}",
             self.session_path.display()
@@ -428,6 +439,10 @@ impl SessionFileWatcher for QwenSessionWatcher {
 
     fn current_offset(&self) -> u64 {
         self.offset.load(Ordering::Relaxed)
+    }
+
+    fn set_tail_wake(&mut self, wake: TailWake) {
+        self.tail_wake = wake;
     }
 }
 

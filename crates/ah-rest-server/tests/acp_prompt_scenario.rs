@@ -218,6 +218,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         cache_warmth: Default::default(),
         proxy_usage: Default::default(),
         reconnect_window: Default::default(),
+        checkpoint_liveness: Default::default(),
         upgrade_marks: Default::default(),
         inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
@@ -373,8 +374,11 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        // The server's registry: the step and the connector capabilities.
         capability_registry: std::sync::Arc::new(
-            ah_rest_api_contract::CapabilityRegistry::default(),
+            ah_rest_server::handlers::connector_catalog::load_capability_registry()
+                .await
+                .expect("the capability registry"),
         ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),

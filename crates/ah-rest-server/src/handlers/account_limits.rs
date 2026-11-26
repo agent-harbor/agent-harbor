@@ -125,8 +125,8 @@ fn now_ms() -> i64 {
 // ---------------------------------------------------------------------------
 
 /// Everything stored about one account, before it is rendered.
-#[derive(Debug, Default)]
-struct AccountRows {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AccountRows {
     agent: String,
     name: String,
     /// The provider the registry metadata implies, for an account no window
@@ -187,7 +187,7 @@ fn split_account_id(account_id: &str) -> (String, String) {
 }
 
 /// The registry's accounts as `(account_id, rows)` with nothing stored yet.
-async fn registry_accounts(
+pub(crate) async fn registry_accounts(
     registry: Option<&ah_credentials::CredentialsConfig>,
 ) -> ServerResult<BTreeMap<String, AccountRows>> {
     let mut accounts = BTreeMap::new();
@@ -260,8 +260,10 @@ fn vault_credentials_of(
         .collect()
 }
 
-/// Every account of `org_id` (see [`read_accounts_from`]).
-async fn read_accounts(
+/// Every account of `org_id` read from the store, not the view: for the
+/// change stream, which re-reads on each notice, another process's write
+/// among them (its own read rate is its notices', not its readers' polls).
+async fn read_accounts_from_store(
     state: &AppState,
     org_id: &str,
 ) -> ServerResult<BTreeMap<String, AccountRows>> {
@@ -272,6 +274,19 @@ async fn read_accounts(
         state.config.account_limits_device_id.as_deref(),
     )
     .await
+}
+
+/// Every account of `org_id` (see [`read_accounts_from`]), from the view
+/// of the account limits, which keeps their stored part in memory (Hub
+/// Hot-Path Performance R4, [`crate::account_limits::view`]): no statement
+/// while nothing was written.
+async fn read_accounts(
+    state: &AppState,
+    org_id: &str,
+) -> ServerResult<BTreeMap<String, AccountRows>> {
+    let view = crate::account_limits::view::AccountLimitsView::of(state);
+    let stored = view.stored(state, org_id).await?;
+    Ok(stored.at(state.config.account_limits_device_id.as_deref(), now_ms()))
 }
 
 /// Every account of `org_id`, with its stored rows, over any pool and
@@ -301,11 +316,97 @@ async fn read_accounts_from(
     org_id: &str,
     own_device_id: Option<&str>,
 ) -> ServerResult<BTreeMap<String, AccountRows>> {
-    let mut accounts = registry_accounts(registry).await?;
-    let store = AccountLimitStore::new(pool);
     let now = now_ms();
+    let registered = registry_accounts(registry).await?;
+    let stored =
+        read_stored_accounts(pool, registered, registry.is_some(), org_id, now, None).await?;
+    Ok(stored.at(own_device_id, now))
+}
+
+/// The stored part of an organization's accounts ([`read_accounts_from`]):
+/// what its rows say, before the steps that depend on the clock
+/// ([`StoredAccounts::at`]). Kept in memory by the view of the accounts
+/// (Hub Hot-Path Performance R4, [`crate::account_limits::view`]), which
+/// serves every read from it without a statement.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StoredAccounts {
+    /// The accounts with their rows, without the devices' pushed statuses.
+    accounts: BTreeMap<String, AccountRows>,
+    /// Every device's pushed status (milestone AL39), each with its
+    /// in-flight refreshes however old: [`Self::at`] leaves out those a
+    /// device stopped restating.
+    statuses: Vec<ah_local_db::DeviceStatusRow>,
+    /// The bindings (milestone EWS10) of accounts the rows do not list,
+    /// attached when a device's status lists them.
+    unattached_bindings: Vec<(String, ah_rest_api_contract::AccountLatestBinding)>,
+    /// Whether only listed accounts are served ([`account_entry`]).
+    registry_only: bool,
+}
+
+impl StoredAccounts {
+    /// The accounts as a read at `now_ms` serves them: each device's status
+    /// added (its in-flight refreshes only while it restates them,
+    /// [`ah_local_db::REFRESHING_RESTATE_MS`]), the burn samples of the
+    /// runway's lookback only, this server's device id, and the later
+    /// evidence weighed.
+    pub(crate) fn at(
+        &self,
+        own_device_id: Option<&str>,
+        now_ms: i64,
+    ) -> BTreeMap<String, AccountRows> {
+        let mut accounts = self.accounts.clone();
+        for status in &self.statuses {
+            if now_ms.saturating_sub(status.received_at_ms) > ah_local_db::REFRESHING_RESTATE_MS {
+                let mut status = status.clone();
+                status.refreshing_json = "[]".to_string();
+                add_device_status(&mut accounts, &status, self.registry_only);
+            } else {
+                add_device_status(&mut accounts, status, self.registry_only);
+            }
+        }
+        for (account_id, binding) in &self.unattached_bindings {
+            if let Some(entry) = accounts.get_mut(account_id) {
+                entry.latest_binding = Some(binding.clone());
+            }
+        }
+        let since = now_ms.saturating_sub(ah_account_limits::RUNWAY_LOOKBACK_MS);
+        for rows in accounts.values_mut() {
+            rows.rolling_5h_samples.retain(|sample| sample.at_ms >= since);
+            rows.weekly_samples.retain(|sample| sample.at_ms >= since);
+            rows.own_device_id = own_device_id.map(str::to_string);
+            rows.weigh_later_evidence(now_ms);
+            // After the evidence: a superseded 5-hour reading still showed the
+            // provider accepted the credential.
+            rows.supersede_absent_five_hour();
+        }
+        accounts
+    }
+}
+
+/// [`StoredAccounts`] of `org_id` over `registered` (the registry's
+/// accounts, [`registry_accounts`]; `has_registry` whether there is a
+/// registry), read at `now_ms`.
+///
+/// `reuse` is an earlier reading with the accounts whose rows were written
+/// since (`""` for a write to no one account): every other account's burn
+/// samples, the history pages that make a reading cost the fleet's
+/// observations, are taken from it instead of read again. An account's
+/// observations are written with a change notice naming it, so samples it
+/// has not had a notice for are those of the earlier reading
+/// ([`StoredAccounts::at`] trims them to the lookback).
+pub(crate) async fn read_stored_accounts(
+    pool: &AnyPool,
+    registered: BTreeMap<String, AccountRows>,
+    has_registry: bool,
+    org_id: &str,
+    now_ms: i64,
+    reuse: Option<(&StoredAccounts, &std::collections::HashSet<String>)>,
+) -> ServerResult<StoredAccounts> {
+    let mut accounts = registered;
+    let store = AccountLimitStore::new(pool);
+    let now = now_ms;
     let roster = store.roster_union(org_id).await?;
-    let registry_only = registry.is_some() || roster.is_some();
+    let registry_only = has_registry || roster.is_some();
     for account in roster.unwrap_or_default() {
         let entry = accounts.entry(account.account_id.clone()).or_insert_with(|| AccountRows {
             agent: account.agent.clone(),
@@ -320,7 +421,9 @@ async fn read_accounts_from(
     let windows = store.latest_windows(org_id, None).await?;
     let facts = store.credential_facts(org_id, None).await?;
     let collectors = store.collector_states(org_id).await?;
-    let statuses = store.device_statuses(org_id, now).await?;
+    // Every status with its in-flight refreshes: [`StoredAccounts::at`]
+    // leaves out those of a device that stopped restating them.
+    let statuses = store.device_statuses(org_id, i64::MIN).await?;
     let bindings = store.latest_bindings(org_id, None).await?;
 
     for row in windows {
@@ -350,19 +453,21 @@ async fn read_accounts_from(
             entry.collectors.push(row);
         }
     }
-    for status in statuses {
-        add_device_status(&mut accounts, &status, registry_only);
-    }
     // Milestone EWS10: a binding is attached to a listed account only; it
     // adds no account to the list (the proxy that bound a session reports
     // the account's windows too).
+    // A binding of an account only a device's status adds waits for it
+    // ([`StoredAccounts::at`]).
+    let mut unattached_bindings = Vec::new();
     for row in bindings {
-        if let Some(entry) = accounts.get_mut(&row.account_id) {
-            entry.latest_binding = Some(ah_rest_api_contract::AccountLatestBinding {
-                reason: row.reason,
-                reset_ordering_decided: row.reset_ordering_decided,
-                at_ms: row.at_ms,
-            });
+        let binding = ah_rest_api_contract::AccountLatestBinding {
+            reason: row.reason,
+            reset_ordering_decided: row.reset_ordering_decided,
+            at_ms: row.at_ms,
+        };
+        match accounts.get_mut(&row.account_id) {
+            Some(entry) => entry.latest_binding = Some(binding),
+            None => unattached_bindings.push((row.account_id, binding)),
         }
     }
     // AL-AREQ13: the fleet's recent observations of the two windows the
@@ -375,6 +480,20 @@ async fn read_accounts_from(
         };
         let (reports_5h, reports_week) =
             (reports(WindowKind::Rolling5h), reports(WindowKind::Weekly));
+        let earlier = reuse.and_then(|(earlier, written)| {
+            (!written.contains(account_id))
+                .then(|| earlier.accounts.get(account_id))
+                .flatten()
+        });
+        if let Some(earlier) = earlier {
+            if reports_5h {
+                rows.rolling_5h_samples = earlier.rolling_5h_samples.clone();
+            }
+            if reports_week {
+                rows.weekly_samples = earlier.weekly_samples.clone();
+            }
+            continue;
+        }
         if reports_5h {
             rows.rolling_5h_samples =
                 burn_samples(&store, org_id, account_id, WindowKind::Rolling5h, now).await?;
@@ -384,14 +503,12 @@ async fn read_accounts_from(
                 burn_samples(&store, org_id, account_id, WindowKind::Weekly, now).await?;
         }
     }
-    for rows in accounts.values_mut() {
-        rows.own_device_id = own_device_id.map(str::to_string);
-        rows.weigh_later_evidence(now);
-        // After the evidence: a superseded 5-hour reading still showed the
-        // provider accepted the credential.
-        rows.supersede_absent_five_hour();
-    }
-    Ok(accounts)
+    Ok(StoredAccounts {
+        accounts,
+        statuses,
+        unattached_bindings,
+        registry_only,
+    })
 }
 
 /// The observations of the last [`ah_account_limits::RUNWAY_LOOKBACK_MS`] of
@@ -1572,7 +1689,7 @@ pub async fn account_limits_events(
     // Subscribe before the snapshot is read, so that a write committed while
     // it is read is announced afterwards rather than lost.
     let receiver = state.db.watch_account_limit_changes();
-    let accounts = read_accounts(&state, &org_id).await?;
+    let accounts = read_accounts_from_store(&state, &org_id).await?;
     let now = now_ms();
     let mut list = list_view(&accounts, &query, now);
     mark_refreshing(&state, &org_id, &mut list.accounts);
@@ -2266,7 +2383,7 @@ impl Feed {
     /// Re-read the organization's rows and queue an event for each window
     /// and each account's facts that differ from what was last sent.
     async fn refresh(&mut self) {
-        let accounts = match read_accounts(&self.state, &self.org_id).await {
+        let accounts = match read_accounts_from_store(&self.state, &self.org_id).await {
             Ok(accounts) => accounts,
             Err(error) => {
                 // The next notification retries; what was sent stays the

@@ -37,6 +37,7 @@ use tracing::warn;
 use url::Url;
 
 pub mod site_modes;
+pub mod site_pack_rules;
 pub use site_modes::{
     SITE_MODES_KEY, SiteMode, SiteModesError, SitePolicy, load_profile_site_policy,
 };

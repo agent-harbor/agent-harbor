@@ -323,6 +323,86 @@ pub enum TaskManagerMessage {
     /// so no follower that predates it ever receives it. Appended last to
     /// keep every prior SSZ union selector stable.
     SessionControlAck(SessionControlAckPayload),
+    /// Recorder → daemon, the first frame of a connection of its own:
+    /// subscribe to the daemon's native-watch hub for the native session
+    /// files this recording's discovery would watch
+    /// (`specs/AHR-Event-Fusion.md` § "Discovery wakeups through the
+    /// daemon"). Sent again on the same connection, it replaces the
+    /// subscription. A daemon that predates it fails to decode the frame and
+    /// drops the connection, which the recorder takes as "watch for
+    /// yourself". Appended last to keep every prior SSZ union selector
+    /// stable.
+    RegisterNativeWatchSubscriber(NativeWatchSubscriptionPayload),
+    /// Daemon → a native-watch subscriber: whether the subscription is
+    /// served. A refusal (or this frame sent later with `accepted == 0`)
+    /// ends it; the recorder watches for itself. Appended last to keep every
+    /// prior SSZ union selector stable.
+    NativeWatchVerdict(NativeWatchVerdictPayload),
+    /// Daemon → a native-watch subscriber: native session files its
+    /// subscription covers changed. Sent only on a subscriber's own
+    /// connection, so no recorder that predates it ever receives it.
+    /// Appended last to keep every prior SSZ union selector stable.
+    NativeFilesChanged(NativeFilesChangedPayload),
+}
+
+/// The version of the native-watch payloads this build sends and
+/// understands. A payload of another version is refused as unknown.
+pub const NATIVE_WATCH_VERSION_CURRENT: u8 = 1;
+
+/// One root of [`NativeWatchSubscriptionPayload`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct NativeWatchRootPayload {
+    /// The root's path (Unix: its bytes; Windows: UTF-8).
+    pub path: Vec<u8>,
+    /// `1` when only the entries named in `only` can hold the launch's
+    /// sessions; `0` for the whole root.
+    pub narrowed: u8,
+    /// The names of those entries (UTF-8).
+    pub only: Vec<Vec<u8>>,
+}
+
+/// Payload of [`TaskManagerMessage::RegisterNativeWatchSubscriber`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct NativeWatchSubscriptionPayload {
+    /// [`NATIVE_WATCH_VERSION_CURRENT`].
+    pub version: u8,
+    /// The recording's session id (UTF-8), for the daemon's logs.
+    pub session_id: Vec<u8>,
+    pub roots: Vec<NativeWatchRootPayload>,
+    /// Directories beside the roots whose files discovery reads (paths as in
+    /// [`NativeWatchRootPayload::path`]).
+    pub side_dirs: Vec<Vec<u8>>,
+}
+
+/// Payload of [`TaskManagerMessage::NativeWatchVerdict`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct NativeWatchVerdictPayload {
+    /// [`NATIVE_WATCH_VERSION_CURRENT`].
+    pub version: u8,
+    /// `1`: served; `0`: not (any longer), see `reason`.
+    pub accepted: u8,
+    /// UTF-8: why not; empty when accepted.
+    pub reason: Vec<u8>,
+}
+
+/// [`NativeFilesChangedPayload::kinds`]: only the file's data changed.
+pub const NATIVE_FILE_CHANGE_DATA: u8 = 0;
+/// [`NativeFilesChangedPayload::kinds`]: created, removed, renamed or its
+/// metadata changed. A reader takes any other value as this.
+pub const NATIVE_FILE_CHANGE_STRUCTURE: u8 = 1;
+
+/// Payload of [`TaskManagerMessage::NativeFilesChanged`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct NativeFilesChangedPayload {
+    /// [`NATIVE_WATCH_VERSION_CURRENT`].
+    pub version: u8,
+    /// `1`: changes were lost; a full pass is due.
+    pub rescan: u8,
+    /// The changed paths (as in [`NativeWatchRootPayload::path`]).
+    pub paths: Vec<Vec<u8>>,
+    /// The kind of each change of `paths`, index for index
+    /// ([`NATIVE_FILE_CHANGE_DATA`], [`NATIVE_FILE_CHANGE_STRUCTURE`]).
+    pub kinds: Vec<u8>,
 }
 
 /// [`SessionControlAckPayload::verdict`]: the connection may not steer the
@@ -1874,9 +1954,14 @@ pub fn same_socket_path(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// Path for the shared task manager socket used by recorder ↔ task manager IPC
 ///
 /// On Unix the first that applies: a socket in `AH_SOCKET_DIR`; else
-/// `$AH_HOME/task-manager.sock`; else, in a dev-mode worktree of a `dev`
-/// build, one in `ah-dev/<checkout>/` ([`dev_task_manager_socket_dir`]); else
-/// the per-user one in `ah/` (`specs/Local-State-Channels.md` § State roots).
+/// `$AH_HOME/run/task-manager/task-manager.sock` ([`AhHomeTaskManagerSockets::run`]);
+/// else, in a dev-mode worktree of a `dev` build, one in
+/// `ah-dev/<checkout>/` ([`dev_task_manager_socket_dir`]); else the per-user
+/// one in `ah/` (`specs/Local-State-Channels.md` § State roots).
+///
+/// A client that connects to the daemon this names tries
+/// [`task_manager_socket_candidates`] instead, which adds the `AH_HOME`
+/// daemon's legacy path for a daemon that predates `run/`.
 pub fn task_manager_socket_path() -> std::path::PathBuf {
     #[cfg(windows)]
     {
@@ -1908,8 +1993,13 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
     }
     #[cfg(not(windows))]
     {
-        if let Some(ah_home) = ah_home_scoped_socket_base() {
-            return ah_home.join("task-manager.sock");
+        if let Some(sockets) = ah_home_task_manager_sockets() {
+            return sockets.run;
+        }
+        // An `AH_HOME` whose `run/` socket path does not fit: the transition
+        // path alone (AD-AREQ10).
+        if let Some(ah_home) = ah_home_socket_base_from(|name| std::env::var_os(name)) {
+            return ah_home.join(TASK_MANAGER_SOCKET_FILE);
         }
         if std::env::var_os("AH_SOCKET_DIR").is_none() {
             if let Some(checkout) = ah_domain_types::workspace::get_worktree_suffix() {
@@ -1942,25 +2032,337 @@ fn dev_task_manager_socket_dir(checkout: &str) -> std::path::PathBuf {
     platform_runtime_base().join("ah-dev").join(checkout)
 }
 
-/// The `AH_HOME` the task-manager socket follows by default: set and
-/// non-empty, with no `AH_SOCKET_DIR` naming a socket directory explicitly.
+/// The directory of an `AH_HOME` daemon's task-manager socket, below
+/// `$AH_HOME` (`specs/Auto-Daemonization.md` AD-AREQ10): a leaf of its own in
+/// `$AH_HOME/run/`, which also holds other runtime state
+/// (`ah_domain_types::ah_run_dir`: the crash-recovery leases and the
+/// recorders' background-process control sockets).
+pub const AH_HOME_TASK_MANAGER_SOCKET_DIR: &str = "run/task-manager";
+
+/// The size of `sockaddr_un.sun_path` on this platform, the terminating NUL
+/// included: 104 bytes on macOS and the BSDs, 108 on Linux
+/// (<https://man7.org/linux/man-pages/man7/unix.7.html>; `sys/un.h` on
+/// macOS). A socket path fits when it is shorter than this.
+pub const UNIX_SOCKET_PATH_SIZE: usize = if cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)) {
+    104
+} else {
+    108
+};
+
+/// The length in bytes a socket path has when bound, which is the absolute
+/// path for a relative one (the daemon binds absolute paths).
+pub fn unix_socket_bound_len(path: &std::path::Path) -> usize {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    absolute.as_os_str().len()
+}
+
+/// Whether a Unix socket can be bound at `path` on this platform: its bound
+/// length leaves room for the terminating NUL in `sun_path`
+/// ([`UNIX_SOCKET_PATH_SIZE`]). The kernel never truncates such a path, but
+/// a path that does not fit cannot be bound or connected to at all.
+pub fn unix_socket_path_fits(path: &std::path::Path) -> bool {
+    unix_socket_bound_len(path) < UNIX_SOCKET_PATH_SIZE
+}
+
+/// The error for a socket path that does not fit (`unix_socket_path_fits`),
+/// naming the path and the limit.
+pub fn unix_socket_path_too_long(path: &std::path::Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "the socket path {} is {} bytes long; a Unix socket path on this platform must be \
+             shorter than {} bytes (sun_path), and it is never truncated",
+            path.display(),
+            unix_socket_bound_len(path),
+            UNIX_SOCKET_PATH_SIZE
+        ),
+    )
+}
+
+/// Create `dir`, the leaf directory of an `AH_HOME` daemon's task-manager
+/// socket, owner-only (`0700`), or accept it as it is when it already exists
+/// as a directory this user owns with exactly mode `0700`
+/// (`specs/Auto-Daemonization.md` AD-AREQ10). Anything else is refused,
+/// naming the path, rather than tightened: a directory another user owns, or
+/// one others can enter, may already hold a listener that is not the
+/// daemon's, and a sandbox carries this directory into the workload. Its
+/// parents are created as usual.
+///
+/// # Errors
+/// The directory cannot be created, or is refused.
+#[cfg(unix)]
+pub fn ensure_private_socket_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        // Created here: the mode is this process's own, whatever the umask
+        // took away.
+        Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = std::fs::symlink_metadata(dir)?;
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
+    let own_uid = unsafe { libc::geteuid() };
+    check_private_socket_dir(
+        dir,
+        metadata.file_type().is_dir(),
+        metadata.uid(),
+        metadata.permissions().mode(),
+        own_uid,
+    )
+}
+
+/// The decision of [`ensure_private_socket_dir`] about an existing entry.
+#[cfg(unix)]
+pub fn check_private_socket_dir(
+    dir: &std::path::Path,
+    is_dir: bool,
+    owner: u32,
+    mode: u32,
+    own_uid: u32,
+) -> std::io::Result<()> {
+    let refuse = |why: String| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing the task-manager socket directory {}: {why}; remove it or fix it, \
+                 and the daemon creates it owner-only",
+                dir.display()
+            ),
+        ))
+    };
+    if !is_dir {
+        return refuse("it is not a directory (a symbolic link or another file)".to_string());
+    }
+    if owner != own_uid {
+        return refuse(format!(
+            "it is owned by uid {owner}, not this user (uid {own_uid})"
+        ));
+    }
+    if mode & 0o7777 != 0o700 {
+        return refuse(format!("its mode is {:o}, not 700", mode & 0o7777));
+    }
+    Ok(())
+}
+
+/// The file name of the task-manager socket in every socket directory.
+pub const TASK_MANAGER_SOCKET_FILE: &str = "task-manager.sock";
+
+/// The task-manager sockets of a daemon with its own `AH_HOME`
+/// (`specs/Auto-Daemonization.md` AD-AREQ10 and § Sockets and ports).
+///
+/// The socket lives in `$AH_HOME/run/task-manager/`, an owner-only directory
+/// that holds it and nothing else, so a sandbox can carry that directory
+/// read-only without carrying `$AH_HOME`, which holds the agents' writable
+/// managed homes (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1), or
+/// `$AH_HOME/run/`, which holds other runtime state. During the transition
+/// the daemon also serves the path its older builds bound and older clients
+/// compute, `$AH_HOME/task-manager.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AhHomeTaskManagerSockets {
+    /// `$AH_HOME/run/task-manager/task-manager.sock`: the path a client tries
+    /// first and the one a sandboxed workload is handed.
+    pub run: std::path::PathBuf,
+    /// `$AH_HOME/task-manager.sock`: the transition path.
+    pub legacy: std::path::PathBuf,
+}
+
+impl AhHomeTaskManagerSockets {
+    /// The layout of `ah_home`.
+    pub fn of(ah_home: &std::path::Path) -> Self {
+        Self {
+            run: ah_home.join(AH_HOME_TASK_MANAGER_SOCKET_DIR).join(TASK_MANAGER_SOCKET_FILE),
+            legacy: ah_home.join(TASK_MANAGER_SOCKET_FILE),
+        }
+    }
+
+    /// Whether `path` names either socket of this layout.
+    pub fn names(&self, path: &std::path::Path) -> bool {
+        same_socket_path(path, &self.run) || same_socket_path(path, &self.legacy)
+    }
+
+    /// The two paths, the one a client tries first leading.
+    pub fn candidates(&self) -> Vec<std::path::PathBuf> {
+        vec![self.run.clone(), self.legacy.clone()]
+    }
+}
+
+/// The task-manager sockets of this process's `AH_HOME` daemon: `AH_HOME` set
+/// and non-empty, with no `AH_SOCKET_DIR` naming a socket directory explicitly
+/// (`AH_SOCKET_DIR` still names the directory, as before), and the `run/`
+/// socket path short enough to bind ([`unix_socket_path_fits`]). `None` off
+/// Unix, where the socket is a named pipe. When the `run/` path does not fit
+/// (a deep `AH_HOME`), there is no layout: the daemon and its clients use the
+/// transition path `$AH_HOME/task-manager.sock` alone, both by this same rule
+/// ([`task_manager_socket_path`]).
 ///
 /// A daemon started with its own `AH_HOME` keeps its PID file and control
-/// socket there (`ah_server::paths`, a plain `$AH_HOME/daemon.sock`), so its
-/// task-manager socket is `$AH_HOME/task-manager.sock` the same way: joined,
-/// not validated or created, so that a client merely asking for the path
-/// changes nothing on disk. Its task-manager socket must be there (`specs/Auto-Daemonization.md` § Sockets and ports): in the
-/// per-user socket directory it would be the per-user daemon's path, which
-/// such a daemon once unlinked and took over, so that every recorder started
-/// afterwards reported to it and none of their sessions reached the fleet hub.
-#[cfg(not(windows))]
-fn ah_home_scoped_socket_base() -> Option<std::path::PathBuf> {
-    if std::env::var_os("AH_SOCKET_DIR").is_some() {
+/// socket there (`ah_server::paths`, a plain `$AH_HOME/daemon.sock`), and its
+/// task-manager socket below it the same way: joined, not validated or
+/// created, so that a client merely asking for the path changes nothing on
+/// disk. Its task-manager socket must be there (`specs/Auto-Daemonization.md`
+/// § Sockets and ports): in the per-user socket directory it would be the
+/// per-user daemon's path, which such a daemon once unlinked and took over, so
+/// that every recorder started afterwards reported to it and none of their
+/// sessions reached the fleet hub.
+pub fn ah_home_task_manager_sockets() -> Option<AhHomeTaskManagerSockets> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        ah_home_task_manager_sockets_from(|name| std::env::var_os(name))
+    }
+}
+
+/// [`ah_home_task_manager_sockets`] with the environment passed in.
+pub fn ah_home_task_manager_sockets_from(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<AhHomeTaskManagerSockets> {
+    ah_home_socket_base_from(var)
+        .map(|ah_home| AhHomeTaskManagerSockets::of(&ah_home))
+        .filter(|layout| unix_socket_path_fits(&layout.run))
+}
+
+/// The `AH_HOME` an `AH_HOME` daemon's task-manager socket follows: set and
+/// non-empty, with no `AH_SOCKET_DIR`.
+fn ah_home_socket_base_from(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    if var("AH_SOCKET_DIR").is_some() {
         return None;
     }
-    std::env::var_os("AH_HOME")
+    var("AH_HOME")
         .filter(|ah_home| !ah_home.is_empty())
         .map(std::path::PathBuf::from)
+}
+
+/// The task-manager sockets a client of this process's daemon tries, in order:
+/// for an `AH_HOME` daemon `run/` first and then the transition path (a daemon
+/// that predates `run/` serves only that one); otherwise just
+/// [`task_manager_socket_path`].
+pub fn task_manager_socket_candidates() -> Vec<std::path::PathBuf> {
+    match ah_home_task_manager_sockets() {
+        Some(sockets) => sockets.candidates(),
+        None => vec![task_manager_socket_path()],
+    }
+}
+
+/// The task-manager sockets a client handed `socket` tries, in order: for
+/// `$AH_HOME/run/task-manager/task-manager.sock` of this process's `AH_HOME` daemon, that
+/// and then the transition path `$AH_HOME/task-manager.sock`, which a daemon
+/// that predates `run/` serves alone (AD-AREQ10); otherwise `socket` alone.
+pub fn task_manager_socket_fallbacks(socket: &std::path::Path) -> Vec<std::path::PathBuf> {
+    task_manager_socket_fallbacks_in(socket, ah_home_task_manager_sockets().as_ref())
+}
+
+/// [`task_manager_socket_fallbacks`] with the `AH_HOME` layout passed in.
+pub fn task_manager_socket_fallbacks_in(
+    socket: &std::path::Path,
+    layout: Option<&AhHomeTaskManagerSockets>,
+) -> Vec<std::path::PathBuf> {
+    match layout {
+        Some(layout) if same_socket_path(socket, &layout.run) => {
+            vec![socket.to_path_buf(), layout.legacy.clone()]
+        }
+        _ => vec![socket.to_path_buf()],
+    }
+}
+
+/// The task-manager sockets a daemon configured with `configured` (its
+/// `--task-manager-sock`, or [`task_manager_socket_path`]) binds, with the
+/// path it serves first: both sockets of `layout`, `run/` first, when
+/// `configured` is either of them, so that a daemon handed the transition path
+/// (a hot-upgrade successor of a daemon that predates `run/`, or a cold start
+/// by an older recorder) also binds `run/`; otherwise `configured` alone.
+pub fn daemon_task_manager_socket_paths(
+    configured: &std::path::Path,
+    layout: Option<&AhHomeTaskManagerSockets>,
+) -> Vec<std::path::PathBuf> {
+    match layout {
+        Some(layout) if layout.names(configured) => layout.candidates(),
+        _ => vec![configured.to_path_buf()],
+    }
+}
+
+/// How long a client waits for a task-manager socket that is not its last
+/// candidate to answer before it tries the next one
+/// ([`connect_task_manager_socket`]).
+pub const TASK_MANAGER_CANDIDATE_PROBE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(1500);
+
+/// Whether a daemon accepts connections on `path` now, within `budget`.
+///
+/// A connect alone does not tell: a listening socket nobody accepts on (one
+/// an in-place exec passed to an image that did not take it) completes the
+/// connect into its listen queue and then never answers. The probe sends a
+/// [`TaskManagerMessage::PassthroughPing`] as the opening frame and waits for
+/// any answer: a current daemon answers it with a pong, an older one closes
+/// the connection on an opening frame it does not expect; either shows it
+/// accepted. A socket in nobody's accept loop answers neither.
+pub async fn task_manager_socket_answers(
+    path: &std::path::Path,
+    budget: std::time::Duration,
+) -> bool {
+    let probe = async {
+        let mut stream = crate::task_manager_ipc::connect(path).await.ok()?;
+        stream
+            .write_all(&TaskManagerMessage::PassthroughPing(0).to_length_prefixed_bytes())
+            .await
+            .ok()?;
+        let mut byte = [0u8; 1];
+        // Ok(0) is the EOF of an older daemon that refused the frame; an
+        // error is a connection reset by a socket that closed unaccepted.
+        // Either count is an answer: 0 (EOF) or the first byte of a pong.
+        let _answered: usize = stream.read(&mut byte).await.ok()?;
+        Some(())
+    };
+    matches!(tokio::time::timeout(budget, probe).await, Ok(Some(())))
+}
+
+/// Connect to the first of `candidates` that a daemon serves
+/// ([`task_manager_socket_candidates`], or a PID file's
+/// `task_manager_socks`): each candidate but the last must answer
+/// [`task_manager_socket_answers`] within `probe_budget`; the last is
+/// connected to as it is, so the error is the last candidate's. Returns the
+/// path connected to with the stream.
+///
+/// # Errors
+/// No candidate, or the last candidate's connect error.
+pub async fn connect_task_manager_socket(
+    candidates: &[std::path::PathBuf],
+    probe_budget: std::time::Duration,
+) -> std::io::Result<(std::path::PathBuf, crate::task_manager_ipc::BoxedIpcStream)> {
+    let Some((last, earlier)) = candidates.split_last() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no task-manager socket to connect to",
+        ));
+    };
+    for candidate in earlier {
+        if task_manager_socket_answers(candidate, probe_budget).await {
+            if let Ok(stream) = crate::task_manager_ipc::connect(candidate).await {
+                return Ok((candidate.clone(), stream));
+            }
+        }
+    }
+    let stream = crate::task_manager_ipc::connect(last).await?;
+    Ok((last.clone(), stream))
 }
 
 #[cfg(test)]
@@ -3996,11 +4398,11 @@ mod tests {
         );
     }
 
-    /// A daemon given its own `AH_HOME` binds its task-manager socket there,
-    /// like its PID file and control socket, unless `AH_SOCKET_DIR` names the
-    /// socket directory. Fails if the default stays the per-user path under
-    /// an `AH_HOME`: such a daemon then unlinks and takes over the per-user
-    /// daemon's socket (issue
+    /// A daemon given its own `AH_HOME` binds its task-manager socket below
+    /// it, in `run/` (AD-AREQ10), like its PID file and control socket, unless
+    /// `AH_SOCKET_DIR` names the socket directory. Fails if the default stays
+    /// the per-user path under an `AH_HOME`: such a daemon then unlinks and
+    /// takes over the per-user daemon's socket (issue
     /// `2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub`).
     #[cfg(unix)]
     #[test]
@@ -4036,8 +4438,8 @@ mod tests {
 
         assert_eq!(
             under_home,
-            ah_home.path().join("task-manager.sock"),
-            "an AH_HOME without AH_SOCKET_DIR scopes the socket"
+            ah_home.path().join("run").join("task-manager").join("task-manager.sock"),
+            "an AH_HOME without AH_SOCKET_DIR scopes the socket, in run/task-manager/"
         );
         assert_ne!(
             under_home, per_user,
@@ -4049,6 +4451,419 @@ mod tests {
             "AH_SOCKET_DIR wins over AH_HOME"
         );
         assert_eq!(empty_home, per_user, "an empty AH_HOME is no AH_HOME");
+    }
+
+    /// AD-AREQ10: a client of an `AH_HOME` daemon tries `run/` first and then
+    /// the transition path `$AH_HOME/task-manager.sock`, which a daemon that
+    /// predates `run/` serves alone; `AH_SOCKET_DIR` still names the one
+    /// directory, and without an `AH_HOME` there is one candidate as before.
+    /// Pure: the environment is passed in.
+    ///
+    /// @spec specs/Auto-Daemonization.md#sockets-and-ports
+    #[cfg(unix)]
+    #[test]
+    fn ah_home_task_manager_sockets_put_run_first_then_the_transition_path() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        let layout = ah_home_task_manager_sockets_from(vars(&[("AH_HOME", "/h/ah-home")]))
+            .expect("an AH_HOME layout");
+        assert_eq!(
+            layout.candidates(),
+            vec![
+                std::path::PathBuf::from("/h/ah-home/run/task-manager/task-manager.sock"),
+                std::path::PathBuf::from("/h/ah-home/task-manager.sock"),
+            ],
+            "run/ first, then the transition path"
+        );
+        assert_eq!(
+            ah_home_task_manager_sockets_from(vars(&[
+                ("AH_HOME", "/h/ah-home"),
+                ("AH_SOCKET_DIR", "/s"),
+            ])),
+            None,
+            "AH_SOCKET_DIR still names the directory"
+        );
+        assert_eq!(
+            ah_home_task_manager_sockets_from(vars(&[("AH_HOME", "")])),
+            None,
+            "an empty AH_HOME is no AH_HOME"
+        );
+        assert_eq!(ah_home_task_manager_sockets_from(vars(&[])), None);
+    }
+
+    /// AD-AREQ10 and AQ7 (a): a `run/` socket path that does not fit
+    /// `sun_path` (104 bytes on macOS, 108 on Linux) is never used: under a
+    /// deep `AH_HOME` there is no layout, and the daemon and every client use
+    /// the transition path `$AH_HOME/task-manager.sock` alone, by the same
+    /// rule, so a client looks where the daemon bound. `AH_SOCKET_DIR` still
+    /// wins. The `AH_HOME` is a deep "Library/Application Support"-like path
+    /// sized so that only the `run/task-manager/` path is too long.
+    ///
+    /// @spec specs/Auto-Daemonization.md#sockets-and-ports
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_run_socket_path_too_long_for_sun_path_falls_back_to_the_transition_path() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let scratch = tempfile::tempdir_in("/tmp").expect("tempdir");
+        // `/run/task-manager` is 17 bytes more than the transition path.
+        let base = scratch.path().join("Library").join("Application Support");
+        let fixed = base.join("agent-harbor-").join(TASK_MANAGER_SOCKET_FILE);
+        let pad = UNIX_SOCKET_PATH_SIZE - 1 - unix_socket_bound_len(&fixed) - 5;
+        let ah_home = base.join(format!("agent-harbor-{}", "x".repeat(pad)));
+        let layout = AhHomeTaskManagerSockets::of(&ah_home);
+        assert!(
+            unix_socket_path_fits(&layout.legacy) && !unix_socket_path_fits(&layout.run),
+            "precondition: legacy {} bytes fits, run {} bytes does not (limit {})",
+            unix_socket_bound_len(&layout.legacy),
+            unix_socket_bound_len(&layout.run),
+            UNIX_SOCKET_PATH_SIZE
+        );
+        let home = ah_home.clone().into_os_string();
+        assert_eq!(
+            ah_home_task_manager_sockets_from(|name| (name == "AH_HOME").then(|| home.clone())),
+            None,
+            "no run/ layout when its path does not fit"
+        );
+
+        let names = ["AH_HOME", "AH_SOCKET_DIR"];
+        let saved: Vec<_> = names.iter().map(|name| (*name, std::env::var_os(name))).collect();
+        std::env::remove_var("AH_SOCKET_DIR");
+        std::env::set_var("AH_HOME", &ah_home);
+        let path = task_manager_socket_path();
+        let candidates = task_manager_socket_candidates();
+        let paths =
+            daemon_task_manager_socket_paths(&path, ah_home_task_manager_sockets().as_ref());
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        assert_eq!(path, layout.legacy, "the default is the transition path");
+        assert_eq!(
+            candidates,
+            vec![layout.legacy.clone()],
+            "a client tries it alone"
+        );
+        assert_eq!(
+            paths,
+            vec![layout.legacy.clone()],
+            "a daemon binds it alone"
+        );
+        let error = unix_socket_path_too_long(&layout.run).to_string();
+        assert!(
+            error.contains(&layout.run.display().to_string())
+                && error.contains(&UNIX_SOCKET_PATH_SIZE.to_string()),
+            "the error names the path and the limit: {error}"
+        );
+    }
+
+    /// The macOS per-user temporary directory (`confstr(_CS_DARWIN_USER_TEMP_DIR)`,
+    /// what `TMPDIR` is outside a test run: `/var/folders/<xx>/<yy>/T/`).
+    #[cfg(target_os = "macos")]
+    fn darwin_user_temp_dir() -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut buf = vec![0u8; 1024];
+        // SAFETY: confstr writes at most `buf.len()` bytes, NUL included.
+        let len = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_TEMP_DIR,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if len == 0 || len > buf.len() {
+            return None;
+        }
+        buf.truncate(len - 1);
+        Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf)))
+    }
+
+    /// AD-AREQ10 and AQ7 (a), from Live-Upgrades (LU-M7): a temporary
+    /// `AH_HOME` as a test or a desktop app makes one on macOS, in
+    /// `/var/folders/<xx>/<yy>/T/<random>/ah-home`. The daemon and a client
+    /// agree on the path by the `sun_path` rule, and the socket really binds
+    /// and accepts a connection there: the `run/task-manager/` path when it
+    /// fits (104 bytes on macOS), else the transition path.
+    ///
+    /// On macOS the real per-user temporary directory is used when it is a
+    /// `/var/folders/…/T/` one; elsewhere (and if it is not), a scratch
+    /// directory under `/tmp` padded to the same depth, 48 bytes, as
+    /// `/var/folders/xx/<30 characters>/T` is. The test log names which.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_var_folders_temporary_ah_home_binds_where_the_rule_says() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let scratch = tempfile::tempdir_in("/tmp").expect("tempdir");
+        #[cfg(target_os = "macos")]
+        let real =
+            darwin_user_temp_dir().filter(|dir| dir.starts_with("/var/folders") && dir.is_dir());
+        #[cfg(not(target_os = "macos"))]
+        let real: Option<std::path::PathBuf> = None;
+        let (base, which) = match real {
+            Some(dir) => (dir, "the real DARWIN_USER_TEMP_DIR"),
+            None => {
+                let fixed = unix_socket_bound_len(&scratch.path().join("vf").join("T")) + 1;
+                let pad = 48usize.saturating_sub(fixed).max(1);
+                let dir = scratch.path().join("vf").join("f".repeat(pad)).join("T");
+                std::fs::create_dir_all(&dir).expect("mimic");
+                (dir, "a scratch directory of /var/folders depth")
+            }
+        };
+        let home_parent = tempfile::Builder::new().tempdir_in(&base).expect("temporary AH_HOME");
+        let ah_home = home_parent.path().join("ah-home");
+        std::fs::create_dir_all(&ah_home).expect("AH_HOME");
+        let layout = AhHomeTaskManagerSockets::of(&ah_home);
+
+        let names = ["AH_HOME", "AH_SOCKET_DIR"];
+        let saved: Vec<_> = names.iter().map(|name| (*name, std::env::var_os(name))).collect();
+        std::env::remove_var("AH_SOCKET_DIR");
+        std::env::set_var("AH_HOME", &ah_home);
+        let path = task_manager_socket_path();
+        let candidates = task_manager_socket_candidates();
+        let bound =
+            daemon_task_manager_socket_paths(&path, ah_home_task_manager_sockets().as_ref());
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        // Which directory was used, for the test's captured output (the
+        // print macros are reserved, `specs/Logging-Guidelines.md`).
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "using {which}: {}; run path {} bytes, transition path {} bytes, limit {}",
+            base.display(),
+            unix_socket_bound_len(&layout.run),
+            unix_socket_bound_len(&layout.legacy),
+            UNIX_SOCKET_PATH_SIZE
+        );
+        let fits = unix_socket_path_fits(&layout.run);
+        let expected = if fits { &layout.run } else { &layout.legacy };
+        assert_eq!(
+            &path, expected,
+            "{which}: the default socket follows the rule"
+        );
+        assert_eq!(
+            candidates.first(),
+            Some(expected),
+            "a client tries it first"
+        );
+        assert_eq!(bound.first(), Some(expected), "and a daemon binds it");
+        if fits {
+            ensure_private_socket_dir(layout.run.parent().unwrap()).expect("leaf");
+        }
+        let listener = std::os::unix::net::UnixListener::bind(&path)
+            .unwrap_or_else(|error| panic!("{which}: bind {}: {error}", path.display()));
+        std::os::unix::net::UnixStream::connect(&path)
+            .unwrap_or_else(|error| panic!("{which}: connect {}: {error}", path.display()));
+        drop(listener);
+    }
+
+    /// AD-AREQ10 and AQ7 (b): the task-manager socket's leaf directory is
+    /// created owner-only (`0700`); an existing one is accepted only as a
+    /// real directory this user owns with mode exactly `0700`. One with a
+    /// wider mode, a symbolic link in its place, or one another user owns is
+    /// refused, never tightened. Real directories, except for the owner,
+    /// which a test cannot give another user's id without privileges: that
+    /// decision is checked through [`check_private_socket_dir`], the function
+    /// [`ensure_private_socket_dir`] applies to what it finds.
+    ///
+    /// @spec specs/Auto-Daemonization.md#sockets-and-ports
+    #[cfg(unix)]
+    #[test]
+    fn the_task_manager_socket_directory_is_created_private_and_a_loose_one_is_refused() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let scratch = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let leaf = scratch.path().join("ah-home").join("run").join("task-manager");
+        ensure_private_socket_dir(&leaf).expect("created");
+        let metadata = std::fs::metadata(&leaf).expect("leaf");
+        assert_eq!(
+            metadata.permissions().mode() & 0o7777,
+            0o700,
+            "created 0700"
+        );
+        ensure_private_socket_dir(&leaf).expect("an existing private one is accepted");
+
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = ensure_private_socket_dir(&leaf).expect_err("a 0755 directory is refused");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+        assert!(error.to_string().contains("755"), "{error}");
+        assert_eq!(
+            std::fs::metadata(&leaf).unwrap().permissions().mode() & 0o7777,
+            0o755,
+            "refused, not tightened"
+        );
+
+        let elsewhere = scratch.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let linked = scratch.path().join("linked");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        assert!(
+            ensure_private_socket_dir(&linked).is_err(),
+            "a symbolic link is refused"
+        );
+
+        let own = metadata.uid();
+        let other = own.wrapping_add(1);
+        assert!(check_private_socket_dir(&leaf, true, own, 0o40700, own).is_ok());
+        let error = check_private_socket_dir(&leaf, true, other, 0o40700, own)
+            .expect_err("another user's directory is refused");
+        assert!(
+            error.to_string().contains(&format!("uid {other}")),
+            "{error}"
+        );
+        assert!(check_private_socket_dir(&leaf, true, own, 0o40750, own).is_err());
+        assert!(check_private_socket_dir(&leaf, true, own, 0o41700, own).is_err());
+    }
+
+    /// AD-AREQ10: a client handed an `AH_HOME` daemon's `run/` socket falls
+    /// back to the transition path; a client handed any other socket (the
+    /// transition path itself, which every daemon of the home serves, or a
+    /// socket of another directory) tries only that one.
+    ///
+    /// @spec specs/Auto-Daemonization.md#sockets-and-ports
+    #[cfg(unix)]
+    #[test]
+    fn only_the_run_socket_falls_back_to_the_transition_path() {
+        let layout = AhHomeTaskManagerSockets::of(std::path::Path::new("/h/ah-home"));
+        assert_eq!(
+            task_manager_socket_fallbacks_in(&layout.run, Some(&layout)),
+            vec![layout.run.clone(), layout.legacy.clone()]
+        );
+        assert_eq!(
+            task_manager_socket_fallbacks_in(&layout.legacy, Some(&layout)),
+            vec![layout.legacy.clone()]
+        );
+        let other = std::path::PathBuf::from("/s/run/task-manager.sock");
+        assert_eq!(
+            task_manager_socket_fallbacks_in(&other, Some(&layout)),
+            vec![other.clone()],
+            "a run/ directory of another root is not the AH_HOME daemon's"
+        );
+        assert_eq!(
+            task_manager_socket_fallbacks_in(&layout.run, None),
+            vec![layout.run.clone()],
+            "no AH_HOME layout: no fallback"
+        );
+    }
+
+    /// AD-AREQ10: a daemon configured with either socket of its `AH_HOME`
+    /// layout binds both, `run/` first, so a successor handed the transition
+    /// path by a predecessor that predates `run/` (or a cold start by an older
+    /// recorder) also binds `run/`; any other path is bound alone.
+    ///
+    /// @spec specs/Auto-Daemonization.md#sockets-and-ports
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_given_either_ah_home_socket_binds_both() {
+        let layout = AhHomeTaskManagerSockets::of(std::path::Path::new("/h/ah-home"));
+        let both = vec![layout.run.clone(), layout.legacy.clone()];
+        assert_eq!(
+            daemon_task_manager_socket_paths(&layout.legacy, Some(&layout)),
+            both,
+            "the transition path a predecessor names: both"
+        );
+        assert_eq!(
+            daemon_task_manager_socket_paths(&layout.run, Some(&layout)),
+            both,
+            "the default run/ path: both"
+        );
+        let custom = std::path::PathBuf::from("/h/custom/tm.sock");
+        assert_eq!(
+            daemon_task_manager_socket_paths(&custom, Some(&layout)),
+            vec![custom.clone()],
+            "a custom --task-manager-sock: alone"
+        );
+        assert_eq!(
+            daemon_task_manager_socket_paths(&layout.legacy, None),
+            vec![layout.legacy.clone()],
+            "no AH_HOME layout (AH_SOCKET_DIR set): the path alone"
+        );
+    }
+
+    /// AD-AREQ10 fallback order, against real Unix sockets: a client tries
+    /// `run/` and then the transition path. It connects to `run/` when a
+    /// daemon serves it; to the transition path when only that is served (a
+    /// daemon that predates `run/`); and to the transition path, within the
+    /// probe budget, when `run/` listens but nobody accepts on it (a socket an
+    /// in-place exec passed to an image that did not take it), which a bare
+    /// connect would not notice.
+    ///
+    /// No mocks: the "daemons" are real listeners on real paths; the one that
+    /// accepts reads the opening frame and closes the connection, as an older
+    /// daemon does on an opening frame it does not expect.
+    ///
+    /// @spec specs/Auto-Daemonization.md#sockets-and-ports
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_falls_back_from_run_to_the_transition_path() {
+        let ah_home = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let layout = AhHomeTaskManagerSockets::of(ah_home.path());
+        std::fs::create_dir_all(layout.run.parent().expect("run/")).expect("run/");
+        let budget = std::time::Duration::from_millis(500);
+        let serve = |path: &std::path::Path| {
+            let listener = std::os::unix::net::UnixListener::bind(path).expect("bind");
+            std::thread::spawn(move || {
+                // Read the opening frame, then close, as a daemon that does
+                // not expect it does.
+                for mut stream in listener.incoming().flatten() {
+                    use std::io::Read as _;
+                    let mut frame = [0u8; 64];
+                    let _ = stream.read(&mut frame);
+                }
+            });
+        };
+
+        // Only the transition path: an older daemon.
+        serve(&layout.legacy);
+        let (connected, _stream) = connect_task_manager_socket(&layout.candidates(), budget)
+            .await
+            .expect("connect");
+        assert_eq!(
+            connected, layout.legacy,
+            "an older daemon's transition path"
+        );
+
+        // run/ listens and is never accepted on.
+        let _unaccepted =
+            std::os::unix::net::UnixListener::bind(&layout.run).expect("bind run/ unaccepted");
+        let started = std::time::Instant::now();
+        let (connected, _stream) = connect_task_manager_socket(&layout.candidates(), budget)
+            .await
+            .expect("connect");
+        let took = started.elapsed();
+        assert_eq!(
+            connected, layout.legacy,
+            "an unaccepted run/ socket is skipped"
+        );
+        assert!(
+            took < budget + std::time::Duration::from_secs(1),
+            "within the probe budget: took {took:?}"
+        );
+        drop(_unaccepted);
+        std::fs::remove_file(&layout.run).expect("unlink run/");
+
+        // run/ served.
+        serve(&layout.run);
+        let (connected, _stream) = connect_task_manager_socket(&layout.candidates(), budget)
+            .await
+            .expect("connect");
+        assert_eq!(connected, layout.run, "run/ first when it is served");
     }
 
     /// A dev-mode worktree's task-manager socket is its own, in
@@ -4121,7 +4936,7 @@ mod tests {
         assert_ne!(dev, per_user, "never the per-user daemon's socket");
         assert_eq!(
             dev_with_home,
-            ah_home.path().join("task-manager.sock"),
+            ah_home.path().join("run").join("task-manager").join("task-manager.sock"),
             "AH_HOME wins"
         );
         assert_eq!(

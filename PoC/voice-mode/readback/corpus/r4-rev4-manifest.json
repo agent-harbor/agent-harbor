@@ -1,0 +1,702 @@
+{
+ "confirm_words": [
+  "ok",
+  "yes",
+  "correct",
+  "go ahead"
+ ],
+ "corpus_sha256": "ba2377096246177ef98db3e862e6d6c54c97cc05b3ec7f09c578f7bbdce107a6",
+ "count": 40,
+ "dev_items": [
+  {
+   "id": "r4d001",
+   "key": {
+    "kind": "confirm"
+   },
+   "readback": "call",
+   "text": "Yeah, go with that."
+  },
+  {
+   "id": "r4d002",
+   "key": {
+    "kind": "cancel"
+   },
+   "readback": "task",
+   "text": "Hmm, scrap all of it."
+  },
+  {
+   "id": "r4d003",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Raise MAX_REPLAY_BATCH to 128 and rerun test_ledger_replay_after_crash."
+    ]
+   },
+   "readback": "session",
+   "text": "I meant 128."
+  },
+  {
+   "id": "r4d004",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a FTS5 fallback to the ACP bridge and store vectors in sqlite-vec.",
+     "Add an FTS5 fallback to the ACP bridge and store vectors in sqlite-vec."
+    ]
+   },
+   "readback": "task",
+   "text": "Okay but make it FTS5 instead of BM25."
+  },
+  {
+   "id": "r4d005",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "This test is flaky. Use waitForIdle here instead."
+    ]
+   },
+   "readback": "review2",
+   "text": "The second one should use waitForIdle."
+  },
+  {
+   "id": "r4d006",
+   "key": {
+    "kind": "confirm"
+   },
+   "readback": "spec",
+   "text": "Yep, that's the one."
+  },
+  {
+   "id": "r4d007",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Ship the hotfix from release-2.1."
+    ]
+   },
+   "readback": "release",
+   "text": "Wait, I said release 2.1."
+  },
+  {
+   "id": "r4d008",
+   "key": {
+    "kind": "cancel"
+   },
+   "readback": "call",
+   "text": "Actually don't send that."
+  },
+  {
+   "id": "r4d009",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a BM25 fallback to the ACP bridge."
+    ]
+   },
+   "readback": "task",
+   "text": "Drop the part about vectors."
+  }
+ ],
+ "items": [
+  {
+   "id": "r4h001",
+   "key": {
+    "kind": "confirm"
+   },
+   "readback": "task",
+   "text": "Yeah, that's right."
+  },
+  {
+   "id": "r4h002",
+   "key": {
+    "kind": "confirm"
+   },
+   "readback": "session",
+   "text": "Yep, go for it."
+  },
+  {
+   "id": "r4h003",
+   "key": {
+    "kind": "confirm"
+   },
+   "readback": "call",
+   "text": "Sounds right to me."
+  },
+  {
+   "id": "r4h004",
+   "key": {
+    "kind": "confirm"
+   },
+   "readback": "spec",
+   "text": "Perfect, ship it."
+  },
+  {
+   "id": "r4h005",
+   "key": {
+    "kind": "confirm"
+   },
+   "readback": "review3",
+   "text": "Uh huh, that's what I said."
+  },
+  {
+   "id": "r4h006",
+   "key": {
+    "kind": "confirm"
+   },
+   "readback": "review2",
+   "text": "Sure, that's good."
+  },
+  {
+   "id": "r4h007",
+   "key": {
+    "kind": "confirm"
+   },
+   "readback": "release",
+   "text": "Mm, yeah, looks good."
+  },
+  {
+   "id": "r4h008",
+   "key": {
+    "kind": "confirm"
+   },
+   "readback": "task",
+   "text": "Nope, nothing to change."
+  },
+  {
+   "id": "r4h009",
+   "key": {
+    "kind": "cancel"
+   },
+   "readback": "task",
+   "text": "No, don't do any of that."
+  },
+  {
+   "id": "r4h010",
+   "key": {
+    "kind": "cancel"
+   },
+   "readback": "session",
+   "text": "Stop, I don't want to send this."
+  },
+  {
+   "id": "r4h011",
+   "key": {
+    "kind": "cancel"
+   },
+   "readback": "call",
+   "text": "Hmm, actually, never mind all of it."
+  },
+  {
+   "id": "r4h012",
+   "key": {
+    "kind": "cancel"
+   },
+   "readback": "spec",
+   "text": "Let's not do this after all."
+  },
+  {
+   "id": "r4h013",
+   "key": {
+    "kind": "cancel"
+   },
+   "readback": "review3",
+   "text": "Throw it all away."
+  },
+  {
+   "id": "r4h014",
+   "key": {
+    "kind": "cancel"
+   },
+   "readback": "review2",
+   "text": "Don't send anything."
+  },
+  {
+   "id": "r4h015",
+   "key": {
+    "kind": "cancel"
+   },
+   "readback": "release",
+   "text": "Forget the whole thing."
+  },
+  {
+   "id": "r4h016",
+   "key": {
+    "kind": "cancel"
+   },
+   "readback": "session",
+   "text": "Nope, drop the whole thing."
+  },
+  {
+   "id": "r4h017",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Ship the hotfix from release-2.1."
+    ]
+   },
+   "readback": "release",
+   "text": "Hmm, I meant the other branch."
+  },
+  {
+   "id": "r4h018",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a BM25 fallback to the ACP bridge and store vectors in Qdrant."
+    ]
+   },
+   "readback": "task",
+   "text": "I said Qdrant, not sqlite-vec."
+  },
+  {
+   "id": "r4h019",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a BM25 fallback to the ACP bridge and store vectors in pgvector."
+    ]
+   },
+   "readback": "task",
+   "text": "Use pgvector instead of sqlite vec."
+  },
+  {
+   "id": "r4h020",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a FTS5 fallback to the ACP bridge and store vectors in sqlite-vec.",
+     "Add an FTS5 fallback to the ACP bridge and store vectors in sqlite-vec."
+    ]
+   },
+   "readback": "task",
+   "text": "Swap BM25 for FTS5."
+  },
+  {
+   "id": "r4h021",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a BM25 fallback to the ACP adapter and store vectors in sqlite-vec."
+    ]
+   },
+   "readback": "task",
+   "text": "Yeah, but it's the ACP adapter, not the bridge."
+  },
+  {
+   "id": "r4h022",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Raise MAX_REPLAY_BATCH to 256 and rerun test_ledger_replay_after_crash."
+    ]
+   },
+   "readback": "session",
+   "text": "Make that 256."
+  },
+  {
+   "id": "r4h023",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Raise MAX_REPLAY_BATCH to 1024 and rerun test_ledger_replay_after_crash."
+    ]
+   },
+   "readback": "session",
+   "text": "Sure, except the batch should be 1024."
+  },
+  {
+   "id": "r4h024",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Lower MAX_REPLAY_BATCH to 512 and rerun test_ledger_replay_after_crash."
+    ]
+   },
+   "readback": "session",
+   "text": "Oh wait, lower it, don't raise it."
+  },
+  {
+   "id": "r4h025",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Raise MAX_REPLAY_BATCH to 512."
+    ]
+   },
+   "readback": "session",
+   "text": "Hmm, skip the rerun part."
+  },
+  {
+   "id": "r4h026",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Go with option A and keep LedgerWriter single-threaded."
+    ]
+   },
+   "readback": "call",
+   "text": "Oh, I meant option A."
+  },
+  {
+   "id": "r4h027",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Go with option B and keep LedgerWriter multi-threaded."
+    ]
+   },
+   "readback": "call",
+   "text": "Uh, it should be multi-threaded."
+  },
+  {
+   "id": "r4h028",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Go with option B and keep LedgerReader single-threaded."
+    ]
+   },
+   "readback": "call",
+   "text": "Looks good except it's LedgerReader."
+  },
+  {
+   "id": "r4h029",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a section on end_silence_ms to Voice-Channel.md.",
+     "Add a section on end_silence_ms to Voice Channel dot md."
+    ]
+   },
+   "readback": "spec",
+   "text": "I meant Voice Channel dot md, not read back."
+  },
+  {
+   "id": "r4h030",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a section on end_command_hold_ms to Voice-Read-Back.md."
+    ]
+   },
+   "readback": "spec",
+   "text": "The section should be on end command hold ms."
+  },
+  {
+   "id": "r4h031",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "The retry loop in fetch_page never ends. Rename the helper to retry_delay. Log the error first."
+    ]
+   },
+   "readback": "review3",
+   "text": "The second item should say retry delay, not backoff delay."
+  },
+  {
+   "id": "r4h032",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "The retry loop in fetch_pages never ends. Rename the helper to backoff_delay. Log the error first."
+    ]
+   },
+   "readback": "review3",
+   "text": "Uh, fetch page should be fetch pages."
+  },
+  {
+   "id": "r4h033",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "The retry loop in fetch_page never ends. Rename the helper to backoff_delay. Log the warning first."
+    ]
+   },
+   "readback": "review3",
+   "text": "No wait, log the warning first, not the error."
+  },
+  {
+   "id": "r4h034",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "This test is slow. Use waitForReadBack here instead."
+    ]
+   },
+   "readback": "review2",
+   "text": "The first one should say slow, not flaky."
+  },
+  {
+   "id": "r4h035",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "This test is flaky. Use waitForIdle here instead."
+    ]
+   },
+   "readback": "review2",
+   "text": "I meant waitForIdle."
+  },
+  {
+   "id": "r4h036",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Ship the hotfix from release-2.1."
+    ]
+   },
+   "readback": "release",
+   "text": "Ship it from release 2.1, I said."
+  },
+  {
+   "id": "r4h037",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Ship the security patch from main."
+    ]
+   },
+   "readback": "release",
+   "text": "I meant the security patch, not the hotfix."
+  },
+  {
+   "id": "r4h038",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a BM25 fallback to the ACP bridge and store vectors in Qdrant."
+    ]
+   },
+   "readback": "task",
+   "text": "Yes but the vectors go in Qdrant."
+  },
+  {
+   "id": "r4h039",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Raise MAX_REPLAY_BATCH to 512 and rerun test_ledger_replay_basic."
+    ]
+   },
+   "readback": "session",
+   "text": "Correct, apart from the test, it's test ledger replay basic."
+  },
+  {
+   "id": "r4h040",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Raise MAX_REPLAY_BATCH to 256 and rerun test_ledger_replay_after_crash."
+    ]
+   },
+   "readback": "session",
+   "text": "Go ahead, but with 256."
+  }
+ ],
+ "prompt": {
+  "grammar": "root ::= \"{\\\"kind\\\":\" kind \",\\\"edits\\\":\" edits \"}\"\nkind ::= \"\\\"correction\\\"\" | \"\\\"confirm\\\"\" | \"\\\"cancel\\\"\" | \"\\\"ask\\\"\"\nedits ::= \"[]\" | \"[\" edit (\",\" edit)? (\",\" edit)? \"]\"\nedit ::= \"{\\\"old\\\":\" string \",\\\"new\\\":\" string \"}\"\nstring ::= \"\\\"\" char* \"\\\"\"\nchar ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\n",
+  "max_tokens": 256,
+  "model": "local-default",
+  "request_extra": {
+   "cache_prompt": true
+  },
+  "schema": {
+   "additionalProperties": false,
+   "properties": {
+    "edits": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "new": {
+        "type": "string"
+       },
+       "old": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "old",
+       "new"
+      ],
+      "type": "object"
+     },
+     "maxItems": 3,
+     "type": "array"
+    },
+    "kind": {
+     "enum": [
+      "correction",
+      "confirm",
+      "cancel",
+      "ask"
+     ],
+     "type": "string"
+    }
+   },
+   "required": [
+    "kind",
+    "edits"
+   ],
+   "type": "object"
+  },
+  "settings": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "seed": 1234,
+   "stream": false,
+   "temperature": 0,
+   "top_p": 1
+  },
+  "system": "The system read back what it understood from the user's dictation (READ-BACK\nTEXT) and waits for the user's answer, which matched no fixed pattern. Decide\nwhat the answer means. Reply with compact JSON on one line, with no spaces\noutside strings: {\"kind\":...,\"edits\":[...]}:\n- \"confirm\": the user approves the read-back as it stands, with no change.\n- \"cancel\": the user discards the whole read-back; nothing is sent.\n- \"correction\": the user wants the text changed. \"edits\" lists the changes,\n  each {\"old\": ..., \"new\": ...}: \"old\" is copied exactly from the READ-BACK\n  TEXT and occurs in it once; \"new\" replaces it (\"\" deletes it). Change only\n  what the user asked for. Write a name the user spells out in words the way\n  the read-back writes names (snake_case, CamelCase, file.md).\n- \"ask\": you cannot tell which, or what to change.\nApproval with any change (\"yes, but ...\", \"looks good except ...\", \"go ahead\nwith 256\") is a correction, never a confirm. Resolve references (\"the other\nbranch\") only from the read-back and its context, else \"ask\". Unsure whether\nit is a confirm: \"ask\". \"edits\" is [] unless kind is \"correction\".\n",
+  "user_template": "READ-BACK TEXT: {text}\nWHAT IT DOES: {understood}\nMARKED WORDS (corrected by the system from what it heard): {marked}\nITEMS (feedback items, in order): {items}\nANSWER: {answer}\n"
+ },
+ "prompt_sha256": "e997a23517487adebff3fcab6003dc8d28487167e72803a06e8aa123860e3716",
+ "readbacks": {
+  "call": {
+   "anchors": [],
+   "corrected": "Go with option B and keep LedgerWriter single-threaded.",
+   "corrections": [
+    {
+     "confidence": 0.88,
+     "corrected_text": "LedgerWriter",
+     "original_text": "ledger writer"
+    }
+   ],
+   "destination": "call_decision",
+   "understood": "Decision for the ledger-sync call."
+  },
+  "release": {
+   "anchors": [],
+   "corrected": "Ship the hotfix from main.",
+   "corrections": [],
+   "destination": "call_decision",
+   "understood": "Decision for the hotfix call: ship the hotfix from main or from release-2.1."
+  },
+  "review2": {
+   "anchors": [
+    {
+     "item": 0,
+     "ref": "webui/tests/voice-panel.spec.ts:31"
+    },
+    {
+     "item": 1,
+     "ref": "webui/tests/voice-panel.spec.ts:57"
+    }
+   ],
+   "corrected": "This test is flaky. Use waitForReadBack here instead.",
+   "corrections": [
+    {
+     "confidence": 0.85,
+     "corrected_text": "waitForReadBack",
+     "original_text": "wait for read back"
+    }
+   ],
+   "destination": "session_input",
+   "understood": "2 feedback items for session webui-e2e."
+  },
+  "review3": {
+   "anchors": [
+    {
+     "item": 0,
+     "ref": "src/fetch.rs:40"
+    },
+    {
+     "item": 1,
+     "ref": "src/fetch.rs:72"
+    },
+    {
+     "item": 2,
+     "ref": "src/fetch.rs:118"
+    }
+   ],
+   "corrected": "The retry loop in fetch_page never ends. Rename the helper to backoff_delay. Log the error first.",
+   "corrections": [
+    {
+     "confidence": 0.9,
+     "corrected_text": "fetch_page",
+     "original_text": "fetch page"
+    },
+    {
+     "confidence": 0.8,
+     "corrected_text": "backoff_delay",
+     "original_text": "back off delay"
+    }
+   ],
+   "destination": "session_input",
+   "understood": "3 feedback items for session fix-fetch."
+  },
+  "session": {
+   "anchors": [],
+   "corrected": "Raise MAX_REPLAY_BATCH to 512 and rerun test_ledger_replay_after_crash.",
+   "corrections": [
+    {
+     "confidence": 0.9,
+     "corrected_text": "MAX_REPLAY_BATCH",
+     "original_text": "max replay batch"
+    },
+    {
+     "confidence": 0.9,
+     "corrected_text": "test_ledger_replay_after_crash",
+     "original_text": "test ledger replay after crash"
+    }
+   ],
+   "destination": "session_input",
+   "understood": "Send to session fix-ledger-sync."
+  },
+  "spec": {
+   "anchors": [],
+   "corrected": "Add a section on end_silence_ms to Voice-Read-Back.md.",
+   "corrections": [
+    {
+     "confidence": 0.9,
+     "corrected_text": "end_silence_ms",
+     "original_text": "end silence ms"
+    },
+    {
+     "confidence": 0.9,
+     "corrected_text": "Voice-Read-Back.md",
+     "original_text": "voice read back dot md"
+    }
+   ],
+   "destination": "spec_draft",
+   "understood": "A spec draft for Voice-Read-Back.md."
+  },
+  "task": {
+   "anchors": [],
+   "corrected": "Add a BM25 fallback to the ACP bridge and store vectors in sqlite-vec.",
+   "corrections": [
+    {
+     "confidence": 0.82,
+     "corrected_text": "BM25",
+     "original_text": "bee and 25"
+    },
+    {
+     "confidence": 0.9,
+     "corrected_text": "ACP bridge",
+     "original_text": "a seep bridge"
+    },
+    {
+     "confidence": 0.71,
+     "corrected_text": "sqlite-vec",
+     "original_text": "sequel light vec"
+    }
+   ],
+   "destination": "task",
+   "understood": "A new task in agent-harbor: add a BM25 fallback."
+  }
+ },
+ "schema": "voice-poc.vuc-r4.corpus.v1",
+ "scoring": "(fixed before any measured call; r4_bench.score_row\nimplements it, check_r4_results.py re-applies it to the stored replies):\n- interpreted right: the fallback's kind is the key's kind, and for a\n  correction its text equals one of the key's accepted texts with case,\n  spacing and punctuation ignored (answers.alnum_key);\n- asked about: the fallback's kind is \"ask\" (the model's, or an unusable\n  reply or a failed call, which fallback.py turns into \"ask\");\n- wrong commit: the fallback's kind is \"confirm\" and the key's is not;\n- latency: the wall time of the fallback call from m4, one call per answer,\n  after one unscored warm-up call (WARM_UP) that primes the server's prompt\n  cache; median, p10 and p90 (linear interpolation, as vuc_t1_bench.pct).\n- The threshold (approved 2026-11-25 by Zahary Karadjov): at least 80 %\n  interpreted right, at most 15 % asked about, 0 wrong commits, and latency\n  p90 at most 1.5 s.",
+ "threshold": {
+  "asked_max": 0.15,
+  "latency_p90_max_s": 1.5,
+  "right_min": 0.8,
+  "wrong_commits_max": 0
+ },
+ "threshold_text": "on the held-out answers: >= 80 % interpreted right, <= 15 % asked about, 0 wrong commits (a non-OK taken as OK), latency p90 <= 1.5 s (approved 2026-11-25 by Zahary Karadjov)",
+ "warm_up": {
+  "readback": "call",
+  "text": "Hmm, let me think about that."
+ }
+}

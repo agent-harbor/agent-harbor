@@ -609,6 +609,29 @@ pub trait FsSnapshotProvider: Send + Sync {
         let _ = token;
         Ok(())
     }
+
+    /// How a process enters the workspace prepared under `token`, when a
+    /// directory is not enough: the daemon endpoint and daemon branch id of
+    /// an AgentHarborFS interpose branch, which only processes bound to it
+    /// through the interpose shim see (`specs/CLI/snapshot.md`
+    /// § `ah branch exec`, "Branches isolated by process interposition").
+    /// Asked before [`Self::release_cleanup_ownership`], while the provider
+    /// still holds the workspace. `None` for every provider whose working
+    /// copy is a directory.
+    fn interpose_binding(&self, token: &str) -> Option<InterposeBinding> {
+        let _ = token;
+        None
+    }
+}
+
+/// The binding of an AgentHarborFS interpose workspace
+/// ([`FsSnapshotProvider::interpose_binding`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterposeBinding {
+    /// The daemon endpoint (a Unix socket) the shim connects to.
+    pub endpoint: PathBuf,
+    /// The daemon's own id of the branch the shim binds to.
+    pub branch_id: String,
 }
 
 #[cfg(test)]

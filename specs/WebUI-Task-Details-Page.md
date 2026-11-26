@@ -1553,6 +1553,10 @@ that every feed uses.
   the tooltip and the accessible name
   ([activity-feed.md FEED-51](Design-System/WebUI/activity-feed.md)).
 
+## The contraction record
+
+A session started from a named starting point shows its **contraction record** in a **Contraction** card right after the STARTED event at the top of the activity timeline. The page reads it once per focused session from the admitted contract (`GET /api/v1/sessions/{id}/execution-contract`, `contract.contraction`; [Named Starting Points](Named-Starting-Points.md) § "A contracted session (NSP4)"), never polls it, and does not wait on it. The card names the starting point, its cache mode and the remaining repositories, and lists each removed repository with why it was removed, in the canonical words of the record (`removed <repository>: <reason>`, the reason being admission's `removalReasons[repository]`, else the record's `reason`); a session over the full selection reads "full selection: nothing removed". The removed and rebuilt artifacts are behind the card's expand control. A session without a contract (`404`), or without a contraction, shows no card. Covered by `webui/e2e-tests/tests/nsp5-task-details-contraction.spec.ts`.
+
 ## Re-evaluation against the story design (2026-11-05)
 
 The operator prefers the Storybook page designs and asked that the page View

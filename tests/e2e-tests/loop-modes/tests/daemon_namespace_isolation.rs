@@ -142,6 +142,8 @@ struct ProcessIdentity {
 fn refresh_process(pid: u32) -> System {
     let mut system = System::new();
     let pids = [SysPid::from_u32(pid)];
+    // Test: reads the daemon's environment and status (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&pids),
         true,
@@ -175,6 +177,8 @@ fn process_identity_is_live(identity: ProcessIdentity) -> bool {
 fn process_environment(pid: u32) -> Result<Vec<OsString>> {
     let mut system = System::new();
     let pids = [SysPid::from_u32(pid)];
+    // Test: reads the daemon's environment and status (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&pids),
         true,

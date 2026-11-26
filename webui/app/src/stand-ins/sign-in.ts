@@ -15,8 +15,10 @@ import type { SignInPageServices } from '../pages/sign-in/services';
 
 export interface StandInSignInOptions {
   methods?: Partial<SignInMethods> | 'unreachable';
-  password?: PasswordSignInOutcome | 'unreachable';
-  passkey?: PasskeyOutcome;
+  /** `pending`: the hub never answers (the request stays in flight). */
+  password?: PasswordSignInOutcome | 'unreachable' | 'pending';
+  /** `pending`: the browser's passkey prompt stays open. */
+  passkey?: PasskeyOutcome | 'pending';
   enrol?: EnrolOutcome;
   /** The page's address (default: `https://hub.example.test/auth/password`). */
   url?: string;
@@ -48,9 +50,13 @@ export function createStandInSignInServices(options: StandInSignInOptions = {}):
     submitPassword: async (password, keepSignedIn) => {
       sent.push({ password, keepSignedIn });
       if (options.password === 'unreachable') throw new Error('unreachable');
+      if (options.password === 'pending') return new Promise<never>(() => undefined);
       return options.password ?? { kind: 'signed-in' };
     },
-    signInWithPasskey: async () => options.passkey ?? { kind: 'signed-in' },
+    signInWithPasskey: async () => {
+      if (options.passkey === 'pending') return new Promise<never>(() => undefined);
+      return options.passkey ?? { kind: 'signed-in' };
+    },
     enrolPasskey: async () => options.enrol ?? { kind: 'enrolled', id: 'pk-1' },
     location: {
       url: () => new URL(url),

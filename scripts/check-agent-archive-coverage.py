@@ -77,6 +77,9 @@ TOOLS: Sequence[tuple[str, str, str]] = (
     ("DIY_COPILOT_VERSIONS", "copilot", "copilot"),
     ("DIY_AMP_VERSIONS", "amp", "amp"),
     ("DIY_GROK_VERSIONS", "grok", "grok"),
+    # MiniMax Code has no Windows DIY install, so no env key matches; the
+    # window is nix/agent-versions.nix's alone (MiniMax Code campaign M21).
+    ("DIY_MINIMAX_CODE_VERSIONS", "minimax-code", "minimax-code"),
 )
 
 # Known gated slugs (for the NO-JUNK unknown-slug check).
@@ -126,13 +129,6 @@ ALLOWLIST_SLUGS: dict[str, set[str]] = {
     # M6). ZCode has no rolling window in nix/agent-versions.nix until that
     # campaign's M21; M21 moves `zcode` into TOOLS and drops this entry.
     "zcode": {"0.18.0"},
-    # MiniMax Code 0.7.6: the tools of the real CLI's first /v1/messages
-    # request in an ACP session (`ask_user` included; a headless `exec` turn
-    # omits it), the capability evidence for QuestionAgent::MinimaxCode
-    # (milestones/2026-11-23-MiniMax-Code-Integration.milestones.org M12).
-    # MiniMax Code has no rolling window in nix/agent-versions.nix until that
-    # campaign's M21; M21 moves `minimax-code` into TOOLS and drops this entry.
-    "minimax-code": {"0.7.6"},
 }
 
 # Agents intentionally EXEMPT from the archive gate entirely, with rationale.

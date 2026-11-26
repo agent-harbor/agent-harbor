@@ -301,13 +301,17 @@ worker busy period, as JSON and as a table. A request is measured by its
 start; one still open when the run's drain ends counts as incomplete. The full
 run is made on reference-class hardware before a change to a hot path lands.
 
-A scaled-down run (factor 0.05) is part of CI, gated against the stored
-baseline of the CI host. A path regresses when its p99 rises more than 25 %
-over the baseline's, or when the requests it leaves incomplete per run rise by
-more than max(1, 10 %) over the baseline's (both counts jitter between runs). Incomplete requests are a property of today's hub (the
+A scaled-down run (factor 0.05, with a fleet daemon's upload shape) is part of
+CI, gated against the stored baseline of the CI host; a run is compared only
+with a baseline of the same workload. A path regresses when its p99 rises more than 25 %
+over the baseline's, or when the requests it leaves incomplete, or that hit the load
+generator's client timeout (`timed_out`, counted apart from errors), rise per
+run by more than max(1, 10 %) over the baseline's (the counts jitter between
+runs). Incomplete and timed-out requests are a property of today's hub (the
 pathology this work tracks), so a first baseline is stored with them. A run in
-which a path's error rate is over 1 % is never stored: that is a broken harness
-or setup. An improvement (fewer incomplete requests, a lower p99) never fails
+which a gated path's error rate is over 1 % is never stored: that is a broken
+harness or setup. (A path measured fewer than 50 times per run is not gated, on
+its errors either.) An improvement (fewer incomplete or timed-out requests, a lower p99) never fails
 and is reported as one. The baseline follows an improvement only through a
 manual re-baselining (`workflow_dispatch` with `update_baseline`), never
 automatically, so a lucky run never becomes the reference. Until this
@@ -999,6 +1003,7 @@ Notes:
 - `prompt` is a required non-empty text string in the current REST contract. Use `contextFiles` or `taskContextFiles` for additional workspace context; multi-modal ACP content blocks are not accepted by REST task creation.
 
 - ✓ **Admission** ([Execution Profiles](../Execution-Profiles.md#admission), WA5). `executionProfile` (optional `{ profile?, revision?, overrides? }`) names the execution profile the task runs under — its configuration layers in the caller's organization, team and (when `workspace.id` names one) workspace scope, or a published revision of the caller's team — and the launch's explicit overrides of it. The request's inline fields resolve together with it; a field set both inline and by the profile without an override is refused as `ambiguous-field`, and an empty `agents` list leaves the agent to the profile. The resolved contract is authorized against what holds now (the workspace, the pinned sandbox profile, untrusted layers, the dependency closure against the repository grant, credential release) and persisted before the task row exists; everything the server does next works on the request rebuilt from it. A refusal is `422` `{ "error": "admission_refused", "detail", "diagnostics": [FieldDiagnostic] }`. `Idempotency-Key` makes a retry run under the contract it was admitted with: `200` with the original task, or the task created under the persisted contract when the original stopped before its task existed; changed configuration defaults do not apply, and the same key with a different request is `409`. `GET /api/v1/tasks/{id}/execution-contract` returns the task's `ExecutionContractRecord`.
+- ✓ **Launch from a named starting point** ([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5), NSP5). `executionProfile.namedStartingPoint` (`{ name, contraction?: "accept" | "decline", inheritsFromSession?, configuredAccounts?: [{ agent, name, provider? }] }`) starts the task's session from the current publication of the starting point `name` of the task's workspace. Admission offers the largest selection of its closure the agent is admissible on (by the accounts the server holds for the agent in its credential registry, narrowed by `configuredAccounts` when sent, and the repositories' `[repo.llm-policy]`; NSP-AREQ12) and records it in the contract's `contraction` (`removedRepositories`, `removalReasons`, `reason`); `422` diagnostics on `executionProfile.namedStartingPoint`: `unknown-starting-point`, `contraction-cuts-dependency` (naming each `repository → dependency` edge), `contraction-declined` (the offered record in the message), `session-accounts-undetermined` (the server cannot determine the accounts of the session's agent: the request carries `llmProvider`, names no single known agent, or the server holds no credential registry or no active account of the agent; never admitted on the full selection), `reported-accounts-not-held` (`configuredAccounts` names none of the server's accounts of the agent; labels only narrow), `named-starting-point-conflicts-with-starting-point` (the request also selects another starting point with `fromSnapshot` or the profile's `starting-point`; a `repo.url` is accepted, and the executor selects no starting point on top of the view), `session-history-undetermined` (a session of the inherited lineage is absent, has no admitted contract, or records no policy, contraction or closure to read its exposure from; never read as an empty history), and RAR3's `disjoint-repository-llm-policy` on `repositories` for an inherited transcript that has seen a removed repository — the history of the session the task's `parentSessionId` names (recorded as the session it forks from), and transitively of every session the server records it as spawned by, forked from or continuing, is inherited whether or not `inheritsFromSession` names it. The session's contraction is read with `GET /api/v1/sessions/{id}/execution-contract` (`contract.contraction`).
 
 - `extensions` is an optional `ExtensionsRequest` (serde default — omitting it falls through to the layered/database defaults, exactly as `manager.auto_answer` is carried on `CreateTaskRequest`). It carries the per-task [Extensions](../Extensions.md) selection:
 
@@ -2843,6 +2848,168 @@ loop's decision point and an agentic campaign manager all claim here.
   evaluation in flight, ends every claim too.
 - A claim never refuses the operator: their answer ends the item and the
   claim with it.
+- Checking that the item waits costs that item, not the inbox (Hub Hot-Path
+  Performance HHP-M3): the item id names its session and the start of its
+  wait, so the server reads that session's wait state. An item of a session
+  paused on a budget cap is folded with the others paused on the cap into one
+  item named after one of them, and only for it is the whole inbox read.
+
+<a id="inbox-stream"></a>
+
+#### The inbox stream
+
+- `GET /api/v1/inbox/events`
+
+Server-Sent Events that tell a reader of `GET /api/v1/inbox` when to read it
+again, so that no reader polls it (Hub Hot-Path Performance HHP-M3, the "push,
+not poll" rule of [§ Hot-path performance architecture](#hot-path-performance-architecture);
+shape agreed with the Manager's evaluation scheduler, FM25, 2026-11-24). It
+accepts the same credentials, scoping and `org_id`/`project_id` filters as
+`GET /api/v1/inbox`, a daemon's fleet credential among them, over a
+long-lived connection. A keep-alive comment is sent every 15 s.
+
+The stream notifies; it does not carry items. Ranking moves with time (cache
+warmth, budget windows), so only a fresh read orders them. A reader:
+
+1. connects, and reads `GET /api/v1/inbox` on the first frame, a `resync`;
+2. reads it again on every `changed` frame, and at the `nextChangeAt` the
+   last frame or read gave;
+3. while the stream is down, reconnects, and polls at most every 60 s.
+
+Frames (`id` is `<epoch>:<seq>`; `seq` counts the connection's frames from
+1; the epoch is the server process'):
+
+```text
+event: resync
+id: 3f6c2a9d1e0b4c77:1
+data: {"epoch":"3f6c2a9d1e0b4c77","seq":1,"reason":"connected","nextChangeAt":"2026-11-24T21:03:40Z"}
+
+event: changed
+id: 3f6c2a9d1e0b4c77:2
+data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@1793826000000"],"claims":["01HW0A2…@1793826400000"],"reasons":["left","claim"],"nextChangeAt":"2026-11-24T21:03:40Z"}
+```
+
+- `resync`: read the inbox again. `reason` is `connected` (a new connection),
+  `reconnected` (the request carried a `Last-Event-ID`: the stream keeps no
+  history of a reader's inbox, so every reconnection, of this epoch or
+  another, starts over) or `recovered` (the inbox could not be read for a
+  while, and can again).
+- `changed`: the caller's inbox differs from what the previous frame
+  described. `entered` lists the items listed now that were not; `left` the
+  items no longer listed, whatever ended them (answered, dismissed, the
+  session ended or deleted, folded into a budget item), so a scheduler ends
+  its claim on them at once; `claims` the items still listed whose claim was
+  taken, renewed, released or lapsed. `reasons` names the kinds of change
+  (`entered`, `left`, `claim`, and `rank` for a change of order or of
+  `nextChangeAt`). Empty lists are omitted.
+- The server reads the caller's inbox when something that can change it
+  happens (an event that changes what a session waits on, a session's status,
+  a claim, `nextChangeAt`, a claim's lapse, and at the latest every 30 s),
+  gathering a burst for 250 ms and reading at most once a second per
+  connection; that read costs the waiting items, not the history. A frame is
+  sent only when something changed.
+- On a daemon whose `GET /api/v1/inbox` merges its fleet's items, the stream
+  covers the daemon's own items; each fleet server's own stream covers its
+  items.
+
+<a id="inbox-cursors"></a>
+
+#### Inbox cursors (FES-M0 for FES-M13)
+
+<!-- cspell:ignore asynchronity (the operator's word, quoted verbatim) -->
+
+> **Status:** ✓ FES-AREQ11 and the cursor contract below approved by the
+> operator, 2026-11-26. The latency mechanism in § Fast Next and Prev is ☐
+> proposed, awaiting operator approval. Not implemented yet: FES-M13 of
+> `milestones/2026-11-03-Front-End-Surfaces.milestones.org` builds it. It gives
+> the shared cursor of [Inbox-Prioritization.md § CLI and Streaming](../Inbox-Prioritization.md#cli-and-streaming)
+> ("server state per user: the item it is on and the items it visited") a wire
+> contract, so that every front-end walks the inbox with one cursor.
+>
+> OPERATOR DIRECTION (2026-11-26, Note 349): FES-AREQ11 approved; one walk per
+> user across devices; Prev at the first item wraps to the last. On FES-AREQ11,
+> verbatim: "Server-side cursors are fine, but ideally they won't slow down the
+> transitions. Either the server will hand in advance what the client should
+> switch to on the next few next/prev presses or we introduce some
+> asynchronity in the book-keeping to keep it fast."
+
+**✓ FES-AREQ11: Any front-end continues the operator's walk through the inbox
+where another left off** (approved, operator, 2026-11-26). Why: the operator
+moves between the WebUI, the TUI, a terminal and CodeTracer and expects Next and
+Prev to mean the same thing in each. Observed: pressing Next in the WebUI and
+then Next in CodeTracer opens the second item in the inbox's order, not the
+first again; Prev in CodeTracer then returns to the first.
+
+**Design requirement (from the operator's direction of 2026-11-26): a Next or
+Prev press never waits on a server round-trip.** The front-end switches to the
+next item at once, from what it already holds; the server's bookkeeping follows
+asynchronously. Serves: FES-AREQ11.
+
+- `POST /api/v1/inbox/cursors/{name}/next`
+- `POST /api/v1/inbox/cursors/{name}/prev`
+
+Same credentials, scoping and `org_id`/`project_id` filters as
+`GET /api/v1/inbox`. `{name}` names a cursor of the caller: `default` is the
+caller's one walk through the inbox, shared by all of the caller's devices and
+front-ends (operator, 2026-11-26), and any other name (`[a-z0-9-]{1,64}`) is a
+cursor a tool keeps for itself. A cursor is created on first use, holds the item
+it is on and the stack of items it visited, and lives in the server's store, so
+it survives a restart. Serves: FES-AREQ11.
+
+- `next` moves to the first item of the selector's current order
+  ([§ Next-Item Selector](../Inbox-Prioritization.md#next-item-selector)) that is
+  not the item the cursor is on, and pushes the item it was on onto the visited
+  stack. With no other item waiting the cursor is unchanged and `item` is
+  `null`.
+- `prev` pops the visited stack to the most recent item that is still listed,
+  skipping and discarding items that left the inbox (answered, dismissed, their
+  session deleted). At the first item, with nothing left on the stack, it wraps
+  to the last item of the selector's current order (operator, 2026-11-26).
+  With no item at all, `item` is `null`.
+- An item that leaves the inbox stays on no cursor: a cursor on it moves to
+  nothing, and the next `next` starts from the top of the order.
+- The answer is `200` with
+  `{"item": <the inbox item, as GET /api/v1/inbox lists it> | null, "visitedDepth": <n>, "cursorVersion": <n>, "ahead": {...}}`
+  (`ahead`: see below).
+- A move is told to other readers by the inbox stream: a `changed` frame with
+  `reasons: ["cursor"]` and `cursors: [{"name", "itemId", "cursorVersion"}]` on
+  each of the caller's streams, so a front-end showing the cursor's item
+  follows a move made in another (Serves: FES-AREQ11).
+- The mock server serves both endpoints for fleet scenarios
+  ([Scenario-Format.md § Fleet scenarios](../Scenario-Format.md#fleet-scenarios-fes-m0)).
+
+##### Fast Next and Prev (☐ proposed, awaiting operator approval)
+
+Serves: the design requirement above, and FES-AREQ11.
+
+1. **Targets in advance.** Every cursor answer, every `GET /api/v1/inbox`
+   response read with `?cursor=<name>`, and every `changed` frame with a
+   `cursor` reason carry `ahead`:
+   `{"next": [<item id>, …], "prev": [<item id>, …], "basedOn": <cursorVersion>}`,
+   the ids the next three `next` presses and the next three `prev` presses
+   would land on if nothing changed in between, computed with the same rules
+   (the selector's order, the visited stack, the wrap). The items themselves are
+   the ones the reader already holds from `GET /api/v1/inbox`.
+2. **The press is local.** On Next or Prev the front-end switches at once to
+   the first id of `ahead.next` or `ahead.prev`, shifts its local `ahead`, and
+   sends the matching `POST …/next` or `…/prev` with
+   `{"expectedVersion": <the cursorVersion its ahead was based on>, "landedOn": <the id it switched to>}`
+   without waiting for the answer. Presses made before an answer arrives queue in
+   order behind it; with three ids each way a burst of up to three presses never
+   waits.
+3. **Reconciled on the stream.** The server applies the move, records
+   `landedOn` as the cursor's item when `expectedVersion` is current (so the
+   server agrees with what the operator sees), and otherwise applies its own
+   rules from the current state. Either way it bumps `cursorVersion` and sends
+   the new position and `ahead` on the inbox stream. A front-end whose screen
+   differs from the reconciled item does not jump away from what the operator is
+   reading: it keeps the item on screen, takes the new `ahead`, and the next
+   press continues from the server's position.
+4. **Empty or stale ahead.** When `ahead` in a direction is empty (the reader
+   has pressed past it, or the inbox changed under it) the press waits for the
+   answer, the one case where it does; the front-end shows the press as pending.
+   This happens only on bursts longer than three presses or right after a
+   change to the inbox.
 
 <a id="viewing-heartbeat"></a>
 
@@ -3035,7 +3202,8 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   held call needs one capability, which the server selects from the rule in its
   own Extension store and the trusted option values (a `capability` in the
   request is ignored). The server resolves the call's effect for its capability
-  and tier: `denied` is `403` `capability-denied` and holds nothing;
+  and tier: `denied` is `403` `capability-denied` and holds nothing (its
+  `errors` name `capability`, `key` and `policy_revision`);
   `unattended` within the entry's limits settles the proposal by the policy
   (`decision.kind = policy`); `approval` holds it for a person or a covering
   session grant. The route also accepts a read-tier tool whose effect is
@@ -3254,6 +3422,33 @@ by the request so a replay refreshes the same entry rather than adding one.
 - `GET /api/v1/sessions/{id}/logs?tail=1000` → historical logs: the session's `log` entries and, for a session run under a terminal, its terminal output rendered from its `recording.ahr` (one `info` entry per non-blank rendered line, stamped with when the line was first painted), merged in time order. An interactive agent writes no `log` entry of its own — it talks to its user through its terminal only — so for it the terminal output is the log.
 - `GET /api/v1/sessions/{id}/participants` → the live roster and presence ([Session-Sharing.md § Roster, presence, and authority](../Session-Sharing.md#roster-presence-and-authority)): `{"session_id", "participants": [<RosterEntry>], "attachments": [{"attachment_id", "role": "viewer" | "driver", "relayed", "launch_terminal", "connected_at"}]}`. `participants` is folded from the recorded participant events and always holds the Owner (an active `owner` entry when none was recorded). `attachments` lists the terminals attached to the session right now — read-only ones as `viewer`, read-write ones as `driver`; `launch_terminal` marks the terminal a foreground launch runs in, `relayed` one a server relays from the session's machine — and is never recorded. A direct session's answer is its origin's, asked over the daemon reverse stream (`participants` request), `503 origin_unreachable` while it cannot be reached.
 - `GET /api/v1/sessions/{id}/events` (SSE) → live status, logs, and milestones.
+  - **Resume by id.** Every `session` frame carries an `id`. Resume with the
+    `Last-Event-ID` header, or `?after=<id>` / `?from=<id>` (the query wins, even
+    malformed; `0` or a malformed id starts from the first event): the stream
+    sends exactly the events after that id, in the session's order, then live
+    ones, with no gap and no duplicate. Ids are **opaque**: ordered, and stable
+    for a session, but a client only echoes the last one it holds. They are
+    written `"<seq>"` or `"<seq>.<sub>"` (HHP-M4: on a direct session the hub's own
+    events are numbered after the uploaded event they follow). A session that
+    still has its in-memory topic is served the recent past from memory; older
+    history is read once. An id the session never had (another hub's, or one
+    from before this numbering) replays the session from its start.
+  - **`lagged`.** A follower that falls behind the session's live stream is sent
+    an event of type `lagged` with data `{"after": "<id>"}` (`null` when it held
+    nothing yet), the last id the stream passed in the session's order; the
+    stream then resumes after it, from memory or from history. A client needs no
+    action; one that keeps derived state may treat it as "events after `after`
+    follow".
+  - **`?kinds=<type>,<type>,…`** keeps only the events of those wire types (the
+    `type` field: `llm_usage`, `status`, `log`, …), on history, live events and
+    the remote proxy's usage records alike, before they are encoded. An unknown
+    type is `400`, naming the valid ones. A filtered stream's ids are still the
+    session's: its `Last-Event-ID` resumes strictly after that event in the
+    session's order, so a reconnect replays nothing the filter passed over and
+    loses no event it keeps, also after a `lagged` resume. A usage feed that
+    keeps only usage records reconnects with
+    `?kinds=llm_usage` and `Last-Event-ID` and costs only the records it missed
+    (ah-redundancy-audit R4).
 - `GET /api/v1/sessions/{id}/events?type=thought,file_edit&page=1&perPage=50` → paginated historical events with filtering.
 - `GET /api/v1/sessions/{id}/events?since=2025-01-01T12:00:00Z&until=2025-01-01T13:00:00Z` → events within time range.
 
@@ -3548,6 +3743,18 @@ Frames:
 - `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
 
 The cursor can also be passed as `?from=` or the `Last-Event-ID` header (the query wins). A server whose session store keeps no journal answers `501`.
+
+_Amendment (FES-M0 for FES-M2, ✓ approved by the operator, 2026-11-26):_ direct
+sessions (`PUT /sessions/{id}/direct`) appear on this feed like any other:
+`session_created` on first registration, `session_status_changed` /
+`session_completed` when a re-registration changes the status, and
+`session_removed` when the session is deleted; nothing is written into the
+origin's recording. Every `lifecycle` frame, and every row of
+`GET /api/v1/sessions`, carries `originFrontEnd` (`cli`, `ah-lite`, `webui`,
+`tui`, `manager`, an extension's front-end id, or `unknown` for sessions
+recorded before the field). See
+[Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
+(FES-AREQ9, FES-AREQ10).
 
 #### Session Recording Upstream (M10)
 
@@ -6104,6 +6311,22 @@ Every replica of a deployment signs them with the deployment's
   that executor is not connected they answer
   `503 {"code": "executor_unavailable"}`, never the server's own disk
   ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+  A sub-session whose ancestry includes a session prepared from a named
+  starting point (the task was launched with
+  `executionProfile.namedStartingPoint`, or a session it names in
+  `parentSessionIds` or `continuesFrom`, or one the server records any of
+  them as spawned by, forked from or continuing, was) is refused with `422`
+  and the diagnostic `named-starting-point-sub-sessions-unsupported` on
+  `(lineage)`, as is one whose ancestry the server cannot determine; nothing
+  is reserved, recorded or placed
+  ([Named Starting Points](../Named-Starting-Points.md#eligibility-at-admission-nsp5),
+  "Sub-sessions under a named starting-point session"). The same refusal
+  applies to a task-graph node (`PUT /api/v1/tasks/{id}/graph`), which fails
+  with the diagnostic in its error, and to a session operation
+  (`POST /api/v1/tasks/{id}/operations`, kind `session`, and an operation's
+  execution session), which fails with `dispatch_failed` whose detail
+  carries the diagnostic. Developer-machine contraction (focus only) records
+  no contraction on the server and is unaffected.
 - `GET /api/v1/tasks/{id}/loop-state` - read task loop state. The response body
   includes `stateJson` and `etag`, and the HTTP response carries the same ETag.
 - `PUT /api/v1/tasks/{id}/loop-state` - write task loop state. Requires

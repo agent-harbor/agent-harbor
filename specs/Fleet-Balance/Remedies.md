@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-25
+last_updated: 2026-11-26
 ---
 
 <!-- cspell:ignore autonous resounable -- the operator's verbatim quotes keep their typos -->
@@ -199,6 +199,17 @@ limit": it has its own line under a **Going to waste** label below them
 (under "Nothing to do: this is a healthy load." near the limit), and it
 does not count against condition 4.
 
+**Away hours' unused capacity is waste** (_amended 2026-11-26_, the
+operator: "what truly was wasted was the CPU capacity for example. The
+things that triggered the suggestion of the remedy in the first place.").
+While `operator.away_work` is offered, its remedy line stays the action
+("… plan for them") and the resources whose unused share raised it are listed
+as going to waste, in their own terms: "Machine capacity unused while
+you're away, about 45 session-hours a night", "Inference quota unused
+while you're away, …" ([Away-Hours.md → Going to waste](Away-Hours.md#going-to-waste)).
+They follow the perishable surplus in the list, so the summary never says
+"Nothing is going to waste" while the away remedy is open.
+
 At `remedies-left` (_amended 2026-11-25_), the operator already gives a
 full load and the manager already resolves most items, but the fleet has
 not reached the limit: the bottleneck sentence stands, `backlog.unblock` is
@@ -272,7 +283,7 @@ when all of these hold:
 - it is free, or it costs money under a **remedy policy** (below);
 - it is reversible or self-limiting, such as a rental that auto-stops when idle;
 - the principal that runs it holds the grants it needs, such as `task.create`
-  for a hunting campaign started by the fleet manager
+  for a planning session started by the fleet manager
   ([Organizational-Context.md → Request categories](../Organizational-Context.md#request-categories)).
 
 ## Spend authority

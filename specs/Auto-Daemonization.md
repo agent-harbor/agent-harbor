@@ -413,6 +413,203 @@ Two things are design, recorded in
   grows at most linearly, and the hub sees one connection per daemon, not
   one per wrapper.
 
+### AD-AREQ10: An `AH_HOME` daemon's task-manager socket is in its own directory in `$AH_HOME/run/`, and older clients keep working during the transition
+
+☐ Not met. Decided by the operator on 2026-11-25, on the issue
+`2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed` (resolved by this requirement and removed with its implementation):
+
+> Move it to AH_HOME/run. Amend Auto-Daemonization.md, move the socket into
+> its own subdirectory and keep older clients working (look in both places
+> during a transition). Fixes both direct routes without loosening the
+> sandbox.
+
+The manager's rulings of 2026-11-25 settle the directory, the length rule, the
+creation rule, what a refused directory does and what a leaving daemon
+removes, below. `$AH_HOME/run/` itself is
+`ah_domain_types::ah_run_dir()` and already holds other runtime state (the
+crash-recovery leases `run/leases/` and the recorders' background-process
+control sockets `run/background/`), so the socket gets a leaf of its own in
+it.
+
+- A daemon with its own `AH_HOME` (and no `AH_SOCKET_DIR`) binds its
+  task-manager socket at `$AH_HOME/run/task-manager/task-manager.sock`.
+  `run/task-manager/` is an owner-only (`0700`) leaf that holds the
+  task-manager socket and nothing else: the control socket (`daemon.sock`),
+  the ACP socket (`acp.sock`) and the PID file (`server.pid`) stay where they
+  are and are never placed in it.
+- The daemon creates `run/task-manager/` with mode `0700` before it binds the
+  socket in it, whenever no `run/task-manager/` listener was passed to it:
+  on a fresh start, in an overlapping hand-over's successor, and in an image
+  an in-place exec started (none of which runs another step that creates the
+  directory when its predecessor never did). An existing entry is accepted
+  only as a real directory this user owns with mode exactly `0700`; anything
+  else (another user's directory, a wider mode, a symbolic link) is refused
+  and never tightened.
+- A refused directory does not fail the start, on a fresh start and in a
+  hand-over alike: the daemon binds nothing in it, serves the transition path
+  alone, and reports why. It logs a warning naming the path and the reason,
+  publishes the reason in its PID file's `task_manager_run_sock_problem`
+  (with no `task_manager_run_sock`), `ah daemon status` prints it
+  (`task_manager_run_sock_problem=`), and the `daemon` health check reports
+  it as the warning `daemon.task-manager-run-socket-refused`. Until the
+  directory is fixed and the daemon restarted, sandboxed launches on a direct
+  route cannot reach it.
+- A leaving daemon (one that stops, or a predecessor that hands over) never
+  removes `run/task-manager/`: it unlinks only its own socket, and only while
+  the path is still the inode it bound
+  ([Daemon-Hot-Upgrades.md § Phase 6](Daemon-Hot-Upgrades.md#phase-6-commit)),
+  so a successor's socket in the directory stays.
+- A Unix socket path must be shorter than `sun_path`: 104 bytes on macOS, 108
+  on Linux. Every socket the daemon binds is checked first, and one that does
+  not fit fails with an error naming the path and the limit; it is never
+  truncated. When `$AH_HOME/run/task-manager/task-manager.sock` does not fit
+  (a deep `AH_HOME`), there is no `run/` socket: the daemon serves the
+  transition path alone, as a daemon that predates the move does (or the
+  socket in `AH_SOCKET_DIR`, when that is set). A client applies the same
+  rule to the same `AH_HOME`, so it looks where the daemon bound.
+- During the transition the daemon also serves `$AH_HOME/task-manager.sock`,
+  the path older daemons bound and older clients compute, with a second
+  listener of its own. Its PID file keeps that path in `task_manager_sock`,
+  the field older readers read, and names the `run/task-manager/` socket in
+  a new field, `task_manager_run_sock` ([§ PID file](#pid-file)).
+- A current client tries the `run/task-manager/` socket first and then the
+  transition path, so it reaches a daemon that predates the move, which
+  serves only the transition path ([§ Sockets and ports](#sockets-and-ports)).
+- A hot-upgrade successor serves every task-manager path its predecessor
+  names, and adds the `run/task-manager/` socket; an in-place exec passes
+  both sockets, and each image adopts a passed socket only where the socket
+  itself says it is bound ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)).
+  The check reads `getsockname(2)`, which for every daemon socket reports
+  the staging path it was bound at (`ah_ipc::IpcListener::bind_owner_only`
+  binds at `<dir>/.<random>/s`, then links the socket to its final path in
+  `<dir>`), not the final path. So the check matches the directory the socket
+  was bound in. That still tells the two task-manager sockets apart, since
+  they are in different directories, and no two sockets of one role share a
+  directory. Comparing the full path made every image adopt nothing and
+  refuse its own passed sockets as served by another process.
+- A sandboxed workload on a direct route is handed the `run/task-manager/`
+  socket, so the Linux sandbox carries `$AH_HOME/run/task-manager/`
+  read-only, never `$AH_HOME/run/` or `$AH_HOME` (which holds the agents'
+  writable managed homes), and the macOS sandbox admits that socket by its
+  exact path
+  ([ACP.md § Which daemon a recorded launch reports to](ACP.md#which-daemon-a-recorded-launch-reports-to);
+  [Local-Sandboxing-on-Linux.md §5.4.1](Sandboxing/Local-Sandboxing-on-Linux.md);
+  [Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)).
+
+What is decided is the location, the transition, the length rule, the
+creation and refusal rules and what a leaving daemon removes. When the
+transition path is retired is not decided here. A known limit: a rollback to a
+build that predates the move serves only the transition path, so sandboxed
+launches on a direct route fail again until the next upgrade. Another: while
+a daemon that will refuse its leaf is still starting, a sandboxed launch can be
+handed the `run/task-manager/` socket that is never bound; it fails as soon as
+the PID file appears, rather than waiting out its connect budget.
+
+- _Rationale:_ the operator's decision. The Linux sandbox carries the
+  directory of each Agent Harbor socket the workload is handed, and refuses
+  to carry `$AH_HOME` because it contains the agent's writable home, so a
+  sandboxed Harbor ACP wrapper handed `$AH_HOME/task-manager.sock` waited its
+  whole connect budget and failed. A socket bound by its exact path was
+  considered and rejected: such a bind pins the inode at launch, so a
+  restarted or late daemon leaves the sandbox a dead socket, whereas a
+  carried directory shows the new socket. A leaf of its own keeps the carried
+  directory free of the other runtime state in `run/`.
+- _Observed:_ a sandboxed recorded ACP launch on Linux beside an `AH_HOME`
+  daemon completes and its model reaches the session over the direct route
+  (5.5 s on nixos-ci-bare-001, 2026-11-25, with the socket in
+  `run/task-manager/`), where the build before the move failed after 125.1 s.
+- _Verification:_
+  - the reproduction, end to end on Linux:
+    `test_a_sandboxed_recorded_acp_launch_reaches_an_ah_home_daemons_own_socket`
+    (`tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs`);
+  - the paths and the fallback order:
+    `ah_home_task_manager_sockets_put_run_first_then_the_transition_path`,
+    `a_daemon_given_either_ah_home_socket_binds_both`,
+    `a_client_falls_back_from_run_to_the_transition_path` (a client of a
+    daemon serving only the transition path, and a `run/` socket nobody
+    accepts on, skipped within the probe budget),
+    `task_manager_socket_path_follows_ah_home_unless_a_socket_dir_is_given`
+    and `only_the_run_socket_falls_back_to_the_transition_path`
+    (`crates/ah-core/src/task_manager_wire.rs`), and
+    `a_recorder_handed_run_registers_on_the_transition_path_of_an_older_daemon`
+    (`crates/ah-tui/src/recorder_control_link.rs`: the recorder's control
+    link, against a daemon without `run/` and an unaccepted `run/`);
+  - the length rule (AQ7 (a)):
+    `a_run_socket_path_too_long_for_sun_path_falls_back_to_the_transition_path`
+    (`crates/ah-core/src/task_manager_wire.rs`),
+    `a_socket_path_too_long_for_sun_path_is_refused_by_name`
+    (`crates/ah-server/src/lifecycle.rs`), and with the real daemon under a
+    deep "Library/Application Support"-like `AH_HOME`,
+    `an_ah_home_too_deep_for_the_run_socket_serves_the_transition_path_alone`
+    (`crates/ah-cli/tests/daemon_exec_in_place.rs`);
+  - the length rule with a macOS temporary `AH_HOME`
+    (`/var/folders/<xx>/<yy>/T/<random>/ah-home`; the real per-user
+    temporary directory on macOS, a scratch directory of the same depth
+    elsewhere): `a_var_folders_temporary_ah_home_binds_where_the_rule_says`
+    (`crates/ah-core/src/task_manager_wire.rs`: the rule's path really binds
+    and accepts a connection);
+  - the creation rule (AQ7 (b)):
+    `the_task_manager_socket_directory_is_created_private_and_a_loose_one_is_refused`
+    (`crates/ah-core/src/task_manager_wire.rs`: created `0700`; a `0755`
+    directory, a symbolic link and another user's directory refused); the
+    leaf created `0700` where the predecessor never made it, in an image an
+    in-place exec started,
+    `an_exec_of_a_build_that_predates_run_serves_both_paths_after`
+    (`crates/ah-server/tests/exec_handover.rs`), and in an overlapping
+    hand-over's successor,
+    `a_successor_handed_the_transition_path_serves_it_and_binds_run`
+    (`crates/ah-cli/tests/daemon_live_upgrade_m2.rs`);
+  - a refused directory serves the transition path and reports, on a fresh
+    start,
+    `an_ah_home_daemon_with_a_loose_run_directory_serves_the_transition_path_and_reports`
+    (`crates/ah-cli/tests/daemon_exec_in_place.rs`: the PID file,
+    `ah daemon status` and the log), in an in-place exec,
+    `an_exec_refuses_a_run_directory_that_is_not_private_and_serves_the_transition_path`
+    (`crates/ah-server/tests/exec_handover.rs`), and in an overlapping
+    hand-over's successor,
+    `a_successor_that_finds_a_loose_run_directory_serves_the_transition_path_and_reports`
+    (`crates/ah-cli/tests/daemon_live_upgrade_m2.rs`); the report in
+    `ah daemon status`, `status_reports_why_a_daemon_serves_no_run_socket`
+    (`crates/ah-cli/src/daemon/status.rs`), and in the health check,
+    `the_daemon_check_reports_a_refused_run_socket_directory`
+    (`crates/ah-cli/src/health/daemon_check.rs`);
+  - a leaving daemon keeps the directory:
+    `a_leaving_daemon_removes_its_socket_but_never_the_run_directory`
+    (`crates/ah-cli/tests/daemon_live_upgrade_m2.rs`: across an overlapping
+    hand-over and the successor's own exit);
+  - `ah daemon status` prints the run socket:
+    `status_running_payload_for_self_pid` and
+    `status_of_a_daemon_without_a_run_socket_leaves_the_field_empty`
+    (`crates/ah-cli/src/daemon/status.rs`);
+  - the PID file: `the_run_socket_is_a_new_field_and_older_readers_keep_the_transition_path`
+    (`crates/ah-server/src/pidfile.rs`);
+  - the direct route and the sandbox carry:
+    `an_ah_home_daemons_direct_route_hands_run_and_the_sandbox_carries_only_run`
+    (`crates/ah-cli/src/agent/start_tests.rs`);
+  - (a) the Linux overlapping hand-over, a successor given the transition
+    path serves both: `a_successor_handed_the_transition_path_serves_it_and_binds_run`
+    (`crates/ah-cli/tests/daemon_live_upgrade_m2.rs`);
+  - the in-place exec, keyed by role and bound directory:
+    `two_task_manager_sockets_are_both_kept_and_both_stop_accepting` (both
+    registered and both quiesced before the exec),
+    (b) `a_passed_listener_bound_elsewhere_is_not_adopted`,
+    `no_passed_listener_nothing_took_remains_after_ready`,
+    `a_socket_bound_through_a_staging_directory_is_adopted_at_its_final_path`,
+    and
+    `a_build_that_predates_run_decodes_the_state_and_finds_the_transition_path_first`
+    (`crates/ah-server/src/exec_handover.rs`);
+  - across an exec, with the `exec_handover_probe` daemon
+    (`crates/ah-server/tests/exec_handover.rs`):
+    `both_task_manager_sockets_cross_an_exec_and_both_answer` (both
+    descriptors adopted, both paths answer),
+    `an_exec_of_a_build_that_predates_run_serves_both_paths_after`,
+    (c) `a_fallback_with_two_task_manager_sockets_answers_on_both`, and
+    `a_fallback_to_a_build_that_predates_run_still_answers_within_the_bound`;
+  - with the real daemon (`crates/ah-cli/tests/daemon_exec_in_place.rs`):
+    `an_ah_home_daemon_keeps_both_task_manager_sockets_across_an_in_place_exec`
+    (also: `run/task-manager/` is `0700` and holds only the task-manager
+    socket) and `an_ah_home_daemons_fallback_keeps_both_task_manager_sockets`.
+
 ## Architecture
 
 ### Components
@@ -510,6 +707,27 @@ JSON contents extend the structure already used for `webui.pid`
   "path_env": "/home/user/.nix-profile/bin:/usr/bin"
 }
 ```
+
+An `AH_HOME` daemon (AD-AREQ10) also names its `run/task-manager/` socket,
+and keeps the transition path in `task_manager_sock`, the field every build
+reads:
+
+```json
+{
+  "task_manager_sock": "/home/user/ah-home/task-manager.sock",
+  "task_manager_run_sock": "/home/user/ah-home/run/task-manager/task-manager.sock"
+}
+```
+
+A current client tries `task_manager_run_sock` first and then
+`task_manager_sock` (`DaemonPidFile::task_manager_socks`); a file without
+`task_manager_run_sock` (any other daemon, or one that predates AD-AREQ10)
+names one socket. An `AH_HOME` daemon whose `run/task-manager/`
+directory was refused publishes no `task_manager_run_sock` and says why in
+`task_manager_run_sock_problem` (AD-AREQ10). `ah daemon status` prints both
+fields after `task_manager_sock`, as `task_manager_run_sock=` and
+`task_manager_run_sock_problem=` lines (empty when absent) and as JSON keys
+(`null` when absent).
 
 `executable` is the device and inode of the file the daemon runs
 (`/proc/self/exe` on Linux, `current_exe()` on other Unix systems; absent on
@@ -667,14 +885,55 @@ and its reports name it
   Foreground agent processes (recorders) write
   `TaskManagerMessage::SessionEvent`/`PtyData`/… here. When `AH_HOME` is
   set and `AH_SOCKET_DIR` is not, the default task-manager socket is
-  `$AH_HOME/task-manager.sock`, joined like `$AH_HOME/daemon.sock`,
-  matching the AH_HOME-scoped PID file and
-  control socket, so an AH_HOME-scoped daemon and the recorders started
-  in its environment never use the normal per-user daemon's socket.
-  `AH_SOCKET_DIR`, when set, still names the directory. (Until
-  2026-11-17 the default ignored `AH_HOME`; a recorder's auto-spawned
-  daemon then took over the per-user socket, issue
-  [2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub](../issues/2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub.org).)
+  `$AH_HOME/run/task-manager/task-manager.sock` (AD-AREQ10), below the
+  AH_HOME-scoped PID file and control socket, so an AH_HOME-scoped daemon
+  and the recorders started in its environment never use the normal
+  per-user daemon's socket. `run/task-manager/` is the socket's own leaf in
+  `$AH_HOME/run/` (`ah_run_dir`, which holds other runtime state): created
+  owner-only (`0700`) before the socket is bound in it, or refused when it
+  exists and is not a `0700` directory this user owns (the daemon then
+  serves the transition path alone and reports why), never removed by a
+  leaving daemon, and holding the task-manager socket only, so a sandbox can carry it without carrying
+  `$AH_HOME` or `run/`; the control socket, the ACP socket and the PID file
+  are never placed in it. When that path does not fit `sun_path` (shorter
+  than 104 bytes on macOS, 108 on Linux), the default is the transition path
+  below and there is no `run/` socket; every socket path the daemon binds is
+  checked, and one that does not fit fails naming the path and the limit,
+  never truncated. `AH_SOCKET_DIR`, when set, still names the directory, and a
+  daemon without `AH_HOME` is unchanged: its socket directory holds no
+  agent's home. (Until 2026-11-17 the default ignored `AH_HOME`; a
+  recorder's auto-spawned daemon then took over the per-user socket, issue
+  [2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub](../issues/2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub.org).
+  From then until AD-AREQ10 it was `$AH_HOME/task-manager.sock`.)
+
+  _The transition (AD-AREQ10)._ An `AH_HOME` daemon configured with either
+  `$AH_HOME/run/task-manager/task-manager.sock` or the transition path
+  `$AH_HOME/task-manager.sock` (the path an older recorder spawns it with,
+  and the one a hot-upgrade successor inherits from a predecessor's PID file)
+  serves both, each with a listener of its own, and the same recording
+  aggregator behind both. It binds and registers the transition path first.
+  Both follow every rule below: each is checked for another process serving
+  it before the daemon unlinks it, and each is unlinked at shutdown only if
+  it is still the socket the daemon bound. A second listener was chosen over a
+  link in the file system: a symbolic link left by a daemon that crashed
+  blocks an older build's bind (it checks whether the path exists through
+  the link), and a hard link to the socket file cannot cross an in-place
+  exec from a build that bound the transition path, while a second listener
+  is a socket file every build already handles.
+
+  A client connects to the first of the daemon's task-manager sockets that
+  answers: the `run/task-manager/` socket first, then the transition path
+  (the PID file's
+  `task_manager_run_sock` then `task_manager_sock`, or, computing the path
+  without a PID file, `task_manager_socket_candidates()`). Each but the last
+  is probed before it is used: the client sends a `PassthroughPing` as the
+  opening frame and waits up to 1.5 s for any answer (a current daemon
+  answers with a pong, an older one closes the connection on a frame it does
+  not expect). A connect alone does not tell: a socket an in-place exec
+  passed to an image that did not take it completes the connect into its
+  listen queue and then never answers, until that image is ready and closes
+  it.
+
 - **ACP socket** (`acp_sock`): the existing
   `ah_acp_bridge::default_uds_path()` path. Reserved for ACP-aware
   IDEs/CLIs; behavior is unchanged from today's
@@ -707,6 +966,9 @@ and its reports name it
    clients such as the Electron GUI. That is the spelling the REST router
    actually serves — `/healthz` nested under `/api/v1`; there is no
    `/api/health` outside `webui/mock-server`.
+5. A recorder connects to the task-manager socket the PID file names:
+   task_manager_run_sock first, then task_manager_sock, each but the last
+   probed (AD-AREQ10, § Sockets and ports).
 ```
 
 This is the same probe→spawn→retry pattern implemented by
@@ -743,7 +1005,9 @@ task-manager socket is its own, under `ah-dev/<checkout>/`
 `AH_SOCKET_DIR` or `AH_HOME` places it; outside a git checkout dev mode has
 no `<checkout>` and uses the per-user path. A hot-upgrade successor keeps
 the task-manager socket its predecessor names, so a dev daemon of an older
-build keeps a per-user socket it holds until it is restarted. A `release`
+build keeps a per-user socket it holds until it is restarted; an `AH_HOME`
+successor handed the transition path also binds `run/task-manager/`
+(AD-AREQ10). A `release`
 build ignores `AH_DEV_MODE`, so a release daemon started from a dev shell is
 the user's own daemon and still reclaims its default paths.
 
@@ -787,7 +1051,12 @@ The new spawn path uses the same primitives. Differences:
   respawn would only recreate it for a daemon nobody runs there any more.
   The discovery then fails, naming the directory
   (`ensure_daemon_does_not_respawn_into_a_removed_home` in
-  `crates/ah-server/tests/readiness_handshake.rs`).
+  `crates/ah-server/tests/readiness_handshake.rs`). The same holds when the
+  home existed when the discovery began and is gone before a later attempt,
+  removed between one daemon's death and the next start, in the backoff
+  (AH-MEM-CAP MEM8: on nixos-ci-bare-003, 2026-11-26, such a respawn 0.3 s
+  after its test removed its root rebuilt it and came up on the test's
+  database path; `crates/ah-server/tests/daemon_placement.rs`).
 - On Windows, `setsid()` is not available; we use the same fallback
   used today by ACP — return a clear error and require manual
   start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands.

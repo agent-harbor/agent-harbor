@@ -287,6 +287,11 @@ struct Agent {
 
 impl Agent {
     async fn start(env: &Env, server: &str) -> Self {
+        Self::start_for(env, server, "session-e2e").await
+    }
+
+    /// The gateway for the session `session`.
+    async fn start_for(env: &Env, server: &str, session: &str) -> Self {
         let stderr = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -299,7 +304,7 @@ impl Agent {
                 "--extension",
                 "stripe-finance",
             ])
-            .args(["--session", "session-e2e", "--server", server, "--"])
+            .args(["--session", session, "--server", server, "--"])
             .arg(env.scripts.path().join("stub-mcp.sh"))
             .env("HOME", &env.home)
             .env("AH_HOME", &env.home)
@@ -309,6 +314,8 @@ impl Agent {
             .env("XDG_RUNTIME_DIR", &env.home)
             .env("STUB_LOG", &env.stdio_log)
             .env("STUB_TOOLS", STUB_LISTED_TOOLS.join(","))
+            // The call log goes to the session's directory under `$AH_HOME`.
+            .env_remove("AH_SESSION_STATE_DIR")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(stderr)
@@ -744,6 +751,95 @@ async fn e2e_gateway_tools_list_through_the_ah_binary_lists_only_callable_tools(
         ["initialize", "notifications/initialized", "tools/list"],
         "no call reached the stand-in: {seen:?}"
     );
+    harness.shutdown();
+}
+
+/// The gateway decides the reads from its session's effective capability
+/// policy, read from the real server
+/// (`GET /api/v1/sessions/{id}/capability-policy`; Department SaaS Connectors
+/// § "How the gateway learns the effects"):
+///
+/// - under `standard` a read runs and is recorded once in the call log in the
+///   session's state directory, with exactly the section's fields;
+/// - for a session the server does not know the policy cannot be read, and
+///   the read is refused without reaching the connector (fail closed).
+///
+/// @tag department-saas-connectors
+/// @tag cli
+/// @spec specs/Department-SaaS-Connectors.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn e2e_gateway_reads_the_session_policy_logs_reads_and_fails_closed() {
+    let env = env("e2e_gateway_reads_the_session_policy_logs_reads_and_fails_closed");
+    let harness = start_server(&env).await;
+    let session = ah_local_db::SessionRecord::new("session-e2e", "running", "2026-11-25T00:00:00Z");
+    ah_local_db::SessionStore::for_database(&harness.db, &ah_local_db::TenantContext::default())
+        .insert(&session)
+        .await
+        .expect("session row");
+
+    let mut agent = Agent::start(&env, &harness.rest_url).await;
+    let read = agent.call(1, "stripe.balance.get", json!({})).await;
+    assert_eq!(
+        read["result"]["content"][0]["text"], "the real server ran it",
+        "{read}"
+    );
+    agent.finish().await;
+    let log_path = env
+        .home
+        .join("connector-gateway")
+        .join("session-e2e")
+        .join("connector-calls.jsonl");
+    let logged = std::fs::read_to_string(&log_path).expect("the call log");
+    env.note(&format!("call log: {logged}"));
+    let records: Vec<Value> =
+        logged.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(records.len(), 1, "{logged}");
+    let record = records[0].as_object().expect("an object");
+    let mut fields: Vec<&str> = record.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "capability",
+            "context",
+            "effect",
+            "extension",
+            "outcome",
+            "policy_revision",
+            "session",
+            "tier",
+            "time",
+            "tool"
+        ]
+    );
+    assert_eq!(record["session"], "session-e2e");
+    assert_eq!(record["extension"], "stripe-finance");
+    assert_eq!(record["tool"], "stripe.balance.get");
+    assert_eq!(record["capability"], "payments.read");
+    assert_eq!(record["tier"], "read_only");
+    assert_eq!(record["context"], "session");
+    assert_eq!(record["effect"], "unattended");
+    assert_eq!(record["policy_revision"], 0);
+    assert_eq!(record["outcome"], "ok");
+
+    // A session the server does not know: no copy, so no read.
+    let mut stranger = Agent::start_for(&env, &harness.rest_url, "session-unknown").await;
+    let refused = stranger.call(2, "stripe.balance.get", json!({})).await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(
+        refused["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("could not be read")),
+        "{refused}"
+    );
+    stranger.finish().await;
+    let calls: Vec<Value> = received_by_the_server(&env)
+        .into_iter()
+        .filter(|message| message["method"] == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 1, "only the unattended read ran: {calls:?}");
+
     harness.shutdown();
 }
 

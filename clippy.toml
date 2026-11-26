@@ -16,6 +16,13 @@ disallowed-methods = [
   # call there.
   { path = "std::process::Command::output", reason = "#681: use ah_process_output::ReliableOutput::reliable_output" },
   { path = "std::process::Child::wait_with_output", reason = "#681: use ah_process_output::ReliableWaitWithOutput::reliable_wait_with_output" },
+  # sysinfo reads the whole process table on Linux to refresh even one pid
+  # (`ProcessesToUpdate::Some`): a liveness or identity check must not cost a
+  # walk of the host (specs/Auto-Daemonization.md R10, RA-M6). A check of one
+  # process uses `ah_proc_contain::identity`; a scan that really needs the
+  # whole table says why in an `#[allow]` beside it.
+  { path = "sysinfo::System::refresh_processes_specifics", reason = "RA-M6: walks all of /proc; use ah_proc_contain::identity for one process, or #[allow] a real whole-table scan with a reason" },
+  { path = "sysinfo::System::refresh_processes", reason = "RA-M6: walks all of /proc; use ah_proc_contain::identity for one process, or #[allow] a real whole-table scan with a reason" },
 ]
 
 # Allow expect in tests (commonly needed)

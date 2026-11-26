@@ -98,13 +98,29 @@ pub struct BundleArgs {
 
 impl BundleArgs {
     /// Execute the `ah bundle` command.
-    pub async fn run(self, config: &Config) -> Result<()> {
-        let repo_root = std::env::current_dir().context("cannot determine current directory")?;
+    ///
+    /// `repo` is the global `--repo` flag. The bundle's `include` and `primer`
+    /// patterns are relative to the repository its configuration is read
+    /// from: `--repo` when given, otherwise the nearest version-control root
+    /// at or above the working directory (`specs/Configuration.md`
+    /// § "Repository discovery"), never the working directory itself.
+    pub async fn run(self, config: &Config, repo: Option<&str>) -> Result<()> {
         let bundles = config.bundles().cloned().unwrap_or_default();
 
         if self.list {
             return self.run_list(&bundles);
         }
+
+        // The one discovery rule every repository-scoped command shares
+        // (`config_core::paths::discover_repo_root` behind it), so the bundle
+        // is packed from the repository whose `.agents/` declared it.
+        let repo_root = crate::config_commands::config_repo_root(repo).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the working directory is in no version-control repository, and `ah bundle` \
+                 resolves its patterns against one; run it inside a repository or pass \
+                 `--repo <path>`"
+            )
+        })?;
 
         let name_glob = self
             .name
@@ -117,6 +133,27 @@ impl BundleArgs {
             anyhow::bail!(
                 "no bundle matched {:?}; use `ah bundle --list` to see configured bundles",
                 name_glob
+            );
+        }
+
+        // A pattern that matches no file is a document the bundle's reader
+        // silently never sees (a renamed file, a typo, the wrong repository).
+        // specs/Spec-Writing.md: "a bundle whose `include` or `primer` pattern
+        // matches no file is refused rather than packed without that
+        // document". Every selected bundle is checked before any is packed,
+        // so a refused selection writes nothing at all.
+        let mut refusals = Vec::new();
+        for (bundle_name, bundle_config) in &selected {
+            let unmatched = unmatched_patterns(bundle_config, &repo_root)?;
+            if !unmatched.is_empty() {
+                refusals.push(format!("bundle {bundle_name:?}: {}", unmatched.join(", ")));
+            }
+        }
+        if !refusals.is_empty() {
+            anyhow::bail!(
+                "refusing to pack: these patterns match no file under {}:\n  {}",
+                repo_root.display(),
+                refusals.join("\n  ")
             );
         }
 
@@ -623,6 +660,214 @@ max-tokens = 50000
             selected["billing"].header.as_deref(),
             Some("Billing — user scope"),
             "user-scope override wins"
+        );
+    }
+
+    /// A `Config` holding only `[bundles.*]`, deserialized the way the loader
+    /// builds it from the merged JSON of every configuration layer.
+    fn config_with_bundles(bundles: serde_json::Value) -> Config {
+        serde_json::from_value(serde_json::json!({ "bundles": bundles }))
+            .expect("a config holding only bundles deserializes")
+    }
+
+    /// `ah bundle <name> --out <out>`, as clap would parse it.
+    fn bundle_args(name: &str, out: &Path) -> BundleArgs {
+        BundleArgs {
+            name: Some(name.to_string()),
+            list: false,
+            out: Some(out.to_path_buf()),
+            out_dir: None,
+            stdout: false,
+            format: None,
+            max_tokens: None,
+        }
+    }
+
+    // ── ah --repo <path> bundle packs the files of <path> ───────────────
+    // Regression for
+    // issues/2026-11-25-ah-bundle-resolves-its-patterns-against-the-current-directory-and-ignores-repo.org:
+    // `run` expanded every pattern against the process working directory, so
+    // `ah --repo <path> bundle <name>` run anywhere else packed an empty bundle
+    // and exited 0. The working directory of this test (the crate directory)
+    // holds none of the fixture's files, so only patterns resolved against
+    // `--repo` find them (specs/Configuration.md § "Repository discovery").
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn bundle_packs_the_files_of_the_repository_named_by_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("docs")).unwrap();
+        std::fs::write(
+            repo.path().join("docs/bundle-repo-primer.md"),
+            "PRIMER-FROM-THE-REPO-FIXTURE\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.path().join("docs/bundle-repo-doc.md"),
+            "DOC-FROM-THE-REPO-FIXTURE\n",
+        )
+        .unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert!(
+            !cwd.join("docs/bundle-repo-doc.md").exists(),
+            "precondition: the working directory {} must not hold the fixture's files",
+            cwd.display()
+        );
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out = out_dir.path().join("probe.md");
+        let config = config_with_bundles(serde_json::json!({
+            "probe": {
+                "primer": ["docs/bundle-repo-primer.md"],
+                "include": ["docs/bundle-repo-doc.md"],
+            }
+        }));
+
+        bundle_args("probe", &out)
+            .run(&config, Some(repo.path().to_str().unwrap()))
+            .await
+            .expect("packing a bundle whose files exist under --repo succeeds");
+
+        let packed = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            packed.contains("PRIMER-FROM-THE-REPO-FIXTURE"),
+            "the primer under --repo is packed; got:\n{packed}"
+        );
+        assert!(
+            packed.contains("DOC-FROM-THE-REPO-FIXTURE"),
+            "the include under --repo is packed; got:\n{packed}"
+        );
+    }
+
+    // ── without --repo, ah bundle packs from the nearest VCS root ───────
+    // The other half of the same issue: with no `--repo` the repository is the
+    // nearest version-control root at or above the working directory, not the
+    // working directory itself. Tests run in the crate directory, two levels
+    // below the checkout's root, so a pattern written relative to that root
+    // matches only when the root is discovered.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn bundle_without_repo_packs_from_the_nearest_vcs_root() {
+        let cwd = std::env::current_dir().unwrap();
+        let root = config_core::paths::discover_repo_root_from_cwd().unwrap_or_else(|| {
+            panic!(
+                "precondition: the tests run inside a version-controlled checkout; {} is in none",
+                cwd.display()
+            )
+        });
+        let pattern = "crates/ah-cli/src/bundle.rs";
+        assert!(
+            root.join(pattern).is_file() && !cwd.join(pattern).exists(),
+            "precondition: {pattern} exists under the root {} and not under the working \
+             directory {}",
+            root.display(),
+            cwd.display()
+        );
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out = out_dir.path().join("self.md");
+        let config = config_with_bundles(serde_json::json!({
+            "self": { "include": [pattern] }
+        }));
+
+        bundle_args("self", &out)
+            .run(&config, None)
+            .await
+            .expect("packing a bundle whose files exist under the discovered root succeeds");
+
+        let packed = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            packed.contains("pub fn unmatched_patterns"),
+            "{pattern} of the discovered root is packed; got {} bytes",
+            packed.len()
+        );
+    }
+
+    // ── a bundle with a pattern that matches no file is refused ──────────
+    // Regression for
+    // issues/2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org:
+    // `run` packed a bundle whose patterns matched nothing, printed "Bundle
+    // written", and exited 0, so a reader got the bundle with documents
+    // silently absent. specs/Spec-Writing.md: "a bundle whose `include` or
+    // `primer` pattern matches no file is refused rather than packed without
+    // that document". The refusal names every unmatched pattern, primer and
+    // include alike, and nothing is written. One pattern does match, so the
+    // refusal is about the unmatched ones, not about an empty bundle.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn bundle_with_unmatched_patterns_is_refused_and_writes_nothing() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("docs")).unwrap();
+        std::fs::write(repo.path().join("docs/present.md"), "PRESENT\n").unwrap();
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out = out_dir.path().join("bogus.md");
+        let config = config_with_bundles(serde_json::json!({
+            "bogus": {
+                "primer": ["also-missing.md"],
+                "include": ["docs/present.md", "does-not-exist-*.md"],
+            }
+        }));
+
+        let err = bundle_args("bogus", &out)
+            .run(&config, Some(repo.path().to_str().unwrap()))
+            .await
+            .expect_err("a bundle with patterns that match no file is refused");
+        let message = format!("{err:#}");
+        for pattern in ["also-missing.md", "does-not-exist-*.md"] {
+            assert!(
+                message.contains(pattern),
+                "the refusal names the unmatched pattern {pattern:?}; got: {message}"
+            );
+        }
+        assert!(
+            !message.contains("docs/present.md"),
+            "the refusal names only unmatched patterns; got: {message}"
+        );
+        assert!(
+            !out.exists(),
+            "a refused bundle writes no output file, yet {} exists",
+            out.display()
+        );
+    }
+
+    // ── a glob selection with one bad bundle writes no bundle at all ─────
+    // The refusal happens before anything is written, for every bundle the
+    // name glob selects: a clean bundle that sorts (and so would be packed)
+    // before the bad one must not be left behind half-done.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn bundle_glob_with_one_unmatched_bundle_writes_no_bundle() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("docs")).unwrap();
+        std::fs::write(repo.path().join("docs/present.md"), "PRESENT\n").unwrap();
+
+        let scratch = tempfile::tempdir().unwrap();
+        let out_dir = scratch.path().join("bundles");
+        let config = config_with_bundles(serde_json::json!({
+            "spec-a-clean": { "include": ["docs/present.md"] },
+            "spec-b-broken": { "include": ["docs/renamed-away.md"] },
+        }));
+        let args = BundleArgs {
+            out: None,
+            out_dir: Some(out_dir.clone()),
+            ..bundle_args("spec-*", &out_dir)
+        };
+
+        let err = args
+            .run(&config, Some(repo.path().to_str().unwrap()))
+            .await
+            .expect_err("a selection holding a bundle with an unmatched pattern is refused");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("spec-b-broken") && message.contains("docs/renamed-away.md"),
+            "the refusal names the bundle and its unmatched pattern; got: {message}"
+        );
+        let written: Vec<_> = std::fs::read_dir(&out_dir)
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert!(
+            written.is_empty(),
+            "a refused selection writes no bundle; found {written:?}"
         );
     }
 }

@@ -168,8 +168,14 @@ fn report(message: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr().lock(), "ah daemon: {message}");
 }
 
-/// Listening sockets by role, with a descriptor each.
-type RoleDescriptors = Vec<(ListenerRole, RawFd)>;
+/// A listening socket's key: its role and, for a Unix-domain socket, the path
+/// it is bound to (`getsockname(2)`). Two sockets of one role are told apart
+/// by their paths: an `AH_HOME` daemon serves two task-manager sockets
+/// (`specs/Auto-Daemonization.md` AD-AREQ10), and both cross an exec.
+pub type ListenerKey = (ListenerRole, Option<PathBuf>);
+
+/// Listening sockets by key, with a descriptor each.
+type RoleDescriptors = Vec<(ListenerKey, RawFd)>;
 
 /// How long a failed new image lets the requests it accepted finish before it
 /// execs the previous build ([`fall_back_now`]).
@@ -281,10 +287,20 @@ pub enum ListenerRole {
 }
 
 /// A listening socket passed across the exec, by descriptor number.
+///
+/// The image started takes each by role and, for a Unix-domain socket, by the
+/// path it is bound to, which it reads from the descriptor itself
+/// (`getsockname(2)`) before it adopts one: `path` names it for the record,
+/// and an image that predates the field ignores it. The `ExecState` an image
+/// writes lists the sockets in the order they were registered, so an image
+/// that predates `path` and takes the first socket of a role takes the one it
+/// knows (AD-AREQ10: the daemon registers the transition path before `run/`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PassedListener {
     pub role: ListenerRole,
     pub fd: RawFd,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
 }
 
 /// What the image that execs hands the image it starts.
@@ -810,12 +826,13 @@ struct ProcessState {
     /// Close-on-exec duplicates of every listening socket this daemon owns,
     /// kept for its whole life: an exec passes these, and they keep the
     /// sockets listening (connections queue) while the daemon drains.
-    registered: Vec<(ListenerRole, OwnedFd)>,
+    /// Keyed by role and bound path ([`ListenerKey`]).
+    registered: Vec<(ListenerKey, OwnedFd)>,
     /// The descriptor each registered socket is served (accepted) through,
-    /// by role: [`stop_accepting`] detaches it from the socket.
-    serving: Vec<(ListenerRole, RawFd)>,
+    /// by key: [`stop_accepting`] detaches it from the socket.
+    serving: Vec<(ListenerKey, RawFd)>,
     /// Sockets passed by the exec that started this image, not taken yet.
-    adopted: Vec<(ListenerRole, OwnedFd)>,
+    adopted: Vec<(ListenerKey, OwnedFd)>,
     mode: StartMode,
     request_id: Option<String>,
     /// The descriptors open when this image started, before anything else.
@@ -945,17 +962,10 @@ pub fn startup(pid_file: &Path) -> StartupReport {
         }
         st.substitute = mode == StartMode::Fallback;
         for passed in &exec_state.listeners {
-            match adopt_descriptor(passed.fd) {
-                Ok(fd) => {
-                    if let Ok(dup) = dup_cloexec(fd.as_raw_fd()) {
-                        st.registered.retain(|(role, _)| *role != passed.role);
-                        st.registered.push((passed.role, dup));
-                    }
-                    st.adopted.push((passed.role, fd));
-                    adopted_report.push(passed.clone());
-                }
-                Err(error) => notes.push(format!(
-                    "the {:?} listener passed as fd {} is not a listening socket ({error}); \
+            match adopt_passed(&mut st, passed, &mut notes) {
+                Some(adopted) => adopted_report.push(adopted),
+                None => notes.push(format!(
+                    "the {:?} listener passed as fd {} is not a listening socket; \
                      it is bound afresh",
                     passed.role, passed.fd
                 )),
@@ -1213,9 +1223,50 @@ pub fn startup_report() -> Option<StartupReport> {
     state().report.clone()
 }
 
+/// Take ownership of the listening socket `passed` names, keyed by where it is
+/// bound (`getsockname(2)`; the state's `path`, absent from an older image's,
+/// only names it): it is adopted (for [`take_listener`]) and registered (for
+/// the next exec, or a fallback before this image is ready). `None` when the
+/// descriptor is not a listening socket.
+fn adopt_passed(
+    st: &mut ProcessState,
+    passed: &PassedListener,
+    notes: &mut Vec<String>,
+) -> Option<PassedListener> {
+    let fd = adopt_descriptor(passed.fd).ok()?;
+    let bound = bound_unix_path(fd.as_raw_fd());
+    if passed.path.is_some() && passed.path != bound {
+        notes.push(format!(
+            "the {:?} listener passed as fd {} is named {:?} but bound to {:?}; \
+             it is keyed by where it is bound",
+            passed.role, passed.fd, passed.path, bound
+        ));
+    }
+    let key = (passed.role, bound.clone());
+    if let Ok(dup) = dup_cloexec(fd.as_raw_fd()) {
+        upsert(&mut st.registered, key.clone(), dup);
+    }
+    st.adopted.push((key, fd));
+    Some(PassedListener {
+        path: bound,
+        ..passed.clone()
+    })
+}
+
 /// The roles of the passed sockets not taken yet.
 pub fn adopted_roles() -> Vec<ListenerRole> {
-    state().adopted.iter().map(|(role, _)| *role).collect()
+    state().adopted.iter().map(|((role, _), _)| *role).collect()
+}
+
+/// The keys of the passed sockets not taken yet.
+pub fn adopted_listeners() -> Vec<ListenerKey> {
+    state().adopted.iter().map(|(key, _)| key.clone()).collect()
+}
+
+/// Whether the exec passed a socket of `role` bound at `path` that is not
+/// taken yet ([`take_listener`]).
+pub fn adopted_listener_at(role: ListenerRole, path: &Path) -> bool {
+    state().adopted.iter().any(|(key, _)| key_matches(key, role, Some(path)))
 }
 
 fn ready_timeout() -> Duration {
@@ -1282,25 +1333,98 @@ pub fn inherited_descriptors() -> Vec<RawFd> {
     state().inherited.clone()
 }
 
-/// Take the listening socket of `role` the exec passed, if it passed one.
-pub fn take_listener(role: ListenerRole) -> Option<OwnedFd> {
+/// Take the listening socket of `role` the exec passed, if it passed one: for
+/// a Unix-domain socket the one bound at `path` (as the descriptor itself
+/// says, `getsockname(2)`), and never one bound elsewhere; with `path` `None`
+/// one not bound to a path (a TCP listener).
+///
+/// AD-AREQ10: an image that predates `run/` passes its task-manager socket at
+/// the transition path; taking it for `run/` would leave `run/` unbound while
+/// the PID file names it.
+pub fn take_listener(role: ListenerRole, path: Option<&Path>) -> Option<OwnedFd> {
     let mut st = state();
-    let index = st.adopted.iter().position(|(r, _)| *r == role)?;
+    let index = st.adopted.iter().position(|(key, _)| key_matches(key, role, path))?;
     Some(st.adopted.remove(index).1)
 }
 
+/// Whether `key` is `role` bound at `path` (`None`: bound to no path).
+fn key_matches(key: &ListenerKey, role: ListenerRole, path: Option<&Path>) -> bool {
+    key.0 == role
+        && match (key.1.as_deref(), path) {
+            (None, None) => true,
+            (Some(bound), Some(path)) => bound_for(bound, path),
+            _ => false,
+        }
+}
+
+/// Whether a socket whose `getsockname(2)` path is `bound` serves `path`.
+///
+/// Either it was bound at `path` itself, or it was bound the way
+/// `ah_ipc::IpcListener::bind_owner_only` binds every daemon socket: at
+/// `<dir>/.<random>/s`, a private staging directory beside the final path,
+/// then linked to `path` in `<dir>` and the staging name removed. The kernel
+/// keeps reporting the staging path, so for such a socket the check is the
+/// directory it was bound in. That is enough to tell the daemon's sockets
+/// apart: no two sockets of one role share a directory (an `AH_HOME`
+/// daemon's two task-manager sockets are in `$AH_HOME` and `$AH_HOME/run/`,
+/// `specs/Auto-Daemonization.md` AD-AREQ10).
+fn bound_for(bound: &Path, path: &Path) -> bool {
+    if ah_core::task_manager_wire::same_socket_path(bound, path) {
+        return true;
+    }
+    let staging_dir = bound.parent();
+    let staged = bound.file_name() == Some(std::ffi::OsStr::new("s"))
+        && staging_dir
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.as_bytes().first() == Some(&b'.'));
+    let same_dir = |a: &Path, b: &Path| {
+        a == b
+            || matches!(
+                (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    };
+    staged
+        && match (staging_dir.and_then(Path::parent), path.parent()) {
+            (Some(bound_dir), Some(dir)) => same_dir(bound_dir, dir),
+            _ => false,
+        }
+}
+
+/// Replace the entry of `key` in `entries` in place, or append one: the order
+/// of registration is the order an exec passes the sockets in.
+fn upsert<T>(entries: &mut Vec<(ListenerKey, T)>, key: ListenerKey, value: T) {
+    match entries.iter_mut().find(|(k, _)| *k == key) {
+        Some(entry) => entry.1 = value,
+        None => entries.push((key, value)),
+    }
+}
+
+/// The path a Unix-domain socket is bound to (`getsockname(2)`); `None` for
+/// any other descriptor.
+fn bound_unix_path(fd: RawFd) -> Option<PathBuf> {
+    // SAFETY: `fd` is open for the duration of this call (the caller holds
+    // it); the borrow is only duplicated.
+    let dup = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().ok()?;
+    let listener = std::os::unix::net::UnixListener::from(dup);
+    let address = listener.local_addr().ok()?;
+    address.as_pathname().map(Path::to_path_buf)
+}
+
 /// Record a listening socket this daemon owns, so an in-place exec passes it
-/// (a close-on-exec duplicate is kept; one of the same role is replaced).
+/// (a close-on-exec duplicate is kept). Sockets are keyed by role and bound
+/// path ([`ListenerKey`]): one of the same key is replaced in place, and two
+/// sockets of one role bound at different paths are both kept, and both
+/// stop accepting before an exec ([`stop_accepting`]).
 ///
 /// # Errors
 /// The descriptor cannot be duplicated.
 pub fn register_listener(role: ListenerRole, fd: BorrowedFd<'_>) -> io::Result<()> {
     let dup = dup_cloexec(fd.as_raw_fd())?;
+    let key = (role, bound_unix_path(fd.as_raw_fd()));
     let mut st = state();
-    st.registered.retain(|(r, _)| *r != role);
-    st.registered.push((role, dup));
-    st.serving.retain(|(r, _)| *r != role);
-    st.serving.push((role, fd.as_raw_fd()));
+    upsert(&mut st.registered, key.clone(), dup);
+    upsert(&mut st.serving, key, fd.as_raw_fd());
     Ok(())
 }
 
@@ -1315,15 +1439,16 @@ pub fn register_listener(role: ListenerRole, fd: BorrowedFd<'_>) -> io::Result<(
 pub fn stop_accepting() {
     let (serving, registered): (RoleDescriptors, RoleDescriptors) = {
         let mut st = state();
-        let registered = st.registered.iter().map(|(r, fd)| (*r, fd.as_raw_fd())).collect();
+        let registered =
+            st.registered.iter().map(|(key, fd)| (key.clone(), fd.as_raw_fd())).collect();
         (st.serving.drain(..).collect(), registered)
     };
-    for (role, fd) in serving {
+    for ((role, path), fd) in serving {
         // Only a descriptor that still refers to the registered socket: one
         // its listener closed meanwhile may have been reused for anything.
         let still_the_socket = registered
             .iter()
-            .find(|(r, _)| *r == role)
+            .find(|((r, p), _)| *r == role && *p == path)
             .is_some_and(|(_, dup)| same_open_socket(fd, *dup));
         if !still_the_socket {
             continue;
@@ -1352,7 +1477,13 @@ pub fn stop_accepting() {
 
 /// The roles of the listening sockets an exec would pass now.
 pub fn registered_roles() -> Vec<ListenerRole> {
-    state().registered.iter().map(|(role, _)| *role).collect()
+    state().registered.iter().map(|((role, _), _)| *role).collect()
+}
+
+/// The keys of the listening sockets an exec would pass now, in the order it
+/// passes them.
+pub fn registered_listeners() -> Vec<ListenerKey> {
+    state().registered.iter().map(|(key, _)| key.clone()).collect()
 }
 
 /// The image is ready (serving): record it, disarm the readiness watchdog,
@@ -1373,9 +1504,13 @@ pub fn mark_ready() {
     RETAIN_ENDPOINTS.store(false, Ordering::SeqCst);
     let (pid_file, mode, request_id, substitute, own_path) = {
         let mut st = state();
-        let untaken: Vec<ListenerRole> = st.adopted.iter().map(|(role, _)| *role).collect();
+        // A passed socket nothing took is closed, its registered duplicate
+        // too, so it does not listen on with nobody accepting (clients would
+        // wait in its queue). By key: of two task-manager sockets, only the
+        // one not taken.
+        let untaken: Vec<ListenerKey> = st.adopted.iter().map(|(key, _)| key.clone()).collect();
         st.adopted.clear();
-        st.registered.retain(|(role, _)| !untaken.contains(role));
+        st.registered.retain(|(key, _)| !untaken.contains(key));
         (
             st.pid_file.clone(),
             st.mode,
@@ -1563,7 +1698,7 @@ pub fn fall_back_now(reason: &str) -> io::Error {
         let listeners = st
             .registered
             .iter()
-            .filter_map(|(role, fd)| dup_cloexec(fd.as_raw_fd()).ok().map(|dup| (*role, dup)))
+            .filter_map(|(key, fd)| dup_cloexec(fd.as_raw_fd()).ok().map(|dup| (key.clone(), dup)))
             .collect::<Vec<_>>();
         (
             st.pid_file.clone(),
@@ -1772,12 +1907,25 @@ pub fn exec_into(pid_file: &Path, accepted: &AcceptedExec) -> io::Error {
     }
 }
 
-/// Close-on-exec duplicates of the registered listening sockets, by role.
-fn registered_duplicates() -> Vec<(ListenerRole, OwnedFd)> {
+/// The [`ExecState`] entries of `listeners`, in their order (the order of
+/// registration).
+fn passed_listeners(listeners: &[(ListenerKey, OwnedFd)]) -> Vec<PassedListener> {
+    listeners
+        .iter()
+        .map(|((role, path), fd)| PassedListener {
+            role: *role,
+            fd: fd.as_raw_fd(),
+            path: path.clone(),
+        })
+        .collect()
+}
+
+/// Close-on-exec duplicates of the registered listening sockets, by key.
+fn registered_duplicates() -> Vec<(ListenerKey, OwnedFd)> {
     let st = state();
     st.registered
         .iter()
-        .filter_map(|(role, fd)| dup_cloexec(fd.as_raw_fd()).ok().map(|dup| (*role, dup)))
+        .filter_map(|(key, fd)| dup_cloexec(fd.as_raw_fd()).ok().map(|dup| (key.clone(), dup)))
         .collect()
 }
 
@@ -1789,7 +1937,7 @@ fn exec_previous(
     pid_file: &Path,
     mut record: ExecRecord,
     reason: &str,
-    listeners: Vec<(ListenerRole, OwnedFd)>,
+    listeners: Vec<(ListenerKey, OwnedFd)>,
 ) -> io::Error {
     let Some(previous) = record.previous.clone() else {
         return io::Error::other("the hand-over record names no previous build");
@@ -1867,7 +2015,7 @@ fn exec_with_listeners(
     program: &Path,
     request_id: &str,
     kind: ExecKind<'_>,
-    listeners: &[(ListenerRole, OwnedFd)],
+    listeners: &[(ListenerKey, OwnedFd)],
 ) -> ExecFailure {
     let (fallback, restart, stands_in_for) = match kind {
         ExecKind::Target(..) => (false, false, None),
@@ -1881,13 +2029,7 @@ fn exec_with_listeners(
         fallback,
         restart,
         program: stands_in_for,
-        listeners: listeners
-            .iter()
-            .map(|(role, fd)| PassedListener {
-                role: *role,
-                fd: fd.as_raw_fd(),
-            })
-            .collect(),
+        listeners: passed_listeners(listeners),
     };
     if let Err(error) = write_state(pid_file, &state) {
         return ExecFailure::Failed(error);
@@ -2411,6 +2553,7 @@ pub fn hand_over_in_place_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsFd as _;
 
     fn pid_file_in(dir: &Path) -> PathBuf {
         dir.join("server.pid")
@@ -2509,6 +2652,7 @@ mod tests {
             listeners: vec![PassedListener {
                 role: ListenerRole::Control,
                 fd: 9,
+                path: None,
             }],
         };
         write_state(&pid_file, &state(std::process::id(), now_ms())).unwrap();
@@ -2940,6 +3084,308 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("cleared")), "{notes:?}");
         assert!(read_known_bad(&pid_file).is_none());
         assert!(!previous_build_dir(&pid_file).exists());
+    }
+
+    /// The listener state these tests use is process-wide: one test at a
+    /// time, each from an empty state.
+    fn listener_state_for_test() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = state();
+        st.registered.clear();
+        st.serving.clear();
+        st.adopted.clear();
+        guard
+    }
+
+    /// The two task-manager sockets of an `AH_HOME` daemon
+    /// (`specs/Auto-Daemonization.md` AD-AREQ10), bound under a short private
+    /// directory: the transition path and `run/`.
+    fn two_task_manager_sockets() -> (
+        tempfile::TempDir,
+        (PathBuf, std::os::unix::net::UnixListener),
+        (PathBuf, std::os::unix::net::UnixListener),
+    ) {
+        let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let legacy = dir.path().join("task-manager.sock");
+        let run = dir.path().join("run").join("task-manager.sock");
+        std::fs::create_dir_all(run.parent().unwrap()).unwrap();
+        let legacy_listener = std::os::unix::net::UnixListener::bind(&legacy).unwrap();
+        let run_listener = std::os::unix::net::UnixListener::bind(&run).unwrap();
+        (dir, (legacy, legacy_listener), (run, run_listener))
+    }
+
+    /// AD-AREQ10: two listeners of one role, bound at different paths, are both
+    /// kept (keyed by role and bound path), in the order registered; a second
+    /// registration of one replaces it in place. Before the exec both stop
+    /// accepting (the descriptor each accept loop serves is detached) while
+    /// both still listen through the kept duplicates, so a connection made
+    /// then waits for the next image instead of being accepted and cut by the
+    /// exec. With the registration keyed by role alone, the first socket was
+    /// dropped from both lists: never passed, and never quiesced.
+    #[test]
+    fn two_task_manager_sockets_are_both_kept_and_both_stop_accepting() {
+        let _state = listener_state_for_test();
+        let (_dir, (legacy, legacy_listener), (run, run_listener)) = two_task_manager_sockets();
+        register_listener(ListenerRole::TaskManager, legacy_listener.as_fd()).unwrap();
+        register_listener(ListenerRole::TaskManager, run_listener.as_fd()).unwrap();
+        register_listener(ListenerRole::TaskManager, legacy_listener.as_fd()).unwrap();
+        let expected = vec![
+            (ListenerRole::TaskManager, Some(legacy.clone())),
+            (ListenerRole::TaskManager, Some(run.clone())),
+        ];
+        assert_eq!(registered_listeners(), expected, "both kept, in order");
+        assert_eq!(
+            state().serving.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
+            expected,
+            "both are served"
+        );
+
+        stop_accepting();
+        for (path, listener) in [(&legacy, &legacy_listener), (&run, &run_listener)] {
+            let served =
+                listener.local_addr().ok().and_then(|a| a.as_pathname().map(Path::to_path_buf));
+            assert_eq!(
+                served,
+                None,
+                "the accept loop's descriptor of {} no longer refers to the socket",
+                path.display()
+            );
+            std::os::unix::net::UnixStream::connect(path).unwrap_or_else(|error| {
+                panic!(
+                    "{} still listens for the next image: {error}",
+                    path.display()
+                )
+            });
+        }
+        assert_eq!(registered_listeners(), expected, "both still passed");
+    }
+
+    /// AD-AREQ10: a passed listener is adopted only at the path it is bound to,
+    /// as the socket itself says. The transition-path socket an image that
+    /// predates `run/` passes is never taken as the `run/` socket (which is
+    /// then bound afresh), and is taken at its own path.
+    #[test]
+    fn a_passed_listener_bound_elsewhere_is_not_adopted() {
+        let _state = listener_state_for_test();
+        let (_dir, (legacy, legacy_listener), (run, _run_listener)) = two_task_manager_sockets();
+        let passed_fd = {
+            use std::os::fd::IntoRawFd as _;
+            dup_cloexec(legacy_listener.as_raw_fd()).unwrap().into_raw_fd()
+        };
+        // As an image that predates `path` passes it: no path named.
+        let passed = PassedListener {
+            role: ListenerRole::TaskManager,
+            fd: passed_fd,
+            path: None,
+        };
+        let mut notes = Vec::new();
+        let adopted = adopt_passed(&mut state(), &passed, &mut notes).expect("a listening socket");
+        assert_eq!(
+            adopted.path.as_deref(),
+            Some(legacy.as_path()),
+            "keyed where it is bound"
+        );
+        assert!(adopted_listener_at(ListenerRole::TaskManager, &legacy));
+        assert!(!adopted_listener_at(ListenerRole::TaskManager, &run));
+        assert!(
+            take_listener(ListenerRole::TaskManager, Some(&run)).is_none(),
+            "never adopted as the run/ socket"
+        );
+        assert!(
+            take_listener(ListenerRole::TaskManager, None).is_none(),
+            "nor as a socket bound to no path"
+        );
+        assert!(
+            take_listener(ListenerRole::Control, Some(&legacy)).is_none(),
+            "nor for another role"
+        );
+        assert!(take_listener(ListenerRole::TaskManager, Some(&legacy)).is_some());
+
+        // A state that names a path the socket is not bound to: keyed by
+        // where it is bound, and the mismatch is noted.
+        let passed_fd = {
+            use std::os::fd::IntoRawFd as _;
+            dup_cloexec(legacy_listener.as_raw_fd()).unwrap().into_raw_fd()
+        };
+        let misnamed = PassedListener {
+            role: ListenerRole::TaskManager,
+            fd: passed_fd,
+            path: Some(run.clone()),
+        };
+        let adopted = adopt_passed(&mut state(), &misnamed, &mut notes).expect("adopted");
+        assert_eq!(adopted.path.as_deref(), Some(legacy.as_path()));
+        assert!(!adopted_listener_at(ListenerRole::TaskManager, &run));
+        assert!(
+            notes.iter().any(|note| note.contains("bound to")),
+            "{notes:?}"
+        );
+    }
+
+    /// The daemon binds each socket through a private staging directory
+    /// (`ah_ipc::IpcListener::bind_owner_only`: `<dir>/.<random>/s`, linked to
+    /// its final path), so `getsockname(2)` names the staging path. Such a
+    /// socket is adopted at the final path in the directory it was bound in,
+    /// and never at a path in another directory: the `run/` socket is not
+    /// taken for the transition path, nor the reverse. Before this check, the
+    /// image an in-place exec started compared the staging path with the
+    /// final one, adopted nothing, and refused its own passed sockets as
+    /// served by another process.
+    #[test]
+    fn a_socket_bound_through_a_staging_directory_is_adopted_at_its_final_path() {
+        let _state = listener_state_for_test();
+        let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let legacy = dir.path().join("task-manager.sock");
+        let run_dir = dir.path().join("run");
+        let run = run_dir.join("task-manager.sock");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let stage = |final_path: &Path| {
+            let staging = final_path.parent().unwrap().join(".stage1");
+            std::fs::create_dir(&staging).unwrap();
+            let staged = staging.join("s");
+            let listener = std::os::unix::net::UnixListener::bind(&staged).unwrap();
+            std::fs::hard_link(&staged, final_path).unwrap();
+            std::fs::remove_file(&staged).unwrap();
+            std::fs::remove_dir(&staging).unwrap();
+            (listener, staged)
+        };
+        let (legacy_listener, legacy_staged) = stage(&legacy);
+        let (run_listener, run_staged) = stage(&run);
+        let mut notes = Vec::new();
+        for listener in [&legacy_listener, &run_listener] {
+            let fd = {
+                use std::os::fd::IntoRawFd as _;
+                dup_cloexec(listener.as_raw_fd()).unwrap().into_raw_fd()
+            };
+            let passed = PassedListener {
+                role: ListenerRole::TaskManager,
+                fd,
+                path: None,
+            };
+            adopt_passed(&mut state(), &passed, &mut notes).expect("adopted");
+        }
+        assert_eq!(
+            adopted_listeners(),
+            vec![
+                (ListenerRole::TaskManager, Some(legacy_staged.clone())),
+                (ListenerRole::TaskManager, Some(run_staged.clone())),
+            ],
+            "keyed by the staging paths the sockets report"
+        );
+        assert!(adopted_listener_at(ListenerRole::TaskManager, &legacy));
+        assert!(adopted_listener_at(ListenerRole::TaskManager, &run));
+        let taken_run = take_listener(ListenerRole::TaskManager, Some(&run)).expect("run/");
+        assert_eq!(bound_unix_path(taken_run.as_raw_fd()), Some(run_staged));
+        let taken_legacy =
+            take_listener(ListenerRole::TaskManager, Some(&legacy)).expect("transition path");
+        assert_eq!(
+            bound_unix_path(taken_legacy.as_raw_fd()),
+            Some(legacy_staged)
+        );
+        assert!(
+            !bound_for(&dir.path().join(".x").join("s"), &run),
+            "a socket staged in AH_HOME is not the run/ socket"
+        );
+        assert!(
+            !bound_for(&dir.path().join("x").join("s"), &dir.path().join("x.sock")),
+            "only a dot-named staging directory counts"
+        );
+    }
+
+    /// AD-AREQ10: once the image is ready, every passed listener nothing took
+    /// is closed, its registered duplicate too, so it does not listen on
+    /// with nobody accepting (a client would wait in its queue). Only that
+    /// one: the taken socket of the same role stays registered.
+    #[test]
+    fn no_passed_listener_nothing_took_remains_after_ready() {
+        let _state = listener_state_for_test();
+        let (_dir, (legacy, legacy_listener), (run, run_listener)) = two_task_manager_sockets();
+        let mut notes = Vec::new();
+        for listener in [&legacy_listener, &run_listener] {
+            let fd = {
+                use std::os::fd::IntoRawFd as _;
+                dup_cloexec(listener.as_raw_fd()).unwrap().into_raw_fd()
+            };
+            let passed = PassedListener {
+                role: ListenerRole::TaskManager,
+                fd,
+                path: None,
+            };
+            adopt_passed(&mut state(), &passed, &mut notes).expect("adopted");
+        }
+        // The test's own listeners stand for the previous image's, which the
+        // exec closed.
+        drop(legacy_listener);
+        drop(run_listener);
+        let taken = take_listener(ListenerRole::TaskManager, Some(&legacy)).expect("taken");
+        mark_ready();
+        assert!(
+            adopted_listeners().is_empty(),
+            "nothing passed is left untaken"
+        );
+        assert_eq!(
+            registered_listeners(),
+            vec![(ListenerRole::TaskManager, Some(legacy.clone()))],
+            "only the taken socket stays registered"
+        );
+        let refused = std::os::unix::net::UnixStream::connect(&run)
+            .expect_err("the untaken run/ socket is closed");
+        assert_eq!(
+            refused.kind(),
+            io::ErrorKind::ConnectionRefused,
+            "{refused}"
+        );
+        std::os::unix::net::UnixStream::connect(&legacy).expect("the taken socket listens");
+        drop(taken);
+    }
+
+    /// AD-AREQ10 and the fallback to a build that predates `run/` (a
+    /// downgrade, or step 6 of the in-place hand-over): the state an exec
+    /// writes still decodes with the shape such a build reads (no `path`), and
+    /// its first task-manager socket is the transition path, which that
+    /// build, taking the first socket of a role, takes as the one it knows.
+    #[test]
+    fn a_build_that_predates_run_decodes_the_state_and_finds_the_transition_path_first() {
+        /// The exec state as a build before AD-AREQ10 decodes it.
+        #[derive(Deserialize)]
+        struct PreMovePassed {
+            role: ListenerRole,
+            fd: RawFd,
+        }
+        #[derive(Deserialize)]
+        struct PreMoveState {
+            #[allow(dead_code)]
+            pid: u32,
+            listeners: Vec<PreMovePassed>,
+        }
+        let _state = listener_state_for_test();
+        let (_dir, (legacy, legacy_listener), (_run, run_listener)) = two_task_manager_sockets();
+        // The daemon's registration order (`TaskManagerSockets::bind_order`).
+        register_listener(ListenerRole::TaskManager, legacy_listener.as_fd()).unwrap();
+        register_listener(ListenerRole::TaskManager, run_listener.as_fd()).unwrap();
+        let listeners = registered_duplicates();
+        let exec_state = ExecState {
+            requested_at_ms: 0,
+            pid: 1,
+            request_id: "r".into(),
+            fallback: true,
+            restart: false,
+            program: None,
+            listeners: passed_listeners(&listeners),
+        };
+        let bytes = serde_json::to_vec(&exec_state).unwrap();
+        let older: PreMoveState =
+            serde_json::from_slice(&bytes).expect("a build that predates run/ decodes the state");
+        let first = older
+            .listeners
+            .iter()
+            .find(|passed| passed.role == ListenerRole::TaskManager)
+            .expect("a task-manager socket");
+        assert_eq!(
+            bound_unix_path(first.fd).as_deref(),
+            Some(legacy.as_path()),
+            "the first task-manager socket is the transition path"
+        );
     }
 
     /// Only listening sockets are adopted.

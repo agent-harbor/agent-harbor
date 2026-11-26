@@ -778,6 +778,60 @@ fn find_next_available_instance_name() -> String {
     format!("pid-{}", std::process::id())
 }
 
+/// The repository, branch and agent catalogues of a headless recording
+/// ([`TuiArgs::get_headless_record_dependencies`]), which the recorder never
+/// consults: each lists nothing. `TuiDependencies` requires the three; a real
+/// one would cost a database and its migrations on every launch (RA-M8).
+struct UnconsultedCatalog;
+
+/// What the stand-ins report as their description.
+const UNCONSULTED_CATALOG: &str = "headless recording (not consulted)";
+
+#[async_trait::async_trait]
+impl ah_core::RepositoriesEnumerator for UnconsultedCatalog {
+    async fn list_repositories(&self) -> Vec<ah_domain_types::Repository> {
+        Vec::new()
+    }
+
+    fn description(&self) -> &str {
+        UNCONSULTED_CATALOG
+    }
+}
+
+#[async_trait::async_trait]
+impl ah_core::BranchesEnumerator for UnconsultedCatalog {
+    async fn list_branches(&self, _repository_id: &str) -> Vec<ah_domain_types::Branch> {
+        Vec::new()
+    }
+
+    fn description(&self) -> &str {
+        UNCONSULTED_CATALOG
+    }
+}
+
+#[async_trait::async_trait]
+impl ah_core::AgentsEnumerator for UnconsultedCatalog {
+    async fn enumerate_agents(
+        &self,
+    ) -> ah_core::agent_catalog::AgentCatalogResult<ah_domain_types::AgentCatalog> {
+        Ok(empty_agent_catalog())
+    }
+
+    async fn refresh(
+        &self,
+    ) -> ah_core::agent_catalog::AgentCatalogResult<ah_domain_types::AgentCatalog> {
+        Ok(empty_agent_catalog())
+    }
+}
+
+fn empty_agent_catalog() -> ah_domain_types::AgentCatalog {
+    ah_domain_types::AgentCatalog {
+        agents: Vec::new(),
+        last_updated: None,
+        source: Some(UNCONSULTED_CATALOG.to_string()),
+    }
+}
+
 impl TuiArgs {
     /// Build the default TUI entrypoint used by bare `ah` when `ui = "tui"`.
     pub fn default_entrypoint() -> Self {
@@ -3025,11 +3079,9 @@ controlling TTY is available for tmux.",
     pub async fn get_headless_record_dependencies(
         repo: Option<String>,
         experimental_features: Option<Vec<ExperimentalFeature>>,
-        repositories_config: Option<RepositoriesConfig>,
         tui_config: ah_tui::tui_config::TuiConfig,
     ) -> Result<TuiDependencies> {
         let experimental_features = experimental_features.unwrap_or_default();
-        let repositories_config = repositories_config.unwrap_or_else(load_repositories_config);
 
         // Get workspace directory for repository detection
         let workspace_dir = if let Some(repo_path) = repo {
@@ -3049,30 +3101,16 @@ controlling TTY is available for tmux.",
             );
         }
 
-        // Headless recording does not render the repository picker or launch
-        // tasks from the dashboard; the DB-backed enumerators only satisfy the
-        // `TuiDependencies` contract expected by the recorder. Use an
-        // in-memory catalog here so a non-viewer agent launch cannot block on
-        // the user's default AH database while another daemon/WebUI process is
-        // holding SQLite locks or running migrations.
-        let db_manager = ah_core::DatabaseManager::with_path("sqlite::memory:")
-            .await
-            .context("failed to create in-memory database manager for headless recording")?;
-        if let Some(ref repo) = vcs_repo {
-            let _ = db_manager.get_or_create_repo(repo).await;
-            let _ = db_manager.ensure_in_repository_catalog(repo).await;
-        }
-
-        // Local agent catalog (matches behaviour of normal local mode, but without mux)
-        let local_config = ah_core::LocalAgentCatalogConfig {
-            executable_paths: vec![], // Use PATH
-            health_check_timeout: std::time::Duration::from_secs(5),
-            query_third_party_apis: false,
-            cache_ttl: std::time::Duration::from_secs(300),
-            experimental_features: experimental_features.clone(),
-        };
-        let local_catalog = Arc::new(ah_core::LocalAgentCatalog::new(local_config));
-        let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> = local_catalog;
+        // A recording reads only the workspace files, workflows and terms
+        // (its viewer's autocompletion), the settings and the TUI
+        // configuration (`ah_tui::record::execute`). It never renders the
+        // repository or branch picker, launches no task and chooses no agent,
+        // so those catalogues are empty stand-ins, and no database is built
+        // for them: an in-memory one ran all of `ah-local-db`'s migrations on
+        // every launch, 0.55-0.72 s (`specs/Auto-Daemonization.md` R8, RA-M8).
+        // A viewer that attaches later builds its own dependencies.
+        let catalog = Arc::new(UnconsultedCatalog);
+        let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> = catalog.clone();
 
         let workspace_files: Arc<dyn WorkspaceFilesEnumerator> = match vcs_repo {
             Some(repo) => Arc::new(repo),
@@ -3086,11 +3124,8 @@ controlling TTY is available for tmux.",
             DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
         );
 
-        let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
-            create_local_repositories_enumerator(&db_manager, &repositories_config).await?,
-        );
-        let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> =
-            Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager.clone()));
+        let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = catalog.clone();
+        let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> = catalog;
 
         let task_manager: Arc<dyn ah_core::TaskManager> = NullTaskManager::new();
 
@@ -4831,7 +4866,6 @@ exit 0
         TuiArgs::get_headless_record_dependencies(
             None,
             None,
-            None,
             ah_tui::tui_config::TuiConfig::default(),
         )
         .await
@@ -5132,5 +5166,48 @@ impl ah_core::TaskManager for NullTaskManager {
 
     fn description(&self) -> &str {
         "null-task-manager"
+    }
+}
+
+#[cfg(test)]
+mod headless_record_dependencies_tests {
+    /// A recording's dependencies carry no catalogue it does not read and
+    /// build no database for one (RA-M8, `specs/Auto-Daemonization.md` R8):
+    /// the repository, branch and agent catalogues are the unconsulted
+    /// stand-ins, which list nothing, while the workspace files the viewer's
+    /// autocompletion reads are the repository's own.
+    #[tokio::test]
+    async fn a_recording_builds_no_catalogue_it_does_not_read() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        let deps = super::TuiArgs::get_headless_record_dependencies(
+            Some(dir.path().to_string_lossy().into_owned()),
+            None,
+            ah_tui::tui_config::TuiConfig::default(),
+        )
+        .await
+        .expect("the headless dependencies");
+        assert_eq!(
+            deps.repositories_enumerator.description(),
+            super::UNCONSULTED_CATALOG
+        );
+        assert_eq!(
+            deps.branches_enumerator.description(),
+            super::UNCONSULTED_CATALOG
+        );
+        assert!(deps.repositories_enumerator.list_repositories().await.is_empty());
+        assert!(deps.branches_enumerator.list_branches("any").await.is_empty());
+        let agents = deps.agents_enumerator.enumerate_agents().await.expect("the catalogue");
+        assert!(agents.agents.is_empty());
+        assert_eq!(agents.source.as_deref(), Some(super::UNCONSULTED_CATALOG));
+        assert!(
+            deps.current_repository.is_some(),
+            "the repository is still detected"
+        );
     }
 }

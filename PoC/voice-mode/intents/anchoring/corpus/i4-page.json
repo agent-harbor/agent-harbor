@@ -1,0 +1,253 @@
+{
+ "description": "VUC-I4's fixture task-details page: one scrolling column of semantic objects, top line y and height in lines (i4_corpus.py explains why it is geometric).",
+ "page_lines": 296,
+ "schema": "voice-poc.vuc-i4.page.v1",
+ "sessions": {
+  "sess-vuc-i4": {
+   "pages": {
+    "task-details/task-i4": {
+     "objects": [
+      {
+       "height": 3,
+       "kind": "ui_element",
+       "label": "Task header",
+       "ref": "ui:task-header",
+       "y": 0
+      },
+      {
+       "height": 4,
+       "kind": "report",
+       "label": "report, paragraph 1",
+       "lines": 4,
+       "ref": "report:summary-p1",
+       "y": 3
+      },
+      {
+       "height": 6,
+       "kind": "report",
+       "label": "report, paragraph 2",
+       "lines": 6,
+       "ref": "report:summary-p2",
+       "y": 7
+      },
+      {
+       "height": 3,
+       "kind": "report",
+       "label": "report, paragraph 3",
+       "lines": 3,
+       "ref": "report:summary-p3",
+       "y": 13
+      },
+      {
+       "height": 8,
+       "kind": "report",
+       "label": "report, paragraph 4",
+       "lines": 8,
+       "ref": "report:summary-p4",
+       "y": 16
+      },
+      {
+       "height": 2,
+       "kind": "ui_element",
+       "label": "Approve button",
+       "ref": "ui:approve",
+       "y": 24
+      },
+      {
+       "height": 12,
+       "kind": "diff_hunk",
+       "label": "call.rs hunk 1",
+       "lines": 12,
+       "ref": "hunk:call-1",
+       "y": 26
+      },
+      {
+       "height": 1,
+       "kind": "diff_hunk",
+       "label": "call.rs hunk 2",
+       "lines": 1,
+       "ref": "hunk:call-2",
+       "y": 38
+      },
+      {
+       "height": 40,
+       "kind": "code",
+       "label": "call.rs 61-100",
+       "lines": 40,
+       "ref": "crates/ah-voice/src/call.rs:61-100",
+       "y": 39
+      },
+      {
+       "height": 10,
+       "kind": "diff_hunk",
+       "label": "call.rs hunk 3",
+       "lines": 10,
+       "ref": "hunk:call-3",
+       "y": 79
+      },
+      {
+       "height": 3,
+       "kind": "diff_hunk",
+       "label": "call.rs hunk 4",
+       "lines": 3,
+       "ref": "hunk:call-4",
+       "y": 89
+      },
+      {
+       "height": 25,
+       "kind": "diff_hunk",
+       "label": "call.rs hunk 5",
+       "lines": 25,
+       "ref": "hunk:call-5",
+       "y": 92
+      },
+      {
+       "height": 6,
+       "kind": "diff_hunk",
+       "label": "session.rs hunk 1",
+       "lines": 6,
+       "ref": "hunk:session-1",
+       "y": 117
+      },
+      {
+       "height": 30,
+       "kind": "diff_hunk",
+       "label": "session.rs hunk 2",
+       "lines": 30,
+       "ref": "hunk:session-2",
+       "y": 123
+      },
+      {
+       "height": 1,
+       "kind": "diff_hunk",
+       "label": "session.rs hunk 3",
+       "lines": 1,
+       "ref": "hunk:session-3",
+       "y": 153
+      },
+      {
+       "height": 8,
+       "kind": "diff_hunk",
+       "label": "session.rs hunk 4",
+       "lines": 8,
+       "ref": "hunk:session-4",
+       "y": 154
+      },
+      {
+       "height": 3,
+       "kind": "diff_hunk",
+       "label": "config.rs hunk 1",
+       "lines": 3,
+       "ref": "hunk:config-1",
+       "y": 162
+      },
+      {
+       "height": 15,
+       "kind": "diff_hunk",
+       "label": "config.rs hunk 2",
+       "lines": 15,
+       "ref": "hunk:config-2",
+       "y": 165
+      },
+      {
+       "height": 20,
+       "kind": "code",
+       "label": "config.rs 40-59",
+       "lines": 20,
+       "ref": "crates/ah-voice/src/config.rs:40-59",
+       "y": 180
+      },
+      {
+       "height": 4,
+       "kind": "diff_hunk",
+       "label": "config.rs hunk 3",
+       "lines": 4,
+       "ref": "hunk:config-3",
+       "y": 200
+      },
+      {
+       "height": 10,
+       "kind": "diff_hunk",
+       "label": "Voice-Channel.md hunk 1",
+       "lines": 10,
+       "ref": "hunk:spec-1",
+       "y": 204
+      },
+      {
+       "height": 20,
+       "kind": "diff_hunk",
+       "label": "Voice-Channel.md hunk 2",
+       "lines": 20,
+       "ref": "hunk:spec-2",
+       "y": 214
+      },
+      {
+       "height": 2,
+       "kind": "diff_hunk",
+       "label": "Voice-Channel.md hunk 3",
+       "lines": 2,
+       "ref": "hunk:spec-3",
+       "y": 234
+      },
+      {
+       "height": 30,
+       "kind": "diff_hunk",
+       "label": "call_test.rs hunk 1",
+       "lines": 30,
+       "ref": "hunk:test-1",
+       "y": 236
+      },
+      {
+       "height": 5,
+       "kind": "diff_hunk",
+       "label": "call_test.rs hunk 2",
+       "lines": 5,
+       "ref": "hunk:test-2",
+       "y": 266
+      },
+      {
+       "height": 1,
+       "kind": "diff_hunk",
+       "label": "call_test.rs hunk 3",
+       "lines": 1,
+       "ref": "hunk:test-3",
+       "y": 271
+      },
+      {
+       "height": 12,
+       "kind": "diff_hunk",
+       "label": "call_test.rs hunk 4",
+       "lines": 12,
+       "ref": "hunk:test-4",
+       "y": 272
+      },
+      {
+       "height": 7,
+       "kind": "diff_hunk",
+       "label": "ci.yml hunk 1",
+       "lines": 7,
+       "ref": "hunk:ci-1",
+       "y": 284
+      },
+      {
+       "height": 3,
+       "kind": "diff_hunk",
+       "label": "ci.yml hunk 2",
+       "lines": 3,
+       "ref": "hunk:ci-2",
+       "y": 291
+      },
+      {
+       "height": 2,
+       "kind": "ui_element",
+       "label": "Request changes button",
+       "ref": "ui:request-changes",
+       "y": 294
+      }
+     ]
+    }
+   }
+  }
+ },
+ "viewport_lines": 40
+}

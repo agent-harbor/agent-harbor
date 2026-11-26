@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Verify HL15 and HL17 on a fleet host (HL17: devices before or with the proxy host) (interactive `ai --ah-lite --no-tmux claude`/`codex`).
-  :last_updated: 2026-10-31
+  :next_steps: Verify HL15 and HL17 on a fleet host (HL17: devices before or with the proxy host) (interactive `ai --ah-lite --no-tmux claude`/`codex`). HL23: the operator decides (a) whether to bump platform's openssl-src pin to the product's 9c8c921 now and (b) which agy model id replaces gemini-3.1-pro-high.
+  :last_updated: 2026-11-25
   :current_milestone: HL17
-  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). HL9 is complete: the non-interactive matrix (`ai --ah-lite <agent> -p hi` for all six agents) is verified, the viewer status row was confirmed on a fleet host, and specs/CLI/direct-launchers.md and the CLI help document the host-home launch flags (2026-10-30). HL10 (2026-10-30): an account pushed from one device and received on a second launches with an explicit --account with the host HOME and in an isolated HOME, whether it was pulled, encrypted at rest on its origin (the vault unlocked; a locked vault is refused naming the remedy) or known only through the daemon's background pass. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees; a test killed on a timeout no longer leaves its private tmux server (and the agent in it) running, and the suite fails a run that leaves one (2026-10-31). HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session; with --no-viewer the headless mirror redraws it on the pane too (2026-10-31). HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried. HL22 (UXFIX 6, from FC4; operator decision 2026-10-30): in the live recorder Esc is the agent's on every press while the agent runs (the double-Esc close took an agent's own second Esc), and F10 (`keys:close-session-to-dashboard`, named in the status row) closes the session to the dashboard.
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). HL9 is complete: the non-interactive matrix (`ai --ah-lite <agent> -p hi` for all six agents) is verified, the viewer status row was confirmed on a fleet host, and specs/CLI/direct-launchers.md and the CLI help document the host-home launch flags (2026-10-30). HL10 (2026-10-30): an account pushed from one device and received on a second launches with an explicit --account with the host HOME and in an isolated HOME, whether it was pulled, encrypted at rest on its origin (the vault unlocked; a locked vault is refused naming the remedy) or known only through the daemon's background pass. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees; a test killed on a timeout no longer leaves its private tmux server (and the agent in it) running, and the suite fails a run that leaves one (2026-10-31). HL17 (UXFIX 4, from FC4): a remote-mode Claude Code on the proxy's setup-token account runs on a placeholder CLAUDE_CODE_OAUTH_TOKEN (decision Q99), so it shows no "API Usage Billing" label and no claude.ai connectors notice, while the proxy still presents the setup token. HL19 (UXFIX 7, from FC4): the session viewer redraws the main screen when an agent leaves the alternate screen, so agy's "You are currently not signed in" interstitial no longer stays above its signed-in session; with --no-viewer the headless mirror redraws it on the pane too (2026-10-31). HL20 (UXFIX 9, from FC4): a remote-mode launch retries a call to the server or the proxy that fails while connecting (or a failed name lookup) after 250 ms, 500 ms, 1 s and 2 s, one budget per launch (decision Q103), so a server or proxy unreachable for a moment no longer fails a one-shot launch; TLS failures and answers are not retried. HL22 (UXFIX 6, from FC4; operator decision 2026-10-30): in the live recorder Esc is the agent's on every press while the agent runs (the double-Esc close took an agent's own second Esc), and F10 (`keys:close-session-to-dashboard`, named in the status row) closes the session to the dashboard. HL23 (AGYDATA, from FC4): agy's model in its --app_data_dir data root counted as its native choice (e09d2a34865) until b21c81ff0f stopped naming a model unasked; two operator decisions remain open: platform's openssl-src pin and the invalid agy model id.
   :END:
 
 * Introduction
@@ -1143,7 +1143,10 @@
       were re-run as one filterset on an unmodified worktree of 0ab5e16e01:
       eight fail there too (=background_proc_cli=, =branch_view_live_ah_state=,
       =chat_history_backfill_outcomes_e2e=, =cli_doc_flag_parity= (an
-      undocumented =ah chat-history reattribute=), =complete_rest_m18_cli=,
+      undocumented =ah chat-history reattribute=; the specs-ahead-of-binary
+      half is
+      =issues/2026-10-31-the-cli-specs-document-commands-and-flags-the-ah-binary-lacks-so-both-cli-doc-flag-parity-tests-fail.org=),
+      =complete_rest_m18_cli=,
       =review_recursive_executable=, =server::session_identity=,
       =spec::tests::a_stub_review_is_recorded_unreadable_not_clean=).
       The remaining two (=daemon_reconnect=
@@ -1328,9 +1331,9 @@
 
 *** Verification
     - test_name: e2e_pulled_account_launches_with_host_home
-      description: Through a real =ah server start= process as the relay, device A pushes a plaintext setup-token account and one encrypted at rest; device B joins with =ah credentials device enroll= (which pulls both), and a third account reaches B only through =sync::run_background_pass= (called directly; see the note of 2026-10-30). With =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host --account <name>= and with =--home-isolation isolated=, a stand-in Claude (=AH_CLAUDE_BINARY=) records what it received: the pulled and the background-synced accounts launch with their tokens with the vault locked, the encrypted account launches with its token with =AH_VAULT_PASSPHRASE= set and, without it, fails before the agent starts with the remedy (=ah credentials unlock=, =AH_VAULT_PASSPHRASE=) named. An ambient =ANTHROPIC_API_KEY= is blanked; only host mode keeps the caller's HOME, and the host-home launches write no token under =~/.claude= or =~/.claude*=.
+      description: Through a real =ah server start= process as the relay, device A pushes a plaintext setup-token account and one encrypted at rest; device B joins with =ah credentials device enroll= (which pulls both), and a third account reaches B only through the background pass of B's own =ah daemon serve=, whose only credential for the relay is the catalog entry's API key (see the note of 2026-10-31). With =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host --account <name>= and with =--home-isolation isolated=, a stand-in Claude (=AH_CLAUDE_BINARY=) records what it received: the pulled and the background-synced accounts launch with their tokens with the vault locked, the encrypted account launches with its token with =AH_VAULT_PASSPHRASE= set and, without it, fails before the agent starts with the remedy (=ah credentials unlock=, =AH_VAULT_PASSPHRASE=) named. An ambient =ANTHROPIC_API_KEY= is blanked; only host mode keeps the caller's HOME, and the host-home launches write no token under =~/.claude= or =~/.claude*=.
       file: crates/ah-cli/tests/fleet_credentials_m7.rs
-      status: passing 2026-10-30 on the first run; no product change was needed
+      status: passing 2026-10-30 on the first run; no product change was needed. Since 2026-10-31 (SYNCFIX) B's own daemon does the background pass; passing 2026-11-25 on agents cee715691c
 
 *** Implementation Details
     Survey finding:
@@ -1399,6 +1402,38 @@
     recorded as an issue
     (=issues/2026-10-30-daemon-background-sync-never-starts-for-a-self-hosted-api-key-server.org=);
     it does not affect the launch path HL10 covers.
+
+    NOTE (2026-10-31, SYNCFIX): the issue is fixed and its file deleted. The
+    daemon resolved its background-sync binding from its remote server, which
+    it activates only with an =ah login= session, and the gate then required
+    that session; a self-hosted single-user =ah server= registered with
+    =ah servers add … --api-key-file= never issues one. The daemon now syncs
+    with the server and the credential =ah credentials pull= would use: the
+    configured server (resolved from the configuration when the daemon has no
+    remote server), authenticated by the catalog entry's API key, else by the
+    stored session (=vault_sync_startup::resolve_daemon_sync_target=,
+    =vault_sync_gate=, =SyncCredential=). A daemon that does not start sync
+    logs why once (=SyncSkip=: no server, no vault, or no credential with the
+    =ah servers add=/=ah login= remedies, the last as a warning). Decision
+    recorded in specs/Self-Hosted-Fleet.md § 3.6.2 "Which server and
+    credential": LLM-proxy device tokens and executor SVIDs are not vault
+    credentials. =e2e_pulled_account_launches_with_host_home= now starts B's
+    =ah daemon serve= (one-second interval, passphrase in its environment, no
+    session in B's store) and waits for the account to appear in B's
+    registry, with no direct call of the pass; the daemon log shows sync
+    started with the =api-key= credential and never the key.
+
+    NOTE (2026-11-25, SYNCFIX on agents): the daemon resolves the target
+    read-only, as the rest of the daemon reads the catalog
+    (=CatalogRead::ReadOnly=: =login::resolve_server_read_only=,
+    =credentials::sync::resolve_sync_target_with=), so an inline catalog key
+    is used as it is and the user configuration is never rewritten
+    (=target_resolution_never_migrates_an_inline_catalog_key=). The HL10
+    harness pins =AH_MANAGED_CONFIG= to a missing file. On a NixOS host the
+    default managed layer (=/etc/agent-harbor/users/<account>.toml=) adds the
+    host's real server as a second catalog entry, which made B's single
+    server ambiguous, and B's daemon tried to enroll with that real server
+    (=issues/2026-11-25-test-processes-load-the-hosts-managed-configuration-layer-and-enroll-with-its-real-servers.org=).
 
 ** HL11: Fail-fast non-interactive launches and no test credentials in production (from the first fleet matrix)
    :PROPERTIES:
@@ -2384,7 +2419,8 @@
       still asks once, as Claude Code does for any key the user exports.
     - [ ] First-run Claude Code onboarding under default capture fails its
       =platform.claude.com= preflight (certificate alt name); investigate
-      separately.
+      separately. Recorded as
+      =issues/2026-10-31-claude-code-first-run-fails-tls-to-platform-claude-com-under-request-capture.org=.
 
 ** HL16: Test runs leave no Git worktree of the checkout in the real cache, and a failed launch removes its worktree (WTLEAK, from FC4)
    :PROPERTIES:
@@ -2494,6 +2530,22 @@
       socket is =ahtt-<pid>-…= and whose owner PID no longer exists, after a
       5 s grace for the watchdogs; the default socket and every other socket
       never match.
+    - [X] Follow-up (2026-10-31, DAEMONLEAK): a killed or careless test
+      leaves no daemon. Three =ah daemon serve= processes from 2026-10-29/30
+      runs were found serving deleted scratch homes: =ah= auto-spawns its
+      daemon detached under the test's HOME, outside the test's process
+      group. A path-based sweep was drafted on 2026-10-31 and not landed:
+      2026-11-05 (=f306b9eba3=) closed the same gap more strongly. A daemon
+      started under the suite binds itself to the wrapper's identity and to
+      its own home and PID-file directory, and shuts down when either goes,
+      even after a SIGKILL of the whole run
+      (=crates/ah-cli/src/daemon/test_run_binding.rs=,
+      =specs/Auto-Daemonization.md= § "Test-run binding").
+      =scripts/check-test-daemons.sh=, run by =scripts/run-test-suite.sh= at
+      exit before its silent process cleanup, fails the run naming each
+      daemon of this run (by =AH_TEST_SUITE_RUN_ID=, never by path) that
+      outlived the grace, and stops it. Its tests are
+      =crates/cargo-test-catalog/tests/check_test_daemons.rs=.
 
 *** Verification
     - Guard design. As for HL14, the writer is an =ah= child of a test, so
@@ -2678,7 +2730,17 @@
       =SIGKILL=ed =ah= leaves its worktree on every path; with
       =AH_BRANCH_EPHEMERAL_OWNER= the worktree is not in the branch catalog,
       so =ah branch rm= cannot reclaim it either. Age-based collection of such
-      leftovers belongs with the db-isolation campaign's GC.
+      leftovers belongs with the db-isolation campaign's GC. Recorded as four
+      issues, each closed 2026-11-02 (resolved issues are deleted, so these
+      names are found in git history):
+      =issues/2026-10-31-ah-sandbox-leaves-its-git-worktree-on-an-early-error-and-after-every-macos-run.org=
+      (fixed in d03927c50b5, closed by a6d697d556),
+      =issues/2026-10-31-a-stop-signal-before-the-agent-spawns-or-in-a-delegated-scope-leaves-the-launchs-git-worktree.org=
+      (fixed in e97a2b478e0, closed by c39d5f7cd4),
+      =issues/2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree.org=
+      (fixed in ce46b73f50a, closed by a9d1eed0c6) and
+      =issues/2026-10-31-the-rest-executor-forgets-the-git-workspaces-it-provisioned-when-the-daemon-restarts.org=
+      (fixed in c2bf3d1c7b8, closed by 0f888d05b6).
     - [ ] The 20 orphaned fixture worktrees and the 5 registered in other
       checkouts remain in the shared cache for their owners.
 
@@ -2870,7 +2932,22 @@
       =config.toml= (=CodexAgent::prepare_launch=).
     - [X] Held-login session directories carry the trust of the linked
       files (=held_placeholder::codex_args_with_carried_hook_trust=, applied
-      in =wrap_in_relay=; an ACP client's bridged Codex is not covered).
+      in =wrap_in_relay=; an ACP client's bridged Codex is covered since
+      2026-11-25, see the next item).
+    - [X] An ACP client's Codex bridged through =codex-acp= (decision Q127,
+      2026-11-25): =codex_hook_trust::merge_hook_states_into_codex_acp_config=
+      merges the re-keyed trust into the bridge's =CODEX_CONFIG= JSON object
+      (an exported or launch-set object is kept and its entries win; one
+      that is not an object, or names a dotted =hooks.…= key, is left
+      alone); =held_placeholder::codex_acp_config_with_carried_hook_trust=,
+      applied in =wrap_in_relay=, for a held login, and
+      =AcpAgent::prepare_launch= for a local launch, which shares
+      =codex::user_hook_trust_origins= with the native adapter.
+    - [X] Specs (2026-11-25): decision Q127 in
+      Remote-LLM-Proxy-Placeholder-Logins.md (Q101's ACP exclusion struck as
+      superseded), the Q127 row of the index in Remote-LLM-Proxy.md, § "The
+      ACP client" of Remote-LLM-Proxy-Launch.md, and § "Hook trust follows a
+      relocated =CODEX_HOME=" of 3rd-Party-Agents/Codex.md.
     - [X] Specs: 3rd-Party-Agents/Codex.md (§ Hook trust follows a relocated
       =CODEX_HOME=), Remote-LLM-Proxy-Placeholder-Logins.md (§ What the
       device's agent sees, decision Q101), Remote-LLM-Proxy.md (Q101 index).
@@ -2879,19 +2956,39 @@
     - test_name: e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review
       description: The real Codex TUI through =ah codex --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host= (and =isolated=) in remote mode on a held ChatGPT login (real =ah-rest-server=, real =llm-api-proxy serve-remote=, simulated provider, the relay refusing local tunnels), in a private tmux pane (=tmux -L <unique>=, own =TMUX_TMPDIR=). The directory the session-scoped one links (the scratch =~/.codex= via =_AH_TEST_HOME=, or the managed home's =.codex=) has a =config.toml= hook and a =hooks.json= hook, both trusted under that directory's paths. Codex starts without "Hooks need review", a submitted prompt is answered by the simulator, both hooks ran, and no trust entry was added to that =config.toml=.
       file: crates/ah-cli/tests/held_login_remote_launch_e2e.rs
-      status: passing 2026-10-29 with Codex 0.165.0 and the dev shell's 0.154.0, together with the existing real-Codex held-login run, the stand-in launch-path run and =real_codex_tui_accepts_keys_through_the_recorder=. With the carry disabled (a one-line mutation of =merge_hook_states_into_args=) the host-home leg shows the operator's screen, "Hooks need review / 2 hooks are new or changed". Skips without Codex or tmux
+      status: passing 2026-11-25 again with Codex 0.165.0 and 0.154.0 (with the Q127 change). Passing 2026-10-29 with Codex 0.165.0 and the dev shell's 0.154.0, together with the existing real-Codex held-login run, the stand-in launch-path run and =real_codex_tui_accepts_keys_through_the_recorder=. With the carry disabled (a one-line mutation of =merge_hook_states_into_args=) the host-home leg shows the operator's screen, "Hooks need review / 2 hooks are new or changed". Skips without Codex or tmux
     - test_name: real_codex_isolated_home_keeps_the_users_hook_trust
       description: A local isolated-home launch (=--home-isolation isolated=, no proxy) copies the user's =config.toml= with a trusted =[hooks]= entry. Codex starts without a review, and its =/hooks= browser shows =UserPromptSubmit= 2 installed / 2 active (the user's hook and Agent Harbor's notification hook, installed through a =--version= seam that reports 0.162.1) and =PostToolUse= 1 / 1; the user's =config.toml= is byte-identical afterwards.
       file: crates/ah-cli/tests/codex_hook_trust_e2e.rs
-      status: passing 2026-10-29 with Codex 0.165.0 and the dev shell's 0.154.0. The first fails with the carry disabled (the review opens)
+      status: passing 2026-11-25 again with Codex 0.165.0 and 0.154.0 (with the Q127 change). Passing 2026-10-29 with Codex 0.165.0 and the dev shell's 0.154.0. The first fails with the carry disabled (the review opens)
     - test_name: real_codex_host_home_account_keeps_the_users_settings_and_hooks
       description: The real Codex TUI through =ah codex --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host --account <name>= in a private tmux pane, the caller's =~/.codex= (scratch, via =_AH_TEST_HOME=) holding its own API-key login, a =hooks.json= =UserPromptSubmit= hook trusted under that directory's path, and a =config.toml= selecting a provider of its own (a local stand-in recording each request), a model nobody else uses and the working copy as a trusted project; the stored API-key account in a scratch =AH_HOME= registry. Codex starts without "Hooks need review"; a submitted prompt reaches the stand-in for the caller's model with the account's key as its bearer and Codex shows the answer; the hook ran; while it runs the projection's =.codex= links =config.toml= and =hooks.json= and owns =auth.json=; afterwards the caller's =auth.json= and =hooks.json= are byte-identical and its =config.toml= keeps every setting and trust entry and gains only Codex's own =[tui]= state, the account's key is in no file under the caller's HOME, and the projection home is gone.
       file: crates/ah-cli/tests/codex_host_home_account_e2e.rs
-      status: passing 2026-10-31 with Codex 0.165.0 and the dev shell's 0.154.0, with =codex_hook_trust_e2e=. Mutation checks: with the links disabled (=link_host_codex_config= returning at once) no request reaches the caller's provider; with the carry limited to isolated homes again, Codex 0.165 opens "Hooks need review / 1 hook is new or changed". Codex 0.165 records its own =[tui]= state in the caller's =config.toml= through the link, as it does without an account; the test admits that table and nothing else
+      status: passing 2026-11-25 again with Codex 0.165.0 and 0.154.0 (with the Q127 change, the stand-in provider now in =common/responses_stand_in.rs=). Passing 2026-10-31 with Codex 0.165.0 and the dev shell's 0.154.0, with =codex_hook_trust_e2e=. Mutation checks: with the links disabled (=link_host_codex_config= returning at once) no request reaches the caller's provider; with the carry limited to isolated homes again, Codex 0.165 opens "Hooks need review / 1 hook is new or changed". Codex 0.165 records its own =[tui]= state in the caller's =config.toml= through the link, as it does without an account; the test admits that table and nothing else
+    - test_name: e2e_bridged_codex_on_a_held_login_keeps_the_users_hook_trust
+      description: Decision Q127. The ACP client (=ah agent start --agent acp --acp-agent-cmd <codex-acp> --home-isolation host --non-interactive=) in remote mode on a held ChatGPT login (real =ah-rest-server=, real =llm-api-proxy serve-remote=, simulated provider, the relay refusing local tunnels), bridged through the real =@agentclientprotocol/codex-acp= (=AH_CODEX_ACP_BINARY=, else =PATH=) to the real Codex (=CODEX_PATH=). The scratch =~/.codex= (via =_AH_TEST_HOME=) has a =config.toml= hook and a =hooks.json= hook, both trusted under that directory's paths, which the session-scoped =held-login-<id>/= links under new paths. The turn completes on the held login, both hooks ran (a non-interactive Codex skips an untrusted hook silently), and the scratch =~/.codex= and the operator's real =~/.codex/config.toml= and =hooks.json= are byte-identical afterwards. Skips without Codex or with only the deprecated =@zed-industries/codex-acp=.
+      file: crates/ah-cli/tests/held_login_remote_launch_e2e.rs
+      status: passing 2026-11-25 with codex-acp 2.1.1 and Codex 0.165.0 and the dev shell's 0.154.0. Mutation check: with =merge_hook_states_into_codex_acp_config= returning =None= at once, no hook runs and the test fails (as does =real_codex_acp_isolated_home_keeps_the_users_hook_trust=). With the deprecated bridge (0.13.0) named it skips
+    - test_name: real_codex_acp_isolated_home_keeps_the_users_hook_trust
+      description: Decision Q127, local and without the proxy. The ACP client (=ah agent start --agent acp --acp-agent-cmd <codex-acp> --home-isolation isolated --non-interactive=) bridged through the real =codex-acp= to the real Codex, the user's =config.toml= (copied into the session's =.codex=) holding a trusted =UserPromptSubmit= hook and a provider of its own pointing at a local stand-in. The turn reaches the stand-in, the hook ran, and the user's =~/.codex= and the operator's real =~/.codex/config.toml= and =hooks.json= are byte-identical afterwards.
+      file: crates/ah-cli/tests/codex_hook_trust_e2e.rs
+      status: passing 2026-11-25 with codex-acp 2.1.1 and Codex 0.165.0 and the dev shell's 0.154.0; fails with the merge disabled (above)
+    - test_name: codex_hook_trust::tests::codex_acp_config_holds_the_carried_state
+      description: (=codex_hook_trust::tests=, 3 tests, together) The =CODEX_CONFIG= merge: with no or an empty value, an object holding only =hooks.state=, keys intact; nothing to carry leaves the variable alone; an exported object keeps every key and its own trust entries, which win over carried ones; a value that is not a JSON object (or not UTF-8), a =hooks= or =hooks.state= that is not an object, and a dotted =hooks.…= key are left alone.
+      file: crates/ah-agents/src/codex_hook_trust.rs
+      status: passing 2026-11-25
+    - test_name: codex_hook_trust::tests::codex_acp_config_keeps_the_callers_entries
+      description: Part of the set described under =codex_acp_config_holds_the_carried_state=.
+      file: crates/ah-agents/src/codex_hook_trust.rs
+      status: passing 2026-11-25
+    - test_name: codex_hook_trust::tests::codex_acp_config_leaves_a_value_it_cannot_merge_into_alone
+      description: Part of the set described under =codex_acp_config_holds_the_carried_state=.
+      file: crates/ah-agents/src/codex_hook_trust.rs
+      status: passing 2026-11-25
     - test_name: real_codex_isolated_home_still_reviews_a_changed_hook
       description: A local isolated-home launch (=--home-isolation isolated=, no proxy) copying the user's =config.toml=: the same hook recorded with another hash (changed since trusted) still opens "Hooks need review / 1 hook is new or changed".
       file: crates/ah-cli/tests/codex_hook_trust_e2e.rs
-      status: passing 2026-10-29 with Codex 0.165.0 and the dev shell's 0.154.0
+      status: passing 2026-11-25 again with Codex 0.165.0 and 0.154.0 (with the Q127 change). Passing 2026-10-29 with Codex 0.165.0 and the dev shell's 0.154.0
     - test_name: codex_hook_trust::tests::splits_hook_keys_from_the_right
       description: (=codex_hook_trust::tests=, 5 tests, together) Hook keys split from the right (Windows drives); only the user's =config.toml= / =hooks.json= entries of an origin directory are re-keyed, with their values; existing entries of the relocated home are kept; missing, unparsable or empty configs carry nothing; the merge goes into the last =-c hooks== override keeping Agent Harbor's hooks and trust, or puts =-c hooks={state={…}}= first; an unparsable override is left alone.
       file: crates/ah-agents/src/codex_hook_trust.rs
@@ -2918,7 +3015,9 @@
     - crates/ah-cli/src/agent/start_host_home_projection.rs - =link_host_codex_config= (2026-10-31).
     - crates/ah-agents/src/codex.rs - Isolated session homes carry the trust.
     - crates/ah-cli/src/agent/remote_llm_proxy/held_placeholder.rs - =codex_args_with_carried_hook_trust=.
-    - crates/ah-cli/src/agent/remote_llm_proxy.rs - =wrap_in_relay= applies it to Codex's arguments.
+    - crates/ah-cli/src/agent/remote_llm_proxy.rs - =wrap_in_relay= applies it to Codex's arguments, or to a bridged Codex's =CODEX_CONFIG=.
+    - crates/ah-agents/src/acp.rs - =AcpAgent::prepare_launch= carries it for a local =codex-acp=.
+    - crates/ah-cli/tests/common/codex_acp_bridge.rs - Finds the current =codex-acp= bridge (=AH_CODEX_ACP_BINARY=).
     - crates/ah-cli/tests/common/private_tmux.rs - Private tmux server and Codex start-up driver for real-TUI tests.
 
 *** Outstanding Tasks
@@ -2944,11 +3043,20 @@
       projection's =auth.json=. Verified by
       =real_codex_host_home_account_keeps_the_users_settings_and_hooks=
       (below) and the updated =host_home_account_projection_never_writes_real_home=.
-    - [ ] An ACP client's bridged Codex on a held login (Q96) gets no carry:
+    - [X] An ACP client's bridged Codex on a held login (Q96) gets no carry:
       its arguments are the client's. Re-checked 2026-10-31: the helper
       would apply, but the trust travels only as =-c= arguments, and the
       bridge is the client's own =--acp-agent-cmd= command line, which
-      Agent Harbor does not rewrite; left open.
+      Agent Harbor does not rewrite; left open. Recorded as
+      =issues/2026-10-31-an-acp-clients-bridged-codex-on-a-held-login-gets-no-hook-trust-carry.org=.
+      Done 2026-11-25 (decision Q127): the current bridge
+      (=@agentclientprotocol/codex-acp= 1.0 and later, 2.1.1 verified)
+      starts =codex app-server= from =CODEX_PATH=, ignores =-c=, and sends
+      its =CODEX_CONFIG= object with every thread, which Codex applies in the
+      session-flags layer; the trust travels there, for a held login and for
+      a local isolated-home launch. The deprecated
+      =@zed-industries/codex-acp= is not covered. The issue file is deleted
+      as fixed.
 
 ** HL19: agy's "not signed in" interstitial does not stay above its session (UXFIX 7, from FC4)
    :PROPERTIES:
@@ -3215,6 +3323,8 @@
       budget bounds the delays, not the attempts' durations.
     - [ ] A recorded launch prepares in two processes (the recorder's and the
       inner launch), each with its own budget.
+    - The three open items above are recorded as
+      =issues/2026-10-31-remote-mode-connect-retry-misses-credential-refresh-hanging-connects-and-recorded-launches.org=.
 
 ** HL21: A remote-mode OpenCode runs a model of the account the proxy selected (UXFIX 8, from FC4)
    :PROPERTIES:
@@ -3341,6 +3451,10 @@
       Added 2026-11-02 with the Anthropic, Google and Go bases of the bundled
       catalogue; =e2e_real_opencode_runs_on_a_zen_key_account= passes with
       1.19.4 again.
+    - The three items above were recorded as
+      =issues/2026-10-31-the-remote-proxy-answers-a-host-refusal-with-502-refuses-opencode-zen-inference-and-names-no-provider-for-an-api-key-account.org=,
+      closed 2026-11-02 (fixed by 6f512ff1cb7, closed by 646918276f; the
+      file is in git history).
 
 ** HL22: Esc is the agent's while its TUI is in the foreground; F10 closes the session (UXFIX 6, from FC4)
    :PROPERTIES:
@@ -3464,3 +3578,106 @@
       hooks-review sequence on a pin with this change, and whether the
       first press is still lost there (not reproduced here).
 
+
+** HL23: agy's model in the =--app_data_dir= data root is its native choice; two decisions for the operator (AGYDATA, from FC4)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: HL8 HL13
+   :complexity: small
+   :END:
+
+   Found while verifying HL13 and filed as
+   issues/2026-10-25-agy-launches-without-a-native-model-choice-fail-on-the-antigravity-model-default.org.
+   No new flag, subcommand or environment variable of Agent Harbor's.
+
+   The data-root gap. The native-choice check for agy read only
+   =~/.gemini/antigravity-cli/settings.json=. agy reads its settings from
+   the data root its last =--app_data_dir= selects, and the dotfiles =ai=
+   passes =--app_data_dir=antigravity=, so a model chosen only in
+   =~/.gemini/antigravity/settings.json= was displaced by the policy
+   =--model=. Fixed by e09d2a34865 ("fix(agents): honour agy's model in the
+   --app_data_dir data root", on agents, 2026-10-31): =native_policy_model=
+   read the settings of =antigravity::selected_data_root=. The next day
+   b21c81ff0f ("Select a model only when the user requested one",
+   specs/Model-Selection.md) removed the policy model from every native
+   launch, and with it the native-choice check and this fix's test; an agy
+   launch with no requested model now carries no =--model= wherever its
+   model is chosen. The issue is narrowed to the invalid id (2026-11-25).
+
+   Decision (a): the platform submodule's openssl-src pin. Still open on
+   origin/agents (=cee715691c=, platform =ff3ae0f1355=, its agents head):
+   the product root's =[patch.crates-io]= pins
+   =agent-harbor/openssl-src-no-apps-windows-patch= at =9c8c921= (since
+   c56b25da902, 2026-10-24) while =platform/Cargo.toml= pins =c506342=,
+   against its own comment that the two "MUST stay in lockstep". Both
+   revisions build the same code: =9c8c921= is one commit on =c506342= that
+   changes only the fork's =Cargo.toml=, dropping the dangling
+   =[workspace]= / =testcrate= that Nix's =importCargoLock= rejects. Cargo
+   builds are unaffected, but vendoring =ah-admin-api= from
+   =platform/Cargo.lock=, the order nix/packages.nix's =ah-admin-api-binary=
+   comment lays out, would hit the 2026-10-23 failure again.
+   =scripts/check-workspace-dep-alignment.py= compares only the versions of
+   its =_ALIGNED_CRATES= (sqlx and libsqlite3-sys), so the drift passes
+   =just check-workspace-dep-alignment=. Upstream =openssl-src-rs= main
+   (=c6d60754e26a=, 2026-11-01) still passes
+   =--openssldir=SYS$MANAGER:[OPENSSL]= on Windows, so the fork stays. The
+   issue the 2026-10-23 failure filed is already closed (0efda8cfdb).
+   Recommendation: bump platform to =9c8c921= now rather than when its lock
+   is Nix-vendored, and extend the alignment check to compare the
+   =[patch.crates-io]= sources of the two locks, so a rev drift fails it.
+
+   Decision (b): the id =model_defaults::ANTIGRAVITY= names. It is
+   ="gemini-3.1-pro-high"=, which agy 1.3.5 refuses ("model
+   gemini-3.1-pro-high is not recognized"); agy's ids are display names with
+   an effort level ("Gemini 4 Argon (Medium)"). The question the issue first
+   raised, whether to pass it when agy's settings name no model, is settled:
+   the operator's request of 2026-10-31 (specs/Model-Selection.md) lets agy
+   choose. The id remains as the one model the agent catalog lists for
+   AntiGravity (=ah agent models=), and specs/Configuration.md §"Built-in
+   model names" calls it unverified; a launch that requests it is refused.
+   Options: (a) replace it with agy's most capable entry at High effort,
+   taken from a signed-in =agy models= and dated in the spec; (b) list no
+   built-in id for agy, so the catalog shows only =default=; (c) probe
+   =agy models= at run time. Recommendation: (a), with a note in
+   specs/3rd-Party-Agents/AntiGravity.md that agy ids are version-specific
+   display names, re-verified for each supported agy version. Needs the
+   operator's go-ahead and a signed-in =agy models= run.
+
+*** Deliverables
+    - [X] The native-choice check reads the settings of the data root the
+      last =--app_data_dir= selects (e09d2a34865; superseded by b21c81ff0f,
+      which removed the check with the policy model).
+    - [X] Specs: specs/Configuration.md (the AntiGravity row and the
+      native-choice rule, since replaced by specs/Model-Selection.md) and
+      specs/3rd-Party-Agents/AntiGravity.md (an agy display name in the
+      =--model= example) (e09d2a34865).
+    - [X] Issue narrowed to the invalid id (2026-11-25).
+    - [ ] Decision (a): bump platform's openssl-src pin to =9c8c921= and
+      extend the alignment check to the =[patch.crates-io]= sources.
+    - [ ] Decision (b): the AntiGravity built-in id.
+
+*** Verification
+    No entry: the fix's test was removed with the policy model by
+    b21c81ff0f (see Implementation Details), and decisions (a) and (b) add
+    their tests with their changes.
+
+*** Implementation Details
+    The fix's test, =antigravity_reads_the_settings_of_the_selected_app_data_dir=
+    (=crates/ah-agents/src/native_model_policy.rs= at e09d2a34865), covered a
+    model only in the selected data root, no model anywhere, the last
+    =--app_data_dir= winning and the default root. It failed with the old
+    single-path check restored (mutation). The 2026-10-31 run of the
+    =ah-agents= tests for the fix, in the dev shell: 55 passed of 55.
+    b21c81ff0f removed the test with the policy model, so it is not listed
+    under Verification.
+
+*** Key Source Files
+    - crates/ah-agents/src/antigravity.rs - =selected_data_root=, =app_data_dir_under_home=.
+    - crates/ah-domain-types/src/model_defaults.rs - =ANTIGRAVITY= (decision b).
+    - crates/ah-core/src/agent_catalog.rs - The AntiGravity catalog entry (decision b).
+    - platform/Cargo.toml - The openssl-src patch (decision a).
+    - scripts/check-workspace-dep-alignment.py - The cross-workspace alignment check (decision a).
+
+*** Outstanding Tasks
+    - [ ] Decision (a), then its change.
+    - [ ] Decision (b), then a signed-in =agy models= run and the new id.
