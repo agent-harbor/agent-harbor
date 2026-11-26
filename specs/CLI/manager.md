@@ -217,8 +217,22 @@ OPTIONS
                      nothing.
 ```
 
-◐ `--print-seed` works. The launch itself waits for the proxy's seed support
-(FM20).
+The launch: S, the baseline, runs `ah claude --non-interactive` in the current
+directory with the seed in its feed spec. When S's ledger records
+`manager_seed_handoff`, the operator's fork of S replaces the command, attached
+to the terminal. A failed seed ends the command with the proxy's reason. The
+state of each launch (feed state, the system prompt file, the captures with
+S's ledger) is under `<ah state>/manager-seed/<conversation>/`.
+Before attaching the terminal, the command registers S with the server
+(`--server`/`--url`, default the local daemon; `POST /api/v1/manager/baseline`), whose
+Manager then forks S at events, in S's launch configuration, with
+`AH_MANAGER_FORK_ROLE=event`. The server refuses when it runs no Manager
+(`AH_MANAGER_WORKSPACE_ROOT` unset) or runs one for another workspace; the
+command then says that events will not fork this Manager, and the operator's
+conversation opens all the same. A later registration replaces the adopted
+baseline. ☐ Journal entries written after the seed are not fed to an adopted S:
+an event's fork sees the standing state and the uncommitted entries, and a
+relaunch re-seeds. ☐ The route is not yet in the published OpenAPI document.
 
 ### ah manager journal
 

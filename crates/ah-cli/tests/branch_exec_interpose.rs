@@ -23,7 +23,7 @@
 //! and the real interpose shim. Linux only for now: the macOS cells need a
 //! macOS host (and `sandbox-tools`), which this suite does not run on.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use std::path::{Path, PathBuf};
@@ -345,6 +345,7 @@ fn f1_branch_exec_binds_cmd_and_its_descendants() {
     world.delete(&other);
 }
 
+#[cfg(target_os = "linux")]
 /// Linux: a bound `sh` starting a statically linked image fails with
 /// `EPERM`, naming the image, and `ah branch exec <id> -- <static>` exits
 /// 126. Nothing is written to the source. Red before: the static image ran
@@ -463,6 +464,7 @@ fn f1_post_create_hook_runs_bound() {
 
 /// `ah branch exec <id> -- ah sandbox --mode static -- sh -c 'echo z > n'`
 /// writes `n` into the branch, and the source has no `n`.
+#[cfg(target_os = "linux")]
 #[test]
 fn f1_nested_sandbox_keeps_the_binding() {
     let world = World::new("nested-sandbox");
@@ -582,4 +584,91 @@ fn a2_refusals_over_the_interpose_path_exit_1() {
     world.exec_ok(&sibling, "true");
     world.delete(&b);
     world.delete(&sibling);
+}
+
+/// macOS: a bound `sh` starting a SIP-protected image (`/bin/ls`, which
+/// `dyld` would start without the shim) fails, naming the image, and
+/// `ah branch exec <id> -- /bin/ls` exits 126; `sh` itself is the packaged
+/// `sandbox-tools` one, which `ah branch exec` puts first on `PATH`.
+/// Nothing is written to the source.
+#[cfg(target_os = "macos")]
+#[test]
+fn f1_bound_tree_refuses_an_image_the_shim_cannot_load_macos() {
+    let world = World::new("sip-image");
+    let b = id(&world.create(&[]));
+    let before: Vec<_> = std::fs::read_dir(&world.source)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    let out = world.exec_sh(&b, "rc=0; /bin/ls >/dev/null || rc=$?; echo status=$rc");
+    let stdout = world.ok("sh starting a SIP-protected image", &out);
+    assert_eq!(
+        stdout, "status=126\n",
+        "the shell reports the refused start"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("/bin/ls") && stderr.contains("SIP-protected"),
+        "the refusal names the image: {stderr}"
+    );
+    let direct = world
+        .ah()
+        .args(["branch", "exec", &b, "--", "/bin/ls"])
+        .reliable_output()
+        .unwrap();
+    assert_eq!(
+        direct.status.code(),
+        Some(126),
+        "{}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    let after: Vec<_> = std::fs::read_dir(&world.source)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(before, after, "nothing is written to the source");
+    world.delete(&b);
+}
+
+/// macOS: with FSKit reported unavailable (the provider's debug-build test
+/// seam, `AGENTHARBORFS_TEST_FSKIT_UNAVAILABLE`, so the host's FSKit
+/// extension is left alone), `ah branch create --fs-snapshots agentharborfs`
+/// resolves to the interpose transport and records an interpose binding,
+/// and the branch is entered bound. The resolution itself is
+/// `f1_macos_auto_without_fskit_resolves_interpose`
+/// (`crates/ah-fs-snapshots/src/agentharborfs.rs`).
+#[cfg(target_os = "macos")]
+#[test]
+fn f1_macos_auto_without_fskit_records_an_interpose_binding() {
+    let world = World::new("auto-no-fskit");
+    let out = world
+        .ah()
+        .env(
+            "AGENTHARBORFS_TEST_FSKIT_UNAVAILABLE",
+            "reported unavailable by the test",
+        )
+        .args([
+            "branch",
+            "create",
+            "--json",
+            "--working-copy",
+            "cow-overlay",
+        ])
+        .args(["--fs-snapshots", "agentharborfs", "--cwd"])
+        .arg(&world.source)
+        .reliable_output()
+        .unwrap();
+    let created = json(&world.ok("branch create (agentharborfs, FSKit unavailable)", &out));
+    let binding = &created["interpose"];
+    assert!(
+        binding["endpoint"].is_string() && binding["branch_id"].is_string(),
+        "auto without FSKit records an interpose binding: {created:#}"
+    );
+    let b = id(&created);
+    world.exec_ok(&b, "echo m > f");
+    assert_eq!(world.exec_ok(&b, "cat f"), "m\n");
+    assert!(!world.source.join("f").exists(), "the source is untouched");
+    world.delete(&b);
 }

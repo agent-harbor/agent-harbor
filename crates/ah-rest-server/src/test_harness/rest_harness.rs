@@ -255,6 +255,11 @@ impl RestHarness {
             .build();
         let observed_store: Arc<dyn crate::models::SessionStore> = session_store.clone();
         cache_warmth.watch_store(&observed_store);
+        // As production wires it (HHP-M4 F7): warmth updates reach each
+        // session's topic, which the event stream follows.
+        if let Some(topics) = observed_store.active_sessions() {
+            drop(topics.spawn_warmth_router(cache_warmth.subscribe()));
+        }
         let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
         let reconnect_window = crate::reconnect_window::ReconnectWindow::default();
         // As `dependencies.rs` wires it: a single-user server whose store
@@ -295,6 +300,7 @@ impl RestHarness {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -579,6 +585,7 @@ impl RestHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }

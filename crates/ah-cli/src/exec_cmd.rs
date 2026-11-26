@@ -866,6 +866,7 @@ fn workflow_task_request(
         )),
         sub_session_launch,
         priority: None,
+        origin_front_end: Some(crate::origin_front_end::from_environment()),
         allowed_tools: None,
     }
 }

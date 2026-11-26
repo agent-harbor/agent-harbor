@@ -114,6 +114,7 @@ impl TaskController for LaunchRecordingController {
 fn request(working_copy: &str, workspace: &Path) -> CreateTaskRequest {
     CreateTaskRequest {
         priority: None,
+        origin_front_end: None,
         execution_profile: None,
         budget: None,
         org_id: None,

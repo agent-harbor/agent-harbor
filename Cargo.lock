@@ -64,7 +64,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-server",
- "ah-session-view",
+ "ah-session-subset",
  "ah-sudo-broker",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -2767,7 +2767,7 @@ dependencies = [
  "ah-project-materializer",
  "ah-repo",
  "ah-rest-api-contract",
- "ah-session-view",
+ "ah-session-subset",
  "ah-starting-point",
  "ah-test-paths",
  "ci-skip-tracker",
@@ -3515,7 +3515,7 @@ dependencies = [
  "ah-process-output",
  "ah-project-materializer",
  "ah-rest-api-contract",
- "ah-session-view",
+ "ah-session-subset",
  "ah-vm",
  "hex",
  "jsonschema 0.29.1",
@@ -3640,6 +3640,7 @@ dependencies = [
 name = "ah-output-guard"
 version = "0.6.17"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -4130,7 +4131,7 @@ dependencies = [
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
- "ah-session-view",
+ "ah-session-subset",
  "ah-test-paths",
  "serde",
  "serde_json",
@@ -4301,6 +4302,7 @@ dependencies = [
  "ah-history-adapters",
  "ah-hub-metrics",
  "ah-inbox",
+ "ah-intents",
  "ah-ipc",
  "ah-lib-loader",
  "ah-llm-cost",
@@ -4337,8 +4339,8 @@ dependencies = [
  "ah-screen-activity",
  "ah-screen-archive",
  "ah-semantic-index",
+ "ah-session-subset",
  "ah-session-supervision",
- "ah-session-view",
  "ah-snapshot-service",
  "ah-spend-gate",
  "ah-starting-point",
@@ -4802,6 +4804,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-session-subset"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-execution-profiles",
+ "ah-fs-snapshots-daemon",
+ "ah-process-output",
+ "ci-skip-tracker",
+ "nix 0.30.1",
+ "proptest",
+ "sandbox-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "ah-session-supervision"
 version = "0.6.17"
 dependencies = [
@@ -4828,25 +4849,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
-]
-
-[[package]]
-name = "ah-session-view"
-version = "0.6.17"
-dependencies = [
- "ah-domain-types",
- "ah-execution-profiles",
- "ah-fs-snapshots-daemon",
- "ah-process-output",
- "ci-skip-tracker",
- "nix 0.30.1",
- "proptest",
- "sandbox-core",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
 ]
 
 [[package]]
@@ -5095,6 +5097,7 @@ dependencies = [
  "ah-egress-broker",
  "ah-fs-snapshots-traits",
  "ah-hang-diag",
+ "ah-intents",
  "ah-ipc",
  "ah-llm-cost",
  "ah-llm-traffic",
@@ -20664,7 +20667,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 [[package]]
 name = "vt100"
 version = "0.16.2"
-source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#9a86ff9e45be3cf68e7b20f18f6c59362525d688"
+source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#7f8e9d61d4eb64f7e676505f66f99fd95751977d"
 dependencies = [
  "itoa",
  "unicode-segmentation",

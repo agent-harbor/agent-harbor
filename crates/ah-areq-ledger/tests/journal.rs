@@ -72,3 +72,36 @@ fn a_general_entry_passes_the_manager_journal_schema() {
     );
     assert_eq!(report.entry.unwrap().refs, vec!["conversation:conv_01ab"]);
 }
+
+#[test]
+fn an_areq_writes_journal_entry_passes_the_schema_and_names_the_policy() {
+    use ah_areq_ledger::spec_edit::EditKind;
+    use ah_areq_ledger::writes::Prepared;
+    let schema_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../ah-lib/specs/manager-journal.schema.toml"
+    );
+    let schema = load_schema(&std::fs::read_to_string(schema_path).unwrap()).unwrap();
+    let prepared = Prepared {
+        kind: EditKind::Propose,
+        repo: "agent-harbor".into(),
+        id: "FM-AREQ51".into(),
+        branch: "areq/propose-fm-areq51".into(),
+        commit: "0".repeat(40),
+        target: "agents".into(),
+        what: "A Manager proposed FM-AREQ51 under the approval policy `judgement`; it waits for the operator.".into(),
+    };
+    let text = prepared.journal_entry().render();
+    let report = validate_journal_entry(&text, &schema).unwrap();
+    assert!(
+        report.validation.is_valid(),
+        "{text}\n{:?}",
+        report.validation
+    );
+    assert!(text.starts_with("* AREQ propose: agent-harbor:FM-AREQ51"));
+    assert!(text.contains("`judgement`"));
+    assert_eq!(
+        report.entry.unwrap().refs,
+        vec!["agent-harbor:FM-AREQ51", "branch:areq/propose-fm-areq51"]
+    );
+}

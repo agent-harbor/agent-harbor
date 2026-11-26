@@ -99,6 +99,7 @@ pub mod inbox_cmd;
 pub mod layered_setting;
 /// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
 pub mod leak_sweeper;
+pub mod limit_write;
 /// The serving half shared by the capability endpoints handed into sandboxes.
 pub mod line_endpoint;
 pub mod lint;
@@ -110,6 +111,7 @@ pub mod login_acquisition;
 pub mod logout;
 pub mod manager;
 pub mod manager_seed_assembly;
+pub mod manager_seeded_launch;
 pub mod manager_session_agent;
 pub mod memory_guard;
 pub mod messages;
@@ -119,6 +121,7 @@ pub(crate) mod mount_info;
 pub mod notification_drain;
 pub mod onboard;
 pub mod open;
+pub mod origin_front_end;
 pub(crate) mod parallel_query;
 pub mod plan;
 pub mod policy;
