@@ -6874,9 +6874,45 @@ by the measurement; numbers and query classes only), host load 60-130:
   (80 ranked, 20 detailed): median 0.09-0.17 s and p95 0.14-0.28 s per
   query class (before, option (b) on 173 entries: median 0.7-3.1 s, p95
   2.9-6.9 s, worst 7.8 s); a query without candidates 4 ms (18 ms before). The 300 ms p95 target holds at this size;
-  at fleet size it is not met yet: on invented corpora the ranking grows by
-  about 0.2-0.6 ms per session of about 380 KB (the candidate lookup reads
-  each word's matching rows), see the spec's "The latency target".
+  at fleet size it was not met: on invented corpora the ranking grew by
+  about 0.2-0.6 ms per session of about 380 KB (the candidate lookup read
+  each word's matching rows), see the spec's "The latency target" and the
+  next paragraph.
+- Search at fleet size (2026-11-26, sidx-fleet; uncommitted tree). The
+  candidate lookup is bounded (Encrypted-Chat-History-Database.md, "The
+  latency target", "The bounded candidate lookup"; =history::fts_lookup=):
+  each word's FTS5 rows are read once as rowids, with no join per row; the
+  tenant's entries are read in recency order from a covering index and the
+  read stops at the cap and one; a sparse or rare word's records are found
+  from its segments instead; the ranking's classes come from the rows
+  already read. No segment format change, so no store rebuilds. Three reads
+  of listed ids that scanned the whole tenant per list (the shown hits'
+  details, the candidate rows, the walk's segments) now look each id up by
+  key. On
+  PostgreSQL a rare word's entries are read by id, otherwise one statement
+  reads the entries in recency order over a new index (migration
+  =20261126001200_history_index_recency=) with a limit of the cap and one. Measured with =index_features_measure --synthetic
+  N,8,1500= (invented sessions of about 4 KB), options (a) and (b), a
+  search as the route makes it, load average 16-22: p95 per query class at
+  1,000 sessions 0.1-52 ms; at 10,000 0.1-222 ms (a) and 0.8-464 ms (b);
+  at 34,000 0.2-303 ms (a) and 0.8-372 ms (b), medians at most 36 ms (a)
+  and 121 ms (b). Before, at 10,000 sessions, option (b) took 1.4-14.1 s
+  at p95 (=typos= 46 ms). *The 300 ms target is met on SQLite at 34,000 sessions in every
+  class but two*: option (b)'s =prefixes= (372 ms) and option (a)'s
+  =id-substring:whole-part= (303 ms); what is left is a substring held by
+  a few per cent of the sessions (the spec has the table and the costs).
+  *Not met on PostgreSQL* at 10,000 sessions: p95 up to 4.6 s (a) and
+  8.2 s (b); recorded in
+  =issues/2026-11-26-the-postgresql-session-index-misses-the-latency-target-at-10000-sessions.org=.
+  Checks: =just test-rust-package-focused ah-local-db --lib= with the
+  eleven =sds3_*= suites and =migration_policy= 693 of 693 before the
+  PostgreSQL rewrite, 692 of 693 after it: the one failure was the new
+  store test aborting at process exit after it had passed ("double free
+  or corruption", its pool left open); it now closes the pool, and the
+  history unit tests (7) passed three runs in a row;
+  =ah-rest-server --test chat_history_tenant_scope_pg= 2 of 2; =ah-cli
+  --test session_search_server= 11 of 11; =cargo clippy -D warnings= on
+  ah-local-db, all targets, clean.
 - Indexing memory. =heaptrack= 1.5 from nixpkgs aborts on this host, so the
   growth was located from =/proc/<pid>/smaps= of the server indexing its
   backlog: about 650 of 860 MiB resident were some 20 glibc arenas, 45 MiB
