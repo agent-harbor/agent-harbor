@@ -74,6 +74,23 @@ register `feat/ask-real-attachments`: every push of a registered branch is a
 landing request. Check state with `python3 scripts/land_queue.py status | grep <branch>`;
 close with `land_queue.py close` when the session ends.
 
+## Parallel work in flight, round 2 (started 2026-11-26 18:40 EET)
+
+Sub-agents of the manager session (they die with it; their outputs are possibly partial after a
+restart) and one fleet window. No online submission anywhere.
+
+| Job                                                                                                                                                                                                                                  | Output                                                                                 |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| Cell-run harness with an approval guard (refuses to submit without `experiment/SUBMISSIONS-APPROVED` naming a person and a budget)                                                                                                   | `tools/run_cell.py`, `tools/test_run_cell.py`, `tools/RUN-CELL.md`                     |
+| Review prompts per cluster and format, wave ledgers in the standard milestones format                                                                                                                                                | `tools/make_prompts.py`, `ledgers/*.milestones.org`, `experiment/prompts-README.md`    |
+| Deterministic document checks (links, anchors, tables, fences, section references) over the 75 first-wave clusters; candidate findings only, nothing filed                                                                           | `tools/spec_lint.py`, `experiment/spec-lint-report.md`                                 |
+| Re-pack the 75 clusters from clean mainline snapshots with a provenance header (decision D3, no operator checkout touched)                                                                                                           | `tools/gen_bundles.py` (`--snapshot-rev`), `experiment/mainline-repack.md`             |
+| `nixos-ci-bare-002:bundle-m6@spec-review`: `ah bundle` provenance header, real `--max-tokens` splitting, primer cap, `--list` sizes; spec amendment `Proposed` on `feat/bundle-provenance-and-splitting`, not registered, not landed | branch on origin; questions in `~/spec-review-issues/bundle-questions.md` on that host |
+| Second independent verification of the attachments branch (running since 17:35)                                                                                                                                                      | `experiment/attachments-verification-2.md`                                             |
+
+The real gate on submissions is `experiment/SUBMISSIONS-APPROVED`: it does not exist, and nobody but
+the operator creates it.
+
 ## Contents
 
 | Path              | What                                                                                                                                                                                                                                                     |
