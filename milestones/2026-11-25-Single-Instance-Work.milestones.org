@@ -486,6 +486,15 @@
 *** Verification
     - bench: an idle session's own cost does not grow with N; the daemon's grows at most linearly with N; zero wrapper connections to the hub.
 
+*** Measurements
+    - 2026-11-26, daemon rw syscalls at N=10 (=ra-cli-start=, nixos-ci-bare-003, debug builds of 42c30129ed and
+      fe5e577700): the xps gap (122 vs 51/s) does not reproduce: 53.4 vs 46.7/s over 300 s, 56 vs 50 in the driver's
+      idle window. The gap is the leak sweeper's orphan scan (=sandbox_core::orphans::scan=, every 600 s), whose third
+      pass falls in the last 10 s of the N=10 idle window, so startup drift decides which run counts it. The scan
+      itself, made cheaper: 17.1-17.4 -> 3.9-4.0 read syscalls per process, and 111-243 -> 59-68 ms per pass, at
+      about 1,850-1,930 processes (one buffer per =/proc= file; =status= read only for setup helpers and their
+      children).
+
 ** RA-M10: The remote traffic report reuses one connection
    :PROPERTIES:
    :status: completed
