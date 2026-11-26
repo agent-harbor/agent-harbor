@@ -54,9 +54,8 @@
 //! encrypted at rest on their origin, or only by the daemon's background pass --
 //! with `ah claude --home-isolation host --account` and in an isolated HOME,
 //! through a real `ah server start` process as the relay. Its background pass
-//! is `sync::run_background_pass` called directly: the live daemon starts that
-//! pass only for a platform server with an `ah login` session, and a
-//! single-user `ah server` authenticates with an API key.
+//! is the second device's own `ah daemon serve`, authenticated to the relay by
+//! the catalog entry's API key alone.
 //!
 //! # Mocks and substitutions (justification)
 //!
@@ -213,6 +212,13 @@ impl Host {
             .env("XDG_DATA_HOME", self.home.join(".local/share"))
             .env("XDG_STATE_HOME", self.home.join(".local/state"))
             .env("XDG_CACHE_HOME", self.home.join(".cache"))
+            // The managed layer defaults to the machine's own
+            // `/etc/agent-harbor/users/<account>.toml`, which a NixOS host
+            // fills with its real `[servers.<name>]` entries: a second catalog
+            // entry makes the device's single server ambiguous, and its
+            // daemon would enroll with that real server. Point it at a file
+            // that does not exist, as `common/private_daemon.rs` does.
+            .env("AH_MANAGED_CONFIG", self.home.join("managed-config.toml"))
             .env(
                 "AGENT_BROWSER_PROFILES_DIR",
                 self.home.join("browser-profiles"),
@@ -2204,6 +2210,68 @@ impl Drop for DaemonStop {
     }
 }
 
+/// A device's `ah daemon serve`, started by the test and killed (and reaped)
+/// when dropped, however the test ends.
+struct SyncDaemon {
+    child: Child,
+    /// The daemon's log file (`AH_LOG_FILE`, at `info`).
+    log: PathBuf,
+}
+
+impl Drop for SyncDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Host {
+    /// Start this host's daemon in the foreground (the production
+    /// `ah daemon serve`, with the vault passphrase in its environment as a
+    /// headless device supplies it), with a one-second background-sync
+    /// interval (`AH_VAULT_SYNC_INTERVAL_SECS`) so the test does not wait the
+    /// default five minutes. Its PID file, control socket and log live in the
+    /// host's directory; the REST, ACP and recording listeners are off because
+    /// background sync needs none of them.
+    fn spawn_sync_daemon(&self, log: &TestLog) -> SyncDaemon {
+        let daemon_log = self.home.join("sync-daemon.log");
+        let sockets = self.home.join("sockets");
+        std::fs::create_dir_all(&sockets).expect("mkdir sockets");
+        let pid_file = self.home.join("sync-daemon.pid").to_string_lossy().into_owned();
+        let control = sockets.join("sync-daemon.sock").to_string_lossy().into_owned();
+        let mut cmd = self.ah_with(
+            &[
+                "daemon",
+                "serve",
+                "--no-rest",
+                "--no-acp",
+                "--no-recording",
+                "--pid-file",
+                &pid_file,
+                "--control-sock",
+                &control,
+            ],
+            true,
+        );
+        cmd.env("AH_VAULT_SYNC_INTERVAL_SECS", "1")
+            .env("AH_SOCKET_DIR", &sockets)
+            .env("AH_LOG_FILE", &daemon_log)
+            .env("AH_LOG_LEVEL", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd.spawn().expect("spawn ah daemon serve");
+        log.record(format!(
+            "== [{}] ah daemon serve: pid {}",
+            self.name,
+            child.id()
+        ));
+        SyncDaemon {
+            child,
+            log: daemon_log,
+        }
+    }
+}
+
 /// What the stand-in agent of one direct launch reported.
 struct DirectLaunch {
     output: Output,
@@ -2310,10 +2378,9 @@ impl Host {
 /// * an account encrypted at rest on its origin, with the vault unlocked
 ///   (`AH_VAULT_PASSPHRASE`), and refused with the unlock remedy named when
 ///   the vault is locked, before the agent starts;
-/// * an account known only through the daemon's background pass
-///   (`sync::run_background_pass`, called directly as the daemon calls it:
-///   the live daemon starts the pass only for a platform server with an
-///   `ah login` session, and this relay authenticates with an API key);
+/// * an account known only through the background pass of the second
+///   device's own `ah daemon serve`, which syncs with the relay by the catalog
+///   entry's API key (no `ah login` session) and is never asked to `pull`;
 ///
 /// and the host-home launches leave the host's own Claude configuration
 /// without the stored credential.
@@ -2321,8 +2388,6 @@ impl Host {
 #[serial_test::serial(env)]
 async fn e2e_pulled_account_launches_with_host_home() -> anyhow::Result<()> {
     let _env = env_snapshot::EnvSnapshot::take();
-    use ah_cli::credentials::sync::run_background_pass;
-    use ah_vault_sync_client::{VaultSyncClient, VaultSyncTransport};
     use anyhow::Context as _;
 
     let mut hub_log = HubLog::create(
@@ -2368,25 +2433,45 @@ async fn e2e_pulled_account_launches_with_host_home() -> anyhow::Result<()> {
         !b.registry_names().await.contains(SYNCED_ACCOUNT),
         "B has not received the new account yet"
     );
-    let client = VaultSyncClient::new(
-        VaultSyncTransport::from_url_api_key(&hub.rest_base(), &hub.api_key)
-            .context("relay transport")?,
+    // B's own daemon syncs: it is a vault device whose only credential for
+    // the relay is the catalog entry's API key (no `ah login` session), and
+    // its background pass materializes the account without any `pull`
+    // (Self-Hosted-Fleet.md § 3.6.2).
+    assert!(
+        !ah_cli::login::session::SessionStore::path_in(&b.credentials_dir()).exists(),
+        "B holds no login session: the API key is its only credential"
     );
     {
-        let mut vault = ah_vault::Vault::open(b.credentials_dir());
-        vault.unlock(PASS_B).context("B unlocks its vault")?;
-        let report =
-            run_background_pass(&client, &b.credentials_config(), &mut vault, Some(PASS_B))
-                .await
-                .context("the background pass")?;
-        vault.lock();
+        let daemon = b.spawn_sync_daemon(&log);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !b.registry_names().await.contains(SYNCED_ACCOUNT) {
+            if Instant::now() >= deadline {
+                // The daemon log lives in B's temporary home, which is gone
+                // by the time anyone reads the failure, so quote its end.
+                let text = std::fs::read_to_string(&daemon.log).unwrap_or_default();
+                let tail: Vec<&str> = text.lines().rev().take(40).collect();
+                let tail: Vec<&str> = tail.into_iter().rev().collect();
+                panic!(
+                    "B's daemon did not sync the account on its own within 30 s; daemon log {} ends:\n{}\n{}",
+                    daemon.log.display(),
+                    tail.join("\n"),
+                    log.context()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let daemon_log = std::fs::read_to_string(&daemon.log).unwrap_or_default();
         assert!(
-            report.bridge.materialized.contains(&format!("{SYNCED_ACCOUNT}/claude")),
-            "the pass wrote the account into B's registry: {:?}",
-            report.bridge.materialized
+            daemon_log.contains("starting daemon background credential sync")
+                && daemon_log.contains("api-key"),
+            "the daemon started sync with the API key: {}",
+            daemon.log.display()
+        );
+        assert!(
+            !daemon_log.contains(&hub.api_key),
+            "the daemon log never carries the API key"
         );
     }
-    assert!(b.registry_names().await.contains(SYNCED_ACCOUNT));
 
     let home_line = format!("home={}", b.home.display());
     for mode in ["host", "isolated"] {

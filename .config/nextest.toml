@@ -1156,6 +1156,18 @@ filter = 'package(=ah-rest-server) & binary(=gw_structured_execution)'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Self-Hosted-Fleet M7 and Host-Home HL10: each test drives two or three
+# isolated devices through dozens of real `ah` invocations against a real
+# relay (enroll, approve, push, pull, launches), and the HL10 test also starts
+# a device's own `ah daemon serve` and waits for its background sync pass.
+# About 15-25 s on an idle host; at load ~180 (2026-10-31) the enrollment
+# tests took 50 s and the HL10 test passed the 60 s default wall while making
+# progress. Every wait inside carries its own bounded deadline, so a genuine
+# hang still fails.
+filter = 'package(ah-cli) & binary(fleet_credentials_m7)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
 # platform server, an auth proxy and a per-user daemon, then drive the wizard
 # through the device grant on a pty and wait for the machine to appear in the
@@ -1676,6 +1688,13 @@ test-group = 'host-interactive-e2e'
 # The recorder relay e2e runs the recorder on a real pseudo-terminal
 # (`native_pty_system`), so it shares the PTY pool.
 filter = 'package(ah-cli) & binary(recorder_relay_e2e)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# The drive-join-from-a-link tests (M9c deliverable 4) run the real
+# `ah session join <link>` on a real pseudo-terminal (`native_pty_system`) and
+# answer its prompt there, so they share the PTY pool.
+filter = 'package(ah-cli) & binary(drive_join_from_link)'
 test-group = 'host-interactive-e2e'
 
 # ── Six more pseudo-terminal binaries that landed 2026-11-08..10 ────────────

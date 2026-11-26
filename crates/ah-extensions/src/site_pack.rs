@@ -660,6 +660,34 @@ pub fn find_site_pack(
     load_site_pack(&dir, pack, builtin)
 }
 
+/// Every site pack of the **installed** Extensions, each loaded as
+/// [`find_site_pack`] loads one, in Extension and declaration order: the
+/// packs whose health checks the real-site suite runs (SITE-AREQ5,
+/// `ah browser real-sites`). A built-in's packs are not listed: a bundled
+/// pack runs only once a person enabled it (milestone SP4). A pack that does
+/// not load (its Extension's payload changed on disk into an invalid one,
+/// say) is listed as `<extension>/<pack>` with its error, so the suite can
+/// report it rather than silently drop it; an Extension whose manifest does
+/// not parse declares nothing anyone can read and is skipped.
+pub fn installed_site_packs(
+    store: &crate::builtin::InstalledWithBuiltins,
+) -> Vec<(String, Result<ResolvedSitePack, ExtraError>)> {
+    let layered = store.layered();
+    let mut packs = Vec::new();
+    for name in crate::store::ExtensionStore::extension_names(&layered) {
+        let Ok(Some((manifest, crate::builtin::ExtensionSource::Installed(dir)))) =
+            layered.resolve(&name)
+        else {
+            continue;
+        };
+        for pack in &manifest.site_packs {
+            let qualified = format!("{name}/{}", pack.name);
+            packs.push((qualified, load_site_pack(&dir, &pack.name, false)));
+        }
+    }
+    packs
+}
+
 /// The basename of the site-pack audit log, in the Extensions store root.
 pub const SITE_PACK_AUDIT_LOG: &str = "site-pack-audit.jsonl";
 

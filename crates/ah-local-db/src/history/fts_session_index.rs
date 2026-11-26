@@ -4,15 +4,17 @@
 //! The coding-session index over `history.sqlite` (SDS3 cutover step 2;
 //! `specs/Fleet-Session-Archive.md` §4 "Index", and
 //! `specs/Encrypted-Chat-History-Database.md` § "Page-level encryption of the
-//! history database (SDS2, SDS3)", "The coding-session index").
+//! history database (SDS2, SDS3)", "The coding-session index" and "The
+//! coding-session index moves onto FTS5").
 //!
 //! An entry is a `chat_sessions` record of kind `coding` in `history.sqlite`,
-//! with its tenant (`org_id`), and its tokens are rows of
-//! `chat_session_tokens` with the same tenant: the same rows the SDS8 store
-//! keeps in `daemon.sqlite` (`chat_history::session_index`), the payload as
-//! an `AHZ1` frame and the tokens in the clear inside the encrypted file. The
-//! rendering, the ranking, the excerpts and the append's merge are the SDS8
-//! functions; only where the rows live differs.
+//! with its tenant (`org_id`): its payload, an `AHZ1` frame, is the one copy
+//! of its text, and the text is indexed as segments in the FTS5 tables of
+//! [`super::fts_segments`] (operator decision 2026-11-25; the entry's
+//! `chat_session_tokens` rows are retired). The rendering, the ranking, the
+//! excerpts and the append's merge are the SDS8 functions; the candidates
+//! come from the segment tables by the lookup rule both backends share
+//! ([`super::segments`]).
 //!
 //! **The backlog spans two files** (manager decision, 2026-11-18): the
 //! sessions and recordings are in `daemon.sqlite`, the entries here. The
@@ -35,24 +37,23 @@ use sha2::{Digest as _, Sha256};
 use sqlx::any::AnyRow;
 use sqlx::{AnyConnection, Row as _};
 
+use super::fts_segments;
 use super::fts_store::Fts5HistoryStore;
+use super::segments::{self, HistoryIndexFeatures, SegmentRange};
 use super::sessions::SESSION_COLUMNS;
 use crate::chat_history::session_index::{
     PENDING_SOURCE_SEQ, PreparedSessionIndex, QueryPlan, SESSION_SEARCH_MAX_CANDIDATES,
     SESSION_SEARCH_SCAN_WITHOUT_TOKENS, SessionIndexAppend, SessionIndexAppendOutcome,
     SessionIndexBacklogItem, SessionIndexBacklogScope, SessionIndexDocument, SessionIndexExcerpt,
     SessionIndexQuery, SessionIndexSearch, append_payload, appended_agent, entry_payload,
-    entry_summary, entry_times, excerpt_of, query_plain_tokens, rank_session_hits,
-    session_index_plain_tokens,
+    entry_summary, entry_times, excerpt_for_features, rank_session_hits,
 };
 use crate::chat_history::{
-    BlindTokenKind, ChatHistoryError, ChatHistoryResult, ChatSessionSummary, DecryptedChatSession,
-    ImmediateTx, SessionColumns, compress_framed, decompress_framed, format_chat_timestamp,
+    ChatHistoryError, ChatHistoryResult, ChatSessionSummary, DecryptedChatSession, ImmediateTx,
+    SessionColumns, compress_framed, decompress_framed, format_chat_timestamp,
     parse_chat_timestamp,
 };
 
-/// Rows per multi-row token insert (four binds each).
-const TOKEN_INSERT_CHUNK: usize = 400;
 /// Ids or tokens per `IN (…)` list.
 const ID_CHUNK: usize = 400;
 /// The fewest candidates one page of the backlog reads from `daemon.sqlite`.
@@ -220,146 +221,85 @@ async fn write_entry_row(
     Ok(content_hash)
 }
 
-/// What a session's tokens must gain and lose.
-struct TokenDifference {
-    missing: Vec<(BlindTokenKind, String)>,
-    stale: Vec<(i64, String)>,
+/// Remove at most `limit` segments of the entry of `session_id` in
+/// `org_id` ([`super::fts_segments::delete_segments`]), their values rendered
+/// from the payload stored now; with `header_only`, its header segment
+/// alone. Returns how many were removed; 0 when the entry has none (or there
+/// is no entry of this tenant).
+async fn drop_entry_segments(
+    conn: &mut AnyConnection,
+    features: HistoryIndexFeatures,
+    org_id: &str,
+    session_id: &str,
+    header_only: bool,
+    limit: usize,
+) -> ChatHistoryResult<usize> {
+    if fts_segments::segment_rows(conn, session_id).await?.is_empty() {
+        return Ok(0);
+    }
+    let Some(stored) = read_entry(conn, org_id, session_id).await? else {
+        return Ok(0);
+    };
+    let payload = &stored.session.payload;
+    fts_segments::delete_segments(
+        conn,
+        features,
+        session_id,
+        &payload.title,
+        &payload.turns,
+        |range| !header_only || range.is_header(),
+        limit,
+    )
+    .await
 }
 
-async fn token_difference(
+/// Index `ranges` of the entry `session_id` of `org_id` with `payload`, the
+/// payload just written with it.
+async fn index_entry_ranges(
+    conn: &mut AnyConnection,
+    features: HistoryIndexFeatures,
+    org_id: &str,
+    session_id: &str,
+    payload: &crate::chat_history::ChatConversationPayload,
+    ranges: &[SegmentRange],
+) -> ChatHistoryResult<usize> {
+    fts_segments::insert_segments(
+        conn,
+        features,
+        org_id,
+        session_id,
+        fts_segments::CODING_SOURCE,
+        &payload.title,
+        &payload.turns,
+        ranges,
+    )
+    .await
+}
+
+/// Whether the entry of `session_id` in `org_id` still holds `content_hash`.
+async fn entry_holds(
     conn: &mut AnyConnection,
     org_id: &str,
     session_id: &str,
-    tokens: &[(BlindTokenKind, String)],
-) -> ChatHistoryResult<TokenDifference> {
-    let rows = sqlx::query(
-        "SELECT token, token_kind, org_id FROM chat_session_tokens WHERE session_id = ?",
+    content_hash: &[u8],
+) -> ChatHistoryResult<bool> {
+    Ok(sqlx::query(
+        "SELECT 1 AS one FROM chat_sessions          WHERE session_id = ? AND org_id = ? AND content_hash = ?",
     )
     .bind(session_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut held: BTreeSet<(i64, String)> = BTreeSet::new();
-    for row in &rows {
-        // Another tenant's rows under the same id are neither kept nor
-        // removed.
-        if row.try_get::<String, _>("org_id")? == org_id {
-            held.insert((row.try_get("token_kind")?, row.try_get("token")?));
-        }
-    }
-    let mut missing = Vec::new();
-    for (kind, token) in tokens {
-        if !held.remove(&(i64::from(kind.as_i32()), token.clone())) {
-            missing.push((*kind, token.clone()));
-        }
-    }
-    Ok(TokenDifference {
-        missing,
-        stale: held.into_iter().collect(),
-    })
+    .bind(org_id)
+    .bind(content_hash)
+    .fetch_optional(&mut *conn)
+    .await?
+    .is_some())
 }
 
-async fn insert_tokens(
-    conn: &mut AnyConnection,
-    org_id: &str,
-    session_id: &str,
-    tokens: &[(BlindTokenKind, String)],
-) -> ChatHistoryResult<()> {
-    for chunk in tokens.chunks(TOKEN_INSERT_CHUNK) {
-        let values = vec!["(?, ?, ?, ?)"; chunk.len()].join(", ");
-        let sql = format!(
-            "INSERT INTO chat_session_tokens (token, token_kind, session_id, org_id) \
-             VALUES {values} ON CONFLICT DO NOTHING"
-        );
-        let mut query = sqlx::query(&sql);
-        for (kind, token) in chunk {
-            query = query
-                .bind(token.as_str())
-                .bind(i64::from(kind.as_i32()))
-                .bind(session_id)
-                .bind(org_id);
-        }
-        query.execute(&mut *conn).await?;
-    }
-    Ok(())
-}
-
-async fn delete_tokens(
-    conn: &mut AnyConnection,
-    org_id: &str,
-    session_id: &str,
-    stale: &[(i64, String)],
-) -> ChatHistoryResult<()> {
-    let mut by_kind: BTreeMap<i64, Vec<&str>> = BTreeMap::new();
-    for (kind, token) in stale {
-        by_kind.entry(*kind).or_default().push(token);
-    }
-    for (kind, tokens) in &by_kind {
-        for chunk in tokens.chunks(ID_CHUNK) {
-            let sql = format!(
-                "DELETE FROM chat_session_tokens WHERE session_id = ? AND org_id = ? \
-                 AND token_kind = ? AND token IN ({})",
-                vec!["?"; chunk.len()].join(", ")
-            );
-            let mut query = sqlx::query(&sql).bind(session_id).bind(org_id).bind(*kind);
-            for token in chunk {
-                query = query.bind(*token);
-            }
-            query.execute(&mut *conn).await?;
-        }
-    }
-    Ok(())
-}
-
-/// Make the tokens of `session_id` in `org_id` exactly `tokens`.
-async fn replace_tokens(
-    conn: &mut AnyConnection,
-    org_id: &str,
-    session_id: &str,
-    tokens: &[(BlindTokenKind, String)],
-) -> ChatHistoryResult<()> {
-    let difference = token_difference(conn, org_id, session_id, tokens).await?;
-    delete_tokens(conn, org_id, session_id, &difference.stale).await?;
-    insert_tokens(conn, org_id, session_id, &difference.missing).await
-}
-
-/// The entries of `org_id` holding every probe.
-async fn candidate_ids(
-    conn: &mut AnyConnection,
-    org_id: &str,
-    probes: &[(BlindTokenKind, String)],
-) -> ChatHistoryResult<Vec<String>> {
-    let mut by_kind: BTreeMap<i64, Vec<&str>> = BTreeMap::new();
-    for (kind, token) in probes {
-        by_kind.entry(i64::from(kind.as_i32())).or_default().push(token);
-    }
-    let clauses: Vec<String> = by_kind
-        .values()
-        .map(|tokens| {
-            format!(
-                "(token_kind = ? AND token IN ({}))",
-                vec!["?"; tokens.len()].join(", ")
-            )
-        })
-        .collect();
-    let sql = format!(
-        "SELECT session_id FROM chat_session_tokens WHERE org_id = ? AND ({}) \
-         GROUP BY session_id HAVING COUNT(*) = ?",
-        clauses.join(" OR ")
-    );
-    let mut query = sqlx::query(&sql).bind(org_id);
-    for (kind, tokens) in &by_kind {
-        query = query.bind(*kind);
-        for token in tokens {
-            query = query.bind(*token);
-        }
-    }
-    let rows = query
-        .bind(i64::try_from(probes.len()).unwrap_or(i64::MAX))
-        .fetch_all(&mut *conn)
-        .await?;
-    rows.iter()
-        .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
-        .collect()
+/// How many segments one transaction of a rebuild in batches writes or
+/// removes: `batch_rows` counted the token rows of one transaction, and a
+/// segment of about 64 KiB of text writes on the order of a hundred
+/// times as many index entries as one token row did.
+fn segments_per_batch(batch_rows: usize) -> usize {
+    (batch_rows / 125).clamp(1, 64)
 }
 
 /// The entries of `ids` in `org_id`, most recently updated first, at most
@@ -469,56 +409,79 @@ fn in_backlog(
 }
 
 impl Fts5HistoryStore {
-    /// Render and tokenize the entry `doc` describes, without touching a
-    /// database (see `EncryptedChatHistoryStore::prepare_session_index`).
+    /// Render the entry `doc` describes, without touching a database (see
+    /// `EncryptedChatHistoryStore::prepare_session_index`). The segments are
+    /// rendered from the payload when they are written.
     pub fn prepare_entry(&self, doc: &SessionIndexDocument) -> PreparedSessionIndex {
-        let payload = entry_payload(doc);
-        let plain_tokens = session_index_plain_tokens(
-            &payload.title,
-            payload.turns.iter().map(|t| t.content.as_str()),
-        );
         PreparedSessionIndex {
             org_id: doc.org_id.clone(),
             session_id: doc.session_id.clone(),
-            payload,
+            payload: entry_payload(doc),
             sealed: None,
             tokens: Vec::new(),
-            plain_tokens,
+            plain_tokens: Vec::new(),
             source_seq: doc.source_seq,
         }
     }
 
-    /// Replace an entry in one `history.sqlite` transaction.
+    /// Replace an entry in one `history.sqlite` transaction: the old
+    /// payload's segments out, the row, the new payload's segments in.
     pub(crate) async fn replace_entry(&self, doc: &SessionIndexDocument) -> ChatHistoryResult<()> {
         let prepared = self.prepare_entry(doc);
+        self.put_entry(&prepared).await
+    }
+
+    /// [`Self::replace_entry`] of an entry already rendered (the
+    /// measurement of `super::measure` copies stored entries this way).
+    pub(crate) async fn put_entry(&self, prepared: &PreparedSessionIndex) -> ChatHistoryResult<()> {
+        let features = self.index_features();
+        let org_id = prepared.org_id.as_str();
+        let session_id = prepared.session_id.as_str();
         let mut tx = ImmediateTx::begin(&self.pool).await?;
-        let result = async {
+        let result = Box::pin(async {
+            drop_entry_segments(tx.conn(), features, org_id, session_id, false, usize::MAX).await?;
             write_entry_row(
                 tx.conn(),
-                &prepared.org_id,
-                &prepared.session_id,
+                org_id,
+                session_id,
                 &prepared.payload.extra_metadata.get("agent").cloned().unwrap_or_default(),
                 &prepared.payload,
                 prepared.source_seq,
                 None,
             )
             .await?;
-            replace_tokens(
+            index_entry_ranges(
                 tx.conn(),
-                &prepared.org_id,
-                &prepared.session_id,
-                &prepared.plain_tokens,
+                features,
+                org_id,
+                session_id,
+                &prepared.payload,
+                &segments::all_ranges(&prepared.payload.turns),
             )
-            .await
-        }
+            .await?;
+            Ok(())
+        })
         .await;
         tx.finish(result).await
     }
 
-    /// Replace an entry in transactions of at most `batch_rows` token rows
-    /// each (see `EncryptedChatHistoryStore::replace_session_index_in_batches`):
-    /// the row first, marked pending; the missing tokens; the stale ones;
-    /// then the covered sequence, unless the entry changed meanwhile.
+    /// Replace an entry in transactions of a bounded number of segments
+    /// each (see `EncryptedChatHistoryStore::replace_session_index_in_batches`
+    /// and Fleet-Session-Archive.md §4 "How a rebuild writes"):
+    ///
+    /// 1. the entry is marked pending (it covers no recording sequence);
+    /// 2. its old segments are removed a batch at a time, each batch's values
+    ///    rendered from the payload stored then (an append meanwhile keeps
+    ///    the segments in step with the payload it writes);
+    /// 3. once none is left, the new row is written, still pending;
+    /// 4. its segments are written a batch at a time while the row still
+    ///    holds this payload (an append meanwhile leaves the entry pending,
+    ///    for the next catch-up to rebuild);
+    /// 5. the covered sequence, unless the entry changed meanwhile.
+    ///
+    /// So a segment row always names turns of the payload stored with it,
+    /// which a contentless table's `delete` needs, and a rebuild that stops
+    /// part-way leaves a pending entry the next catch-up rebuilds.
     pub(crate) async fn replace_entry_in_batches(
         &self,
         prepared: &PreparedSessionIndex,
@@ -529,13 +492,30 @@ impl Fts5HistoryStore {
                 "this entry was prepared by another chat-session store".to_string(),
             ));
         }
-        let batch_rows = batch_rows.max(1);
+        let per_batch = segments_per_batch(batch_rows);
+        let features = self.index_features();
         let org_id = prepared.org_id.as_str();
         let session_id = prepared.session_id.as_str();
         let provider = prepared.payload.extra_metadata.get("agent").cloned().unwrap_or_default();
-        let (content_hash, difference) = {
+        // 1. Pending.
+        sqlx::query(
+            "UPDATE chat_sessions SET index_source_seq = ? WHERE session_id = ? AND org_id = ?",
+        )
+        .bind(PENDING_SOURCE_SEQ)
+        .bind(session_id)
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        // 2 and 3. The old segments out, then the new row.
+        let content_hash = loop {
             let mut tx = ImmediateTx::begin(&self.pool).await?;
-            let result = async {
+            let result = Box::pin(async {
+                let removed =
+                    drop_entry_segments(tx.conn(), features, org_id, session_id, false, per_batch)
+                        .await?;
+                if removed > 0 {
+                    return Ok(None);
+                }
                 let hash = write_entry_row(
                     tx.conn(),
                     org_id,
@@ -546,25 +526,40 @@ impl Fts5HistoryStore {
                     None,
                 )
                 .await?;
-                let difference =
-                    token_difference(tx.conn(), org_id, session_id, &prepared.plain_tokens).await?;
-                Ok((hash, difference))
-            }
+                Ok(Some(hash))
+            })
             .await;
-            tx.finish(result).await?
+            if let Some(hash) = tx.finish(result).await? {
+                break hash;
+            }
+            tokio::time::sleep(SQLITE_WRITER_YIELD).await;
         };
-        for chunk in difference.missing.chunks(batch_rows) {
+        // 4. The new segments.
+        let ranges = segments::all_ranges(&prepared.payload.turns);
+        for chunk in ranges.chunks(per_batch) {
             tokio::time::sleep(SQLITE_WRITER_YIELD).await;
             let mut tx = ImmediateTx::begin(&self.pool).await?;
-            let result = insert_tokens(tx.conn(), org_id, session_id, chunk).await;
-            tx.finish(result).await?;
+            let result = Box::pin(async {
+                if !entry_holds(tx.conn(), org_id, session_id, &content_hash).await? {
+                    return Ok(false);
+                }
+                index_entry_ranges(
+                    tx.conn(),
+                    features,
+                    org_id,
+                    session_id,
+                    &prepared.payload,
+                    chunk,
+                )
+                .await?;
+                Ok(true)
+            })
+            .await;
+            if !tx.finish(result).await? {
+                return Ok(());
+            }
         }
-        for chunk in difference.stale.chunks(batch_rows) {
-            tokio::time::sleep(SQLITE_WRITER_YIELD).await;
-            let mut tx = ImmediateTx::begin(&self.pool).await?;
-            let result = delete_tokens(tx.conn(), org_id, session_id, chunk).await;
-            tx.finish(result).await?;
-        }
+        // 5. The covered sequence.
         sqlx::query(
             "UPDATE chat_sessions SET index_source_seq = ? \
              WHERE session_id = ? AND org_id = ? AND content_hash = ?",
@@ -580,12 +575,16 @@ impl Fts5HistoryStore {
 
     /// Add events to an entry, retrying a lost compare-and-set at most
     /// `attempts` times (see
-    /// `EncryptedChatHistoryStore::append_session_index_retrying`).
+    /// `EncryptedChatHistoryStore::append_session_index_retrying`). The
+    /// write re-indexes the header segment (metadata, pull requests and URL
+    /// list, which the merge rewrites) and adds segments for the new event
+    /// turns only.
     pub(crate) async fn append_entry(
         &self,
         append: &SessionIndexAppend,
         attempts: usize,
     ) -> ChatHistoryResult<SessionIndexAppendOutcome> {
+        let features = self.index_features();
         for _attempt in 0..attempts.max(1) {
             let stored = {
                 let mut conn = self.pool.acquire().await?;
@@ -594,12 +593,13 @@ impl Fts5HistoryStore {
             let Some(stored) = stored else {
                 return Ok(SessionIndexAppendOutcome::Missing);
             };
-            let (payload, texts, added, source_seq) =
+            let (payload, _texts, added, source_seq) =
                 append_payload(append, &stored.session, stored.source_seq);
             let provider = appended_agent(&payload, &stored.session);
-            let tokens =
-                session_index_plain_tokens(&payload.title, texts.iter().map(String::as_str));
             let mut tx = ImmediateTx::begin(&self.pool).await?;
+            // The header's values are those of the payload stored now, which
+            // the compare-and-set below proves is `stored`.
+            let old = &stored.session.payload;
             let written = write_entry_row(
                 tx.conn(),
                 &append.org_id,
@@ -612,8 +612,31 @@ impl Fts5HistoryStore {
             .await;
             match written {
                 Ok(_) => {
-                    let result =
-                        insert_tokens(tx.conn(), &append.org_id, &append.session_id, &tokens).await;
+                    let result = Box::pin(async {
+                        fts_segments::delete_segments(
+                            tx.conn(),
+                            features,
+                            &append.session_id,
+                            &old.title,
+                            &old.turns,
+                            SegmentRange::is_header,
+                            usize::MAX,
+                        )
+                        .await?;
+                        let mut ranges = vec![segments::header_range(payload.turns.len())];
+                        ranges.extend(segments::event_ranges(&payload.turns, old.turns.len()));
+                        index_entry_ranges(
+                            tx.conn(),
+                            features,
+                            &append.org_id,
+                            &append.session_id,
+                            &payload,
+                            &ranges,
+                        )
+                        .await?;
+                        Ok(())
+                    })
+                    .await;
                     tx.finish(result).await?;
                     return Ok(SessionIndexAppendOutcome::Appended { added });
                 }
@@ -627,26 +650,23 @@ impl Fts5HistoryStore {
         Ok(SessionIndexAppendOutcome::Conflict)
     }
 
-    /// Remove an entry and its tokens.
+    /// Remove an entry and its segments.
     pub(crate) async fn delete_entry(
         &self,
         org_id: &str,
         session_id: &str,
     ) -> ChatHistoryResult<()> {
+        let features = self.index_features();
         let mut tx = ImmediateTx::begin(&self.pool).await?;
-        let result = async {
-            sqlx::query("DELETE FROM chat_session_tokens WHERE session_id = ? AND org_id = ?")
-                .bind(session_id)
-                .bind(org_id)
-                .execute(&mut *tx.conn())
-                .await?;
+        let result = Box::pin(async {
+            drop_entry_segments(tx.conn(), features, org_id, session_id, false, usize::MAX).await?;
             sqlx::query("DELETE FROM chat_sessions WHERE session_id = ? AND org_id = ?")
                 .bind(session_id)
                 .bind(org_id)
                 .execute(&mut *tx.conn())
                 .await?;
             Ok(())
-        }
+        })
         .await;
         tx.finish(result).await
     }
@@ -808,33 +828,71 @@ impl Fts5HistoryStore {
     }
 
     /// Search the entries of `org_id` (see
-    /// `EncryptedChatHistoryStore::search_session_index`).
+    /// `EncryptedChatHistoryStore::search_session_index`). The candidates
+    /// are the entries whose segments every word of the query finds
+    /// ([`fts_segments::probe_sessions`], the shared lookup rule of
+    /// [`segments`]), the most recently updated first, at most
+    /// [`SESSION_SEARCH_MAX_CANDIDATES`]; without a word, the most recent
+    /// [`SESSION_SEARCH_SCAN_WITHOUT_TOKENS`]. The shared ranker verifies and
+    /// ranks them.
     pub(crate) async fn search_entries(
         &self,
         org_id: &str,
         query: &SessionIndexQuery,
     ) -> ChatHistoryResult<SessionIndexSearch> {
-        let plan = QueryPlan::new(query.query.trim());
+        let features = self.index_features();
+        let raw = query.query.trim();
+        let plan = QueryPlan::for_features(raw, features);
         if plan.phrase.is_empty() {
-            return Ok(SessionIndexSearch::default());
+            return Ok(SessionIndexSearch {
+                features: features.features(),
+                ..SessionIndexSearch::default()
+            });
         }
+        let probes = segments::word_probes(raw, &plan.words, features);
         let mut conn = self.pool.acquire().await?;
-        let (rows, truncated) = match query_plain_tokens(&plan) {
-            Some(probes) => {
-                let ids = candidate_ids(&mut conn, org_id, &probes).await?;
-                load_entries(&mut conn, org_id, &ids, SESSION_SEARCH_MAX_CANDIDATES).await?
-            }
-            None => (
+        let mut suggestions: Vec<String> = Vec::new();
+        let (rows, truncated) = if probes.is_empty() {
+            (
                 recent_entries(&mut conn, org_id, SESSION_SEARCH_SCAN_WITHOUT_TOKENS).await?,
                 false,
-            ),
+            )
+        } else {
+            let mut ids: Option<BTreeSet<String>> = None;
+            for probe in &probes {
+                let found = Box::pin(fts_segments::probe_sessions(
+                    &mut conn,
+                    features,
+                    org_id,
+                    fts_segments::CODING_SOURCE,
+                    probe,
+                ))
+                .await?;
+                if found.is_empty() && features.vocabulary_trigrams && probe.has_trigrams() {
+                    for term in fts_segments::suggestions(&mut conn, org_id, &probe.word).await? {
+                        if !suggestions.contains(&term) {
+                            suggestions.push(term);
+                        }
+                    }
+                }
+                ids = Some(match ids {
+                    None => found,
+                    Some(previous) => previous.intersection(&found).cloned().collect(),
+                });
+            }
+            let ids: Vec<String> = ids.unwrap_or_default().into_iter().collect();
+            load_entries(&mut conn, org_id, &ids, SESSION_SEARCH_MAX_CANDIDATES).await?
         };
         let candidates = rows.len();
         let sessions = rows.iter().map(decode_entry).collect::<ChatHistoryResult<Vec<_>>>()?;
+        suggestions.truncate(segments::MAX_SUGGESTIONS);
         Ok(SessionIndexSearch {
             hits: rank_session_hits(sessions, &plan, query),
             candidates,
             truncated,
+            features: features.features(),
+            unserved: segments::unserved_parts(&probes, features),
+            suggestions,
         })
     }
 
@@ -847,13 +905,14 @@ impl Fts5HistoryStore {
         context: usize,
         max_windows: usize,
     ) -> ChatHistoryResult<Option<SessionIndexExcerpt>> {
+        let features = self.index_features();
         Ok(self
             .entry(org_id, session_id)
             .await?
-            .map(|session| excerpt_of(&session, query, context, max_windows)))
+            .map(|session| excerpt_for_features(&session, query, context, max_windows, features)))
     }
 }
 
 /// How long a rebuild in batches leaves the writer free between two batches
 /// (`chat_history::session_index`'s `SQLITE_WRITER_YIELD`).
-const SQLITE_WRITER_YIELD: std::time::Duration = std::time::Duration::from_millis(100);
+pub(crate) const SQLITE_WRITER_YIELD: std::time::Duration = std::time::Duration::from_millis(100);

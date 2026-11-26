@@ -147,6 +147,18 @@
     # prebuilt binary (fetchurl), so the extra nixpkgs is only eval overhead.
     llm-agents.url = "github:numtide/llm-agents.nix";
 
+    # MiniMax Code (`mcode`) is packaged by `llm-agents.nix` from a revision
+    # newer than the `llm-agents` pin above. Moving that pin would also move the
+    # dev shell's `grok` (0.2.82 -> 1.0.77), so this input takes the newer
+    # revision's source only (`flake = false`, no transitive inputs) and
+    # nix/package-sets/tools.nix builds its `packages/minimax-code/package.nix`
+    # with our nixpkgs. That expression rebuilds the native `better-sqlite3`
+    # addon, which a plain `--ignore-scripts` npm install leaves unbuilt.
+    llm-agents-minimax-code = {
+      url = "github:numtide/llm-agents.nix/3c4f3e7ccf54c7279659536160f9c58de38073c1";
+      flake = false;
+    };
+
     # TODO: Replace with fenix
     rust-overlay = {
       url = "github:oxalica/rust-overlay";

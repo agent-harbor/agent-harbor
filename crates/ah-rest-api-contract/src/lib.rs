@@ -30,6 +30,7 @@ pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
 pub mod fleet_servers;
+pub mod inbox_events;
 pub mod link_map;
 pub mod llm_proxy;
 pub mod llm_traffic_chunks;
@@ -89,6 +90,7 @@ pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
 pub use fleet_servers::*;
+pub use inbox_events::*;
 pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
     SPAN_TERMINAL, SessionLinkSpansEvent,

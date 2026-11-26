@@ -377,13 +377,42 @@ That last sentence is **enforced, not asserted**, in three independent places:
 
   What a sandboxed agent is handed this socket for — its own events, its
   prompt subscription, and the reads — is untouched. Requests that **start**
-  work, or write state no session depends on, are a separate boundary which
-  this one does not claim to own: `LaunchTask`, `LaunchCommands`,
-  `PrepareWorkspace` (resource creation at a caller-chosen path),
-  `SetMcpConfigPath` (daemon-wide, and so a poisoning primitive for every
-  future launch) and `SaveDraftTask` (a dashboard composition nobody has
-  launched, under a caller-chosen id). See
-  `issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org`.
+  work, or write state no session depends on, are a separate boundary, the
+  **launch boundary**, decided on 2026-11-25 (manager ruling on
+  `issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session`
+  and `2026-11-25-a-sandboxed-workload-sees-all-of-a-visible-ah-home-daemon-sock-included-and-may-repoint-the-next-agents-mcp-config`,
+  both removed with the change). The same gate, on the same kernel
+  attestation, refuses four of them to a peer that does not attest
+  unsandboxed, with a refusal of its own that names the launch boundary:
+  - `SetMcpConfigPath` replaces the daemon-wide MCP configuration path,
+    which every session the daemon prepares afterwards is started with
+    (`--mcp-config`). An MCP configuration names programs the next agent
+    starts, outside the sandbox the request came from.
+  - `LaunchTask` starts work. Locally it fails today, but a launch whose
+    `fleet` names a connected server is created on that server through the
+    daemon's credentialed connection (Self-Hosted-Fleet M14), before the
+    task manager is consulted.
+  - `SaveDraftTask` upserts a draft under a caller-chosen id, defacing
+    someone's unsent composition.
+  - `PrepareWorkspace` creates a workspace at a caller-chosen path; the
+    daemon is unsandboxed, so it would let a sandboxed workload create files
+    outside its sandbox (manager ruling of 2026-11-26).
+
+  No sandboxed caller needs any of them: they are sent by the dashboard,
+  the TUI and the CLI, which create sandboxes. Their refusals use each
+  request's own response shape (`SetMcpConfigPath`'s acknowledgement
+  carries no result, so it is refused as a control-plane error).
+
+  One request of the same kind stays answered, with its reason written
+  beside the gate: `LaunchCommands` computes the argv a launch would use
+  from the caller's own parameters and mutates nothing.
+
+  The filesystem half of the same path is closed by the sandbox: on Linux
+  and macOS the daemon's control socket in a state root, `$AH_HOME`
+  included, is hidden from the workload
+  ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) SDS1, note of
+  2026-11-25), so the gate holds for a peer that reaches the socket by
+  another route.
 
   Each of those verdicts is written out per request beside the gate's own
   classification, rather than implied by a request's position in a list.

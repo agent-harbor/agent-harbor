@@ -30,6 +30,7 @@ import {
   type AwayEvidence,
   awayHours,
   awaySummary,
+  awayWaste,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/away-capacity';
 
 import type { FleetSim, SimScenario } from './fleet-sim';
@@ -260,7 +261,11 @@ export function simOffer(
   scenario: SimScenario,
 ): { snapshot: BalanceSnapshot; remedies: RemedySummary[] } {
   const snapshot = simBalance(sim.state());
-  const remedies = simRemedies(snapshot, sim.state(), awayInputs(sim, scenario));
+  const away = awayInputs(sim, scenario);
+  const remedies = simRemedies(snapshot, sim.state(), away);
+  // What the away hours waste, beside the perishable surplus (Away-Hours.md § Going to waste).
+  const waste = away ? awayWaste(away.evidence, 7 * 86_400_000) : null;
+  if (waste) snapshot.away_waste = waste;
   const pool = snapshot.pools[0]!;
   let answers = 0;
   let forYouCount = 0;

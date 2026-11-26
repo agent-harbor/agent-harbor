@@ -788,3 +788,298 @@ fn tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse() {
         "each orphan goes with its last dependent: {left:#?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// G1-4: the local `ah snapshot` (`specs/CLI/snapshot.md` § `ah snapshot`).
+// With no REST target, `create` captures through the shared selection and
+// records the snapshot, with the branch it was taken of, where
+// `ah branch create --from-snapshot` resolves it; a branch made from it
+// records that branch as its parent; `delete` releases it.
+// ---------------------------------------------------------------------------
+
+/// `ah snapshot create --branch <b> --json`, with no REST target.
+fn snapshot_branch(profile: &Path, b: &str) -> serde_json::Value {
+    let out = ah(profile)
+        .args(["snapshot", "create", "--json", "--branch", b])
+        .reliable_output()
+        .unwrap();
+    json(&ok(&format!("snapshot create --branch {b}"), &out))
+}
+
+/// `ah branch create --from-snapshot <snapshot> --json` at `cwd`.
+fn create_from_snapshot(
+    profile: &Path,
+    cwd: &Path,
+    snapshot: &str,
+    mode: &str,
+) -> serde_json::Value {
+    let out = ah(profile)
+        .args(["branch", "create", "--json", "--from-snapshot", snapshot])
+        .args(["--working-copy", mode, "--cwd"])
+        .arg(cwd)
+        .current_dir(cwd)
+        .reliable_output()
+        .unwrap();
+    json(&ok(
+        &format!("branch create --from-snapshot {snapshot}"),
+        &out,
+    ))
+}
+
+fn local_snapshots(profile: &Path) -> Vec<serde_json::Value> {
+    let out = ah(profile).args(["snapshot", "list", "--json"]).reliable_output().unwrap();
+    json(&ok("snapshot list --json", &out))["snapshots"]
+        .as_array()
+        .expect("snapshots")
+        .clone()
+}
+
+fn snapshot_delete(profile: &Path, snapshot: &str) {
+    let out = ah(profile).args(["snapshot", "delete", snapshot]).reliable_output().unwrap();
+    ok(&format!("snapshot delete {snapshot}"), &out);
+}
+
+/// The local `ah snapshot` round trip on one provider: B; a file written in
+/// B; `ah snapshot create --branch B` (recorded with B as its source branch,
+/// with the provider B has); `ah branch create --from-snapshot` makes C,
+/// which holds B's file and records B as its parent; `ah snapshot delete`
+/// releases the snapshot once C is gone and `list` no longer has it.
+fn snapshot_round_trip(profile: &Path, source: &Path, b_row: &serde_json::Value, mode: &str) {
+    let b = id(b_row);
+    let provider = b_row["provider"].as_str().unwrap().to_string();
+    exec_in(profile, &b, "echo b > in-b.txt");
+    let snap = snapshot_branch(profile, &b);
+    let snap_id = snap["id"].as_str().expect("snapshot id").to_string();
+    assert_eq!(snap["provider"], provider.as_str(), "{snap:#}");
+    assert_eq!(snap["source_branch_id"], b.as_str(), "{snap:#}");
+    let listed = local_snapshots(profile);
+    assert!(
+        listed
+            .iter()
+            .any(|s| s["id"] == snap_id.as_str() && s["source_branch_id"] == b.as_str()),
+        "list shows the snapshot with its source branch: {listed:#?}"
+    );
+
+    let c_row = create_from_snapshot(profile, source, &snap_id, mode);
+    let c = id(&c_row);
+    assert_eq!(c_row["provider"], provider.as_str(), "{c_row:#}");
+    let printed = exec_in(profile, &c, "cat in-b.txt");
+    assert_eq!(printed, "b\n", "C holds B's content at the snapshot");
+    assert_eq!(
+        show_json(profile, &c)["parent_branch_id"],
+        b.as_str(),
+        "a --from-snapshot branch's parent is the branch the snapshot was taken of"
+    );
+
+    delete(profile, &c);
+    snapshot_delete(profile, &snap_id);
+    assert!(
+        !local_snapshots(profile).iter().any(|s| s["id"] == snap_id.as_str()),
+        "a deleted snapshot is no longer listed"
+    );
+    delete(profile, &b);
+}
+
+/// Git (every host): the local round trip on the git provider.
+#[test]
+fn wa3b_snapshot_create_without_rest_target_captures_locally_git() {
+    let source = repo();
+    let profile = TempDir::new().unwrap();
+    let b_row = create_root(profile.path(), source.path());
+    let b = id(&b_row);
+    commit_in(&b_row, "in-b.txt", "b\n");
+    let snap = snapshot_branch(profile.path(), &b);
+    let snap_id = snap["id"].as_str().unwrap().to_string();
+    assert_eq!(snap["source_branch_id"], b.as_str(), "{snap:#}");
+    let c_row = create_from_snapshot(profile.path(), source.path(), &snap_id, "worktree");
+    let c = id(&c_row);
+    assert_eq!(
+        std::fs::read_to_string(exec_path(&c_row).join("in-b.txt")).unwrap(),
+        "b\n"
+    );
+    assert_eq!(
+        show_json(profile.path(), &c)["parent_branch_id"],
+        b.as_str()
+    );
+    delete(profile.path(), &c);
+    snapshot_delete(profile.path(), &snap_id);
+    assert!(!local_snapshots(profile.path()).iter().any(|s| s["id"] == snap_id.as_str()));
+}
+
+/// The negative control: with `--remote-server`, `ah snapshot create` is the
+/// server's request, unchanged — it goes to that server (here, one that is
+/// not listening) and records nothing locally.
+#[test]
+fn snapshot_create_with_a_remote_server_is_the_servers() {
+    let source = repo();
+    let profile = TempDir::new().unwrap();
+    let out = ah(profile.path())
+        .args([
+            "snapshot",
+            "create",
+            "--json",
+            "--remote-server",
+            "http://127.0.0.1:9",
+        ])
+        .arg("--workspace-path")
+        .arg(source.path())
+        .reliable_output()
+        .unwrap();
+    assert!(!out.status.success(), "no server listens there");
+    assert!(
+        local_snapshots(profile.path()).is_empty(),
+        "nothing is recorded locally"
+    );
+}
+
+/// Linux ZFS (real pool, this checkout's snapshot daemon).
+#[test]
+fn wa3b_snapshot_create_without_rest_target_captures_locally_zfs() {
+    let host_snapshots = host_zfs_isolation::HostBranchSnapshots::capture();
+    let fixture = tempfile::Builder::new()
+        .prefix("wa3b-snap-zfs-")
+        .tempdir_in(host_zfs_isolation::zfs_fixture_root())
+        .unwrap();
+    let (source, profile) = host_repo(fixture.path());
+    let socket = host_zfs_isolation::isolated_snapshots_socket();
+    // SAFETY: nextest runs each test in its own process, and the variable is
+    // set before any `ah` child starts and never removed.
+    unsafe { std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &socket) };
+    let b_row = create_root_with(&profile, &source, "zfs");
+    snapshot_round_trip(&profile, &source, &b_row, "cow-overlay");
+    host_snapshots.assert_none_new("wa3b_snapshot_create_without_rest_target_captures_locally_zfs");
+}
+
+/// Linux Btrfs (the loop-device test filesystem).
+#[test]
+fn wa3b_snapshot_create_without_rest_target_captures_locally_btrfs() {
+    let mount = ah_cli::test_config::get_btrfs_test_mount_point().unwrap_or_else(|error| {
+        panic!("the Btrfs test filesystem is not available ({error:#}); run `just create-test-filesystems`")
+    });
+    let fixture = tempfile::Builder::new().prefix("wa3b-snap-btrfs-").tempdir_in(&mount).unwrap();
+    let made = Command::new("btrfs")
+        .args(["subvolume", "create"])
+        .arg(fixture.path().join("ws"))
+        .reliable_output()
+        .expect("btrfs subvolume create");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let (source, profile) = host_repo(fixture.path());
+    let socket = host_zfs_isolation::isolated_snapshots_socket();
+    // SAFETY: as above.
+    unsafe { std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &socket) };
+    let b_row = create_root_with(&profile, &source, "btrfs");
+    snapshot_round_trip(&profile, &source, &b_row, "cow-overlay");
+}
+
+/// Linux AgentHarborFS FUSE (this checkout's snapshot daemon serves the mount).
+#[test]
+fn wa3b_snapshot_create_without_rest_target_captures_locally_agentharborfs_fuse() {
+    let root = ah_cli::test_config::get_preferred_test_filesystem_root()
+        .unwrap_or_else(std::env::temp_dir);
+    let fixture = tempfile::Builder::new().prefix("wa3b-snap-fuse-").tempdir_in(root).unwrap();
+    let (source, profile) = host_repo(fixture.path());
+    let socket = host_zfs_isolation::isolated_snapshots_socket();
+    // SAFETY: as above.
+    unsafe { std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &socket) };
+    let b_row = create_root_with(&profile, &source, "agentharborfs");
+    snapshot_round_trip(&profile, &source, &b_row, "cow-overlay");
+}
+
+/// The ZFS snapshots of the test pool whose name contains `needle`, with the
+/// value of `ah:charged-from` on each.
+fn zfs_snapshots_named(needle: &str) -> Vec<(String, String)> {
+    zfs_names_and_origins()
+        .into_iter()
+        .filter(|(name, _)| name.contains('@') && name.contains(needle))
+        .map(|(name, _)| {
+            let out = Command::new("zfs")
+                .args(["get", "-H", "-o", "value", "ah:charged-from"])
+                .arg(&name)
+                .reliable_output()
+                .expect("zfs get");
+            (
+                name,
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The short name (`@…`) of a recorded ZFS snapshot.
+fn zfs_short_name(snapshot: &serde_json::Value) -> String {
+    let full = snapshot["snapshot_id"].as_str().expect("snapshot_id");
+    full.split_once('@').expect("a ZFS snapshot name").1.to_string()
+}
+
+/// Linux ZFS (real pool). Retained snapshots of a deleted branch that the
+/// promote moves (Task-Resource-Management.md, the leak-GC paragraph): B with
+/// retained snapshots R1 (nothing depends on it) and R2 (D is made from it),
+/// then C made inside B, so C's origin is B's newest depended-on snapshot.
+/// `ah branch delete B` promotes C. R1 is deleted with B, not moved; R2,
+/// which D needs, moves to C's clone and is charged to C (`ah:charged-from`).
+/// D keeps its content; deleting D and then C leaves nothing of the tree,
+/// and both snapshot records still delete. Red before: R1 moved to C's clone.
+#[test]
+fn tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs() {
+    let host_snapshots = host_zfs_isolation::HostBranchSnapshots::capture();
+    let fixture = tempfile::Builder::new()
+        .prefix("wa3b-tree-retained-zfs-")
+        .tempdir_in(host_zfs_isolation::zfs_fixture_root())
+        .unwrap();
+    let (source, profile) = host_repo(fixture.path());
+    let socket = host_zfs_isolation::isolated_snapshots_socket();
+    // SAFETY: as above.
+    unsafe { std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &socket) };
+
+    let b = id(&create_root_with(&profile, &source, "zfs"));
+    exec_in(&profile, &b, "echo b > in-b.txt");
+    let r1 = snapshot_branch(&profile, &b);
+    exec_in(&profile, &b, "echo r2 > in-r2.txt");
+    let r2 = snapshot_branch(&profile, &b);
+    let d = id(&create_from_snapshot(
+        &profile,
+        &source,
+        r2["id"].as_str().unwrap(),
+        "cow-overlay",
+    ));
+    let c = id(&create_inside_with(&profile, &b, "zfs"));
+    let (r1_short, r2_short) = (zfs_short_name(&r1), zfs_short_name(&r2));
+
+    delete(&profile, &b);
+    assert!(
+        zfs_snapshots_named(&r1_short).is_empty(),
+        "R1, which nothing depended on, went with B: {:#?}",
+        zfs_snapshots_named(&r1_short)
+    );
+    let (c_clone, _) = zfs_clone_of(&c);
+    let moved = zfs_snapshots_named(&r2_short);
+    assert_eq!(moved.len(), 1, "{moved:#?}");
+    assert!(
+        moved[0].0.starts_with(&format!("{c_clone}@")),
+        "R2 moved to the promoted C: {moved:#?}"
+    );
+    assert!(
+        moved[0].1.starts_with("retained-snapshot-"),
+        "R2 is charged to C from its own obligation: {moved:#?}"
+    );
+    assert_eq!(exec_in(&profile, &d, "cat in-b.txt in-r2.txt"), "b\nr2\n");
+
+    delete(&profile, &d);
+    delete(&profile, &c);
+    for snapshot in [&r1, &r2] {
+        snapshot_delete(&profile, snapshot["id"].as_str().unwrap());
+    }
+    let left: Vec<_> = zfs_names_and_origins()
+        .into_iter()
+        .filter(|(name, _)| {
+            [&b, &c, &d, &r1_short, &r2_short].iter().any(|x| name.contains(x.as_str()))
+        })
+        .collect();
+    assert!(left.is_empty(), "the tree leaves nothing behind: {left:#?}");
+    host_snapshots
+        .assert_none_new("tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs");
+}

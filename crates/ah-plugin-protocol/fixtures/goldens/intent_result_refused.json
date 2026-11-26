@@ -1,0 +1,12 @@
+{
+  "method": "intent/result",
+  "params": {
+    "requestId": "ci-status:t1:2",
+    "plugin": "ci-status",
+    "ok": false,
+    "error": {
+      "code": "not-granted",
+      "message": "ci-status: not allowed to switch a session's account"
+    }
+  }
+}

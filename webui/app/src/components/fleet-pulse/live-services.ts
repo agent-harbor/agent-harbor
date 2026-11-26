@@ -121,6 +121,7 @@ export function acceptHistory(body: unknown): BalanceHistory | null {
     running: Number(s['running'] ?? NaN),
     ready: Number(s['ready'] ?? NaN),
     waiting_on_operator: Number(s['waiting_on_operator'] ?? NaN),
+    spare_compute: Number(s['spare_compute'] ?? NaN),
   }));
   const waste = Array.isArray(body['waste'])
     ? (body['waste'] as unknown[]).filter(isObject).map(w => ({
