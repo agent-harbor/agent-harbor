@@ -646,7 +646,7 @@
       status: passing 2026-11-26 on m4
 
 *** Outstanding Tasks
-    - [ ] G8's knock-on: Communication-Channels.md § Voice Memos and Voice Messages still names the old intents (step 3 and its task_submission example); not in the approved text, so it goes back to the operator
+    - [x] G8's knock-on: Communication-Channels.md § Voice Memos and Voice Messages uses the new intent names (step 3 and its example; 36f1c4bcb3b), approved 2026-11-26 by Zahary Karadjov (relayed by voice-mgr; vuc-g8-knock-on-question-2026-11-26.md)
 
 ** VUC-C1: Call brief template and writer (Voice-Channel.md)
    :PROPERTIES:
