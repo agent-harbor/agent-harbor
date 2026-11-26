@@ -660,31 +660,38 @@ Also in `task-details-sessionbreadcrumbs--*` (`simple-task`, `with-active-agents
 `parallel-agents`, `large-scale`, `viewing-reviewer`, `compaction-origin`) for
 the crumbs in isolation at 1280.
 
-**Needs a popup-open story** (the capture-tooling agent adds them). The
-`Shell/Top bar` stories are the task details and home pages themselves
-(their Views and ViewModels over the stand-ins), so a popup has the whole
-page's height:
+**Popup-open stories.** The `Shell/Top bar` stories are the task details
+and home pages themselves (their Views and ViewModels over the stand-ins),
+so a popup has the whole page's height. They exist (2026-11-26):
 
 - `shell-top-bar--hamburger-open` — the menu panel open with its Theme
   submenu beside it (TOP-8, TOP-64); `-light`, the same in the light theme;
   `-narrow` and `-narrow-light`, at phone width, the submenu in place.
   `pages-taskdetails--hamburger-menu-open` shows the panel alone in the page.
-- `shell-top-bar--priority-menu-open` and `shell-top-bar--priority-change-fails`
-  (TOP-17).
-- `shell-top-bar--share-open` (GUI: Markdown + HTML downloads) and
-  `shell-top-bar--share-open-tui` (plain text) (TOP-23).
-- `shell-top-bar--open-in-ide-open` (TOP-24) in the bar context.
-- `shell-top-bar--workspace-switcher-open` (in the bar, TOP-11).
-- `shell-top-bar--strip-popup-commit` and `shell-top-bar--strip-popup-moment`
-  (Create Branch), opened by hovering/focusing a tick (TOP-31).
-- `shell-top-bar--search-loading`, `shell-top-bar--search-no-matches`
-  (TOP-27).
-- `shell-top-bar--manager-popup-open` (TOP-21) in the real bar.
-- `shell-top-bar--sidebar-maximized` (toggle pressed and maximized states,
-  TOP-5) and `shell-top-bar--keyboard-focus` (focus ring on each control).
-- `pages-taskdetails--pie-popup-sessions` (the Sessions view, TOP-15) and
-  `pages-taskdetails--pie-popup-no-branch` (Manager conversation, switch
-  only).
+- `shell-top-bar--priority-menu-open` (TOP-17),
+  `shell-top-bar--workspace-switcher-open` (TOP-11),
+  `shell-top-bar--strip-popup-commit` and `--strip-popup-moment` (Create
+  Branch), opened by focusing a tick (TOP-31).
+- `shell-top-bar--search-completions`, `--search-fails`, `--search-loading`
+  (the search never answering) and `--search-no-matches` (TOP-27).
+- `shell-top-bar--manager-popup-open` (TOP-21): the Manager chevron of the
+  six-agent pill pressed.
+- The Share and Open in IDE popups are the page's own stories, the same bar:
+  `pages-taskdetails--share-menu-open` (TOP-23) and
+  `pages-taskdetails--open-in-ide-menu-open` (TOP-24); the pie's
+  `pages-taskdetails--pie-popup` and `--pie-popup-sessions` (TOP-15).
+
+Still missing, each needing more than a stand-in option:
+
+- `shell-top-bar--priority-change-fails` (TOP-17): the stand-in inbox's
+  priority write has no failing mode yet.
+- `pages-taskdetails--share-menu-open-tui` (plain text, TOP-23): a TUI
+  session fixture with the share menu.
+- `shell-top-bar--sidebar-maximized` (TOP-5) and
+  `shell-top-bar--keyboard-focus` (the focus ring on each control): a play
+  walking every control.
+- `pages-taskdetails--pie-popup-no-branch` (a Manager conversation's pie,
+  switch only): the home page's conversation has no pie today.
 
 **Critical ids** (per-requirement pass/fail in every report): TOP-1, TOP-2,
 TOP-3, TOP-8, TOP-13, TOP-18, TOP-22, TOP-25, TOP-27, TOP-29, TOP-44, TOP-48,
