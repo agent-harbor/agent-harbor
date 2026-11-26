@@ -226,11 +226,15 @@ S's ledger) is under `<ah state>/manager-seed/<conversation>/`.
 Before attaching the terminal, the command registers S with the server
 (`--server`/`--url`, default the local daemon; `POST /api/v1/manager/baseline`), whose
 Manager then forks S at events, in S's launch configuration, with
-`AH_MANAGER_FORK_ROLE=event`. The server refuses when it runs no Manager
-(`AH_MANAGER_WORKSPACE_ROOT` unset) or runs one for another workspace; the
+`AH_MANAGER_FORK_ROLE=event`. Only an owner or admin may register one, since
+the launch configuration chooses what the Manager's forks run. The server
+refuses when it runs no Manager (`AH_MANAGER_WORKSPACE_ROOT` unset), runs one
+for another workspace, or is handed a configuration that pins an executor; the
 command then says that events will not fork this Manager, and the operator's
 conversation opens all the same. A later registration replaces the adopted
-baseline. ☐ Journal entries written after the seed are not fed to an adopted S:
+baseline. Once S's state directory is gone, or a fork of it fails to launch,
+the server lets S go and events run on its own baseline again. ☐ Journal
+entries written after the seed are not fed to an adopted S:
 an event's fork sees the standing state and the uncommitted entries, and a
 relaunch re-seeds. ☐ The route is not yet in the published OpenAPI document.
 

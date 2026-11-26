@@ -5,11 +5,16 @@
 //! adopted by this server's Manager, which then forks it at events
 //! (`specs/Manager-Agent.md` § "The seed script"; `FM-AREQ33`, `FM-AREQ36`).
 //!
-//! The route is the local daemon's: only the default organization of a
-//! server that runs a Manager for the same workspace adopts one. A daemon
-//! without `AH_MANAGER_WORKSPACE_ROOT`, or for another workspace, refuses
-//! rather than installing a Manager on registration (agreed with FM14,
-//! 2026-11-26).
+//! The route is the local daemon's: only an owner or admin of the default
+//! organization of a server that runs a Manager for the same workspace adopts
+//! one. The request chooses the directory, the environment (`PATH` included)
+//! and the system prompt file the Manager's forks run with, under the
+//! Manager's account, so no other principal may (FM14 review, 2026-11-26). A
+//! daemon without `AH_MANAGER_WORKSPACE_ROOT`, or for another workspace,
+//! refuses rather than installing a Manager on registration (agreed with
+//! FM14, 2026-11-26). A launch configuration that pins an executor is
+//! refused: forks of an adopted baseline run through this server's own
+//! launcher, where the baseline's conversation is.
 
 use std::path::PathBuf;
 
@@ -23,7 +28,23 @@ use serde::{Deserialize, Serialize};
 use crate::ServerResult;
 use crate::error::ServerError;
 use crate::manager_proxy_fed::AdoptedBaseline;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
+
+/// The roles that may hand the Manager a launch configuration.
+const ADOPTING_ROLES: &[&str] = &["owner", "admin"];
+
+/// Refuse a principal that is not an owner or admin.
+fn require_adopting_role(principal: &AuthenticatedTenantPrincipal) -> Result<(), ServerError> {
+    match principal.role.as_deref() {
+        Some(role) if ADOPTING_ROLES.contains(&role) => Ok(()),
+        _ => Err(ServerError::Forbidden(
+            "registering a Manager baseline requires the owner or admin role: its launch \
+             configuration chooses what the Manager's forks run"
+                .into(),
+        )),
+    }
+}
 
 /// The baseline to adopt.
 #[derive(Debug, Deserialize)]
@@ -52,9 +73,11 @@ pub struct RegisterBaselineResponse {
 /// `POST /api/v1/manager/baseline`
 pub async fn register_baseline(
     Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Json(request): Json<RegisterBaselineRequest>,
 ) -> ServerResult<Json<RegisterBaselineResponse>> {
+    require_adopting_role(&principal)?;
     if tenant_ctx.org_id().as_str() != ah_local_db::DEFAULT_TENANT_ID {
         return Err(ServerError::Forbidden(
             "a Manager baseline is adopted only by the server's own organization".into(),
@@ -103,6 +126,13 @@ pub async fn register_baseline(
 fn adopted_baseline(request: &RegisterBaselineRequest) -> Result<AdoptedBaseline, ServerError> {
     let launch_config = ManagerLaunchConfig::from_value(&request.launch_config)
         .map_err(|error| ServerError::BadRequest(error.to_string()))?;
+    if launch_config.pinned_executor.is_some() {
+        return Err(ServerError::BadRequest(
+            "launchConfig.pinnedExecutor must be unset: forks of an adopted baseline run \
+             through this server's own launcher"
+                .into(),
+        ));
+    }
     if launch_config.workdir.is_none() {
         return Err(ServerError::BadRequest(
             "launchConfig.workdir is required: forks of the baseline must run where it does".into(),
@@ -154,6 +184,38 @@ mod tests {
         assert_eq!(
             adopted.launch_config.workdir,
             Some(PathBuf::from("/home/op/dotfiles"))
+        );
+    }
+
+    /// Only an owner or admin may register a baseline: a viewer, a member, an
+    /// operator and a principal with no role are refused.
+    #[test]
+    fn only_an_owner_or_admin_may_register() {
+        let principal = |role: Option<&str>| AuthenticatedTenantPrincipal {
+            user_id: None,
+            role: role.map(str::to_string),
+        };
+        assert!(require_adopting_role(&principal(Some("owner"))).is_ok());
+        assert!(require_adopting_role(&principal(Some("admin"))).is_ok());
+        for role in [Some("viewer"), Some("member"), Some("operator"), None] {
+            assert!(
+                matches!(
+                    require_adopting_role(&principal(role)),
+                    Err(ServerError::Forbidden(_))
+                ),
+                "{role:?}"
+            );
+        }
+    }
+
+    /// A configuration that pins an executor is refused.
+    #[test]
+    fn a_pinned_executor_is_refused() {
+        assert!(
+            adopted_baseline(&request(serde_json::json!({
+                "workdir": "/w", "pinnedExecutor": "exec-elsewhere",
+            })))
+            .is_err()
         );
     }
 
