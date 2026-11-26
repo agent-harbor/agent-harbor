@@ -36,6 +36,43 @@
 }
 
 /* =============================================================================
+ * Motion Tokens (Design-System.md, "Motion")
+ * =============================================================================
+ * The operator (2026-11-25): "The use of animations should be controlled by a
+ * configuraton value everywhere". Every duration in the WebUI's CSS is one of
+ * these tokens (or a multiple of one); no rule outside this block names a
+ * raw duration. The root carries the user's
+ * `ui.motion` as `data-motion="on|off"` and `ui.motionSpeed` as
+ * `--motion-scale` (Slow 1.5, Normal 1, Fast 0.6; lib/motion-setting.ts):
+ * - fast: hover, focus, colour and check feedback; a question row's
+ *   in-place grow (`.question-expand`, FB-27);
+ * - base: a panel, row or popup that opens, moves or fades;
+ * - slow: a bar that fills, a large area that changes;
+ * - cycle: the period unit of a looping indicator (spinner 1x, pulse 2x).
+ * Under `data-motion='off'` they are 0, and the rule at the end of the
+ * "Motion off" section stops every other animation, transition and smooth
+ * scroll. Script-driven motion reads the same state (lib/motion.ts).
+ */
+:root {
+  --motion-scale: 1;
+  --motion-duration-fast: calc(120ms * var(--motion-scale));
+  --motion-duration-base: calc(200ms * var(--motion-scale));
+  --motion-duration-slow: calc(300ms * var(--motion-scale));
+  --motion-duration-cycle: calc(1s * var(--motion-scale));
+  /* Standard for a change in place; out for what enters (decelerates); in
+     for what leaves (accelerates). */
+  --motion-ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+  --motion-ease-out: cubic-bezier(0, 0, 0.2, 1);
+  --motion-ease-in: cubic-bezier(0.4, 0, 1, 1);
+}
+:root[data-motion='off'] {
+  --motion-duration-fast: 0s;
+  --motion-duration-base: 0s;
+  --motion-duration-slow: 0s;
+  --motion-duration-cycle: 0s;
+}
+
+/* =============================================================================
  * Semantic Color Tokens — Dark Theme (default)
  * =============================================================================
  * These custom properties define the design system's color palette.
@@ -1523,6 +1560,24 @@
 }
 
 @theme {
+  /* Motion (the "Motion Tokens" block above): Tailwind's `transition`,
+     `duration-fast|base|slow`, `ease-*` and `animate-*` utilities read the
+     motion tokens, so they follow the motion setting and speed. Use
+     `duration-fast|base|slow`, not a number. */
+  --default-transition-duration: var(--motion-duration-fast);
+  --default-transition-timing-function: var(--motion-ease-standard);
+  --transition-duration-fast: var(--motion-duration-fast);
+  --transition-duration-base: var(--motion-duration-base);
+  --transition-duration-slow: var(--motion-duration-slow);
+  --ease-in: var(--motion-ease-in);
+  --ease-out: var(--motion-ease-out);
+  --ease-in-out: var(--motion-ease-standard);
+  --animate-spin: spin var(--motion-duration-cycle) linear infinite;
+  --animate-ping: ping var(--motion-duration-cycle) cubic-bezier(0, 0, 0.2, 1) infinite;
+  --animate-pulse: pulse calc(var(--motion-duration-cycle) * 2) cubic-bezier(0.4, 0, 0.6, 1)
+    infinite;
+  --animate-bounce: bounce var(--motion-duration-cycle) infinite;
+
   /* Font families */
   --font-manrope:
     Manrope, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -1966,7 +2021,7 @@ input[type='radio']::before {
   height: 0.625rem;
   background-color: currentColor;
   transform: scale(0);
-  transition: transform 100ms;
+  transition: transform var(--motion-duration-fast);
 }
 input[type='checkbox']::before {
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 8.5l3.25 3.25L13 4.75'/%3E%3C/svg%3E")
@@ -2070,7 +2125,6 @@ select option {
  *
  * References:
  * - https://www.w3.org/WAI/WCAG21/quickref/
- * - https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-reduced-motion
  */
 
 /**
@@ -2100,26 +2154,35 @@ select option {
 }
 
 /* =============================================================================
- * Reduced Motion Support
+ * Motion Off (Design-System.md, "Motion")
  * =============================================================================
- * Respects user preference for reduced motion as per WCAG 2.3.3.
- * When the user has enabled "reduce motion" in their system settings,
- * animations and transitions are disabled or minimized.
+ * `ui.motion` decides whether anything moves: `system` (the default) follows
+ * the OS's prefers-reduced-motion (WCAG 2.3.3), `on` and `off` override it.
+ * The root's resolved `data-motion` is the one switch; nothing here reads the
+ * media query itself (lib/motion-setting.ts resolves it).
  */
 
 /**
- * Global reduced motion styles.
- * Applied when the user's system indicates they prefer reduced motion.
+ * Motion off: no animation, transition or smooth scroll anywhere. The tokens
+ * are already 0 (the "Motion Tokens" block); this also stops what does not
+ * read them (third-party styles, Tailwind's keyframes). An animation runs one
+ * zero-length cycle, so it rests on its last frame; a running agent's pulse
+ * (`.motion-running`) included.
  */
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
+:root[data-motion='off'] *,
+:root[data-motion='off'] *::before,
+:root[data-motion='off'] *::after {
+  animation-duration: 0s !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0s !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+/* A popup body's bottom fade (POP-8) is driven by its scroll position, not by
+   time: it stays (its duration must be `auto` for a scroll timeline). */
+:root[data-motion='off'] .popup-scroll {
+  animation-duration: auto !important;
 }
 
 /**
@@ -2138,36 +2201,10 @@ select option {
  * `animate-pulse` and friends repeat forever, and a dashboard with a dozen of them
  * keeps the renderer busy while idle (8 % CPU measured on the hub's dashboard). Each
  * now runs a few cycles and stops on its last frame, so the status it shows stays
- * visible without costing CPU. Reduced motion already runs each for one cycle.
+ * visible without costing CPU. With motion off each runs one zero-length cycle.
  */
 :is(.animate-pulse, .animate-ping, .animate-bounce):not(.motion-running) {
   animation-iteration-count: 3;
-}
-
-/**
- * Component-level reduced motion class.
- * Can be applied programmatically via the useReducedMotion hook.
- */
-.reduce-motion,
-.reduce-motion *,
-.reduce-motion *::before,
-.reduce-motion *::after {
-  animation-duration: 0.01ms !important;
-  animation-iteration-count: 1 !important;
-  transition-duration: 0.01ms !important;
-  scroll-behavior: auto !important;
-}
-
-/**
- * Preserve essential animations even with reduced motion.
- * Some animations are necessary for understanding the UI state,
- * so we keep them but make them faster.
- */
-@media (prefers-reduced-motion: reduce) {
-  .preserve-motion {
-    animation-duration: 0.2s !important;
-    transition-duration: 0.1s !important;
-  }
 }
 
 /* =============================================================================
@@ -2234,7 +2271,7 @@ select option {
   color: var(--brand-primary);
   padding: theme('spacing.2') theme('spacing.4');
   z-index: 100;
-  transition: top 0.2s;
+  transition: top var(--motion-duration-base);
 }
 
 .skip-link:focus {
@@ -2302,9 +2339,9 @@ select option {
     white-space: nowrap;
     cursor: pointer;
     transition:
-      background-color 120ms,
-      border-color 120ms,
-      color 120ms;
+      background-color var(--motion-duration-fast),
+      border-color var(--motion-duration-fast),
+      color var(--motion-duration-fast);
   }
   .btn:focus-visible {
     outline: 2px solid var(--brand-primary);
@@ -2356,12 +2393,7 @@ select option {
     border: 2px solid currentColor;
     border-right-color: transparent;
     border-radius: 9999px;
-    animation: btn-busy-spin 0.8s linear infinite;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .btn-primary[aria-busy='true']::before {
-      animation-duration: 2.4s;
-    }
+    animation: btn-busy-spin var(--motion-duration-cycle) linear infinite;
   }
   .btn-secondary {
     background-color: transparent;
@@ -2416,7 +2448,7 @@ select option {
     background-color: var(--surface-input);
     color: var(--text-primary);
     font-size: 0.8125rem;
-    transition: border-color 120ms;
+    transition: border-color var(--motion-duration-fast);
   }
   textarea.input {
     height: auto;
@@ -2476,9 +2508,9 @@ select option {
     white-space: nowrap;
     cursor: pointer;
     transition:
-      color 120ms,
-      border-color 120ms,
-      opacity 120ms;
+      color var(--motion-duration-fast),
+      border-color var(--motion-duration-fast),
+      opacity var(--motion-duration-fast);
   }
   .tab:hover {
     color: var(--text-heading);
@@ -2595,6 +2627,37 @@ select option {
     white-space: normal;
   }
 
+  /* A question row that opens in place (feedback.md FB-26; the operator,
+     2026-11-25: "more visual continuity with the collapsed rows"): not a
+     floating panel but the row itself grown. Open, the row is one element
+     with its header (the tinted collapsed row, unchanged in place) and the
+     form under it, on the popup surface inside a 1 px popup edge. The edge is
+     a ring, so opening moves nothing sideways. */
+  .question-row[data-open] {
+    border-radius: 0.25rem;
+    background-color: var(--surface-popup);
+    box-shadow: 0 0 0 1px var(--border-popup);
+  }
+
+  /* The row's body grows and shrinks in height (0fr to 1fr) at the fast
+     motion token (120 ms x ui.motionSpeed; none while motion is off). The
+     operator (2026-11-25): "The default speed for expanding
+     questions/feedback-requests should be higher". It answers the user's own
+     click on a row whose header does not move, so it is feedback, not a
+     panel the eye must follow (FB-27). */
+  .question-expand {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows var(--motion-duration-fast) var(--motion-ease-standard);
+  }
+  .question-expand[data-expanded] {
+    grid-template-rows: 1fr;
+  }
+  .question-expand > * {
+    min-height: 0;
+    overflow: hidden;
+  }
+
   /* A popup's scrolling body (POP-8): room under the last row, and a fade at
      the bottom edge while more rows are below, so a cut row reads as "this
      scrolls". The fade goes once the end is reached, and never shows when
@@ -2662,7 +2725,7 @@ select option {
     line-height: 1.35;
     color: var(--text-primary);
     text-align: start;
-    transition: background-color 120ms;
+    transition: background-color var(--motion-duration-fast);
   }
   /* --surface-hover is too close to the dark popup fill; a text-tinted fill
      reads on the popup in both themes. */
@@ -2692,7 +2755,7 @@ select option {
     gap: 0.25rem;
     padding-inline-end: 0.25rem;
     border-radius: 0.375rem;
-    transition: background-color 120ms;
+    transition: background-color var(--motion-duration-fast);
   }
   .popup-row:has(
     > .popup-item:is(
@@ -2786,8 +2849,8 @@ select option {
     white-space: nowrap;
     color: var(--text-secondary);
     transition:
-      background-color 120ms,
-      color 120ms;
+      background-color var(--motion-duration-fast),
+      color var(--motion-duration-fast);
   }
   .segmented-item:not(:disabled, [aria-disabled='true']):hover {
     color: var(--text-primary);
@@ -2852,6 +2915,30 @@ select option {
     .prose-card-grid {
       grid-template-columns: minmax(0, 1fr);
     }
+  }
+  /* A group's one card, as wide as the sidebar (right-sidebar.md RSB-15; the
+     operator, 2026-11-25: "Two text columns"): its prose flows into two
+     balanced columns once two measures fit (45ch each, the measure's floor),
+     each at most 75ch, a paragraph kept in one column where it can be; the
+     gap is the page gutter, as between two text columns of a page. A
+     narrower card keeps one column. */
+  .prose-card-grid > :only-child .prose-columns {
+    columns: 2 45ch;
+    column-gap: var(--spacing-gutter-page);
+    max-width: calc(150ch + var(--spacing-gutter-page));
+  }
+  .prose-card-grid > :only-child .prose-columns > * {
+    break-inside: avoid-column;
+  }
+  /* The clamped excerpt: three lines in each column, then cut (its "more"
+     shows the rest); a line clamp cannot span columns. */
+  .prose-card-grid > :only-child p.prose-columns {
+    display: block;
+    -webkit-line-clamp: none;
+    line-clamp: none;
+    column-fill: auto;
+    height: 3lh;
+    overflow: hidden;
   }
 }
 

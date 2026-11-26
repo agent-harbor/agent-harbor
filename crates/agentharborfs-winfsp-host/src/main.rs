@@ -2993,15 +2993,23 @@ impl AgentHarborFsWinFsp {
                 }
             }
             Request::SnapshotList(_) => {
-                let snapshots = self.core.snapshot_list();
-                let infos: Vec<SnapshotInfo> = snapshots
+                // Version 2 adds each snapshot's source branch and orphan flag.
+                let infos = self
+                    .core
+                    .snapshot_records()
                     .into_iter()
-                    .map(|(id, name)| SnapshotInfo {
-                        id: id.to_string().into_bytes(),
-                        name: name.map(|n| n.into_bytes()),
+                    .map(|s| agentharborfs_proto::SnapshotGenesisInfo {
+                        id: s.id.to_string().into_bytes(),
+                        name: s.name.map(String::into_bytes),
+                        source_branch: s
+                            .source_branch
+                            .map(|b| b.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
+                        orphaned: s.orphaned,
                     })
                     .collect();
-                let response = Response::snapshot_list(infos);
+                let response = Response::snapshot_list_reply(request.wants_genesis(), infos);
                 Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
             }
             Request::BranchCreate((_, req)) => {
@@ -3078,9 +3086,9 @@ impl AgentHarborFsWinFsp {
             }
             Request::BranchList(_) => {
                 let branches = self.core.branch_list();
-                let infos: Vec<BranchInfo> = branches
+                let infos = branches
                     .into_iter()
-                    .map(|branch| BranchInfo {
+                    .map(|branch| agentharborfs_proto::BranchGenesisInfo {
                         id: branch.id.to_string().into_bytes(),
                         name: branch.name.map(|n| n.into_bytes()),
                         parent: branch
@@ -3088,9 +3096,15 @@ impl AgentHarborFsWinFsp {
                             .map(|p| p.to_string())
                             .unwrap_or_default()
                             .into_bytes(),
+                        parent_branch: branch
+                            .parent_branch
+                            .map(|b| b.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
                     })
                     .collect();
-                let response = Response::branch_list(infos);
+                // Version 2 adds each branch's genesis parent.
+                let response = Response::branch_list_reply(request.wants_genesis(), infos);
                 Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
             }
             // Which host serves this mount — what a launcher checks before it

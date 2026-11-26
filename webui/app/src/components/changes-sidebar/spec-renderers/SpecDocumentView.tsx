@@ -23,6 +23,7 @@ import {
 } from 'solid-js';
 
 import type { FileChange } from '../changes-api';
+import type { UiActionsApi } from '../ui-actions';
 import { toModifiedFile } from '../changes-vm';
 import { SIDEBAR_CARD } from '../AreqCard';
 import { ChangedFilesPanel } from '../ChangedFilesPanel';
@@ -42,6 +43,8 @@ export interface SpecDocumentViewProps {
   filter: string;
   onBack: () => void;
   onSend?: (text: string) => Promise<void>;
+  /** The UI action service the renderer writes its edits through (absent: read-only). */
+  actions?: UiActionsApi;
   sendDestination: string;
   initialMode?: SpecDocumentMode;
   initialSourcePath?: string;
@@ -210,6 +213,8 @@ export function SpecDocumentView(props: SpecDocumentViewProps): JSX.Element {
                   {
                     onOpenSource: openSource,
                     ...(props.onSend ? { onSend: props.onSend } : {}),
+                    ...(props.sessionId ? { sessionId: props.sessionId } : {}),
+                    ...(props.actions ? { actions: props.actions } : {}),
                     ...(props.initialRenderer ? { initial: props.initialRenderer } : {}),
                   } as SpecRenderContext,
                   {

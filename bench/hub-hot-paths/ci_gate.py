@@ -20,7 +20,8 @@ regression of more than the threshold (25 %).
 - Requests still open when the run's drain ended (the report's
   `incomplete`, compared per run) are a property of today's hub, so the
   baseline records them: a gated path regresses when its incomplete count
-  rises above the baseline's.
+  per run rises by more than max(1, 10 %) over the baseline's (the counts
+  jitter between runs, as the p99 does).
 - An improvement (fewer incomplete requests, or a p99 below the baseline by
   the same threshold and floor) never fails and is reported as `improved`.
 
@@ -56,6 +57,15 @@ DEFAULT_THRESHOLD = 1.25
 DEFAULT_FLOOR_MS = 2.0
 DEFAULT_MIN_SAMPLES = 50
 DEFAULT_MAX_ERROR_RATE = 0.01
+# A rise in incomplete requests per run counts when it exceeds both of these.
+INCOMPLETE_TOLERANCE = 1.0
+INCOMPLETE_TOLERANCE_RATIO = 0.10
+
+
+def incomplete_rose(current: float, baseline: float) -> bool:
+    """More incomplete requests per run than the baseline, beyond jitter:
+    a rise of more than max(1, 10 %)."""
+    return current - baseline > max(INCOMPLETE_TOLERANCE, baseline * INCOMPLETE_TOLERANCE_RATIO)
 
 
 @dataclass
@@ -130,7 +140,7 @@ def compare(
             status = "thin"
         elif base_ms is None or base_incomplete is None:
             status = "new"
-        elif incomplete > base_incomplete:
+        elif incomplete_rose(incomplete, base_incomplete):
             status = "INCOMPLETE"
         elif path.p99_ms > base_ms * threshold and path.p99_ms - base_ms > floor_ms:
             status = "REGRESSED"

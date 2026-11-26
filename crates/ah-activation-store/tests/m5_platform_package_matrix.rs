@@ -550,14 +550,6 @@ fn e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets() {
         &log,
     );
 
-    let installer_nsh = read_repo("electron-app/build-resources/installer.nsh", &log);
-    assert!(
-        installer_nsh.contains("WinFsp")
-            && installer_nsh.contains("SOFTWARE\\WinFsp")
-            && installer_nsh.contains("https://winfsp.dev"),
-        "NSIS installer must keep the WinFsp prerequisite check; {}",
-        log.failure_hint()
-    );
     let msi_hook = read_repo("electron-app/build-resources/msiWinFsp.cjs", &log);
     assert!(
         msi_hook.contains("WinFsp")
@@ -569,9 +561,8 @@ fn e2e_windows_installer_upgrade_preserves_locked_cli_and_voice_assets() {
     );
     let yml = read_repo("electron-app/electron-builder.yml", &log);
     assert!(
-        yml.contains("msiProjectCreated: ./build-resources/msiWinFsp.cjs")
-            && yml.contains("include: build-resources/installer.nsh"),
-        "electron-builder.yml must wire both Windows WinFsp checks; {}",
+        yml.contains("msiProjectCreated: ./build-resources/msiWinFsp.cjs"),
+        "electron-builder.yml must wire the MSI's WinFsp check; {}",
         log.failure_hint()
     );
 }

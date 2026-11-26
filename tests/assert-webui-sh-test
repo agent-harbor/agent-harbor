@@ -14,6 +14,16 @@
 # then deleted. Each readiness poll could also outlast the budget by ten
 # seconds (two 5 s probes) against a listener that does not answer.
 #
+# The first launch also captures the macOS unified log of its window
+# (syspolicyd, XProtect, amfid): the evidence NT1 waits on
+# (issues/2026-11-22-the-macos-release-webui-check-counts-a-slow-first-launch-and-hides-the-servers-log.org;
+# the operator's go-ahead, 2026-11-25). Cases 9-12 pin it: the capture runs
+# `log show` over the first launch's window with a predicate naming those
+# processes, prints it and saves it where AH_WEBUI_FIRST_LAUNCH_LOG_FILE says,
+# and never fails the check: without `log`, or when `log show` refuses, it says
+# so and the check goes on. It is on by default only on macOS; these cases
+# force it on Linux with a stand-in `log`.
+#
 # This test pins the corrected contract: the first launch is timed, reported
 # and bounded on its own; the readiness budget runs from the server's spawn
 # and is kept to within a couple of seconds; a server that exits fails at
@@ -96,6 +106,9 @@ serve_body() {
 
 spa='<!doctype html><div id="app"></div><script type="module" src="/a.js"></script>'
 
+# Extra environment for the next run_case (cases 9-12).
+CASE_ENV=()
+
 # run_case <name> <max-wait-secs> [first-launch-max-secs]: runs the script
 # against stub <name>, under a 60 s guard so a hanging script fails the case
 # instead of the test; sets case_status, case_secs, case_port and case_out.
@@ -107,6 +120,7 @@ run_case() {
   local vars=(AH_WEBUI_PORT="$port" AH_WEBUI_MAX_WAIT_SECS="$wait"
     AH_WEBUI_DIR="${work}/no-such-webui" RUST_LOG=error AH_LOG_FILE="${work}/elsewhere.log")
   [ -z "$first" ] || vars+=(AH_WEBUI_FIRST_LAUNCH_MAX_SECS="$first")
+  vars+=("${CASE_ENV[@]}")
   start=$SECONDS
   set +e
   case_out="$(env "${vars[@]}" timeout 60 "$script" "${work}/${name}" 2>&1)"
@@ -230,10 +244,88 @@ elif [ "$sh_wait" != "$ps1_wait" ]; then
   fail "the sh check defaults to ${sh_wait}s and the ps1 check to ${ps1_wait}s"
 fi
 
+# A stand-in for macOS's log(1): records its argv one per line and prints two
+# lines (or fails as <body> says).
+make_log() {
+  local dir="$1" body="$2"
+  mkdir -p "$dir"
+  cat >"${dir}/log" <<LOG
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >"${dir}/log.argv"
+${body}
+LOG
+  chmod +x "${dir}/log"
+}
+
+# 9. Capture forced on, `log show` works: PASS, the window's lines are printed
+#    under a header and saved to the file, and `log show` was asked for the
+#    first launch's window, compact, with a predicate naming syspolicyd,
+#    XProtect and amfid.
+make_log "${work}/bin-log-ok" 'echo "2026-11-25 10:00:01.000 Df syspolicyd[123:456] [com.apple.syspolicy.exec:default] GK process assessment: <private>"; echo "2026-11-25 10:00:30.000 Df XprotectService[77:88] scan finished"'
+make_stub log-ok 1 "$(serve_body 0 "$spa")"
+CASE_ENV=(AH_WEBUI_FIRST_LAUNCH_LOG=1 AH_WEBUI_FIRST_LAUNCH_LOG_FILE="${work}/log-ok.saved"
+  PATH="${work}/bin-log-ok:${PATH}")
+run_case log-ok 10
+CASE_ENV=()
+[ "$case_status" -eq 0 ] || fail "log-ok: expected PASS, got status ${case_status}"
+expect_in_output log-ok "unified log of the first launch"
+expect_in_output log-ok "GK process assessment"
+expect_in_output log-ok "XprotectService"
+grep -qF "GK process assessment" "${work}/log-ok.saved" 2>/dev/null ||
+  fail "log-ok: the capture was not saved to AH_WEBUI_FIRST_LAUNCH_LOG_FILE"
+argv="$(cat "${work}/bin-log-ok/log.argv" 2>/dev/null || true)"
+[ "$(head -n 1 <<<"$argv")" = "show" ] || fail "log-ok: log was not run as 'log show' (${argv//$'\n'/ })"
+for flag in --style --start --end --predicate; do
+  grep -qx -- "$flag" <<<"$argv" || fail "log-ok: log show lacks ${flag}"
+done
+grep -qx compact <<<"$argv" || fail "log-ok: log show is not --style compact"
+[ "$(grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$' <<<"$argv")" -eq 2 ] ||
+  fail "log-ok: --start and --end are not both 'YYYY-MM-DD HH:MM:SS' (${argv//$'\n'/ })"
+predicate="$(grep -A1 -x -- --predicate <<<"$argv" | tail -n 1 || true)"
+for name in syspolicyd com.apple.syspolicy xprotect amfid; do
+  grep -qiF "$name" <<<"$predicate" || fail "log-ok: the predicate does not name ${name}: ${predicate}"
+done
+
+# 10. `log show` refuses (a user who may not read the log): PASS, with a note
+#     naming why there is no capture.
+make_log "${work}/bin-log-refused" 'echo "log: Must be admin to run '"'"'show'"'"' command" >&2; exit 64'
+make_stub log-refused 0 "$(serve_body 0 "$spa")"
+CASE_ENV=(AH_WEBUI_FIRST_LAUNCH_LOG=1 PATH="${work}/bin-log-refused:${PATH}")
+run_case log-refused 10
+CASE_ENV=()
+[ "$case_status" -eq 0 ] || fail "log-refused: expected PASS, got status ${case_status}"
+expect_in_output log-refused "unified log unavailable"
+expect_in_output log-refused "Must be admin"
+
+# 11. No `log` at all: PASS, with the note.
+make_stub log-missing 0 "$(serve_body 0 "$spa")"
+mkdir -p "${work}/no-log-bin"
+for tool in bash env timeout uname curl python3 date sleep cat grep sed head tail wc find sort mktemp rm mkdir kill ps tr cut ls dirname basename chmod; do
+  tool_path="$(command -v "$tool" 2>/dev/null || true)"
+  [ -z "$tool_path" ] || ln -sf "$tool_path" "${work}/no-log-bin/${tool}"
+done
+CASE_ENV=(AH_WEBUI_FIRST_LAUNCH_LOG=1 PATH="${work}/no-log-bin")
+run_case log-missing 10
+CASE_ENV=()
+[ "$case_status" -eq 0 ] || fail "log-missing: expected PASS, got status ${case_status}"
+expect_in_output log-missing "unified log unavailable"
+
+# 12. By default the capture runs only on macOS: on Linux, a `log` on PATH is
+#     never called.
+make_log "${work}/bin-log-default" 'echo "should not run"'
+make_stub log-default 0 "$(serve_body 0 "$spa")"
+CASE_ENV=(PATH="${work}/bin-log-default:${PATH}")
+run_case log-default 10
+CASE_ENV=()
+[ "$case_status" -eq 0 ] || fail "log-default: expected PASS, got status ${case_status}"
+if [ "$(uname -s)" != "Darwin" ] && [ -e "${work}/bin-log-default/log.argv" ]; then
+  fail "log-default: log show ran on $(uname -s) without AH_WEBUI_FIRST_LAUNCH_LOG=1"
+fi
+
 if [ "${#failures[@]}" -gt 0 ]; then
   printf 'assert-webui sh regression failed (%s checks); log: %s (%s bytes)\n' \
     "${#failures[@]}" "$log_file" "$(wc -c <"$log_file")" >&2
   printf '  - %s\n' "${failures[@]}" >&2
   exit 1
 fi
-echo "assert-webui sh regression passed (8 cases); log: ${log_file}"
+echo "assert-webui sh regression passed (12 cases); log: ${log_file}"

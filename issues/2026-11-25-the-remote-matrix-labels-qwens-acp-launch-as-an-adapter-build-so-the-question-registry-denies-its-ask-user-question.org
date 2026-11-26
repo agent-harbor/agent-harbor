@@ -1,0 +1,67 @@
+#+TITLE: The remote matrix labels qwen's ACP launch as an adapter build, so the question registry denies its ask_user_question
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =session-migration= at =02e8b77b0b1=, =nixos-ci-bare-001=, qwen-code 0.23.4, =e2e_qwen_question_round_trip= with the Linux qwen ACP gate opened locally, inside the external sandbox of issue 2026-11-03
+  :area: =crates/ah-cli/tests/remote_agent_matrix.rs= (=AgentType::detect_agent_version=); =crates/ah-scenario-format/src/agent_question/capabilities.rs= (=artifact_channel=, the qwen entries)
+  :spec: =milestones/Agent-Question-Automation.milestones.org= (RA-Qwen; the registry's version scopes); =specs/SSH-Remote-Sessions.md= SRS-AREQ1
+  :owner: none found (see "Owner search"); recorded by session-migration
+  :related: [[file:2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org][2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting]]
+  :END:
+
+* Observed
+
+  =e2e_qwen_question_round_trip= starts real qwen-code 0.23.4 with =--acp=.
+  qwen declares =ask_user_question= in its live request, and the scripted
+  proxy refuses the turn:
+
+  #+begin_example
+  capability registry refuses to script an agentQuestion for Qwen Code v0.23.4-acp,
+  but the live request declares ["ask_user_question", ...]. Reason: Qwen Code's only
+  consent mechanism is a request_permission approval gate (not a question).
+  #+end_example
+
+  The cell then records its RA-Qwen tracked skip with that error as evidence,
+  so the run reports it as passed. Every connect qwen made was redirected to
+  the capture, none refused; the cell is hermetic, it just never exercises
+  the question.
+
+* Cause
+
+  =detect_agent_version= in the matrix formats every agent's version as
+  =v<version>-acp=. The registry treats an =-acp= version as a separate
+  artifact line, an ACP adapter build such as =claude-agent-acp= or
+  =codex-acp= (=artifact_channel=), and a =VersionScope::From= anchor on the
+  CLI line never reaches it. qwen's =--acp= is the qwen-code CLI itself, not
+  an adapter, so the =From("0.23.4")= entry that records the returned
+  =ask_user_question= (=fix(capabilities): record qwen 0.23.4's returned
+  ask_user_question=) is skipped and the =Any= fallback, an approval gate
+  only, answers.
+
+* Expected
+
+  A qwen ACP launch resolves to the capability of the qwen-code release it
+  runs, and the cell scripts the genuine =ask_user_question= round trip.
+  Either the matrix labels an agent that serves ACP from its own CLI, as
+  qwen does, on the CLI line and keeps =-acp= for adapter builds, or the
+  registry gives qwen an ACP-line entry. The first matches what
+  =artifact_channel= documents.
+
+* Owner search (2026-11-25)
+
+  - =Agent-Question-Automation=: RA-Qwen is completed (native TUI, 0.14.5);
+    no open milestone covers qwen 0.23.4 over ACP.
+  - =SSH-Remote-Sessions= owns the matrix; its open work is SRS-AREQ1
+    hermeticity, not version labels.
+  - =Multi-Version-Agent-Compatibility= has no item on the matrix's version
+    detection.
+
+* Evidence
+
+  - 2026-11-25, =nixos-ci-bare-001=: one sandboxed run of the cell, 50.5 s,
+    tracked skip with the refusal above; the native connect log shows both
+    DashScope addresses recorded and every DashScope connect redirected.
+  - Code reading: =detect_agent_version= (=format!("v{cand}-acp")=);
+    =artifact_channel= and =version_at_or_above= in =capabilities.rs=.

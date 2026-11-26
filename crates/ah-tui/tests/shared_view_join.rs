@@ -54,6 +54,7 @@ fn view_descriptor(mode: ShareMode, redacted: bool) -> SharedViewDescriptor {
         },
         live: true,
         redacted,
+        description: None,
     }
 }
 

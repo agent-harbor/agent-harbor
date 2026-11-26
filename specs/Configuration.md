@@ -695,6 +695,12 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     environment or command-line scope may only lower `policy` or narrow the
     caps, classes, pools and providers, never enable renting or raise a cap
     (see [Compute-Remedies.md → Rental policy](Fleet-Balance/Compute-Remedies.md#rental-policy)).
+  - `intents.from-links.session-popup` — whether a session popup link from the
+    operating system's URL handler or `ah open` asks first. A link a web page
+    fires must not reach a popup unconfirmed against the user's choice, so the
+    key is a ladder from `open` (the default) to `ask`: any scope may turn the
+    confirmation on, and none can turn off a stricter value
+    ([Intents.md § Open a session popup](Intents.md#open-a-session-popup)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1574,6 +1580,28 @@ key-storage = "os-store"   # default; or "file"
   Service falls back to a `0600` key file, with a warning.
 - `"file"`: Linux keeps the key in a `0600` key file (the OS store is still
   consulted first). macOS and Windows ignore the value with a warning.
+
+`index-features` lists the indexing and search features the history store
+builds
+([Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md),
+"Index features are configurable"):
+
+```toml
+[history]
+index-features = ["words", "identifier-parts", "full-trigrams"]
+```
+
+- `"words"`: stemmed words, phrases and short words. Always on.
+- `"identifier-parts"`: camelCase, PascalCase, snake_case, kebab-case, dotted
+  and path terms are indexed as their parts too.
+- `"vocabulary-trigrams"`: trigrams of the distinct indexed words, for
+  substrings inside words and did-you-mean suggestions.
+- `"full-trigrams"`: trigrams of all the text, for substrings anywhere.
+
+Absent, a store keeps the features it was built with; a new store builds
+`words` and `full-trigrams`. A server that opens a store built with other
+features rebuilds the affected index tables. A search reports the features
+its store has, and names the parts of a query the store cannot serve.
 
 Typed as `ah_config_types::history::HistoryConfig`. The daemon reads it at
 startup and the `ah chat-history` commands on each run.

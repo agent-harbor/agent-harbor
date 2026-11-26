@@ -44,6 +44,12 @@ Environment=TMUX_TMPDIR=%t
 Restart=always
 RestartSec=30
 WatchdogSec=15min
+# READY=1 comes only once `direnv exec` has loaded the dev shell. After the
+# checkout moves to a new agents tip that means evaluating and fetching new
+# flake inputs, which took longer than the default 90 s on 2026-11-25: the
+# start timed out and only the automatic restart, with the evaluation cached
+# by then, brought the queue up.
+TimeoutStartSec=15min
 TimeoutStopSec=90
 KillMode=control-group
 

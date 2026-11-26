@@ -69,6 +69,12 @@ export const ArenaMode: Story = {
     selectedModels: [{ model: '⚔ Arena: Balanced', count: 2 }],
     onSelectionChange: models => console.log('Selection:', models),
   },
+  // Open, so the arena entries of the list show (arena-leaderboard.md).
+  play: async ({ canvasElement }) => {
+    const toggle = await within(canvasElement).findByRole('button', { name: 'Open model list' });
+    await userEvent.click(toggle);
+    await expect(await within(canvasElement).findByRole('listbox')).toBeVisible();
+  },
 };
 
 /** Compact mode (for InstructionsCard action bar). */

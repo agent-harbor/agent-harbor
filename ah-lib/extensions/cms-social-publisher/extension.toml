@@ -133,21 +133,22 @@ allowed_egress_hosts = [
 ]
 shield_patterns = ["crm_contact_pii"]
 read_only_tools = [
-  "webflow.items.list",
-  "x.posts.list",
-  "linkedin.posts.list",
-  "cms.preview.render",
+  { tool = "webflow.items.list", capability = "cms.read" },
+  { tool = "x.posts.list", capability = "social.read" },
+  { tool = "linkedin.posts.list", capability = "social.read" },
+  { tool = "cms.preview.render", capability = "cms.preview" },
 ]
-# The WordPress.com read routes to `publication.approve`, the category the
-# publications use, with no amount (a read moves no money), its proposals
-# (and, once approved, the posts in each one's execution receipt) under the
-# department inbox, and is `idempotent`: a `GET` sent again changes nothing.
+# The WordPress.com read is `cms.read`, whose bundle routes it to
+# `publication.approve`, the category the publications use, with no amount
+# (a read moves no money), its proposals (and, once approved, the posts in
+# each one's execution receipt) under the department inbox, and is
+# `idempotent`: a `GET` sent again changes nothing.
 write_gated_tools = [
-  { tool = "wordpress.posts.list", approval_category = "publication.approve", artifact_dir = "departments/marketing/inbox/wordpress/reads", idempotent = true },
-  { tool = "wordpress.posts.publish", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/posts" },
-  { tool = "webflow.items.publish", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/posts" },
-  { tool = "x.posts.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/social" },
-  { tool = "linkedin.posts.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/social" },
+  { tool = "wordpress.posts.list", capability = "cms.read", artifact_dir = "departments/marketing/inbox/wordpress/reads", idempotent = true },
+  { tool = "wordpress.posts.publish", capability = "cms.publish.public", artifact_dir = "departments/marketing/outbox/posts" },
+  { tool = "webflow.items.publish", capability = "cms.publish.public", artifact_dir = "departments/marketing/outbox/posts" },
+  { tool = "x.posts.create", capability = "social.post.public", artifact_dir = "departments/marketing/outbox/social" },
+  { tool = "linkedin.posts.create", capability = "social.post.public", artifact_dir = "departments/marketing/outbox/social" },
 ]
 forbidden_tools = [
   "wordpress.posts.delete",

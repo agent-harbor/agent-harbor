@@ -509,9 +509,9 @@ not listed`); when `uncarded > 0` the AREQs tab carries one
   popup, Tab reaches each row then its two counters; Escape closes the
   popup and returns focus to the crumb.
 - **WSI-68** **Motion:** the contents sidebar opening (WSI-41), sidebar toggles
-  and maximize per WUI-SH-6, skeleton pulse; all none under
-  `prefers-reduced-motion: reduce`. The selection scroll is instant under
-  reduced motion.
+  and maximize per WUI-SH-6, skeleton pulse; none with
+  motion off (Design-System.md § Motion). The selection scroll is instant with
+  motion off.
 - **WSI-69** **Stability:** the listing never reorders while the pointer is
   over it; a refreshed listing (new `revision`) keeps the selection and the
   scroll position when the selected item still exists.
@@ -587,23 +587,15 @@ switcher services load the generated counts, so the counters show there.
 
 ### Missing stories (needed for this brief)
 
-- `pages-workspace-index--workspace-switcher-open` — the popup opened on the
-  index page itself, with counters (WSI-48, WSI-52).
-- `pages-workspace-index--filter-key-menu-open` — `?` typed in the filter
-  box: the served keys only (WSI-10).
-- `pages-workspace-index--no-match` — a filter matching nothing, with Reset
-  (WSI-43); `--empty-workspace` — no issue files (WSI-44).
-- `pages-workspace-index--nonconforming` — the issues tab filtered to
-  `!nonconforming`, cards with their `:status:` text (WSI-17).
-- `pages-workspace-index--truncated` — a `truncated` listing with its
-  notice, and a fixture whose summary agrees with the listing (WSI-13).
-- `pages-workspace-index--legacy-and-uncarded` — the WSI-46 lines.
-- `pages-workspace-index--detail-error` — an item that could not be read
-  (WSI-35).
-- `pages-workspace-index--keyboard-focus` — play function: `/`, `j`, `j`,
-  `↓`, Escape, showing the focus ring and the moved selection (WSI-29).
-- `pages-workspace-index--narrow-phone` — 390 px, both sidebars hidden by
-  default, a tap opening the contents sidebar.
+- (Done 2026-11-26, over the stand-in index API with per-story overrides:
+  `pages-workspace-index--workspace-switcher-open`,
+  `--filter-key-menu-open`, `--no-match`, `--nonconforming` (the filter
+  replaced by `!nonconforming`), `--empty-workspace`, `--truncated`,
+  `--detail-error`, `--keyboard-focus` (play: `/`, Escape, `j`, `j`, ↓)
+  and `--narrow-phone` (the phone viewport).)
+- `pages-workspace-index--legacy-and-uncarded` — the WSI-46 lines: the
+  generated index has no legacy or uncarded file to show, so it waits on a
+  fixture that carries one.
 
 ### Target and stop criteria
 

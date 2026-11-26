@@ -332,8 +332,10 @@ if [ -f "$openrc_service_file" ]; then
   # current.json now names this version, so ask a running daemon to replace
   # its image with it at its first moment without live work. A stopped
   # service, a fresh install, a chroot or an image build has no daemon to ask,
-  # and its next start runs this version anyway. The request never fails the
-  # package transaction: the old daemon keeps serving.
+  # and its next start runs this version anyway. `upgrade` waits up to 5
+  # seconds and prints the outcome: replaced, deferred by live work, or (exit
+  # 1) overdue, failed or not replaceable ("Deadline"). The outcome is printed
+  # and never fails the package transaction: the old daemon keeps serving.
   if command -v rc-service >/dev/null 2>&1 &&
     rc-service -q ah-fs-snapshots-daemon status >/dev/null 2>&1; then
     rc-service ah-fs-snapshots-daemon upgrade || true

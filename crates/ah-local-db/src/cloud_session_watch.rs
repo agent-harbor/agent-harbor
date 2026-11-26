@@ -3,7 +3,7 @@
 
 //! The cloud-session watcher's state (`specs/3rd-Party-Agents/Claude-Code-Web.md`
 //! § "Design: events and waiting states (CLD-M4)"). Migration
-//! `20261125000200_cloud_session_watch`.
+//! `20261126000100_cloud_session_watch`.
 //!
 //! * [`CloudWatchRow`]: per session, what the watcher last published
 //!   (`cloud_session_watch`);

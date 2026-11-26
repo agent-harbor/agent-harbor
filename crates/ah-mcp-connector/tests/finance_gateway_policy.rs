@@ -255,7 +255,7 @@ async fn the_packaged_stripe_policy_passes_reads_refuses_forbidden_and_holds_ref
 
     // tools/list through the gateway: the read and write tiers, never a
     // forbidden tool.
-    let mut expected: Vec<String> = policy.read_only_tools.clone();
+    let mut expected: Vec<String> = policy.read_only_tool_names().map(str::to_string).collect();
     expected.extend(policy.write_gated_tools.iter().map(|rule| rule.tool.clone()));
     assert_eq!(listed_tools(&replies[1]), expected);
 

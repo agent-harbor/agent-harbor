@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :manager: @selection-and-accounts
-  :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. LSM3 (the at-risk gauge) is completed and reviewed 2026-11-16. LSM5 (backtest) is completed 2026-11-16 over the EWS2 fixture (4 of 47 at 5%; the fresh Prometheus export and the CCL backtest are open, see its Notes). Next: LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account account-C, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (its service token cannot read it today: a server-side auth decision), and the 400-series bound against the fleet's worst case.
-  :last_updated: 2026-11-17
+  :next_steps: LSM2 is implemented, reviewed and verified (see its Verification and Notes); it stays partially_completed because three inputs it needs in production do not exist yet. LSM3 (the at-risk gauge) is completed and reviewed 2026-11-16. LSM5 (backtest) is completed 2026-11-16 over the EWS2 fixture (4 of 47 at 5%; the fresh Prometheus export and the CCL backtest are open, see its Notes). Next: LSM6. LSM4 is `lsm-b@loss-metrics` (nixos-ci-bare-001). Both drivers are pinned to the Claude account account-C, which resets on Monday 2026-11-16 (`fleet-campaign launch --account`). The manager then does the dotfiles link in losses.md and LSM7. Open for the manager (LSM2 Notes, "Review 2026-11-15"): the standing source (MRP16), a source of banked-reset claims, the proxy's access to the hub's history route (LSM2b, in progress 2026-11-25: the =account-limits:read= scope), and the 400-series bound against the fleet's worst case.
+  :last_updated: 2026-11-25
   :current_milestone: LSM6
   :executive_summary: Two losses are made visible in Prometheus. Unspent Limits Loss (ULL) is the quota of a limit window that was never spent before the window reset, summed per account, agent and window kind. Cold Cache Loss (CCL) is the extra cost of the turns that rebuilt a provider prompt cache after the cache expired or after the session moved to another account. Neither has an Agent Harbor spec today: CCL is defined in the operator's dotfiles document docs/development-economics/losses.md only, and ULL is not defined anywhere. The recorded baseline for ULL is 4 of 47 completed weekly windows (2026-11-02..14, 0.76 account-weeks) that ended with more than 5% unspent and were never limited (7 of the 47 ended below 100% and were never limited at any unspent share; manager's correction, 2026-11-16). This plan writes both definitions into a new spec, exports both from the proxy and the hub, adds the infra alert and dashboard rules and backtests the numbers on the recorded series.
   :END:
@@ -70,6 +70,7 @@
   | nixos-ci-bare-003 (lsm-a, fresh)| LSM2, LSM3, LSM5, LSM6    | the limit-window chain: rollover, gauge, backtest, infra rules; one Rust build at a time |
   | nixos-ci-bare-001 (lsm-b, fresh)| LSM4                      | the proxy-side cache loss; independent of the limit chain |
   | (manager)                      | LSM1, LSM7                | spec text and the operator's confirmation; landing through infra and agent-upgrades |
+  | nixos-ci-bare-003 (selmetrics@selection-and-accounts) | LSM2b | the proxy's read of the hub's history (assigned 2026-11-25), branch =selmetrics= |
 
 * Milestones
 
@@ -147,7 +148,7 @@
       only =account-limits:write= and the history route does not admit a service token
       at all, so in production the reads are refused, the windows are skipped and logged,
       and the two families stay empty until the hub admits the token. LSM7 checks this on
-      the fleet.
+      the fleet. Moved to LSM2b (2026-11-25): a read scope, =account-limits:read=.
 
 *** Verification
     - test_name: test_window_rollover_reports_the_unspent_share_once
@@ -446,6 +447,140 @@
         =test_zero_born_series_stay_within_the_series_bound= (396 at 66 and at 99
         account-windows) and =test_a_growing_fleet_keeps_its_series_and_the_bound= assert it.
         The spec text was not changed.
+
+** LSM2b: The proxy reads the hub's limit history (the loss counters fill)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: LSM2
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+   *Problem (verified by test, 2026-11-25).* On macbook-2012 the proxy logs "loss metrics:
+   some limit histories could not be read" every refresh (failed=47-65) and exports no
+   loss series. The proxy reads =GET /api/v1/account-limits/{account_id}/history= with its
+   service token (=ServerClient=, =impl LimitHistorySource=,
+   =crates/llm-api-proxy/src/remote/server_verifier.rs=). The route is a data endpoint of
+   the =account-limits= source (=crates/ah-rest-server/src/data_auth.rs=). Only the ingest
+   (=observations:batch=) admits a service token; on every other route of the tree an
+   =ahps_= bearer is treated as a REST credential, which no middleware can verify. The
+   mint (=ah servers proxy service-token mint --scope=, the server's
+   =SERVICE_TOKEN_SCOPES=) knows only =account-limits:write= and =llm-usage:write=, so no
+   token could carry a read grant. The two halves are LSM2's open item "the proxy's read
+   access to the hub's history route" (LSM2 Notes, "Review 2026-11-15").
+
+   *Choice: a read scope, =account-limits:read=, which admits a service token on the
+   history route only.* Two places hold it, as the operator asked (the token scope and
+   the data-auth layer):
+   - The token scope: =ah_local_db::ACCOUNT_LIMITS_READ_SCOPE= joins
+     =SERVICE_TOKEN_SCOPES=, so the server's mint route accepts it, and the CLI's
+     =--scope= offers it.
+   - The data-auth layer: =data_endpoint_auth_middleware= admits =Authorization: Bearer
+     ahps_…= on =GET= and =HEAD= of exactly =/api/v1/account-limits/{account_id}/history=
+     (one non-empty segment). It authenticates the token itself
+     (=handlers::llm_proxy::authenticate_service=: an active service token, else =401=),
+     refuses a token without the scope (=403=), and sets the tenant from the token's
+     organization, so the history handler is unchanged. Single-user and multi-tenant
+     servers take the same path (the ingest's model).
+   Why this one: the spec's model is one scope per thing a proxy may do
+   (=account-limits:write=, =llm-usage:write=), and a scope names a capability, not a
+   credential kind. The alternatives were weighed and are not real choices here:
+   - letting =account-limits:write= also read would widen every token already deployed,
+     without the operator minting anything, and would make a write grant a read grant of
+     the operator's private data (account names, plan tiers);
+   - letting any service token read the route (the credential kind alone) gives the same
+     read to tokens minted only to introspect;
+   - admitting the scope on the whole =account-limits= tree reads more than the exporter
+     needs: the list and one-account reads carry aliases (often email addresses), which
+     the history rows do not. A wider read can be a later scope if a proxy needs it.
+   The history answer stays the route's answer (account ids, readings, device ids of the
+   reporters), the same data a session token granted =account-limits= reads.
+
+*** Deliverables
+    - [ ] Docs (this slice): this milestone; =specs/Loss-Metrics.md= § Design, "Hub
+      history read"; =specs/Account-Limits-Dashboard.md= § REST API, "Access control";
+      =specs/CLI/server.md= (=service-token mint --scope=);
+      =specs/REST-Service/API.md= (=POST /api/v1/llm-proxy/service-tokens= scopes);
+      ledger row R71.
+    - [ ] Code: the scope constant and the mint; the CLI's =--scope=; the data-auth
+      carve-out on the history route; the proxy's refusal log names the scope
+      (=--scope account-limits:read=); doc comments of =server_verifier.rs= and
+      =IssueServiceTokenRequest=.
+    - [ ] Independent review with mutations; every finding fixed or recorded.
+    - [ ] Landed through the queue (docs first, then the code).
+    - [ ] Deploy note below followed on the fleet (the manager's deploy; LSM7 checks it).
+
+*** Verification
+    - test_name: test_a_write_only_proxy_token_is_refused_the_history_read
+      file: crates/llm-api-proxy/tests/loss_metrics_export.rs
+      description: The reproduction, against the real hub in process (=RestHarness=, single-user with REST authentication, as macbook-2012 runs) and the proxy's real =ServerClient=. A token minted over HTTP with =account-limits:write= only stores the proxy's readings (=IngestPoster=), and is refused the history read with 401 or 403; =LossFeed= over that client exports no loss series. After LSM2b the refusal stays: a write grant does not read.
+      status: passing on the code before LSM2b (2026-11-25, =origin/agents= d82e7c71e3, nextest binary loss_metrics_export: the hub refused the read and the exporter served no series), which reproduces the fleet's symptom; to be rerun with the code
+      allowed_mocks: none (the real hub, its database, its mint and ingest routes, and the proxy's real client and exporter)
+      falsifying_mutation: M1, the carve-out admits any active service token without checking the read scope: red at the expect_err.
+      vacuity_guard: the same token's ingest post is acknowledged, so the token is valid and the refusal is about the read.
+    - test_name: test_a_read_scoped_proxy_token_fills_the_loss_counters_from_the_hub
+      file: crates/llm-api-proxy/tests/loss_metrics_export.rs
+      description: A token minted with =account-limits:write= and =account-limits:read= posts a weekly window that ended an hour ago at 40% used and the next window's first reading, reads both rows back through =ServerClient::history=, and =LossFeed= exports =windows_ended_total{outcome="loss"}= 1 and =unspent_limit_loss_ratio_total{cause="expired"}= 0.60 for that account. Red before LSM2b (the mint answers 400 for the unknown scope).
+      status: failing on the code before LSM2b, as intended (2026-11-25, d82e7c71e3: "mint a service token with the read scope", left 400)
+      allowed_mocks: none (as above)
+      falsifying_mutation: M2, the carve-out removed from =data_endpoint_auth_middleware=: red at the history read. M3, the scope left out of =SERVICE_TOKEN_SCOPES=: red at the mint (400).
+      vacuity_guard: the history read answers exactly the two rows posted, so the counters come from the hub's answer.
+    - test_name: test_the_read_scope_opens_only_the_history_route
+      file: crates/llm-api-proxy/tests/loss_metrics_export.rs
+      description: A token with =account-limits:read= only reads the history, and is refused (401 or 403) =GET /api/v1/account-limits=, =GET /api/v1/account-limits/{id}=, =GET /api/v1/credentials= and the ingest post; a well-formed =ahps_= token the hub never issued is refused the history read with 401.
+      status: failing on the code before LSM2b, as intended (2026-11-25, d82e7c71e3: "mint a read-only service token", left 400)
+      allowed_mocks: none (as above)
+      falsifying_mutation: M4, the carve-out matches the whole =/api/v1/account-limits= tree: red at the list. M5, the ingest accepts the read scope as a write: red at the post. M6, the carve-out does not authenticate the token (admits any =ahps_= value): red at the unknown token.
+      vacuity_guard: the read-only token's history read answers the two rows, so each refusal is about the route, not the token.
+    - test_name: the_proxy_history_read_route_is_exactly_one_account_history
+      file: crates/ah-rest-server/src/data_auth.rs
+      description: The route matcher of the carve-out: =GET= and =HEAD= of =/api/v1/account-limits/claude%3Aaccount-A/history= match; =POST= of it, the list, one account, =…/history/x=, =//history= (empty segment), =…/refresh= and =observations:batch= do not.
+      status: pending
+      allowed_mocks: none (a pure function)
+      falsifying_mutation: M7, a prefix match instead of exactly one segment: red at =…/history/x=.
+      vacuity_guard: the two positive cases are asserted first.
+    - test_name: the_mint_offers_the_read_scope
+      file: crates/ah-cli/src/servers_proxy.rs
+      description: =ah servers proxy service-token mint --name p --scope account-limits:read= parses and carries the scope; an unknown scope is refused by the parser.
+      status: pending
+      allowed_mocks: none (the real clap parser)
+      falsifying_mutation: M8, the scope left out of the =value_parser=: red at the parse.
+      vacuity_guard: the unknown-scope case fails, so the parser is the one checking.
+    - test_name: test_exporter_serves_the_loss_series_with_bounded_labels
+      file: crates/llm-api-proxy/tests/loss_metrics_export.rs
+      description: Unchanged (LSM2): the exporter fills from a hub answering 200 (=FixtureHub=, the recorded fixture). Rerun as the regression check.
+      status: passing (LSM2); rerun pending
+      allowed_mocks: =FixtureHub= (LSM2's justification in the test header)
+
+*** Deploy note (hub first, then the token, then the proxy)
+    The hub must accept the scope before a token can carry it, and the proxy needs the new
+    token. On macbook-2012, after the =agent-harbor= pin with LSM2b is deployed there
+    (through agent-upgrades and the infra deploy agent, as LSM7 says):
+    1. The hub accepts the scope (its =ah= is the new pin):
+       =ah servers proxy service-token mint --help | grep account-limits:read=
+    2. Note the current token's id and scopes (owner/operator credential, over loopback
+       as the dotfiles module =agent-harbor-llm-proxy.nix= describes, the same
+       =--server <name>= used for the first mint):
+       =ah servers proxy --server <name> tokens list --kind service=
+    3. Mint the new token with every scope the old one has and the read scope, into a new
+       file (=--output= never replaces a file):
+       =ah servers proxy --server <name> service-token mint --name hms --scope account-limits:write --scope llm-usage:write --scope account-limits:read --output ~/.local/state/agent-harbor/llm-proxy-remote/service-token.new=
+    4. Swap it in and restart the proxy:
+       =mv ~/.local/state/agent-harbor/llm-proxy-remote/service-token.new ~/.local/state/agent-harbor/llm-proxy-remote/service-token=
+       =systemctl --user restart agent-harbor-llm-proxy=
+    5. Check: after the first refresh (at most 5 minutes) the journal has no new "loss
+       metrics: some limit histories could not be read" line
+       (=journalctl --user -u agent-harbor-llm-proxy --since -10min=), and
+       the scrape Prometheus reads from macbook-2012:9111 carries
+       =ah_llm_proxy_account_windows_ended_total= series.
+    6. Revoke the old token: =ah servers proxy --server <name> tokens revoke <old token id>=.
+    The proxy's limit observations are stored under =proxy:<token id>=, so the new token
+    reports under a new device; the history merges every device, so nothing is lost.
+
+*** Notes
+    - *Executor.* =selmetrics@selection-and-accounts= on nixos-ci-bare-003, branch =selmetrics=,
+      assigned 2026-11-25 by the selection-and-accounts manager (the operator's addition: the
+      fix holds at the token scope and at the data-auth layer, not at one of them).
 
 ** LSM3: The at-risk gauge
    :PROPERTIES:

@@ -284,6 +284,16 @@ pub fn bind_paths_adopting(
     let mut cleanups: Vec<SocketCleanup> = Vec::with_capacity(paths.len());
 
     for path in paths {
+        // A path that does not fit `sun_path` fails here, naming the path and
+        // the limit, rather than with a bare `InvalidInput` from `bind`
+        // (`specs/Auto-Daemonization.md` AD-AREQ10, AQ7 (a)). It is never
+        // truncated.
+        #[cfg(unix)]
+        if !ah_ipc::is_named_pipe_path(&path)
+            && !ah_core::task_manager_wire::unix_socket_path_fits(&path)
+        {
+            return Err(ah_core::task_manager_wire::unix_socket_path_too_long(&path).into());
+        }
         ensure_parent_dir(&path)
             .with_context(|| format!("creating parent directory for {}", path.display()))?;
         if let Some(adopted) = adopt(&path) {
@@ -538,6 +548,26 @@ pub async fn run_multi(listeners: Vec<DaemonListener>, idle_timeout: Duration) -
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// AD-AREQ10, AQ7 (a): binding a socket path that does not fit `sun_path`
+    /// fails with an error naming the path and the limit, creates nothing,
+    /// and never binds a truncated path.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_path_too_long_for_sun_path_is_refused_by_name() {
+        let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let limit = ah_core::task_manager_wire::UNIX_SOCKET_PATH_SIZE;
+        let long = dir.path().join("x".repeat(limit)).join("task-manager.sock");
+        let error = match bind_paths(vec![long.clone()]) {
+            Ok(_) => panic!("an overlong path was bound"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains(&long.display().to_string()) && error.contains(&limit.to_string()),
+            "{error}"
+        );
+        assert!(!long.parent().unwrap().exists(), "nothing was created");
+    }
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -2762,14 +2762,18 @@ impl LocalSessions for AppStateLocalSessions {
     }
 
     async fn describe(&self, session_id: &str) -> Option<DirectSessionRegistration> {
-        let view = ah_rest_server::handlers::sessions::get_session(
-            axum::Extension(ah_local_db::TenantContext::default()),
-            axum::extract::State(self.state.clone()),
-            axum::extract::Path(session_id.to_string()),
+        // The registration uses only the record's fields: the view without
+        // the prompt-cache estimate, whose first read of a session decodes its
+        // whole recording. This runs on every upload pass, and for a session
+        // of 913 MB that was gigabytes each time (AH-MEM-CAP, bare-001).
+        let view = ah_rest_server::handlers::sessions::session_view(
+            &self.state,
+            &ah_local_db::TenantContext::default(),
+            session_id,
+            ah_rest_server::handlers::sessions::SessionDetail::Registration,
         )
         .await
-        .ok()?
-        .0;
+        .ok()?;
         let (handle, replace) = own_handle(&self.state, session_id).await;
         let mut registration = registration_of(
             &view.session,
@@ -3481,6 +3485,37 @@ mod tests {
             "only the ordinary DELETE tells the parent; {}",
             hint()
         );
+    }
+
+    /// AH-MEM-CAP (bare-001, 2026-11-25): describing a session for its
+    /// registration, which the upstream does on every upload pass, reads no
+    /// history. Before, it took the API's view of the session, whose
+    /// prompt-cache estimate reads the whole history the first time: for a
+    /// 913 MB recording that was a full decode, about 2 GB, each time a pass
+    /// found the estimate not yet installed. The tracker staying unhydrated
+    /// shows that nothing read it.
+    #[tokio::test]
+    async fn describing_a_session_for_its_registration_reads_no_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = server_state(dir.path(), "local").await;
+        let tenant = ah_local_db::TenantContext::default();
+        let record = ah_local_db::SessionRecord::new("s-long", "running", "2026-11-06T08:00:00Z");
+        ah_local_db::SessionStore::for_database(&local.db, &tenant)
+            .insert(&record)
+            .await
+            .expect("the launch writes its row");
+        let sessions = AppStateLocalSessions {
+            state: local.clone(),
+            host: Some("build-07".to_string()),
+        };
+        let described = sessions.describe("s-long").await.expect("the session is described");
+        assert_eq!(described.status, SessionStatus::Running);
+        assert_eq!(
+            local.cache_warmth.hydrated_warmth("s-long"),
+            None,
+            "describing the session read its history for the cache-warmth estimate"
+        );
+        assert_eq!(local.cache_warmth.queued_hydrations(), 0);
     }
 
     /// SH-AREQ1: a session launched here with `--name` (its row asks for the
