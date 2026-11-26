@@ -174,6 +174,87 @@ async def test_vuc_d1_the_thinking_assistants_finding_reaches_the_answering_page
             await other.close()
 
 
+async def answered_call_ended(h):
+    """One staged call answered and hung up on a fresh page; its call id."""
+    page = await h.page()
+    await page.send_json({"type": "stage", "kind": "urgent"})
+    ring = await next_json(page, "ring")
+    await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+    await next_json(page, "transcript")  # the opening
+    await page.send_json({"type": "hangup"})
+    assert (await next_json(page, "ended"))["reason"] == "client_closed"
+    await page.close()
+    return ring["call_id"]
+
+
+async def wait_for(cond, what, secs=10):
+    async with asyncio.timeout(secs):
+        while not cond():
+            await asyncio.sleep(0.05)
+
+
+async def test_vuc_d1_the_thinking_assistant_writes_the_calls_verdict(tmp_path):
+    """The operator's addendum (2026-11-26): at the end of every staged call the
+    thinking assistant's final verdict is kept as verdict.md beside call.json,
+    0600; the brain only answers, the call server writes it into the record."""
+    import json as _json
+    import stat
+
+    from brain_client import FakeBrainClient
+
+    brains = []
+
+    def brain():
+        brains.append(FakeBrainClient([], verdict="# Verdict\n\n## Decision\n\nWait (option A).\n"))
+        return brains[-1]
+
+    async with Server("subset", canned="Shall we wait?") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, brain=brain, records=tmp_path / "rec") as h:
+            call_id = await answered_call_ended(h)
+            path = tmp_path / "rec" / call_id / "verdict.md"
+            await wait_for(path.exists, "verdict.md is written")
+            assert path.read_text() == "# Verdict\n\n## Decision\n\nWait (option A).\n"
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            # It was asked with the call's transcript and its decisions.
+            (asked,) = brains[0].verdicts
+            assert any(e["role"] == "assistant" and e["kind"] == "opening" and e["text"]
+                       for e in asked["transcript"])
+            assert asked["decisions"] == []
+            data_path = tmp_path / "rec" / call_id / "call.json"
+            await wait_for(lambda: "verdict" in _json.loads(data_path.read_text()), "call.json records it")
+            assert _json.loads(data_path.read_text())["verdict"]["status"] == "written"
+            assert brains[0].closed
+
+
+async def test_vuc_d1_a_failed_verdict_is_recorded_and_the_call_still_ends(tmp_path):
+    import json as _json
+
+    from brain_client import FakeBrainClient
+
+    async with Server("subset", canned="Shall we wait?") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, brain=lambda: FakeBrainClient([], verdict=RuntimeError("agent gone")),
+                           records=tmp_path / "rec") as h:
+            call_id = await answered_call_ended(h)
+            assert h.call_server.ring is None  # the end did not wait for the verdict
+            data_path = tmp_path / "rec" / call_id / "call.json"
+            await wait_for(lambda: data_path.exists() and "verdict" in _json.loads(data_path.read_text()),
+                           "call.json records the failure")
+            verdict = _json.loads(data_path.read_text())["verdict"]
+            assert verdict["status"] == "failed" and "agent gone" in verdict["error"]
+            assert not (tmp_path / "rec" / call_id / "verdict.md").exists()
+
+
+async def test_vuc_d1_a_call_without_a_brain_has_no_verdict(tmp_path):
+    async with Server("subset", canned="Shall we wait?") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, records=tmp_path / "rec") as h:
+            call_id = await answered_call_ended(h)
+            await wait_for(lambda: (tmp_path / "rec" / call_id / "call.json").exists(), "call.json")
+            assert not (tmp_path / "rec" / call_id / "verdict.md").exists()
+
+
 async def test_vuc_d1_page_gone_ends_the_call_and_frees_the_talker():
     async with Server("subset") as talker, Harness(talker) as h:
         page = await h.page()

@@ -76,12 +76,14 @@ DEFAULT_MAX_DURATION_SECS = 600.0
 
 _OPENING_URGENT = (
     "[call opens] The user has just answered this urgent call. Speak first. In one sentence, say why "
-    "this call cannot wait, from the brief's Why now; then ask the brief's first question in one short "
-    "sentence, and end with: \"If this can wait, say later.\""
+    "this call cannot wait, from the brief's Why now, in plain words; then ask the brief's first question "
+    "in one short sentence, in plain words, and end with: \"If this can wait, say later.\" Name no "
+    "identifier."
 )
 _OPENING_REQUEST = (
     "[call opens] The user has just accepted this call request. Speak first. In one sentence, state the "
-    "brief's Situation; then ask the brief's first question in one short sentence."
+    "brief's Situation in plain words; then ask the brief's first question in one short sentence, in plain "
+    "words. Name no identifier."
 )
 
 
@@ -98,10 +100,27 @@ DECISION_CLAUSE = (
     "to end the call, say a short goodbye."
 )
 
+# The plain voice (the operator's verdict after window 2, 2026-11-26: "PR
+# numbers, etc, are meaningless in this context ... speak in terms of why
+# the decision at hand matters and what it consists of"), and no promise of
+# what no one on the call can do (window 2's "Let me check if it has merged":
+# the thinking assistant reads the brief and the workspace, and has no
+# network or shell to look anything up).
+PLAIN_VOICE_CLAUSE = (
+    "\n\nSpeak in plain words, as to a busy person who cannot see the brief: say why the decision matters "
+    "and what each option means for the user, from the brief's plain words when it has them. Do not read "
+    "out identifiers: pull request or issue numbers, commit hashes or revisions, file names or paths, task, "
+    "milestone or question ids, configuration keys, host names. Say what each stands for instead (\"the "
+    "change to the voice server\"), unless the user asks for the identifier itself; then give it exactly as "
+    "the brief writes it. Never promise to check, look up or do anything yourself. When the brief does not "
+    "answer a question, say you will pass it to the thinking assistant; when it is something no one on the "
+    "call can find out now (a live status, a merge, a running job), say you cannot check that on this call."
+)
+
 
 def call_talker_instructions(name: str) -> str:
-    """The talker's instructions on a prepared call: the brief prompt plus the decision contract."""
-    return talker_instructions(name, persona=DECISION_CLAUSE, brief=True)
+    """The talker's instructions on a prepared call: the brief prompt, the decision contract and the plain voice."""
+    return talker_instructions(name, persona=DECISION_CLAUSE + PLAIN_VOICE_CLAUSE, brief=True)
 
 
 def opening_text(kind: str) -> str:
