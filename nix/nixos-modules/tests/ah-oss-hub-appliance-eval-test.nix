@@ -285,6 +285,23 @@ let
             && mountsData services.ah-bootstrap-from-carrier
             && lib.elem "ah-fleet-hub.service" services.ah-bootstrap-from-carrier.before
           )
+      # Decision G (approved 2026-11-26 by operator, relayed by fm-mgr): the
+      # creator key is installed whatever the selection did; the consumer stays
+      # behind the selection and runs after the key step.
+      ++ check (p "the creator key unit is missing, mounts no data volume, or is tied to the selection") (
+        services ? ah-hub-creator-key
+        && mountsData services.ah-hub-creator-key
+        && lib.elem "multi-user.target" services.ah-hub-creator-key.wantedBy
+        && lib.elem "cloud-config.service" services.ah-hub-creator-key.after
+        && !lib.elem "ah-hub-selection.service" (
+          (services.ah-hub-creator-key.after or [ ]) ++ (services.ah-hub-creator-key.requires or [ ])
+        )
+        && lib.hasSuffix "bootstrap-from-carrier --creator-key-only" services.ah-hub-creator-key.serviceConfig.ExecStart
+      )
+      ++ check (p "the payload consumer does not run after the creator key step") (
+        lib.elem "ah-hub-creator-key.service" services.ah-bootstrap-from-carrier.after
+        && lib.elem "ah-hub-selection.service" services.ah-bootstrap-from-carrier.requires
+      )
       ++ check (p "the enrollment daemon is not dormant (imported only for its account)") (
         !config.services.agent-harbor.enrollment-daemon.enable
         && (services.ah-enrollment-daemon.wantedBy or [ ]) == [ ]
@@ -368,6 +385,65 @@ let
               "postgresql"
               "postgresql-setup"
             ]
+        # Decision J (approved 2026-11-26 by operator, relayed by fm-mgr): pgBackRest
+        # keeps the PostgreSQL profile's backups, in a repository on the volume,
+        # and its units run only when PostgreSQL was selected.
+        ++ check (p "pgBackRest backups are not enabled with the repository on the volume") (
+          config.services.agent-harbor.postgresql.backup.enable
+          && config.services.agent-harbor.postgresql.backup.repositoryPath == "/run/ah-postgresql/pgbackrest"
+          && config.services.agent-harbor.postgresql.backup.retentionFull == 2
+          && config.services.agent-harbor.postgresql.backup.retentionDiff == 7
+        )
+        ++
+          lib.concatMap
+            (
+              unit:
+              check
+                (p "${unit} is not gated on db-postgresql, bound to the volume view and ordered after the directory unit")
+                (
+                  lib.toList (services.${unit}.unitConfig.ConditionPathExists or [ ]) == [
+                    "/run/ah-hub/selection/db-postgresql"
+                  ]
+                  && lib.elem "/var/lib/ah/postgresql:/run/ah-postgresql" (
+                    services.${unit}.serviceConfig.BindPaths or [ ]
+                  )
+                  && mountsData services.${unit}
+                  && lib.elem "ah-hub-postgres-dir.service" (services.${unit}.after or [ ])
+                  && lib.elem "ah-hub-selection.service" (services.${unit}.requires or [ ])
+                )
+            )
+            [
+              "pgbackrest-stanza-create"
+              "pgbackrest-full"
+              "pgbackrest-diff"
+              "pgbackrest-incr"
+            ]
+        ++
+          lib.concatMap
+            (
+              timer:
+              check (p "${timer} is not gated on db-postgresql") (
+                lib.toList (config.systemd.timers.${timer}.unitConfig.ConditionPathExists or [ ]) == [
+                  "/run/ah-hub/selection/db-postgresql"
+                ]
+              )
+            )
+            [
+              "pgbackrest-full"
+              "pgbackrest-diff"
+              "pgbackrest-incr"
+            ]
+        ++ check (p "the WAL archive command does not name the configuration file") (
+          lib.hasInfix "--config=" config.services.postgresql.settings.archive_command
+        )
+        # Decision K (approved 2026-11-26 by operator, relayed by fm-mgr): the
+        # selection refuses PostgreSQL below the memory minimum, 7 GiB by default.
+        ++
+          check (p "the selection unit does not pass the PostgreSQL memory minimum (7168 MiB by default)")
+            (
+              config.services.agent-harbor.fleet-hub.runtimeSelection.postgresMinMemoryMiB == 7168
+              && lib.hasInfix "--postgres-min-memory-mib 7168" services.ah-hub-selection.serviceConfig.ExecStart
+            )
         ++ check (p "the SQLite snapshot is not gated on db-sqlite") (
           lib.elem "/run/ah-hub/selection/db-sqlite" (
             lib.toList (services.ah-hub-sqlite-backup.unitConfig.ConditionPathExists or [ ])
