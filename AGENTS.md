@@ -184,7 +184,7 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
   elsewhere; with neither, it stops before the lint and asks you to name one
   (`AH_LANDING_STORE=<path>`, or `AH_LANDING_STORE=none` for an unregistered
   branch, which is then linted whole).
-  **A new clone or sibling workspace** needs two things before its first push:
+  **A new clone or sibling workspace** needs these before its first push:
   - `repro hooks ensure --vcs .` in the checkout. A fresh `git clone` has
     only git's sample hooks, so a push from it runs **no** pre-push check at
     all, and says nothing (roster's `b44489f034`, 2026-11-26).
@@ -200,7 +200,17 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
     your host: point `CARGO_TARGET_DIR` at a shared one, or delete `target/`
     after the push.
 
-  `register` warns when the checkout it runs in lacks either; it registers
+  A commit pushed from a sibling workspace on another host leaves this
+  host's post-commit draft lock record (`locks/<project>/<repo>/<sha>.toml`)
+  untracked in this host's store, where the other host's published record
+  then lands. `land_queue.py`'s store refresh deletes such a draft when it
+  is identical to the published record, and moves one that differs into
+  `$(git -C .repro/records rev-parse --git-path land-queue-displaced-drafts)`,
+  naming it. A plain `git pull` in the store still stops on it ("untracked
+  working tree files would be overwritten"): run `land_queue.py status`
+  instead, or move the draft aside yourself.
+
+  `register` warns when the checkout it runs in lacks the hook or the sibling; it registers
   anyway, since a manager may register from a checkout other than the
   session's. Each push of a registered branch asks the queue to land
   that tip, so push work in progress to an unregistered `<b>-wip` instead (it

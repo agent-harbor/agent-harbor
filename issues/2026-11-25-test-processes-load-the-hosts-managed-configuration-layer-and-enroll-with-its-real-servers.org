@@ -48,3 +48,35 @@
   run's temp root. The tests that exercise the default per-account
   derivation would then set their system path explicitly, as the doc
   comment already assumes.
+
+* The launcher-commands fixtures (2026-11-26)
+
+  Three fixtures of =tests/e2e-tests/launcher-commands= did not set
+  =AH_MANAGED_CONFIG= either: =launcher_acp_recorded_route.rs=,
+  =launcher_session_priority.rs= and =launcher_foreground_report.rs=. On
+  nixos-ci-bare-003, whose module writes the managed file with a declared
+  fleet server, a daemon of the first one signed in to that server with the
+  host's declared API key, renewed the session and asked to self-enroll
+  twice; the server refused both (HTTP 409 =enrollment_already_active=).
+  =aa8a96b7dec= sets the variable in all three, and
+  =fixtures_isolate_the_managed_config= now fails for any fixture of that
+  crate that gives =ah= its own =AH_HOME= without it. Other crates'
+  harnesses are not covered by that guard.
+
+  Runs before =aa8a96b7dec= predate the fix. Of session-migration's runs of
+  =launcher_acp_recorded_route.rs=, the daemon logs still on disk show the
+  declared sign-in in three:
+  - nixos-ci-bare-001, 2026-11-25 from 22:24 UTC (the AH_HOME exposure
+    fix's runs before the fix): two sign-ins, no enrollment;
+  - nixos-ci-bare-003, 2026-11-25 from 23:38 UTC (the same fix's runs):
+    two sign-ins, no enrollment;
+  - nixos-ci-bare-003, 2026-11-26 from 06:02 UTC (the MEM7 rerun): one
+    sign-in, one renewal, two refused self-enrollments.
+
+  The AD-AREQ10 runs of the same file on nixos-ci-bare-001 (2026-11-25)
+  predate it too, and their temporary roots are gone, so whether they
+  signed in is not known. The API-key exchange and the renewal mint
+  stateless tokens and store nothing on the server, and a refused
+  self-enrollment creates no executor. The hub's session list (23,578
+  sessions, 2026-11-26) holds no session from 001 or 003 since 2026-11-25
+  whose workspace is a test root or whose agent is a mock.

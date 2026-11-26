@@ -66,7 +66,7 @@
   #+end_quote
 
   and the same document's rule for the replacement, quoted in
-  [[file:2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org][the ah bundle issue]]:
+  the ah bundle issue (fixed by c4392cf410, issue file removed):
   "a bundle whose `include` or `primer` pattern matches no file is refused
   rather than packed without that document."
 
@@ -95,7 +95,7 @@
 
 * Related
 
-  - [[file:2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org][ah bundle packs a bundle whose patterns match no file and exits zero]]:
+  - ah bundle packs a bundle whose patterns match no file and exits zero (fixed by c4392cf410, issue file removed):
     the same silence in the command that is meant to replace these recipes.
   - The Spec Review Campaign milestone, M2, lists "Replace or retire the rotted
     =repomix-*= Justfile recipes found in the clustering pass". This record is the

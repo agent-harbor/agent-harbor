@@ -139,6 +139,14 @@ pub struct Args {
     #[arg(long)]
     pub skip_seed: bool,
 
+    /// Append to, and follow, direct sessions registered at the start of
+    /// this run instead of seeded ones: no history before the run, numbered
+    /// from 1 by their producer. These are sessions created after a hub
+    /// deploy. Without it the appending sessions are seeded ones, as every
+    /// session alive in production is at deploy time.
+    #[arg(long)]
+    pub fresh_appending: bool,
+
     /// Prefix of the seeded session ids, so a seeded hub can be reused.
     #[arg(long, default_value = "hpb")]
     pub seed_tag: String,
