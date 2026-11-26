@@ -240,6 +240,47 @@ async fn writes_that_change_nothing_are_not_announced() {
     );
 }
 
+/// RA-M1b: ten proxies report the same reading of one account's window to the
+/// daemon (each with an observation id of its own). The daemon commits it once:
+/// one history row, one latest row, and the store's deduplication keeps the
+/// other nine out of history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_limit_observations_of_one_account_are_one_write() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let daemon = open_sqlite(&temp.path().join("daemon.sqlite")).await;
+    let store = AccountLimitStore::for_database(&daemon);
+    let mut appended = 0;
+    for proxy in 0..10 {
+        // Same account, window, values and reset; only the id differs.
+        let mut reading = observation("claude:work-a", 42.0, NOW + proxy);
+        reading.values.reset_at_ms = Some(NOW + 3_600_000);
+        let outcome = store
+            .record_observation(DEFAULT_TENANT_ID, &reading, None, NOW + 100 + proxy)
+            .await
+            .expect("record");
+        if matches!(
+            outcome,
+            ah_local_db::RecordOutcome::Recorded {
+                appended_local_seq: Some(_),
+                ..
+            }
+        ) {
+            appended += 1;
+        }
+    }
+    assert_eq!(appended, 1, "one reading reached history");
+    let history: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM account_limit_observations")
+        .fetch_one(daemon.pool())
+        .await
+        .expect("count history");
+    assert_eq!(history, 1, "one history row for ten identical readings");
+    let latest = store
+        .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("latest windows");
+    assert_eq!(latest.len(), 1, "one latest row");
+}
+
 /// Subscribing to a SQLite database, however often, starts no watcher: there
 /// is nothing to stop, and no connection polls the file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
