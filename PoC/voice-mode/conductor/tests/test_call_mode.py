@@ -280,6 +280,28 @@ def test_vuc_d1_talker_instructions_add_the_decision_contract_to_the_c9_prompt()
     assert "goodbye" in tail
 
 
+def test_vuc_d1_the_talker_speaks_plainly_and_promises_only_what_can_be_done():
+    """Window 2 (2026-11-26): the operator found PR numbers and the like
+    meaningless on a voice channel, and a talker said "Let me check if it has
+    merged", a lookup nobody on the call can make (the thinking assistant is
+    read-only, without network tools)."""
+    tail = call_talker_instructions("Harbor")[len(talker_instructions("Harbor", brief=True)):]
+    assert "plain words" in tail and "why the decision matters" in tail
+    # Identifiers stay out of speech unless the user asks for them.
+    for kind in ("pull request", "issue numbers", "commit hashes", "file names", "ids"):
+        assert kind in tail, kind
+    assert "unless the user asks" in tail
+    # No promise of a lookup or an action no one on the call can make.
+    assert "never promise to check" in tail.lower() and "thinking assistant" in tail
+    assert "cannot check" in tail
+
+
+def test_vuc_d1_the_openings_speak_from_the_plain_words():
+    for kind in ("urgent", "call_request"):
+        text = opening_text(kind)
+        assert "plain words" in text and "identifier" in text
+
+
 async def test_vuc_d1_the_briefs_identifiers_are_the_stt_prompt():
     class PromptedSTT:
         def __init__(self):

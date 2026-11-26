@@ -13,6 +13,9 @@ his to delete. One directory per call:
                                        and the trace: every stage the conductor marked
                                        (VAD, Smart Turn, STT, talker, brain, ...)
       turns/turn-NNN.wav         0600  each user turn as STT received it (16 kHz mono PCM16)
+      verdict.md                 0600  the thinking assistant's final verdict of the call (the
+                                       operator's addendum of 2026-11-26), written by the call
+                                       server from the brain's answer; the brain writes nothing
 
 Files are created with their final mode (os.open with 0o600), never widened
 afterwards, so no other user can read the operator's speech even briefly.
@@ -92,6 +95,13 @@ class CallRecord:
         elif kind == "ended":
             self.data["ended"] = event.get("reason")
             self.data["ended_at"] = stamped["t"]
+
+    def write_verdict(self, text: str) -> Path:
+        """verdict.md (0600): the thinking assistant's final verdict of the call, as it answered it."""
+        path = self.dir / "verdict.md"
+        with _open_private(path) as f:
+            f.write(text.encode())
+        return path
 
     def close(self, conductor=None):
         """Write call.json (again, if called twice: the last state wins)."""

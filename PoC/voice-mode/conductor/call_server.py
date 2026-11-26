@@ -61,6 +61,7 @@ TALKERS = ("minicpm", "cascade")
 
 MAX_RING_DELAY_S = 300
 RING_TIMEOUT_S = 45  # Voice-Channel.md [voice.call] ring_timeout_s
+VERDICT_TIMEOUT_S = 180.0  # the thinking assistant's final verdict, after the call (Claude Code may take a while)
 
 
 @dataclass
@@ -74,10 +75,11 @@ class Parts:
     detector: object
     timeline: object
 
-    async def close(self):
+    async def close(self, keep_brain=False):
+        """Close every part; with keep_brain, all but the brain (its verdict is still to come)."""
         with contextlib.suppress(Exception):
             await self.talker.close()
-        for part in (self.stt, self.brain):
+        for part in (self.stt, None if keep_brain else self.brain):
             if part is not None:
                 with contextlib.suppress(Exception):
                     await part.close()
@@ -145,6 +147,8 @@ class CallServer:
         self.ids = itertools.count(1)
         self._staging: asyncio.Task | None = None
         self.calls: list[dict] = []  # the call records: id, kind, outcome, times, end reason
+        self.verdicts: set[asyncio.Task] = set()  # verdicts still being written after their call ended
+        self.verdict_timeout = VERDICT_TIMEOUT_S
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -441,15 +445,54 @@ class CallServer:
         for task in ring.tasks:
             if task is not asyncio.current_task():
                 task.cancel()
+        # The thinking assistant's verdict comes after the end, on its own task:
+        # the talker is freed at once and the end never waits for the brain.
+        verdict = (ring.parts is not None and ring.record is not None and ring.conductor is not None
+                   and getattr(ring.parts.brain, "verdict", None) is not None)
         if ring.parts is not None:
-            await ring.parts.close()
+            await ring.parts.close(keep_brain=verdict)
         if ring.record is not None:
             try:
                 path = ring.record.close(ring.conductor)
                 self.log(f"{ring.call_id}: call record {path}")
             except OSError as e:
                 self.log(f"{ring.call_id}: call record not written: {e}")
+        if verdict:
+            task = asyncio.create_task(self._verdict(ring))
+            self.verdicts.add(task)
+            task.add_done_callback(self.verdicts.discard)
         self.log(f"{ring.call_id} ended: {reason}")
+
+    async def _verdict(self, ring):
+        """Ask the brain for the call's final verdict and keep it as verdict.md in
+        the call record (the operator's addendum of 2026-11-26); its outcome goes
+        into call.json, which is written again. The brain is closed after."""
+        record, brain = ring.record, ring.parts.brain
+        started = time.time()
+        outcome = {"asked": started}
+        try:
+            reply = await asyncio.wait_for(
+                brain.verdict(list(record.data.get("transcript", [])), list(ring.conductor.decisions),
+                              timeout=self.verdict_timeout),
+                self.verdict_timeout + 5)
+            text = (reply.get("verdict") or "").strip()
+            if reply.get("status") != "completed" or not text:
+                raise RuntimeError(reply.get("error") or f"no verdict (status {reply.get('status')})")
+            record.write_verdict(text + "\n")
+            outcome.update(status="written", secs=round(time.time() - started, 3))
+            self.log(f"{ring.call_id}: verdict.md written")
+        except Exception as e:  # noqa: BLE001 - recorded; the call has already ended
+            outcome.update(status="failed", error=f"{type(e).__name__}: {e}"[:300],
+                           secs=round(time.time() - started, 3))
+            self.log(f"{ring.call_id}: no verdict: {outcome['error']}")
+        finally:
+            with contextlib.suppress(Exception):
+                await brain.close()
+        record.data["verdict"] = outcome
+        try:
+            record.close(ring.conductor)
+        except OSError as e:
+            self.log(f"{ring.call_id}: call record not rewritten with the verdict: {e}")
 
     # -- sending --------------------------------------------------------------
     async def _broadcast(self, message, except_page=None):
