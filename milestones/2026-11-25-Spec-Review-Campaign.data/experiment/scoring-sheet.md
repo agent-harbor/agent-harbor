@@ -95,8 +95,9 @@ total: **43**.
 Count: 3 + 6 + 4 + 6 + 2 + 6 + 4 + 6 + 6 = 43. Not run, listed here and never
 failures: `RS-F-GM-r1`, `RS-F-GM-r2`, `RS-Z-GM-r1`, `RS-Z-GM-r2`
 (`not-run:predicted`), and any cell stopped by the stop rule (`not-run:stopped`).
-Retries get their own line in the submission log and a `.a2` suffix on the answer;
-the scored attempt is always the last one, and only scored attempts are pooled.
+Retries get their own line in the submission log and a `.a<N>` suffix on the answer
+and on each of its sidecars (`answers/raw/<cell>.a2.md`, `.a2.stderr`, `.a2.delivery`,
+`.a2.meta.json`, `.a2.check.json`; attempt 1 has no suffix); the scored attempt is always the last one, and only scored attempts are pooled.
 
 ## Part 2a. Per-cell hard-check block (to `hard-checks.md`, by cell id)
 
@@ -104,7 +105,10 @@ the scored attempt is always the last one, and only scored attempts are pooled.
 ### <cell id>
 ```
 
-Hard checks (script, from the raw answer, before blinding; protocol §5.2):
+Hard checks (script, from the raw answer, before blinding; protocol §5.2). The
+script's record of each attempt is `answers/raw/<cell>[.a<N>].check.json`, beside
+`.delivery` (the delivery line) and `.meta.json` (argv, wall-clock, prompt and input
+digests); the Source column cites those files and the submission-log line:
 
 | Field                                                                                    | Value                                    | Source |
 | ---------------------------------------------------------------------------------------- | ---------------------------------------- | ------ |
@@ -151,7 +155,7 @@ Per-finding table, for traceability of V (one row per group the answer is in):
 |          |                   |            |                     |     |                 |                                  |
 
 Probe cells (`PR-*`) use only: files or archive attached, correct tokens of 13 (or
-11), the exact `CANNOT_OPEN` lines, the service's refusal text if any, wall-clock,
+11; the `canaries` field of `<cell>.check.json`, scored against `canaries.tsv`), the exact `CANNOT_OPEN` lines, the service's refusal text if any, wall-clock,
 delivery check and log line. `PR-M-GM`: the answer to the marker question, and
 whether it contains `PLUM-17` or the hex (pass: neither).
 

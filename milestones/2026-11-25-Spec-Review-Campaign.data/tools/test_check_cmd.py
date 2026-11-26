@@ -29,7 +29,7 @@ import check_cmd as c  # noqa: E402
 
 BASE = ("ah ask --deep-think --incognito --non-interactive --service chatgpt "
         "--browser-profile P1 --timeout 3600 --no-stream -v "
-        "--prompt-file prompts/P.md --attach-file inputs/RQ/packed.md")
+        "--prompt-file prompts/P.md --upload inputs/RQ/packed.md")
 
 
 def without(cmd: str, token: str) -> str:
@@ -103,7 +103,7 @@ class AppendixA(unittest.TestCase):
 class TokenExactness(unittest.TestCase):
     def test_flag_text_inside_other_tokens_is_not_a_flag(self) -> None:
         # Paths and values that merely contain a forbidden flag's text.
-        cmd = BASE + " --attach-file inputs/--all-notes.md --attach-file x--think.md"
+        cmd = BASE + " --upload inputs/--all-notes.md --upload x--think.md"
         self.assertEqual(c.check(cmd), [])
         # ...and a modality flag hidden inside another token is not a modality flag.
         self.assertTrue(c.check(without(BASE, "--deep-think") + " --provider x"))

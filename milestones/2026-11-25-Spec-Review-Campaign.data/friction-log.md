@@ -695,3 +695,11 @@ Entry format:
 - Category: guide-gap (the protocol is prose about layout), process (parallel tool-building)
 - Project-agnostic? yes
 - Follow-up: protocol and scoring sheet still carry the old paths (§3.3, §6, §7, §10); RUN-CELL.md is stale; the manager must edit those next
+
+## 2026-11-26 Doc alignment found that 24 of the 43 experiment cells wait on one operator decision
+
+- Where: `experiment/START-HERE.md` step 5 (D13: the runquota join script and the flat-name generator)
+- What happened: all twelve `RQ` cells plus the `F` and `Z` cells of `RS` and `BP` that need flat unique names depend on D13, 12 of the 19 cells of the minimum subset among them. Also: the prototype upload defaults (`max-files` 10, `accept-zip` false) would refuse `PR-F13-CG`, `RS-F-CG` and every ChatGPT `Z` cell; `budget` in the approval file is a cumulative cap, not a daily one; `check` saves `.check.json` once, so the Gemini marker must be recorded before the first `check` of `PR-M-GM`; `check_cmd.py` was weaker than Appendix A (no refusal of `--model`, `--temporary`, `--no-incognito`); the protocol text still lists three tools as "not yet written"
+- Category: process (decision queue), tool-defect (`check_cmd.py`), guide-gap (protocol prose out of date)
+- Project-agnostic? yes: list the decisions that gate the most work first
+- Follow-up: `check_cmd.py` fixed in a following commit; D13 raised to the operator as the single highest-leverage question
