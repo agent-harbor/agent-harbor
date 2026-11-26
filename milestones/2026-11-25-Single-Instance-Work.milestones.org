@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: RA-M0 lands with this file. agent-upgrades launches the executors in the table below: RA-M1 once hub-perf-ingest's group committer (HHP-M5) is on =agents= (it sends the SHA), and the others at once. The audit's lead (ah-redundancy-audit) re-runs the idle-session bench after each milestone lands.
-  :last_updated: 2026-11-25
+  :last_updated: 2026-11-26
   :current_milestone: RA-M0
   :executive_summary: A host runs tens to 100+ interactive sessions, and each one is four Agent Harbor processes. Several kinds of work that are the same for all of them are done by each of them. The worst is the daemon's own database. Every session writes to it directly, and every event becomes several durable commits. At 37 sessions the daemon spends 1.2 cores, most of it waiting on locks. Other repeated work: polls of the hub, short-lived processes paying a full start per hook, per-session timers that fire while idle, a per-launch workspace hash, and process-table reads hidden in a library call. The plan makes the daemon the only writer first, with batching under synchronous=FULL. Then the shared work moves to the daemon, and the per-session work becomes event-driven.
   :END:
@@ -290,22 +290,25 @@
 
 ** RA-M5: The proxy is quiet when nothing passes through it
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] The notification socket's accept loop and each client's writer wait on a cancellation token in their =select!= (=notification_socket.rs:1176=, =:1218=, =:1326=), with no shutdown-flag sleep. The same change applies to the command-trace allowlist accept loop (=ah-command-trace-server/src/lib.rs:233=).
-    - [ ] =raw-tls-mitm-launch= runs on two runtime workers, not one per CPU (=main.rs:1615=). The streaming throughput is measured before and after.
+    - [X] The notification socket's accept loop and each client's writer wait on a cancellation token in their =select!= (=notification_socket.rs:1176=, =:1218=, =:1326=), with no shutdown-flag sleep. The same change applies to the command-trace allowlist accept loop (=ah-command-trace-server/src/lib.rs:233=).
+    - [X] =raw-tls-mitm-launch= runs on two runtime workers, not one per CPU (=main.rs:1615=). The streaming throughput is measured before and after.
+    - [X] =AH_LLM_API_PROXY_WORKER_THREADS= overrides the count, the fallback on a host where two prove too few ([[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], developer overrides).
+
+    Landed as =dc4d2d7e0fb3= (=ra-proxy-quiet@53a0f6a225=, 2026-11-26). Measured on nixos-ci-bare-003 (32 CPUs), a launch with a connected recorder and no traffic: 45 wakeups/s on 34 threads before, 0.00 on 4 after, in socket and sink mode; the proxy still exits about 0.12 s after its child. Streaming, release build, 50 MB SSE per stream through the launch's connect redirect, median of 3: 1 stream 105 MB/s with two workers against 128 with 32; 4 streams 321 against 414; 8 streams 282 against 555. A session's LLM traffic is a few KB/s, so two workers leave orders of magnitude of headroom. Left for later: R7's traffic report on a kept-alive connection, which was not in this milestone.
 
 *** Verification
     - test_name: an_idle_proxy_has_no_timer_wakeups
       description: A raw-tls-mitm-launch proxy with a connected recorder and no traffic, for 30 s, wakes under 1 time a second (per-thread counters).
-      status: pending
+      status: passed
     - test_name: the_proxy_shuts_down_promptly_without_its_poll
       description: The child exits; the proxy exits within its current deadline with the capture flushed.
-      status: pending
+      status: passed
 
 ** RA-M6: No hidden process-table walks
    :PROPERTIES:
