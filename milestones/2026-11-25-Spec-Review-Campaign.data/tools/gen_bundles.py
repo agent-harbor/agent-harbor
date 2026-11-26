@@ -36,6 +36,16 @@ The module is also a library: ``plan`` builds ``Bundle`` objects without
 touching disk, ``render_toml`` renders them, and the ``make_*`` / ``verify_*``
 functions build and check the three delivery shapes (packed file, directory of
 files with a ``MANIFEST.md``, zip of that directory).
+
+Flat names (protocol section 2.1). Native upload carries no directories, so the
+``files`` directory and the ``zip`` hold FLAT, unique names: the path inside its
+checkout with ``/`` replaced by ``__``, prefixed ``<checkout>__`` only when the
+cluster spans several checkouts (``flat_names``). The map from flat name to
+original path, repository and commit is recorded in ``MANIFEST.md`` (same text
+in both shapes). Two files that would share a flat name (four ``README.md`` in
+one cluster get four distinct names; ``a/b.md`` against ``a__b.md`` do collide)
+make the generator fail instead of overwriting one. The packed shape is
+unchanged: it keeps ``## `path` `` headings and no flat names.
 """
 
 from __future__ import annotations
@@ -372,22 +382,54 @@ def run_pack(b: Bundle, config: Path, out: Path, ah: str = "ah") -> dict:
     return res
 
 
-def rel_in_dir(b: Bundle, multi: bool) -> dict[str, str]:
-    """Repo-relative path -> path inside the files directory (prefixed with
-    the checkout basename when the cluster spans several checkouts)."""
-    pre = os.path.basename(b.checkout.rstrip("/")) + "/" if multi else ""
-    return {p: pre + p for p in b.paths}
+MANIFEST_NAME = "MANIFEST.md"
+_PATH_SEP = "/"
+_FLAT_SEP = "__"
+
+
+def flat_name(path: str, checkout: str | None = None) -> str:
+    """One flat file name: ``/`` in ``path`` becomes ``__``, prefixed
+    ``<checkout>__`` when ``checkout`` (a basename) is given."""
+    flat = path.replace(_PATH_SEP, _FLAT_SEP)
+    return f"{checkout}{_FLAT_SEP}{flat}" if checkout else flat
+
+
+def flat_names(bundles: list[Bundle]) -> dict[tuple[str, str], str]:
+    """``(bundle name, repo-relative path) -> flat name`` for every packed path.
+
+    The checkout prefix is used only in a multi-checkout cluster (protocol
+    2.1). Raises ``BundleError`` when two files get the same name, or a name
+    that differs only in case (the shapes are uploaded from, and unpacked on,
+    case-insensitive file systems too), or when a file would take the name
+    ``MANIFEST.md`` that the manifest itself needs. The error lists every
+    colliding source so the fix is visible.
+    """
+    multi = len(bundles) > 1
+    owners: dict[str, list[str]] = {MANIFEST_NAME.casefold(): [f"(generated) {MANIFEST_NAME}"]}
+    mapping: dict[tuple[str, str], str] = {}
+    for b in bundles:
+        prefix = os.path.basename(b.checkout.rstrip("/")) if multi else None
+        for p in b.paths:
+            name = flat_name(p, prefix)
+            mapping[(b.name, p)] = name
+            owners.setdefault(name.casefold(), []).append(f"{b.checkout}:{p}")
+    clashes = {k: v for k, v in owners.items() if len(v) > 1}
+    if clashes:
+        detail = "; ".join(f"{k!r} <- {', '.join(v)}" for k, v in sorted(clashes.items()))
+        raise BundleError(f"flat file names collide: {detail}")
+    return mapping
 
 
 def manifest_text(cluster: dict, bundles: list[Bundle], states: dict[str, dict]) -> str:
-    """MANIFEST.md: cluster, persona, scope, files with sizes, seams, checkout
-    commit and dirty flag. Same text in the files directory and the zip.
+    """MANIFEST.md: cluster, persona, scope, files (flat name, original path,
+    repository, commit, size), seams, checkout commit and dirty flag. Same text
+    in the files directory and the zip.
 
     It goes to an external reviewer, so it names checkouts in the table's
     ``~`` form (no user name or home path) and omits the table's ``notes``
     (internal baseline and campaign remarks that would prime the reviewer).
     """
-    multi = len(bundles) > 1
+    flat = flat_names(bundles)
     L = ["<!-- cspell:disable -->", "", f"# Manifest: {cluster['name']}", "",
          f"- Persona: {cluster.get('persona') or 'n/a'}",
          f"- Review scope: {cluster.get('rationale') or 'n/a'}"]
@@ -401,18 +443,22 @@ def manifest_text(cluster: dict, bundles: list[Bundle], states: dict[str, dict])
         L.append(f"| `{b.checkout}` | {s['branch']} | `{s['head']}` | "
                  f"{'yes (' + str(s['dirty_entries']) + ' entries)' if s['dirty'] else 'no'} | {dp} |")
     L += ["", "## Files", "",
-          "Paths are relative to this directory. Role `primer` frames the topic and is not "
-          "itself the review target. Estimated tokens are bytes / 4.", "",
-          "| Role | Path | Bytes | Est. tokens |", "| --- | --- | ---: | ---: |"]
+          "Names are flat: the path inside its repository with `/` replaced by `__`"
+          + (", prefixed by the repository name (`<repository>__`)" if len(bundles) > 1 else "")
+          + ". Role `primer` frames the topic and is not itself the review target. "
+          "Estimated tokens are bytes / 4.", "",
+          "| Role | Name | Original path | Repository | Commit | Bytes | Est. tokens |",
+          "| --- | --- | --- | --- | --- | ---: | ---: |"]
     tb = 0
     for b in bundles:
-        mapping = rel_in_dir(b, multi)
+        repo, commit = os.path.basename(b.checkout.rstrip("/")), states[b.name]["head"]
         for role, plist in (("primer", b.primer), ("review", b.include)):
             for p in plist:
                 n = (b.checkout_path / p).stat().st_size
                 tb += n
-                L.append(f"| {role} | `{mapping[p]}` | {n} | {est_tokens(n)} |")
-    L += [f"| total | {sum(len(b.paths) for b in bundles)} files | {tb} | {est_tokens(tb)} |", ""]
+                L.append(f"| {role} | `{flat[(b.name, p)]}` | `{p}` | {repo} | `{commit}` | "
+                         f"{n} | {est_tokens(n)} |")
+    L += [f"| total | {sum(len(b.paths) for b in bundles)} files | | | | {tb} | {est_tokens(tb)} |", ""]
     led = [(b, p) for b in bundles for p in b.ledgers_excluded]
     if led:
         L += ["## Excluded ledger files (decision D2)", ""]
@@ -431,26 +477,25 @@ def manifest_text(cluster: dict, bundles: list[Bundle], states: dict[str, dict])
 
 def make_files_dir(cluster: dict, bundles: list[Bundle], states: dict[str, dict],
                    dest: Path) -> list[str]:
-    """Copy primer and include files into ``dest`` (recreated) with their
-    relative paths, and write MANIFEST.md. Returns the relative file list
-    (MANIFEST.md first, then sorted)."""
+    """Copy primer and include files into ``dest`` (recreated) under their FLAT
+    names (``flat_names``; fails before touching ``dest`` on a collision), and
+    write MANIFEST.md. Returns the file list (MANIFEST.md first, then sorted)."""
+    flat = flat_names(bundles)
+    manifest = manifest_text(cluster, bundles, states)
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    multi = len(bundles) > 1
     for b in bundles:
-        for p, rel in rel_in_dir(b, multi).items():
-            target = dest / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(b.checkout_path / p, target)
-    (dest / "MANIFEST.md").write_text(manifest_text(cluster, bundles, states), encoding="utf-8")
+        for p in b.paths:
+            shutil.copyfile(b.checkout_path / p, dest / flat[(b.name, p)])
+    (dest / MANIFEST_NAME).write_text(manifest, encoding="utf-8")
     return list_dir(dest)
 
 
 def list_dir(dest: Path) -> list[str]:
     names = sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
-    names.remove("MANIFEST.md")
-    return ["MANIFEST.md"] + names
+    names.remove(MANIFEST_NAME)
+    return [MANIFEST_NAME] + names
 
 
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
@@ -472,16 +517,19 @@ def make_zip(src: Path, zip_path: Path) -> list[str]:
 
 def verify_zip(zip_path: Path, expected: list[str]) -> dict:
     """The zip must list exactly ``expected`` (no duplicates, no absolute or
-    ``..`` names), start with MANIFEST.md at the root, and pass ``testzip``."""
+    ``..`` names), hold only FLAT names (no directories: protocol 2.1), start
+    with MANIFEST.md at the root, and pass ``testzip``."""
     with zipfile.ZipFile(zip_path) as z:
         names = z.namelist()
         bad = z.testzip()
     unsafe = [n for n in names if n.startswith("/") or ".." in Path(n).parts]
+    nested = [n for n in names if "/" in n]
     return {"ok": sorted(names) == sorted(expected) and len(set(names)) == len(names)
-            and not unsafe and bad is None and names[:1] == ["MANIFEST.md"],
+            and not unsafe and not nested and bad is None and names[:1] == [MANIFEST_NAME],
             "entries": len(names), "missing": sorted(set(expected) - set(names)),
             "unexpected": sorted(set(names) - set(expected)),
-            "duplicates": len(names) - len(set(names)), "unsafe": unsafe, "corrupt": bad}
+            "duplicates": len(names) - len(set(names)), "unsafe": unsafe,
+            "nested": nested, "corrupt": bad}
 
 
 def pack_cluster(cluster: dict, out_dir: Path, home: Path = HOME,
@@ -503,7 +551,10 @@ def pack_cluster(cluster: dict, out_dir: Path, home: Path = HOME,
     fdir = base / "files"
     names = make_files_dir(cluster, bundles, states, fdir)
     nbytes = sum((fdir / n).stat().st_size for n in names)
+    flat = flat_names(bundles)
     report["files"] = {"dir": str(fdir), "file_count": len(names), "bytes": nbytes,
+                       "name_map": {flat[(b.name, p)]: f"{os.path.basename(b.checkout.rstrip('/'))}:{p}"
+                                    for b in bundles for p in b.paths},
                        "est_tokens": est_tokens(nbytes),
                        "command": "python3 -I gen_bundles.py pack --cluster "
                                   f"{cluster['name']} --out-dir {out_dir}"}

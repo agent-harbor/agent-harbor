@@ -163,6 +163,10 @@ class PackWithRealAh(unittest.TestCase):
         self.assertTrue(rep["zip"]["verify"]["ok"], rep["zip"]["verify"])
         self.assertEqual(rep["zip"]["file_count"], 7)  # 6 files + MANIFEST.md
         self.assertEqual(rep["files"]["file_count"], 7)
+        # flat names: the bracketed directory became a name, nothing is nested
+        self.assertTrue((self.tmp / "out/c1/files/specs__[feed]__page.md").is_file())
+        self.assertEqual([p.name for p in (self.tmp / "out/c1/files").iterdir() if p.is_dir()], [])
+        self.assertEqual(rep["files"]["name_map"]["specs__A.md"], "repo:specs/A.md")
         self.assertFalse(rep["checkouts"]["c1"]["dirty"])
         man = (self.tmp / "out/c1/files/MANIFEST.md").read_text(encoding="utf-8")
         self.assertIn(rep["checkouts"]["c1"]["head"], man)
@@ -226,19 +230,124 @@ class Verification(unittest.TestCase):
     def test_zip_is_deterministic_and_relative(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             src = Path(d) / "s"
-            (src / "sub").mkdir(parents=True)
-            for n in ("MANIFEST.md", "z.md", "sub/a.md", "b.md"):
+            src.mkdir(parents=True)
+            for n in ("MANIFEST.md", "z.md", "sub__a.md", "b.md"):
                 (src / n).write_text(n)
             names = g.make_zip(src, Path(d) / "1.zip")
             g.make_zip(src, Path(d) / "2.zip")
             self.assertEqual((Path(d) / "1.zip").read_bytes(), (Path(d) / "2.zip").read_bytes())
-            self.assertEqual(names, ["MANIFEST.md", "b.md", "sub/a.md", "z.md"])
+            self.assertEqual(names, ["MANIFEST.md", "b.md", "sub__a.md", "z.md"])
             self.assertTrue(g.verify_zip(Path(d) / "1.zip", names)["ok"])
             v = g.verify_zip(Path(d) / "1.zip", names + ["extra.md"])
             self.assertFalse(v["ok"])
             self.assertEqual(v["missing"], ["extra.md"])
             with zipfile.ZipFile(Path(d) / "1.zip") as z:
                 self.assertTrue(all(not n.startswith("/") for n in z.namelist()))
+
+
+class FlatNames(unittest.TestCase):
+    """Protocol 2.1: `files` and `zip` hold flat, unique names; MANIFEST.md maps
+    them back. Real git repositories, no `ah` needed (the packed shape is not
+    involved)."""
+
+    def two_checkouts(self, tmp: Path) -> dict:
+        """RQ-like cluster: two checkouts, four README.md between them."""
+        make_repo(tmp / "specs", {"README.md": "# s\n", "docs/README.md": "# sd\n", "a.md": "a\n"})
+        make_repo(tmp / "code", {"README.md": "# c\n", "pkg/README.md": "# cp\n", "b.md": "b\n"})
+        return cluster(files={"~/specs": [["README.md", 1], ["docs/README.md", 1], ["a.md", 1]],
+                              "~/code": [["README.md", 1], ["pkg/README.md", 1], ["b.md", 1]]},
+                       primer={"~/code": [["b.md", 1]]})
+
+    def test_flat_name_function(self) -> None:
+        self.assertEqual(g.flat_name("a/b/c.md"), "a__b__c.md")
+        self.assertEqual(g.flat_name("c.md", "repo"), "repo__c.md")
+        self.assertEqual(g.flat_name("a/b.md", "repo"), "repo__a__b.md")
+
+    def test_four_readmes_become_four_names_and_manifest_maps_them(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            cl = self.two_checkouts(tmp)
+            bundles = g.plan_cluster(cl, tmp)
+            states = {b.name: g.checkout_state(b.checkout_path, b.paths) for b in bundles}
+            names = g.make_files_dir(cl, bundles, states, tmp / "out")
+            readmes = [n for n in names if n.endswith("README.md")]
+            self.assertEqual(sorted(readmes), ["code__README.md", "code__pkg__README.md",
+                                               "specs__README.md", "specs__docs__README.md"])
+            # flat: nothing but files at the top level, MANIFEST.md first
+            self.assertEqual(names[0], "MANIFEST.md")
+            self.assertEqual([p.name for p in (tmp / "out").iterdir() if p.is_dir()], [])
+            # every copy has its own source's bytes
+            self.assertEqual((tmp / "out/specs__docs__README.md").read_text(), "# sd\n")
+            self.assertEqual((tmp / "out/code__pkg__README.md").read_text(), "# cp\n")
+            man = (tmp / "out/MANIFEST.md").read_text(encoding="utf-8")
+            rows = {}
+            for line in man.splitlines():
+                cells = [c.strip().strip("`") for c in line.strip("|").split("|")]
+                if len(cells) == 7 and cells[0] in ("primer", "review"):
+                    rows[cells[1]] = cells
+            self.assertEqual(set(rows), set(names) - {"MANIFEST.md"})
+            role, flat, orig, repo, commit, _, _ = rows["specs__docs__README.md"]
+            self.assertEqual((role, orig, repo), ("review", "docs/README.md", "specs"))
+            self.assertEqual(commit, states["c1--specs"]["head"])
+            self.assertEqual(rows["code__b.md"][0], "primer")
+            self.assertIn("| Role | Name | Original path | Repository | Commit |", man)
+            self.assertIn("prefixed by the repository name", man)
+
+    def test_single_checkout_has_no_repository_prefix(self) -> None:
+        (b,) = g.plan_cluster(cluster(files={"~/r/one": [["d/a.md", 1]]}, primer={}), Path("/h"))
+        self.assertEqual(g.flat_names([b]), {("c1", "d/a.md"): "d__a.md"})
+
+    def test_zip_is_the_same_flat_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            cl = self.two_checkouts(tmp)
+            bundles = g.plan_cluster(cl, tmp)
+            states = {b.name: g.checkout_state(b.checkout_path, b.paths) for b in bundles}
+            names = g.make_files_dir(cl, bundles, states, tmp / "out")
+            g.make_zip(tmp / "out", tmp / "z.zip")
+            self.assertTrue(g.verify_zip(tmp / "z.zip", names)["ok"])
+            with zipfile.ZipFile(tmp / "z.zip") as z:
+                self.assertEqual(z.read("specs__docs__README.md"), b"# sd\n")
+                self.assertEqual(z.read("MANIFEST.md"), (tmp / "out/MANIFEST.md").read_bytes())
+                self.assertFalse([n for n in z.namelist() if "/" in n])
+
+    def test_collisions_are_refused(self) -> None:
+        def flat(files):
+            return g.flat_names(g.plan_cluster(cluster(files={"~/r/one": [[f, 1] for f in files]},
+                                                      primer={}), Path("/h")))
+        with self.assertRaises(g.BundleError) as e:
+            flat(["a/b.md", "a__b.md"])  # different paths, same flat name
+        self.assertIn("a__b.md", str(e.exception))
+        with self.assertRaises(g.BundleError):
+            flat(["README.md", "readme.md"])  # case-insensitive file systems
+        with self.assertRaises(g.BundleError):
+            flat(["MANIFEST.md"])  # would overwrite the manifest
+        with self.assertRaises(g.BundleError):
+            flat(["x/MANIFEST.md", "x__manifest.md"])  # differ only in case
+
+    def test_collision_aborts_before_touching_the_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            make_repo(tmp / "r", {"a/b.md": "1\n", "a__b.md": "2\n"})
+            cl = cluster(files={"~/r": [["a/b.md", 1], ["a__b.md", 1]]}, primer={})
+            bundles = g.plan_cluster(cl, tmp)
+            out = tmp / "out"
+            out.mkdir()
+            (out / "keep.txt").write_text("keep")
+            with self.assertRaises(g.BundleError):
+                g.make_files_dir(cl, bundles, {"c1": g.checkout_state(tmp / "r", [])}, out)
+            self.assertTrue((out / "keep.txt").exists())
+
+    def test_zip_verifier_rejects_nested_names(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "s"
+            (src / "sub").mkdir(parents=True)
+            for n in ("MANIFEST.md", "sub/a.md"):
+                (src / n).write_text(n)
+            names = g.make_zip(src, Path(d) / "n.zip")
+            v = g.verify_zip(Path(d) / "n.zip", names)
+            self.assertFalse(v["ok"])
+            self.assertEqual(v["nested"], ["sub/a.md"])
 
 
 class CommittedTable(unittest.TestCase):
