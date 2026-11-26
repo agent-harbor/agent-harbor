@@ -930,6 +930,7 @@ in the file named.
 | Q116 | A fault body is classified on its decoded content (gzip, deflate, br, zstd, stacked); the agent gets the bytes unchanged                                    | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q117 | Operator decisions, 2026-11-10: an unanswered introspection keeps a token's last good answer (kept across restarts); only a server answer ends it           | [LLM-Request-Capture.md § Hub outages](LLM-Request-Capture.md#device-token-hub-outages)          |
 | Q118 | An unnamed session whose account is removed or inactive is moved to another; the relay passes on its re-registration refusal, backing off to 5 min          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q127 | An ACP client's `codex-acp` (Q96) carries the user's hook trust as Q101 does, in the bridge's `CODEX_CONFIG` object; not the deprecated bridge              | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
 
 ## Open Questions
 

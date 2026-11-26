@@ -8,7 +8,9 @@
 - build_rows(): a value's count is the largest over the runs; determinism.
 - pick(): the smallest value within the threshold, none, and the dictation
   corpus's disagreement.
-- guard_reasons(): each of the operator's pause conditions.
+- guard_reasons(): each of the operator's pause conditions, every one listed;
+  the rolling 10-minute swap window (2026-11-26) against the original rule;
+  LoadGuard keeps the rule version its stamp started with.
 - label_dictation() on synthetic PCM (needs numpy).
 - run_utterance(): the conductor's real TurnDetector and Silero VAD over a
   real `say -o` WAV, fed in real time (needs the conductor venv and `say`;
@@ -25,6 +27,8 @@ Doubles, and why each is justified:
   the shape run_utterance writes (checked against a real one in
   test_run_utterance_with_the_real_vad), produced by an ideal VAD that
   pauses exactly `value` after each gap at least that long.
+- A scripted guard.host_load in test_guard_prints_when_the_pause_reason_changes:
+  the host's real load, memory and swap cannot be steered by a test.
 """
 
 import asyncio
@@ -217,6 +221,68 @@ def test_guard_reasons(log):
     assert es.guard_reasons(snap(mp="normal", free=10), first, lim) == []
     assert es.guard_reasons(snap(swap=11100.0), first, lim)[0].startswith("swap grew 1100 MB")
     assert es.guard_reasons(snap(swap=11000.0), first, lim) == []
+
+
+def test_guard_prints_when_the_pause_reason_changes(log, tmp_path, monkeypatch, capsys):
+    seq = [snap(load1=24.5, swap=10000.0), snap(load1=20.0, swap=10000.0), snap(load1=6.0, swap=11500.0),
+           snap(load1=6.5, swap=11600.0), snap(load1=6.0, swap=10500.0)]
+    monkeypatch.setattr(es.guard, "host_load", lambda: dict(seq.pop(0), at=1.0))
+    (tmp_path / "first.json").write_text(json.dumps(snap(swap=10000.0)))
+    lg = es.LoadGuard(tmp_path / "first.json", recheck_secs=0)
+    checks, pauses = [], []
+    lg.wait_clear(checks, pauses)
+    out = capsys.readouterr().out.splitlines()
+    log(out)
+    assert len(out) == 2 and "load 24.5" in out[0] and "now (swap grew 1500 MB" in out[1]
+    assert len(checks) == 5 and len(pauses) == 1
+
+
+def at(t, **kw):
+    return dict(snap(**kw), at=float(t))
+
+
+def test_guard_reasons_lists_every_reason(log):
+    first = snap(swap=10000.0)
+    got = es.guard_reasons(snap(load1=20.0, mp="critical", swap=11500.0), first, es.GUARD_LIMITS)
+    log(got)
+    assert [r.split()[0] for r in got] == ["1-minute", "memory", "swap"]
+
+
+def test_guard_rolling_swap_window(log):
+    lim = es.GUARD_RULES["rolling-10-min"]
+    first = at(0, swap=10000.0)
+    # Grown 1.5 GB since the first check, but only 0.4 GB within the last 10 minutes: no pause.
+    hist = [at(500, swap=11100.0), at(800, swap=11300.0)]
+    assert es.guard_reasons(at(1200, swap=11500.0), first, lim, hist) == []
+    # The original rule pauses on the same readings.
+    assert es.guard_reasons(at(1200, swap=11500.0), first, es.GUARD_LIMITS)[0].startswith("swap grew 1500 MB")
+    # Grown 1.1 GB within 10 minutes: pause, against the lowest reading inside the window.
+    hist = [at(500, swap=9000.0), at(700, swap=10400.0), at(900, swap=10200.0)]
+    got = es.guard_reasons(at(1200, swap=11300.0), first, lim, hist)
+    log(got)
+    assert got == ["swap grew 1100 MB within the last 10 minutes (> 1024)"]
+    # Exactly 1024 MB is not more than the limit.
+    assert es.guard_reasons(at(100, swap=11024.0), first, lim, []) == []
+
+
+def test_load_guard_keeps_the_rule_its_stamp_started_with(log, tmp_path, monkeypatch):
+    readings = iter([at(0, swap=10000.0)] + [at(60 * k, swap=10000.0 + 300 * k) for k in range(1, 20)])
+    monkeypatch.setattr(es.guard, "host_load", lambda: next(readings))
+    old = tmp_path / "old" / "guard-first.json"
+    old.parent.mkdir()
+    old.write_text(json.dumps(at(0, swap=10000.0)))  # written before 2026-11-26: no rule recorded
+    assert es.LoadGuard(old).rule == "since-first-check"
+    new = es.LoadGuard(tmp_path / "new" / "guard-first.json")
+    assert new.rule == "rolling-10-min"
+    assert json.loads((tmp_path / "new" / "guard-first.json").read_text())["guard_rule"] == "rolling-10-min"
+    assert es.LoadGuard(tmp_path / "new" / "guard-first.json").rule == "rolling-10-min"
+    with pytest.raises(ValueError):
+        es.LoadGuard(tmp_path / "x" / "guard-first.json", rule="nonsense")
+    # Swap rising 300 MB a minute: the rolling rule pauses once 4 readings span more than 1 GB.
+    out = [new.reasons(at(60 * k, swap=10000.0 + 300 * k)) for k in range(1, 6)]
+    log(out)
+    assert [bool(r) for r in out] == [False, False, False, True, True]
+    assert es.lg_first(tmp_path / "new")["guard_rule"] == "rolling-10-min" and es.lg_first(tmp_path / "none") == {}
 
 
 def test_label_dictation_synthetic(log):

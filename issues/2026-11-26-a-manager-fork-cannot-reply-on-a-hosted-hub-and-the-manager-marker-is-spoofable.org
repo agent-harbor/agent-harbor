@@ -1,0 +1,53 @@
+#+TITLE: A Manager fork cannot reply on a hosted hub, and widening the gate is unsafe: the Manager marker is spoofable and most Manager routes check no caller
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor @ manager-act d52c6ad7c (agents)
+  :area: `crates/ah-rest-server/src/data_auth.rs` (~1395, `is_session_manager_route`, `authorize_session_manager_route`), `handlers/manager_conversations.rs`, `handlers/areqs.rs`, `handlers/tasks.rs` (label policing)
+  :END:
+
+* Observed
+
+  A Manager session placed on a multi-tenant (hosted) hub (FM22) cannot use `ah agent conversation reply`: the
+  gate admits a session capability token on the Manager routes only when the deployment is not multi-tenant, so it
+  answers `403 a session capability token is accepted only on data endpoints`. Removing the condition is not
+  safe, for these reasons (read from the code on 2026-11-26; nothing was built):
+
+  - Only `create_conversation` and `post_turn` call `caller()`, which refuses a session whose task labels lack
+    `ah.manager.role`. `list_conversations`, `get_conversation`, `list_turns`, `settle_conversation`,
+    `reopen_conversation` and the `/areqs`, `/areqs/{key}`, `/active-branches`, `/initiatives` handlers check no
+    caller. `authorize_session_manager_route` admits any LIVE session's token (it requires no data source).
+  - `caller()` tests only that the label key exists, whatever its value. The feed and evaluation sessions carry it
+    too. A task launch can carry any label: `refuse_unknown_agent_harbor_labels` polices only the `agentHarbor*`
+    prefix and `refuse_server_owned_launch_labels` only `ah.workspace.*` and the launch prefix, so a worker started
+    by any tenant member could carry `ah.manager.role` and post turns as the Manager on a hosted hub.
+  - `/areqs`, `/active-branches` and `/initiatives` read the server's single AREQ ledger, which has no tenant
+    filter: opening them to session tokens on a hosted hub would hand every tenant's session the hub-wide ledger.
+  - On single-user the same weaknesses exist but the operator is the owner, so they matter little there.
+  - Nothing builds a tenant context from a session token on multi-tenant today (`insert_single_user_context`
+    stamps the default tenant). The session row does carry `org_id` and `team_id`
+    (`tenant_id_for_session`, `tenant_context_for_launch`).
+  - A server-written Manager marker exists: the execution contract's `caller_kind = Manager` and `caller_ref`
+    (set only by `FreshSpawnHost` through `TaskLaunchOrigin`; read by `admission::contract_for_launch` and
+    `executor.rs` `launched_by_manager`).
+
+* Options (a decision for the operator; a new marker mechanism)
+
+  1. Recommended: use the contract's `caller_kind == Manager` as the marker (server-written, not spoofable), checked
+     in the route layer for every admitted route; on multi-tenant derive the tenant and team from the session's own
+     `org_id`/`team_id` and use a principal with no user and no org role. Needs a contract lookup by session.
+  2. Make `ah.manager.role` server-owned (reject it in `refuse_server_owned_launch_labels`, written only by
+     `FreshSpawnHost`), then the label alone is a safe marker. Touches the task-launch path; existing Manager
+     sessions must keep working.
+  3. Admit only the conversation routes on multi-tenant and leave `/areqs`, `/active-branches`, `/initiatives`
+     refused until the AREQ ledger is tenant-scoped (FM25). Combine with 1 or 2.
+
+* Tests to write once a marker is chosen
+
+  `crates/ah-rest-server/tests/manager_fork_reply.rs` on the hosted PostgreSQL fixture: a Manager session of
+  tenant A records a Manager-authored turn in A's conversation; the same token gets 404 on tenant B's conversation
+  and list; a non-Manager session token of tenant A is refused on these routes; single-user behaviour unchanged.
+  Mutations: take the tenant from the default context (cross-tenant case goes red); drop the Manager check
+  (non-Manager case goes red).

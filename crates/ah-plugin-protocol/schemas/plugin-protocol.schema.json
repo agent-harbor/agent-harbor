@@ -99,6 +99,14 @@
       "then": { "properties": { "params": { "$ref": "#/$defs/SessionsResultParams" } } }
     },
     {
+      "if": { "properties": { "method": { "const": "intent/run" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/IntentRunParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "intent/result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/IntentResultParams" } } }
+    },
+    {
       "if": { "properties": { "method": { "const": "service/invoke" } }, "required": ["method"] },
       "then": { "properties": { "params": { "$ref": "#/$defs/ServiceInvokeParams" } } }
     },
@@ -490,13 +498,48 @@
     },
     "SlotAction": {
       "type": "object",
-      "description": "Protocol 1.1: what a click on a slot/upsert widget does. kind panel opens the plugin's panel contribution `panel` as a popup above the widget, command runs its input command `command`, link opens the http(s) URL `href`.",
+      "description": "Protocol 1.1: what a click on a slot/upsert widget does. kind panel opens the plugin's panel contribution `panel` as a popup above the widget, command runs its input command `command`, link opens the http(s) URL `href`. From protocol 1.5, intent sends the agent-harbor:// intent `url` (at most 2048 bytes) with the plugin's Extension as its origin (specs/Intents.md).",
       "required": ["kind"],
       "properties": {
-        "kind": { "type": "string", "enum": ["panel", "command", "link"] },
+        "kind": { "type": "string", "enum": ["panel", "command", "link", "intent"] },
         "panel": { "type": "string" },
         "command": { "type": "string" },
-        "href": { "type": "string" }
+        "href": { "type": "string" },
+        "url": { "type": "string", "maxLength": 2048 }
+      },
+      "additionalProperties": true
+    },
+    "IntentRunParams": {
+      "type": "object",
+      "description": "Protocol 1.5, Host -> Core: a plugin's ctx.intents.run(url) asks the intents layer (specs/Intents.md) to run the agent-harbor:// intent url, with the plugin's Extension as its origin. The envelope's routing tag names the tenant; a shared-tier envelope is refused. requestId is chosen by the host and echoed by the intent/result reply. viewer, when present, names the session viewer the plugin acts for (one it was told of in contribution/open), so a grant scoped to the viewed session can be checked. A core of an older minor drops it as an unknown method, and the host then answers the plugin itself with error code unavailable.",
+      "required": ["requestId", "plugin", "url"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "url": { "type": "string", "maxLength": 2048 },
+        "viewer": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "IntentRunError": {
+      "type": "object",
+      "description": "Protocol 1.5: why an intent/run was refused or failed. code is not-granted, invalid, unavailable or refused; a later minor may add codes, which a reader treats as refused, so this definition does not enumerate them.",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "IntentResultParams": {
+      "type": "object",
+      "description": "Protocol 1.5, Core -> Host: the answer to one intent/run, echoing its requestId and plugin. ok is true when the intent ran; otherwise error says why.",
+      "required": ["requestId", "plugin", "ok"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "error": { "$ref": "#/$defs/IntentRunError" }
       },
       "additionalProperties": true
     },

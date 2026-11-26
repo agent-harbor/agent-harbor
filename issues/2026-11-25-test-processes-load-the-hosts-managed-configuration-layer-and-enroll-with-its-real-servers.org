@@ -1,0 +1,82 @@
+#+TITLE: Test processes load the host's managed configuration layer, and a test daemon enrolls with the real server it declares
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor origin/agents cee715691c, on a NixOS host whose agent-harbor module writes =/etc/agent-harbor/users/<account>.toml=
+  :area: [[file:../specs/Configuration.md][Configuration.md]] § "The managed layer"; [[file:../specs/Local-State-Channels.md][Local-State-Channels.md]] § "Test processes"; =crates/config-core/src/paths.rs= (=managed_config_path=); =scripts/run-test-suite.sh=
+  :END:
+
+* Observed
+
+  - The host's NixOS module wrote =/etc/agent-harbor/users/<account>.toml=
+    with a real =[servers.<name>]= entry: a tailnet URL, an inline
+    =api_key= and =enroll = true=.
+  - =managed_config_path= takes that file whenever =AH_MANAGED_CONFIG= is
+    unset, from the real system path and the account's login name. Nothing
+    in a test environment moves it: not =HOME=, not =AH_HOME=, not
+    =_AH_TEST_HOME=, not =XDG_CONFIG_HOME=, and not =run-test-suite.sh=.
+  - In =fleet_credentials_m7= =e2e_pulled_account_launches_with_host_home=
+    (before the harness pinned =AH_MANAGED_CONFIG=), the second device's
+    =ah daemon serve= logged
+    =signed in with the declared API key ... catalog_name=<the host's entry>=
+    and then =automatic fleet enrollment failed ... POST <the real
+    server>/api/v1/executors/self-enroll=. So the test daemon presented the
+    operator's real API key to the operator's real server. It failed only
+    because that server did not answer.
+  - The same layer adds a second catalog entry, so a test that relies on
+    "the single catalog entry is the server" (=login::resolve_server= with
+    no candidate) sees an ambiguous catalog, and the test fails for a reason
+    that has nothing to do with what it checks.
+  - =crates/ah-cli/tests/common/private_daemon.rs= already pins
+    =AH_MANAGED_CONFIG= to a file that does not exist, and
+    =fleet_credentials_m7= now does too. Every other harness that runs =ah=
+    under a scratch home still reads the real layer.
+
+* Expected
+
+  Local-State-Channels.md § "Test processes": a test process gets explicit
+  roots and never the user's defaults. The managed layer is per-account host
+  state of the same kind, and =managed_config_path= derives it from the
+  system path precisely so that "a test that points the system file into a
+  temporary tree [stays] away from the machine's real per-account files".
+  A test that does not point the system file anywhere is not kept away. In a
+  test process (=NEXTEST_RUN_ID= or =AH_TEST_ISOLATION=1=), with no
+  =AH_MANAGED_CONFIG=, either no managed layer should load, or
+  =run-test-suite.sh= should export =AH_MANAGED_CONFIG= pointing into the
+  run's temp root. The tests that exercise the default per-account
+  derivation would then set their system path explicitly, as the doc
+  comment already assumes.
+
+* The launcher-commands fixtures (2026-11-26)
+
+  Three fixtures of =tests/e2e-tests/launcher-commands= did not set
+  =AH_MANAGED_CONFIG= either: =launcher_acp_recorded_route.rs=,
+  =launcher_session_priority.rs= and =launcher_foreground_report.rs=. On
+  nixos-ci-bare-003, whose module writes the managed file with a declared
+  fleet server, a daemon of the first one signed in to that server with the
+  host's declared API key, renewed the session and asked to self-enroll
+  twice; the server refused both (HTTP 409 =enrollment_already_active=).
+  =aa8a96b7dec= sets the variable in all three, and
+  =fixtures_isolate_the_managed_config= now fails for any fixture of that
+  crate that gives =ah= its own =AH_HOME= without it. Other crates'
+  harnesses are not covered by that guard.
+
+  Runs before =aa8a96b7dec= predate the fix. Of session-migration's runs of
+  =launcher_acp_recorded_route.rs=, the daemon logs still on disk show the
+  declared sign-in in three:
+  - nixos-ci-bare-001, 2026-11-25 from 22:24 UTC (the AH_HOME exposure
+    fix's runs before the fix): two sign-ins, no enrollment;
+  - nixos-ci-bare-003, 2026-11-25 from 23:38 UTC (the same fix's runs):
+    two sign-ins, no enrollment;
+  - nixos-ci-bare-003, 2026-11-26 from 06:02 UTC (the MEM7 rerun): one
+    sign-in, one renewal, two refused self-enrollments.
+
+  The AD-AREQ10 runs of the same file on nixos-ci-bare-001 (2026-11-25)
+  predate it too, and their temporary roots are gone, so whether they
+  signed in is not known. The API-key exchange and the renewal mint
+  stateless tokens and store nothing on the server, and a refused
+  self-enrollment creates no executor. The hub's session list (23,578
+  sessions, 2026-11-26) holds no session from 001 or 003 since 2026-11-25
+  whose workspace is a test root or whose agent is a mock.

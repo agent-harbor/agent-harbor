@@ -227,52 +227,96 @@ impl ProcessInspector for LinuxProcessInspector {
         enumerate_fds(pid)
     }
 
+    /// The process `pid` and its descendants, `pid` first, then breadth
+    /// first.
+    ///
+    /// The descent reads each found process's `/proc/<pid>/task/<tid>/children`
+    /// (proc(5), `CONFIG_PROC_CHILDREN`), so it costs the tree, not the host
+    /// (`specs/Auto-Daemonization.md` R11, RA-M6). It used to rescan the whole
+    /// process table once per level of the tree, three reads per process. On
+    /// a kernel without `children` files it falls back to that scan.
+    ///
+    /// The `children` files are a snapshot: a child forked or reparented while
+    /// they are read may be missed, as with any walk of a live tree. A process
+    /// that cannot be described (it exited meanwhile) is left out.
     fn get_process_tree(&self, pid: u32) -> Result<Vec<ProcessInfo>, InspectError> {
         procfs::validate_pid(pid)?;
-
-        // Get the root process info first
         let root = self.get_process_info(pid)?;
-
-        // Build a set of PIDs to include (descendants of root)
+        let Some(first) = children_of(pid) else {
+            return self.get_process_tree_by_scan(root);
+        };
+        let mut seen: HashSet<u32> = HashSet::from([pid]);
         let mut tree = vec![root];
-        let mut to_visit: HashSet<u32> = HashSet::new();
-        to_visit.insert(pid);
+        let mut queue: std::collections::VecDeque<u32> = first.into_iter().collect();
+        while let Some(child) = queue.pop_front() {
+            if !seen.insert(child) {
+                continue;
+            }
+            let Ok(info) = self.get_process_info(child) else {
+                continue;
+            };
+            tree.push(info);
+            queue.extend(children_of(child).unwrap_or_default());
+        }
+        Ok(tree)
+    }
+}
 
-        // Get all PIDs on the system
+impl LinuxProcessInspector {
+    /// The tree under `root` by rescanning every process on the host, for a
+    /// kernel without `/proc/<pid>/task/<tid>/children`.
+    fn get_process_tree_by_scan(
+        &self,
+        root: ProcessInfo,
+    ) -> Result<Vec<ProcessInfo>, InspectError> {
+        let mut to_visit: HashSet<u32> = HashSet::from([root.pid]);
+        let mut tree = vec![root];
         let all_pids = self.enumerate_all_pids()?;
-
-        // Find all descendants
-        // We iterate multiple times to find all levels of descendants
         loop {
             let mut found_new = false;
-
             for &candidate_pid in &all_pids {
-                // Skip if already in the tree
                 if tree.iter().any(|p| p.pid == candidate_pid) {
                     continue;
                 }
-
-                // Get process info (skip if failed)
-                let info = match self.get_process_info(candidate_pid) {
-                    Ok(i) => i,
-                    Err(_) => continue,
+                let Ok(info) = self.get_process_info(candidate_pid) else {
+                    continue;
                 };
-
-                // Check if this process's parent is in our tree
                 if to_visit.contains(&info.ppid) {
                     to_visit.insert(candidate_pid);
                     tree.push(info);
                     found_new = true;
                 }
             }
-
             if !found_new {
                 break;
             }
         }
-
         Ok(tree)
     }
+}
+
+/// The children of `pid`: the union of its threads' `children` files, or
+/// `None` when the kernel has none (`CONFIG_PROC_CHILDREN` off), or `pid` is
+/// gone (`Some` of nothing).
+fn children_of(pid: u32) -> Option<Vec<u32>> {
+    let tasks = match fs::read_dir(format!("{}/{pid}/task", procfs::PROC_ROOT)) {
+        Ok(tasks) => tasks,
+        Err(_) => return Some(Vec::new()),
+    };
+    let mut children = Vec::new();
+    let mut any_file = false;
+    for task in tasks.flatten() {
+        match fs::read_to_string(task.path().join("children")) {
+            Ok(text) => {
+                any_file = true;
+                children.extend(text.split_whitespace().filter_map(|pid| pid.parse::<u32>().ok()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // A thread that exited while the directory was read.
+            Err(_) => any_file = true,
+        }
+    }
+    any_file.then_some(children)
 }
 
 /// Gets the system memory page size in bytes.

@@ -59,6 +59,28 @@
   without a prompt completed, as did =ask_user= turns under =bypassPermissions=. The
   approval prompt's capture (MiniMax Code campaign M1) waits on this issue.
 
+* Re-measured on the window (2026-11-26, MiniMax Code campaign M21)
+
+  Each run had a fresh =HOME= and =MINIMAX_DATA_DIR=, a =custom_provider=
+  pointing at a local Anthropic Messages stub (one streamed text turn),
+  =dataContribution= off and =bypassPermissions=, on nixos-ci-bare-001. The
+  0.7.9 build is the window's (=nix/agent-versions.nix=,
+  =/nix/store/pjqccld1gm6w167xv08j3pwl2z89fgzs-minimax-code-0.7.9=); 0.7.6 is
+  the store path above.
+
+  | run                                                     | 0.7.6           | 0.7.9          |
+  |---------------------------------------------------------+-----------------+----------------|
+  | =exec --output-format stream-json=, =MAVIS_REGION=en=   | 10/10 exit 0    | 10/10 exit 0   |
+  | the same, =MAVIS_REGION= unset                          | 10/10 exit 0    | 10/10 exit 0   |
+  | the same, the command-trace shim in =LD_PRELOAD=        | 10/10 exit 0    | 10/10 exit 0   |
+  | TUI under =ah agent record --headless= (0.6.17), one turn | 4/4 abort (134) | 8/8 clean, exit 0 |
+
+  Under the recorder 0.7.6 still dies of this assertion at =Starting
+  server...=, before its first model request, every time. 0.7.9 answers the
+  turn and exits cleanly every time. The =exec= abort did not reproduce on
+  either version at today's host load, so 0.7.6's 30% rate outside the
+  recorder looks load-dependent.
+
 * Expected
 
   Every run exits with the status of the turn; teardown never aborts.
@@ -77,4 +99,10 @@
   - Reproduce with the upstream installer's own Node build, to tell a Nix
     packaging fault (M15) from an upstream one; report upstream if it
     reproduces there.
-  - Re-measure on every pinned version (M21).
+  - Re-measure on every pinned version (M21). Done for 0.7.9 above: it does not
+    abort under the recorder.
+  - Decide whether =minimax-code-default= (the measured version, spec
+    § Measured behaviour) moves to 0.7.9. That re-bases the dev shell's
+    =mcode= and every measurement made on 0.7.6. The native-TUI (M12) and
+    snapshot-indicator (M17) rows are blocked on the recorder abort until it
+    moves.
