@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# cspell:disable
+"""Turn the campaign master table into ``[bundles.*]`` config and pack it (M2).
+
+Reads ``../master-table.json`` (built by ``build_master_table.py``) and emits
+``[bundles.<name>]`` TOML for ``ah bundle`` (keys ``primer``, ``include``,
+``header``, ``format``, ``max-tokens``; see ``specs/Configuration.md``
+section "[bundles.<name>] Sections"). Run with the stdlib only, isolated from
+the current directory::
+
+    python3 -I gen_bundles.py toml --tier A            # config to stdout
+    python3 -I gen_bundles.py pack --cluster NAME --out-dir DIR
+
+Facts about ``ah bundle`` (0.6.17-dev) this script is built around; each was
+measured, see ``experiment/pilot-bundles.md``:
+
+* Patterns resolve against the CURRENT DIRECTORY, not ``--repo``. A bundle is
+  therefore scoped to one checkout, and is packed with
+  ``cd <checkout> && ah --config <toml> bundle <name> --out <file>``. A cluster
+  that spans several checkouts yields one bundle per checkout, named
+  ``<cluster>--<checkout-basename>``.
+* A pattern that matches nothing exits 0 with an empty bundle. The tool will
+  not tell us, so this module checks that every listed path exists as a file
+  (``check_patterns``) and that the packed output contains a ``## `path```
+  heading for every listed path exactly once (``verify_packed``).
+* Ledger files (third element ``"L"`` of a file entry) are excluded from
+  review bundles (decision D2 in ``decisions.md``). Ledgers are never primer.
+* ``include`` entries are globs. A literal path holding ``[ ] * ? { }`` would
+  be read as a pattern, so ``glob_escape`` wraps each such character in a
+  one-character class (``[[]``); ``toml_string`` then escapes the TOML layer.
+
+The module is also a library: ``plan`` builds ``Bundle`` objects without
+touching disk, ``render_toml`` renders them, and the ``make_*`` / ``verify_*``
+functions build and check the three delivery shapes (packed file, directory of
+files with a ``MANIFEST.md``, zip of that directory).
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DATA = HERE.parent
+TABLE = DATA / "master-table.json"
+HOME = Path(os.environ.get("CAMPAIGN_HOME", str(Path.home())))
+
+# Single-submission budget written to every bundle. A soft cap: `ah bundle`
+# warns above it. The figure is a placeholder pending the M3 experiment.
+DEFAULT_MAX_TOKENS = 200_000
+BYTES_PER_TOKEN = 4  # same estimator as the master table (bytes / 4)
+
+
+class BundleError(Exception):
+    """A bundle could not be planned, packed or verified."""
+
+
+# --------------------------------------------------------------------------
+# Escaping
+# --------------------------------------------------------------------------
+_GLOB_META = "[]*?{}"
+
+
+def glob_escape(path: str) -> str:
+    """Make a literal path safe to use as a glob.
+
+    Each metacharacter becomes a one-character class (``[`` -> ``[[]``,
+    ``]`` -> ``[]]``), the portable escape that needs no backslash rules.
+    https://docs.rs/globset/latest/globset/#syntax
+    """
+    return "".join(f"[{ch}]" if ch in _GLOB_META else ch for ch in path)
+
+
+_TOML_ESC = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t",
+             "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+
+
+def toml_string(s: str) -> str:
+    """Render ``s`` as a TOML basic string (https://toml.io/en/v1.0.0#string).
+
+    Escapes quotes, backslashes and control characters (including DEL);
+    non-ASCII text is left as UTF-8, which TOML permits. Lone surrogates
+    cannot be encoded and are refused.
+    """
+    out = ['"']
+    for ch in s:
+        if ch in _TOML_ESC:
+            out.append(_TOML_ESC[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        elif 0xD800 <= ord(ch) <= 0xDFFF:
+            raise BundleError(f"lone surrogate in string {s!r}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def toml_array(items: list[str]) -> str:
+    if not items:
+        return "[]"
+    return "[\n" + "".join(f"  {toml_string(i)},\n" for i in items) + "]"
+
+
+def toml_bare_or_quoted_key(name: str) -> str:
+    """A table key: bare when it is ``[A-Za-z0-9_-]+``, else a quoted key."""
+    return name if re.fullmatch(r"[A-Za-z0-9_-]+", name) else toml_string(name)
+
+
+# --------------------------------------------------------------------------
+# Planning
+# --------------------------------------------------------------------------
+@dataclasses.dataclass
+class Bundle:
+    """One ``[bundles.<name>]`` section: the files of one cluster in one checkout."""
+
+    name: str
+    cluster: str
+    checkout: str  # as written in the table, e.g. "~/m/dev/runquota"
+    checkout_path: Path  # expanded
+    primer: list[str]  # literal repo-relative paths
+    include: list[str]  # literal repo-relative paths (never ledgers)
+    header: str
+    fmt: str = "markdown"
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    ledgers_excluded: list[str] = dataclasses.field(default_factory=list)
+    warnings: list[str] = dataclasses.field(default_factory=list)
+
+    @property
+    def paths(self) -> list[str]:
+        """Packed paths in pack order: primer first, then include."""
+        return self.primer + self.include
+
+
+def expand(checkout: str, home: Path = HOME) -> Path:
+    """Expand the table's ``~`` prefix against ``home`` (not the real $HOME)."""
+    if checkout == "~":
+        return home
+    if checkout.startswith("~/"):
+        return home / checkout[2:]
+    return Path(checkout)
+
+
+def bundle_names(cluster: str, checkouts: list[str]) -> dict[str, str]:
+    """Map checkout -> bundle name: the cluster name, or ``cluster--basename``
+    when it spans several checkouts. Refuses basename collisions."""
+    if len(checkouts) == 1:
+        return {checkouts[0]: cluster}
+    names = {co: f"{cluster}--{os.path.basename(co.rstrip('/'))}" for co in checkouts}
+    if len(set(names.values())) != len(names):
+        raise BundleError(f"cluster {cluster}: checkout basenames collide: {sorted(checkouts)}")
+    return names
+
+
+def _header(cluster: dict, name: str) -> str:
+    # `ah bundle` writes the header inside an HTML comment, so a closing
+    # `-->` or a newline would break the artifact.
+    text = f"{name} - {cluster.get('persona') or 'spec review'}"
+    return re.sub(r"\s+", " ", text).replace("-->", "->").strip()
+
+
+def plan_cluster(cluster: dict, home: Path = HOME,
+                 max_tokens: int = DEFAULT_MAX_TOKENS, fmt: str = "markdown") -> list[Bundle]:
+    """Bundles for one table cluster, one per checkout, in checkout-name order.
+
+    A path listed both as primer and as body is packed once, as primer (a
+    warning is recorded). A checkout holding only primer yields a bundle with
+    an empty ``include`` (also warned): ``ah bundle`` accepts that and packs
+    just the primer.
+    """
+    files, primer = cluster.get("files", {}), cluster.get("primer", {})
+    checkouts = sorted(set(files) | set(primer))
+    if not checkouts:
+        raise BundleError(f"cluster {cluster['name']}: no files")
+    names = bundle_names(cluster["name"], checkouts)
+    out: list[Bundle] = []
+    for co in checkouts:
+        prim = [e[0] for e in primer.get(co, [])]
+        body: list[str] = []
+        ledgers: list[str] = []
+        warns: list[str] = []
+        for e in files.get(co, []):
+            flags = e[2] if len(e) > 2 else ""
+            if "L" in flags:
+                ledgers.append(e[0])
+            elif e[0] in prim:
+                warns.append(f"{e[0]} is both primer and body; packed once, as primer")
+            else:
+                body.append(e[0])
+        for lst in (prim, body):
+            if len(set(lst)) != len(lst):
+                raise BundleError(f"cluster {cluster['name']}: duplicate path in {co}")
+        if not body:
+            warns.append("no body files in this checkout (primer only)")
+        out.append(Bundle(name=names[co], cluster=cluster["name"], checkout=co,
+                          checkout_path=expand(co, home), primer=prim, include=body,
+                          header=_header(cluster, names[co]), fmt=fmt,
+                          max_tokens=max_tokens, ledgers_excluded=ledgers, warnings=warns))
+    return out
+
+
+def select_clusters(table: dict, names: list[str] | None = None,
+                    tier: str | None = None, include_skipped: bool = False) -> list[dict]:
+    """Clusters named in ``names`` (all must exist) or of ``tier``; skipped
+    clusters (``status == "skip"``) are left out unless named explicitly."""
+    by_name = {c["name"]: c for c in table["clusters"]}
+    if names:
+        missing = [n for n in names if n not in by_name]
+        if missing:
+            raise BundleError(f"unknown cluster(s): {', '.join(missing)}")
+        return [by_name[n] for n in names]
+    return [c for c in table["clusters"]
+            if (include_skipped or c.get("status") != "skip")
+            and (tier is None or c.get("tier") == tier)]
+
+
+def plan(table: dict, names: list[str] | None = None, tier: str | None = None,
+         home: Path = HOME, max_tokens: int = DEFAULT_MAX_TOKENS) -> list[Bundle]:
+    bundles: list[Bundle] = []
+    for c in select_clusters(table, names, tier):
+        bundles.extend(plan_cluster(c, home, max_tokens))
+    seen = [b.name for b in bundles]
+    if len(set(seen)) != len(seen):
+        raise BundleError("duplicate bundle names across clusters")
+    return bundles
+
+
+def render_toml(bundles: list[Bundle]) -> str:
+    """The ``[bundles.<name>]`` sections for ``bundles``, TOML-escaped."""
+    parts = ["# Generated by gen_bundles.py from master-table.json. Do not edit.\n"
+             "# Run `ah bundle` from inside each bundle's checkout (see its comment).\n"]
+    for b in bundles:
+        lines = [f"# checkout: {b.checkout}",
+                 f"[bundles.{toml_bare_or_quoted_key(b.name)}]"]
+        if b.primer:
+            lines.append(f"primer = {toml_array([glob_escape(p) for p in b.primer])}")
+        lines.append(f"include = {toml_array([glob_escape(p) for p in b.include])}")
+        lines.append(f"header = {toml_string(b.header)}")
+        lines.append(f"format = {toml_string(b.fmt)}")
+        lines.append(f"max-tokens = {int(b.max_tokens)}")
+        parts.append("\n".join(lines) + "\n")
+    return "\n".join(parts)
+
+
+# --------------------------------------------------------------------------
+# Checks
+# --------------------------------------------------------------------------
+def check_patterns(b: Bundle) -> list[str]:
+    """Problems that would make ``ah bundle`` silently pack less than listed.
+
+    Every primer/include path must be an existing regular file inside the
+    checkout (no ``..``, no absolute path, no symlink escaping it). ``ah``
+    itself exits 0 on a pattern that matches nothing, so this is the only
+    guard against an empty bundle.
+    """
+    problems = []
+    root = b.checkout_path.resolve()
+    if not root.is_dir():
+        return [f"checkout {b.checkout_path} is not a directory"]
+    for rel in b.paths:
+        p = Path(rel)
+        if p.is_absolute() or ".." in p.parts:
+            problems.append(f"{rel}: not a repo-relative path")
+            continue
+        full = root / rel
+        if not full.is_file():
+            problems.append(f"{rel}: no such file in {b.checkout_path}")
+        elif root not in full.resolve().parents:
+            problems.append(f"{rel}: resolves outside the checkout")
+    return problems
+
+
+_HEADING = re.compile(r"^## `(.+)`$")
+
+
+def verify_packed(text: str, b: Bundle) -> dict:
+    """Check a packed bundle against its listing.
+
+    ``ah bundle`` starts each file with a ``## `path``` heading. Reports, per
+    listed path, how many such headings exist (must be exactly 1), the
+    order of the first occurrences against the listing, and any
+    path-shaped heading naming an existing file that was not listed (a sign
+    of an over-matching glob; a document's own "## `x`" heading naming a real
+    file is reported there too, so it is an error to be looked at, not hidden).
+    """
+    counts = {p: 0 for p in b.paths}
+    first: dict[str, int] = {}
+    extras = []
+    for n, line in enumerate(text.splitlines()):
+        m = _HEADING.match(line)
+        if not m:
+            continue
+        path = m.group(1)
+        if path in counts:
+            counts[path] += 1
+            first.setdefault(path, n)
+        elif (b.checkout_path / path).is_file():
+            extras.append(path)
+    missing = [p for p, c in counts.items() if c == 0]
+    repeated = {p: c for p, c in counts.items() if c > 1}
+    order = [p for p in sorted(first, key=first.get)]
+    in_order = order == [p for p in b.paths if p in first]
+    return {"ok": not missing and not repeated and not extras,
+            "listed": len(b.paths), "found_once": sum(1 for c in counts.values() if c == 1),
+            "missing": missing, "repeated": repeated, "unlisted_files": extras,
+            "in_listed_order": in_order}
+
+
+def est_tokens(nbytes: int) -> int:
+    return -(-nbytes // BYTES_PER_TOKEN)
+
+
+# --------------------------------------------------------------------------
+# Git facts and the three delivery shapes
+# --------------------------------------------------------------------------
+def _git(root: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise BundleError(f"git {' '.join(args)} failed in {root}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def checkout_state(root: Path, paths: list[str]) -> dict:
+    """HEAD, branch and cleanliness of a checkout, and which listed paths are
+    modified or untracked (those are packed as they are on disk, not as in HEAD)."""
+    head = _git(root, "rev-parse", "HEAD").strip()
+    branch = _git(root, "branch", "--show-current").strip() or "(detached)"
+    status = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    entries = [e for e in status.split("\0") if e]
+    dirty_paths = set()
+    for e in entries:
+        if len(e) > 3:
+            dirty_paths.add(e[3:])
+    return {"head": head, "branch": branch, "dirty": bool(entries),
+            "dirty_entries": len(entries),
+            "dirty_packed_files": sorted(p for p in paths if p in dirty_paths)}
+
+
+def pack_command(b: Bundle, config: Path, out: Path) -> list[str]:
+    return ["ah", "--config", str(config), "bundle", b.name, "--out", str(out)]
+
+
+def run_pack(b: Bundle, config: Path, out: Path, ah: str = "ah") -> dict:
+    """Pack one bundle with ``ah`` from inside its checkout. Returns the
+    command, exit code, stderr/stdout and the verification of the output."""
+    problems = check_patterns(b)
+    if problems:
+        raise BundleError(f"{b.name}: patterns do not resolve: {problems}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = pack_command(b, config, out)
+    cmd[0] = ah
+    r = subprocess.run(cmd, cwd=b.checkout_path, capture_output=True, text=True)
+    res = {"command": f"cd {b.checkout_path} && {' '.join(cmd)}", "returncode": r.returncode,
+           "stdout": r.stdout.strip(), "stderr": r.stderr.strip()}
+    if r.returncode != 0 or not out.is_file():
+        res["verify"] = {"ok": False, "error": "ah failed or wrote no file"}
+        return res
+    res["bytes"] = out.stat().st_size
+    res["est_tokens"] = est_tokens(res["bytes"])
+    res["verify"] = verify_packed(out.read_text(encoding="utf-8"), b)
+    return res
+
+
+def rel_in_dir(b: Bundle, multi: bool) -> dict[str, str]:
+    """Repo-relative path -> path inside the files directory (prefixed with
+    the checkout basename when the cluster spans several checkouts)."""
+    pre = os.path.basename(b.checkout.rstrip("/")) + "/" if multi else ""
+    return {p: pre + p for p in b.paths}
+
+
+def manifest_text(cluster: dict, bundles: list[Bundle], states: dict[str, dict]) -> str:
+    """MANIFEST.md: cluster, persona, scope, files with sizes, seams, checkout
+    commit and dirty flag. Same text in the files directory and the zip.
+
+    It goes to an external reviewer, so it names checkouts in the table's
+    ``~`` form (no user name or home path) and omits the table's ``notes``
+    (internal baseline and campaign remarks that would prime the reviewer).
+    """
+    multi = len(bundles) > 1
+    L = ["<!-- cspell:disable -->", "", f"# Manifest: {cluster['name']}", "",
+         f"- Persona: {cluster.get('persona') or 'n/a'}",
+         f"- Review scope: {cluster.get('rationale') or 'n/a'}"]
+    L += [f"- Tier: {cluster.get('tier')}   Wave: {cluster.get('wave')}", "",
+          "## Checkouts", "",
+          "| Checkout | Branch | Commit | Dirty | Packed files modified or untracked |",
+          "| --- | --- | --- | --- | --- |"]
+    for b in bundles:
+        s = states[b.name]
+        dp = ", ".join(f"`{p}`" for p in s["dirty_packed_files"]) or "none"
+        L.append(f"| `{b.checkout}` | {s['branch']} | `{s['head']}` | "
+                 f"{'yes (' + str(s['dirty_entries']) + ' entries)' if s['dirty'] else 'no'} | {dp} |")
+    L += ["", "## Files", "",
+          "Paths are relative to this directory. Role `primer` frames the topic and is not "
+          "itself the review target. Estimated tokens are bytes / 4.", "",
+          "| Role | Path | Bytes | Est. tokens |", "| --- | --- | ---: | ---: |"]
+    tb = 0
+    for b in bundles:
+        mapping = rel_in_dir(b, multi)
+        for role, plist in (("primer", b.primer), ("review", b.include)):
+            for p in plist:
+                n = (b.checkout_path / p).stat().st_size
+                tb += n
+                L.append(f"| {role} | `{mapping[p]}` | {n} | {est_tokens(n)} |")
+    L += [f"| total | {sum(len(b.paths) for b in bundles)} files | {tb} | {est_tokens(tb)} |", ""]
+    led = [(b, p) for b in bundles for p in b.ledgers_excluded]
+    if led:
+        L += ["## Excluded ledger files (decision D2)", ""]
+        L += [f"- `{os.path.basename(b.checkout)}`: `{p}`" for b, p in led]
+        L.append("")
+    L += ["## Seams", ""]
+    seams = cluster.get("seams") or []
+    L += [f"- `{s}` (adjacent cluster, reviewed separately)" for s in seams] or ["- none"]
+    for s in cluster.get("seams_external") or []:
+        L.append(f"- external: {s}")
+    for sh in cluster.get("shared_files") or []:
+        L.append(f"- shared with `{sh['with']}`: " + ", ".join(f"`{f}`" for f in sh["files"]))
+    L.append("")
+    return "\n".join(L)
+
+
+def make_files_dir(cluster: dict, bundles: list[Bundle], states: dict[str, dict],
+                   dest: Path) -> list[str]:
+    """Copy primer and include files into ``dest`` (recreated) with their
+    relative paths, and write MANIFEST.md. Returns the relative file list
+    (MANIFEST.md first, then sorted)."""
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    multi = len(bundles) > 1
+    for b in bundles:
+        for p, rel in rel_in_dir(b, multi).items():
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(b.checkout_path / p, target)
+    (dest / "MANIFEST.md").write_text(manifest_text(cluster, bundles, states), encoding="utf-8")
+    return list_dir(dest)
+
+
+def list_dir(dest: Path) -> list[str]:
+    names = sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
+    names.remove("MANIFEST.md")
+    return ["MANIFEST.md"] + names
+
+
+_ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+
+
+def make_zip(src: Path, zip_path: Path) -> list[str]:
+    """Zip ``src`` deterministically: MANIFEST.md first then sorted paths,
+    fixed timestamps and modes, relative names, so equal input gives equal bytes."""
+    names = list_dir(src)
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for n in names:
+            zi = zipfile.ZipInfo(n, _ZIP_EPOCH)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
+            z.writestr(zi, (src / n).read_bytes())
+    return names
+
+
+def verify_zip(zip_path: Path, expected: list[str]) -> dict:
+    """The zip must list exactly ``expected`` (no duplicates, no absolute or
+    ``..`` names), start with MANIFEST.md at the root, and pass ``testzip``."""
+    with zipfile.ZipFile(zip_path) as z:
+        names = z.namelist()
+        bad = z.testzip()
+    unsafe = [n for n in names if n.startswith("/") or ".." in Path(n).parts]
+    return {"ok": sorted(names) == sorted(expected) and len(set(names)) == len(names)
+            and not unsafe and bad is None and names[:1] == ["MANIFEST.md"],
+            "entries": len(names), "missing": sorted(set(expected) - set(names)),
+            "unexpected": sorted(set(names) - set(expected)),
+            "duplicates": len(names) - len(set(names)), "unsafe": unsafe, "corrupt": bad}
+
+
+def pack_cluster(cluster: dict, out_dir: Path, home: Path = HOME,
+                 max_tokens: int = DEFAULT_MAX_TOKENS, ah: str = "ah") -> dict:
+    """All three shapes for one cluster under ``out_dir/<cluster>/``; returns
+    the report (also written as ``report.json``)."""
+    bundles = plan_cluster(cluster, home, max_tokens)
+    base = out_dir / cluster["name"]
+    base.mkdir(parents=True, exist_ok=True)
+    config = base / "bundles.toml"
+    config.write_text(render_toml(bundles), encoding="utf-8")
+    states = {b.name: checkout_state(b.checkout_path, b.paths) for b in bundles}
+    report: dict = {"cluster": cluster["name"], "persona": cluster.get("persona"),
+                    "config": str(config), "checkouts": states, "warnings":
+                    {b.name: b.warnings for b in bundles if b.warnings},
+                    "packed": {}, "files": {}, "zip": {}}
+    for b in bundles:
+        report["packed"][b.name] = run_pack(b, config, base / "packed" / f"{b.name}.md", ah)
+    fdir = base / "files"
+    names = make_files_dir(cluster, bundles, states, fdir)
+    nbytes = sum((fdir / n).stat().st_size for n in names)
+    report["files"] = {"dir": str(fdir), "file_count": len(names), "bytes": nbytes,
+                       "est_tokens": est_tokens(nbytes),
+                       "command": "python3 -I gen_bundles.py pack --cluster "
+                                  f"{cluster['name']} --out-dir {out_dir}"}
+    zpath = base / f"{cluster['name']}.zip"
+    znames = make_zip(fdir, zpath)
+    report["zip"] = {"path": str(zpath), "file_count": len(znames),
+                     "bytes": zpath.stat().st_size,
+                     "unpacked_bytes": nbytes, "est_tokens_zip": est_tokens(zpath.stat().st_size),
+                     "verify": verify_zip(zpath, names)}
+    (base / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
+                                      encoding="utf-8")
+    return report
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--table", type=Path, default=TABLE)
+    ap.add_argument("--home", type=Path, default=HOME, help="what '~' in the table means")
+    ap.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("toml", "pack", "check"):
+        p = sub.add_parser(name)
+        p.add_argument("--cluster", action="append", help="cluster name (repeatable)")
+        p.add_argument("--tier", help="all ready clusters of this tier (A, B, C, S)")
+        if name == "toml":
+            p.add_argument("--out", type=Path, help="write here instead of stdout")
+        if name == "pack":
+            p.add_argument("--out-dir", type=Path, required=True)
+            p.add_argument("--ah", default="ah")
+    args = ap.parse_args(argv)
+    table = json.loads(args.table.read_text(encoding="utf-8"))
+    try:
+        if args.cmd == "pack":
+            rc = 0
+            for c in select_clusters(table, args.cluster, args.tier):
+                rep = pack_cluster(c, args.out_dir, args.home, args.max_tokens, args.ah)
+                ok = (all(v["verify"]["ok"] for v in rep["packed"].values())
+                      and rep["zip"]["verify"]["ok"])
+                print(f"{c['name']}: {'ok' if ok else 'MISMATCH'}")
+                rc |= 0 if ok else 1
+            return rc
+        bundles = plan(table, args.cluster, args.tier, args.home, args.max_tokens)
+        if args.cmd == "check":
+            bad = 0
+            for b in bundles:
+                for prob in check_patterns(b):
+                    print(f"{b.name}: {prob}", file=sys.stderr)
+                    bad += 1
+            print(f"{len(bundles)} bundles, {bad} problems")
+            return 1 if bad else 0
+        text = render_toml(bundles)
+        if args.out:
+            args.out.write_text(text, encoding="utf-8")
+        else:
+            sys.stdout.write(text)
+        return 0
+    except BundleError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

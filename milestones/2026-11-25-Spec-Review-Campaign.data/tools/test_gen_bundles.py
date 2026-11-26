@@ -1,0 +1,257 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# cspell:disable
+"""Tests for gen_bundles.py (stdlib unittest; run with `python3 -I`).
+
+    python3 -I milestones/2026-11-25-Spec-Review-Campaign.data/tools/test_gen_bundles.py
+
+Mocks: none. Planning and escaping are pure; the packing tests build real
+throw-away git repositories and run the real installed `ah` (the behaviour
+under test is what `ah bundle` does with escaped patterns and empty matches,
+so a fake would test nothing). They skip themselves when `ah` is absent. The
+last class checks the committed master-table.json against the checkouts on
+this machine and skips itself where they are absent.
+"""
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gen_bundles as g  # noqa: E402
+
+AH = shutil.which("ah")
+
+NASTY = ['plain.md', 'with "quote".md', 'back\\slash.md', 'tab\there.md', 'café/日本.md',
+         'new\nline.md', 'del\x7f.md', 'emoji-\U0001F600.md', "it's.md", 'a]b[c*d?e{f}.md']
+
+
+def git(root: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+def make_repo(root: Path, files: dict[str, str]) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    git(root, "init", "-q")
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "init")
+
+
+def cluster(**kw) -> dict:
+    c = {"name": "c1", "persona": "tester", "rationale": "scope", "tier": "A", "wave": "w",
+         "files": {"~/r/one": [["a.md", 10], ["a.milestones.org", 5, "L"], ["b.md", 7]]},
+         "primer": {"~/r/one": [["g.md", 3]]}, "seams": ["other"], "seams_external": [],
+         "shared_files": []}
+    c.update(kw)
+    return c
+
+
+class Escaping(unittest.TestCase):
+    def test_toml_string_roundtrips_hostile_strings(self) -> None:
+        for s in NASTY + ["", "\x00\x1f", "\\u0041", "#not a comment", "a=b"]:
+            doc = f"v = {g.toml_string(s)}\n"
+            self.assertEqual(tomllib.loads(doc)["v"], s, repr(s))
+
+    def test_lone_surrogate_refused(self) -> None:
+        with self.assertRaises(g.BundleError):
+            g.toml_string("\ud800")
+
+    def test_glob_escape(self) -> None:
+        self.assertEqual(g.glob_escape("a/[feed]/p.mdx"), "a/[[]feed[]]/p.mdx")
+        self.assertEqual(g.glob_escape("x*?{}.md"), "x[*][?][{][}].md")
+        self.assertEqual(g.glob_escape("plain/p.md"), "plain/p.md")
+
+    def test_key_quoting(self) -> None:
+        self.assertEqual(g.toml_bare_or_quoted_key("a-b_c1"), "a-b_c1")
+        doc = f"[bundles.{g.toml_bare_or_quoted_key('we ird.na\"me')}]\nx = 1\n"
+        self.assertEqual(list(tomllib.loads(doc)["bundles"]), ['we ird.na"me'])
+
+
+class Planning(unittest.TestCase):
+    def test_ledgers_excluded_and_primer_first(self) -> None:
+        (b,) = g.plan_cluster(cluster(), Path("/h"))
+        self.assertEqual(b.include, ["a.md", "b.md"])
+        self.assertEqual(b.primer, ["g.md"])
+        self.assertEqual(b.ledgers_excluded, ["a.milestones.org"])
+        self.assertEqual(b.paths, ["g.md", "a.md", "b.md"])
+        self.assertEqual(b.name, "c1")
+        self.assertEqual(b.checkout_path, Path("/h/r/one"))
+
+    def test_multi_checkout_names_and_primer_only(self) -> None:
+        c = cluster(files={"~/r/one": [["a.md", 1]]},
+                    primer={"~/r/two": [["g.md", 1]]})
+        bs = g.plan_cluster(c, Path("/h"))
+        self.assertEqual([b.name for b in bs], ["c1--one", "c1--two"])
+        self.assertEqual(bs[1].include, [])
+        self.assertTrue(any("primer only" in w for w in bs[1].warnings))
+
+    def test_basename_collision_refused(self) -> None:
+        c = cluster(files={"~/x/same": [["a.md", 1]], "~/y/same": [["a.md", 1]]}, primer={})
+        with self.assertRaises(g.BundleError):
+            g.plan_cluster(c)
+
+    def test_path_in_primer_and_body_packed_once(self) -> None:
+        c = cluster(files={"~/r/one": [["g.md", 1], ["b.md", 1]]})
+        (b,) = g.plan_cluster(c, Path("/h"))
+        self.assertEqual(b.paths, ["g.md", "b.md"])
+        self.assertTrue(any("both primer and body" in w for w in b.warnings))
+
+    def test_empty_cluster_refused(self) -> None:
+        with self.assertRaises(g.BundleError):
+            g.plan_cluster(cluster(files={}, primer={}))
+
+    def test_select(self) -> None:
+        t = {"clusters": [cluster(name="a"), cluster(name="b", tier="B"),
+                          cluster(name="s", status="skip")]}
+        self.assertEqual([c["name"] for c in g.select_clusters(t)], ["a", "b"])
+        self.assertEqual([c["name"] for c in g.select_clusters(t, tier="A")], ["a"])
+        self.assertEqual([c["name"] for c in g.select_clusters(t, ["s"])], ["s"])
+        with self.assertRaises(g.BundleError):
+            g.select_clusters(t, ["nope"])
+
+    def test_render_roundtrip_with_hostile_paths(self) -> None:
+        files = [[p, 1] for p in NASTY]
+        c = cluster(persona='Mr "X" --> \\ evil\nline', files={"~/r/one": files}, primer={})
+        bundles = g.plan_cluster(c, Path("/h"), max_tokens=123)
+        cfg = tomllib.loads(g.render_toml(bundles))["bundles"]["c1"]
+        self.assertEqual(cfg["include"], [g.glob_escape(p) for p in NASTY])
+        self.assertEqual(cfg["max-tokens"], 123)
+        self.assertEqual(cfg["format"], "markdown")
+        self.assertNotIn("\n", cfg["header"])
+        self.assertNotIn("-->", cfg["header"])
+        self.assertNotIn("primer", cfg)
+
+
+class PackWithRealAh(unittest.TestCase):
+    def setUp(self) -> None:
+        if not AH:
+            self.skipTest("ah not installed")
+        self.tmp = Path(tempfile.mkdtemp(prefix="genb-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        self.files = {"specs/A.md": "# A\n\nalpha\n", "specs/B.md": "# B\n\nbeta\n",
+                      "specs/[feed]/page.md": "# Feed\n\nbrackets\n", "g.md": "# G\n\ngloss\n",
+                      'specs/q"uote.md': "# Q\n\nquote\n", "specs/café.md": "# C\n\nunicode\n",
+                      "specs/L.milestones.org": "* ledger\n"}
+        make_repo(self.repo, self.files)
+        self.cl = cluster(files={"~/repo": [["specs/A.md", 1], ["specs/B.md", 1],
+                                            ["specs/[feed]/page.md", 1], ['specs/q"uote.md', 1],
+                                            ["specs/café.md", 1],
+                                            ["specs/L.milestones.org", 1, "L"]]},
+                          primer={"~/repo": [["g.md", 1]]})
+
+    def test_all_shapes_verify(self) -> None:
+        rep = g.pack_cluster(self.cl, self.tmp / "out", self.tmp, ah=AH)
+        (packed,) = rep["packed"].values()
+        self.assertEqual(packed["returncode"], 0, packed)
+        self.assertTrue(packed["verify"]["ok"], packed["verify"])
+        self.assertEqual(packed["verify"]["found_once"], 6)
+        text = (self.tmp / "out/c1/packed/c1.md").read_text(encoding="utf-8")
+        self.assertNotIn("ledger", text)  # ledger excluded
+        self.assertTrue(rep["zip"]["verify"]["ok"], rep["zip"]["verify"])
+        self.assertEqual(rep["zip"]["file_count"], 7)  # 6 files + MANIFEST.md
+        self.assertEqual(rep["files"]["file_count"], 7)
+        self.assertFalse(rep["checkouts"]["c1"]["dirty"])
+        man = (self.tmp / "out/c1/files/MANIFEST.md").read_text(encoding="utf-8")
+        self.assertIn(rep["checkouts"]["c1"]["head"], man)
+        self.assertIn("specs/L.milestones.org", man)  # listed as excluded
+        self.assertIn("`other`", man)  # seam
+
+    def test_empty_match_is_exit_zero_and_our_verifier_catches_it(self) -> None:
+        # The defect this module guards against: ah accepts a pattern that
+        # matches nothing. Bypass check_patterns to prove the second guard.
+        (b,) = g.plan_cluster(self.cl, self.tmp)
+        b.include = b.include + ["specs/Missing.md"]
+        cfg = self.tmp / "m.toml"
+        cfg.write_text(g.render_toml([b]), encoding="utf-8")
+        out = self.tmp / "m.md"
+        r = subprocess.run([AH, "--config", str(cfg), "bundle", b.name, "--out", str(out)],
+                           cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, "ah behaviour changed: now refuses?; update the notes")
+        v = g.verify_packed(out.read_text(encoding="utf-8"), b)
+        self.assertFalse(v["ok"])
+        self.assertEqual(v["missing"], ["specs/Missing.md"])
+        self.assertTrue(g.check_patterns(b))  # and the pre-flight check says so too
+
+    def test_dirty_checkout_is_flagged(self) -> None:
+        (self.repo / "specs/A.md").write_text("changed\n", encoding="utf-8")
+        (self.repo / "untracked.md").write_text("u\n", encoding="utf-8")
+        st = g.checkout_state(self.repo, ["specs/A.md", "specs/B.md"])
+        self.assertTrue(st["dirty"])
+        self.assertEqual(st["dirty_packed_files"], ["specs/A.md"])
+        self.assertEqual(st["dirty_entries"], 2)
+
+
+class Verification(unittest.TestCase):
+    def bundle(self) -> g.Bundle:
+        return g.plan_cluster(cluster(), Path("/nonexistent"))[0]
+
+    def test_verify_packed_cases(self) -> None:
+        b = self.bundle()
+        good = "## `g.md`\n\nx\n\n## `a.md`\n\n## `b.md`\n"
+        self.assertTrue(g.verify_packed(good, b)["ok"])
+        v = g.verify_packed("## `g.md`\n## `a.md`\n## `a.md`\n", b)
+        self.assertFalse(v["ok"])
+        self.assertEqual(v["missing"], ["b.md"])
+        self.assertEqual(v["repeated"], {"a.md": 2})
+        self.assertFalse(g.verify_packed("## `b.md`\n## `a.md`\n## `g.md`\n", b)["in_listed_order"])
+        self.assertFalse(g.verify_packed("", b)["ok"])
+
+    def test_check_patterns_rejects_bad_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "r"
+            root.mkdir()
+            (root / "ok.md").write_text("x")
+            (Path(d) / "outside.md").write_text("x")
+            (root / "link.md").symlink_to(Path(d) / "outside.md")
+            (root / "dir").mkdir()
+            b = g.Bundle("n", "n", "~/r", root, [], ["ok.md", "../outside.md", "/abs.md",
+                                                       "link.md", "dir", "gone.md"], "h")
+            probs = g.check_patterns(b)
+            self.assertEqual(len(probs), 5, probs)
+            self.assertFalse(any(p.startswith("ok.md") for p in probs))
+
+    def test_zip_is_deterministic_and_relative(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "s"
+            (src / "sub").mkdir(parents=True)
+            for n in ("MANIFEST.md", "z.md", "sub/a.md", "b.md"):
+                (src / n).write_text(n)
+            names = g.make_zip(src, Path(d) / "1.zip")
+            g.make_zip(src, Path(d) / "2.zip")
+            self.assertEqual((Path(d) / "1.zip").read_bytes(), (Path(d) / "2.zip").read_bytes())
+            self.assertEqual(names, ["MANIFEST.md", "b.md", "sub/a.md", "z.md"])
+            self.assertTrue(g.verify_zip(Path(d) / "1.zip", names)["ok"])
+            v = g.verify_zip(Path(d) / "1.zip", names + ["extra.md"])
+            self.assertFalse(v["ok"])
+            self.assertEqual(v["missing"], ["extra.md"])
+            with zipfile.ZipFile(Path(d) / "1.zip") as z:
+                self.assertTrue(all(not n.startswith("/") for n in z.namelist()))
+
+
+class CommittedTable(unittest.TestCase):
+    def test_tier_a_patterns_resolve_in_real_checkouts(self) -> None:
+        table = json.loads(g.TABLE.read_text(encoding="utf-8"))
+        bundles = g.plan(table, tier="A")
+        if not all(b.checkout_path.is_dir() for b in bundles):
+            self.skipTest("campaign checkouts absent on this machine")
+        self.assertEqual(len(bundles), 4)  # 3 pilots, one of them spans two checkouts
+        for b in bundles:
+            self.assertEqual(g.check_patterns(b), [], b.name)
+        tomllib.loads(g.render_toml(bundles))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
