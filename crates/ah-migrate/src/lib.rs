@@ -724,6 +724,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `cloud_sessions`: one record per Claude Code for web session.
 ///
+/// The cloud-session watcher's state (Claude-Code-Web.md § Design: events and
+/// waiting states, CLD-M4; migration `20261125000200_cloud_session_watch`),
+/// kept by `ah cloud watch` in a device's own database and served by no
+/// route:
+///
+/// * `cloud_session_watch`: what the watcher last published per session;
+/// * `cloud_session_events`: its event log;
+/// * `cloud_event_sink_checkpoints`: what each sink received.
+///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
 /// the cache-warmth tracker persists in the local daemon and on the open
@@ -827,7 +836,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 42] = [
+const UNSERVED_TENANT_TABLES: [&str; 45] = [
     "agents",
     "runtimes",
     "operations",
@@ -852,6 +861,9 @@ const UNSERVED_TENANT_TABLES: [&str; 42] = [
     "account_limit_latest_bindings",
     "account_standings",
     "cloud_sessions",
+    "cloud_session_watch",
+    "cloud_session_events",
+    "cloud_event_sink_checkpoints",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",

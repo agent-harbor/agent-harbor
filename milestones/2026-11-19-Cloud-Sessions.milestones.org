@@ -23,7 +23,7 @@
    | CLD-M1 login | to launch: login-driver@cloud-mgr | ~/ah/cloud-login | none |
    | CLD-M2 API client + registry | nixos-ci-bare-002:cld-registry@cloud-mgr | ~/ah/fixes/cld-registry | none |
    | CLD-M3 preflight + launcher + depletion | after M1 and M2 | | M1, M2 |
-   | CLD-M4 events + waiting states | after M2 | | M2 |
+   | CLD-M4 events + waiting states | nixos-ci-bare-002:cld-events@cloud-mgr | ~/ah/fixes/cld-events | M2 |
    | CLD-M5 land + multi-repo | after M2 | | M2 |
 
 * Milestones
@@ -137,13 +137,16 @@
 
 ** CLD-M4: Events and waiting states
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: CLD-M2
    :END:
 
+   Design: Claude-Code-Web.md § "Design: events and waiting states (CLD-M4)". Executor: =nixos-ci-bare-002:cld-events@cloud-mgr=, workspace =~/ah/fixes/cld-events= (moved from nixos-ci-bare-001 after that host wedged on 2026-11-25; the work was imported from its snapshot).
+
 *** Deliverables
-    - [ ] Watcher publishing state transitions to the coordinator and fleet-attention (CLD-AREQ4); silent-session detection.
-    - [ ] Limit follow-up, approval surfacing and =ah cloud approve= under policy, archive after landing (CLD-AREQ11).
+    - [X] Watcher publishing state transitions to the coordinator and fleet-attention (CLD-AREQ4); silent-session detection: =ah cloud watch=, the event log and per-sink checkpoints (=cloud_session_watch= migration), the coordinator command sink (default: the fleet's =ai --record-event=, no configuration needed) and the fleet-attention =events.log= sink, batch completion.
+    - [X] Limit follow-up, approval surfacing and =ah cloud approve= under policy, archive after landing (CLD-AREQ11): the follow-up after the reset time, =[[cloud.approval.rules]]= with =auto=, =ah cloud approve= recording who approved what and under which rule (=rule <n> (<repo>)=), non-shell tools matched by name alone, =archive_after_land= behind =SessionArchiver= and the =ARCHIVE_ENDPOINT_VERIFIED= gate.
+    - [ ] Live checks on the operator-cleared account (with CLD-M2's): the =control_response= answer leaves =waiting-approval=; =POST …/archive= archives (then flip =ARCHIVE_ENDPOINT_VERIFIED=); a real =rate_limit_event= with =status= =rejected= and its =resetsAt=, and the follow-up resumes the session.
 
 *** Verification
     - test_name: waiting_approval_reaches_fleet_attention
@@ -151,6 +154,24 @@
       status: pending
     - test_name: limit_followup_after_reset
       description: a waiting-limit session gets the follow-up message only after its reset time has passed (CLD-AREQ11)
+      status: pending
+    - test_name: batch_complete_is_published_once
+      description: a batch's completion (every session finished, archived or failed) is published once per member count to both sinks; --batch watches only that batch (CLD-AREQ4)
+      status: pending
+    - test_name: a_failed_sink_is_retried_from_its_checkpoint
+      description: a failing coordinator command holds its events back and receives them in order at the next pass; fleet-attention is not held back
+      status: pending
+    - test_name: approve_follows_the_repository_policy
+      description: ah cloud approve allows only under a matching repository, tool and command rule (a chained command never matches), denies without one, refuses a stale request id or nothing pending with exit 9, posts the binary-shaped control_response and records who approved what (CLD-AREQ3, CLD-AREQ11)
+      status: pending
+    - test_name: auto_rule_answers_once
+      description: an auto rule lets the watcher answer a matching request once per request id, recorded as ah-cloud-watch@<host> and routed to the coordinator only
+      status: pending
+    - test_name: the_default_coordinator_needs_no_configuration
+      description: with coordinator-command absent each event runs ai --record-event --type=<kind> --summary=<summary> --host=<host> from PATH, once; coordinator-command = [] turns it off; without ai on PATH the watcher warns and still publishes (CLD-AREQ4)
+      status: pending
+    - test_name: archive_after_land_waits_for_a_verified_endpoint
+      description: nothing is archived while the endpoint is unverified; once verified only a landed, finished session is archived (mock archiver; the HTTP archiver posts {} to …/archive)
       status: pending
 
 ** CLD-M5: Land and multi-repo
