@@ -393,6 +393,83 @@ class MainlineMode(unittest.TestCase):
         self.assertEqual(row["uncovered_spec_like_not_in_operator_head"], 1)
 
 
+class DeriveMainline(unittest.TestCase):
+    """Mainline derivation from fragments, against a throw-away origin and clone."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.origin = base / "origin"
+        make_repo(self.origin, {"spec/A.md": "a"})
+        git(self.origin, "branch", "-M", "main")
+        git(self.origin, "branch", "dev")
+        self.clone = base / "clone"
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.clone)], check=True, capture_output=True)
+        git(self.clone, "checkout", "-q", "-b", "feature")
+        (self.clone / "B.md").write_text("b")
+        git(self.clone, "add", "-A")
+        git(self.clone, "commit", "-q", "-m", "local")
+
+    def test_fragment_mainline_direct_profile_and_none(self) -> None:
+        profiles = {"product": {"mainline": "dev"}, "empty": {}}
+        self.assertEqual(b.fragment_mainline({"repo": {"mainline": "latest"}}, profiles)[0], "latest")
+        br, why = b.fragment_mainline({"repo": {"profile": "product"}}, profiles)
+        self.assertEqual(br, "dev")
+        self.assertIn("product", why)
+        self.assertIsNone(b.fragment_mainline({"repo": {"profile": "empty"}}, profiles)[0])
+        self.assertIsNone(b.fragment_mainline({"repo": {"profile": "unknown"}}, profiles)[0])
+        self.assertIsNone(b.fragment_mainline({"repo": {}}, profiles)[0])
+
+    def test_present_tracking_ref_needs_no_network(self) -> None:
+        r = b.ensure_remote_branch(self.clone, "origin", "dev")
+        self.assertTrue(r["present"] and not r["fetched"])
+
+    def test_missing_tracking_ref_is_fetched_alone(self) -> None:
+        git(self.origin, "branch", "late")
+        r = b.ensure_remote_branch(self.clone, "origin", "late")
+        self.assertTrue(r["fetched"] and r["present"], r)
+        have = subprocess.run(["git", "-C", str(self.clone), "branch", "-r"], capture_output=True, text=True).stdout
+        self.assertIn("origin/late", have)
+
+    def test_no_fetch_flag_and_absent_branch(self) -> None:
+        git(self.origin, "branch", "late")
+        r = b.ensure_remote_branch(self.clone, "origin", "late", fetch=False)
+        self.assertFalse(r["present"])
+        self.assertTrue(r["ls_remote"])
+        r = b.ensure_remote_branch(self.clone, "origin", "nope")
+        self.assertFalse(r["present"])
+        self.assertIn("does not exist", r["error"])
+
+    def test_describe_other_branch_ahead_and_origin_head(self) -> None:
+        d = b.describe_mainline(self.clone, "origin", "dev")
+        self.assertEqual(d["head_branch"], "feature")
+        self.assertTrue(d["on_other_branch"])
+        self.assertEqual((d["head_ahead"], d["head_behind"]), (1, 0))
+        self.assertEqual(d["origin_head"], "origin/main")
+        self.assertIsNone(d["local_branch_ahead"])
+        git(self.clone, "branch", "dev", "feature")
+        self.assertEqual(b.describe_mainline(self.clone, "origin", "dev")["local_branch_ahead"], 1)
+
+    def test_describe_unknown_ref_raises(self) -> None:
+        with self.assertRaises(b.RefError):
+            b.describe_mainline(self.clone, "origin", "nope")
+
+    def test_unpushed_commits(self) -> None:
+        self.assertEqual(b.unpushed_commits(self.clone), {"feature": 1})
+        git(self.clone, "push", "-q", "origin", "feature")
+        self.assertEqual(b.unpushed_commits(self.clone), {})
+
+    def test_unpushed_commits_ignores_cache_remote(self) -> None:
+        pool = Path(self.tmp.name) / "pool"
+        subprocess.run(["git", "init", "-q", "--bare", str(pool)], check=True, capture_output=True)
+        git(self.clone, "remote", "add", "repro-pool", str(pool))
+        git(self.clone, "push", "-q", "repro-pool", "feature")
+        git(self.clone, "fetch", "-q", "repro-pool")
+        self.assertEqual(b.unpushed_commits(self.clone), {})
+        self.assertEqual(b.unpushed_commits(self.clone, ignore_remotes=("repro-pool",)), {"feature": 1})
+
+
 class CommittedTable(unittest.TestCase):
     """The committed table is internally consistent; paths resolve where checkouts exist."""
 

@@ -1680,6 +1680,114 @@ class RefRepo:
         return "not at the ref and not in the operator's checkout"
 
 
+# ---------------------------------------------------------------------------
+# Deriving a repository's mainline ref from the workspace metadata
+# ---------------------------------------------------------------------------
+
+def fragment_mainline(fragment: dict, profiles: dict) -> tuple[str | None, str]:
+    """``(branch, evidence)``: the mainline a ``repos/<r>.toml`` fragment declares.
+
+    A fragment either declares ``mainline`` itself or names a ``profile`` of
+    ``repro-workspace.toml`` that does (reprobuild-pm
+    ``spec/Workspace-Branch-Roles.md``). Anything else yields ``(None, why)``:
+    nothing is inferred from ``origin/HEAD``, which is the GitHub default
+    branch (``stable`` for product repositories) and not a branch role.
+    """
+    repo = fragment.get("repo", {})
+    if repo.get("mainline"):
+        return repo["mainline"], f"fragment declares mainline = \"{repo['mainline']}\""
+    prof = repo.get("profile")
+    if prof:
+        branch = profiles.get(prof, {}).get("mainline")
+        if branch:
+            return branch, f"fragment names profile \"{prof}\" whose mainline is \"{branch}\""
+        return None, f"fragment names profile \"{prof}\", which declares no mainline in the settings file"
+    return None, "fragment declares neither mainline nor profile"
+
+
+def _git_in(root: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=timeout)
+
+
+def ensure_remote_branch(root: Path, remote: str, branch: str, fetch: bool = True) -> dict:
+    """Make sure ``refs/remotes/<remote>/<branch>`` exists; fetch that one branch if it does not.
+
+    The remote-tracking ref is used when present (no network). Otherwise
+    ``git ls-remote`` asks the configured remote whether the branch exists
+    and, if so and ``fetch`` is set, exactly that branch is fetched into its
+    remote-tracking ref (no other ref, no working-tree change). Returns
+    ``{"ref", "present", "fetched", "ls_remote", "error"}``.
+    """
+    ref = f"{remote}/{branch}"
+    out = {"ref": ref, "present": False, "fetched": False, "ls_remote": None, "error": ""}
+    if _git_in(root, "rev-parse", "--verify", "-q", f"refs/remotes/{ref}^{{commit}}").returncode == 0:
+        out["present"] = True
+        return out
+    lr = _git_in(root, "ls-remote", "--heads", remote, f"refs/heads/{branch}")
+    if lr.returncode != 0:
+        out["error"] = "ls-remote failed: " + lr.stderr.decode("utf-8", "replace").strip()
+        return out
+    line = lr.stdout.decode().strip()
+    out["ls_remote"] = line.split()[0] if line else ""
+    if not line:
+        out["error"] = f"branch {branch} does not exist on remote {remote}"
+        return out
+    if fetch:
+        fr = _git_in(root, "fetch", "--no-tags", remote, f"+refs/heads/{branch}:refs/remotes/{ref}", timeout=600)
+        if fr.returncode != 0:
+            out["error"] = "fetch failed: " + fr.stderr.decode("utf-8", "replace").strip()
+            return out
+        out["fetched"] = True
+        out["present"] = True
+    return out
+
+
+def describe_mainline(root: Path, remote: str, branch: str) -> dict:
+    """What the checkout at ``root`` looks like relative to ``<remote>/<branch>`` (read-only).
+
+    Keys: ``commit``, ``date``, ``head_branch`` (None when detached),
+    ``on_other_branch``, ``head_ahead`` / ``head_behind`` (HEAD against the
+    ref), ``origin_head`` (the remote's default branch as last fetched, or
+    None) and ``local_branch_ahead`` (commits of the same-named local branch
+    not on the ref, None without such a branch).
+    """
+    ref = f"{remote}/{branch}"
+    r = _git_in(root, "log", "-1", "--format=%H%n%cI", f"refs/remotes/{ref}", "--")
+    if r.returncode != 0:
+        raise RefError(f"cannot resolve {ref} in {root}: {r.stderr.decode('utf-8', 'replace').strip()}")
+    commit, date = r.stdout.decode().split("\n")[:2]
+    hb = _git_in(root, "symbolic-ref", "-q", "--short", "HEAD")
+    head_branch = (hb.stdout.decode().strip() or None) if hb.returncode == 0 else None
+
+    def count(spec: str) -> int | None:
+        c = _git_in(root, "rev-list", "--count", spec)
+        return int(c.stdout) if c.returncode == 0 and c.stdout.strip().isdigit() else None
+
+    oh = _git_in(root, "symbolic-ref", "-q", "--short", f"refs/remotes/{remote}/HEAD")
+    local = _git_in(root, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
+    return {"commit": commit, "date": date, "head_branch": head_branch,
+            "on_other_branch": head_branch != branch,
+            "head_ahead": count(f"refs/remotes/{ref}..HEAD"), "head_behind": count(f"HEAD..refs/remotes/{ref}"),
+            "origin_head": (oh.stdout.decode().strip() or None) if oh.returncode == 0 else None,
+            "local_branch_ahead": count(f"refs/remotes/{ref}..refs/heads/{branch}") if local.returncode == 0 else None}
+
+
+def unpushed_commits(root: Path, ignore_remotes: tuple[str, ...] = ()) -> dict[str, int]:
+    """Local branches with commits no remote-tracking ref contains: ``{branch: count}``.
+
+    ``ignore_remotes`` names remotes whose tracking refs do not count as "on
+    the remote", such as a local object cache that is no upstream.
+    """
+    r = _git_in(root, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+    excl = [f"--exclude={n}/*" for n in ignore_remotes]
+    out: dict[str, int] = {}
+    for br in r.stdout.decode().split():
+        c = _git_in(root, "rev-list", "--count", f"refs/heads/{br}", "--not", *excl, "--remotes")
+        if c.returncode == 0 and c.stdout.strip().isdigit() and int(c.stdout):
+            out[br] = int(c.stdout)
+    return out
+
+
 def _flags_of(entry: list) -> list[str]:
     return [x for x in entry[2:] if isinstance(x, str)]
 
