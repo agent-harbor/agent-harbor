@@ -873,6 +873,59 @@ Design (serves the operator decision of 2026-11-25 above, and
   subscriber. Its tests hold N subscribers to one watcher, and a subscriber
   to zero deliveries from other sessions' writes.
 
+#### Tail wakeups
+
+Requirement (operator, 2026-11-26, the redundancy audit's residue): a
+recording whose agent waits for input costs nothing on a clock. A followed
+file's watcher had polled it every 50 ms (`DEFAULT_POLL_INTERVAL`, several
+blocking-pool file operations per tick), and each forwarder had looked at its
+flags 20 times a second. Together they were most of an idle wrapper's timer
+wakeups.
+
+Design:
+
+- **The discovery watch nudges the followed files' watchers.** Discovery
+  already watches every followed file's directory, with its own watch or the
+  daemon's ([§ Discovery wakeups](#discovery-wakeups), [§ Discovery wakeups
+  through the daemon](#discovery-wakeups-through-the-daemon)), and every change
+  it takes names its path. The recorder starts each followed file's watcher
+  with a nudged wake (`TailWake`, `SessionFileWatcher::set_tail_wake`) and
+  passes every change to that path (under the spelling discovery found, or the
+  file system's canonical one) to the watcher. After lost events (`rescan`) it
+  passes the change to every watcher. At the end of its file, a watcher waits
+  for a nudge. A nudge given while the watcher reads is kept, so no change is
+  missed between the end of a read and the next wait.
+- **Fallback.** A nudged watcher also looks again after
+  `TAIL_NUDGE_FALLBACK` (2 s) without a nudge. That bounds the delay on a
+  change the watch did not report. While discovery runs on its timer (the
+  roots cannot be watched), a watcher started then polls every 50 ms as
+  before, and each discovery pass nudges every watcher. A watcher nothing
+  nudges (any consumer other than the recorder, a one-shot read) keeps the
+  50 ms poll.
+- **Holds still keep their clock.** While Claude Code's causal gate holds a
+  record for a parent, the watcher's wait is bounded by the poll interval so
+  that `CAUSAL_HOLD_LIMIT` still releases it.
+- **Forwarders wait for an event or a word from discovery.** Discovery raises
+  a forwarder attention signal once the recording stops or fails closed, and
+  whenever discovery ends. A forwarder ticks (`FORWARDER_TICK`, 50 ms) only for
+  what no event announces: until its main transcript is first read to its end,
+  and while it drains a stopped recording. During a drain each tick nudges its
+  watcher, which then reads the agent's last writes as quickly as polling did.
+- **Latency.** A line the agent appends is read when its nudge arrives:
+  immediately after the platform's own coalescing with the recorder's own
+  watch, and at most `NATIVE_WATCH_NUDGE_INTERVAL` (1 s) after the previous
+  nudge through the daemon. The first nudge after a quiet second is sent at
+  once.
+- **Scope.** The watchers of one append-only file take the wake: Claude Code,
+  Codex, Gemini, Qwen, Grok and Copilot. Shared SQLite stores (OpenCode,
+  Goose, ZCode) and the other watchers still poll. That is a separate step.
+- **Measured.** `DiscoveryStats::tail_wakeups` counts the waits nudged
+  watchers ended and `forwarder_wakeups` the forwarders' ticks. The tests hold
+  an idle followed session to at most two of each and fewer than 20 read
+  syscalls in 3 s, against 60 of each when polling. They also require a line
+  appended afterwards to be forwarded within 1.5 s while the fallback is
+  60 s, with the recording's own watch and through the daemon.
+
 The default local discovery root is the AH-managed agent home. A recorder may
 also inspect an explicit native home or child `HOME`/`XDG_DATA_HOME` supplied to
 the launch, but MUST NOT fall back to the recorder process's ambient Codex,
