@@ -418,6 +418,9 @@ members = [
   "crates/ah-vault-crypto",
   # Vault sync protocol client (M4 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault-sync-client",
+  # VCS activity metrics: per-author commits and lines from the repository
+  # state fetcher's mirrors (VCS-Activity-Metrics.md, VAM-M1)
+  "crates/ah-vcs-activity",
   "crates/ah-vm",
   # VM-powered Computer Use: RFB/VNC client (framebuffer capture + input)
   "crates/ah-vm-computer-use",
@@ -756,6 +759,7 @@ ah-user-presence = { path = "./crates/ah-user-presence" }
 ah-vault = { path = "./crates/ah-vault" }
 ah-vault-crypto = { path = "./crates/ah-vault-crypto" }
 ah-vault-sync-client = { path = "./crates/ah-vault-sync-client" }
+ah-vcs-activity = { path = "./crates/ah-vcs-activity" }
 ah-vm = { path = "./crates/ah-vm" }
 ah-vm-computer-use = { path = "./crates/ah-vm-computer-use" }
 ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }

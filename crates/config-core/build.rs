@@ -1065,6 +1065,32 @@ mod schema {
         pub from_links: Option<IntentsFromLinks>,
     }
 
+    /// Minimal VCS activity metrics section for schema generation (mirrors
+    /// `ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig`,
+    /// field for field and with the same descriptions). Every key is
+    /// security-critical (`TrustedScopesOnly`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct VcsActivityMetrics {
+        /// Count every author's commits and lines from the repository state
+        /// fetcher's mirrors at all, the local `ah vcs-activity` report included
+        /// (default false).
+        pub enabled: Option<bool>,
+        /// Repositories counted, as globs over their canonical form
+        /// (github.com/org/*; `*` stays within one path component, `**` crosses
+        /// them); default ["**"].
+        pub include_repos: Option<Vec<String>>,
+        /// Repositories never counted, as globs over their canonical form
+        /// (default none).
+        pub exclude_repos: Option<Vec<String>>,
+        /// The most commits a pass reads (diffs), 1 to 100000 (default 2000); the
+        /// rest wait for the next pass and are reported as backlog.
+        #[schemars(range(min = 1, max = 100000))]
+        pub max_commits_per_pass: Option<u32>,
+        /// The least time between two passes, at least 10s (default 5m).
+        pub min_pass_interval: Option<String>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -1123,6 +1149,8 @@ mod schema {
         #[serde(rename = "repository-fetcher")]
         pub repository_fetcher: Option<RepositoryFetcher>,
         pub badges: Option<Badges>,
+        #[serde(rename = "vcs-activity-metrics")]
+        pub vcs_activity_metrics: Option<VcsActivityMetrics>,
         pub intents: Option<Intents>,
         // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
         // `ah-plugin-host`'s `tests/layered_config.rs`
