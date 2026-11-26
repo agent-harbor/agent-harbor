@@ -354,3 +354,12 @@ Entry format:
 - Category: tool-gap (`fleet-campaign launch` does not register), guide-gap (the fix-session brief template says "push to agents")
 - Project-agnostic? yes: a team that adopts a merge queue needs the session launcher, the hook and the brief to agree on who merges
 - Follow-up: M7 candidate; the campaign's fix briefs now say "push your registered branch"
+
+## 2026-11-26 Plain clones made for filing issues cost 2.1 GB of the manager host's scarce disk
+
+- Where: `scratchpad/filing/` on m4 (codetracer-pm 1.4 GB, agent-harbor 675 MB, platform 39 MB), made by the defect-filing sub-agent
+- What happened: filing four small issue records used full clones that stayed behind while `/nix` fell to 13 GiB free (99% used). They were removed after checking each was clean with nothing unpushed. The host had been at 42, 23 and now 13 GiB free at different points of the campaign
+- Expected: a filing step needs one file in one commit; a shallow or sparse clone, or a worktree of an existing checkout, would do
+- Category: environment, prompt-gap (the brief did not say to use a shallow clone or to remove it afterwards)
+- Project-agnostic? yes: scratch clones made by agents should be shallow and removed when their push is confirmed
+- Follow-up: sub-agent briefs that clone now say `--depth 1` and cleanup at the end
