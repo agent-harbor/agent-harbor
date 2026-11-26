@@ -255,6 +255,29 @@ pub fn history_key_storage_from_resolved(
     }
 }
 
+/// `[history] index-features` from the user's configuration
+/// (`specs/Encrypted-Chat-History-Database.md`, "Index features are
+/// configurable"): `None` when the section names none, the configuration
+/// cannot be loaded or the value is invalid (with a warning), so the store
+/// keeps the features it was built with rather than rebuilding on a typo.
+pub fn configured_history_index_features()
+-> Option<ah_domain_types::history_index_features::HistoryIndexFeatures> {
+    let resolved = match crate::config::load_config(None, None, None) {
+        Ok(config) => config.resolved_json,
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "could not load configuration; the history store keeps its index features");
+            return None;
+        }
+    };
+    match ah_config_types::history::HistoryConfig::from_resolved(&resolved) {
+        Ok(section) => section.index_features(),
+        Err(err) => {
+            tracing::warn!(error = %err, "the history store keeps its index features");
+            None
+        }
+    }
+}
+
 /// The loader of the daemon key for `database` (SDS3,
 /// `specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon key"):
 /// the daemon key's storage policy with the host's `[history] key-storage`.

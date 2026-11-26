@@ -133,7 +133,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 31] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -159,6 +159,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
+    ("history_index_words", "DELETE,INSERT,SELECT", ""),
     ("history_sync_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("image_gc_reconciliation_runs", "SELECT", ""),
     ("imported_sessions", "INSERT,SELECT,UPDATE", ""),
@@ -5981,6 +5982,7 @@ impl DefaultServerDependencies {
             account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),

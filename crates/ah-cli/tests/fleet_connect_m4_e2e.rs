@@ -773,7 +773,10 @@ async fn e2e_remote_tasks_disable_keeps_fleet_access() -> Result<()> {
             .create_first_device("correct-horse-battery-staple", "m4-remote-tasks-host")
             .context("initialize the vault")?;
     }
-    let sync = ah_cli::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, &proxy.base);
+    let sync = ah_cli::daemon::vault_sync_startup::start_if_enrolled(
+        &credentials_dir,
+        &ah_cli::daemon::vault_sync_startup::SyncTarget::new(proxy.base.clone(), None),
+    );
     assert!(
         sync.is_some(),
         "credential sync must keep running with remote tasks off; {}",

@@ -800,12 +800,12 @@
    server.
 
 *** Deliverables
-    - [ ] D1.1 The brief: infra#2492 in the VUC-C1 template, both variants (urgent, call request), each fact with its source; the talker summary carries the Expected questions (C9-4) within 4000 tokens; no secret or account email
-    - [ ] D1.2 The conductor's call mode and page server: nothing reaches the talker before Answer; the brief item before the first response; the talker speaks first (G1); end phrases, Hang up, maximum duration; one call at a time; refused when the talker is shared
-    - [ ] D1.3 The thinking assistant: the brief in full as its first prompt; decisions reported only after the read-back's OK
-    - [ ] D1.4 Both talkers switchable per call: MiniCPM-o on gpu-server-002, and the cascaded talker (voice-stt → Qwen on gpu-server-001 → Kokoro voice-tts) behind the same talker interface
-    - [ ] D1.5 The call record on m1-mini (0700/0600): the operator's turns as WAV, the transcript, per-turn timings and the decisions; labelled as evidence for VUC-T7 and VUC-C9; nothing uploaded
-    - [ ] D1.6 The WebUI labs page (incoming call, call panel, per-turn latencies, the transcript beside the brief's facts), built on this host as a static bundle and served by the call server on m1-mini at localhost
+    - [x] D1.1 The brief: infra#2492 in the VUC-C1 template, both variants (urgent, call request), each fact with its source; the talker summary carries the Expected questions (C9-4) within 4000 tokens; no secret or account email
+    - [x] D1.2 The conductor's call mode and page server: nothing reaches the talker before Answer; the brief item before the first response; the talker speaks first (G1); end phrases, Hang up, maximum duration; one call at a time; refused when the talker is shared
+    - [x] D1.3 The thinking assistant: the brief in full as its first prompt; decisions reported only after the read-back's OK
+    - [x] D1.4 Both talkers switchable per call: MiniCPM-o on gpu-server-002, and the cascaded talker (voice-stt → Qwen on gpu-server-001 → Kokoro voice-tts) behind the same talker interface
+    - [x] D1.5 The call record on m1-mini (0700/0600): the operator's turns as WAV, the transcript, per-turn timings and the decisions; labelled as evidence for VUC-T7 and VUC-C9; nothing uploaded
+    - [x] D1.6 The WebUI labs page (incoming call, call panel, per-turn latencies, the transcript beside the brief's facts), built on this host as a static bundle and served by the call server on m1-mini at localhost
     - [ ] D1.7 A smoke run on fixture WAVs against the GPU servers in a window voice-mgr grants, then the operator's own session
 
 *** Spec Changes
@@ -815,37 +815,43 @@
       approval: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; call-demo-answers-2026-11-25.md, Q7 (a))
 
 *** Verification
-    - test_name: vuc_d1_brief
+    - test_name: PoC/voice-mode/call-demo/run.sh pytest
       description: The brief validates against the template in both variants; the talker summary is within 4000 tokens with MiniCPM-o 4.5's tokenizer and carries every Expected question with its answer; every fact names a source; no token, key or account email
-      status: pending
-    - test_name: vuc_d1_call_mode
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 13 passed (vuc_d1_brief); the brief's times and identifiers are recomputed from sources/infra-2492.json, the PR as `gh pr view` showed it at 2026-11-25T21:42:25Z
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_mode.py
       description: Against the fake talker over a real WebSocket: no frame reaches the talker before Answer or after the end; the brief item precedes the first response; the openings follow the prompt contract; end phrases (and not look-alikes) end the call after the reply is heard; one end per call; output paced at 20 ms; a shared talker refuses the call; a confirmed decision reaches the page
-      status: pending
-    - test_name: vuc_d1_call_server
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 24 passed; falsifying mutations caught (frames accepted before Answer, the brief item dropped: 4 tests fail)
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_server.py
       description: Over a real WebSocket: a ring reaches every page; decline, later, text me and an unanswered ring open nothing; answer, audio both ways, hang up; a page gone ends the call and frees the talker; one call at a time; bad stagings refused
-      status: pending
-    - test_name: vuc_d1_brain_brief
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 10 passed (incl. the static bundle served with no path escaping it)
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_brain.py
       description: brain.py with a scripted ACP agent: the brief is the first prompt in full, once; a DECISION line is reported apart from the note
-      status: pending
-    - test_name: vuc_d1_cascaded_talker
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 4 passed; test_brain_amend.py still passes with the helper's new extra_args
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_cascade.py
       description: Against local stub STT, chat and TTS services: the same event stream as the Realtime talker (started, audio, transcript, done); cancel stops audio at once; a second response while one runs is refused as the Realtime talker refuses it; mid-call system items reach the model
-      status: pending
-    - test_name: vuc_d1_call_record
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): 8 passed; falsifying mutations caught (cancel a no-op, the active-response refusal removed: 2 tests fail)
+    - test_name: PoC/voice-mode/conductor/run.sh pytest tests/test_call_mode.py -k call_record
       description: The record's files and permissions (0700/0600), one WAV per user turn, the transcript, the timings and the decisions; nothing written outside the record directory
-      status: pending
-    - test_name: vuc_d1_webui
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound): the record's 0700/0600 modes, one WAV per user turn, transcript, timings, decisions; a declined call leaves no record (test_call_server.py)
+    - test_name: yarn vitest run src/lib/voice/__tests__/pcm-stream.test.ts src/lib/voice/__tests__/audio-capture.test.ts src/lib/voice/__tests__/call-demo-client.test.ts src/components/call/__tests__/call-components.test.tsx src/pages/call-demo/__tests__/call-demo-page-vm.test.ts
       description: vitest: getUserMedia is never called while ringing, nor on Decline, Later or Text me, and once on Answer; every track stops on each end; the PCM framing; the states; Storybook stories for each visual state
-      status: pending
-    - test_name: vuc_d1_smoke_gpu
+      status: passing 2026-11-26 on nixos-ci-bare-002 (load 55-65 on 32 cores; correctness only, no timing asserted beyond the pacing bound), from webui/app in the repository's dev shell: 48 passed in 5 files. Written first, they found two defects before landing: samples captured between the call's end and the microphone's stop were still sent, and a second call could not be staged after one ended; a mutation removing the fix fails the microphone test. Run with the app's vitest config minus its global setup (which records agent sessions these files do not import), so on a cold tree they do not wait on those recordings
+    - test_name: node ../../node_modules/playwright/cli.js test --project call-demo-labs
+      file: webui/e2e-tests/tests/call-demo-labs.spec.ts
+      description: vuc_d1_labs_page. The labs page end to end in a real browser (the repository's Nix Chromium, headless) against the real call server serving the prebuilt labs bundle (VITE_AH_LABS=1 just webui-build-csr), real turn detection and the fake talker (PoC/voice-mode/call-demo/e2e-servers.sh). Stage, ring (getUserMedia not called), answer (called once), the talker's opening and its latency on the page, the brief panel, hang up (the microphone off, tracks stopped, a second call can be staged); and a declined call that captures nothing. getUserMedia is an init-script oscillator stream and every connection to an AudioContext's destination goes through a muted gain node: no browser flag, no microphone, nothing played
+      status: passing 2026-11-26 on nixos-ci-bare-002: 2 passed (22 s). Its first run failed on the test's own expected opening text (the fake talker answers a text item with its canned acknowledgement), fixed to assert that the agent spoke first
+      allowed_mocks: the fake talker (no GPU in automated tests) and the page's microphone and speaker replaced in the page, both justified in the spec's header
+    - test_name: PoC/voice-mode/call-demo/smoke.py --talker minicpm
       description: Fixture WAVs (say -o) ask the brief's questions through each talker in a granted window; asserted on data (a reply transcript per turn, a note delivered for a delegated question, the call ended user_requested); nothing played
-      status: pending
+      status: passing 2026-11-26 in window 1 (granted by voice-mgr with VMP's agreement; gpu2-lock and gpu1-lock held 23:43Z-23:56Z, talker /health 0 clients): the call server on m1-mini (prebuilt page bundle, VMP's venvs, nothing built), the client from nixos-ci-bare-002 through an ssh tunnel, say -o fixtures written on m1-mini, nothing played, no thinking assistant in this window. MiniCPM-o: opening 3.32 s after Answer; end of speech -> first audible reply 1.95, 2.27, 2.14 s, the goodbye 6.16 s; every answer matched the brief (Merge matrices for Linux and Darwin since 23:39; no failed check as of 23:42; the saturation not known); ended user_requested. Cascade (voice-stt -> Qwen3.6-35B-A3B on gpu-server-001 -> Kokoro): opening 26.1 s (the first request on gpu-server-001, under its CI load), then 4.17, 2.82, 2.33 s, the goodbye 4.9 s; answers matched the brief; ended user_requested. Observed, not gated: MiniCPM-o's opening asked what the PR changes rather than the brief's decision question; the cascade's opening proposed option A instead of asking. A first attempt in the window failed on the client side (it stopped streaming after 1.5 s of silence, so a turn Smart Turn held open never ended); fixed with a regression test (test_call_smoke.py, which fails against the previous client)
     - test_name: vuc_d1_operator_session
       description: The operator completes a call on m1-mini: it rang, he answered, at least one answer from the brief, one finding delivered, a decision read back and confirmed, a clean end; his verdict recorded as given
       status: pending
 
 *** Outstanding Tasks
-    - [ ] The gpu2 lock's protocol from VMP, and the windows (Q5), through voice-mgr
-    - [ ] The conductor's environment on m1-mini without building there (call-demo-question-1.md Q1)
+    - [x] The gpu2 lock's protocol from VMP, and the windows (Q5), through voice-mgr (VMP's answers of 2026-11-25 and 2026-11-26)
+    - [x] The conductor's environment on m1-mini without building there: VMP's venvs reused (lock hashes equal), sources copied to ~/call-demo.noindex (call-demo-question-1.md Q1, question-2 Q1)
+    - [ ] The operator's session (window 2), when he chooses; then his verdict here
 
 ** VUC-W1: Wake routing (Voice-Activation.md, Q-B5)
    :PROPERTIES:
@@ -1069,19 +1075,20 @@
 
 ** VUC-R1: Read-back latency (Voice-Read-Back.md)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-T1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The read-back shown in a fixture page and in the CLI, and spoken to a WAV (no playback)
+    - [x] The read-back shown in a fixture page and in the CLI, and spoken to a WAV (no playback): =PoC/voice-mode/readback/r1_readback.py= (turn end, voice-stt, T4, compose, page and CLI render, voice-tts to WAV), bench =r1_bench.py=, pre-registered in 4190133e125 (=readback/r1_prereg.json=)
 
 *** Verification
-    - test_name: vuc_r1_readback_latency
-      description: From the end of speech to the read-back shown and to its first audio sample, p50 and p90, with a per-stage breakdown (turn end, STT, correction, compose, TTS)
+    - test_name: python3 PoC/voice-mode/readback/check_r1_results.py PoC/voice-mode/readback/results/2026-11-26-m1-mini-r1-latency.json
+      description: vuc_r1_readback_latency. From the end of speech to the read-back shown and to its first audio sample, p50 and p90, with a per-stage breakdown (turn end, STT, correction, compose, TTS)
       threshold: read-back shown p50 ≤ 1.5 s and p90 ≤ 2.5 s after the true end of speech; first audio sample p50 ≤ 2.5 s and p90 ≤ 4.0 s; the per-stage breakdown reported, no stage threshold. Host: m1-mini under its everyday load (load guard, .noindex checkout), STT and TTS on gpu-server-002, written to WAV only and never played; correction is T4 alone, the only strategy current evidence keeps live; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: passing 2026-11-26 on m1-mini under its everyday load (checker exit 0; 1-minute load 4.6-26.0 over 43 readings, memory pressure warning, 30-43 % free, two guard pauses; gpu-server-002 load 34-139). T1's 120 utterances, two rounds, the conductor's 0.6 s turn end deciding as pre-registered (240 records): read-back shown median 1.29 s (p10 1.06, p90 1.47), first audio sample median 1.48 s (p10 1.25, p90 1.72); per stage turn end 0.64 s, STT 0.64 s, TTS first byte 0.19 s, correction, compose and render under 3 ms together. Reported, not deciding: with the spec's 1500 ms end-of-input silence, read-back shown median 2.16 s (p90 2.37), over the 1.5 s median; first audio 2.34 s. 0 early read-backs; 240 of 240 transcripts equal to T1's. The page is rendered in-process (written to disk), not painted in a browser. The run is under the guard's original swap rule (since the first check); the rolling 10-minute window decided 2026-11-26 by Zahary Karadjov applies to later benches (a1ef81f8b6a). Open for the operator: which end of input R1's threshold is defined on (vuc-second-wave-results-2026-11-26.md, R1-1)
+      allowed_mocks: none for the run; unit tests fake the endpoints (tests/test_r1.py header)
 
 ** VUC-R2: End of input (Voice-Read-Back.md, Q-B8)
    :PROPERTIES:
@@ -1190,38 +1197,40 @@
 
 ** VUC-I1: Intent parsing (Voice-Dictation-Intents.md)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-T1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Parsing for memos, channel messages and wakes
+    - [x] Parsing for memos, channel messages and wakes: =PoC/voice-mode/intents/intents.py= (one schema-constrained call; drafts never approved by the parse), bench =i1_bench.py=
 
 *** Verification
-    - test_name: vuc_i1_intent_accuracy
-      description: Intent accuracy on a pre-registered fixture of feedback, task, project, spec and question utterances
+    - test_name: python3 PoC/voice-mode/intents/check_i1_results.py PoC/voice-mode/intents/results/2026-11-25-m4-i1.json
+      description: vuc_i1_intent_accuracy. Intent accuracy on a pre-registered fixture of feedback, task, project, spec and question utterances
       threshold: ≥ 90 % intent accuracy on a pre-registered fixture of 100 utterances, 20 per intent for the five intents the spec's Measurements names (feedback, task, project, spec, question); 0 project or spec drafts approved by the parse alone; gpu-server-001's llama.cpp, read-only; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: passing 2026-11-26 on m4 (checker exit 0). 100 pre-registered utterances (719c7f5e545; memos 35, channel messages 34, wakes 31; 20 per intent): text run 2026-11-25 99/100, spoken run 2026-11-26 (say -o, voice-stt on gpu-server-002, median 0.58 s) 98/100; 0 project or spec drafts approved, all 6 approval requests declined; parse latency median 0.88 s (p90 1.04 s). Misses, both wakes: i1u100 (a choice the waiting flaky-ci-fix session asked for, read as its feedback, both runs) and i1u018 (STT heard "docs sweep" as "docs suite", spoken run). Classifier: one call to gpu-server-001's Qwen (temperature 0, seed 1234) with a schema allowing only the five intents. Pre-registered reading: the threshold applies to each run and both must pass (put to the operator; the verdict is the same either way). Synthetic fixture: confirmed in real use only when a parsing surface ships (VUC-T7)
+      allowed_mocks: none for the runs; unit tests fake the endpoint (tests/ headers)
 
 *** Outstanding Tasks
     - [x] Pre-register the threshold in this file before the run; the operator approves it (approved 2026-11-25 by Zahary Karadjov)
 
 ** VUC-I2: Structuring (Voice-Dictation-Intents.md, Q-B6)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VUC-T1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] TaskDraft structuring for projects, specs and long dictations
+    - [x] TaskDraft structuring for projects, specs and long dictations: =PoC/voice-mode/intents/structuring.py=, bench =i2_bench.py=
 
 *** Verification
-    - test_name: vuc_i2_taskdraft_field_accuracy
-      description: Field accuracy against a key, and the latency
+    - test_name: python3 PoC/voice-mode/intents/check_i2_results.py PoC/voice-mode/intents/results/2026-11-25-m4-i2.json
+      description: vuc_i2_taskdraft_field_accuracy. Field accuracy against a key, and the latency
       threshold: ≥ 85 % of key fields right on 20 pre-registered dictations; 0 invented fields (a field value not in the dictation or its context); latency p90 ≤ 10 s; gpu-server-001's llama.cpp, read-only; approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr; vuc-second-wave-proposal-2026-11-23.md and vuc-first-wave-answers-2026-11-22.md, 2026-11-25 section), as a starting point revisable by evidence in VUC-F1
-      status: pending
+      status: passing 2026-11-25 on m4 (checker exit 0). 20 pre-registered dictations (dd4b55d1fd6; 7 projects, 7 specs, 6 long tasks; 7 TaskDraft fields each): 132 of 140 key fields right (94.3 %), 0 invented values, 0 failed calls; latency median 1.96 s (p10 1.75, p90 2.44). 7 of the 8 misses are constraints filed as requirements; the 8th is a key flaw ("write" matching "Write the spec"), counted as pre-registered. Backend: the structuring prompt on gpu-server-001's Qwen, because local-manager is not runnable code (=crates/ah-voice/src/manager_call.rs= is a scripted mock without the spec's fields). gpu-server-001 load 79-82 (a shared CI host; one development call took 16 s). Synthetic fixture: confirmed in real use only when structuring ships
+      allowed_mocks: none for the run; unit tests fake the endpoint (tests/ headers)
 
 ** VUC-I3: OK commit paths in the product (Voice-Dictation-Intents.md)
    :PROPERTIES:

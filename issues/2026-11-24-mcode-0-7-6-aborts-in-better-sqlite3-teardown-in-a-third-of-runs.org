@@ -48,6 +48,17 @@
   else raises the abort rate under it is not established. The two real-agent
   tests stay off the landing branch until it is.
 
+* Follow-up (2026-11-25): the approval gate in the TUI
+
+  Four TUI runs in a fresh synthetic data dir with =permissionMode: default=
+  (=Ask=), each scripted to answer the prompt =remove old.log= with a =bash=
+  call =rm old.log=, died of this assertion as the turn started (=Loading=
+  shown, no approval prompt rendered, =old.log= left in place); the
+  captures are 80x24 =pyte= frames from a PTY, run outside the recorder. In
+  other runs of the same setup, a harmless =bash= call that =Ask= mode runs
+  without a prompt completed, as did =ask_user= turns under =bypassPermissions=. The
+  approval prompt's capture (MiniMax Code campaign M1) waits on this issue.
+
 * Expected
 
   Every run exits with the status of the turn; teardown never aborts.

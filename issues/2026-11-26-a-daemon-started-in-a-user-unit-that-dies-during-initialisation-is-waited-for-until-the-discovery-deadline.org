@@ -1,0 +1,69 @@
+#+TITLE: A daemon started in a user unit that dies during initialisation is waited for until the discovery deadline
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =session-migration= at =58007169621= on nixos-ci-bare-003 (Linux, systemd user manager); introduced by =348dfc217f1= ("feat(daemon): start the on-demand daemon in a capped user unit"), not by the AD-AREQ10 socket move =be576f55a91=
+  :area: =crates/ah-server/src/client.rs= (=production_spawn=: a daemon =daemon_placement::start= placed in a unit returns =Ok(None)=, no readiness waiter); =ensure_daemon_running_after_lock= (the =None= arm: =wait_for_pid_file(deadline)=); =crates/ah-server/src/daemon_placement.rs=
+  :spec: =specs/Auto-Daemonization.md= § On-demand spawn ("A daemon that exits during initialisation, before it signals readiness, is respawned a bounded number of times (5)"); =specs/Process-Memory-Bounds.md= § Placement, "Readiness"
+  :owner: AH-IDLE-CPU MEM4 (landing branch =ah-mem-cap=), Process-Memory-Bounds PMB-AREQ4 (=[status:partial]=), whose placement change this is
+  :END:
+
+* Observed
+
+  On Linux with a user manager the on-demand daemon is started as a transient
+  user service (PMB-AREQ4). =daemon_placement::start= returns the unit's
+  daemon pid, but =production_spawn= discards it and returns =Ok(None)=:
+  "Readiness is then observed by PID-file polling: the readiness pipe does
+  not cross =systemd-run=". The caller's =None= arm is
+  =wait_for_pid_file(&opts.pid_file_path, deadline)=, which polls for the
+  PID file and nothing else. A daemon that exits during initialisation never
+  writes the PID file, so the spawner waits out the whole discovery budget
+  (120 s) holding the per-PID-file spawn lock, and the bounded respawn the
+  spec promises never happens. Before the change the detached child's
+  readiness pipe reported its death within about a second
+  (=ReadinessOutcome::Died=) and it was respawned.
+
+  The direct-route ACP wrapper waiting for that daemon's task-manager socket
+  sees the spawn lock held the whole time (=DaemonStartState::Starting=), so
+  its own give-up rules (=DAEMON_ABSENCE_GRACE=,
+  =DAEMON_ENDED_START_ATTEMPTS_LIMIT= in =crates/ah-tui/src/acp_client.rs=)
+  never fire, and it too waits out its 120 s budget.
+
+  =test_a_cold_recorded_acp_launch_fails_promptly_when_its_daemon_dies=
+  (=tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs=)
+  fails on it: the launch's daemon database is unopenable, and the test
+  requires the launch to fail within =DEAD_DAEMON_FAILURE_BUDGET= (75 s).
+
+* Evidence (nixos-ci-bare-003, 2026-11-26, load 45-80 from other jobs)
+
+  - The test, unchanged, at =760bee3889c= (parent of the socket move, before
+    =348dfc217f1= too): passed twice, 29.0 s and 23.4 s.
+  - The test at =58007169621= (both changes): failed three times, 132.4 s,
+    133.2 s and 136.1 s, each with "waited 120.0s for the daemon (PID file …)
+    to bind it; timed out while the daemon was still absent".
+  - The same launch by hand (=~/ah-nsm-linux/repro-cold.sh= on 003), with the
+    daemon's spawn and instance locks sampled every 0.5 s:
+    - =760bee3889c=: 28.2 s; the spawn lock is taken and released around
+      repeated short-lived daemons; the wrapper reports "2 attempts to start
+      one have ended without a daemon running".
+    - =58007169621=: 134.0 s; one daemon starts at 6 s and exits on the
+      database error at 7 s (its log ends in "opening daemon DB for session
+      reconciliation"), then the spawn lock stays held from 7.0 s to 126.8 s
+      with no daemon process at all; the recorder logs "started the daemon
+      in a user unit of its own" and, 120 s later, "timed out waiting for
+      daemon PID file".
+    - =58007169621= with =AH_DAEMON_PLACEMENT=detached=: 23.3 s, failing as
+      the test expects; with =AH_DAEMON_PLACEMENT=unit=: 132.2 s.
+
+* Expected
+
+  A spawner that placed the daemon in a unit learns of that daemon's death
+  during initialisation as promptly as it does for a detached child, and the
+  bounded respawn of § On-demand spawn applies to it. =daemon_placement::start=
+  already returns the pid; a readiness waiter that watches that pid (a pidfd,
+  or =kill(pid, 0)= between PID-file polls; the unit's own state through the
+  user manager is the alternative) can report =Died= in place of the pipe.
+  =specs/Process-Memory-Bounds.md= § Placement, "Readiness", should then say
+  how death is observed, not only how readiness is.

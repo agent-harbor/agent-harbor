@@ -1264,6 +1264,44 @@ mod unit_tests {
         assert!(shell_event.may_modify_fs, "Grok Shell may modify fs");
     }
 
+    /// Documents MiniMax Code's native tool names for expected-event
+    /// extraction (MiniMax Code campaign M20): `read` and `web_fetch` leave the
+    /// filesystem alone; `write`, `edit` and `bash` may change it.
+    #[test]
+    fn test_minimax_code_expected_event_tool_names() {
+        let event = |id: &str, index: usize, name: &str, args: serde_json::Value| {
+            ExpectedEvent::new(
+                id.to_string(),
+                index,
+                name.to_string(),
+                args,
+                ApiFormat::Anthropic,
+            )
+        };
+        for (name, args) in [
+            ("read", json!({"path": "src/main.rs"})),
+            ("web_fetch", json!({"url": "https://example.com"})),
+        ] {
+            assert!(
+                !event("toolu_mcode_ro", 0, name, args).may_modify_fs,
+                "MiniMax Code {name} should not modify fs"
+            );
+        }
+        for (name, args) in [
+            ("write", json!({"path": "out.txt", "content": "hello"})),
+            (
+                "edit",
+                json!({"file_path": "/w/out.txt", "old_string": "a", "new_string": "b"}),
+            ),
+            ("bash", json!({"command": "cargo test"})),
+        ] {
+            assert!(
+                event("toolu_mcode_rw", 1, name, args).may_modify_fs,
+                "MiniMax Code {name} may modify fs"
+            );
+        }
+    }
+
     /// Test expected event scenarios exist.
     #[test]
     fn test_expected_event_scenarios_exist() {

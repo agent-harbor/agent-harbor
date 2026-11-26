@@ -97,7 +97,7 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
   let button: HTMLButtonElement | undefined;
   let panel: HTMLDivElement | undefined;
 
-  const { selection } = useTheme();
+  const { selection, theme } = useTheme();
   const submenuId = `${panelId}-themes`;
   let themeRow: HTMLButtonElement | undefined;
   let submenu: HTMLDivElement | undefined;
@@ -106,7 +106,8 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
   const [placement, setPlacement] = createSignal<SubmenuPosition | undefined>();
   const settingName = () => {
     const current = selection();
-    return current === 'system' ? 'System' : themeInfo(current).name;
+    // `system` names the theme it shows now (Themes.md THM-5): "System → Graphite".
+    return current === 'system' ? `System → ${themeInfo(theme()).name}` : themeInfo(current).name;
   };
 
   /** The panel's entries in arrow-key order: the links and the Theme row. */

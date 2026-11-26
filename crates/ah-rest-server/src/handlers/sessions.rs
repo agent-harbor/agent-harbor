@@ -5417,6 +5417,9 @@ pub async fn list_sessions(
     // The `running` sessions whose recorder has not reconnected since this
     // daemon started (`specs/Live-Upgrades.md` OD-5).
     state.reconnect_window.attach(&mut filtered_sessions);
+    // Each running session's checkpoint report as its runner last repeated
+    // it: repetitions are noted in memory, not recorded (R1).
+    state.checkpoint_liveness.attach(&mut filtered_sessions);
     // The running sessions whose runner is on an older build than the
     // installed one, or with an agent upgrade pending
     // (`specs/Live-Upgrades.md` § Display).
@@ -6263,6 +6266,10 @@ pub async fn session_view(
     // (`specs/Live-Upgrades.md` OD-5).
     state
         .reconnect_window
+        .attach(std::slice::from_mut(&mut internal_session.session));
+    // Its checkpoint report as its runner last repeated it (R1).
+    state
+        .checkpoint_liveness
         .attach(std::slice::from_mut(&mut internal_session.session));
     // Whether its runner is on an older build than the installed one, or an
     // agent upgrade is pending (`specs/Live-Upgrades.md` § Display).

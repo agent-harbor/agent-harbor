@@ -104,8 +104,20 @@ pub const ACCOUNT_LIMITS_WRITE_SCOPE: &str = "account-limits:write";
 /// (`specs/LLM-Request-Capture.md` LRC-AREQ1).
 pub const LLM_USAGE_WRITE_SCOPE: &str = "llm-usage:write";
 
+/// The scope that lets a proxy service token read one account's limit
+/// history, `GET /api/v1/account-limits/{account_id}/history`, and no other
+/// route of the `account-limits` data source: the remote proxy's
+/// unspent-limits-loss exporter reads it (`specs/Loss-Metrics.md` § Design,
+/// "Hub history read"; milestone LSM2b). The data-auth layer of the server
+/// checks it (`ah_rest_server::data_auth`); a write scope does not read.
+pub const ACCOUNT_LIMITS_READ_SCOPE: &str = "account-limits:read";
+
 /// Every scope a proxy service token may carry.
-pub const SERVICE_TOKEN_SCOPES: &[&str] = &[ACCOUNT_LIMITS_WRITE_SCOPE, LLM_USAGE_WRITE_SCOPE];
+pub const SERVICE_TOKEN_SCOPES: &[&str] = &[
+    ACCOUNT_LIMITS_WRITE_SCOPE,
+    ACCOUNT_LIMITS_READ_SCOPE,
+    LLM_USAGE_WRITE_SCOPE,
+];
 
 /// A stored token (never its value).
 #[derive(Debug, Clone, PartialEq, Eq)]
