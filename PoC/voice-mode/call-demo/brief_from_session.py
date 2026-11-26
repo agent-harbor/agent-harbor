@@ -260,6 +260,28 @@ def situation(session: Session, question: SessionQuestion, snap: Snapshot, *, ki
     return record
 
 
+@dataclass
+class Written:
+    markdown: str  # the brief, its plain words first
+    summary: str  # the talker summary, led by the plain words
+    tokens: int  # the talker item's tokens
+    within_limit: bool
+
+
+def write(client, record: dict, kind: str, count) -> Written:
+    """The model's part (../brief/writer.py): the brief, its plain words
+    (../brief/plain.py: no identifiers, inserted first), then the talker
+    summary, which leads with the plain words. `count` gives a summary's
+    talker tokens."""
+    import plain as pl  # noqa: PLC0415 - the writer's modules, beside ../brief
+    import writer  # noqa: PLC0415
+
+    brief, markdown, _secs = writer.write_brief(client, record)
+    markdown = pl.with_plain(markdown, writer.write_plain(client, markdown, brief))
+    summary, tokens, within, _attempts, _ = writer.write_summary(client, markdown, kind, count)
+    return Written(markdown=markdown, summary=summary, tokens=tokens, within_limit=within)
+
+
 def _write_private(path: Path, text: str):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -298,19 +320,16 @@ def main(argv=None) -> int:
     if opts.situation_only:
         return 0
 
-    import writer  # noqa: PLC0415 - the model's client only when a brief is written
-    from llm import Client  # noqa: PLC0415
+    from llm import Client  # noqa: PLC0415 - the model's client only when a brief is written
     from tokens import TalkerTokenizer  # noqa: PLC0415
 
     client = Client(opts.llm) if opts.llm else Client()
-    _brief, markdown, _secs = writer.write_brief(client, record)
-    tokenizer = TalkerTokenizer()
-    summary, tokens, within, _attempts, _ = writer.write_summary(client, markdown, opts.kind,
-                                                                 tokenizer.talker_item_tokens)
-    _write_private(out / "brief.md", markdown)
-    _write_private(out / "summary.txt", summary)
-    print(f"brief.md, summary.txt ({tokens} talker tokens{'' if within else ', OVER the limit'}) in {out}")
-    return 0 if within else 2
+    written = write(client, record, opts.kind, TalkerTokenizer().talker_item_tokens)
+    _write_private(out / "brief.md", written.markdown)
+    _write_private(out / "summary.txt", written.summary)
+    print(f"brief.md, summary.txt ({written.tokens} talker tokens"
+          f"{'' if written.within_limit else ', OVER the limit'}) in {out}")
+    return 0 if written.within_limit else 2
 
 
 if __name__ == "__main__":

@@ -152,3 +152,42 @@ def test_the_situation_record_is_the_sessions_question_with_its_context(tmp_path
     import writer
     assert writer.writer_input(record) == {k: record[k] for k in ("id", "kind", "urgency_reason", "input")}
     json.dumps(record)  # serialisable as the writer sends it
+
+
+def test_the_brief_is_written_with_plain_words_first_and_a_summary_that_leads_with_them(tmp_path):
+    """The model step: the brief, its plain words (no identifiers), then the
+    talker summary, which leads with the plain words (../brief/plain.py)."""
+    from llm import Client
+
+    replies = [
+        json.dumps({"title": "Standby logins", "situation": "FX-Q1 asks how the standby proxy gets logins.",
+                    "questions": [{"question": "How should the standby get logins?",
+                                   "options": [{"label": "A", "description": "Second login per account."},
+                                               {"label": "B", "description": "Shadow copy."}],
+                                   "recommendation": "A", "reason": "No shared refresh token."}],
+                    "expected_questions": [{"question": "What is Q59?", "answer": "One holder per token."}],
+                    "facts": {"identifiers": ["FX-Q1", "Q59"], "figures": ["one holder per refresh token"]},
+                    "not_known": ["The provider check (FX-M0)."]}),
+        json.dumps({"situation": "If the main login proxy stops, the backup needs its own way to stay signed in.",
+                    "why_it_matters": "Without it, every agent loses its logins when the main proxy is down.",
+                    "options": [{"label": "A", "meaning": "You sign in once more per account for the backup."},
+                                {"label": "B", "meaning": "The backup borrows a copy, which can lock everyone out."}],
+                    "recommendation": "Sign in once more: nothing is shared, so nothing can break both."}),
+        "This call is about the backup login proxy.",
+    ]
+    sent = []
+
+    def transport(body):
+        sent.append(body)
+        return {"choices": [{"message": {"content": replies.pop(0)}, "finish_reason": "stop"}], "usage": {}}
+
+    root = snapshot(tmp_path)
+    session = bfs.find_session(bfs.parse_harvest(HARVEST), "host-a:ai:23")
+    snap = bfs.Snapshot(root=root, repo="agent-harbor", revision="1541b88988d0", taken_at="2026-11-26T10:30:21Z",
+                        workspace="/home/u/ws")
+    record = bfs.situation(session, session.questions[0], snap)
+    written = bfs.write(Client(transport=transport), record, "call_request", count=lambda s: len(s.split()))
+    assert len(sent) == 3 and replies == []
+    assert written.markdown.index("## In plain words") < written.markdown.index("## Situation")
+    assert written.summary.index("main login proxy") < written.summary.index("This call is about")
+    assert written.within_limit
