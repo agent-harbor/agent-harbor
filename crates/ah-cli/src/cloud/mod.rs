@@ -8,10 +8,12 @@
 //! * [`commands`]: `ah cloud list|status|log|send|watch|approve|land`;
 //! * [`watch`]: the CLD-M4 watcher (`watch`) and `approve`;
 //! * [`policy`]: the repository policy `approve` applies;
-//! * [`land`]: what `ah cloud land` runs in a checkout (CLD-AREQ9).
+//! * [`land`]: what `ah cloud land` runs in a checkout (CLD-AREQ9);
+//! * [`launch`]: `ah cloud preflight` and `ah cloud launch` (CLD-M3).
 
 pub mod commands;
 pub mod land;
+pub mod launch;
 pub mod policy;
 pub mod registry;
 pub mod watch;

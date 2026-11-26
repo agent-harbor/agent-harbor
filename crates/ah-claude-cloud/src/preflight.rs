@@ -1,0 +1,735 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah cloud preflight`: the per-account checks before a batch
+//! (`specs/3rd-Party-Agents/Claude-Code-Web.md` § "`ah cloud preflight`
+//! (CLD-AREQ5)").
+//!
+//! The checks run in a fixed order, each under a stable name
+//! ([`LOGIN`], [`GITHUB`], [`REPO_ACCESS`], [`CANARY`], [`HEADROOM`]). The
+//! first failure ends the account's preflight: the checks after it are
+//! `skipped`, and the record names the failed check.
+//!
+//! [`run_preflight`] runs them over a [`PreflightEnv`], which supplies the
+//! account's login, the API client, the canary (launched through the
+//! launcher by the caller, because it needs the host gate and the
+//! registry) and the account's usage reading. The evaluation of each answer
+//! is a pure function here, so it is tested on its own.
+
+use std::future::Future;
+
+use ah_domain_types::cloud_account::{
+    CloudAccountUsageRecord, CloudCheckStatus, CloudPreflightCheck, CloudPreflightRecord,
+    MAX_CHECK_DETAIL_CHARS,
+};
+use serde_json::Value;
+
+use crate::api::Event;
+use crate::client::{CloudClient, GithubConnection, RepoAccess};
+use crate::error::CloudError;
+use crate::login::{AccountLogin, LoginError};
+use crate::repo_url::repo_identity;
+use crate::state::CloudState;
+use crate::usage::{SessionShare, staleness, window_has_headroom};
+
+/// The login check.
+pub const LOGIN: &str = "login";
+/// The GitHub-connection check.
+pub const GITHUB: &str = "github";
+/// The repository-access check.
+pub const REPO_ACCESS: &str = "repo-access";
+/// The canary push-and-delete check.
+pub const CANARY: &str = "canary";
+/// The usage-headroom check.
+pub const HEADROOM: &str = "headroom";
+/// Every check, in the order it runs.
+pub const CHECKS: [&str; 5] = [LOGIN, GITHUB, REPO_ACCESS, CANARY, HEADROOM];
+
+/// What one check found: `Ok(detail)` passes, `Err(detail)` fails.
+pub type CheckOutcome = Result<String, String>;
+
+/// The branch the canary of `account` pushes and deletes.
+pub fn canary_branch(account: &str) -> String {
+    format!("claude/canary-{account}")
+}
+
+/// The canary session's task (spec § `ah cloud preflight`, `canary`).
+pub fn canary_prompt(account: &str) -> String {
+    let branch = canary_branch(account);
+    format!(
+        "This is an Agent Harbor preflight canary; change no file. Run exactly these steps \
+         and nothing else: (1) `git fetch origin` and find the remote's default branch; \
+         (2) `git push origin refs/remotes/origin/<default branch>:refs/heads/{branch}` to \
+         push that branch's tip under the name {branch}; (3) `git push origin --delete {branch}`; \
+         (4) reply with one line: CANARY DONE, or CANARY FAILED and the reason."
+    )
+}
+
+/// The probe session's task (spec § Depletion policy, "The probe").
+pub const PROBE_PROMPT: &str = "This is an Agent Harbor usage probe. Change nothing and run no command; reply with the single word OK.";
+
+/// `login`: the material, then one page of sessions read with it.
+pub fn evaluate_login(
+    login: Result<&AccountLogin, &LoginError>,
+    list: Option<&Result<(), CloudError>>,
+    now_ms: i64,
+) -> CheckOutcome {
+    let login = login.map_err(ToString::to_string)?;
+    let missing = login.missing_scopes();
+    if !missing.is_empty() {
+        return Err(format!(
+            "the login lacks the scope {} (a full claude.ai login is needed, not a setup-token)",
+            missing.join(", ")
+        ));
+    }
+    if login.is_expired(now_ms) {
+        return Err("the login has expired".to_owned());
+    }
+    if login.organization_uuid.is_none() {
+        return Err("the account's .claude.json names no organizationUuid".to_owned());
+    }
+    match list {
+        Some(Ok(())) => Ok("full login; the session list answers".to_owned()),
+        Some(Err(e)) => Err(format!("the session list failed: {e}")),
+        None => Err("the session list was not read".to_owned()),
+    }
+}
+
+/// `github`: the account's GitHub connection.
+pub fn evaluate_github(answer: &Result<GithubConnection, CloudError>) -> CheckOutcome {
+    match answer {
+        Ok(c) if c.is_authenticated => Ok(format!(
+            "GitHub connected ({})",
+            c.auth_source.as_deref().unwrap_or("source not given")
+        )),
+        Ok(_) => Err(
+            "the claude.ai account has no GitHub connection (connect it at https://claude.ai/code/onboarding)"
+                .to_owned(),
+        ),
+        Err(e) => Err(format!("the GitHub connection could not be read: {e}")),
+    }
+}
+
+/// `repo-access` for one repository (`host/owner/name`). `token_synced` is
+/// the `github` check's answer: the CLI accepts a synced token where the app
+/// is not installed.
+pub fn evaluate_repo_access(
+    repo: &str,
+    answer: &Result<RepoAccess, CloudError>,
+    token_synced: bool,
+) -> CheckOutcome {
+    match answer {
+        Ok(RepoAccess::AppInstalled) => Ok(format!("{repo}: app installed")),
+        Ok(RepoAccess::AppNotInstalled) if token_synced => {
+            Ok(format!("{repo}: app not installed; GitHub token synced"))
+        }
+        Ok(RepoAccess::AppNotInstalled) => Err(format!(
+            "{repo}: the Claude GitHub app is not installed and no GitHub token is synced"
+        )),
+        Ok(RepoAccess::Undetermined) => Err(format!(
+            "{repo}: the app's install state is undetermined (failing closed; retry later)"
+        )),
+        Ok(RepoAccess::GithubNotConnected) => Err(format!(
+            "{repo}: the claude.ai account has no GitHub connection"
+        )),
+        Ok(RepoAccess::RepoNotFound) => Err(format!(
+            "{repo}: GitHub shows no such repository to the account"
+        )),
+        Ok(RepoAccess::Refused { status, message }) => {
+            Err(format!("{repo}: HTTP {status}: {message}"))
+        }
+        Err(e) => Err(format!("{repo}: {e}")),
+    }
+}
+
+/// What the canary session ended as.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanaryRun {
+    /// The session id, when one was created.
+    pub session_id: Option<String>,
+    /// The state it stopped in, `None` when it did not stop in time.
+    pub state: Option<CloudState>,
+    /// `current_branches` names the canary branch.
+    pub branch_recorded: bool,
+    /// Its events show a successful push of the canary branch.
+    pub push_seen: bool,
+    /// `git ls-remote` still lists the canary branch.
+    pub branch_still_listed: bool,
+}
+
+/// `canary`: `launch` is the launch's outcome (`Err` names why it failed or
+/// was refused), `run` what followed.
+pub fn evaluate_canary(account: &str, run: Result<&CanaryRun, &str>) -> CheckOutcome {
+    let branch = canary_branch(account);
+    let run = run.map_err(|why| format!("the canary launch failed: {why}"))?;
+    let id = run.session_id.as_deref().unwrap_or("(no session)");
+    match run.state {
+        None => return Err(format!("the canary session {id} did not stop in time")),
+        Some(CloudState::Finished | CloudState::Idle) => {}
+        Some(CloudState::WaitingGithub) => {
+            return Err(format!(
+                "the canary session {id} cannot push: it waits on the repository-attach approval"
+            ));
+        }
+        Some(other) => {
+            return Err(format!("the canary session {id} ended {}", other.as_str()));
+        }
+    }
+    if !(run.branch_recorded || run.push_seen) {
+        return Err(format!("the canary session {id} did not push {branch}"));
+    }
+    if run.branch_still_listed {
+        return Err(format!(
+            "the canary session {id} pushed {branch} but did not delete it"
+        ));
+    }
+    Ok(format!("session {id} pushed and deleted {branch}"))
+}
+
+/// Whether `events` show a successful push of `branch`: a tool call whose
+/// command holds `push` and the branch (and is not a deletion), answered by
+/// a tool result that is not an error.
+pub fn canary_push_seen(events: &[Event], branch: &str) -> bool {
+    let mut pushes: Vec<String> = Vec::new();
+    for event in events {
+        let Some(Value::Array(blocks)) = event.payload.pointer("/message/content") else {
+            continue;
+        };
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool_use") => {
+                    let command = block.pointer("/input/command").and_then(Value::as_str);
+                    let id = block.get("id").and_then(Value::as_str);
+                    if let (Some(command), Some(id)) = (command, id) {
+                        let deletes = command.contains("--delete") || command.contains(" :refs/");
+                        if command.contains("push") && command.contains(branch) && !deletes {
+                            pushes.push(id.to_owned());
+                        }
+                    }
+                }
+                Some("tool_result") => {
+                    let id = block.get("tool_use_id").and_then(Value::as_str);
+                    let error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                    if !error && id.is_some_and(|id| pushes.iter().any(|p| p == id)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// The newest `rate_limit_event` of `events` with its `created_at` in epoch
+/// ms (the reading's observation time).
+pub fn newest_rate_limit(events: &[Event]) -> Option<(&Value, Option<i64>)> {
+    events
+        .iter()
+        .filter(|e| e.kind() == Some("rate_limit_event"))
+        .max_by_key(|e| e.sequence_num)
+        .map(|e| {
+            (
+                e.payload.get("rate_limit_info").unwrap_or(&Value::Null),
+                e.created_at.as_deref().and_then(crate::api::timestamp_ms),
+            )
+        })
+}
+
+/// `headroom` (spec § `ah cloud preflight`): the `seven_day` window keeps
+/// the floor after the batch, the `five_hour` window has headroom above it.
+pub fn evaluate_headroom(
+    reading: Option<&CloudAccountUsageRecord>,
+    batch_size: u32,
+    floor: f64,
+    share: &SessionShare,
+    now_ms: i64,
+) -> CheckOutcome {
+    if let Some(stale) = staleness(reading, now_ms) {
+        return Err(stale.describe());
+    }
+    let reading = reading.ok_or_else(|| "no usage reading".to_owned())?;
+    let (Some(five), Some(seven)) = (&reading.five_hour, &reading.seven_day) else {
+        return Err("the usage reading lacks a window".to_owned());
+    };
+    if !window_has_headroom(five, floor) {
+        return Err(format!(
+            "five_hour at {:.1}% ({}) leaves no headroom above the floor {:.1}%",
+            five.utilization * 100.0,
+            if five.status.is_empty() {
+                "no status"
+            } else {
+                &five.status
+            },
+            floor * 100.0
+        ));
+    }
+    let after = seven.utilization + f64::from(batch_size) * share.value;
+    if seven.status == crate::usage::REJECTED || !crate::usage::above_floor(after, floor) {
+        return Err(format!(
+            "seven_day at {:.1}% plus {batch_size} sessions × {:.2}% ({}) leaves no headroom above the floor {:.1}%",
+            seven.utilization * 100.0,
+            share.value * 100.0,
+            share.source,
+            floor * 100.0
+        ));
+    }
+    Ok(format!(
+        "five_hour {:.1}%, seven_day {:.1}% → {:.1}% after {batch_size} sessions × {:.2}% ({}); floor {:.1}%",
+        five.utilization * 100.0,
+        seven.utilization * 100.0,
+        after * 100.0,
+        share.value * 100.0,
+        share.source,
+        floor * 100.0
+    ))
+}
+
+/// What a preflight runs with (module docs).
+pub trait PreflightEnv {
+    /// The current time, epoch ms.
+    fn now_ms(&self) -> i64;
+    /// The account's login.
+    fn login(&self, account: &str) -> Result<AccountLogin, LoginError>;
+    /// An API client reading the token of `login`'s config dir.
+    fn client(&self, login: &AccountLogin) -> Result<CloudClient, CloudError>;
+    /// Launch the canary of `login`'s account and follow it to its end.
+    fn canary(&self, login: &AccountLogin) -> impl Future<Output = Result<CanaryRun, String>>;
+    /// The account's usage reading (the newest of every source), read after
+    /// the canary.
+    fn reading(&self, account: &str) -> impl Future<Output = Option<CloudAccountUsageRecord>>;
+}
+
+/// The input of one account's preflight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreflightRequest {
+    /// The account label.
+    pub account: String,
+    /// The host running it.
+    pub host: String,
+    /// The batch's repository URLs.
+    pub repos: Vec<String>,
+    /// The batch size.
+    pub batch_size: u32,
+    /// The account's headroom floor.
+    pub floor: f64,
+    /// The account's session share.
+    pub share: SessionShare,
+}
+
+/// `text` fitted to a check's detail: one line, bounded, and dropped when it
+/// looks like it holds a secret.
+pub fn fit_detail(text: &str) -> String {
+    let one_line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_CHECK_DETAIL_CHARS)
+        .collect();
+    if ah_domain_types::secret_patterns::contains_secret(&one_line) {
+        "(detail withheld: it looked like it held a secret)".to_owned()
+    } else {
+        one_line
+    }
+}
+
+/// The GitHub owner and name of `repo` (`github.com/owner/name`).
+fn github_owner_name(identity: &str) -> Option<(&str, &str)> {
+    let rest = identity.strip_prefix("github.com/")?;
+    let (owner, name) = rest.split_once('/')?;
+    (!owner.is_empty() && !name.is_empty() && !name.contains('/')).then_some((owner, name))
+}
+
+/// Runs the checks of one account (module docs) and answers its record.
+pub async fn run_preflight<E: PreflightEnv>(
+    env: &E,
+    request: &PreflightRequest,
+) -> CloudPreflightRecord {
+    let mut repos: Vec<String> = request.repos.iter().map(|r| repo_identity(r)).collect();
+    repos.sort();
+    repos.dedup();
+    let mut checks: Vec<CloudPreflightCheck> = Vec::new();
+    let mut failed: Option<&'static str> = None;
+    let mut record =
+        |name: &'static str, outcome: CheckOutcome, failed: &mut Option<&'static str>| {
+            let (status, detail) = match outcome {
+                Ok(detail) => (CloudCheckStatus::Passed, detail),
+                Err(detail) => {
+                    *failed = Some(name);
+                    (CloudCheckStatus::Failed, detail)
+                }
+            };
+            checks.push(CloudPreflightCheck {
+                name: name.to_owned(),
+                status,
+                detail: fit_detail(&detail),
+            });
+        };
+
+    // login
+    let login = env.login(&request.account);
+    let mut client = None;
+    let list = match &login {
+        Ok(l) if l.missing_scopes().is_empty() && l.organization_uuid.is_some() => {
+            match env.client(l) {
+                Ok(c) => {
+                    let answer = c.list_sessions_page(None, &[]).await.map(|_| ());
+                    client = Some(c);
+                    Some(answer)
+                }
+                Err(e) => Some(Err(e)),
+            }
+        }
+        _ => None,
+    };
+    record(
+        LOGIN,
+        evaluate_login(login.as_ref(), list.as_ref(), env.now_ms()),
+        &mut failed,
+    );
+
+    // github
+    let mut token_synced = false;
+    if failed.is_none() {
+        if let (Ok(login), Some(client)) = (&login, &client) {
+            let org = login.organization_uuid.as_deref().unwrap_or_default();
+            let answer = client.github_connection(org).await;
+            token_synced = matches!(&answer, Ok(c) if c.is_authenticated);
+            record(GITHUB, evaluate_github(&answer), &mut failed);
+        }
+    }
+
+    // repo-access
+    if failed.is_none() {
+        if let (Ok(login), Some(client)) = (&login, &client) {
+            let org = login.organization_uuid.as_deref().unwrap_or_default();
+            let mut passed = Vec::new();
+            let mut outcome: CheckOutcome = Ok(String::new());
+            if repos.is_empty() {
+                outcome = Err("no repository was given".to_owned());
+            }
+            for repo in &repos {
+                let answer = match github_owner_name(repo) {
+                    Some((owner, name)) => client.repo_access(org, owner, name).await,
+                    None => {
+                        outcome = Err(format!("{repo}: not a github.com repository"));
+                        break;
+                    }
+                };
+                match evaluate_repo_access(repo, &answer, token_synced) {
+                    Ok(detail) => passed.push(detail),
+                    Err(detail) => {
+                        outcome = Err(detail);
+                        break;
+                    }
+                }
+            }
+            record(REPO_ACCESS, outcome.map(|_| passed.join("; ")), &mut failed);
+        }
+    }
+
+    // canary
+    if failed.is_none() {
+        if let Ok(login) = &login {
+            let run = env.canary(login).await;
+            record(
+                CANARY,
+                evaluate_canary(&request.account, run.as_ref().map_err(String::as_str)),
+                &mut failed,
+            );
+        }
+    }
+
+    // headroom
+    if failed.is_none() {
+        let reading = env.reading(&request.account).await;
+        record(
+            HEADROOM,
+            evaluate_headroom(
+                reading.as_ref(),
+                request.batch_size,
+                request.floor,
+                &request.share,
+                env.now_ms(),
+            ),
+            &mut failed,
+        );
+    }
+
+    let failed_name = failed;
+    for name in CHECKS {
+        if !checks.iter().any(|c| c.name == name) {
+            checks.push(CloudPreflightCheck {
+                name: name.to_owned(),
+                status: CloudCheckStatus::Skipped,
+                detail: format!("after {} failed", failed_name.unwrap_or("an earlier check")),
+            });
+        }
+    }
+    CloudPreflightRecord {
+        account: request.account.clone(),
+        host: request.host.clone(),
+        checked_at_ms: env.now_ms(),
+        passed: failed_name.is_none(),
+        failed_check: failed_name.unwrap_or_default().to_owned(),
+        repos,
+        batch_size: request.batch_size,
+        session_share: request.share.value,
+        session_share_source: request.share.source.clone(),
+        checks,
+    }
+}
+
+/// Why the preflight gate refuses a launch (spec § `ah cloud launch`, step
+/// 2): the stable code and one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateRefusal {
+    /// `no_preflight`, `preflight_failed`, `preflight_stale` or
+    /// `repo_not_preflighted`.
+    pub code: &'static str,
+    /// What it found.
+    pub message: String,
+}
+
+/// The preflight gate: the account's newest preflight record (of any host;
+/// `preflights` newest first) passed, is at most `max_age_ms` old at
+/// `now_ms`, and checked every repository of `repos` (URLs).
+pub fn launch_gate<'a>(
+    preflights: &'a [CloudPreflightRecord],
+    repos: &[String],
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Result<&'a CloudPreflightRecord, GateRefusal> {
+    let newest = preflights.iter().max_by_key(|p| p.checked_at_ms).ok_or_else(|| GateRefusal {
+        code: "no_preflight",
+        message: "the account has no preflight; run `ah cloud preflight` first".to_owned(),
+    })?;
+    if !newest.passed {
+        return Err(GateRefusal {
+            code: "preflight_failed",
+            message: format!(
+                "the account's newest preflight ({} on {}) failed the {} check",
+                newest.checked_at_ms, newest.host, newest.failed_check
+            ),
+        });
+    }
+    let age = now_ms - newest.checked_at_ms;
+    if age > max_age_ms {
+        return Err(GateRefusal {
+            code: "preflight_stale",
+            message: format!(
+                "the account's newest passing preflight is {} minutes old (at most {})",
+                age / 60_000,
+                max_age_ms / 60_000
+            ),
+        });
+    }
+    for repo in repos {
+        let identity = repo_identity(repo);
+        if !newest.repos.contains(&identity) {
+            return Err(GateRefusal {
+                code: "repo_not_preflighted",
+                message: format!("the account's preflight did not check {identity}"),
+            });
+        }
+    }
+    Ok(newest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_domain_types::cloud_account::CloudUsageWindow;
+    use serde_json::json;
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn login(scopes: &[&str]) -> AccountLogin {
+        AccountLogin {
+            account: "a".into(),
+            config_dir: "/x".into(),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            expires_at_ms: Some(NOW + 1),
+            organization_uuid: Some("org".into()),
+        }
+    }
+
+    #[test]
+    fn login_needs_the_full_scope_an_unexpired_token_and_an_answer() {
+        let full = login(&crate::login::REQUIRED_SCOPES);
+        assert!(evaluate_login(Ok(&full), Some(&Ok(())), NOW).is_ok());
+        let setup_token = login(&["user:inference"]);
+        let err = evaluate_login(Ok(&setup_token), None, NOW).unwrap_err();
+        assert!(
+            err.contains("user:profile") && err.contains("setup-token"),
+            "{err}"
+        );
+        assert!(
+            evaluate_login(Ok(&full), Some(&Ok(())), NOW + 1)
+                .unwrap_err()
+                .contains("expired")
+        );
+        let expired = Err(CloudError::LoginExpired {
+            detail: "401".into(),
+        });
+        assert!(evaluate_login(Ok(&full), Some(&expired), NOW).is_err());
+    }
+
+    #[test]
+    fn repo_access_fails_closed() {
+        let ok = Ok(RepoAccess::AppInstalled);
+        assert!(evaluate_repo_access("github.com/o/r", &ok, false).is_ok());
+        let not = Ok(RepoAccess::AppNotInstalled);
+        assert!(evaluate_repo_access("github.com/o/r", &not, false).is_err());
+        assert!(evaluate_repo_access("github.com/o/r", &not, true).is_ok());
+        assert!(
+            evaluate_repo_access("github.com/o/r", &Ok(RepoAccess::Undetermined), true).is_err()
+        );
+        assert!(
+            evaluate_repo_access("github.com/o/r", &Ok(RepoAccess::GithubNotConnected), true)
+                .unwrap_err()
+                .contains("GitHub connection")
+        );
+    }
+
+    #[test]
+    fn the_canary_must_stop_push_and_delete() {
+        let run = |state, recorded, listed| CanaryRun {
+            session_id: Some("session_1".into()),
+            state,
+            branch_recorded: recorded,
+            push_seen: false,
+            branch_still_listed: listed,
+        };
+        assert!(evaluate_canary("a", Ok(&run(Some(CloudState::Finished), true, false))).is_ok());
+        assert!(
+            evaluate_canary("a", Ok(&run(Some(CloudState::WaitingGithub), false, false)))
+                .unwrap_err()
+                .contains("repository-attach")
+        );
+        assert!(
+            evaluate_canary("a", Ok(&run(None, true, false)))
+                .unwrap_err()
+                .contains("in time")
+        );
+        assert!(
+            evaluate_canary("a", Ok(&run(Some(CloudState::Idle), false, false)))
+                .unwrap_err()
+                .contains("did not push")
+        );
+        assert!(
+            evaluate_canary("a", Ok(&run(Some(CloudState::Finished), true, true)))
+                .unwrap_err()
+                .contains("did not delete")
+        );
+        assert!(
+            evaluate_canary("a", Err("no scratch repository"))
+                .unwrap_err()
+                .contains("scratch")
+        );
+    }
+
+    #[test]
+    fn a_push_is_seen_only_with_a_successful_result() {
+        let branch = canary_branch("a");
+        let events = |error: bool| {
+            vec![
+                Event {
+                    payload: json!({"type": "assistant", "message": {"content": [
+                        {"type": "tool_use", "id": "t1", "name": "Bash",
+                         "input": {"command": format!("git push origin refs/remotes/origin/main:refs/heads/{branch}")}},
+                        {"type": "tool_use", "id": "t2", "name": "Bash",
+                         "input": {"command": format!("git push origin --delete {branch}")}}]}}),
+                    ..Event::default()
+                },
+                Event {
+                    payload: json!({"type": "user", "message": {"content": [
+                        {"type": "tool_result", "tool_use_id": "t2", "is_error": false},
+                        {"type": "tool_result", "tool_use_id": "t1", "is_error": error}]}}),
+                    ..Event::default()
+                },
+            ]
+        };
+        assert!(canary_push_seen(&events(false), &branch));
+        assert!(!canary_push_seen(&events(true), &branch));
+    }
+
+    #[test]
+    fn the_launch_gate_needs_a_fresh_pass_covering_every_repository() {
+        let record = |at: i64, passed: bool| CloudPreflightRecord {
+            account: "a".into(),
+            host: "h".into(),
+            checked_at_ms: at,
+            passed,
+            failed_check: if passed { String::new() } else { GITHUB.into() },
+            repos: vec!["github.com/o/a".into(), "github.com/o/b".into()],
+            ..CloudPreflightRecord::default()
+        };
+        let repos = vec!["https://github.com/O/a.git".to_owned()];
+        let hour = 3_600_000;
+        assert_eq!(
+            launch_gate(&[], &repos, NOW, hour).unwrap_err().code,
+            "no_preflight"
+        );
+        assert_eq!(
+            launch_gate(
+                &[record(NOW - 10, true), record(NOW - 5, false)],
+                &repos,
+                NOW,
+                hour
+            )
+            .unwrap_err()
+            .code,
+            "preflight_failed",
+            "the newest record decides"
+        );
+        assert_eq!(
+            launch_gate(&[record(NOW - hour - 1, true)], &repos, NOW, hour)
+                .unwrap_err()
+                .code,
+            "preflight_stale"
+        );
+        assert!(launch_gate(&[record(NOW - hour, true)], &repos, NOW, hour).is_ok());
+        let other = vec!["https://github.com/o/c".to_owned()];
+        assert_eq!(
+            launch_gate(&[record(NOW, true)], &other, NOW, hour).unwrap_err().code,
+            "repo_not_preflighted"
+        );
+    }
+
+    #[test]
+    fn headroom_counts_the_batch_against_the_weekly_window() {
+        let reading = CloudAccountUsageRecord {
+            account: "a".into(),
+            host: "h".into(),
+            observed_at_ms: NOW,
+            source: "session:s".into(),
+            five_hour: Some(CloudUsageWindow {
+                utilization: 0.5,
+                resets_at_ms: Some(NOW + 1),
+                status: "allowed".into(),
+            }),
+            seven_day: Some(CloudUsageWindow {
+                utilization: 0.80,
+                resets_at_ms: Some(NOW + 1),
+                status: "allowed".into(),
+            }),
+        };
+        let share = SessionShare {
+            value: 0.003,
+            source: "configured".into(),
+        };
+        // 0.80 + 40 × 0.003 = 0.92 < 0.95: passes; 60 sessions reach 0.98.
+        assert!(evaluate_headroom(Some(&reading), 40, 0.05, &share, NOW).is_ok());
+        let err = evaluate_headroom(Some(&reading), 60, 0.05, &share, NOW).unwrap_err();
+        assert!(
+            err.contains("seven_day") && err.contains("configured"),
+            "{err}"
+        );
+        assert!(
+            evaluate_headroom(None, 1, 0.05, &share, NOW)
+                .unwrap_err()
+                .contains("no usage reading")
+        );
+        assert!(evaluate_headroom(Some(&reading), 1, 0.05, &share, NOW + 16 * 60_000).is_err());
+    }
+}

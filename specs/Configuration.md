@@ -1771,6 +1771,24 @@ repo = "github.com/metacraft-labs/accounting-pm"
 tools = ["Bash"]
 commands = ["cargo test", "cargo test *"]
 auto = false
+
+[cloud.launch]             # `ah cloud preflight` and `ah cloud launch` (CLD-M3)
+scratch-repo = "https://github.com/example-org/cloud-canary"
+preflight-max-age = "6h"
+canary-timeout = "15m"
+min-spacing = "20s"
+max-in-flight = 1
+max-load = 16.0
+launch-timeout = "3m"
+clones-dir = "~/.local/state/agent-harbor/cloud-clones"
+headroom-floor = 0.05
+session-share = 0.003
+
+[cloud.accounts.zk-example-com]   # one account the launcher may use (CLD-M3)
+claude-config-dir = "~/.local/state/agent-harbor/cloud-accounts/zk-example-com"
+limits-account = "claude:zk-example-com"
+headroom-floor = 0.1
+session-share = 0.004
 ```
 
 The whole `[cloud]` section is read from the user configuration only: a
@@ -1810,6 +1828,36 @@ repository may be allowed to run.
   `false`: the watcher answers a matching request itself). No rule allows
   nothing; `ah cloud approve --deny` needs none. See
   [Claude-Code-Web.md § Approvals](3rd-Party-Agents/Claude-Code-Web.md#approvals-ah-cloud-approve-cld-areq3-cld-areq11).
+- `cloud.launch.scratch-repo`: a repository URL (default none) in which the
+  preflight's canary session pushes and deletes `claude/canary-<account>`.
+  Unset, the `canary` check fails closed and names the key: the preflight
+  never chooses or creates a repository.
+- `cloud.launch.preflight-max-age`: a duration (default `6h`): how old a
+  passing preflight may be for `ah cloud launch`.
+- `cloud.launch.canary-timeout`: a duration (default `15m`): how long the
+  canary, or a usage probe, may take to stop.
+- `cloud.launch.min-spacing`: a duration (default `20s`) between two launch
+  starts on one host.
+- `cloud.launch.max-in-flight`: a positive integer (default 1): launches
+  running at once on one host.
+- `cloud.launch.max-load`: a number (default: the number of logical CPUs):
+  the one-minute load average above which a launch is refused.
+- `cloud.launch.launch-timeout`: a duration (default `3m`): the bound of one
+  `claude --cloud` run.
+- `cloud.launch.clones-dir`: a directory (default
+  `<state dir>/cloud-clones`; a leading `~/` is the home
+  directory) holding one shared clone per repository.
+- `cloud.launch.headroom-floor` and `cloud.launch.session-share`: numbers
+  from 0 to 1 (defaults `0.05` and `0.003`): the headroom a usage window
+  keeps, and the share of the weekly window one session is expected to use
+  before the launcher calibrates it per account.
+- `cloud.accounts.<label>`: one account the launcher may use, by label
+  (lower-case letters, digits, `.`, `_`, `-`): `claude-config-dir` (its own
+  Claude config dir; default `<state dir>/cloud-accounts/<label>`,
+  never `~/.claude`), `limits-account` (its `ah account-limits` id,
+  `claude:<name>`, a second source of usage readings), and `headroom-floor`
+  and `session-share` overriding the `[cloud.launch]` values for it. See
+  [Claude-Code-Web.md § Design: preflight, launcher and depletion policy](3rd-Party-Agents/Claude-Code-Web.md#design-preflight-launcher-and-depletion-policy-cld-m3).
 
 ### `[bundles.<name>]` Sections
 

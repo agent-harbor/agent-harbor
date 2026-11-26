@@ -18,6 +18,7 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod cloud_launcher;
 pub mod cloud_session_watch;
 pub mod cloud_sessions;
 pub mod command_journal;
@@ -240,6 +241,13 @@ pub enum Error {
     /// Nothing was written.
     #[error("{0}")]
     CloudSessionInvalid(ah_domain_types::cloud_session::InvalidRecord),
+
+    /// CLD-M3: a preflight record or usage reading that may not be stored
+    /// (an invalid account label, a field that is not one short line,
+    /// secret-looking text). Nothing was written
+    /// (`cloud_launcher::CloudAccountRecordStore`).
+    #[error("{0}")]
+    CloudAccountInvalid(ah_domain_types::cloud_account::InvalidAccountRecord),
 }
 
 impl Error {
@@ -334,6 +342,12 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The cloud-session launcher's account records and launch log
+/// (Claude-Code-Web.md § Design: preflight, launcher and depletion policy, CLD-M3).
+pub use cloud_launcher::{
+    CloudAccountRecordStore, CloudLaunchEnd, CloudLaunchOutcome, CloudLaunchRow, CloudLaunchStore,
+    NewCloudLaunch,
+};
 /// The cloud-session watcher's rows, event log and sink checkpoints
 /// (Claude-Code-Web.md § Design: events and waiting states, CLD-M4).
 pub use cloud_session_watch::{CloudWatchRow, CloudWatchStore, NewCloudEvent, StoredCloudEvent};

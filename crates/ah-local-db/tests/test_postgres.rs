@@ -2363,3 +2363,137 @@ async fn cloud_sessions_roundtrip_on_real_postgres() {
         "rows are scoped to their organization"
     );
 }
+
+/// CLD-M3: the launcher's account records and launch log (the PostgreSQL
+/// half of migration `20261126000300_cloud_launcher`) behave on a real
+/// PostgreSQL as on SQLite: one row per key, the newer copy wins in either
+/// order, a change clears `shared` and the hub's equal answer sets it, an
+/// invalid record writes nothing, and the launch log answers the host's
+/// newest start and the account's launches with their reading (a
+/// `double precision` through the `Any` driver). Fail-not-skip once
+/// `DATABASE_URL` names a Postgres.
+#[tokio::test]
+async fn cloud_launcher_roundtrip_on_real_postgres() {
+    use ah_domain_types::cloud_account::{
+        CloudAccountRecord, CloudAccountUsageRecord, CloudCheckStatus, CloudPreflightCheck,
+        CloudPreflightRecord, CloudUsageWindow,
+    };
+    use ah_local_db::{
+        CloudAccountRecordStore, CloudLaunchEnd, CloudLaunchOutcome, CloudLaunchStore,
+        NewCloudLaunch,
+    };
+
+    skip_if_no_postgres!();
+    let Some(db) = open_durable_ha_pg().await else {
+        return;
+    };
+    let org = format!("cld3-{}", uniq());
+    let store = CloudAccountRecordStore::new(db.pool());
+    let reading = |at: i64, utilization: f64| {
+        CloudAccountRecord::Usage(CloudAccountUsageRecord {
+            account: "acct-a".into(),
+            host: "h1".into(),
+            observed_at_ms: at,
+            source: "session:session_01".into(),
+            five_hour: None,
+            seven_day: Some(CloudUsageWindow {
+                utilization,
+                resets_at_ms: Some(9_000),
+                status: "allowed".into(),
+            }),
+        })
+    };
+    let preflight = CloudAccountRecord::Preflight(CloudPreflightRecord {
+        account: "acct-a".into(),
+        host: "h1".into(),
+        checked_at_ms: 10,
+        passed: true,
+        repos: vec!["github.com/o/r".into()],
+        batch_size: 1,
+        session_share: 0.003,
+        session_share_source: "configured".into(),
+        checks: vec![CloudPreflightCheck {
+            name: "login".into(),
+            status: CloudCheckStatus::Passed,
+            detail: "ok".into(),
+        }],
+        ..CloudPreflightRecord::default()
+    });
+    store
+        .merge(&org, &[reading(30, 0.4), preflight.clone()], 1)
+        .await
+        .expect("merge");
+    store.merge(&org, &[reading(20, 0.9)], 2).await.expect("older merge");
+    let CloudAccountRecord::Usage(expected) = reading(30, 0.4) else {
+        unreachable!()
+    };
+    assert_eq!(
+        store.usage(&org, "acct-a").await.expect("usage"),
+        Some(expected)
+    );
+    assert_eq!(
+        store.preflights(&org, "acct-a").await.expect("preflights").len(),
+        1
+    );
+    assert_eq!(store.unshared(&org).await.expect("unshared").len(), 2);
+    let all = store.list(&org, None).await.expect("list");
+    store.merge_from_hub(&org, &all, 3).await.expect("hub answer");
+    assert!(store.unshared(&org).await.expect("unshared").is_empty());
+    let CloudAccountRecord::Preflight(mut bad) = preflight else {
+        unreachable!()
+    };
+    bad.account = "Not A Label".into();
+    assert!(matches!(
+        store
+            .exchange(
+                &org,
+                &[reading(40, 0.5), CloudAccountRecord::Preflight(bad)],
+                4
+            )
+            .await,
+        Err(ah_local_db::Error::CloudAccountInvalid(_))
+    ));
+    assert_eq!(
+        store.usage(&org, "acct-a").await.expect("usage").unwrap().observed_at_ms,
+        30
+    );
+
+    let launches = CloudLaunchStore::new(db.pool());
+    let id = launches
+        .start(
+            &org,
+            &NewCloudLaunch {
+                host: "h1".into(),
+                account: "acct-a".into(),
+                started_at_ms: 100,
+                usage_observed_at_ms: Some(90),
+                usage_utilization: Some(0.25),
+                usage_resets_at_ms: Some(9_000),
+                ..NewCloudLaunch::default()
+            },
+        )
+        .await
+        .expect("start");
+    launches
+        .finish(
+            &org,
+            id,
+            &CloudLaunchEnd {
+                outcome: CloudLaunchOutcome::Launched,
+                revision: "abc".into(),
+                session_id: "session_01".into(),
+                detail: String::new(),
+                finished_at_ms: 150,
+            },
+        )
+        .await
+        .expect("finish");
+    assert_eq!(
+        launches.last_start(&org, "h1").await.expect("last"),
+        Some(100)
+    );
+    let rows = launches.of_account(&org, "acct-a").await.expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].usage_utilization, Some(0.25));
+    assert_eq!(rows[0].outcome, CloudLaunchOutcome::Launched);
+}

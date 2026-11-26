@@ -183,6 +183,47 @@ enum Call<'a> {
     PostEvents(&'a str),
 }
 
+/// The answer of [`CloudClient::github_connection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubConnection {
+    /// `is_authenticated` was `true`.
+    pub is_authenticated: bool,
+    /// `auth_source` (`oauth`, `cli_import`), when given.
+    pub auth_source: Option<String>,
+}
+
+/// The answer of [`CloudClient::repo_access`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoAccess {
+    /// `status.app_installed` is `true`.
+    AppInstalled,
+    /// `status.app_installed` is not `true`.
+    AppNotInstalled,
+    /// `status` is null or absent: the install state is undetermined.
+    Undetermined,
+    /// 401 with `error.details {error_code: auth_required, type: github}`.
+    GithubNotConnected,
+    /// 404 with `error_code` `github_resource_not_found`.
+    RepoNotFound,
+    /// Any other answer: its status and message (a 403 policy block, …).
+    Refused {
+        /// The HTTP status.
+        status: u16,
+        /// The server's message, truncated, without the token.
+        message: String,
+    },
+}
+
+/// A repository owner or name the client puts in a path.
+fn is_plain_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 /// The cloud-session API client. Its `Debug` output names the base URL and
 /// never the token.
 pub struct CloudClient {
@@ -519,6 +560,117 @@ impl CloudClient {
             });
         }
         self.post_user_message(id, text).await
+    }
+
+    /// `GET /api/oauth/organizations/<org>/sync/github/auth`: whether the
+    /// claude.ai account's GitHub connection is made (spec § `ah cloud
+    /// preflight`, the `github` check; read from the 2.1.322 binary's
+    /// `checkGithubTokenSynced`, not called live).
+    pub async fn github_connection(&self, org: &str) -> Result<GithubConnection, CloudError> {
+        let url = self.org_endpoint(org, &["sync", "github", "auth"])?;
+        let (status, body) = self.get_org(url, org).await?;
+        if status != 200 {
+            return Err(CloudError::Api {
+                status,
+                message: self.server_message(&body),
+            });
+        }
+        let value = parse_json(&body)?;
+        Ok(GithubConnection {
+            is_authenticated: value.get("is_authenticated").and_then(Value::as_bool) == Some(true),
+            auth_source: value.get("auth_source").and_then(Value::as_str).map(str::to_owned),
+        })
+    }
+
+    /// `GET /api/oauth/organizations/<org>/code/repos/<owner>/<name>`: whether
+    /// the Claude GitHub app reaches the repository, the call `claude --cloud`
+    /// makes before it creates a session (the 2.1.322 binary's
+    /// `checkGithubAppInstalled`, not called live). A 4xx answer is a
+    /// [`RepoAccess`] value, not an error, except a 401 that is not GitHub's.
+    pub async fn repo_access(
+        &self,
+        org: &str,
+        owner: &str,
+        name: &str,
+    ) -> Result<RepoAccess, CloudError> {
+        for segment in [owner, name] {
+            if !is_plain_segment(segment) {
+                return Err(CloudError::Api {
+                    status: 0,
+                    message: format!("{segment:?} is not a repository owner or name"),
+                });
+            }
+        }
+        let url = self.org_endpoint(org, &["code", "repos", owner, name])?;
+        let (status, body) = self.get_org(url, org).await?;
+        let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let code = value.pointer("/error/details/error_code").and_then(Value::as_str);
+        let kind = value.pointer("/error/details/type").and_then(Value::as_str);
+        Ok(match status {
+            200 => match value.get("status") {
+                Some(Value::Object(s)) => {
+                    if s.get("app_installed").and_then(Value::as_bool) == Some(true) {
+                        RepoAccess::AppInstalled
+                    } else {
+                        RepoAccess::AppNotInstalled
+                    }
+                }
+                _ => RepoAccess::Undetermined,
+            },
+            401 if code == Some("auth_required") && kind == Some("github") => {
+                RepoAccess::GithubNotConnected
+            }
+            401 => {
+                return Err(CloudError::LoginExpired {
+                    detail: "the API answered 401".to_owned(),
+                });
+            }
+            404 if code == Some("github_resource_not_found") => RepoAccess::RepoNotFound,
+            _ => RepoAccess::Refused {
+                status,
+                message: self.server_message(&body),
+            },
+        })
+    }
+
+    /// `<base>/api/oauth/organizations/<org>/<segment>…`.
+    fn org_endpoint(&self, org: &str, segments: &[&str]) -> Result<Url, CloudError> {
+        if !crate::login::is_organization_uuid(org) {
+            return Err(CloudError::Api {
+                status: 0,
+                message: "the organization id is not one plain path segment".to_owned(),
+            });
+        }
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|()| CloudError::InvalidBaseUrl {
+                reason: "the base URL cannot take a path".to_owned(),
+            })?
+            .pop_if_empty()
+            .extend(["api", "oauth", "organizations", org])
+            .extend(segments);
+        Ok(url)
+    }
+
+    /// A `GET` with the organization header; answers the status and body of
+    /// any HTTP answer.
+    async fn get_org(&self, url: Url, org: &str) -> Result<(u16, String), CloudError> {
+        self.token.check_not_expired(now_ms())?;
+        let response = self
+            .http
+            .get(url)
+            .timeout(READ_TIMEOUT)
+            .bearer_auth(self.token.token.expose_secret())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header("anthropic-client-platform", CLIENT_PLATFORM)
+            .header("x-organization-uuid", org)
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = response.status().as_u16();
+        let text = response.text().await.map_err(transport)?;
+        Ok((status, text))
     }
 
     /// `<base>/v1/code/sessions[/<segment>…]`. Segments are validated ids or
