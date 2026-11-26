@@ -986,7 +986,7 @@
 
 ** M9e: Intent delivery to session viewers (INT-AREQ4, INT-AREQ7)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M9c
    :executor: nixos-ci-bare-002 (status-bar-q2@ah-status-row)
    :END:
