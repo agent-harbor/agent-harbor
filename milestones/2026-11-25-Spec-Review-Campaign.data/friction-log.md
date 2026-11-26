@@ -224,3 +224,12 @@ Entry format:
 - Category: spec-gap and tool-defect
 - Project-agnostic? yes: a tool for reviewing bundles must be able to deliver a bundle in the shape the reviewer can use
 - Follow-up: session `arch:attach-feature@spec-review` verifies and files the two defects, and prototypes real attachments on a branch with a `Proposed` spec amendment; nothing lands without the operator's approval (D6, D10)
+
+## 2026-11-26 A backgrounded long command looks like an interruption and parks the session
+
+- Where: `arch:fix-ah-bundle@spec-review` (and the manager's own session earlier): agent-harbor's command harness prints `[AH-ANTI-HALT] Process moved to background` and exits 130 for a long, network-classified command such as `nix develop`; Claude Code shows "Interrupted · What should Claude do instead?" and the session waits at an empty prompt
+- What happened: the fix session stood idle for about 35 minutes while its build ran in the background. A watcher that judges liveness by "is the window's process alive" or "is the build running" sees a healthy session. Only the pane text ("Interrupted") and a $0.00 status line showed it was parked. It resumed after an Operator note explaining the exit and how to wait (`ah agent list-background`, `pty-snapshot`, short foreground `tail --pid` loops)
+- Expected: a harness that moves a command to the background and ends the agent's turn says so in words the agent acts on, or keeps the turn alive; a supervisor can tell "parked on a backgrounded command" from "working"
+- Category: tool-defect (harness), prompt-gap (the brief did not mention the exit-130 convention)
+- Project-agnostic? yes: any agent brief for a long build should say what a backgrounded command looks like and how to wait for it
+- Follow-up: the monitor now flags a pane that ends with "Interrupted · What should Claude do instead?" as needing steering; the brief template for fix sessions should carry the sentence. Candidate for the guide in M7
