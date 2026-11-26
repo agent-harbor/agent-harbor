@@ -334,6 +334,39 @@ pub enum TurnClass {
     Cold(ColdTurn),
 }
 
+/// The `class` label values of `ah_llm_proxy_cold_cache_classified_turns_total`
+/// (`specs/Loss-Metrics.md` LOSS-AREQ4), in a fixed order: every completed
+/// turn the classifier sees is counted under exactly one of them.
+pub const TURN_CLASSES: [&str; 7] = [
+    "cold",
+    "not_served",
+    "first_turn",
+    "new_prefix",
+    "nothing_was_warm",
+    "cache_read",
+    "no_cache_write",
+];
+
+impl TurnClass {
+    /// This verdict's index in [`TURN_CLASSES`].
+    pub fn class_index(&self) -> usize {
+        match self {
+            Self::Cold(_) => 0,
+            Self::NotLoss(NotLossReason::NotServed) => 1,
+            Self::NotLoss(NotLossReason::FirstTurn) => 2,
+            Self::NotLoss(NotLossReason::NewPrefix) => 3,
+            Self::NotLoss(NotLossReason::NothingWasWarm) => 4,
+            Self::NotLoss(NotLossReason::CacheRead) => 5,
+            Self::NotLoss(NotLossReason::NoCacheWrite) => 6,
+        }
+    }
+
+    /// This verdict's `class` label ([`TURN_CLASSES`]).
+    pub fn class_label(&self) -> &'static str {
+        TURN_CLASSES[self.class_index()]
+    }
+}
+
 /// Cache writes of one turn, by tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct TierTokens {
@@ -609,9 +642,14 @@ pub struct ColdCacheSeries {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ColdCacheLossSnapshot {
     pub series: Vec<ColdCacheSeries>,
+    /// How many classified turns fell in each class, in [`TURN_CLASSES`]
+    /// order (LOSS-AREQ4).
+    pub classified: [u64; TURN_CLASSES.len()],
 }
 
 impl ColdCacheLossSnapshot {
+    /// Whether no cold turn has been counted: no loss series to export. The
+    /// class counts ([`Self::classified`]) do not make a snapshot non-empty.
     pub fn is_empty(&self) -> bool {
         self.series.is_empty()
     }
@@ -632,6 +670,8 @@ pub struct ColdCacheLossTracker {
     /// The pairs named in the series so far (at most [`MAX_NAMED_ACCOUNTS`]).
     named: BTreeSet<ColdCacheLabels>,
     totals: BTreeMap<(ColdCacheLabels, ColdCause), SeriesTotals>,
+    /// Classified turns per class, in [`TURN_CLASSES`] order.
+    classified: [u64; TURN_CLASSES.len()],
 }
 
 impl ColdCacheLossTracker {
@@ -659,6 +699,7 @@ impl ColdCacheLossTracker {
             prior_by_session: HashMap::new(),
             named: BTreeSet::new(),
             totals: BTreeMap::new(),
+            classified: [0; TURN_CLASSES.len()],
         }
     }
 
@@ -707,6 +748,8 @@ impl ColdCacheLossTracker {
         self.last_seq = Some(entry.seq);
         let prior = self.prior_by_session.get(&entry.session_id);
         let class = classify_turn(prior, entry, &self.lifetimes, &self.ratios);
+        let counted = &mut self.classified[class.class_index()];
+        *counted = counted.saturating_add(1);
         if let TurnClass::Cold(cold) = class {
             let key = (self.series_labels(entry), cold.cause);
             let totals = self.totals.entry(key).or_default();
@@ -738,6 +781,7 @@ impl ColdCacheLossTracker {
                     loss_input_token_equivalents: totals.loss_milli_equivalents as f64 / 1000.0,
                 })
                 .collect(),
+            classified: self.classified,
         }
     }
 }
@@ -746,6 +790,135 @@ impl Default for ColdCacheLossTracker {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// ---------------------------------------------------------------------------
+// The offline report (LOSS-AREQ4)
+// ---------------------------------------------------------------------------
+
+/// The file, in a proxy's state directory, that holds its account cache
+/// ledger (`serve-remote` keeps it in its CA state directory).
+pub const COLD_CACHE_LEDGER_FILE: &str = "cold-cache-ledger.jsonl";
+
+/// How many of a session's most recent served turns the report looks back
+/// over for a `new_prefix` turn (the rule the open point of
+/// `specs/Loss-Metrics.md` proposes).
+pub const REPORT_LOOKBACK_TURNS: usize = 8;
+
+/// The cold turns of one cause in a [`LedgerReport`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CauseTotals {
+    pub turns: u64,
+    pub write_tokens: u64,
+}
+
+/// Turns per class, keyed by the `class` label ([`TURN_CLASSES`]); every
+/// class is present.
+pub type ClassCounts = BTreeMap<&'static str, u64>;
+
+fn class_counts(counts: &[u64; TURN_CLASSES.len()]) -> ClassCounts {
+    TURN_CLASSES.iter().copied().zip(counts.iter().copied()).collect()
+}
+
+/// What [`report_ledger`] found in a ledger.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LedgerReport {
+    /// Entries read.
+    pub entries: u64,
+    /// Distinct AH sessions among them.
+    pub sessions: u64,
+    /// Turns per class, as the exporter counts them.
+    pub classified: ClassCounts,
+    /// Cold turns by `cause` label.
+    pub cold_by_cause: BTreeMap<&'static str, CauseTotals>,
+    /// `new_prefix` turns whose request extends one of the session's
+    /// [`REPORT_LOOKBACK_TURNS`]` - 1` served turns before the immediately
+    /// preceding one (that turn's full-prefix fingerprint is in this turn's
+    /// chain): the turns an interleaved conversation hides from the rule of
+    /// LOSS-AREQ3. A lower bound: the chain keeps the last 32 blocks of a
+    /// request, so an earlier turn more than 32 blocks back is not found.
+    pub new_prefix_with_an_earlier_match: u64,
+    /// Those turns, classified against their most recent match instead of
+    /// the immediately preceding turn, as the rule the open point of
+    /// `specs/Loss-Metrics.md` proposes would: how many would move to each
+    /// class (most would read their cache; the `cold` count is what the loss
+    /// counter would gain).
+    pub new_prefix_reclassified: ClassCounts,
+}
+
+/// Whether `entry`'s request extends the request `prior` was made with: the
+/// prior turn's full-prefix fingerprint is in this turn's chain tail (the
+/// match the proposed predecessor rule uses; a resend with an equal
+/// `prefix_fingerprint` is not counted as one).
+fn extends(prior: &PriorTurn, entry: &AccountCacheLedgerEntry) -> bool {
+    prior
+        .tip
+        .as_deref()
+        .is_some_and(|tip| entry.prefix_chain_tail.iter().any(|fingerprint| fingerprint == tip))
+}
+
+/// Classify every entry of a ledger read from `reader`, line by line, as the
+/// exporter would, and report the classes, the cold turns by cause, and what
+/// the proposed predecessor rule would make of the `new_prefix` turns
+/// (`specs/Loss-Metrics.md` LOSS-AREQ4). Read only; the ledger is never held in
+/// memory whole. Fails, naming the line, on a line that is not an entry or an
+/// entry out of order, except an unterminated last line (a write that never
+/// finished, or one still being written).
+pub fn report_ledger(
+    mut reader: impl std::io::BufRead,
+    lifetimes: CacheLifetimeTable,
+) -> Result<LedgerReport> {
+    let mut tracker =
+        ColdCacheLossTracker::with_config(lifetimes.clone(), PriceRatios::SPEC, default_labels);
+    let mut recent: HashMap<String, std::collections::VecDeque<PriorTurn>> = HashMap::new();
+    let mut reclassified = [0_u64; TURN_CLASSES.len()];
+    let mut report = LedgerReport::default();
+    let mut line = Vec::new();
+    let mut number = 0_u64;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).context("read the ledger")? == 0 {
+            break;
+        }
+        number += 1;
+        let terminated = line.ends_with(b"\n");
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let entry = match serde_json::from_slice::<AccountCacheLedgerEntry>(&line) {
+            Ok(entry) => entry,
+            Err(_) if !terminated => break,
+            Err(error) => bail!("ledger line {number} is not an entry: {error}"),
+        };
+        report.entries += 1;
+        let class = tracker.observe(&entry).with_context(|| format!("ledger line {number}"))?;
+        let earlier = recent.entry(entry.session_id.clone()).or_default();
+        if class == TurnClass::NotLoss(NotLossReason::NewPrefix) {
+            // The most recent earlier match, as the proposed rule picks it;
+            // the immediately preceding turn is the one that did not match.
+            if let Some(matched) = earlier.iter().rev().skip(1).find(|prior| extends(prior, &entry))
+            {
+                report.new_prefix_with_an_earlier_match += 1;
+                let moved = classify_turn(Some(matched), &entry, &lifetimes, &PriceRatios::SPEC);
+                reclassified[moved.class_index()] += 1;
+            }
+        }
+        if let TurnClass::Cold(cold) = class {
+            let totals = report.cold_by_cause.entry(cold.cause.as_str()).or_default();
+            totals.turns = totals.turns.saturating_add(1);
+            totals.write_tokens = totals.write_tokens.saturating_add(cold.write_tokens);
+        }
+        if is_served(&entry) {
+            earlier.push_back(PriorTurn::of(&entry));
+            if earlier.len() > REPORT_LOOKBACK_TURNS {
+                earlier.pop_front();
+            }
+        }
+    }
+    report.sessions = recent.len() as u64;
+    report.classified = class_counts(&tracker.classified);
+    report.new_prefix_reclassified = class_counts(&reclassified);
+    Ok(report)
 }
 
 /// Read a persisted ledger (`AccountCacheLedger::create`'s JSONL) back.

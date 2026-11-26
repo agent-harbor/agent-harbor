@@ -33,6 +33,7 @@ pub mod autocomplete;
 pub mod badges_config;
 pub mod branch;
 pub mod branch_context;
+pub mod branch_interpose;
 pub mod breakage_reports_cmd;
 pub mod browser;
 pub mod browser_captcha;

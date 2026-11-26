@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 /// Command-line options. Defaults are the reference workload of HPA-AREQ2
 /// scaled by `--scale` where the quantity grows with history.
@@ -139,6 +139,25 @@ pub struct Args {
     #[arg(long)]
     pub skip_seed: bool,
 
+    /// Append to, and follow, direct sessions registered at the start of
+    /// this run instead of seeded ones: no history before the run, numbered
+    /// from 1 by their producer. These are sessions created after a hub
+    /// deploy. Without it the appending sessions are seeded ones, as every
+    /// session alive in production is at deploy time.
+    #[arg(long)]
+    pub fresh_appending: bool,
+
+    /// What the appenders upload. `daemon` is a fleet daemon's live upload
+    /// of a direct session (`ah-server/src/direct_upstream.rs`): agent events
+    /// only, each `event_idx` equal to its frame sequence, gapless. That is
+    /// production's shape. `in-vm` interleaves PTY data records with the agent
+    /// events in one frame sequence, as an in-VM session's recording does, so
+    /// the agent events' `event_idx` skip numbers. `in-vm` stays the default
+    /// until the CI gate's baseline is re-recorded with `daemon`: changing the
+    /// default changes the gate's workload.
+    #[arg(long, value_enum, default_value_t = UploadShape::InVm)]
+    pub upload_shape: UploadShape,
+
     /// Prefix of the seeded session ids, so a seeded hub can be reused.
     #[arg(long, default_value = "hpb")]
     pub seed_tag: String,
@@ -211,4 +230,13 @@ async fn main() -> Result<()> {
 /// stderr is its progress log; it has no tracing subscriber of its own.
 pub fn progress(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// See [`Args::upload_shape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UploadShape {
+    /// Agent events only, gapless (a fleet daemon's direct upload).
+    Daemon,
+    /// PTY data and agent events in one sequence (an in-VM session).
+    InVm,
 }

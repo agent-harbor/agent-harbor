@@ -104,7 +104,7 @@ use uuid::Uuid;
 
 use super::{
     DEFAULT_POLL_INTERVAL, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, SqliteStoreSession, recorded_time_span_ms,
+    SessionWatcherError, SessionWatcherResult, SqliteStoreSession, TailWake, recorded_time_span_ms,
 };
 
 // ============================================================================
@@ -501,6 +501,9 @@ pub struct OpenCodeSessionWatcher {
     force_sqlite: bool,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
+    /// How the SQLite watch waits at the end of the store
+    /// ([`SessionFileWatcher::set_tail_wake`]); the JSON formats poll.
+    tail_wake: TailWake,
 }
 
 /// Progress a watch loop publishes back to the [`OpenCodeSessionWatcher`]
@@ -591,7 +594,7 @@ struct JsonWatchMode {
 /// How the SQLite watch loop reads the store: whether it skips what is
 /// already there, and whether the store is complete
 /// ([`OpenCodeSessionWatcher::complete_read`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SqliteWatchMode {
     start_from_end: bool,
     complete_read: bool,
@@ -599,6 +602,10 @@ struct SqliteWatchMode {
     dialect: &'static SqliteStoreDialect,
     /// [`OpenCodeSessionWatcher::with_history_before`], Unix ms.
     history_before_ms: Option<u64>,
+    /// How the watcher waits for the store to change: nudged by the
+    /// recording's discovery watch, or polling (`specs/AHR-Event-Fusion.md`
+    /// § "Tail wakeups").
+    tail_wake: TailWake,
 }
 
 /// The outcome of one scan of the OpenCode SQLite store.
@@ -850,6 +857,7 @@ impl OpenCodeSessionWatcher {
             sqlite_dialect: &OPENCODE_SQLITE,
             force_sqlite: false,
             shutdown_tx: None,
+            tail_wake: TailWake::polling(),
         }
     }
 
@@ -2013,6 +2021,7 @@ impl OpenCodeSessionWatcher {
             complete_read,
             dialect,
             history_before_ms,
+            tail_wake,
         } = mode;
         // Logical row/call identity -> the exact payload, highest lifecycle,
         // and whether this watcher actually emitted the call's ToolUse.
@@ -2047,8 +2056,9 @@ impl OpenCodeSessionWatcher {
                     return;
                 }
                 // Nothing to consume yet, and nothing learned about whether we
-                // are caught up — leave the flag as it stands.
-                tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                // are caught up — leave the flag as it stands. Its creation is
+                // a change discovery reports, so a nudged wake ends then.
+                tail_wake.wait().await;
                 continue;
             }
 
@@ -2115,7 +2125,10 @@ impl OpenCodeSessionWatcher {
                 }
             }
 
-            tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+            // Wait for the store to change: a nudge from the recording's
+            // watch (OpenCode writes the `-wal` sidecar, which discovery
+            // routes here), or the poll interval when nothing nudges.
+            tail_wake.wait().await;
         }
     }
 
@@ -2413,6 +2426,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         let progress = self.progress.clone();
         let complete_read = self.complete_read;
         let history_before_ms = self.history_before_ms;
+        let tail_wake = self.tail_wake.clone();
 
         // Detect format: 1.2.x uses SQLite DBs; 1.1.x uses
         // storage/session/{projectID}/ses_*.json path structure.
@@ -2441,6 +2455,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                         complete_read,
                         dialect,
                         history_before_ms,
+                        tail_wake,
                     },
                 )
                 .await;
@@ -2500,6 +2515,8 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(()).await;
         }
+        // A nudged wait would otherwise last until its fallback.
+        self.tail_wake.interrupt();
 
         debug!(
             "OpenCodeSessionWatcher: Stopped watching {}",
@@ -2510,6 +2527,10 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
 
     fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    fn set_tail_wake(&mut self, wake: TailWake) {
+        self.tail_wake = wake;
     }
 
     /// **Not a byte offset.** OpenCode's session state lives in a SQLite

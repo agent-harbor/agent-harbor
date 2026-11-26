@@ -876,12 +876,16 @@ Record-and-send workflow for hands-free task submission. Suited for:
 
 1. User records a voice memo (`ah voice memo` or mobile app).
 2. Recording is transcribed and domain-corrected.
-3. Intent is parsed: task submission, feedback response, memory note, or question.
+3. Intent is parsed ([Voice Dictation Intents](Voice-Dictation-Intents.md#intent-parsing)): a
+   task, feedback, a project or spec draft, or a question.
 4. Parsed content is routed to the Manager Agent as a standard message.
 5. A read-back is sent back through the same channel: the corrected text and, on an audio-only
    channel, a spoken one-sentence summary of what will be done
    ([Voice Read-Back](Voice-Read-Back.md)). The user's OK, a correction or cancel answers it;
    with `auto_submit = false` nothing is submitted before the OK.
+
+_The intent names in step 3 and the example: approved 2026-11-26 by Zahary Karadjov (S-1, G8's
+knock-on; relayed by voice-mgr)._
 
 ```
 User speaks: "Create a new task to add rate limiting to the ACP bridge.
@@ -897,7 +901,7 @@ Corrected:   "Create a new task to add rate limiting to the ACP bridge.
               for the REST API proxy last month."
 
 Parsed intent: {
-  type: "task_submission",
+  type: "task",
   prompt: "Add rate limiting to the ACP bridge using token bucket algorithm.
            Reference: REST API proxy rate limiting implementation.",
   references: ["ACP bridge", "REST API proxy"]

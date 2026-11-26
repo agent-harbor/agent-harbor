@@ -146,7 +146,7 @@
 
 ** LU-M2: Daemon restarts never mark live sessions stopped, never downgrade, and never die with one session
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :implementer: the live-upgrades worker session on nixos-ci-bare-003
    :reviewer: a separate adversarial reviewer session
    :parallel: yes, after LU-M1
@@ -186,7 +186,7 @@
       Observed on m4 on 2026-11-23: the switch to pin 24.1 handed the per-user
       daemon over (=server.pid.handover= phase =serving=), and the sessions
       started under pin 24 still ran under the successor.
-    - [ ] From the hub's SDS3 cutover (added 2026-11-24, approved by the
+    - [X] From the hub's SDS3 cutover (added 2026-11-24, approved by the
       manager agent-upgrades; issue
       =2026-11-22-the-hubs-sds3-cutover-copied-the-history-but-never-dropped-41-gb-of-legacy-tables-from-daemon-sqlite=):
       the hub's first history open after the cutover backed =daemon.sqlite= up
@@ -203,10 +203,23 @@
         (committed 2026-11-23) the first open copies in the background and
         never drops or vacuums =daemon.sqlite= online, so it takes no write
         lock there.
-      - *Failed drop.* A successor whose history open finds a failed earlier
-        drop still answers and re-registers its sessions while the retry
-        runs. How often the drop is retried is
-        Encrypted-Chat-History-Database.md's (SDS3 step 3), not LU-M2's.
+      - *Failed drop.* Dropped as superseded by ff83cc5bcc, decided by the
+        operator (Zahary) on 2026-11-26 ("Drop it, close LU-M2"), relayed by
+        the manager agent-upgrades. Since ff83cc5bcc the first open never drops or
+        vacuums =daemon.sqlite= online, so there is no drop left to fail or
+        retry
+        (=open_migrates_without_dropping_legacy_tables_and_records_a_marker=).
+        The remaining cases are tested:
+        =interrupted_migration_resumes_and_keeps_one_copy= and
+        =a_stale_marker_without_its_history_file_migrates_again=
+        (=crates/ah-local-db/tests/sds3_migration.rs=). Cleaning up the
+        legacy tables the copy leaves is Encrypted-Chat-History-Database.md's
+        (SDS3), not LU-M2's.
+
+    Closed 2026-11-26. The known limits Live-Upgrades.md § Daemon
+    replacement records stay there: what a displaced daemon cuts off when it
+    leaves, and isolated daemons, which are never handed over and are
+    reported when they hold sessions.
 
 *** Verification
     - test_name: older_client_does_not_downgrade_the_current_daemon

@@ -3845,6 +3845,7 @@ impl AgentHarborFsDaemon {
                 | Request::SnapshotExport(_)
                 | Request::SnapshotExportRelease(_)
                 | Request::SnapshotInfo(_)
+                | Request::SnapshotDelete(_)
                 | Request::BranchCreate(_)
                 | Request::BranchList(_)
                 | Request::BranchBind(_)
@@ -3994,6 +3995,13 @@ impl AgentHarborFsDaemon {
                 Ok(_) => {}
                 Err(err) => return invalid(err),
             },
+            // A bound caller deletes only a snapshot in its scope; an id the
+            // daemon does not hold gets the same answer as another session's.
+            Request::SnapshotDelete((_, req)) => match snapshot_in_scope(&req.snapshot) {
+                Ok(true) => {}
+                Ok(false) => return refuse(BoundRefusal::OutsideScope),
+                Err(err) => return invalid(err),
+            },
             Request::SnapshotInfo((_, req)) => match snapshot_in_scope(&req.id) {
                 Ok(true) => {}
                 Ok(false) => return refuse(BoundRefusal::OutsideScope),
@@ -4104,6 +4112,29 @@ impl AgentHarborFsDaemon {
     ///
     /// Errors carry the wire `code`: `EPERM` for the default branch, `ENOENT`
     /// for an unknown branch, `EBUSY` for one in use.
+    /// `snapshot.delete`: delete `snapshot_id` and reclaim what only it
+    /// held, returning the bytes reclaimed. `EBUSY` (16) while a live branch
+    /// was made from it (an orphan snapshot included: it goes when its last
+    /// dependent does, or by this request after that). A snapshot the daemon
+    /// does not hold is already deleted (`Ok(0)`).
+    pub fn handle_snapshot_delete(
+        &mut self,
+        snapshot_id: SnapshotId,
+    ) -> Result<u64, (String, u32)> {
+        let core = self.core.lock().unwrap();
+        match core.snapshot_delete_reclaiming(snapshot_id) {
+            Ok(reclaimed) => Ok(reclaimed),
+            Err(agentharborfs_core::FsError::Busy) => Err((
+                format!("snapshot {snapshot_id} is in use: a live branch was made from it"),
+                16,
+            )),
+            Err(err) => Err((
+                format!("snapshot_delete failed: {err:?}"),
+                fs_error_to_errno(&err),
+            )),
+        }
+    }
+
     pub fn handle_branch_delete(
         &mut self,
         branch_id: BranchId,
@@ -7428,6 +7459,25 @@ pub fn handle_client_connection_with_options(
                                     {
                                         Ok(reclaimed) => Response::branch_delete(
                                             delete_req.branch.clone(),
+                                            reclaimed,
+                                        ),
+                                        Err((err, code)) => Response::error(err, Some(code)),
+                                    },
+                                };
+                                send_response(&mut stream, &response);
+                            }
+                            Request::SnapshotDelete((_version, delete_req)) => {
+                                // The gate allowed a bound caller only a
+                                // snapshot in its scope.
+                                let response = match parse_snapshot_id_bytes(&delete_req.snapshot) {
+                                    Err(err) => Response::error(err, Some(22)),
+                                    Ok(snapshot_id) => match daemon
+                                        .lock()
+                                        .unwrap()
+                                        .handle_snapshot_delete(snapshot_id)
+                                    {
+                                        Ok(reclaimed) => Response::snapshot_delete(
+                                            delete_req.snapshot.clone(),
                                             reclaimed,
                                         ),
                                         Err((err, code)) => Response::error(err, Some(code)),

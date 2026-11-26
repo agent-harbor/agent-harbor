@@ -16,7 +16,8 @@ use chrono::Utc;
 
 use super::*;
 
-fn session(id: &str, status: SessionStatus) -> Session {
+/// A session row for a test topic (shared with the stream tests).
+pub(crate) fn session(id: &str, status: SessionStatus) -> Session {
     let now = Utc::now();
     Session {
         cost: None,

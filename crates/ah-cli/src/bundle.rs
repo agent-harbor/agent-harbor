@@ -136,6 +136,27 @@ impl BundleArgs {
             );
         }
 
+        // A pattern that matches no file is a document the bundle's reader
+        // silently never sees (a renamed file, a typo, the wrong repository).
+        // specs/Spec-Writing.md: "a bundle whose `include` or `primer` pattern
+        // matches no file is refused rather than packed without that
+        // document". Every selected bundle is checked before any is packed,
+        // so a refused selection writes nothing at all.
+        let mut refusals = Vec::new();
+        for (bundle_name, bundle_config) in &selected {
+            let unmatched = unmatched_patterns(bundle_config, &repo_root)?;
+            if !unmatched.is_empty() {
+                refusals.push(format!("bundle {bundle_name:?}: {}", unmatched.join(", ")));
+            }
+        }
+        if !refusals.is_empty() {
+            anyhow::bail!(
+                "refusing to pack: these patterns match no file under {}:\n  {}",
+                repo_root.display(),
+                refusals.join("\n  ")
+            );
+        }
+
         for (bundle_name, bundle_config) in &selected {
             let output = pack_bundle(
                 bundle_name,
@@ -758,6 +779,95 @@ max-tokens = 50000
             packed.contains("pub fn unmatched_patterns"),
             "{pattern} of the discovered root is packed; got {} bytes",
             packed.len()
+        );
+    }
+
+    // ── a bundle with a pattern that matches no file is refused ──────────
+    // Regression for
+    // issues/2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org:
+    // `run` packed a bundle whose patterns matched nothing, printed "Bundle
+    // written", and exited 0, so a reader got the bundle with documents
+    // silently absent. specs/Spec-Writing.md: "a bundle whose `include` or
+    // `primer` pattern matches no file is refused rather than packed without
+    // that document". The refusal names every unmatched pattern, primer and
+    // include alike, and nothing is written. One pattern does match, so the
+    // refusal is about the unmatched ones, not about an empty bundle.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn bundle_with_unmatched_patterns_is_refused_and_writes_nothing() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("docs")).unwrap();
+        std::fs::write(repo.path().join("docs/present.md"), "PRESENT\n").unwrap();
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out = out_dir.path().join("bogus.md");
+        let config = config_with_bundles(serde_json::json!({
+            "bogus": {
+                "primer": ["also-missing.md"],
+                "include": ["docs/present.md", "does-not-exist-*.md"],
+            }
+        }));
+
+        let err = bundle_args("bogus", &out)
+            .run(&config, Some(repo.path().to_str().unwrap()))
+            .await
+            .expect_err("a bundle with patterns that match no file is refused");
+        let message = format!("{err:#}");
+        for pattern in ["also-missing.md", "does-not-exist-*.md"] {
+            assert!(
+                message.contains(pattern),
+                "the refusal names the unmatched pattern {pattern:?}; got: {message}"
+            );
+        }
+        assert!(
+            !message.contains("docs/present.md"),
+            "the refusal names only unmatched patterns; got: {message}"
+        );
+        assert!(
+            !out.exists(),
+            "a refused bundle writes no output file, yet {} exists",
+            out.display()
+        );
+    }
+
+    // ── a glob selection with one bad bundle writes no bundle at all ─────
+    // The refusal happens before anything is written, for every bundle the
+    // name glob selects: a clean bundle that sorts (and so would be packed)
+    // before the bad one must not be left behind half-done.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn bundle_glob_with_one_unmatched_bundle_writes_no_bundle() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("docs")).unwrap();
+        std::fs::write(repo.path().join("docs/present.md"), "PRESENT\n").unwrap();
+
+        let scratch = tempfile::tempdir().unwrap();
+        let out_dir = scratch.path().join("bundles");
+        let config = config_with_bundles(serde_json::json!({
+            "spec-a-clean": { "include": ["docs/present.md"] },
+            "spec-b-broken": { "include": ["docs/renamed-away.md"] },
+        }));
+        let args = BundleArgs {
+            out: None,
+            out_dir: Some(out_dir.clone()),
+            ..bundle_args("spec-*", &out_dir)
+        };
+
+        let err = args
+            .run(&config, Some(repo.path().to_str().unwrap()))
+            .await
+            .expect_err("a selection holding a bundle with an unmatched pattern is refused");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("spec-b-broken") && message.contains("docs/renamed-away.md"),
+            "the refusal names the bundle and its unmatched pattern; got: {message}"
+        );
+        let written: Vec<_> = std::fs::read_dir(&out_dir)
+            .map(|entries| entries.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert!(
+            written.is_empty(),
+            "a refused selection writes no bundle; found {written:?}"
         );
     }
 }

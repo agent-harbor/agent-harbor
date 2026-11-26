@@ -102,6 +102,9 @@ struct Written {
     value: Option<bool>,
     effective: Option<bool>,
     effective_origin: String,
+    /// What the write did to the profiles' site modes, for an Extension that
+    /// declares site packs (`crate::browser_site_pack::sync_extension_pack_rules`).
+    site_pack_rules: Vec<crate::browser_site_pack::PackRulesChange>,
 }
 
 impl EnablementArgs {
@@ -125,6 +128,11 @@ impl EnablementArgs {
                     "cleared": written.value.is_none(),
                     "effective": written.effective,
                     "effectiveOrigin": written.effective_origin,
+                    "sitePackRules": written
+                        .site_pack_rules
+                        .iter()
+                        .map(crate::browser_site_pack::PackRulesChange::to_json)
+                        .collect::<Vec<_>>(),
                 }))?
             );
         } else {
@@ -150,6 +158,43 @@ impl EnablementArgs {
                     .map(|b| if b { "enabled" } else { "disabled" })
                     .unwrap_or("not enabled"),
                 written.effective_origin
+            );
+            for change in &written.site_pack_rules {
+                for (site, mode) in &change.added {
+                    println!(
+                        "  profile {}: {site} set {} ({})",
+                        change.profile,
+                        mode.as_str(),
+                        change.source
+                    );
+                }
+                for (site, by) in &change.covered {
+                    println!(
+                        "  profile {}: {site} kept as the rule for {by} sets it",
+                        change.profile
+                    );
+                }
+                for site in &change.removed {
+                    println!(
+                        "  profile {}: removed the rule for {site} ({})",
+                        change.profile, change.source
+                    );
+                }
+            }
+        }
+        for change in &written.site_pack_rules {
+            if let Some(error) = &change.error {
+                eprintln!(
+                    "warning: profile {} was not updated for {}: {error}",
+                    change.profile, change.source
+                );
+            }
+        }
+        if written.site_pack_rules.iter().any(|change| change.error.is_some()) {
+            anyhow::bail!(
+                "'{}' was {} but some browser profiles could not be updated (above)",
+                self.name,
+                if enabled { "enabled" } else { "disabled" }
             );
         }
         Ok(())
@@ -251,6 +296,19 @@ impl EnablementArgs {
         }
 
         let effective = merged.pointer(&format!("/extensions/{name}/enabled")).and_then(J::as_bool);
+
+        // SITE-AREQ4: enabling an Extension that declares site packs writes
+        // each pack's default mode into every profile (for the domains no
+        // rule covers); making it not effective removes those rules.
+        let site_pack_rules = match manifest_of(name) {
+            Some(manifest) if !manifest.site_packs.is_empty() => {
+                let now_effective = configured_effective_names(&merged, &provenance, &store)
+                    .iter()
+                    .any(|n| n == name);
+                crate::browser_site_pack::sync_extension_pack_rules(&manifest, now_effective)?
+            }
+            _ => Vec::new(),
+        };
         Ok(Written {
             key,
             scope,
@@ -258,6 +316,7 @@ impl EnablementArgs {
             value: new_value,
             effective,
             effective_origin: describe_enablement_origin(name, &provenance, &[], &[], &describe),
+            site_pack_rules,
         })
     }
 }

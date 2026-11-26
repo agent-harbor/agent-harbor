@@ -277,6 +277,8 @@ fn stop_windows_daemon(pid: u32, home: &Path) {
     // Read while the pid is pinned, so the environment is the pinned
     // process's. An environment that cannot be read is empty here.
     let mut system = System::new();
+    // Test support: reads a pinned process's environment, and the namespace's whole table, on every platform (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
         true,
@@ -408,6 +410,8 @@ pub fn running_processes_with_parents() -> Vec<(u32, u32)> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
     let mut system = System::new();
+    // Test support: reads a pinned process's environment, and the namespace's whole table, on every platform (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
     system
         .processes()

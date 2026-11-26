@@ -113,12 +113,47 @@ impl MemoryLimit {
     }
 }
 
-/// The unit name for a spawn of the daemon whose PID file is `pid_file`, by
-/// the process `spawner_pid`. One per spawn: a hot upgrade's predecessor and
-/// successor overlap.
-pub fn unit_name(pid_file: &Path, spawner_pid: u32) -> String {
+/// The unit name for spawn number `attempt` (in this process) of the daemon
+/// whose PID file is `pid_file`, by the process `spawner_pid`. One per spawn:
+/// a hot upgrade's predecessor and successor overlap, and a daemon respawned
+/// after it died during initialisation must not take over the first one's
+/// name, which the manager may still hold while it stops what is left in it
+/// (AH-MEM-CAP MEM8: both ran as one unit on nixos-ci-bare-003, 2026-11-26).
+pub fn unit_name(pid_file: &Path, spawner_pid: u32, attempt: u64) -> String {
     let digest = Sha256::digest(pid_file.as_os_str().as_encoded_bytes());
-    format!("ah-daemon-{}-{spawner_pid}", &hex::encode(digest)[..16])
+    format!(
+        "ah-daemon-{}-{spawner_pid}-{attempt}",
+        &hex::encode(digest)[..16]
+    )
+}
+
+/// Counts the spawns of this process, for [`unit_name`].
+static SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the spawner runs under the test harness: nextest's own marker, or
+/// the one `scripts/run-test-suite.sh` exports.
+const TEST_HARNESS_MARKERS: &[&str] = &["NEXTEST", "AH_TEST_HARNESS"];
+
+/// The placement the spawn's environment (`lookup`) chooses: the one
+/// [`PLACEMENT_ENV`] names, else detached under the test harness, else
+/// [`Placement::Auto`].
+///
+/// A test's daemon stays the test's child, inside the test run's cgroup,
+/// where the harness ends it with the test. In a unit of its own it escaped
+/// that and outlived its test by hours (AH-MEM-CAP MEM8, nixos-ci-bare-003,
+/// 2026-11-26), with the test's temporary home about to be removed under it.
+/// A test that is about the placement names one.
+pub fn chosen_placement(lookup: &impl Fn(&str) -> Option<String>) -> Placement {
+    match lookup(PLACEMENT_ENV) {
+        Some(value) => Placement::parse(Some(&value)),
+        None if TEST_HARNESS_MARKERS
+            .iter()
+            .any(|marker| lookup(marker).is_some_and(|value| !value.is_empty())) =>
+        {
+            Placement::Detached
+        }
+        None => Placement::Auto,
+    }
 }
 
 /// What [`start`] needs of the spawn.
@@ -270,7 +305,7 @@ pub fn start(spawn: &DaemonSpawn<'_>) -> Result<Option<StartedUnit>> {
             .map(|(_, value)| value.to_string_lossy().into_owned())
             .or_else(|| (!spawn.exact_env).then(|| std::env::var(name).ok()).flatten())
     };
-    let placement = Placement::parse(lookup_env(PLACEMENT_ENV).as_deref());
+    let placement = chosen_placement(&lookup_env);
     if placement == Placement::Detached {
         return Ok(None);
     }
@@ -286,7 +321,8 @@ pub fn start(spawn: &DaemonSpawn<'_>) -> Result<Option<StartedUnit>> {
         env.push(value);
     }
     let properties = limit.properties();
-    let unit = unit_name(spawn.pid_file, std::process::id());
+    let attempt = SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let unit = unit_name(spawn.pid_file, std::process::id(), attempt);
     let log = crate::spawn::daemon_log_file_from_args(spawn.args)
         .unwrap_or_else(|| PathBuf::from("/dev/null"));
     let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -391,13 +427,38 @@ mod tests {
     /// One unit per spawn, the same prefix for the same daemon.
     #[test]
     fn units_differ_per_spawn_and_name_the_daemon() {
-        let a = unit_name(Path::new("/run/user/1/ah/server.pid"), 10);
-        let b = unit_name(Path::new("/run/user/1/ah/server.pid"), 11);
-        let c = unit_name(Path::new("/run/user/1/other/server.pid"), 10);
+        let a = unit_name(Path::new("/run/user/1/ah/server.pid"), 10, 0);
+        let b = unit_name(Path::new("/run/user/1/ah/server.pid"), 11, 0);
+        let c = unit_name(Path::new("/run/user/1/other/server.pid"), 10, 0);
+        let respawn = unit_name(Path::new("/run/user/1/ah/server.pid"), 10, 1);
+        assert_ne!(a, respawn, "a respawn takes over the first unit's name");
         assert_ne!(a, b);
         assert_eq!(a[..a.len() - 3], b[..b.len() - 3]);
         assert_ne!(a[..26], c[..26]);
         assert!(a.starts_with("ah-daemon-"));
+    }
+
+    /// Under the test harness a daemon stays detached, inside the test's
+    /// cgroup, unless the spawn names a placement.
+    #[test]
+    fn a_test_harness_spawn_is_detached_unless_a_placement_is_named() {
+        assert_eq!(chosen_placement(&lookup(&[])), Placement::Auto);
+        assert_eq!(
+            chosen_placement(&lookup(&[("NEXTEST", "1")])),
+            Placement::Detached
+        );
+        assert_eq!(
+            chosen_placement(&lookup(&[("AH_TEST_HARNESS", "1")])),
+            Placement::Detached
+        );
+        assert_eq!(
+            chosen_placement(&lookup(&[("NEXTEST", "1"), (PLACEMENT_ENV, "unit")])),
+            Placement::Unit
+        );
+        assert_eq!(
+            chosen_placement(&lookup(&[("NEXTEST", "")])),
+            Placement::Auto
+        );
     }
 
     #[test]
