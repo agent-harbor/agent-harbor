@@ -114,7 +114,7 @@ impl BundleArgs {
         let bundles = config.bundles().cloned().unwrap_or_default();
 
         if self.list {
-            return self.run_list(&bundles);
+            return self.run_list(&bundles, repo);
         }
 
         let repo_root = bundle_repo_root(repo)?;
@@ -158,8 +158,8 @@ impl BundleArgs {
         Ok(())
     }
 
-    #[allow(clippy::disallowed_methods, clippy::print_literal)]
-    fn run_list(&self, bundles: &BundlesConfig) -> Result<()> {
+    #[allow(clippy::disallowed_methods)]
+    fn run_list(&self, bundles: &BundlesConfig, repo: Option<&str>) -> Result<()> {
         if bundles.is_empty() {
             println!("No bundles configured.");
             println!(
@@ -170,21 +170,13 @@ impl BundleArgs {
             return Ok(());
         }
 
-        {
-            println!("{:<30} {:<12} {}", "NAME", "FORMAT", "INCLUDE GLOBS");
-            println!("{}", "-".repeat(80));
-            for (name, cfg) in bundles {
-                let format = cfg.format_or_default();
-                let globs = cfg.include.join(", ");
-                println!("{:<30} {:<12} {}", name, format, globs);
-                if !cfg.primer.is_empty() {
-                    println!("{:<30} {:<12} primer: {}", "", "", cfg.primer.join(", "));
-                }
-                if let Some(max_tokens) = cfg.max_tokens {
-                    println!("{:<30} {:<12} max-tokens: {}", "", "", max_tokens);
-                }
-            }
-        }
+        // Sizes are measured against the repository the bundles pack from;
+        // when none can be found the table still lists the bundles.
+        let root = bundle_repo_root(repo).map_err(|err| format!("{err:#}"));
+        print!(
+            "{}",
+            render_bundle_list(bundles, root.as_deref().map_err(String::as_str))
+        );
         Ok(())
     }
 
@@ -744,6 +736,85 @@ pub fn check_primer_cap(
 fn report_primer_warning(warning: &str) {
     warn!(warning, "primer cap");
     eprintln!("Warning: {warning}");
+}
+
+/// The `ah bundle --list` table (`specs/CLI/ai-workflow.md` § "Sizes in
+/// `--list`"): per bundle its name, format, the number of files it packs and
+/// the estimated tokens (bytes / 4) of the pack `ah bundle <name> --stdout`
+/// would print, then its patterns, each with the number of files it matches.
+/// A pattern that matches nothing shows `(0)` and is reported, not refused.
+///
+/// `root` is the bundle repository, or why none could be found; without one
+/// the sizes and counts show `-` and a closing line says why.
+pub fn render_bundle_list(bundles: &BundlesConfig, root: Result<&Path, &str>) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<30} {:<10} {:>6} {:>18}  {}\n",
+        "NAME", "FORMAT", "FILES", "~TOKENS (bytes/4)", "PATTERNS (files matched)"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(100)));
+    let indent = " ".repeat(30 + 1 + 10 + 1 + 6 + 1 + 18 + 2);
+    for (name, cfg) in bundles {
+        let count = |pattern: &String| match &root {
+            Ok(root) => match expand_globs(root, std::slice::from_ref(pattern)) {
+                Ok(files) => files.len().to_string(),
+                Err(_) => "invalid".to_string(),
+            },
+            Err(_) => "-".to_string(),
+        };
+        let with_counts = |patterns: &[String]| {
+            patterns
+                .iter()
+                .map(|p| format!("{p} ({})", count(p)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut problem = None;
+        let (files, tokens) = match &root {
+            Ok(root) => {
+                let primer = expand_globs(root, &cfg.primer);
+                let include = expand_globs(root, &cfg.include);
+                match (primer, include) {
+                    (Ok(primer), Ok(include)) if primer.len() + include.len() > 0 => {
+                        let files = (primer.len() + include.len()).to_string();
+                        match PreparedBundle::prepare(name, cfg, root, None) {
+                            Ok(bundle) => {
+                                (files, estimate_tokens(&bundle.render_whole()).to_string())
+                            }
+                            Err(err) => {
+                                problem = Some(format!("{err:#}"));
+                                (files, "-".to_string())
+                            }
+                        }
+                    }
+                    (Ok(_), Ok(_)) => ("0".to_string(), "0".to_string()),
+                    _ => ("-".to_string(), "-".to_string()),
+                }
+            }
+            Err(_) => ("-".to_string(), "-".to_string()),
+        };
+        out.push_str(&format!(
+            "{:<30} {:<10} {:>6} {:>18}  {}\n",
+            name,
+            cfg.format_or_default(),
+            files,
+            tokens,
+            with_counts(&cfg.include)
+        ));
+        if !cfg.primer.is_empty() {
+            out.push_str(&format!("{indent}primer: {}\n", with_counts(&cfg.primer)));
+        }
+        if let Some(max_tokens) = cfg.max_tokens {
+            out.push_str(&format!("{indent}max-tokens: {max_tokens}\n"));
+        }
+        if let Some(problem) = problem {
+            out.push_str(&format!("{indent}size not estimated: {problem}\n"));
+        }
+    }
+    if let Err(why) = root {
+        out.push_str(&format!("Sizes and counts need a repository: {why}\n"));
+    }
+    out
 }
 
 /// How the pack names `path`: relative to the bundle repository.
@@ -1974,5 +2045,47 @@ max-tokens = 50000
             .map(|entries| entries.map(|e| e.unwrap().path()).collect())
             .unwrap_or_default();
         assert!(written.is_empty(), "nothing is written; found {written:?}");
+    }
+
+    // ── --list shows sizes (specs/CLI/ai-workflow.md § "Sizes in --list") ─
+    #[test]
+    #[serial_test::parallel(env)]
+    fn bundle_list_shows_file_counts_estimated_tokens_and_pattern_matches() {
+        let dir = sized_repo(400, &[800, 800, 800]);
+        let mut bundles: BundlesConfig = BTreeMap::new();
+        bundles.insert("sized".to_string(), demo_config());
+        bundles.insert(
+            "stale".to_string(),
+            BundleConfig {
+                include: vec!["docs/f00.md".to_string(), "docs/gone-*.md".to_string()],
+                ..Default::default()
+            },
+        );
+        let table = render_bundle_list(&bundles, Ok(dir.path()));
+        assert!(table.contains("~TOKENS (bytes/4)"), "{table}");
+
+        let tokens =
+            estimate_tokens(&pack_bundle("sized", &demo_config(), dir.path(), None, None).unwrap());
+        let sized = table.lines().find(|l| l.starts_with("sized ")).unwrap();
+        let fields: Vec<&str> = sized.split_whitespace().collect();
+        assert_eq!(
+            &fields[..4],
+            ["sized", "markdown", "4", tokens.to_string().as_str()],
+            "{table}"
+        );
+        assert!(sized.contains("docs/*.md (3)"), "{table}");
+        assert!(table.contains("primer: primer.md (1)"), "{table}");
+
+        let stale = table.lines().find(|l| l.starts_with("stale ")).unwrap();
+        assert!(
+            stale.contains("docs/f00.md (1)") && stale.contains("docs/gone-*.md (0)"),
+            "{table}"
+        );
+
+        let unrooted = render_bundle_list(&bundles, Err("no repository here"));
+        assert!(
+            unrooted.contains("no repository here") && unrooted.contains("docs/*.md (-)"),
+            "{unrooted}"
+        );
     }
 }

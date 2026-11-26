@@ -303,3 +303,35 @@ fn bundle_primer_over_its_share_warns_or_is_refused_when_strict() {
     assert!(stderr.contains("primer-strict"), "{stderr}");
     assert!(!out.exists(), "a refused bundle writes nothing");
 }
+
+// ── --list prints sizes, as its option text promises ────────────────────
+#[test]
+fn bundle_list_prints_files_tokens_and_matches_per_bundle() {
+    let fixture = Fixture::new(
+        PROBE_CONFIG,
+        &[
+            ("specs/Glossary.md", "GLOSSARY\n"),
+            ("specs/Feature-One.md", "ONE\n"),
+            ("specs/Feature-Two.md", "TWO\n"),
+        ],
+    );
+    let (stdout, _) = fixture.ah_ok(&["bundle", "probe", "--stdout"]);
+    let (table, _) = fixture.ah_ok(&["bundle", "--list"]);
+    assert!(table.contains("~TOKENS (bytes/4)"), "{table}");
+    let row: Vec<&str> = table
+        .lines()
+        .find(|l| l.starts_with("probe "))
+        .unwrap_or_else(|| panic!("{table}"))
+        .split_whitespace()
+        .collect();
+    let tokens = (stdout.len() / 4).to_string();
+    assert_eq!(
+        &row[..4],
+        ["probe", "markdown", "3", tokens.as_str()],
+        "{table}"
+    );
+    assert!(
+        table.contains("specs/Feature-*.md (2)") && table.contains("specs/Glossary.md (1)"),
+        "{table}"
+    );
+}
