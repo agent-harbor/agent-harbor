@@ -847,6 +847,13 @@ export class GeminiAdapter
       dropTook = await confirmed();
     }
     if (!dropTook) {
+      // Send through the menu only what the drop did not attach: a partial
+      // drop (some chips shown) must not attach those files a second time.
+      let viaMenu = files;
+      if (options.strictNames) {
+        const counts = await countAttachmentNames(frame, names);
+        viaMenu = files.filter((_, i) => counts[i] <= baseline[i]);
+      }
       const tools = await frame.$(
         'button[aria-label="Upload & tools"], button[aria-label*="Upload" i], ' +
           'button[aria-label*="add" i]',
@@ -856,7 +863,7 @@ export class GeminiAdapter
           page
             .waitForEvent('filechooser', { timeout: 4000 })
             .then(async c => {
-              await c.setFiles(filePayloads(files));
+              await c.setFiles(filePayloads(viaMenu));
               return true;
             })
             .catch(() => false),
@@ -881,7 +888,7 @@ export class GeminiAdapter
             await page.waitForTimeout(400);
             const fileInput = await frame.$('input[type="file"]');
             if (fileInput) {
-              await fileInput.setInputFiles(filePayloads(files)).catch(() => undefined);
+              await fileInput.setInputFiles(filePayloads(viaMenu)).catch(() => undefined);
             }
           })(),
         ]);

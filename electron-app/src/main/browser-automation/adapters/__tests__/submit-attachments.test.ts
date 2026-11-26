@@ -134,19 +134,27 @@ async function openChatGpt(
  * `hidden`, and is recorded on `window.__files`; sending records
  * `window.__sent`.
  */
-function geminiPage(options: { dropZone: boolean; hidden?: string[] }): string {
+function geminiPage(options: {
+  dropZone: boolean;
+  hidden?: string[];
+  /** Also offer the "Upload & tools" menu next to the drop zone. */
+  tools?: boolean;
+  /** The drop zone takes only the first file of a drop (a partial drop). */
+  dropFirstOnly?: boolean;
+}): string {
   return `<!doctype html><html><body>
 <div id="messages"></div>
 ${options.dropZone ? '<xap-uploader-dropzone id="dz" style="display:block">' : '<div>'}
   <div id="chips"></div>
   <div contenteditable="true" role="textbox" aria-label="Enter a prompt here" class="ql-editor" id="prompt"></div>
 ${options.dropZone ? '</xap-uploader-dropzone>' : '</div>'}
-${options.dropZone ? '' : '<button aria-label="Upload & tools" id="tools">+</button><div id="menu"></div>'}
+${options.dropZone && !options.tools ? '' : '<button aria-label="Upload & tools" id="tools">+</button><div id="menu"></div>'}
 <button aria-label="Send message" id="send">Send</button>
 <button aria-label="Stop response" data-testid="stop-button" id="stop" style="display:none">Stop</button>
 <script>
 (() => {
   const HIDDEN = ${JSON.stringify(options.hidden ?? [])};
+  const DROP_FIRST_ONLY = ${JSON.stringify(options.dropFirstOnly === true)};
   window.__files = [];
   const hex = b => Array.from(new Uint8Array(b)).map(x => x.toString(16).padStart(2, '0')).join('');
   const receive = async list => {
@@ -164,7 +172,11 @@ ${options.dropZone ? '' : '<button aria-label="Upload & tools" id="tools">+</but
   const dz = document.getElementById('dz');
   if (dz) {
     dz.addEventListener('dragover', e => e.preventDefault());
-    dz.addEventListener('drop', e => { e.preventDefault(); receive(e.dataTransfer.files); });
+    dz.addEventListener('drop', e => {
+      e.preventDefault();
+      const dropped = Array.from(e.dataTransfer.files);
+      receive(DROP_FIRST_ONLY ? dropped.slice(0, 1) : dropped);
+    });
   }
   const tools = document.getElementById('tools');
   if (tools) {
@@ -204,10 +216,7 @@ ${options.dropZone ? '' : '<button aria-label="Upload & tools" id="tools">+</but
 </script></body></html>`;
 }
 
-async function openGemini(
-  page: Page,
-  options: { dropZone: boolean; hidden?: string[] },
-): Promise<void> {
+async function openGemini(page: Page, options: Parameters<typeof geminiPage>[0]): Promise<void> {
   const html = geminiPage(options);
   await page.route(`${GEMINI_ORIGIN}/**`, route =>
     route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }),
@@ -406,6 +415,23 @@ test.describe('submitPrompt attaches real files', () => {
     expect(completed(outcome)?.attachments).toEqual(expected);
     // Each file is received exactly once: the fallback does not attach twice.
     expect(await received(page)).toEqual(asReceived(expected));
+  });
+
+  test('Gemini: after a partial drop the menu attaches only the files still missing', async () => {
+    test.setTimeout(90000);
+    await openGemini(page, { dropZone: true, tools: true, dropFirstOnly: true });
+    const outcome = await collect(
+      new GeminiAdapter().submitPrompt(page.mainFrame(), QUESTION, {
+        timeout: 30000,
+        attachments: files.separate,
+      }),
+    );
+    expect(outcome.thrown).toBeUndefined();
+    const expected = files.separate.map(described);
+    // Each file reached the page exactly once, the first by the drop and the
+    // rest through the menu.
+    expect(await received(page)).toEqual(asReceived(expected));
+    expect(completed(outcome)?.attachments).toEqual(expected);
   });
 
   test('Gemini: an attachment the page does not show fails the submit and nothing is sent', async () => {
