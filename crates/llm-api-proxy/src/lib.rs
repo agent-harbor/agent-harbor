@@ -43,6 +43,7 @@ pub mod manager_feed;
 pub mod manager_feed_poc;
 #[cfg(feature = "manager-feed-poc")]
 pub mod manager_prefix_norm_poc;
+pub mod manager_seed;
 pub mod metrics;
 pub mod mitm;
 /// Agent Notification Channel M9: the first-response `ah agent monitor`
