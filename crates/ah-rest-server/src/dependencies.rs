@@ -5974,6 +5974,7 @@ impl DefaultServerDependencies {
             account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),

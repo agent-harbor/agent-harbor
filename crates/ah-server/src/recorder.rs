@@ -28,16 +28,18 @@ use ah_core::task_manager_wire::{
     runner_protocol_version_supported,
 };
 use ah_domain_types::session_supervision::{ProcessTermination, TerminalObservation};
-use ah_local_db::{AnyPool, RecordingsIndexStore};
+use ah_local_db::{AnyPool, Database};
 use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
 use ah_recorder::writer::now_ns;
 use ah_recovery_capability::{SupervisedExecutionEnd, judge_execution_end};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
 use ah_rest_server::ahr_events::{AhrEventWriterRegistry, count_agent_events, events_ahr_path};
+use ah_rest_server::checkpoint_liveness::CheckpointLiveness;
 use ah_rest_server::reconnect_window::ReconnectWindow;
 use ah_rest_server::tray_metrics::TokenRateAggregator;
 use anyhow::{Context, Result, bail};
 
+use crate::recordings_index_writer::RecordingIndexUpdater;
 use crate::session_adoption::{RecordedLifecycle, startup_reconciliation_mark};
 use crate::uploader::{AhrUploader, EncodedFrame};
 use ah_ipc::BoxedIpcStream;
@@ -119,6 +121,10 @@ pub struct RecordingAggregator {
     /// registers or exits, or that is stopped. See
     /// [`Self::with_reconnect_window`].
     reconnect_window: ReconnectWindow,
+    /// When each session's runner last repeated its unchanged checkpoint
+    /// report, which this aggregator notes instead of recording it. See
+    /// [`Self::with_checkpoint_liveness`].
+    checkpoint_liveness: CheckpointLiveness,
     /// The REST server's session event observers (its cache-warmth and inbox
     /// trackers), told of every event this aggregator writes. See
     /// [`Self::with_session_observers`].
@@ -143,6 +149,10 @@ struct RecordingAggregatorInner {
     /// the upstream AHR uploader.
     uploader: Option<AhrUploader>,
     recordings_index: Option<RecordingIndexUpdater>,
+    /// Each session's latest checkpoint report as recorded, and the time of
+    /// its latest repetition not recorded (R1: a heartbeat is held in
+    /// memory, not written; [`RecordingAggregator::write_event_observed`]).
+    checkpoints: Mutex<HashMap<String, HeldCheckpoint>>,
     next_connection_generation: AtomicU64,
     session_connections: Mutex<HashMap<String, SessionConnectionState>>,
     disconnected_recorder_grace: Duration,
@@ -243,46 +253,13 @@ impl SupervisedEnds {
     }
 }
 
-#[derive(Clone)]
-struct RecordingIndexUpdater {
-    pool: AnyPool,
-    recordings_dir: PathBuf,
-}
-
-impl RecordingIndexUpdater {
-    async fn update(&self, session_id: String, acknowledged_seq: u64) -> Result<()> {
-        let events_path = events_ahr_path(&self.recordings_dir, &session_id);
-        let store = RecordingsIndexStore::new(&self.pool);
-        store
-            .ensure_row(&session_id, &events_path.to_string_lossy())
-            .await
-            .with_context(|| format!("ensuring recordings_index row for {session_id}"))?;
-        if acknowledged_seq > 0 {
-            store
-                .bump_acknowledged_seq(&session_id, acknowledged_seq as i64)
-                .await
-                .with_context(|| {
-                    format!(
-                        "bumping recordings_index acknowledged_seq for {session_id} to {acknowledged_seq}"
-                    )
-                })?;
-        }
-        Ok(())
-    }
-
-    fn spawn_update(&self, session_id: String, acknowledged_seq: u64) {
-        let this = self.clone();
-        tokio::spawn(async move {
-            if let Err(err) = this.update(session_id.clone(), acknowledged_seq).await {
-                warn!(
-                    session_id = %session_id,
-                    acknowledged_seq,
-                    error = %err,
-                    "failed to update daemon-local recordings_index row"
-                );
-            }
-        });
-    }
+/// A session's checkpoint report as this aggregator holds it.
+#[derive(Debug)]
+struct HeldCheckpoint {
+    /// The payload of the latest report written to the recording.
+    recorded_payload: Vec<u8>,
+    /// The time of the latest repetition of that payload not written, if any.
+    unrecorded_at: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -327,13 +304,13 @@ impl RecordingAggregator {
         recordings_dir: PathBuf,
         tray_metrics: Option<Arc<TokenRateAggregator>>,
         uploader: Option<AhrUploader>,
-        recordings_index_pool: Option<AnyPool>,
+        recordings_index_db: Option<Database>,
     ) -> Self {
         Self::with_uploader_and_disconnect_grace(
             recordings_dir,
             tray_metrics,
             uploader,
-            recordings_index_pool,
+            recordings_index_db,
             DEFAULT_DISCONNECTED_RECORDER_GRACE,
             DEFAULT_STARTUP_RECONCILIATION_GRACE,
         )
@@ -343,7 +320,7 @@ impl RecordingAggregator {
         recordings_dir: PathBuf,
         tray_metrics: Option<Arc<TokenRateAggregator>>,
         uploader: Option<AhrUploader>,
-        recordings_index_pool: Option<AnyPool>,
+        recordings_index_db: Option<Database>,
         disconnected_recorder_grace: Duration,
         startup_reconciliation_grace: Duration,
     ) -> Self {
@@ -353,13 +330,11 @@ impl RecordingAggregator {
             AhrEventWriterRegistry::new(recordings_dir.clone(), EventStoragePolicy::AhrOnly);
         let upgrade_frames = crate::upgrade_frames::UpgradeFrames::default();
         let version_transitions = crate::version_transitions::VersionTransitions::new(
-            recordings_index_pool.clone(),
+            recordings_index_db.as_ref().map(|db| db.pool().clone()),
             upgrade_frames.clone(),
         );
-        let recordings_index = recordings_index_pool.map(|pool| RecordingIndexUpdater {
-            pool,
-            recordings_dir: recordings_dir.clone(),
-        });
+        let recordings_index =
+            recordings_index_db.map(|db| RecordingIndexUpdater::new(db, recordings_dir.clone()));
         Self {
             inner: Arc::new(RecordingAggregatorInner {
                 registry,
@@ -369,6 +344,7 @@ impl RecordingAggregator {
                 event_counts: Mutex::new(HashMap::new()),
                 uploader,
                 recordings_index,
+                checkpoints: Mutex::new(HashMap::new()),
                 next_connection_generation: AtomicU64::new(0),
                 session_connections: Mutex::new(HashMap::new()),
                 disconnected_recorder_grace,
@@ -385,6 +361,7 @@ impl RecordingAggregator {
             prompt_controller: None,
             direct_upstream: None,
             reconnect_window: ReconnectWindow::default(),
+            checkpoint_liveness: CheckpointLiveness::default(),
             session_observers: Vec::new(),
             live_runner: None,
         }
@@ -479,6 +456,18 @@ impl RecordingAggregator {
         self
     }
 
+    /// Note in `liveness` the repetitions of each session's unchanged
+    /// checkpoint report, which are not recorded (R1 of
+    /// `specs/Auto-Daemonization.md` § Work that runs once per host): the
+    /// REST server's, which lays them over the recording's
+    /// `checkpoint_reported_at`. Without it the repetitions are still not
+    /// recorded, and nothing reads them until the shutdown records the latest.
+    #[must_use]
+    pub fn with_checkpoint_liveness(mut self, liveness: CheckpointLiveness) -> Self {
+        self.checkpoint_liveness = liveness;
+        self
+    }
+
     /// Spare at the startup reconciliation the sessions whose runner
     /// `probe` says lives, for as long as it does
     /// (`specs/Live-Upgrades.md` § Daemon replacement, "Restarts keep live
@@ -521,12 +510,12 @@ impl RecordingAggregator {
         )
     }
 
-    /// An aggregator over the daemon database `recordings_index_pool`, with
+    /// An aggregator over the daemon database `recordings_index_db`, with
     /// both grace periods chosen by the test.
     #[doc(hidden)]
     pub fn with_recordings_index_and_graces_for_tests(
         recordings_dir: PathBuf,
-        recordings_index_pool: Option<AnyPool>,
+        recordings_index_db: Option<Database>,
         disconnected_recorder_grace: Duration,
         startup_reconciliation_grace: Duration,
     ) -> Self {
@@ -534,7 +523,7 @@ impl RecordingAggregator {
             recordings_dir,
             None,
             None,
-            recordings_index_pool,
+            recordings_index_db,
             disconnected_recorder_grace,
             startup_reconciliation_grace,
         )
@@ -849,6 +838,10 @@ impl RecordingAggregator {
         // daemon's lifetime (Auto-Daemonization.md § "Event writer lifetime").
         // Closing seals nothing: a recorder that reconnects (M9) reopens the
         // file in append mode and continues the same recording.
+        // Its latest checkpoint repetition is recorded first: no recorder
+        // repeats it any more, so only the recording can carry it on.
+        self.record_held_checkpoint(&session_id);
+        self.checkpoint_liveness.forget(&session_id);
         self.inner.registry.finalize_session(&session_id);
         self.sync_recordings_index(&session_id).await;
         if let Some(upstream) = self.direct_upstream.as_ref() {
@@ -1108,8 +1101,16 @@ impl RecordingAggregator {
     /// so the returning recorder revives the session
     /// (`specs/Auto-Daemonization.md` § Foreground reconnection, "Adoption";
     /// issue `2026-11-04-a-returning-recorder-no-longer-gets-its-session-adopted-back-to-running`).
+    ///
+    /// It also records each session's latest unrecorded checkpoint
+    /// repetition, so the next daemon reads the report as fresh as this one
+    /// held it (`holds_since` is in every recorded report already).
     pub fn begin_shutdown(&self) {
         self.inner.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let sessions: Vec<String> = self.lock_checkpoints().keys().cloned().collect();
+        for session_id in sessions {
+            self.record_held_checkpoint(&session_id);
+        }
     }
 
     fn is_shutting_down(&self) -> bool {
@@ -1223,7 +1224,7 @@ impl RecordingAggregator {
         let Some(index) = self.inner.recordings_index.as_ref() else {
             return HashSet::new();
         };
-        ah_local_db::DirectSessions::all_session_ids(&index.pool)
+        ah_local_db::DirectSessions::all_session_ids(index.db().pool())
             .await
             .map(|ids| ids.into_iter().collect())
             .unwrap_or_default()
@@ -1443,8 +1444,8 @@ impl RecordingAggregator {
     /// already terminal obligation, none of which this recorder judges.
     async fn supervised_capability_revision(&self, session_id: &str) -> Option<String> {
         let index = self.inner.recordings_index.as_ref()?;
-        let tenant = session_tenant(&index.pool, session_id).await?;
-        let obligation = match ah_local_db::SessionObligationStore::new(&index.pool, &tenant)
+        let tenant = session_tenant(index.db().pool(), session_id).await?;
+        let obligation = match ah_local_db::SessionObligationStore::new(index.db().pool(), &tenant)
             .get(session_id)
             .await
         {
@@ -1516,10 +1517,10 @@ impl RecordingAggregator {
         let Some(index) = self.inner.recordings_index.as_ref() else {
             return false;
         };
-        let Some(tenant) = session_tenant(&index.pool, session_id).await else {
+        let Some(tenant) = session_tenant(index.db().pool(), session_id).await else {
             return false;
         };
-        match ah_local_db::SessionStore::new(&index.pool, &tenant).get(session_id).await {
+        match ah_local_db::SessionStore::new(index.db().pool(), &tenant).get(session_id).await {
             Ok(Some(row)) => matches!(row.status.as_str(), "stopped" | "stopping" | "cancelled"),
             Ok(None) => false,
             Err(error) => {
@@ -1535,10 +1536,10 @@ impl RecordingAggregator {
         let Some(index) = self.inner.recordings_index.as_ref() else {
             return;
         };
-        let Some(tenant) = session_tenant(&index.pool, session_id).await else {
+        let Some(tenant) = session_tenant(index.db().pool(), session_id).await else {
             return;
         };
-        let store = ah_local_db::SessionStore::new(&index.pool, &tenant);
+        let store = ah_local_db::SessionStore::new(index.db().pool(), &tenant);
         let result = match change {
             SessionRowChange::Interrupted { at_ms } => {
                 let ended_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at_ms as i64)
@@ -1773,11 +1774,11 @@ impl RecordingAggregator {
             .unwrap_or_else(|| self.session_event_count_from_disk(session_id))
     }
 
-    fn spawn_recordings_index_ack_update(&self, session_id: &str, acknowledged_seq: u64) {
+    fn mark_recordings_index(&self, session_id: &str, acknowledged_seq: u64) {
         let Some(index) = self.inner.recordings_index.as_ref() else {
             return;
         };
-        index.spawn_update(session_id.to_string(), acknowledged_seq);
+        index.mark(session_id, acknowledged_seq);
     }
 
     async fn sync_recordings_index(&self, session_id: &str) {
@@ -1785,11 +1786,11 @@ impl RecordingAggregator {
             return;
         };
         let acknowledged_seq = self.current_session_event_count(session_id);
-        if let Err(err) = index.update(session_id.to_string(), acknowledged_seq).await {
+        if let Err(err) = index.sync(session_id, acknowledged_seq).await {
             warn!(
                 session_id = %session_id,
                 acknowledged_seq,
-                error = %err,
+                error = %format!("{err:#}"),
                 "failed to synchronize daemon-local recordings_index row"
             );
         }
@@ -1829,10 +1830,10 @@ impl RecordingAggregator {
         let Some(model) = payload["model"].as_str().filter(|model| !model.trim().is_empty()) else {
             return;
         };
-        let Some(tenant) = session_tenant(&index.pool, session_id).await else {
+        let Some(tenant) = session_tenant(index.db().pool(), session_id).await else {
             return;
         };
-        let store = ah_local_db::SessionStore::new(&index.pool, &tenant);
+        let store = ah_local_db::SessionStore::new(index.db().pool(), &tenant);
         if let Err(error) = store.update_selected_model(session_id, model).await {
             warn!(%session_id, %error, "Could not persist acknowledged session model");
         }
@@ -2187,6 +2188,9 @@ impl RecordingAggregator {
     /// event is written into it, so the event does not close the fence it is
     /// about.
     async fn write_event_observed(&self, session_id: &str, event: &SessionEvent) {
+        if self.hold_repeated_checkpoint(session_id, event) {
+            return;
+        }
         let upgrade = match event {
             SessionEvent::SessionActivityObservation(observation)
                 if observation.name.starts_with(b"session.upgrade.") =>
@@ -2208,6 +2212,73 @@ impl RecordingAggregator {
                 .await;
             self.write_events(session_id, &records);
         }
+    }
+
+    /// Whether `event` is a repetition of `session_id`'s recorded checkpoint
+    /// report, which is then held in memory instead of written (R1: before,
+    /// every runner's 15 s heartbeat was an append and a durable commit). The
+    /// time of every report, repeated or not, is noted in the checkpoint
+    /// liveness. A report whose payload differs is recorded, and so is the
+    /// first one this aggregator sees for a session: it cannot tell a
+    /// repetition of what a previous daemon recorded from a change without
+    /// reading the recording.
+    fn hold_repeated_checkpoint(&self, session_id: &str, event: &SessionEvent) -> bool {
+        let SessionEvent::SessionActivityObservation(observation) = event else {
+            return false;
+        };
+        if observation.name.as_slice() != ah_agent_activity::CHECKPOINT_EVENT.as_bytes() {
+            return false;
+        }
+        self.checkpoint_liveness.note(session_id, observation.timestamp);
+        let mut held = self.lock_checkpoints();
+        match held.get_mut(session_id) {
+            Some(checkpoint) if checkpoint.recorded_payload == observation.payload => {
+                checkpoint.unrecorded_at = Some(
+                    checkpoint
+                        .unrecorded_at
+                        .map_or(observation.timestamp, |at| at.max(observation.timestamp)),
+                );
+                true
+            }
+            _ => {
+                held.insert(
+                    session_id.to_string(),
+                    HeldCheckpoint {
+                        recorded_payload: observation.payload.clone(),
+                        unrecorded_at: None,
+                    },
+                );
+                false
+            }
+        }
+    }
+
+    /// Record `session_id`'s latest checkpoint repetition held in memory, if
+    /// one is: at its recorder's disconnect and at the daemon's shutdown.
+    fn record_held_checkpoint(&self, session_id: &str) {
+        let repetition = {
+            let mut held = self.lock_checkpoints();
+            held.get_mut(session_id).and_then(|checkpoint| {
+                checkpoint
+                    .unrecorded_at
+                    .take()
+                    .map(|at| (checkpoint.recorded_payload.clone(), at))
+            })
+        };
+        if let Some((payload, at)) = repetition {
+            let event = SessionEvent::SessionActivityObservation(
+                ah_rest_api_contract::SessionActivityObservationEvent {
+                    name: ah_agent_activity::CHECKPOINT_EVENT.as_bytes().to_vec(),
+                    payload,
+                    timestamp: at,
+                },
+            );
+            self.write_event(session_id, &event);
+        }
+    }
+
+    fn lock_checkpoints(&self) -> std::sync::MutexGuard<'_, HashMap<String, HeldCheckpoint>> {
+        self.inner.checkpoints.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn write_event(&self, session_id: &str, event: &SessionEvent) {
@@ -2232,7 +2303,7 @@ impl RecordingAggregator {
                 for observer in &self.session_observers {
                     observer.observe(session_id, event);
                 }
-                self.spawn_recordings_index_ack_update(session_id, acknowledged_seq);
+                self.mark_recordings_index(session_id, acknowledged_seq);
             }
             Err(err) => {
                 warn!(
@@ -4743,7 +4814,7 @@ mod tests {
             recordings.clone(),
             None,
             None,
-            Some(db.pool().clone()),
+            Some(db.clone()),
         );
 
         let sock_path = tmp.path().join("agg.sock");
@@ -4796,6 +4867,418 @@ mod tests {
             "terminal status must flush recording data without sealing the index row"
         );
         assert_eq!(row.final_event_seq, None);
+        db.close().await;
+    }
+
+    // ---------------------------------------------------------------------
+    // RA-M1a (`milestones/2026-11-25-Single-Instance-Work.milestones.org`):
+    // the daemon batches its own writes. These run the real aggregator over
+    // a real SQLite file database and real IPC sockets; nothing is mocked.
+    // ---------------------------------------------------------------------
+
+    use std::path::Path;
+
+    /// A daemon database on disk, as the daemon opens it (WAL, the
+    /// runtime pool's pragmas), and an aggregator indexing into it.
+    async fn indexed_aggregator(
+        tmp: &tempfile::TempDir,
+    ) -> (RecordingAggregator, Database, PathBuf) {
+        let recordings = tmp.path().join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let db_url = format!("sqlite:{}", tmp.path().join("daemon.sqlite").display());
+        let db = Database::open(&db_url, &Default::default()).await.expect("open the daemon db");
+        let agg = RecordingAggregator::with_uploader_and_recordings_index(
+            recordings.clone(),
+            None,
+            None,
+            Some(db.clone()),
+        );
+        (agg, db, recordings)
+    }
+
+    /// Accept recorder connections on `sock_path` for as long as the test
+    /// runs, each served by `agg` as the daemon serves them.
+    fn serve_recorders(agg: &RecordingAggregator, sock_path: &Path) -> tokio::task::JoinHandle<()> {
+        let mut listener = IpcListener::bind(sock_path).unwrap();
+        let agg = agg.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, peer)) = listener.accept_with_peer().await {
+                let agg = agg.clone();
+                tokio::spawn(async move {
+                    let _ = agg.handle_connection_from(stream, peer).await;
+                });
+            }
+        })
+    }
+
+    /// A recorder's connection: registered, and its session reported running.
+    async fn connect_recorder(sock_path: &Path, session_id: &str) -> BoxedIpcStream {
+        let mut client = ah_ipc::connect(sock_path).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+            .write_to(&mut client)
+            .await
+            .unwrap();
+        client
+    }
+
+    /// The checkpoint report a runner publishes
+    /// (`ah_agent_activity::CheckpointPublisher`): safe since `holds_since`.
+    fn checkpoint_report(holds_since: u64, at: u64) -> SessionEvent {
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::CHECKPOINT_EVENT,
+            serde_json::json!({"safe": true, "blockers": [], "holds_since": holds_since})
+                .to_string(),
+            at,
+        )
+    }
+
+    /// Poll `done` every 5 ms for up to 10 s.
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn checkpoint_events_of(path: &Path) -> Vec<(u64, ah_agent_activity::CheckpointReport)> {
+        reconstruct_session_events(path)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                SessionEvent::SessionActivityObservation(o)
+                    if o.name == ah_agent_activity::CHECKPOINT_EVENT.as_bytes() =>
+                {
+                    ah_agent_activity::CheckpointReport::from_payload(&o.payload)
+                        .map(|report| (o.timestamp, report))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// RA-M1a verification `idle_sessions_cost_the_daemon_no_commits`: 20 idle
+    /// recorders that keep repeating their unchanged checkpoint report (a
+    /// minute of 15 s heartbeats each) cause no database commit and no
+    /// recording append after their start, and stay live in the daemon, which
+    /// holds each heartbeat's time in memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn idle_sessions_cost_the_daemon_no_commits() {
+        let mut log = TestLog::new("idle-sessions-cost-the-daemon-no-commits");
+        let tmp = tempfile::tempdir().unwrap();
+        let (agg, db, recordings) = indexed_aggregator(&tmp).await;
+        let liveness = CheckpointLiveness::default();
+        let agg = agg.with_checkpoint_liveness(liveness.clone());
+        let sock_path = tmp.path().join("agg.sock");
+        let server = serve_recorders(&agg, &sock_path);
+
+        const SESSIONS: usize = 20;
+        const START: u64 = 1_800_000_000_000;
+        let ids: Vec<String> = (0..SESSIONS).map(|n| format!("sess-idle-{n:02}")).collect();
+        let mut clients = Vec::new();
+        for id in &ids {
+            let mut client = connect_recorder(&sock_path, id).await;
+            // The runner's first report: a change, so it is recorded.
+            TaskManagerMessage::SessionEvent(checkpoint_report(START, START))
+                .write_to(&mut client)
+                .await
+                .unwrap();
+            clients.push(client);
+        }
+        eventually("every first report", || {
+            ids.iter().all(|id| liveness.reported_at(id) == Some(START))
+        })
+        .await;
+        let index = agg.inner.recordings_index.as_ref().unwrap();
+        index.settled_for_tests().await;
+        let commits_at_start = db.hwm_group_commits();
+        let sizes = |ids: &[String]| -> Vec<u64> {
+            ids.iter()
+                .map(|id| std::fs::metadata(events_ahr_path(&recordings, id)).unwrap().len())
+                .collect()
+        };
+        let sizes_at_start = sizes(&ids);
+        log.write(format!("commits_at_start={commits_at_start}"));
+        for id in &ids {
+            let row = RecordingsIndexStore::new(db.pool()).get(id).await.unwrap().unwrap();
+            assert_eq!(
+                row.acknowledged_seq, 2,
+                "{id}: the running status and the first report"
+            );
+        }
+
+        // A minute of idleness: four unchanged heartbeats from each runner.
+        let last_beat = START + 4 * ah_agent_activity::HEARTBEAT_MS;
+        for beat in 1..=4 {
+            let at = START + beat * ah_agent_activity::HEARTBEAT_MS;
+            for client in &mut clients {
+                TaskManagerMessage::SessionEvent(checkpoint_report(START, at))
+                    .write_to(client)
+                    .await
+                    .unwrap();
+            }
+        }
+        eventually("every heartbeat noted", || {
+            ids.iter().all(|id| liveness.reported_at(id) == Some(last_beat))
+        })
+        .await;
+        index.settled_for_tests().await;
+        let commits_idle = db.hwm_group_commits() - commits_at_start;
+        log.write(format!("commits_while_idle={commits_idle}"));
+        log.write(format!("breakdown={:?}", db.hwm_commit_breakdown()));
+        assert_eq!(commits_idle, 0, "idle heartbeats must not commit");
+        assert_eq!(
+            sizes(&ids),
+            sizes_at_start,
+            "idle heartbeats must not append"
+        );
+        for id in &ids {
+            assert!(agg.session_has_active_connection(id), "{id} is still live");
+        }
+
+        // The recorders leave: each one's latest heartbeat is recorded once.
+        for client in &mut clients {
+            client.shutdown().await.ok();
+        }
+        drop(clients);
+        eventually("every disconnect", || {
+            ids.iter().all(|id| !agg.session_has_active_connection(id))
+        })
+        .await;
+        for id in &ids {
+            let reports = checkpoint_events_of(&events_ahr_path(&recordings, id));
+            let times: Vec<u64> = reports.iter().map(|(at, _)| *at).collect();
+            assert_eq!(
+                times,
+                vec![START, last_beat],
+                "{id}: the change and the last beat"
+            );
+            assert!(reports.iter().all(|(_, r)| r.holds_since == Some(START)));
+            assert_eq!(
+                liveness.reported_at(id),
+                None,
+                "an ended session is forgotten"
+            );
+        }
+        server.abort();
+        db.close().await;
+    }
+
+    /// RA-M1a verification `checkpoint_holds_since_survives_a_daemon_restart`:
+    /// a runner's checkpoint holds for 30 s (two unrecorded heartbeats); the
+    /// daemon shuts down while the recorder is still connected; what the next
+    /// daemon reads from the recording is the same `holds_since`, reported as
+    /// recently as the last heartbeat, so the upgrade decision sees a fresh,
+    /// reached checkpoint.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checkpoint_holds_since_survives_a_daemon_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (agg, db, recordings) = indexed_aggregator(&tmp).await;
+        let liveness = CheckpointLiveness::default();
+        let agg = agg.with_checkpoint_liveness(liveness.clone());
+        let sock_path = tmp.path().join("agg.sock");
+        let server = serve_recorders(&agg, &sock_path);
+        let session_id = "sess-held";
+        const HOLDS_SINCE: u64 = 1_800_000_000_000;
+        let last_beat = HOLDS_SINCE + 2 * ah_agent_activity::HEARTBEAT_MS;
+        let mut client = connect_recorder(&sock_path, session_id).await;
+        for at in [
+            HOLDS_SINCE,
+            HOLDS_SINCE + ah_agent_activity::HEARTBEAT_MS,
+            last_beat,
+        ] {
+            TaskManagerMessage::SessionEvent(checkpoint_report(HOLDS_SINCE, at))
+                .write_to(&mut client)
+                .await
+                .unwrap();
+        }
+        eventually("the last heartbeat", || {
+            liveness.reported_at(session_id) == Some(last_beat)
+        })
+        .await;
+        let path = events_ahr_path(&recordings, session_id);
+        assert_eq!(
+            checkpoint_events_of(&path).len(),
+            1,
+            "the heartbeats are held in memory"
+        );
+
+        // The daemon shuts down (its recorder still connected), then a new one
+        // starts over the same recordings.
+        agg.begin_shutdown();
+        server.abort();
+        drop(client);
+        let reports = checkpoint_events_of(&path);
+        let (reported_at, latest) = reports.last().cloned().expect("a recorded report");
+        assert_eq!(
+            reports.len(),
+            2,
+            "the change and the shutdown's record of the last beat"
+        );
+        assert_eq!(latest.holds_since, Some(HOLDS_SINCE));
+        assert_eq!(reported_at, last_beat);
+        // Held for 30 s, past the quiet period: a second after the last
+        // heartbeat the next daemon reads the checkpoint as reached, not stale.
+        assert!(latest.at(reported_at).reached(last_beat + 1_000));
+        drop(agg);
+        let restarted = RecordingAggregator::with_uploader_and_recordings_index(
+            recordings.clone(),
+            None,
+            None,
+            Some(db.clone()),
+        );
+        restarted.begin_shutdown();
+        assert_eq!(
+            checkpoint_events_of(&path).len(),
+            2,
+            "a restart records nothing again"
+        );
+        db.close().await;
+    }
+
+    /// RA-M1a verification `a_full_session_queue_slows_its_recorder_and_drops_nothing`,
+    /// in the form the plan's verifier agreed (2026-11-25): the index marks of
+    /// one session coalesce, so its queue is one pending mark and the recorder
+    /// needs no backpressure. With the writer held, 10,000 events are all
+    /// recorded in order, the daemon runs one writer for the session and a
+    /// bounded number of tasks, and once the writer resumes the index holds
+    /// the last mark. A writer that went idle and exited is started again by
+    /// the next event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_full_session_queue_slows_its_recorder_and_drops_nothing() {
+        let mut log = TestLog::new("a-full-session-queue-drops-nothing");
+        let tmp = tempfile::tempdir().unwrap();
+        let (agg, db, recordings) = indexed_aggregator(&tmp).await;
+        let sock_path = tmp.path().join("agg.sock");
+        let server = serve_recorders(&agg, &sock_path);
+        let session_id = "sess-burst";
+        let index = agg.inner.recordings_index.clone().unwrap();
+        let tasks = tokio::runtime::Handle::current().metrics();
+        let tasks_before = tasks.num_alive_tasks();
+
+        let mut client = connect_recorder(&sock_path, session_id).await;
+        eventually("the running status", || {
+            agg.current_session_event_count(session_id) == 1
+        })
+        .await;
+        index.settled_for_tests().await;
+        index.pause_for_tests(true);
+        const EVENTS: u64 = 10_000;
+        let mut max_tasks = 0;
+        let mut max_writers = 0;
+        for n in 0..EVENTS {
+            let event = SessionEvent::log(SessionLogLevel::Info, format!("event {n}"), None, n);
+            TaskManagerMessage::SessionEvent(event).write_to(&mut client).await.unwrap();
+            if n % 500 == 0 {
+                max_tasks = max_tasks.max(tasks.num_alive_tasks());
+                max_writers = max_writers.max(index.running_writers_for_tests());
+            }
+        }
+        let total = EVENTS + 1;
+        eventually("every event recorded", || {
+            max_tasks = max_tasks.max(tasks.num_alive_tasks());
+            agg.current_session_event_count(session_id) == total
+        })
+        .await;
+        log.write(format!(
+            "tasks_before={tasks_before} max_tasks={max_tasks} max_writers={max_writers}"
+        ));
+        assert!(
+            max_writers <= 1,
+            "one writer per session, saw {max_writers}"
+        );
+        assert!(
+            max_tasks <= tasks_before + 8,
+            "the daemon's tasks stay bounded: {tasks_before} before, {max_tasks} at most"
+        );
+        let row = RecordingsIndexStore::new(db.pool()).get(session_id).await.unwrap().unwrap();
+        assert!(
+            row.acknowledged_seq < total as i64,
+            "the held writer has not written the burst"
+        );
+
+        index.pause_for_tests(false);
+        index.settled_for_tests().await;
+        let row = RecordingsIndexStore::new(db.pool()).get(session_id).await.unwrap().unwrap();
+        assert_eq!(
+            row.acknowledged_seq, total as i64,
+            "the index holds the last mark"
+        );
+        assert_eq!(
+            index.running_writers_for_tests(),
+            0,
+            "the idle writer has exited"
+        );
+        let commits_after_burst = db.hwm_group_commits();
+
+        // A later event starts the session's writer again.
+        for n in 0..5 {
+            let event = SessionEvent::log(SessionLogLevel::Info, format!("later {n}"), None, n);
+            TaskManagerMessage::SessionEvent(event).write_to(&mut client).await.unwrap();
+        }
+        eventually("the later events", || {
+            agg.current_session_event_count(session_id) == total + 5
+        })
+        .await;
+        index.settled_for_tests().await;
+        let row = RecordingsIndexStore::new(db.pool()).get(session_id).await.unwrap().unwrap();
+        assert_eq!(row.acknowledged_seq, (total + 5) as i64);
+        log.write(format!(
+            "commits_after_burst={commits_after_burst} commits_total={}",
+            db.hwm_group_commits()
+        ));
+
+        // Every event is in the recording, in order.
+        let messages: Vec<String> =
+            reconstruct_session_events(&events_ahr_path(&recordings, session_id))
+                .unwrap()
+                .into_iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Log(log) => {
+                        Some(String::from_utf8_lossy(&log.message).into_owned())
+                    }
+                    _ => None,
+                })
+                .collect();
+        let expected: Vec<String> = (0..EVENTS)
+            .map(|n| format!("event {n}"))
+            .chain((0..5).map(|n| format!("later {n}")))
+            .collect();
+        assert_eq!(messages, expected);
+        client.shutdown().await.ok();
+        server.abort();
+        db.close().await;
+    }
+
+    /// The daemon's database checkpoints its WAL off the request path: the
+    /// daemon builds its REST dependencies with
+    /// `DefaultServerDependencies::build`, which starts
+    /// `Database::spawn_wal_checkpointer`, and its runtime pool keeps
+    /// `synchronous=FULL` with `wal_autocheckpoint` raised to 4,000 pages
+    /// (HHP-M5). Pinned here against the handle the aggregator writes through.
+    #[tokio::test]
+    async fn the_daemon_database_keeps_full_sync_and_checkpoints_off_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_agg, db, _) = indexed_aggregator(&tmp).await;
+        let synchronous: i64 =
+            sqlx::query_scalar("PRAGMA synchronous").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(synchronous, 2, "synchronous=FULL");
+        let autocheckpoint: i64 = sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(autocheckpoint, 4_000);
+        assert!(db.spawn_wal_checkpointer(Duration::from_secs(5)).is_some());
         db.close().await;
     }
 
@@ -4883,7 +5366,7 @@ mod tests {
         }
         let agg = RecordingAggregator::with_recordings_index_and_graces_for_tests(
             tmp.path().to_path_buf(),
-            Some(db.pool().clone()),
+            Some(db.clone()),
             Duration::from_millis(10),
             Duration::from_secs(3600),
         );
@@ -4969,7 +5452,7 @@ mod tests {
 
         let agg = RecordingAggregator::with_recordings_index_and_graces_for_tests(
             tmp.path().to_path_buf(),
-            Some(db.pool().clone()),
+            Some(db.clone()),
             Duration::from_millis(10),
             Duration::from_secs(3600),
         );
@@ -5055,7 +5538,7 @@ mod tests {
 
         let agg = RecordingAggregator::with_recordings_index_and_graces_for_tests(
             tmp.path().to_path_buf(),
-            Some(db.pool().clone()),
+            Some(db.clone()),
             Duration::from_millis(10),
             Duration::from_secs(3600),
         );
@@ -5143,7 +5626,7 @@ mod tests {
         }
         let agg = RecordingAggregator::with_recordings_index_and_graces_for_tests(
             tmp.path().to_path_buf(),
-            Some(db.pool().clone()),
+            Some(db.clone()),
             Duration::from_millis(10),
             Duration::from_secs(3600),
         );

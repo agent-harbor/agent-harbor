@@ -309,6 +309,7 @@ impl RestHarness {
             account_switches: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
