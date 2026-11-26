@@ -853,6 +853,123 @@ pub(crate) fn reap_orphaned_leases_within(
     report
 }
 
+/// How old the last sweep may be before a short-lived `ah` runs one itself
+/// ([`reap_orphaned_leases_if_due`]). The daemon sweeps every
+/// [`DAEMON_SWEEP_PERIOD`], half of this, so while it runs no other process
+/// sweeps at all; when it is down, every process of the host together sweeps
+/// at most once per interval.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often the per-user daemon sweeps (`specs/Auto-Daemonization.md`
+/// § "Work that runs once per host", R5). Half of [`SWEEP_INTERVAL`], so the
+/// stamp it leaves is never old enough for a short-lived `ah` to sweep again.
+pub const DAEMON_SWEEP_PERIOD: Duration = Duration::from_secs(30);
+
+/// The file in the lease directory whose modification time is when the last
+/// complete sweep of it finished. A session id cannot start with `.`
+/// ([`lease_path`]), so neither this nor [`SWEEP_LOCK`] can be a lease's.
+const SWEEP_STAMP: &str = ".last-sweep";
+
+/// The lock a stamped sweep holds, so that the processes that find the stamp
+/// old at the same moment run one sweep between them, not one each.
+const SWEEP_LOCK: &str = ".sweep.lock";
+
+/// Sweep the default lease directory unless it was swept within `interval`.
+/// See [`reap_orphaned_leases_if_due_in`].
+pub fn reap_orphaned_leases_if_due(interval: Duration, budget: Duration) -> Option<ReapReport> {
+    reap_orphaned_leases_if_due_in(&default_lease_dir()?, interval, budget)
+}
+
+/// The sweep a short-lived `ah` runs at its start: [`reap_orphaned_leases_in`],
+/// but only when the last complete sweep of `dir` is older than `interval`,
+/// and only in one process of all those that find it so at once. `None` when
+/// it did not sweep.
+///
+/// Every `ah` used to sweep at its start, reading every lease: with N
+/// sessions each running hooks, that is N × leases reads, about N² across the
+/// host (`specs/Auto-Daemonization.md` R5). The daemon now sweeps on its own
+/// period ([`reap_orphaned_leases_and_stamp`]) and leaves the stamp this
+/// checks, so the ordinary cost here is one `stat`. Without a daemon, the
+/// stamp still limits the host to one sweep per interval.
+///
+/// The stamp is written only after a sweep that looked at every lease: one
+/// whose budget ran out leaves the stamp as it was, so the next `ah` carries
+/// on where it stopped, as before. A directory that does not exist has
+/// nothing to sweep and is not created.
+pub fn reap_orphaned_leases_if_due_in(
+    dir: &Path,
+    interval: Duration,
+    budget: Duration,
+) -> Option<ReapReport> {
+    if swept_within(dir, interval) {
+        return None;
+    }
+    stamped_sweep(dir, budget, Some(interval))
+}
+
+/// The daemon's sweep of the default lease directory: every lease, whatever
+/// the stamp says, then the stamp. See [`reap_orphaned_leases_and_stamp_in`].
+pub fn reap_orphaned_leases_and_stamp(budget: Duration) -> Option<ReapReport> {
+    reap_orphaned_leases_and_stamp_in(&default_lease_dir()?, budget)
+}
+
+/// Sweep `dir` and stamp it, so the short-lived processes skip theirs
+/// ([`reap_orphaned_leases_if_due_in`]). `None` when another process is
+/// sweeping it right now (that sweep stamps it) or it does not exist.
+pub fn reap_orphaned_leases_and_stamp_in(dir: &Path, budget: Duration) -> Option<ReapReport> {
+    stamped_sweep(dir, budget, None)
+}
+
+/// Whether `dir` was completely swept within `interval` of now. A stamp
+/// dated in the future (the clock was set back) does not count: it would
+/// otherwise stop every sweep until the clock caught up with it.
+fn swept_within(dir: &Path, interval: Duration) -> bool {
+    let Ok(modified) = std::fs::metadata(dir.join(SWEEP_STAMP)).and_then(|meta| meta.modified())
+    else {
+        return false;
+    };
+    std::time::SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age < interval)
+}
+
+/// Sweep `dir` under [`SWEEP_LOCK`] and stamp it when the sweep was complete.
+/// With `due_after`, the stamp is read again under the lock and a fresh one
+/// ends the call: another process swept between this one's check and its
+/// lock. `None` when nothing was swept.
+fn stamped_sweep(dir: &Path, budget: Duration, due_after: Option<Duration>) -> Option<ReapReport> {
+    // Opening the lock creates it, in an existing directory only: a missing
+    // directory has no leases, and the sweep never creates it.
+    let lock = LeaseLock::acquire(&dir.join(SWEEP_LOCK))?;
+    if due_after.is_some_and(|interval| swept_within(dir, interval)) {
+        return None;
+    }
+    let report = reap_orphaned_leases_in(dir, budget);
+    if !report.budget_exhausted {
+        if let Err(error) = stamp(&dir.join(SWEEP_STAMP)) {
+            // Only costs an extra sweep: the next `ah` finds no stamp.
+            tracing::debug!(
+                component = "ah-background-proc",
+                operation = "reap_orphaned_leases",
+                dir = %dir.display(),
+                "could not stamp the swept lease directory: {error}"
+            );
+        }
+    }
+    drop(lock);
+    Some(report)
+}
+
+/// Set `path`'s modification time to now, creating it empty if need be.
+fn stamp(path: &Path) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    file.set_modified(std::time::SystemTime::now())
+}
+
 /// Everything one sweep holds for the whole of its run: when it must stop,
 /// which processes it may never signal, and which boot it is running in.
 pub(crate) struct SweepContext {
@@ -2368,5 +2485,141 @@ mod tests {
         }
         // Everything is still running, this test included.
         assert!(own.is_confirmed_running());
+    }
+
+    /// A lease a crashed recorder left: its owner is this process's pid with
+    /// a start time that is not this process's, so it names nothing alive.
+    /// It tracks nothing, so the sweep reaps it by removing it.
+    fn write_crashed_lease(dir: &Path, session_id: &str) -> PathBuf {
+        let own = ProcessIdentity::current().expect("own identity");
+        let dead_owner = ProcessIdentity {
+            pid: own.pid,
+            start_time: own.start_time.wrapping_add(1),
+        };
+        let path = lease_path(dir, session_id).expect("a plain session id");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&SessionLease::new(session_id, dead_owner)).expect("serialize"),
+        )
+        .expect("write the lease");
+        path
+    }
+
+    /// R5 (`specs/Auto-Daemonization.md` § "Work that runs once per host"):
+    /// 50 processes starting within one interval, with no daemon, sweep the
+    /// lease directory once between them. They start together, so the lock,
+    /// not only the stamp, is what makes it one.
+    #[test]
+    fn lease_sweep_runs_once_per_interval() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let first = write_crashed_lease(dir.path(), "ses_crashed_first");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(50));
+        let sweeps: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..50)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    let dir = dir.path();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        reap_orphaned_leases_if_due_in(dir, SWEEP_INTERVAL, Duration::from_secs(5))
+                            .is_some()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| usize::from(handle.join().expect("join")))
+                .sum()
+        });
+        assert_eq!(sweeps, 1, "one sweep for 50 concurrent starts");
+        assert!(!first.exists(), "the one sweep reaped the crashed lease");
+
+        // A crash after that sweep waits for the next interval…
+        let second = write_crashed_lease(dir.path(), "ses_crashed_second");
+        for _ in 0..50 {
+            assert!(
+                reap_orphaned_leases_if_due_in(dir.path(), SWEEP_INTERVAL, Duration::from_secs(5))
+                    .is_none()
+            );
+        }
+        assert!(second.exists(), "no sweep within the interval");
+
+        // …and is reaped by the first start after it.
+        let stamp = dir.path().join(SWEEP_STAMP);
+        let aged = std::time::SystemTime::now() - SWEEP_INTERVAL - Duration::from_secs(1);
+        std::fs::File::options()
+            .write(true)
+            .open(&stamp)
+            .and_then(|file| file.set_modified(aged))
+            .expect("age the stamp");
+        assert!(
+            reap_orphaned_leases_if_due_in(dir.path(), SWEEP_INTERVAL, Duration::from_secs(5))
+                .is_some()
+        );
+        assert!(!second.exists(), "the sweep after the interval reaped it");
+    }
+
+    /// The daemon's sweep ignores the stamp and renews it, so while it runs
+    /// on its period no short-lived process sweeps; a stamp dated in the
+    /// future does not hold sweeps off; a directory that does not exist is
+    /// neither swept nor created.
+    #[test]
+    fn the_daemons_sweep_stamps_the_directory_for_everyone_else() {
+        let dir = tempfile::tempdir().expect("scratch");
+        assert!(
+            reap_orphaned_leases_if_due_in(dir.path(), SWEEP_INTERVAL, Duration::from_secs(5))
+                .is_some(),
+            "no stamp yet: due"
+        );
+        let crashed = write_crashed_lease(dir.path(), "ses_crashed_daemon");
+        assert!(
+            reap_orphaned_leases_and_stamp_in(dir.path(), Duration::from_secs(5)).is_some(),
+            "the daemon sweeps whatever the stamp says"
+        );
+        assert!(!crashed.exists());
+        assert!(
+            reap_orphaned_leases_if_due_in(dir.path(), SWEEP_INTERVAL, Duration::from_secs(5))
+                .is_none(),
+            "the daemon's stamp holds the short-lived sweep off"
+        );
+        assert!(DAEMON_SWEEP_PERIOD < SWEEP_INTERVAL);
+
+        let future = std::time::SystemTime::now() + Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(SWEEP_STAMP))
+            .and_then(|file| file.set_modified(future))
+            .expect("date the stamp ahead");
+        assert!(
+            reap_orphaned_leases_if_due_in(dir.path(), SWEEP_INTERVAL, Duration::from_secs(5))
+                .is_some(),
+            "a stamp in the future (a clock set back) does not stop sweeps"
+        );
+
+        let missing = dir.path().join("absent");
+        assert!(
+            reap_orphaned_leases_if_due_in(&missing, SWEEP_INTERVAL, Duration::from_secs(5))
+                .is_none()
+        );
+        assert!(reap_orphaned_leases_and_stamp_in(&missing, Duration::from_secs(5)).is_none());
+        assert!(
+            !missing.exists(),
+            "a sweep never creates the lease directory"
+        );
+    }
+
+    /// A sweep whose budget ran out does not stamp: the next start carries on.
+    #[test]
+    fn an_unfinished_sweep_leaves_the_directory_due() {
+        let dir = tempfile::tempdir().expect("scratch");
+        write_crashed_lease(dir.path(), "ses_unfinished");
+        let report = reap_orphaned_leases_if_due_in(dir.path(), SWEEP_INTERVAL, Duration::ZERO)
+            .expect("due");
+        assert!(report.budget_exhausted, "{report:?}");
+        assert!(!dir.path().join(SWEEP_STAMP).exists());
+        assert!(
+            reap_orphaned_leases_if_due_in(dir.path(), SWEEP_INTERVAL, Duration::from_secs(5))
+                .is_some()
+        );
     }
 }

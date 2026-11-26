@@ -1,0 +1,357 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Test code may print the path of its log on failure (Logging Guidelines).
+#![allow(clippy::disallowed_methods)]
+
+//! `inbox_read_is_independent_of_history` (Hub Hot-Path Performance HHP-M3;
+//! `milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`): a read
+//! of the inbox with 5 waiting sessions among 10,000 historical ones issues
+//! no query over the `sessions` or `recording_summaries` tables.
+//!
+//! A single-user server keeps each session's wait state in its row. Its
+//! database holds 10,000 ended sessions, each with its complete row, and 5
+//! running sessions waiting on a question. The server is started over it (the
+//! roster of active sessions seeds the 5), the inbox is read once (the first
+//! read after a start counts the rows' completeness and queues cache-warmth
+//! hydrations in the background), and once the server is quiet it is read
+//! again: that read, the one every poll makes, is the one measured. It lists
+//! the 5 items and touches neither table. A claim of one item is checked the
+//! same way.
+//!
+//! The statements are counted as the database driver ran them, from sqlx's
+//! statement log (target `sqlx::query`), as `tests/usage_post_statements.rs`
+//! counts them.
+//!
+//! # Mocks
+//!
+//! None: the production state builder (`DefaultServerDependencies`) over a
+//! real SQLite database, and the production inbox and claim functions.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ah_rest_api_contract::{FilterQuery, SessionAgentQuestionKind, SessionEvent, SessionStatus};
+use ah_rest_server::ServerConfig;
+use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_rest_server::wait_state::{Stream, WaitStateRow};
+use sqlx::ConnectOptions as _;
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+
+const HISTORY: usize = 10_000;
+const WAITING: usize = 5;
+
+/// Per-test log file (AGENTS.md "Test writing guidelines").
+struct TestLog {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join("ah-rest-server-inbox-read-history");
+        std::fs::create_dir_all(&dir).expect("log dir");
+        let path = dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+        let file = std::fs::File::create(&path).expect("log file");
+        Self { path, file }
+    }
+
+    fn line(&mut self, message: impl AsRef<str>) {
+        let _ = writeln!(self.file, "{}", message.as_ref());
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            eprintln!("test log: {} ({size} bytes)", self.path.display());
+        }
+    }
+}
+
+/// Every statement sqlx logged, whitespace collapsed and lowercased.
+#[derive(Clone, Default)]
+struct Statements(Arc<Mutex<Vec<String>>>);
+
+impl Statements {
+    fn len(&self) -> usize {
+        self.0.lock().expect("statements").len()
+    }
+
+    fn since(&self, mark: usize) -> Vec<String> {
+        self.0.lock().expect("statements")[mark..].to_vec()
+    }
+}
+
+struct StatementText(String);
+
+impl tracing::field::Visit for StatementText {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if matches!(field.name(), "summary" | "db.statement") {
+            self.0.push(' ');
+            self.0.push_str(value);
+        }
+    }
+
+    fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut text = StatementText(String::new());
+        event.record(&mut text);
+        let normalized = text.0.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        self.0.lock().expect("statements").push(normalized);
+    }
+}
+
+/// Whether `statement` queries the `sessions` or `recording_summaries`
+/// table (the tables that grow with the history).
+fn reads_history_tables(statement: &str) -> bool {
+    [
+        " sessions ",
+        " sessions)",
+        " sessions,",
+        "recording_summaries",
+    ]
+    .iter()
+    .any(|table| format!("{statement} ").contains(table))
+}
+
+fn config(dir: &std::path::Path) -> ServerConfig {
+    ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind address"),
+        database_path: dir.join("rest.sqlite").to_string_lossy().to_string(),
+        ..ServerConfig::default()
+    }
+}
+
+/// Wait until no statement has been logged for `quiet`, at most `limit`.
+async fn until_quiet(statements: &Statements, quiet: Duration, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    let mut count = statements.len();
+    let mut since = Instant::now();
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = statements.len();
+        if now != count {
+            count = now;
+            since = Instant::now();
+        } else if since.elapsed() >= quiet {
+            return;
+        }
+    }
+    panic!("the server did not go quiet within {limit:?}");
+}
+
+#[tokio::test]
+async fn inbox_read_is_independent_of_history() {
+    let mut log = TestLog::new("inbox_read_is_independent_of_history");
+    let statements = Statements::default();
+    let subscriber = tracing_subscriber::registry().with(
+        statements.clone().with_filter(
+            tracing_subscriber::filter::Targets::new()
+                .with_target("sqlx::query", tracing::Level::TRACE),
+        ),
+    );
+    // Global: SQLite statements run on sqlx's worker threads. This binary
+    // holds this one test.
+    tracing::subscriber::set_global_default(subscriber).expect("the only subscriber");
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // The history and the waiting sessions, written before the start.
+    let waiting_ids = (0..WAITING).map(|n| format!("waiting-{n}")).collect::<Vec<_>>();
+    {
+        let (state, aborts) = DefaultServerDependencies::new_read_only(config(dir.path()))
+            .await
+            .expect("server state")
+            .into_state_with_abort_handles();
+        let pool = state.db.pool();
+        let mut tx = ah_local_db::SessionWaitStateStore::begin_write(pool).await.expect("tx");
+        let org = ah_local_db::DEFAULT_TENANT_ID;
+        let ended = (0..HISTORY).map(|n| (format!("history-{n:05}"), SessionStatus::Completed));
+        let waiting = waiting_ids.iter().map(|id| (id.clone(), SessionStatus::Running));
+        for (id, status) in ended.chain(waiting) {
+            sqlx::query(
+                "INSERT INTO sessions (id, org_id, status, started_at) \
+                 VALUES (?, ?, ?, '2026-11-18T00:00:00.000Z')",
+            )
+            .bind(&id)
+            .bind(org)
+            .bind(status.to_string())
+            .execute(&mut *tx)
+            .await
+            .expect("insert a session");
+            let mut row = WaitStateRow::empty(
+                &id,
+                Some(org.to_string()),
+                None,
+                Some(status.clone()),
+                ah_local_db::WaitStateOrigin::Live,
+            );
+            if status == SessionStatus::Running {
+                let question = SessionEvent::agent_question(
+                    "q-1",
+                    SessionAgentQuestionKind::FreeForm,
+                    "Which branch?",
+                    &[],
+                    1_795_000_000_000,
+                );
+                row = ah_rest_server::wait_state::advance(
+                    Some(row),
+                    &id,
+                    Stream::Store,
+                    1,
+                    &question,
+                    None,
+                )
+                .expect("the question parks the session");
+            }
+            ah_local_db::SessionWaitStateStore::upsert_in_tx(
+                &mut tx,
+                &row.to_record().expect("record"),
+            )
+            .await
+            .expect("write the row");
+        }
+        tx.commit().await.expect("commit");
+        for abort in aborts {
+            abort.abort();
+        }
+    }
+
+    // The start: the roster seeds the running sessions.
+    let (state, aborts) = DefaultServerDependencies::new_read_only(config(dir.path()))
+        .await
+        .expect("server state")
+        .into_state_with_abort_handles();
+    let topics = state.session_store.active_sessions().expect("the store keeps topics");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !topics.roster.is_seeded() {
+        assert!(Instant::now() < deadline, "the roster is seeded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for pool in [state.db.pool(), state.db.read_pool()] {
+        let with_log = (*pool.connect_options())
+            .clone()
+            .log_statements(log::LevelFilter::Trace)
+            .log_slow_statements(log::LevelFilter::Trace, Duration::from_secs(3600));
+        pool.set_connect_options(with_log);
+        let mut opened = Vec::new();
+        for _ in 0..pool.size() {
+            opened.push(pool.acquire().await.expect("acquire"));
+        }
+        for connection in opened {
+            connection.close().await.expect("close");
+        }
+    }
+    let read = || async {
+        ah_rest_server::inbox::inbox_for(
+            &state,
+            &FilterQuery::default(),
+            ah_local_db::DEFAULT_TENANT_ID,
+            None,
+            true,
+        )
+        .await
+        .expect("the inbox")
+    };
+
+    let first = read().await;
+    assert_eq!(
+        first.items.len(),
+        WAITING,
+        "the waiting sessions, first read"
+    );
+    until_quiet(
+        &statements,
+        Duration::from_millis(500),
+        Duration::from_secs(60),
+    )
+    .await;
+
+    let mark = statements.len();
+    let started = Instant::now();
+    let inbox = read().await;
+    let elapsed = started.elapsed();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let read_statements = statements.since(mark);
+    log.line(format!(
+        "inbox read: {} statements in {elapsed:?}",
+        read_statements.len()
+    ));
+    for statement in &read_statements {
+        log.line(format!("  {statement}"));
+    }
+    let mut listed = inbox.items.iter().map(|item| item.session.id.clone()).collect::<Vec<_>>();
+    listed.sort();
+    assert_eq!(listed, waiting_ids, "the waiting sessions, and only them");
+    let history_reads = read_statements
+        .iter()
+        .filter(|s| reads_history_tables(s))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        history_reads.is_empty(),
+        "no query over the sessions or recording_summaries tables: {history_reads:#?}"
+    );
+    assert_eq!(
+        (inbox.backfill, inbox.unknown),
+        (None, 0),
+        "every row is complete"
+    );
+
+    // A claim's check reads the one item.
+    let item = inbox.items[0].id.clone();
+    let mark = statements.len();
+    let waits = ah_rest_server::inbox::item_waits(
+        &state,
+        &FilterQuery::default(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        None,
+        true,
+        &item,
+    )
+    .await
+    .expect("the claim check");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let claim_statements = statements.since(mark);
+    log.line(format!(
+        "claim check: {} statements",
+        claim_statements.len()
+    ));
+    for statement in &claim_statements {
+        log.line(format!("  {statement}"));
+    }
+    assert!(waits, "the listed item waits");
+    assert!(
+        claim_statements.len() <= 2,
+        "the claim check reads the one session's row, not the inbox: {claim_statements:#?}"
+    );
+    assert!(!claim_statements.iter().any(|s| reads_history_tables(s)));
+    let stale = format!("{}@1", inbox.items[0].session.id);
+    assert!(
+        !ah_rest_server::inbox::item_waits(
+            &state,
+            &FilterQuery::default(),
+            ah_local_db::DEFAULT_TENANT_ID,
+            None,
+            true,
+            &stale,
+        )
+        .await
+        .expect("the claim check"),
+        "an item of a wait that is not the session's current one does not wait"
+    );
+    for abort in aborts {
+        abort.abort();
+    }
+}

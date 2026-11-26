@@ -5542,6 +5542,15 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
     if grok_inference_host && grok_openai_compatible_inference_path(&path) {
         return true;
     }
+    // MiniMax's Anthropic-compatible API mounts the Messages route under
+    // `/anthropic` (base URL `https://api.minimax.io/anthropic`, China
+    // `https://api.minimaxi.com/anthropic`), so MiniMax Code's Token Plan turns
+    // POST `/anthropic/v1/messages`; its OpenAI-compatible `/v1` routes already
+    // match above. specs/3rd-Party-Agents/MiniMax-Code.md § Credential
+    // switching; https://platform.minimax.io/docs/token-plan/claude-code
+    if minimax_api_host(&host) && path == "/anthropic/v1/messages" {
+        return true;
+    }
     if host == "chatgpt.com" && path.contains("/backend-api/codex/responses") {
         return true;
     }
@@ -5571,6 +5580,12 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
         return path.starts_with("/aiserver.v1.") || path.starts_with("/agent.v1.");
     }
     false
+}
+
+/// MiniMax's model API hosts (global and China), the hosts MiniMax Code's
+/// provider table routes (`ah_domain_types` `AgentSoftware::provider_model`).
+fn minimax_api_host(host: &str) -> bool {
+    matches!(host, "api.minimax.io" | "api.minimaxi.com")
 }
 
 fn grok_openai_compatible_inference_path(path: &str) -> bool {
@@ -12205,6 +12220,40 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
             "cli-chat-proxy.grok.com",
             "GET",
             "/v1/models"
+        ));
+    }
+
+    #[test]
+    fn inference_classifier_recognizes_minimax_anthropic_endpoints() {
+        for host in ["api.minimax.io", "api.minimaxi.com"] {
+            for path in ["/anthropic/v1/messages", "/v1/chat/completions"] {
+                assert!(
+                    is_known_llm_inference_endpoint(host, "POST", path),
+                    "{host} {path} should be classified as MiniMax inference"
+                );
+            }
+            assert!(!is_known_llm_inference_endpoint(
+                host,
+                "GET",
+                "/anthropic/v1/messages"
+            ));
+            assert!(!is_known_llm_inference_endpoint(
+                host,
+                "POST",
+                "/anthropic/v1/models"
+            ));
+        }
+        // The `/anthropic` prefix is MiniMax's mount, not a generic one.
+        assert!(!is_known_llm_inference_endpoint(
+            "api.example.com",
+            "POST",
+            "/anthropic/v1/messages"
+        ));
+        // Account and agent-service hosts are forwarded, never inference.
+        assert!(!is_known_llm_inference_endpoint(
+            "account.minimax.io",
+            "POST",
+            "/anthropic/v1/messages"
         ));
     }
 

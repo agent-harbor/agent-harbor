@@ -15,18 +15,25 @@
  *   is answered.
  * - Tokens: each working session burns about 280 tok/s with per-session
  *   noise; bursts of 1.6× come and go.
- * - CPU per machine: a base load plus a share per session (the scenario's
- *   cost) with slow noise; past saturation the excess is CPU pressure (PSI).
+ * - CPU per machine: a base load plus a share per working session (the
+ *   scenario's cost; a session waiting for input idles at a sixth of it)
+ *   with slow noise; past saturation the excess is CPU pressure (PSI).
  *   Every so often a machine drops offline for a few minutes and comes back.
  */
 
 import { createSignal } from 'solid-js';
 
-import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import {
+  cpuDemand,
+  type ExecutorCpu,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import { cpuStat, type CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 import type {
   ActivityFrame,
   ActivitySample,
+  BalanceSample,
   Feed,
+  FleetGap,
   ResponseTimes,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
@@ -34,9 +41,55 @@ import type {
   ActivitySink,
   FleetPulseServices,
 } from '../components/fleet-pulse/fleet-pulse-services';
-import { standInBalance } from './fleet-pulse';
+import {
+  simAccounts,
+  simHistory,
+  simSample,
+  syntheticActivity,
+  syntheticCpu,
+} from './fleet-sim-balance';
+import { attentionSteps, policiesCodified, responseSteps, simOffer } from './fleet-sim-operator';
+import {
+  gitActivity,
+  modelUsage,
+  responseHistogram,
+  sessionsBreakdown,
+  subscriptionCost,
+} from './fleet-detail-data';
 
-export type SimScenario = 'calm' | 'busy' | 'overloaded' | 'away';
+/** Commits a day the simulated operator and their fleet make. */
+const COMMITS_PER_DAY: Record<SimScenario, number> = {
+  calm: 6,
+  busy: 18,
+  overloaded: 22,
+  away: 8,
+  limit: 16,
+  'remedies-left': 16,
+  capped: 18,
+};
+
+/**
+ * The scenarios (Remedies.md § Near the practical limit, Inference-Remedies.md
+ * § Acquisition open or capped):
+ * - `remedies-left`: the operator is the bottleneck though the manager
+ *   already resolves most blocked sessions and the operator has put in long
+ *   hours, but reasonable remedies remain: the away hours go unused, the
+ *   interview and the delegation are open; and the rented machine idles,
+ *   so a `release.*` remedy is offered too.
+ * - `limit`: the same fleet at its end state: the manager runs away-hours
+ *   work, the interview is taken and the delegation on, so nothing
+ *   reasonable is left (near the practical limit).
+ * - `capped`: the busy fleet, whose inference binds while the workspace's
+ *   policy caps acquisition: no subscription is offered.
+ */
+export type SimScenario =
+  | 'calm'
+  | 'busy'
+  | 'overloaded'
+  | 'away'
+  | 'limit'
+  | 'remedies-left'
+  | 'capped';
 
 interface Params {
   arrivalsPerMin: number;
@@ -48,6 +101,12 @@ interface Params {
   sessionCost: number;
   machines: Array<{ name: string; cores: number }>;
   away: boolean;
+  /** Ready work the planner keeps on hand, on average. */
+  readyBase: number;
+  /** Accounts in rotation (each serves about six sessions). */
+  accounts: number;
+  /** The rented machine gets no sessions: it idles, billing (a `release.*` remedy). */
+  idleRented?: boolean;
 }
 
 const MACHINES = [
@@ -58,6 +117,20 @@ const MACHINES = [
   { name: 'gpu-01', cores: 32 },
   { name: 'rent-01', cores: 8 },
 ];
+
+/** The scenario's fleet as the balance sizes it: its concurrency cap, machines, session cost, ready work and accounts. */
+export function simFleetShape(
+  scenario: SimScenario,
+): Pick<Params, 'cap' | 'machines' | 'sessionCost' | 'readyBase' | 'accounts'> {
+  const p = PARAMS[scenario];
+  return {
+    cap: p.cap,
+    machines: p.machines,
+    sessionCost: p.sessionCost,
+    readyBase: p.readyBase,
+    accounts: p.accounts,
+  };
+}
 
 const PARAMS: Record<SimScenario, Params> = {
   calm: {
@@ -70,6 +143,8 @@ const PARAMS: Record<SimScenario, Params> = {
     sessionCost: 0.12,
     machines: MACHINES,
     away: false,
+    readyBase: 1.5,
+    accounts: 5,
   },
   busy: {
     arrivalsPerMin: 1.2,
@@ -78,9 +153,11 @@ const PARAMS: Record<SimScenario, Params> = {
     finishMinutes: 25,
     answerMedianMin: 5,
     answerSigma: 0.8,
-    sessionCost: 0.17,
+    sessionCost: 0.13,
     machines: MACHINES,
     away: false,
+    readyBase: 12,
+    accounts: 4,
   },
   overloaded: {
     arrivalsPerMin: 1.6,
@@ -92,6 +169,8 @@ const PARAMS: Record<SimScenario, Params> = {
     sessionCost: 0.28,
     machines: MACHINES.slice(0, 5),
     away: false,
+    readyBase: 16,
+    accounts: 6,
   },
   away: {
     arrivalsPerMin: 0.9,
@@ -103,6 +182,50 @@ const PARAMS: Record<SimScenario, Params> = {
     sessionCost: 0.15,
     machines: MACHINES,
     away: true,
+    readyBase: 9,
+    accounts: 5,
+  },
+  limit: {
+    arrivalsPerMin: 1.1,
+    cap: 20,
+    workMinutes: 6,
+    finishMinutes: 25,
+    answerMedianMin: 12,
+    answerSigma: 0.7,
+    sessionCost: 0.12,
+    // At its end state the fleet rents nothing: the five owned machines
+    // (`idleRented` adds rent-01, idling, so that story counts six).
+    machines: MACHINES.slice(0, 5),
+    away: false,
+    readyBase: 14,
+    accounts: 6,
+  },
+  'remedies-left': {
+    arrivalsPerMin: 1.1,
+    cap: 20,
+    workMinutes: 6,
+    finishMinutes: 25,
+    answerMedianMin: 12,
+    answerSigma: 0.7,
+    sessionCost: 0.12,
+    machines: MACHINES,
+    away: false,
+    readyBase: 14,
+    accounts: 6,
+    idleRented: true,
+  },
+  capped: {
+    arrivalsPerMin: 1.2,
+    cap: 22,
+    workMinutes: 6,
+    finishMinutes: 25,
+    answerMedianMin: 1.5,
+    answerSigma: 0.8,
+    sessionCost: 0.13,
+    machines: MACHINES,
+    away: false,
+    readyBase: 12,
+    accounts: 2,
   },
 };
 
@@ -119,6 +242,8 @@ function prng(seed: number): () => number {
 }
 
 interface Session {
+  /** A stable id (`sim-0001`), for the inbox and the fixtures. */
+  id: string;
   machine: number;
   waiting: boolean;
   since: number;
@@ -137,12 +262,75 @@ export interface FleetSim {
   responseTimes(): ResponseTimes;
   /** The samples recorded every 15 s while advancing (the last hour). */
   history(): ActivitySample[];
+  /** The fleet's CPU recorded every minute while advancing (the last hour). */
+  cpuHistory(): CpuStat[];
+  /** What the balance reads: sessions, ready work, accounts, the operator's pace. */
+  state(): SimState;
+  /** The balance samples recorded every minute while advancing (the last hour). */
+  balanceSamples(): BalanceSample[];
+  /** The sessions now: waiting ones with the time they started waiting. */
+  sessions(): Array<{ id: string; machine: string; waiting: boolean; since: number }>;
+  /** Every answer: when, and how long the session had waited (s). */
+  answers(): Array<{ at: number; seconds: number }>;
+  /** Each executor's busy cores and sessions, recorded every minute (the last hour). */
+  executorSamples(): Array<{
+    t: number;
+    rows: Array<{
+      executor: string;
+      busy_cores: number | null;
+      pressure: number | null;
+      sessions: number;
+    }>;
+  }>;
+  /** The scenario's machines. */
+  machines(): Array<{ name: string; cores: number }>;
+}
+
+/** The simulation's state as the balance reads it (fleet-sim-balance.ts). */
+export interface SimState {
+  t: number;
+  scenario: SimScenario;
+  working: number;
+  waiting: number;
+  oldestWaitSeconds: number | null;
+  ready: number;
+  /** Each account: usable now, or at a limit until a time, or signed out. */
+  accounts: Array<{ name: string; limitedUntil: number; signedOut: boolean }>;
+  /** The median answer time of the last day (s), `null` with none. */
+  medianAnswerSeconds: number | null;
+  away: boolean;
+  /** CPU per session on a 16-core machine (share of its cores). */
+  sessionCost: number;
+  /** The most sessions the fleet runs at once (the scenario's concurrency cap). */
+  cap: number;
+  executors: ExecutorCpu[];
+  /** Sessions per machine, by name. */
+  perMachine: Record<string, number>;
 }
 
 export function createFleetSim(
-  options: { scenario?: SimScenario; seed?: number; start?: number } = {},
+  options: {
+    scenario?: SimScenario;
+    seed?: number;
+    start?: number;
+    /** The rented machine idles, billing (a `release.*` remedy), whatever the scenario. */
+    idleRented?: boolean;
+  } = {},
 ): FleetSim {
-  const p = PARAMS[options.scenario ?? 'busy'];
+  const base = PARAMS[options.scenario ?? 'busy'];
+  // An idling rented machine joins a fleet that has none, so the count says six.
+  const rented = MACHINES.find(m => m.name.startsWith('rent-'))!;
+  const p: Params =
+    options.idleRented === undefined
+      ? base
+      : {
+          ...base,
+          idleRented: options.idleRented,
+          machines:
+            options.idleRented && !base.machines.includes(rented)
+              ? [...base.machines, rented]
+              : base.machines,
+        };
   const rnd = prng(options.seed ?? 7);
   const gauss = () => {
     const u = Math.max(1e-9, rnd());
@@ -157,20 +345,47 @@ export function createFleetSim(
   let tokens = 0;
   const samples: ActivitySample[] = [];
   let lastSample = 0;
+  const cpuSamples: CpuStat[] = [];
+  let lastCpu = 0;
+  const ACCOUNT_NAMES = [
+    'team-pool-a',
+    'team-pool-b',
+    'ci-pool',
+    'review-pool',
+    'night-pool',
+    'spare-pool',
+  ];
+  const accounts = ACCOUNT_NAMES.slice(0, p.accounts).map(name => ({
+    name,
+    limitedUntil: 0,
+    signedOut: false,
+  }));
+  let ready = p.readyBase;
+  const balanceRecord: BalanceSample[] = [];
+  const executorRecord: ReturnType<FleetSim['executorSamples']> = [];
+  let sessionCount = 0;
 
   const online = (i: number) => offlineUntil[i]! <= t;
   const load = (i: number) => sessions.filter(s => s.machine === i).length;
+  /** The CPU a machine's sessions use, in working sessions: a waiting one idles at a sixth. */
+  const cpuSessions = (i: number) =>
+    sessions.reduce((n, s) => n + (s.machine !== i ? 0 : s.waiting ? 1 / 6 : 1), 0);
 
   function step() {
     t += 1000;
     // Arrivals.
-    if (sessions.length < p.cap && rnd() < p.arrivalsPerMin / 60) {
-      const candidates = p.machines.map((_, i) => i).filter(online);
+    // A session starts only on a usable account (about six sessions each).
+    const usable = accounts.filter(a => a.limitedUntil <= t && !a.signedOut).length;
+    if (sessions.length < Math.min(p.cap, usable * 6) && rnd() < p.arrivalsPerMin / 60) {
+      const candidates = p.machines
+        .map((_, i) => i)
+        .filter(i => online(i) && !(p.idleRented && p.machines[i]!.name.startsWith('rent-')));
       if (candidates.length > 0) {
         const machine = candidates.sort(
           (a, b) => load(a) / p.machines[a]!.cores - load(b) / p.machines[b]!.cores,
         )[0]!;
         sessions.push({
+          id: `sim-${String(++sessionCount).padStart(4, '0')}`,
           machine,
           waiting: false,
           since: t,
@@ -203,8 +418,20 @@ export function createFleetSim(
     if (rnd() < 1 / (25 * 60)) {
       const i = Math.floor(rnd() * p.machines.length);
       offlineUntil[i] = t + (3 + rnd() * 5) * 60_000;
-      for (const s of sessions) if (s.machine === i) s.machine = (i + 1) % p.machines.length;
+      let to = (i + 1) % p.machines.length;
+      if (p.idleRented && p.machines[to]!.name.startsWith('rent-'))
+        to = (to + 1) % p.machines.length;
+      for (const s of sessions) if (s.machine === i) s.machine = to;
     }
+    // An account reaches its window's limit now and then and is back an hour or three later;
+    // more often the busier the fleet.
+    if (rnd() < sessions.length / Math.max(1, p.cap) / (120 * 60)) {
+      const a = accounts[Math.floor(rnd() * accounts.length)]!;
+      if (a.limitedUntil <= t) a.limitedUntil = t + (40 + rnd() * 60) * 60_000;
+    }
+    if (rnd() < 1 / (6 * 3600)) accounts[accounts.length - 1]!.signedOut = true;
+    // Ready work drifts around what the planner keeps on hand.
+    ready = Math.max(0, ready + 0.002 * (p.readyBase - ready) + 0.05 * gauss());
     // Slow noise and bursts.
     for (let i = 0; i < noise.length; i++) noise[i] = noise[i]! * 0.98 + 0.02 * gauss() * 0.15;
     if (rnd() < 1 / 180) burst = burst > 1 ? 1 : 1.6;
@@ -221,6 +448,23 @@ export function createFleetSim(
         waiting: sessions.length - working.length,
       });
       while (samples.length > 240) samples.shift();
+    }
+    if (t - lastCpu >= 60_000) {
+      lastCpu = t;
+      cpuSamples.push(cpuStat(sim.executors(), t));
+      while (cpuSamples.length > 60) cpuSamples.shift();
+      balanceRecord.push(simSample(sim.state()));
+      while (balanceRecord.length > 60) balanceRecord.shift();
+      executorRecord.push({
+        t,
+        rows: sim.executors().map(e => ({
+          executor: e.executor,
+          busy_cores: e.online ? e.cpu_util * e.cores : null,
+          pressure: e.online ? cpuDemand(e).pressure : null,
+          sessions: load(p.machines.findIndex(m => m.name === e.executor)),
+        })),
+      });
+      while (executorRecord.length > 60) executorRecord.shift();
     }
   }
 
@@ -254,7 +498,7 @@ export function createFleetSim(
     },
     executors() {
       return p.machines.map((m, i) => {
-        const n = load(i);
+        const n = cpuSessions(i);
         const demand = 0.08 + n * p.sessionCost * (16 / m.cores) + noise[i]!;
         const util = Math.min(1, Math.max(0.02, demand));
         const psi = Math.max(0, Math.min(1, demand - 0.97));
@@ -284,9 +528,43 @@ export function createFleetSim(
       };
     },
     history: () => samples.slice(),
+    cpuHistory: () => cpuSamples.slice(),
+    balanceSamples: () => balanceRecord.slice(),
+    sessions: () =>
+      sessions.map(s => ({
+        id: s.id,
+        machine: p.machines[s.machine]!.name,
+        waiting: s.waiting,
+        since: s.since,
+      })),
+    answers: () => answers.slice(),
+    executorSamples: () => executorRecord.slice(),
+    machines: () => p.machines.map(m => ({ ...m })),
+    state() {
+      const waitingNow = sessions.filter(s => s.waiting);
+      const rt = sim.responseTimes();
+      const perMachine: Record<string, number> = {};
+      p.machines.forEach((m, i) => (perMachine[m.name] = load(i)));
+      return {
+        t,
+        scenario: options.scenario ?? 'busy',
+        working: sessions.length - waitingNow.length,
+        waiting: waitingNow.length,
+        oldestWaitSeconds:
+          waitingNow.length > 0 ? (t - Math.min(...waitingNow.map(s => s.since))) / 1000 : null,
+        ready: Math.round(ready),
+        accounts: accounts.map(a => ({ ...a })),
+        medianAnswerSeconds: rt.median_seconds,
+        away: p.away,
+        sessionCost: p.sessionCost,
+        cap: p.cap,
+        executors: sim.executors(),
+        perMachine,
+      };
+    },
   };
-  // Warm up an hour so the plots open full and the history is the stream's own past.
-  sim.advance(60 * 60_000);
+  // Warm up two hours so the plots open full and steady and the history is the stream's own past.
+  sim.advance(2 * 60 * 60_000);
   return sim;
 }
 
@@ -299,17 +577,29 @@ export function createFleetSim(
  * One simulation fans out to every subscriber, so side-by-side strips show
  * the same fleet.
  */
+/** How far back the simulated history reaches before the simulation ran: a week. */
+const PAST_MS = 7 * 86_400_000;
+
 export function createSimFleetPulseServices(
   options: {
     scenario?: SimScenario;
     seed?: number;
     speed?: number;
     navigate?: (path: string) => void;
+    /** The rented machine idles (a `release.*` remedy), whatever the scenario. */
+    idleRented?: boolean;
+    /**
+     * A server of today: the activity stream, the inbox, the executor count
+     * and the account limits are served; the balance, its history, the
+     * remedies, the CPU samples and the answer times are gaps.
+     */
+    today?: boolean;
   } = {},
 ): FleetPulseServices {
   const sim = createFleetSim({
     ...(options.scenario ? { scenario: options.scenario } : {}),
     ...(options.seed !== undefined ? { seed: options.seed } : {}),
+    ...(options.idleRented !== undefined ? { idleRented: options.idleRented } : {}),
   });
   const speed = options.speed ?? 1;
   const sinks = new Set<ActivitySink>();
@@ -323,6 +613,10 @@ export function createSimFleetPulseServices(
   };
   const ready = <T>(value: T): Promise<Feed<T>> =>
     Promise.resolve({ state: 'ready', value, asOf: sim.now() });
+  const gap = <T>(g: FleetGap): Promise<Feed<T>> =>
+    Promise.resolve({ state: 'unavailable', gap: g });
+  const today = options.today ?? false;
+  const scenario = options.scenario ?? 'busy';
   return {
     subscribeActivity(sink) {
       sinks.add(sink);
@@ -336,21 +630,140 @@ export function createSimFleetPulseServices(
         }
       };
     },
-    activityHistory: () => ready(sim.history()),
-    balance: () => ready(standInBalance('onTarget', sim.now())),
-    remedies: () => Promise.resolve({ state: 'unavailable', gap: 'remedies' }),
-    balanceHistory: () => Promise.resolve({ state: 'unavailable', gap: 'balance-history' }),
-    executorHistory: () => Promise.resolve({ state: 'unavailable', gap: 'executor-history' }),
-    operatorHistory: () => Promise.resolve({ state: 'unavailable', gap: 'operator-history' }),
-    accounts: () => Promise.resolve({ state: 'unavailable', gap: 'accounts' }),
-    accountHistory: () => Promise.resolve({ state: 'unavailable', gap: 'account-history' }),
+    // Before the simulation recorded, the scenario's typical day (a minute a sample).
+    activityHistory: (from, to) => {
+      if (today) return gap('activity-history');
+      const recorded = sim.history();
+      const first = recorded[0]?.t ?? to;
+      const past: ActivitySample[] = [];
+      for (
+        let t = Math.ceil(Math.max(from, first - PAST_MS) / 60_000) * 60_000;
+        t < first;
+        t += 60_000
+      )
+        past.push(syntheticActivity(scenario, t));
+      return ready([...past, ...recorded.filter(s => s.t >= from && s.t <= to)]);
+    },
+    balance: () => (today ? gap('balance') : ready(simOffer(sim, scenario).snapshot)),
+    remedies: () => (today ? gap('remedies') : ready(simOffer(sim, scenario).remedies)),
+    balanceHistory: range =>
+      today
+        ? gap('balance-history')
+        : ready(simHistory(scenario, range, sim.now(), sim.balanceSamples())),
+    operatorHistory: range => {
+      if (today) return gap('operator-history');
+      const steps = responseSteps(
+        sim,
+        scenario,
+        range === '1h' ? 1 : range === '24h' ? 24 : range === '7d' ? 168 : 720,
+      );
+      const series = (k: 'count' | 'median_seconds' | 'p90_seconds' | 'present_median_seconds') =>
+        steps.map(s => ({ t: s.t, v: s[k] }));
+      return ready({
+        count: series('count'),
+        p50: series('median_seconds'),
+        p90: series('p90_seconds'),
+        present_p50: series('present_median_seconds'),
+        by_responder: steps.map(s => ({ t: s.t, ...s.by_responder })),
+        target_seconds: 900,
+      });
+    },
+    operatorAttention: (from, to) => {
+      if (today) return gap('attention');
+      const hours = Math.max(1, Math.ceil((Math.min(to, sim.now()) - from) / 3_600_000));
+      return ready({
+        step_seconds: 3600,
+        steps: attentionSteps(sim, scenario, Math.min(hours, 24 * 31)),
+      });
+    },
+    // Accepting the away-hours or the hunting remedy opens a Manager
+    // conversation (Away-Hours.md; Backlog-Remedies.md § Hunt).
+    acceptRemedy: remedy =>
+      ready({
+        href:
+          remedy.action === 'operator.away_work'
+            ? '/c/conv-away-hours'
+            : remedy.action === 'backlog.hunt'
+              ? '/c/conv-issue-hunting'
+              : remedy.href,
+      }),
+    tokensByModel: (from, to) => {
+      if (today) return gap('by-model');
+      const h = sim.history();
+      const mean = h.length ? h.reduce((a, s) => a + s.tokensPerSec, 0) / h.length : 0;
+      return ready({
+        models: modelUsage(mean, sim.frame().tokensPerSec, (to - from) / 1000),
+        subscription_cost_usd: subscriptionCost((to - from) / 1000),
+      });
+    },
+    sessionsBreakdown: () => {
+      if (today) return gap('sessions-breakdown');
+      const st = sim.state();
+      return ready(sessionsBreakdown(st.working, st.waiting));
+    },
+    responseHistogram: range => {
+      if (today) return gap('response-histogram');
+      const hours = range === '1h' ? 1 : range === '24h' ? 24 : range === '7d' ? 168 : 720;
+      const steps = responseSteps(sim, scenario, hours);
+      const count = steps.reduce((a, s) => a + s.count, 0);
+      const median = sim.responseTimes().median_seconds ?? 300;
+      return ready(responseHistogram(count, median, hours * 3600));
+    },
+    gitActivity: (from, to) =>
+      today
+        ? gap('git-activity')
+        : ready(gitActivity(COMMITS_PER_DAY[scenario], (to - from) / 86_400_000)),
+    executorHistory: () => {
+      if (today) return gap('executor-history');
+      const samples = sim.executorSamples();
+      return ready(
+        sim.machines().map(m => ({
+          executor: m.name,
+          ownership: m.name.startsWith('rent-') ? ('managed' as const) : ('owned' as const),
+          cores: m.cores,
+          points: samples.map(s => {
+            const r = s.rows.find(x => x.executor === m.name)!;
+            return { t: s.t, v: r.busy_cores === null ? null : r.busy_cores / m.cores };
+          }),
+          load: samples.map(s => {
+            const r = s.rows.find(x => x.executor === m.name)!;
+            return {
+              t: s.t,
+              v: r.busy_cores === null ? null : r.busy_cores / m.cores + (r.pressure ?? 0),
+            };
+          }),
+          sessions: samples.map(s => ({
+            t: s.t,
+            v: s.rows.find(x => x.executor === m.name)!.sessions,
+          })),
+        })),
+      );
+    },
+    policiesCodified: (from, to) =>
+      today ? gap('policies') : ready(policiesCodified(scenario, from, to)),
+    accounts: () => ready(simAccounts(sim.state())),
+    accountHistory: () => gap('account-history'),
     waiting,
-    responseTimes: () => ready(sim.responseTimes()),
+    responseTimes: () => (today ? gap('response-times') : ready(sim.responseTimes())),
     executorCount: () => {
       const rows = sim.executors();
       return ready({ available: rows.filter(r => r.online).length, total: rows.length });
     },
-    executorCpu: () => ready(sim.executors()),
+    executorCpu: () => (today ? gap('executor-cpu') : ready(sim.executors())),
+    executorCpuHistory: (from, to) => {
+      if (today) return gap('executor-cpu-history');
+      const recorded = sim.cpuHistory();
+      const first = recorded[0]?.t ?? to;
+      const machines = sim.executors().length;
+      const past: CpuStat[] = [];
+      for (
+        let t = Math.ceil(Math.max(from, first - PAST_MS) / 60_000) * 60_000;
+        t < first;
+        t += 60_000
+      )
+        past.push(syntheticCpu(scenario, t, machines));
+      return ready([...past, ...recorded.filter(s => s.t >= from && s.t <= to)]);
+    },
     navigate: options.navigate ?? (() => {}),
     now: () => sim.now(),
     // The CPU samples and answer times are re-read every 10 s of wall time.

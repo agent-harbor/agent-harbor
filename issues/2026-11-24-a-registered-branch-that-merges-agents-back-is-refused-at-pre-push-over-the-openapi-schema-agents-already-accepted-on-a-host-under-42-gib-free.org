@@ -60,3 +60,22 @@
   The hook is unchanged. The changes went out on a new registered branch,
   =vuc-r7=, cut where =vuc-d1d2= stood, whose push range holds only its
   own commits, because everything under them is already on =agents=.
+
+* Note (2026-11-26, fleet session lu-m5, high-mem-server)
+
+  Seen again on another host and for another cause than disk space. The R2
+  merge of =agents= into the registered docs-only branch =lu-m5-docs=
+  (merge 322da42cca) brought =public-repo/api/openapi.json= into the push
+  range, and the pre-push refused it:
+  #+begin_example
+  check-added-large-files ... Failed
+    File too large: public-repo/api/openapi.json (1224083 bytes); cannot check it against the generator: cargo timed out after 900 s
+  #+end_example
+  high-mem-server was saturated at the time (run queue in the hundreds, swap
+  full, every heavy build queued on =~/.heavy-build.lock=). The hook's cargo
+  build ran outside that lock, beside the runs waiting for it, and still did
+  not finish in its 900 s. So the merge R2 requires made a docs-only push
+  start a cargo build on a host where heavy builds are serialised by a lock
+  the hook does not take. Landed the same way as above: a new registered
+  branch, =lu-m5-docs2=, cut from the =agents= tip with only the docs commit
+  (ef06952090); its push checked one file and passed. =lu-m5-docs= is closed.

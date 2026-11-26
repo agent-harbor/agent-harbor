@@ -69,6 +69,64 @@ pub const DEFAULT_CAP_PERCENT_OF_HOST: u64 = 25;
 /// never takes more than this.
 pub const DEFAULT_CAP_CEILING: u64 = 8 * GIB;
 
+/// The default cap's ceiling for `component` when no cap variable is set:
+/// [`DEFAULT_CAP_CEILING`] for every component, the daemon included.
+pub fn default_cap_ceiling(component: &str) -> u64 {
+    match component {
+        "daemon" => DAEMON_DEFAULT_CAP_CEILING,
+        _ => DEFAULT_CAP_CEILING,
+    }
+}
+
+/// The daemon's default cap ceiling ([`default_cap_ceiling`]).
+pub const DAEMON_DEFAULT_CAP_CEILING: u64 = DEFAULT_CAP_CEILING;
+
+/// The default cap's floor for `component`: the default is never below it,
+/// whatever share of the host that is.
+///
+/// The daemon's is 4 GiB. A daemon that has read one long recording whole
+/// holds about 2.6 GB from its first minutes and stays there
+/// (nixos-ci-bare-001, 2026-11-25: a 913 MB recording, 165 wrappers); the
+/// 2 GiB default of AH-MEM-CAP MEM2 would have stopped it at start-up, and
+/// the next `ah` command would have started it again, in a loop. A leak is
+/// stopped by the growth limit ([`GrowthLimit::for_component`]) long before
+/// the cap.
+pub fn default_cap_floor(component: &str) -> u64 {
+    match component {
+        "daemon" => DAEMON_DEFAULT_CAP_FLOOR,
+        _ => 0,
+    }
+}
+
+/// The daemon's default cap floor ([`default_cap_floor`]).
+pub const DAEMON_DEFAULT_CAP_FLOOR: u64 = 4 * GIB;
+
+/// The cap `component` runs under, as `lookup` (an environment) configures it,
+/// with `available` memory: its own variable ([`component_cap_env`]), else
+/// [`CAP_ENV`], else the default up to [`default_cap_ceiling`]. Returns the
+/// cap (`None`: no guard), what was wrong with a setting that does not parse,
+/// and the variable that was read. [`MemoryGuard::from_env_up_to`] resolves a
+/// process's own cap the same way; a spawner uses this to know the cap of the
+/// process it starts (`specs/Process-Memory-Bounds.md` § Placement).
+pub fn resolve_component_cap(
+    component: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+    available: Option<u64>,
+) -> (Option<u64>, Option<String>, String) {
+    let component_env = component_cap_env(component);
+    let (variable, setting) = match lookup(&component_env) {
+        Some(value) => (component_env, Some(value)),
+        None => (CAP_ENV.to_string(), lookup(CAP_ENV)),
+    };
+    let (cap, problem) = resolve_cap_within(
+        setting.as_deref(),
+        available,
+        default_cap_floor(component),
+        default_cap_ceiling(component),
+    );
+    (cap, problem, variable)
+}
+
 /// The exit status of a process the guard had to exit itself
 /// (`EX_TEMPFAIL`: a temporary failure that a relaunch is invited to retry).
 pub const FORCED_EXIT_STATUS: i32 = 75;
@@ -143,7 +201,19 @@ pub fn parse_cap(value: &str) -> Result<CapSetting, String> {
 /// The cap when no cap variable is set: [`DEFAULT_CAP_PERCENT_OF_HOST`] of
 /// the memory available to the process, at most [`DEFAULT_CAP_CEILING`].
 pub fn default_cap(available_memory: u64) -> u64 {
-    (available_memory / 100 * DEFAULT_CAP_PERCENT_OF_HOST).min(DEFAULT_CAP_CEILING)
+    default_cap_up_to(available_memory, DEFAULT_CAP_CEILING)
+}
+
+/// [`default_cap`] for a process whose own ceiling is `ceiling`: the smaller
+/// of [`DEFAULT_CAP_PERCENT_OF_HOST`] of the available memory and `ceiling`.
+pub fn default_cap_up_to(available_memory: u64, ceiling: u64) -> u64 {
+    default_cap_within(available_memory, 0, ceiling)
+}
+
+/// [`default_cap`] for a process whose default is at least `floor` and at
+/// most `ceiling`; the ceiling wins over the floor.
+pub fn default_cap_within(available_memory: u64, floor: u64, ceiling: u64) -> u64 {
+    (available_memory / 100 * DEFAULT_CAP_PERCENT_OF_HOST).max(floor).min(ceiling)
 }
 
 /// The cap a process runs under, from the value of its cap variable (the
@@ -154,6 +224,28 @@ pub fn default_cap(available_memory: u64) -> u64 {
 pub fn resolve_cap(
     setting: Option<&str>,
     available_memory: Option<u64>,
+) -> (Option<u64>, Option<String>) {
+    resolve_cap_up_to(setting, available_memory, DEFAULT_CAP_CEILING)
+}
+
+/// [`resolve_cap`] for a process whose default cap stops at `ceiling`
+/// ([`default_cap_up_to`]). A cap variable that is set is taken as it is.
+pub fn resolve_cap_up_to(
+    setting: Option<&str>,
+    available_memory: Option<u64>,
+    ceiling: u64,
+) -> (Option<u64>, Option<String>) {
+    resolve_cap_within(setting, available_memory, 0, ceiling)
+}
+
+/// [`resolve_cap`] for a process whose default lies between `floor` and
+/// `ceiling` ([`default_cap_within`]). A cap variable that is set is taken as
+/// it is.
+pub fn resolve_cap_within(
+    setting: Option<&str>,
+    available_memory: Option<u64>,
+    floor: u64,
+    ceiling: u64,
 ) -> (Option<u64>, Option<String>) {
     let (setting, problem) = match setting {
         None => (None, None),
@@ -171,7 +263,7 @@ pub fn resolve_cap(
         Some(CapSetting::PercentOfHost(percent)) => {
             available_memory.map(|memory| (memory as f64 * percent / 100.0) as u64)
         }
-        None => available_memory.map(default_cap),
+        None => available_memory.map(|memory| default_cap_within(memory, floor, ceiling)),
     };
     (cap, problem)
 }
@@ -296,6 +388,87 @@ impl Escalation {
     /// delivered at `now`.
     pub fn stop_delivered(&mut self, now: Instant) {
         self.stop_delivered_at.get_or_insert(now);
+    }
+}
+
+/// Sustained growth that stops a process below its cap: a leak is stopped
+/// long before it reaches a cap set high enough for the process's legitimate
+/// peaks (`specs/Process-Memory-Bounds.md` § The memory guard, "Growth").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrowthLimit {
+    /// No growth is judged before the process has run this long: its start-up
+    /// (reading its state, its first passes) may allocate a lot at once.
+    pub warmup: Duration,
+    /// Growth is measured over consecutive windows of this length.
+    pub window: Duration,
+    /// The rate the footprint may grow at; a window that grew faster counts.
+    pub bytes_per_hour: u64,
+    /// How many consecutive windows must have grown faster before the process
+    /// is stopped: one step that then stays flat is not a leak.
+    pub windows: u32,
+}
+
+impl GrowthLimit {
+    /// The growth limit of `component`, if it has one. The daemon's: after a
+    /// 15-minute start-up, two consecutive 10-minute windows that each grew at
+    /// more than 1 GiB/h. A daemon that has settled stays flat (2.53-2.74 GB
+    /// over 40 min on nixos-ci-bare-001, 2026-11-25), while the leak seen
+    /// there grew in steps of 1.3-2.9 GB every 3-13 min, or ~1 MB/s.
+    pub fn for_component(component: &str) -> Option<Self> {
+        (component == "daemon").then_some(Self {
+            warmup: Duration::from_secs(15 * 60),
+            window: Duration::from_secs(10 * 60),
+            bytes_per_hour: GIB,
+            windows: 2,
+        })
+    }
+
+    /// The growth one window may show before it counts.
+    pub fn bytes_per_window(&self) -> u64 {
+        (self.bytes_per_hour as u128 * self.window.as_millis() / 3_600_000) as u64
+    }
+}
+
+/// Tracks a process's footprint against its [`GrowthLimit`].
+#[derive(Debug, Clone)]
+pub struct GrowthWatch {
+    limit: GrowthLimit,
+    started: Instant,
+    /// Where the current window began: when, and the footprint then.
+    window_start: Option<(Instant, u64)>,
+    /// Consecutive windows, up to the last one closed, that grew faster.
+    grown_windows: u32,
+}
+
+impl GrowthWatch {
+    pub fn new(limit: GrowthLimit, started: Instant) -> Self {
+        Self {
+            limit,
+            started,
+            window_start: None,
+            grown_windows: 0,
+        }
+    }
+
+    /// Record a measurement at `now`. Returns the growth of the window just
+    /// closed when it completes [`GrowthLimit::windows`] consecutive windows
+    /// that each grew faster than the limit.
+    pub fn observe(&mut self, now: Instant, footprint: u64) -> Option<u64> {
+        if now.saturating_duration_since(self.started) < self.limit.warmup {
+            return None;
+        }
+        let (began, at_start) = *self.window_start.get_or_insert((now, footprint));
+        if now.saturating_duration_since(began) < self.limit.window {
+            return None;
+        }
+        let grown = footprint.saturating_sub(at_start);
+        self.window_start = Some((now, footprint));
+        if grown > self.limit.bytes_per_window() {
+            self.grown_windows += 1;
+        } else {
+            self.grown_windows = 0;
+        }
+        (self.grown_windows >= self.limit.windows).then_some(grown)
     }
 }
 
@@ -445,6 +618,16 @@ pub fn force_exit() {
 /// it can rebuild). Called on the guard's thread.
 pub type Shedder = Box<dyn Fn() + Send>;
 
+/// The check interval [`INTERVAL_ENV`] sets, else [`DEFAULT_INTERVAL`].
+fn interval_from_env() -> Duration {
+    std::env::var(INTERVAL_ENV)
+        .ok()
+        .and_then(|ms| ms.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_INTERVAL)
+}
+
 /// A guard for the current process. Build it with [`MemoryGuard::from_env`]
 /// or [`MemoryGuard::new`], register shedders, then [`MemoryGuard::spawn`].
 pub struct MemoryGuard {
@@ -454,6 +637,7 @@ pub struct MemoryGuard {
     probe: Box<dyn FootprintProbe>,
     shedders: Vec<(String, Shedder)>,
     probe_failed: bool,
+    growth: Option<GrowthWatch>,
 }
 
 impl MemoryGuard {
@@ -473,7 +657,45 @@ impl MemoryGuard {
             probe,
             shedders: Vec::new(),
             probe_failed: false,
+            growth: None,
         }
+    }
+
+    /// Stop the process also on sustained growth below the cap
+    /// ([`GrowthLimit`]), counting its start-up from `started`.
+    pub fn with_growth_limit(mut self, limit: GrowthLimit, started: Instant) -> Self {
+        self.growth = Some(GrowthWatch::new(limit, started));
+        self
+    }
+
+    /// The guard of `component` as the environment configures it, with the
+    /// component's default floor and ceiling ([`default_cap_floor`],
+    /// [`default_cap_ceiling`]) and its growth limit
+    /// ([`GrowthLimit::for_component`]) from now. `None` when the guard is
+    /// off or this platform has no probe.
+    pub fn from_env_for(component: &str) -> Option<Self> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let (cap, problem, variable) = resolve_component_cap(
+            component,
+            |name| std::env::var(name).ok(),
+            available_memory(),
+        );
+        if let Some(problem) = problem {
+            warn!(component, "{variable}: {problem}");
+        }
+        let guard = Self::new(
+            component,
+            cap?,
+            interval_from_env(),
+            DEFAULT_STOP_GRACE,
+            Box::new(ProcSelfStatus),
+        );
+        Some(match GrowthLimit::for_component(component) {
+            Some(limit) => guard.with_growth_limit(limit, Instant::now()),
+            None => guard,
+        })
     }
 
     /// The guard of the current process as the environment configures it
@@ -482,6 +704,12 @@ impl MemoryGuard {
     /// is off or this platform has no probe. `component` names the process
     /// in the guard's log lines (`agent-recorder`, `daemon`, …).
     pub fn from_env(component: &str) -> Option<Self> {
+        Self::from_env_up_to(component, DEFAULT_CAP_CEILING)
+    }
+
+    /// [`Self::from_env`] for a component whose default cap stops at
+    /// `ceiling` ([`default_cap_up_to`]); a cap variable overrides it.
+    pub fn from_env_up_to(component: &str, ceiling: u64) -> Option<Self> {
         if !cfg!(target_os = "linux") {
             return None;
         }
@@ -490,21 +718,15 @@ impl MemoryGuard {
             Ok(value) => (component_env, Some(value)),
             Err(_) => (CAP_ENV.to_string(), std::env::var(CAP_ENV).ok()),
         };
-        let (cap, problem) = resolve_cap(setting.as_deref(), available_memory());
+        let (cap, problem) = resolve_cap_up_to(setting.as_deref(), available_memory(), ceiling);
         if let Some(problem) = problem {
             warn!(component, "{variable}: {problem}");
         }
         let cap = cap?;
-        let interval = std::env::var(INTERVAL_ENV)
-            .ok()
-            .and_then(|ms| ms.trim().parse::<u64>().ok())
-            .filter(|ms| *ms > 0)
-            .map(Duration::from_millis)
-            .unwrap_or(DEFAULT_INTERVAL);
         Some(Self::new(
             component,
             cap,
-            interval,
+            interval_from_env(),
             DEFAULT_STOP_GRACE,
             Box::new(ProcSelfStatus),
         ))
@@ -558,7 +780,11 @@ impl MemoryGuard {
     /// true once the guard has nothing left to do (it exited the process,
     /// which only an injected `exit` returns from).
     pub fn check(&mut self, stop: &impl Fn() -> bool, exit: &impl Fn()) -> bool {
-        let now = Instant::now();
+        self.check_at(Instant::now(), stop, exit)
+    }
+
+    /// [`Self::check`] at `now`, for tests that let time pass at once.
+    pub fn check_at(&mut self, now: Instant, stop: &impl Fn() -> bool, exit: &impl Fn()) -> bool {
         let thresholds = self.thresholds();
         if self.escalation.stop_overdue(now) {
             let footprint = self.probe.footprint().ok();
@@ -594,6 +820,13 @@ impl MemoryGuard {
                 return false;
             }
         };
+        let grown = self.growth.as_mut().and_then(|growth| growth.observe(now, footprint));
+        if let Some(grown) = grown {
+            if footprint < thresholds.cap {
+                self.shed();
+                return self.stop_for_growth(now, footprint, grown, stop);
+            }
+        }
         match self.escalation.assess(footprint) {
             Assessment::Below | Assessment::Soft { crossed: false } => false,
             Assessment::Soft { crossed: true } => {
@@ -660,6 +893,40 @@ impl MemoryGuard {
                 }
             }
         }
+    }
+
+    /// Ask the process to stop for sustained growth below its cap; the grace
+    /// period and the forced exit after it are the cap's.
+    fn stop_for_growth(
+        &mut self,
+        now: Instant,
+        footprint: u64,
+        grown: u64,
+        stop: &impl Fn() -> bool,
+    ) -> bool {
+        let limit = self.growth.as_ref().map(|growth| growth.limit);
+        if stop() {
+            self.escalation.stop_delivered(now);
+            error!(
+                component = %self.component,
+                footprint_bytes = footprint,
+                grown_bytes_last_window = grown,
+                growth_limit = ?limit,
+                cap_bytes = self.thresholds().cap,
+                "memory guard: the process kept growing faster than its growth limit after its \
+                 start-up; stopping it cleanly (SIGTERM) so that it can be relaunched \
+                 (specs/Process-Memory-Bounds.md)"
+            );
+        } else {
+            warn!(
+                component = %self.component,
+                footprint_bytes = footprint,
+                grown_bytes_last_window = grown,
+                "memory guard: the process keeps growing but cannot be stopped cleanly yet (no \
+                 SIGTERM handler)"
+            );
+        }
+        false
     }
 
     fn shed(&self) {

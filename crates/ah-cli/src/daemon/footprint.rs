@@ -516,6 +516,9 @@ async fn measure_phase(pid: u32) -> Result<PhaseFootprint> {
     let target = Pid::from_u32(pid);
 
     // First refresh: prime the cpu_usage baseline.
+    // `ah daemon footprint` measures the daemon's memory and CPU once, on request:
+    // sysinfo's sampling is what it reports, and it is not a per-session check (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[target]),
         true,
@@ -525,6 +528,9 @@ async fn measure_phase(pid: u32) -> Result<PhaseFootprint> {
     tokio::time::sleep(CPU_SAMPLE_WINDOW).await;
 
     // Second refresh: cpu_usage now reflects the sampling window.
+    // `ah daemon footprint` measures the daemon's memory and CPU once, on request:
+    // sysinfo's sampling is what it reports, and it is not a per-session check (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[target]),
         true,

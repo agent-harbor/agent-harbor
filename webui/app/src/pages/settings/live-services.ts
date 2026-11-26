@@ -6,7 +6,7 @@
  * voice capture and audio playback.
  */
 
-import { apiClient } from '../../lib/api';
+import { apiClient, telemetryBadgeClient, telemetryHealthClient } from '../../lib/api';
 import { createAssistantAudioPlayback } from '../../lib/voice/assistant-audio-playback';
 import { startBrowserVoiceCapture } from '../../lib/voice/audio-capture';
 import type { SettingsServices } from './services';
@@ -14,6 +14,8 @@ import type { SettingsServices } from './services';
 export function createLiveSettingsServices(): SettingsServices {
   return {
     api: apiClient,
+    telemetryHealth: telemetryHealthClient,
+    telemetryBadge: telemetryBadgeClient,
     voice: {
       startCapture: options => startBrowserVoiceCapture(options),
       createPlayback: () => createAssistantAudioPlayback(),

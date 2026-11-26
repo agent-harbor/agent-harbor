@@ -36,7 +36,7 @@ use super::recorder_ingest::{NativeSessionFileIdentity, native_session_file_iden
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult,
+    SessionWatcherResult, TailWake,
 };
 
 /// Return the session ID encoded by a Copilot 1.0.40 session-event path.
@@ -67,6 +67,8 @@ pub(crate) fn copilot_session_id_from_path(path: &Path) -> Option<String> {
 struct CopilotLoopProgress {
     has_partial_line: Arc<AtomicBool>,
     parse_failures: Arc<EntryParseFailures>,
+    /// How the loop waits at the end of the file for more.
+    tail_wake: TailWake,
 }
 
 /// Watches a Copilot `events.jsonl` semantic session stream.
@@ -78,6 +80,9 @@ pub struct CopilotSessionWatcher {
     has_partial_line: Arc<AtomicBool>,
     /// Entries that failed to parse; see [`EntryParseFailures`].
     parse_failures: Arc<EntryParseFailures>,
+    /// How the watch loop waits at the end of the file for more
+    /// ([`SessionFileWatcher::set_tail_wake`]).
+    tail_wake: TailWake,
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
 
@@ -108,6 +113,7 @@ impl CopilotSessionWatcher {
             offset: Arc::new(AtomicU64::new(0)),
             has_partial_line: Arc::new(AtomicBool::new(false)),
             parse_failures: EntryParseFailures::new(),
+            tail_wake: TailWake::polling(),
             shutdown_tx: None,
         }
     }
@@ -451,6 +457,7 @@ impl CopilotSessionWatcher {
         let CopilotLoopProgress {
             has_partial_line,
             parse_failures,
+            tail_wake,
         } = progress;
         let mut parser = IncrementalJsonlParser::new(0);
         let mut buffer = vec![0_u8; 8192];
@@ -478,7 +485,7 @@ impl CopilotSessionWatcher {
                     );
                 }
             }
-            tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+            tail_wake.wait().await;
         };
         let mut path_snapshot = file
             .metadata()
@@ -581,7 +588,7 @@ impl CopilotSessionWatcher {
 
             match file.read(&mut buffer).await {
                 Ok(0) => {
-                    tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                    tail_wake.wait().await;
                 }
                 Ok(bytes_read) => {
                     Self::extend_consumed_tail(&mut consumed_tail, &buffer[..bytes_read]);
@@ -629,6 +636,9 @@ impl CopilotSessionWatcher {
 /// [`super::signal_watch_task_stop`].
 impl Drop for CopilotSessionWatcher {
     fn drop(&mut self) {
+        if self.shutdown_tx.is_some() {
+            self.tail_wake.interrupt();
+        }
         super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
     }
 }
@@ -665,6 +675,7 @@ impl SessionFileWatcher for CopilotSessionWatcher {
             CopilotLoopProgress {
                 has_partial_line: Arc::clone(&self.has_partial_line),
                 parse_failures: Arc::clone(&self.parse_failures),
+                tail_wake: self.tail_wake.clone(),
             },
             event_tx,
             shutdown_rx,
@@ -679,6 +690,7 @@ impl SessionFileWatcher for CopilotSessionWatcher {
         if let Some(shutdown_tx) = self.shutdown_tx.take() {
             let _ = shutdown_tx.send(()).await;
         }
+        self.tail_wake.interrupt();
         debug!(path = %self.session_path.display(), "stopped Copilot session watcher");
         Ok(())
     }
@@ -709,6 +721,10 @@ impl SessionFileWatcher for CopilotSessionWatcher {
     /// so a one-shot read stops here and the partial line stays unread.
     fn has_read_to_end(&self) -> bool {
         super::byte_offset_reached_end(&self.session_path, self.current_offset())
+    }
+
+    fn set_tail_wake(&mut self, wake: TailWake) {
+        self.tail_wake = wake;
     }
 }
 

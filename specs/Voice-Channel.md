@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-25
 ---
 
 # Voice Channel
@@ -261,6 +261,9 @@ talker, a brain and a conductor, and measured it:
   hears the user's audio and answers in audio, with no separate ASR or TTS
   on its path. It must accept text inserted into its conversation (the
   thinking assistants' findings) and report the text of what it said.
+  MiniCPM-o reports that text only after it has generated all of its audio (VUC-C9's nudging
+  study). So its words cannot be checked before the user hears them. A check before speech needs
+  a text reply passed through TTS. _Approved 2026-11-26 by Zahary Karadjov (S-1, G22; relayed by voice-mgr)._
 - A **conductor** owns the microphone and speaker. It detects the end of the
   user's turn, sends the audio to the talker and to ASR at once, keeps one
   conversation record, gives the thinking assistant the user's words and
@@ -360,6 +363,10 @@ The prompt must contain:
   - **When the brief gives no evidence**, only an acknowledgement: "Let me check that;
     I'll come back to you."
 
+  When the brief's **Not known** names the question, saying so and handing it on ("That isn't
+  known yet; let me check") is the tentative answer. It may add the brief's related Facts, marked
+  as tentative, and states nothing else as settled. _Approved 2026-11-26 by Zahary Karadjov (S-1, G21; relayed by voice-mgr)._
+
   Either way, the answer follows when the finding arrives. A question the brief did not
   expect is normal, not a failure of the brief. A tentative answer rests only on the
   brief's Facts and never adds a fact of its own. An answer that an Expected question gives
@@ -403,10 +410,13 @@ The prompt must contain:
 - A decision contract: when the user decides one of the brief's questions, or
   anything that changes work, the live responder asks for the read-back and
   records the decision only after the user's OK.
-- For an urgent call, the first reply states why now in one sentence, from the
-  brief's **Why now**, and offers to decline ("If this can wait, say later").
+- The live responder speaks first when the call opens. For an urgent call, the
+  first reply states why now in one sentence, from the brief's **Why now**, and
+  offers to decline ("If this can wait, say later"). For an accepted call
+  request, it states the brief's Situation in one sentence and asks the first of
+  its Questions.
 
-_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call brief, the decision contract and the urgent-call reply: approved 2026-11-21 by Zahary Karadjov._
+_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call brief, the decision contract and the urgent-call reply: approved 2026-11-21 by Zahary Karadjov. The responder speaking first, and the accepted call request's first reply: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, VUC-D1 G1)._
 
 Prompt assembly is testable output, not hidden glue. The implementation must
 provide deterministic prompt snapshots for fixture call contexts and must verify

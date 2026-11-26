@@ -7,9 +7,10 @@ AgentHarborFS exposes a small control plane to manage snapshots and branches on 
 ### Operations
 
 - snapshot.create — create a new snapshot (optional name; optional `branch_id`, which defaults to the caller's own branch: under interpose the branch the calling process is bound to, otherwise the default branch)
-- snapshot.list — list existing snapshots
+- snapshot.list — list existing snapshots (at version 2, each with its source branch and orphan flag; see Versioning)
+- snapshot.delete — delete a snapshot and reclaim what only it held: `{ snapshot } -> { snapshot, bytes_reclaimed }`. Refused with `EBUSY` (16) while a live branch was made from it; an orphan snapshot (its source branch deleted) is refused the same way until its last dependent is gone, and then deletes. A snapshot the server does not hold is already deleted: the reply succeeds with nothing reclaimed. On a bound channel only a snapshot in the caller's scope (§ Bound control channels; anything else is `outside_branch_scope`). Served by the interpose daemon and the FUSE, FSKit and WinFsp hosts. A request variant appended to the union (§ Versioning), so a server that predates it answers it as an unknown request.
 - branch.create — create a writable branch from a snapshot (optional name)
-- branch.list — list existing branches
+- branch.list — list existing branches (at version 2, each with its genesis parent; see Versioning)
 - host.identity — which host process serves this mount: `-> { pid: u32, instance_nonce: bytes }`, the nonce being the `--instance-nonce` the host was started with (empty without one). A launcher reports a host it started ready only when the mount answers with that host's pid and nonce ([AgentHarborFS-WinFsp-Adapter](AgentHarborFS-WinFsp-Adapter.md) § "Host Startup and Readiness"). Served by the WinFsp host; other servers answer it with an error.
 
 **Branch Directory Model:**
@@ -123,7 +124,8 @@ is the branch the process is bound to, or the branch whose endpoint was used.
 Its **scope** is that branch and every branch and snapshot created on a
 channel whose scope lay within it. The server records, for each branch and
 snapshot, the scope of the channel that created it (`created_within`; none
-for an unbound channel). A branch cannot change its own details, but it can
+for an unbound channel), with the object itself, so it survives a restart
+of a server whose store persists. A branch cannot change its own details, but it can
 create new branches.
 
 Scope follows who created an object, not only lineage: a branch the operator
@@ -190,25 +192,56 @@ checks itself; a client-side check in `ah` is a convenience, not the boundary.
 Approved by Zahary Karadjov, 2026-11-25 (WA3b v5, D2).
 
 Implementation status (2026-11-25): on Linux and macOS the interpose daemon
-enforces the kernel-attested caller, `bound_connection_rebind`,
-`outside_branch_scope` (`snapshot.create`, `snapshot.export`,
-`snapshot.info`, `branch.create`), `branch_policy_inherited` and the scoped
-`snapshot.list` and `branch.list` (`d2c29f77c01`, for the four defects of
-`issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org`).
+enforces this section: the kernel-attested caller (pid, parent, uid and gid;
+a process not yet bound takes its nearest bound ancestor's binding by the
+kernel's parent links, also when a process between them never connected),
+the scoped endpoint (`branch.endpoint`, served beside the daemon's socket
+and revoked when its branch is deleted), `bound_connection_rebind`,
+`outside_branch_scope`, `branch_policy_inherited`, `own_branch_immutable`
+(`branch.delete`, `close_session`), `daemon_scope_refused` (`interpose.set`,
+`snapshot.export` and its release, the `daemon_state.*` queries and
+`backstore.status`), `branch.delete` (a strict descendant only on a bound
+channel; a branch a live process is bound to is `EBUSY` without `force`) and
+the scoped lists, and `created_within` kept in the persistent store with
+each branch and snapshot (`d2c29f77c01` for the four defects of
+`issues/2026-11-20-the-interpose-daemon-does-not-confine-bound-connections.org`,
+and the WA3b A2 slice). Linux is verified by
+`crates/agentharborfs-daemon/tests/bound_connections.rs`; macOS is built
+from the same code and not run. There is no `policy.set` request and no
+endpoint revocation request yet, so neither has a refusal to enforce.
 Not yet implemented, and part of
 [WA3b](../../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org):
-the scoped endpoint (`branch.endpoint`; until then a process that
-double-forks before it first connects is not bound), `own_branch_immutable`,
-`daemon_scope_refused` (today a bound `snapshot.export` of an in-scope
-snapshot is still served), `branch.delete` on the interpose daemon, and the
-per-branch control endpoints of the kernel transports (WA3n). On Windows the
-interpose daemon still takes the handshake pid for these decisions until
-WA3d.
+a launcher that hands a hosted session its scoped endpoint (no launcher
+starts a hosted interpose session yet: session subsets reach interpose
+through WA3b's composition deliverables, and their launch through WA3c), and
+the per-branch
+control endpoints of the kernel transports (WA3n). On Windows the interpose
+daemon still takes the handshake pid for these decisions and serves no
+scoped endpoint until WA3d.
 
 ### Versioning
 
 - Messages use a prefix format: `(version: u16, length: u32, ssz_bytes)`. Servers MUST reject unsupported versions with an error.
 - New ops or fields SHOULD be additive; when incompatible changes are required, bump `version`.
+- In the SSZ encoding the version is carried by each request (its `version`
+  field, `"1"`), and an op's reply is a variant of the response union. A
+  field added to an existing SSZ container is not additive: containers have
+  no room for an unknown field, so it changes the layout both ways between
+  a client and a server of different builds (an interpose daemon is
+  long-lived, so a newer `ah` meets an older daemon routinely). Such a field
+  therefore goes into a new container, served only at a new request
+  version, as a reply variant appended at the end of the union. The
+  version-1 reply keeps its layout.
+- `branch.list` and `snapshot.list` have a version `"2"`, which adds the
+  genesis facts: each branch's genesis parent (`parent_branch`), and each
+  snapshot's source branch (`source_branch`) and whether that branch was
+  deleted (`orphaned`). A server answers a version-2 request with the
+  version-2 reply, a version-1 request with the version-1 reply, and any
+  other version with an error. A client asks at version 2; a server that
+  predates it answers the version-1 reply or refuses the version, and the
+  client then reports the genesis facts as unknown rather than as absent.
+  (Approved as the existing rule above; this paragraph applies it,
+  WA3b, 2026-11-25.)
 
 ### Notes for Adapter Implementers
 

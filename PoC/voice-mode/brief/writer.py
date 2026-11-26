@@ -15,8 +15,9 @@ recommendation, what is not known), it writes:
    comes from the situation record, not from the model; Expected questions
    (VUC-C9) are the questions the writer itself expects the user to ask,
    each with a short answer from the Facts or "Not known.";
-2. the talker summary: plain spoken text written from the brief alone, which
-   must fit the talker's context (SUMMARY_TOKEN_LIMIT, counted with the
+2. the talker summary: plain spoken text written from the brief alone, with
+   the brief's Expected questions and their answers appended verbatim
+   (template.talker_summary, C9-4), which must fit the talker's context (SUMMARY_TOKEN_LIMIT, counted with the
    talker's tokenizer as the talker prefills it). A summary over the limit
    is written again, shorter, up to SHORTER_ATTEMPTS times; one still over
    the limit is returned with `within_limit` false, never cut.
@@ -191,7 +192,9 @@ def write_summary(client: Client, markdown: str, kind: str, count) -> tuple[str,
     for attempt in range(1, SHORTER_ATTEMPTS + 2):
         reply = client.chat(messages, SUMMARY_MAX_TOKENS)
         secs += reply.secs
-        summary = reply.text.strip()
+        # C9-4: the brief's Expected questions ride along verbatim, and the
+        # limit applies to the whole item, appendix included.
+        summary = tpl.talker_summary(reply.text, markdown)
         tokens = count(summary)
         if tokens <= SUMMARY_TOKEN_LIMIT or attempt > SHORTER_ATTEMPTS:
             return summary, tokens, tokens <= SUMMARY_TOKEN_LIMIT, attempt, secs

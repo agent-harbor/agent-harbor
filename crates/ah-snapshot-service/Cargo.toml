@@ -18,10 +18,19 @@ zfs = ["ah-fs-snapshots/zfs"]
 ah-domain-types = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-local-db = { workspace = true }
+# SDS3 item 8: the session capability token is read through `server_secrets`,
+# the one reader of server secrets.
+ah-proc-contain = { workspace = true }
 ah-recorder = { workspace = true }
 anyhow = { workspace = true }
+# SDS3 item 8 (`session_intents`): inside an agent's sandbox a retained
+# snapshot's resource intent is written through the daemon's session listener.
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]

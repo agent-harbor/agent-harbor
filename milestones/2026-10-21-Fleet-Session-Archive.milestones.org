@@ -5816,6 +5816,38 @@ the archived resume).
 - [ ] The fleet hub (macbook-2012) upgraded to the same revision. This is a =NEEDS-OPERATOR=
   step, coordinated with =pf-coord=. Afterwards, check that =ah credentials
   pull= still works from one host.
+- [ ] The session index on FTS5 (operator decision 2026-11-25): coding
+  sessions and chat history in one FTS index on both backends, index
+  features configurable, identifier parts indexed (Encrypted-Chat-History-Database.md
+  "The coding-session index moves onto FTS5"); FSA13's local import re-run
+  under options (a) words, (b) plus full trigrams, (c) plus vocabulary
+  trigrams, (d) plus identifier parts, on SQLite and PostgreSQL, with the
+  size per session, the fleet estimate, search latency and the queries each
+  cannot answer recorded in Implementation Details; the default chosen on
+  them, and the fleet estimate fits the hub.
+  — 2026-11-25 (gpu-server-002): built. =[history] index-features=
+  (=words=, =identifier-parts=, =vocabulary-trigrams=, =full-trigrams=) with
+  search reporting its features, unserved words and suggestions; identifier
+  splitting in our own code; on SQLite one set of segment tables
+  (=history_segments= with contentless FTS5 =history_words= (porter
+  unicode61, title, body, identifier parts) and =history_subs= (trigram),
+  and per-tenant vocabulary tables) for coding sessions, chat records and
+  adapter conversations, the token rows and the old FTS5 tables dropped by a
+  resumable rebuild; on PostgreSQL migration =20261125006000_history_index_features=
+  (Snowball =ah_history_stem=, =words_vector=, =parts_vector=,
+  =history_index_words= with =pg_trgm=); the measurement example
+  =index_features_measure=. Spec: Encrypted-Chat-History-Database.md "As
+  implemented (2026-11-25 …)". Tests: =ah-local-db= lib and seven suites
+  (=sds3_session_index_features= new, the three seams, =sds3_history_fts5=,
+  =sds3_migration=, =migration_policy=) 648/648; =ah-cli=
+  =session_search_server= 11/11 (after moving the server's route chain into
+  its own frame: =Server::build_app= plus the router's layering overflowed
+  the 2 MiB test thread once agents added a middleware); =ah-migrate= 7/7;
+  ah-domain-types and ah-config-types 797/798 (the recorded model-defaults
+  guard); =hosted_rls_boot= tests pass alone, and in a parallel run fail on
+  the recorded shared crypto executor drift
+  (=issues/2026-11-13-hosted-boot-pg-tests-fail-after-the-first-in-a-run-on-origin-agents.org=);
+  clippy =-D warnings= clean. Remaining: the measurement run.
 - [ ] Backfill: =ah session import --upload --all= on every host except
   home-pc (home-pc too, if the operator approves). For each host, the
   server's session counts reconcile with the host's store census, with
@@ -5977,9 +6009,15 @@ SDS3 keeps the coding-session index as token rows in =history.sqlite=
 (SDS3 decision 5), not as FTS5: 34,500 rows and 8.9 MB a session, about
 275-300 GB for the fleet. The hub cannot hold it, so the condition of the
 2026-11-12 decision (FSA8 continues when SDS3's FTS5 store runs on the hub)
-does not resolve the capacity. =FSA8 NEEDS-OPERATOR=: choose the session
+does not resolve the capacity. Decided on 2026-11-25 by the operator (Zahary Karadjov, relayed by fsa-mgr), who was asked to choose the session
 index's layout (=issues/2026-11-07-the-session-index-blind-index-costs-339-bytes-a-row.org=,
-"Measured under SDS3"). Also waiting: the hub's pin at or after
+"Measured under SDS3"). One FTS index for coding sessions and chat
+history on both backends, with configurable index features and identifier
+parts (Encrypted-Chat-History-Database.md "The coding-session index moves
+onto FTS5"); FSA13's local import is run again under four options (words;
+plus full trigrams; plus vocabulary trigrams; plus identifier parts) for the
+size per session, the fleet estimate and search latency before FSA8 enables
+more hosts. Also waiting: the hub's pin at or after
 =726b9e25d7= (the agent-upgrades manager, operator decision 2026-11-24).
 
 ** FSA10: Session properties instead of the imported marker
@@ -6520,7 +6558,19 @@ and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
   temporary server (operator decision 2026-11-24, "Local measurement"
   below): bounded, at most 476 MiB resident at the importer's default limits
   and 670 MiB without its rate cap, falling back to about 380 MiB; the hub
-  confirms it during FSA8's first backfill.
+  confirms it during FSA8's first backfill. — 2026-11-26, re-measured on the
+  current build (the installed release =ah=, which defers index appends,
+  HHP-M5): 1,120 MiB during the import and 1,352 MiB while the server indexed
+  its backlog afterwards. Explained (=/proc/<pid>/smaps=; =heaptrack= aborts
+  on this host): about 650 MiB of the resident set was some 20 glibc malloc
+  arenas, one per indexing thread, keeping freed memory; the live heap was
+  about 45 MiB across 70 threads. With =MALLOC_ARENA_MAX=2= the same backlog
+  work peaked at 465 MiB, against 858 MiB without it. Both server binaries
+  now set that limit at start (=ah_rest_server::allocator=, =mallopt=
+  =M_ARENA_MAX=); the bound, about 500 MiB, is in Fleet-Session-Archive.md
+  §4 "Memory while indexing". Not yet run with a release =ah= built from
+  this tree (the build was paused for disk); the hub confirms the bound in
+  FSA8's first backfill.
 - [X] Blind-index growth: rows and bytes per indexed session are measured
   and compared with the spec (Encrypted-Chat-History-Database.md). A
   capacity estimate for the fleet's history (about 65 GB of native stores)
@@ -6809,6 +6859,72 @@ shell was interrupted); the counts are from a dry run against the server.
   more hosts.
 - The temporary server, its database and the importer's state were deleted
   after the measurement; no session content was kept.
+
+*Search latency, indexing memory and the identifier-substring breakdown
+(2026-11-26, sidx-perf; operator direction relayed by fsa-mgr).* On the
+throwaway store of the FTS5 re-run (=~/.cache/ah/fsa13-measure=, read only
+by the measurement; numbers and query classes only), host load 60-130:
+- Search latency. A profile of the old search (=perf=, option (b) built and
+  queried): verifying the candidates' transcripts (normalizing and matching
+  every turn) about 30 % of the cycles, SQLCipher page decryption of their
+  payloads about 13 %, JSON about 7 %, zstd about 4 %. The search now ranks
+  from the index and decodes only the shown entries
+  (Encrypted-Chat-History-Database.md, "Search ranks from the index",
+  Proposed). Option (b) on 219 entries, a search as the REST route makes it
+  (80 ranked, 20 detailed): median 0.09-0.17 s and p95 0.14-0.28 s per
+  query class (before, option (b) on 173 entries: median 0.7-3.1 s, p95
+  2.9-6.9 s, worst 7.8 s); a query without candidates 4 ms (18 ms before). The 300 ms p95 target holds at this size;
+  at fleet size it is not met yet: on invented corpora the ranking grows by
+  about 0.2-0.6 ms per session of about 380 KB (the candidate lookup reads
+  each word's matching rows), see the spec's "The latency target".
+- Indexing memory. =heaptrack= 1.5 from nixpkgs aborts on this host, so the
+  growth was located from =/proc/<pid>/smaps= of the server indexing its
+  backlog: about 650 of 860 MiB resident were some 20 glibc arenas, 45 MiB
+  the main heap, 70 threads. With =MALLOC_ARENA_MAX=2= the same build peaked
+  at 465 MiB over the same kind of work. Servers now bound glibc to two
+  arenas at start (=ah_rest_server::allocator=); the bound is stated in
+  Fleet-Session-Archive.md §4 "Memory while indexing (FSA13, reopened)".
+- Identifier substrings (=id-substring:whole-part=, 10 queries;
+  =id-substring:mid-word=, 12 queries; classified by
+  =history::measure::classify_identifier_substring=): option (a) answers
+  10 and 5, finding fewer sessions than (b) for 6 and 11; (b) answers all;
+  (c) answers 10 and 10, fewer for 1 and 6; (d) answers 10 and 7, fewer for
+  4 and 11. So identifier parts recover two of the six whole-part queries
+  words alone miss and none of the mid-word ones; only the full trigram
+  table answers every mid-word fragment.
+- Sizes per session (SQLite, 219 entries): (a) 0.47 MB, (b) 3.51 MB, (c)
+  1.58 MB, (d) 0.89 MB of index; fleet estimates at 34,000 sessions 16, 119,
+  54 and 30 GB.
+- PostgreSQL (the same 219 entries, after the fixes below): the session
+  index is now =history_index_segments= (Encrypted-Chat-History-Database.md,
+  "PostgreSQL indexes segments too"); per session 2.47 (a), 2.06 (b), 3.52
+  (c) and 3.28 (d) MB, counting the segment rows' text, which duplicates
+  =conversations.body=. Latency, a search as the route makes it: (a) median
+  0.13-0.50 s; (b) median 1.4-4.8 s, p95 up to 15.6 s; (c) median 0.26-1.7
+  s; (d) median 0.005-0.38 s, p95 under 0.64 s. Option (b) is slow on
+  PostgreSQL because =pg_trgm='s index only narrows a substring query and
+  each candidate row is re-checked by folding its whole text
+  (=lower(unaccent(body))=, up to 64 KiB a row) again; the fleet hub runs
+  SQLite. Recorded as an open item, with the duplicated text.
+- Two PostgreSQL defects the re-run hit and that are fixed here: an entry
+  whose words yield a =tsvector= over 1 MiB could not be written at all
+  ("string is too long for tsvector", a 1.3 MB vector; the generated
+  vectors of =conversations= covered the whole body), and a transcript with
+  a NUL character could not be written either ("invalid byte sequence for
+  encoding UTF8: 0x00"). Both are in the spec's PostgreSQL bullets.
+- Checks (2026-11-26, uncommitted tree): =just test-rust-package-focused
+  ah-local-db --lib --test sds3_session_index_features --test
+  sds3_session_index_seam --test migration_policy= 633 of 633 (the
+  PostgreSQL large-entry test included); =ah-cli --test
+  session_search_server= 11 of 11; =ah-rest-server --lib --test
+  chat_history_tenant_scope_pg= 2,256 of 2,258: =spawn_audit::tests::every_server_spawn_is_scrubbed_or_explained=
+  fails on =manager_fresh_spawn.rs=, which this work does not touch, and
+  =test_ni_od6_a_deleted_session_is_not_searched_nor_indexed_again= searches
+  before the index store has opened (its open took about 0.5 s in the debug
+  build, over the route's 300 ms grace; it passes once the store is open);
+  =cargo clippy -D warnings= on ah-local-db, ah-migrate, ah-rest-server and
+  ah-cli, all targets, clean.
+
 
 ** FSA10b: FSA10's hosted backfill moves into ah-migrate
 :PROPERTIES:

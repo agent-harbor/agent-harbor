@@ -278,6 +278,20 @@ pub struct CommonAgentFlags {
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
 
+    /// A preferred credential account, taken only if it can take this
+    /// session when the launch binds: below its concurrency cap and not
+    /// refused by the admission gate; otherwise the launch selects another
+    /// account as without it. Unlike `--account` it is no override. Internal
+    /// surface of the sub-session launch envelope: `ah review codebase` hands
+    /// each reviewer the account it planned for it this way.
+    #[arg(
+        long = "account-hint",
+        value_name = "NAME",
+        conflicts_with = "account",
+        hide = true
+    )]
+    pub account_hint: Option<String>,
+
     /// Strategy for selecting an account when multiple are available and
     /// `--account` is not given. Overrides `accounts.toml` for this
     /// invocation. One of: `default` | `round-robin` | `highest-limit` |
@@ -1065,6 +1079,7 @@ impl CommonAgentFlags {
             session_state_dir: None,
             agent: effective_agent,
             account: self.account,
+            account_hint: self.account_hint,
             accounts_strategy: self.accounts_strategy,
             output_format: self.output_format,
             non_interactive: self.non_interactive,
@@ -2540,6 +2555,7 @@ mod tests {
             allow_kvm: None,
             mcp_config: None,
             account: None,
+            account_hint: None,
             accounts_strategy: None,
             llm_api: None,
             llm_api_key: None,
@@ -3573,7 +3589,7 @@ mod tests {
             format!(
                 "\n[connector_policy]\ndepartment = \"finance\"\n\
                  allowed_egress_hosts = [\"api.{name}.example.com\"]\n\
-                 read_only_tools = [\"{name}.records.list\"]\n"
+                 read_only_tools = [{{ tool = \"{name}.records.list\", capability = \"ledger.read\" }}]\n"
             )
         } else {
             String::new()

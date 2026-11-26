@@ -482,11 +482,29 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   session's row belongs to the tenant (`''`) and is written in a
 ///   transaction signed for the organization alone. No text key has a
 ///   sequence.
+/// * `history_index_words`: the vocabulary of a tenant's coding sessions on
+///   PostgreSQL (`vocabulary-trigrams`; migration
+///   `20261125006000_history_index_features`). The session index adds a
+///   coding session's words when it writes its entry and reads them to
+///   expand and suggest query words, in the owning org's signed tenant
+///   transaction; it never updates a row, and a tenant data move removes
+///   them, so the request role gets SELECT, INSERT and DELETE. Its rows are
+///   the tenant's (`''`), so it carries the owner policy of
+///   `conversations`. No text key has a sequence.
+/// * `history_index_segments`: a coding session's index rows on PostgreSQL
+///   (migration `20261126001000_history_index_segments`): its text per class
+///   and segment in pieces of at most 64 KiB, which the session index
+///   replaces whole when it writes the entry and reads to search, in the
+///   owning org's signed tenant transaction; it never updates a row, and the
+///   rows go with their entry (a foreign key on `conversations`), so the
+///   request role gets SELECT, INSERT and DELETE. Its rows are the tenant's
+///   (`''`), so it carries the owner policy of `conversations`. No text key
+///   has a sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 30] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 32] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_backfill_cursors", "SELECT, INSERT, UPDATE, DELETE"),
@@ -511,6 +529,8 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 30] = [
     ("execution_profile_bindings", "SELECT, INSERT"),
     ("execution_profile_revisions", "SELECT, INSERT"),
     ("fs_snapshots", "SELECT, INSERT, DELETE"),
+    ("history_index_segments", "SELECT, INSERT, DELETE"),
+    ("history_index_words", "SELECT, INSERT, DELETE"),
     ("history_sync_cursors", "SELECT, INSERT, UPDATE, DELETE"),
     ("image_gc_reconciliation_runs", "SELECT"),
     ("imported_sessions", "SELECT, INSERT, UPDATE"),
@@ -718,6 +738,21 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   `20261115000100_account_standings`, milestone ASC2), served under the
 ///   same `/api/v1/account-limits` routes.
 ///
+/// The cloud-session registry (Claude-Code-Web.md § Registry, CLD-AREQ1;
+/// migration `20261125000100_cloud_sessions`), served under
+/// `/api/v1/cloud-sessions` by the open server only:
+///
+/// * `cloud_sessions`: one record per Claude Code for web session.
+///
+/// The cloud-session watcher's state (Claude-Code-Web.md § Design: events and
+/// waiting states, CLD-M4; migration `20261126000100_cloud_session_watch`),
+/// kept by `ah cloud watch` in a device's own database and served by no
+/// route:
+///
+/// * `cloud_session_watch`: what the watcher last published per session;
+/// * `cloud_session_events`: its event log;
+/// * `cloud_event_sink_checkpoints`: what each sink received.
+///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
 /// the cache-warmth tracker persists in the local daemon and on the open
@@ -821,7 +856,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 41] = [
+const UNSERVED_TENANT_TABLES: [&str; 45] = [
     "agents",
     "runtimes",
     "operations",
@@ -845,6 +880,10 @@ const UNSERVED_TENANT_TABLES: [&str; 41] = [
     "account_limit_device_status",
     "account_limit_latest_bindings",
     "account_standings",
+    "cloud_sessions",
+    "cloud_session_watch",
+    "cloud_session_events",
+    "cloud_event_sink_checkpoints",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",

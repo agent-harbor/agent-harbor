@@ -5403,6 +5403,36 @@ last scan": a writer stamps `updated_at_ms` before it commits, so a write
 stamped before one scan and committed after it would never be newer than a
 later scan, and would be missed for good.
 
+**Serving the list from memory (Hub Hot-Path Performance R4).** Every
+foreground wrapper polls `GET /api/v1/account-limits` every 30 s, so the
+reads behind it (the registry, six tables, and each account's 30-minute burn
+samples from the observation history) are kept in memory per organization
+(`ah_rest_server::account_limits::view`), and a read issues no statement:
+it applies only the steps that depend on the clock (the devices' in-flight
+refreshes past `REFRESHING_RESTATE_MS`, the runway's lookback, the later
+evidence, the freshness). `GET /api/v1/account-limits/{account_id}` and the
+account picker read the same view. The change stream above still reads the
+store on each notification.
+
+- A write this process makes announces its organization and account, and
+  the next read waits for one rebuild, so it sees the write. The rebuild
+  re-reads the organization-wide tables, but the history only of the
+  accounts written.
+- A write seen only by the watcher (another process: the proxy's direct
+  sink on a device daemon, or on SQLite any commit at all, which moves
+  `data_version`) rebuilds the organization in the background, at most once
+  every 10 s (`EXTERNAL_REBUILD_INTERVAL`), which bounds the cost at a known
+  rate whatever the database's write traffic. Such a write shows in the list
+  within those 10 s; on the hub, which writes these tables itself (pushed
+  batches, sync, refreshes), every write announces itself.
+- The registry file is checked with one `stat` per read and read again when
+  it changed (an unreadable registry is still a `503`); the registry
+  accounts' other parts are re-read at least every 30 s.
+- The watcher's fingerprint does not cover the latest bindings (EWS10), and
+  on SQLite it is not specific to these tables
+  (`issues/2026-11-26-the-account-limits-change-fingerprints-miss-the-latest-bindings-and-on-sqlite-move-with-every-commit.org`).
+  The bindings this process writes announce themselves.
+
 `window_updated` carries `{account_id, availability, window, now_ms}` and
 `credentials_updated` `{account_id, signed_in, plan_tier, availability,
 credentials, credential_summary?, now_ms}`, so a client updates the account's availability with
@@ -5541,6 +5571,20 @@ So, following
     long as its launch (sink (b) above). A UI credential
     (GUI token or WebUI cookie) is refused on this route: it is a human's
     read credential, not a device's.
+- The history read of one account's window,
+  `GET`/`HEAD /api/v1/account-limits/{account_id}/history`, also accepts a
+  proxy service token with the `account-limits:read` scope (the remote
+  proxy's unspent-limits-loss exporter,
+  [Loss-Metrics.md § Design](Loss-Metrics.md#loss-design), milestone LSM2b).
+  The data-auth layer authenticates the token (an active service token, else
+  `401`), checks the scope (`403` without it) and reads under the token's
+  organization, on a single-user and a multi-tenant server alike. The scope
+  opens no other route: the list, one account, the refresh `POST`s, the
+  credentials tree and the ingest refuse it, and `account-limits:write` does
+  not read. The history rows carry account ids, readings and the reporting
+  devices' ids, never an alias or a secret. A daemon that relays its account
+  limits to a hub (AL40) relays this read too, under its own hub credential,
+  as it relays every other read of the tree.
 
   The server takes `device_id` from the credential, never from the payload.
 

@@ -88,6 +88,7 @@ import {
 } from '@agent-harbor/webui-shared/lib/terminal-local-echo';
 
 import { createCatchUpGate, type CatchUpGate } from '../../lib/terminal-catch-up';
+import { disposeTerminal } from '../../lib/terminal-dispose';
 import { TERMINAL_FONT_PX, viewerGridForPane } from '../../lib/terminal-layout';
 import {
   followTerminalTheme,
@@ -496,11 +497,7 @@ function playRecording(
     } catch {
       /* ignore */
     }
-    try {
-      term.dispose();
-    } catch {
-      /* ignore */
-    }
+    disposeTerminal(term);
   };
 }
 
@@ -1243,11 +1240,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         } catch {
           /* ignore */
         }
-        try {
-          term.dispose();
-        } catch {
-          /* ignore */
-        }
+        disposeTerminal(term);
       };
       if (disposed) cleanup();
     })();

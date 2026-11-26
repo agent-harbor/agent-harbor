@@ -53,8 +53,8 @@ export const MARKETPLACE_CATALOG: MarketplaceBrowseResponse = {
 };
 
 export interface StandInMarketplaceOptions {
-  /** The browse catalog, or `'pending'` to keep the browse read in flight. */
-  browse?: MarketplaceBrowseResponse | 'pending';
+  /** The browse catalog, `'pending'` to keep the browse read in flight, `'fails'` to refuse it. */
+  browse?: MarketplaceBrowseResponse | 'pending' | 'fails';
   /** The initial effective default set (names). */
   effectiveDefault?: string[];
 }
@@ -67,7 +67,11 @@ export function createStandInMarketplaceApi(
   const installed = new Set<string>(options.effectiveDefault ?? []);
   return {
     browseMarketplace: () =>
-      browse === 'pending' ? new Promise(() => {}) : Promise.resolve(browse),
+      browse === 'pending'
+        ? new Promise(() => {})
+        : browse === 'fails'
+          ? Promise.reject(new Error('The registry /srv/market could not be read.'))
+          : Promise.resolve(browse),
     listExtras: async () => ({ default: [...effective], installed: [...installed], clamped: [] }),
     addExtra: async ({ name }) => {
       installed.add(name);

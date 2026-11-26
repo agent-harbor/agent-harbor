@@ -275,7 +275,7 @@ mod tests {
                  categories = [\"saas-connector\"]\ndepends_on = [{depends}]\n\n\
                  [connector_policy]\ndepartment = \"finance\"\n\
                  allowed_egress_hosts = [\"api.{name}.example.com\"]\n\
-                 read_only_tools = [\"{name}.things.list\"]\n"
+                 read_only_tools = [{{ tool = \"{name}.things.list\", capability = \"ledger.read\" }}]\n"
             ),
         )
         .unwrap();
@@ -505,7 +505,7 @@ mod tests {
             "name = \"broken-connector\"\nversion = \"1.0.0\"\ndescription = \"d\"\n\
              categories = [\"saas-connector\"]\n[connector_policy]\ndepartment = \"finance\"\n\
              allowed_egress_hosts = [\"api.example.com\"]\n\
-             read_only_tools = [\"x.a.list\"]\nforbidden_tools = [\"x.a.list\"]\n",
+             read_only_tools = [{ tool = \"x.a.list\", capability = \"ledger.read\" }]\nforbidden_tools = [\"x.a.list\"]\n",
         )
         .unwrap();
         let store = DirExtensionStore::new(vec![root.path().to_path_buf()]);

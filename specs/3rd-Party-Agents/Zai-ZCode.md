@@ -516,8 +516,7 @@ yet.`; in `guarded`: `No permission client configured`). `AskUserQuestion`,
 
 ### Agent-Question Automation & Capability-Model Obligations
 
-Status per obligation (1, 2, 4, 5 and 6 done in M12; 7 moves to M13 with the
-end-to-end harness's ZCode agent type):
+Status per obligation (1, 2, 4, 5, 6 and 7 done in M12):
 
 1. **`QuestionAgent::Zcode`** in
    `crates/ah-scenario-format/src/agent_question/capabilities.rs`, wired into
@@ -563,6 +562,10 @@ end-to-end harness's ZCode agent type):
 7. **`matrix_native_tui.rs`** entry: real `zcode` asks a genuine
    `AskUserQuestion`, parked by the M12 pipe, answered by both human and
    Manager paths; tracked skip (`ci_skip_tracker`) when the binary is absent.
+   _Done (M12):_ `e2e_native_tui_question_real_agent_zcode` passes against
+   the real 0.18.0 TUI on the Manager (auto-answer) path. The review step's
+   Enter has to wait for the `Review answers` panel: written with the answer,
+   it is lost, so the recorder pipe sends it once the panel is on screen.
 8. **Upkeep (CM3)**: register `zcode` with version detection off the git
    tags; keep the TBD markings above until fixtures resolve them.
 

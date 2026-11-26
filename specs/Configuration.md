@@ -695,6 +695,12 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     environment or command-line scope may only lower `policy` or narrow the
     caps, classes, pools and providers, never enable renting or raise a cap
     (see [Compute-Remedies.md → Rental policy](Fleet-Balance/Compute-Remedies.md#rental-policy)).
+  - `intents.from-links.session-popup` — whether a session popup link from the
+    operating system's URL handler or `ah open` asks first. A link a web page
+    fires must not reach a popup unconfirmed against the user's choice, so the
+    key is a ladder from `open` (the default) to `ask`: any scope may turn the
+    confirmation on, and none can turn off a stricter value
+    ([Intents.md § Open a session popup](Intents.md#open-a-session-popup)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1575,6 +1581,28 @@ key-storage = "os-store"   # default; or "file"
 - `"file"`: Linux keeps the key in a `0600` key file (the OS store is still
   consulted first). macOS and Windows ignore the value with a warning.
 
+`index-features` lists the indexing and search features the history store
+builds
+([Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md),
+"Index features are configurable"):
+
+```toml
+[history]
+index-features = ["words", "identifier-parts", "full-trigrams"]
+```
+
+- `"words"`: stemmed words, phrases and short words. Always on.
+- `"identifier-parts"`: camelCase, PascalCase, snake_case, kebab-case, dotted
+  and path terms are indexed as their parts too.
+- `"vocabulary-trigrams"`: trigrams of the distinct indexed words, for
+  substrings inside words and did-you-mean suggestions.
+- `"full-trigrams"`: trigrams of all the text, for substrings anywhere.
+
+Absent, a store keeps the features it was built with; a new store builds
+`words` and `full-trigrams`. A server that opens a store built with other
+features rebuilds the affected index tables. A search reports the features
+its store has, and names the parts of a query the store cannot serve.
+
 Typed as `ah_config_types::history::HistoryConfig`. The daemon reads it at
 startup and the `ah chat-history` commands on each run.
 
@@ -1722,6 +1750,66 @@ New keys:
   the managed interactive-login flow before retrying the request. On macOS M8
   it enables status-check, browser-survey, and best-effort import recovery, but
   interactive login still fails closed until M9.
+
+### `[cloud]` Section
+
+`ah cloud`, the Claude Code for web integration
+([3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md#registry-cld-areq1)):
+
+```toml
+[cloud]
+registry-server = ""   # the [servers.<name>] holding the hub's cloud-session registry; empty = local only
+
+[cloud.events]         # where `ah cloud watch` publishes (CLD-M4)
+silent-after = "30m"
+coordinator-command = ["sh", "-c", "ai --record-event --type \"$AH_CLOUD_EVENT_KIND\" --summary \"$AH_CLOUD_EVENT_SUMMARY\""]
+attention-log = "~/.local/state/fleet-attention/cloud-mgr/events.log"
+limit-follow-up = true
+
+[[cloud.approval.rules]]   # what `ah cloud approve` may allow (CLD-M4)
+repo = "github.com/metacraft-labs/accounting-pm"
+tools = ["Bash"]
+commands = ["cargo test", "cargo test *"]
+auto = false
+```
+
+The whole `[cloud]` section is read from the user configuration only: a
+repository's `.agents/config.toml` does not choose where session records go,
+which commands the watcher runs, or what a cloud session of that same
+repository may be allowed to run.
+
+- `cloud.registry-server`: the `[servers.<name>]` catalog entry whose
+  `/api/v1/cloud-sessions` registry this device shares its session records
+  with, and that `ah cloud list --registry` reads. Empty (the default) keeps
+  the registry local only (the `cloud_sessions` table of the CLI's own
+  database). A catalog name, never a URL; read from the user configuration
+  only, like `credentials.account-limits.sync-server`.
+- `cloud.events.silent-after`: a duration (default `30m`): how long a
+  `running` session may show no new event before `ah cloud watch` publishes
+  it as `cloud.silent` (`--silent-after` overrides it).
+- `cloud.events.coordinator-command`: an argv list, run with no shell once
+  per event; the event JSON is on stdin and `AH_CLOUD_EVENT_KIND`,
+  `AH_CLOUD_EVENT_SUMMARY`, `AH_CLOUD_SESSION_ID` and `AH_CLOUD_BATCH_ID` are
+  in its environment. Exit 0 within 30 seconds is a delivery; anything else
+  is retried from that event at the next pass. Absent, it defaults to the
+  fleet's `ai --record-event --type=<kind> --summary=<summary> --host=<host>`
+  when `ai` is on `PATH` (otherwise the watcher warns and has no coordinator
+  sink); `[]` turns the sink off.
+- `cloud.events.attention-log`: a file path (default none; a leading `~/` is
+  the home directory) to which the watcher appends one fleet-attention
+  `events.log` line per `waiting-approval`, `waiting-limit`,
+  `waiting-github`, `failed`, `unknown`, `silent` and `batch-complete` event.
+- `cloud.events.limit-follow-up`: boolean (default `true`): whether a
+  `waiting-limit` session gets the follow-up message once its reset time
+  passed (`--no-limit-follow-up` turns it off for one run).
+- `cloud.approval.rules`: an array of tables (default none), first match
+  wins: `repo` (`host/owner/name`, or `host/owner/*`), `tools` (the tools the
+  rule may approve), `commands` (for a shell tool, `*`-patterns the whole
+  command must match; a pattern other than exactly `*` never matches a
+  command holding a shell control character) and `auto` (boolean, default
+  `false`: the watcher answers a matching request itself). No rule allows
+  nothing; `ah cloud approve --deny` needs none. See
+  [Claude-Code-Web.md § Approvals](3rd-Party-Agents/Claude-Code-Web.md#approvals-ah-cloud-approve-cld-areq3-cld-areq11).
 
 ### `[bundles.<name>]` Sections
 

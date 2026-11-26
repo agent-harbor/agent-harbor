@@ -59,6 +59,37 @@ describe('tdp_areq25 createRowVirtualizer', () => {
     dispose();
   });
 
+  it("keeps a held row rendered (the pending fork's row, TDP-AREQ7): the window widens to reach it", () => {
+    createRoot(dispose => {
+      const [keep, setKeep] = createSignal<number | undefined>(undefined);
+      const { container, list } = boxes(600);
+      const virtual = createRowVirtualizer({
+        keys: () => Array.from({ length: 5000 }, (_, i) => `row-${i}`),
+        container: () => container,
+        list: () => list,
+        enabled: () => true,
+        estimate: 50,
+        overscanPx: 200,
+        keep,
+      });
+      virtual.scrollToIndex(4000);
+      const plain = virtual.range();
+      expect(plain.start).toBeGreaterThan(3900);
+      // Held above the viewport: the window starts there.
+      setKeep(3500);
+      expect(virtual.range()).toEqual({ start: 3500, end: plain.end });
+      // Held below: it ends there.
+      setKeep(4500);
+      expect(virtual.range()).toEqual({ start: plain.start, end: 4500 });
+      // Out of range or released: the plain window.
+      setKeep(9999);
+      expect(virtual.range()).toEqual(plain);
+      setKeep(undefined);
+      expect(virtual.range()).toEqual(plain);
+      dispose();
+    });
+  });
+
   it('scrolls to a row by index and the window follows', () => {
     const { virtual, container, dispose } = setup(5000);
     virtual.scrollToIndex(4000);

@@ -331,7 +331,7 @@ pub fn resolve_contract(settings: &LaunchSettings) -> ResolvedExecutionContract 
 /// The agent software a profile body names, without its `@version`: the
 /// `agent` shorthand, or the only entry of `agents`. `None` for a
 /// multi-agent launch, which binds per agent at launch.
-fn single_agent(body: &ExecutionProfileBody) -> Option<String> {
+pub fn single_agent(body: &ExecutionProfileBody) -> Option<String> {
     let spelled = match (&body.agent, &body.agents) {
         (Some(agent), _) => agent.clone(),
         (None, Some(agents)) if agents.len() == 1 => agents[0].agent.software.cli_arg().to_string(),
@@ -602,6 +602,7 @@ mod tests {
             sub_session_supervisor: None,
             execution_profile: None,
             allowed_tools: None,
+            sandbox_ro_paths: Vec::new(),
         }
     }
 

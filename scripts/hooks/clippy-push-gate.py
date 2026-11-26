@@ -64,7 +64,12 @@ platform``), or cargo's first error line.
    metacraft-dev-guidelines ``policies/agents-landing-queue.md`` §1). Every
    other push is gated as below: a direct push to ``agents``, and a push of
    any unregistered branch. Without a readable store nothing is registered,
-   so the push is gated (fail closed).
+   so the push is gated (fail closed). The store is the one above the
+   checkout, or above its main checkout for a linked worktree, or the one
+   ``$AH_LANDING_STORE`` names. When there is none, a push of a branch other
+   than ``agents`` stops before the lint (``remote-tip``) and says how to
+   name it, rather than lint the whole workspace in silence;
+   ``AH_LANDING_STORE=none`` declares the branch unregistered and lints it.
 
 Only a push skips: the hook outside ``git push`` (CI runs it with
 ``prek run --all-files --hook-stage pre-push``) always lints the whole
@@ -177,6 +182,39 @@ CACHE_DIR_NAME = "ah-clippy-push-gate"
 GATED_DESTINATIONS = frozenset({"refs/heads/agents"})
 
 
+def _land_queue():
+    """scripts/land_queue.py, loaded from this checkout (it is not a package)."""
+
+    spec = importlib.util.spec_from_file_location("land_queue", ROOT / "scripts" / "land_queue.py")
+    land_queue = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("land_queue", land_queue)  # its dataclasses resolve their module
+    spec.loader.exec_module(land_queue)
+    return land_queue
+
+
+def store_missing() -> str | None:
+    """Why a push must stop before the lint because no record store says what is registered, or None.
+
+    A checkout with no record store above it (a ``git worktree add`` outside
+    the workspace, a fresh clone) sees no registration, so rule 0 would lint
+    the whole workspace for a push the queue gates anyway, and say nothing of
+    why. Pushes to ``agents`` are linted either way and are not stopped, nor is
+    a deletion, nor CI. ``$AH_LANDING_STORE`` names the store, or ``none``.
+    """
+
+    destination = os.environ.get("PRE_COMMIT_REMOTE_BRANCH", "")
+    pushed = os.environ.get("PRE_COMMIT_TO_REF", "")
+    if (
+        os.environ.get("GITHUB_ACTIONS")
+        or not destination.startswith("refs/heads/")
+        or destination in GATED_DESTINATIONS
+        or not pushed
+        or _ZERO_OID.match(pushed)
+    ):
+        return None
+    return _land_queue().missing_store(Path.cwd())
+
+
 def registered_with_the_queue(destination: str) -> bool:
     """Whether ``destination`` (``refs/heads/<branch>``) is an active landing-queue registration.
 
@@ -189,10 +227,7 @@ def registered_with_the_queue(destination: str) -> bool:
     if not destination.startswith("refs/heads/"):
         return False
     try:
-        spec = importlib.util.spec_from_file_location("land_queue", ROOT / "scripts" / "land_queue.py")
-        land_queue = importlib.util.module_from_spec(spec)
-        sys.modules.setdefault("land_queue", land_queue)  # its dataclasses resolve their module
-        spec.loader.exec_module(land_queue)
+        land_queue = _land_queue()
         store_path = land_queue.find_store(Path.cwd())
         if store_path is None:
             return False
@@ -1401,6 +1436,10 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as error:  # noqa: BLE001 - a hold that cannot be read holds nothing
             _log(f"cannot read the landing queue's holds ({type(error).__name__}: {error}) -> not held")
             reason = None
+        try:
+            reason = reason or store_missing()
+        except Exception as error:  # noqa: BLE001 - rule 0 then gates the push, as before
+            _log(f"cannot look for the record store ({type(error).__name__}: {error})")
         try:
             reason = reason or remote_moved()
         except Exception as error:  # noqa: BLE001 - only a push known to be lost is stopped

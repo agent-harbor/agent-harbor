@@ -208,7 +208,10 @@ in the relay notice's place for 10 seconds, and opens nothing.
   its form, the decision and, for an Extension, its identity. No query value
   is logged beyond the validated ids.
 - **Revocation.** Revoking a grant narrows the Extension's envelope at once:
-  its next intent of that form is refused.
+  its next intent of that form is refused. Each grant is revocable on its
+  own in the Extension's `extensions.<name>.grants` record, and the core
+  re-reads that record for every intent, so no decision outlives the grant
+  it was made from (decided by the operator on 2026-11-25).
 
 ## Capabilities
 
@@ -243,11 +246,17 @@ required versus optional, grants recorded with their approver.
   }
   ```
 
-  The Extension's install adapter derives one `CapabilityRequest` per entry
-  (`name` `intent.<form>`, the canonical `scope`, `required`, `reason`) for
-  the `(ui_plugin, <part-id>)` part, where `ah-extensions` already validates
-  each `ui_plugin`'s `ah-plugin.json`. An unknown form, or a scope the form
-  does not define, fails the install closed.
+  The Extension's install adapter derives the `CapabilityRequest`s of each
+  entry (`name` `intent.<form>`, the canonical `scope`, `required`, `reason`)
+  for the `(ui_plugin, <part-id>)` part, where `ah-extensions` already
+  validates each `ui_plugin`'s `ah-plugin.json`. A multi-valued scope becomes
+  one request per value: `targets` and `commands` are each a `named` scope
+  of one target or command id, and `sessions` is the `intent-sessions` scope
+  (`viewed` or `any`, `any` covering `viewed`), so a widened request is a new
+  or wider atom of the registry's lattice. `required` defaults to `false` and
+  `reason` to empty. An unknown form, a scope the form does not define, an
+  unknown key, a wrong type, or `sessions: "any"` without
+  `capabilities.sessions` containing `"read"` fails the install closed.
 
 - **Approving.** Install confirmation lists the intent forms with the plugin's
   other requests. The user approves, narrows or denies the optional ones; a
@@ -260,13 +269,29 @@ required versus optional, grants recorded with their approver.
   administrator's ceiling. A widened required form must be approved for the
   update to install; a widened optional one may be denied, and the update then
   installs without it.
+- **Whose grant.** Decided by the operator on 2026-11-25: the grant the core
+  checks for a plugin's intent is the effective grant of the installed
+  Extension the plugin belongs to, from that Extension's
+  `extensions.<name>.grants` record: approved at install, approved again
+  when an update widens it under the update policies (EX18), and revocable
+  per grant. Each plugin the server's plugin host runs is therefore linked to
+  its installed Extension and that record; the server's two install paths
+  (an Extension installed through `ah-extensions`, and a marketplace extra
+  staged into the plugin host's plugin directory) are joined so that every
+  hosted plugin has such a link. Until a plugin has the link, every intent it
+  sends is refused with `not-granted`. The manifest's `capabilities.intents`
+  is the request the install approves, never a grant: there is no fallback
+  to it.
 - **Using.** The plugin API gains `ctx.intents.run(url)`, which resolves to
   `{ ok: true }` or rejects with a code: `not-granted`, `invalid` (not a known
   form, or malformed), `unavailable` (the target surface or session is not
   there) or `refused` (the target refused it, for example a pinned session's
   account switch). On the wire it is a host-to-core request answered by the
-  core ([D5](#decisions)); the shared tier is refused, as for
-  `sessions.read`, because the forms name tenant data.
+  core ([D5](#decisions)); the shared tier is refused (`not-granted`), as
+  for `sessions.read`, because the forms name tenant data. The host also
+  refuses a URL that is not `agent-harbor://` or is longer than 2048 bytes,
+  and a `viewer` that is not a viewer id (`invalid`), before it asks the core
+  (Plugin-Framework.md § Plugin Protocol, protocol `1.5`).
 
 ## Input commands
 
@@ -316,8 +341,9 @@ must ask first.
   the confirmation first, and joins only when the user confirms it. It is
   the confirmation of [Deciding](#deciding): Agent Harbor's own, Cancel the
   default, the 500 ms input delay and the 60-second timeout.
-- **What it names.** The session, by the description and owner the resolved
-  descriptor gives (and its id), the grant (`drive`: "your prompts will steer
+- **What it names.** The session, by its id and the description the resolved
+  descriptor gives (the first line of its task prompt; absent for a redacted,
+  external grant), the grant (`drive`: "your prompts will steer
   the agent directly"), the server origin it is reached at, and the origin
   of the link ("A link from a browser or another app"). Nothing is taken from
   the URL as it stands.
@@ -363,23 +389,27 @@ must ask first.
   ```
 
   It is a [security-critical](Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)
-  key with the `TrustedScopesOnly` rule, `"ask"` the stricter value. Its
-  layer is the user's own file (`~/.config/agent-harbor/config.toml` and the
-  other user locations of [Configuration.md § Locations](Configuration.md#locations-by-scope)),
-  where `ah config set intents.from-links.session-popup ask` writes it. The
-  system file and the account's managed file may set it too, and may pin it
-  with `enforced`. A value in any other layer (a repository's
-  `.agents/config.toml` or `.agents/config.user.toml`, a workspace file, a
-  database layer, the environment, `--config`, the command line) is ignored
-  and reported by `ah config --explain-security`, because an agent in a
-  session can write those. The URL handler, `ah open` and the Electron app
+  key on the ladder `"open"` < `"ask"`: the effective value is the strictest
+  any layer sets, so a layer can turn the confirmation on and none below a
+  stricter one can turn it off. Its layer is the user's own file
+  (`~/.config/agent-harbor/config.toml` and the other user locations of
+  [Configuration.md § Locations](Configuration.md#locations-by-scope)), where
+  `ah config set intents.from-links.session-popup ask` writes it. The system
+  file and the account's managed file may set it too, and may pin it with
+  `enforced`. A lower-trust layer (a repository's `.agents/config.toml` or
+  `.agents/config.user.toml`, a workspace file, the environment, `--config`,
+  the command line) may only make it `"ask"`; its `"open"` against a stricter
+  value is ignored and reported by `ah config --explain-security`, because an
+  agent in a session can write those layers. The URL handler, `ah open` and the Electron app
   read it each time a popup link arrives, so a change takes effect on the
   next link. It applies to `os` only: `surface` and `extension` are decided
   by the table above whatever it says.
 
 ### Switch a session's account
 
-- **URL.** `agent-harbor://account/switch?session=<id>[&to=<account-id>]`.
+- **URL.** `agent-harbor://account/switch?session=<id>[&to=<account-id>]`,
+  `<account-id>` 1 to 128 characters of `A-Z a-z 0-9 _ . : @ -` after
+  decoding (an agent-qualified account such as `claude:work` is one).
 - **Does.** Switches the session's provider account
   ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)
   § Operator-initiated switch), to `to` when given and the picker's
@@ -434,8 +464,10 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   against the same cases, as its protocol handler mirrors the URL forms today.
 - **Extension intents.** The plugin host forwards `ctx.intents.run` and widget
   clicks to the core, tagged with the worker's tenant. The core resolves the
-  Extension's identity from its installed record and checks the grant, as it
-  checks `sessions.read` against the tenant's `hello`.
+  Extension's identity from its installed record and checks the effective
+  grant in that Extension's `extensions.<name>.grants` record (see
+  [Capabilities](#capabilities), "Whose grant"); a `hello` manifest never
+  grants an intent.
 - **Dispatch.** A decided intent is handed to the surface that shows its
   target, through the delivery paths Handling-AH-URL-Scheme.md specifies.
 
@@ -449,8 +481,8 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   link arrives.
 - The session popup from `os`: a popup link opens the popup with no
   confirmation by default, and asks with `intents.from-links.session-popup =
-"ask"` in the user's file; the same value in a repository's
-  `.agents/config.toml` changes nothing and is reported by
+"ask"` in the user's file; `"open"` in a repository's
+  `.agents/config.toml` does not turn that off and is reported by
   `ah config --explain-security`.
 - A `drive` join from `os`: against a server that resolves the token to
   `drive`, the joiner asks and names the session and the grant; on cancel or

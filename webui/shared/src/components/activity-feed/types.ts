@@ -74,4 +74,10 @@ export interface ActivityFeedViewProps {
   seek?: { at: number } | undefined;
   /** The row a seek landed on. */
   onSeeked?: ((rowId: string) => void) | undefined;
+  /**
+   * A top-level row the virtual list keeps rendered wherever the viewport
+   * is: the row the pending fork's composer stands before, so its sticky
+   * card never leaves the DOM (TDP-AREQ7, FST-B-57).
+   */
+  keepRowId?: string | undefined;
 }

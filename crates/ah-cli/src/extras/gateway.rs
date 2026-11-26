@@ -32,6 +32,34 @@
 //! takes the proposal's workspace from its record of that session, and without
 //! a session a write-gated call is refused.
 //!
+//! # The capability policy decides the reads
+//!
+//! A read-tier tool runs inside the session only when the session's effective
+//! capability policy makes its operation `(capability, read_only)`
+//! `unattended` (`specs/Department-SaaS-Connectors.md` § "What each effect
+//! does to a connector call"; `specs/Interactive-Login-Requests.md`
+//! APR-AREQ11). The gateway keeps a copy of that policy
+//! ([`super::gateway_policy::PolicyCache`]), read from
+//! `GET /api/v1/sessions/{id}/capability-policy` through the client it holds
+//! proposals with, and decides from it:
+//!
+//! - `unattended`: forwarded, as before the policy layer, and recorded in the
+//!   call log once the connector answers ([`super::gateway_policy::CallLog`]);
+//! - `denied`: hidden from `tools/list`, and a call gets a tool error naming
+//!   the capability and the key that decided;
+//! - `approval`: not forwarded. Holding a read for approval
+//!   (`POST /api/v1/proposals` accepting a read-tier tool, and the executor
+//!   running it with the session credential) is not built yet, so the call
+//!   gets a tool error saying so, naming the capability and the key. Under the
+//!   default preset `standard` this does not happen: `tier:read_only` is
+//!   `unattended` there.
+//!
+//! The gateway **fails closed**: when a read of the policy fails, no
+//! read-tier call is forwarded. A gateway launched without a session id holds
+//! no copy and keeps the behaviour from before the policy layer: its
+//! read-tier calls are forwarded and logged with no policy revision. Write-gated
+//! calls are held as before; the server decides them with its own resolution.
+//!
 //! # Why the proxy forwards what it parsed, not what it read
 //!
 //! A message that is JSON the proxy and the real server could read differently
@@ -100,7 +128,9 @@ use ah_extensions::approved_call::APPROVED_CALL_ENV;
 use ah_extensions::builtin::{ExtensionSource, InstalledWithBuiltins};
 use ah_extensions::capability::{ConnectorToolDecision, evaluate_connector_tool};
 use ah_extensions::gateway_launch::{ConnectorOrigin, resolve_connector_server};
-use ah_rest_api_contract::{CreateProposalRequest, CreateProposalResponse};
+use ah_rest_api_contract::{
+    CreateProposalRequest, CreateProposalResponse, Effect, SessionEffectivePolicy,
+};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde_json::value::{RawValue, to_raw_value};
@@ -108,6 +138,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
+use super::gateway_policy::{
+    CallLog, CallOutcome, CallRecord, GatewayClock, PolicyCache, PolicySource, READ_ONLY_TIER,
+    SystemClock,
+};
 use crate::config::ConfigResult;
 use crate::rest_cli::RestTargetArgs;
 
@@ -162,6 +196,13 @@ pub struct Interceptor {
     /// Shared with the relay of the server's output, which filters the answers
     /// to the `tools/list` requests recorded here.
     tools_list: Arc<ToolsListFilter>,
+    /// The copy of the session's effective capability policy that decides the
+    /// read-tier calls (shared with the `tools/list` filter, which hides the
+    /// denied ones).
+    policy_cache: Arc<PolicyCache>,
+    /// Where each forwarded read-tier call is recorded once it ends (shared
+    /// with the relay, which sees the connector's answers).
+    call_log: Arc<CallLog>,
 }
 
 fn error_reply(id: &Value, code: i64, message: &str) -> LineAction {
@@ -198,18 +239,66 @@ impl Interceptor {
     /// no session a write-gated call is refused, not held: the server holds a
     /// proposal only for a session it knows and takes its workspace from that
     /// session (operator decision B).
+    ///
+    /// The read-tier calls are decided by the session's effective capability
+    /// policy, read through the sink's [`PolicySource`] when a decision first
+    /// needs it; with no session the read-tier calls are forwarded as before
+    /// the policy layer (open question 13 of the section). The call log
+    /// goes to the `ah_audit` target only until [`Self::with_call_log`] names
+    /// its file.
     pub fn new(
         extension: impl Into<String>,
         policy: ConnectorPolicy,
         session: Option<String>,
     ) -> Self {
+        let session = session.filter(|id| !id.trim().is_empty());
+        let clock: Arc<dyn GatewayClock> = Arc::new(SystemClock);
+        let policy_cache = Arc::new(PolicyCache::new(session.clone(), Arc::clone(&clock)));
         Self {
             extension: extension.into(),
-            tools_list: Arc::new(ToolsListFilter::new(policy.clone())),
+            tools_list: Arc::new(ToolsListFilter::with_policy_cache(
+                policy.clone(),
+                Arc::clone(&policy_cache),
+            )),
             policy,
-            session: session.filter(|id| !id.trim().is_empty()),
+            session,
             trust_class: SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent),
+            policy_cache,
+            call_log: Arc::new(CallLog::new(None, clock)),
         }
+    }
+
+    /// This interceptor measuring the copy's age, and timing its call-log
+    /// records, with `clock` (tests drive the 30-second rule with it).
+    pub fn with_clock(mut self, clock: Arc<dyn GatewayClock>) -> Self {
+        self.policy_cache = Arc::new(PolicyCache::new(self.session.clone(), Arc::clone(&clock)));
+        self.tools_list = Arc::new(ToolsListFilter::with_policy_cache(
+            self.policy.clone(),
+            Arc::clone(&self.policy_cache),
+        ));
+        let path = self.call_log.path().map(std::path::Path::to_path_buf);
+        self.call_log = Arc::new(CallLog::new(path, clock));
+        self
+    }
+
+    /// This interceptor appending its call log to `path` (JSON Lines), as
+    /// well as emitting it at the `ah_audit` target.
+    pub fn with_call_log(mut self, path: std::path::PathBuf) -> Self {
+        self.call_log = Arc::new(CallLog::new(
+            Some(path),
+            Arc::clone(self.policy_cache.clock()),
+        ));
+        self
+    }
+
+    /// The copy of the session's effective capability policy.
+    pub fn policy_cache(&self) -> Arc<PolicyCache> {
+        Arc::clone(&self.policy_cache)
+    }
+
+    /// The call log the relay records answers in.
+    pub fn call_log(&self) -> Arc<CallLog> {
+        Arc::clone(&self.call_log)
     }
 
     /// This interceptor for a session of `trust_class` (the default is
@@ -226,7 +315,11 @@ impl Interceptor {
     }
 
     /// Decide what to do with one line the agent sent.
-    pub async fn on_agent_line(&self, line: &str, sink: &impl ProposalSink) -> LineAction {
+    pub async fn on_agent_line(
+        &self,
+        line: &str,
+        sink: &(impl ProposalSink + PolicySource),
+    ) -> LineAction {
         let message: Value = match serde_json::from_str(line) {
             Ok(message) => message,
             Err(err) => {
@@ -249,25 +342,35 @@ impl Interceptor {
                 LineAction::Forward(message.to_string())
             }
             Value::Object(_) if is_tools_call(&message) => self.on_tool_call(&message, sink).await,
-            Value::Object(_) if is_tools_list(&message) => self.on_tools_list(&message),
+            Value::Object(_) if is_tools_list(&message) => self.on_tools_list(&message, sink).await,
             _ => LineAction::Forward(message.to_string()),
         }
     }
 
     /// Record a `tools/list` request so its answer is filtered, then forward it.
-    fn on_tools_list(&self, message: &Value) -> LineAction {
+    /// The policy copy is brought up to date first, so the answer hides the
+    /// tools the session's policy denies now.
+    async fn on_tools_list(&self, message: &Value, source: &impl PolicySource) -> LineAction {
         // Without an id nothing answers it; a server that answered anyway would
         // answer with an id no filter could match, so it is not sent at all.
         let Some(id) = message.get("id").filter(|id| !id.is_null()) else {
             return LineAction::Drop;
         };
+        // A copy that cannot be read hides nothing: the read-tier tools stay
+        // listed (none is known to be denied), and each call of one is refused
+        // until a read succeeds.
+        let _ = self.policy_cache.fresh(source).await;
         match self.tools_list.register(id) {
             Ok(()) => LineAction::Forward(message.to_string()),
             Err(why) => error_reply(id, INVALID_REQUEST, &why),
         }
     }
 
-    async fn on_tool_call(&self, message: &Value, sink: &impl ProposalSink) -> LineAction {
+    async fn on_tool_call(
+        &self,
+        message: &Value,
+        sink: &(impl ProposalSink + PolicySource),
+    ) -> LineAction {
         // A request without an id is a notification: nothing could be answered,
         // and the call must not run either way.
         let Some(id) = message.get("id").filter(|id| !id.is_null()) else {
@@ -298,7 +401,9 @@ impl Interceptor {
             );
         }
         match decision {
-            ConnectorToolDecision::ReadOnly => LineAction::Forward(message.to_string()),
+            ConnectorToolDecision::ReadOnly(entry) => {
+                self.on_read(id, tool, &entry.capability, message, sink).await
+            }
             ConnectorToolDecision::Forbidden(reason) => tool_error(
                 id,
                 format!("{} The tool was not executed.", reason.describe(tool)),
@@ -332,6 +437,11 @@ impl Interceptor {
                 };
                 match sink.hold(request).await {
                     Ok(held) => {
+                        // APR-AREQ11: the answer carries the policy revision; a
+                        // newer one makes the copy be read again.
+                        if let Some(revision) = held.policy_revision {
+                            self.policy_cache.note_revision(revision);
+                        }
                         let answer = json!({
                             "status": held.status,
                             "proposal_id": held.proposal_id,
@@ -371,6 +481,117 @@ impl Interceptor {
     }
 }
 
+impl Interceptor {
+    /// The call-log record of a forwarded read of `tool` under `capability`,
+    /// in the `session` context with the effect `unattended`, decided by the
+    /// copy at `revision` (none: no copy decided). Its time and outcome are
+    /// filled in when the call ends.
+    fn read_record(
+        &self,
+        session: Option<String>,
+        tool: &str,
+        capability: &str,
+        revision: Option<u64>,
+    ) -> CallRecord {
+        CallRecord {
+            session,
+            extension: self.extension.clone(),
+            tool: tool.to_string(),
+            capability: capability.to_string(),
+            tier: READ_ONLY_TIER.to_string(),
+            context: ah_rest_api_contract::PolicyContext::Session.as_str().to_string(),
+            effect: Effect::Unattended.as_str().to_string(),
+            policy_revision: revision,
+            time: String::new(),
+            outcome: CallOutcome::TransportError,
+        }
+    }
+
+    /// Decide a call of the read-tier `tool`, whose entry names `capability`,
+    /// from the copy of the session's effective policy (module docs).
+    async fn on_read(
+        &self,
+        id: &Value,
+        tool: &str,
+        capability: &str,
+        message: &Value,
+        source: &impl PolicySource,
+    ) -> LineAction {
+        // The forwarded call is recorded when its answer comes, matched by
+        // the id's JSON value ([`CallLog::answered`]): any id is forwarded, as
+        // before the policy layer, and recorded.
+        // A gateway launched without a session id holds no copy and keeps the
+        // behaviour from before the policy layer: the read is forwarded, and
+        // recorded with no session and no policy revision. Whether it should
+        // be refused instead is an open question of
+        // `specs/Department-SaaS-Connectors.md` § "Open questions for the
+        // operator".
+        if self.session.is_none() {
+            self.call_log
+                .forwarded(id.clone(), self.read_record(None, tool, capability, None));
+            return LineAction::Forward(message.to_string());
+        }
+        // Fail closed: without a copy (the policy could not be read) nothing
+        // is forwarded as `unattended`.
+        let copy = match self.policy_cache.fresh(source).await {
+            Ok(copy) => copy,
+            Err(why) => {
+                return tool_error(
+                    id,
+                    format!(
+                        "{tool} was not executed: {why}. A read-tier tool runs only when the \
+                         session's capability policy makes its capability ({capability}) \
+                         unattended."
+                    ),
+                );
+            }
+        };
+        let revision = copy.revision();
+        let Some(decided) = copy.effect(capability, READ_ONLY_TIER) else {
+            return tool_error(
+                id,
+                format!(
+                    "{tool} was not executed: the session's capability policy (revision \
+                     {revision}) names no effect for the capability {capability} in the \
+                     read_only tier, so it is not known to run unattended."
+                ),
+            );
+        };
+        match decided.effect {
+            Effect::Unattended => {
+                self.call_log.forwarded(
+                    id.clone(),
+                    self.read_record(self.session.clone(), tool, capability, Some(revision)),
+                );
+                LineAction::Forward(message.to_string())
+            }
+            Effect::Denied => tool_error(
+                id,
+                format!(
+                    "{tool} was not executed: the capability {capability} is denied in this \
+                     session by the workspace's capability policy (revision {revision}, key \
+                     {key}).",
+                    key = decided.key
+                ),
+            ),
+            // Holding a read for approval needs `POST /api/v1/proposals` to
+            // accept a read-tier tool and the executor to run it with the
+            // session credential (Department SaaS Connectors, open question
+            // 4); neither is built, so the read is refused, never forwarded.
+            Effect::Approval => tool_error(
+                id,
+                format!(
+                    "{tool} was not executed: the capability {capability} needs approval in \
+                     this session under the workspace's capability policy (revision \
+                     {revision}, key {key}), and holding a read for approval is not built \
+                     yet. An administrator can make it unattended in the capability policy.",
+                    key = decided.key
+                ),
+            ),
+        }
+    }
+}
+
 /// The relay's half of `tools/list` filtering: the ids of the agent's pending
 /// `tools/list` requests, and the policy that decides which listed tools the
 /// agent is shown.
@@ -379,6 +600,9 @@ impl Interceptor {
 /// read-only or write-gated, so the list and the call decision cannot disagree.
 pub struct ToolsListFilter {
     policy: ConnectorPolicy,
+    /// The copy of the session's effective policy: a read-tier tool it denies
+    /// is not advertised.
+    policy_cache: Arc<PolicyCache>,
     state: std::sync::Mutex<ListState>,
 }
 
@@ -508,10 +732,21 @@ fn without_terminator(mut bytes: &[u8]) -> &[u8] {
 }
 
 impl ToolsListFilter {
-    /// A filter for `policy` with nothing pending.
+    /// A filter for `policy` with nothing pending and no policy copy (it hides
+    /// no read-tier tool).
     pub fn new(policy: ConnectorPolicy) -> Self {
+        Self::with_policy_cache(
+            policy,
+            Arc::new(PolicyCache::new(None, Arc::new(SystemClock))),
+        )
+    }
+
+    /// A filter for `policy` that also hides the read-tier tools the copy in
+    /// `policy_cache` denies.
+    pub fn with_policy_cache(policy: ConnectorPolicy, policy_cache: Arc<PolicyCache>) -> Self {
         Self {
             policy,
+            policy_cache,
             state: std::sync::Mutex::new(ListState::default()),
         }
     }
@@ -521,12 +756,22 @@ impl ToolsListFilter {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether the connector may list `tool` to the agent.
+    /// Whether the connector may list `tool` to the agent: a read-only or
+    /// write-gated tool, unless it is a read-tier tool the last copy of the
+    /// session's policy denies (`specs/Department-SaaS-Connectors.md` § "What
+    /// each effect does to a connector call": "`denied`: the tool is removed
+    /// from `tools/list`").
     pub fn advertises(&self, tool: &str) -> bool {
-        matches!(
-            evaluate_connector_tool(&self.policy, tool),
-            ConnectorToolDecision::ReadOnly | ConnectorToolDecision::WriteGated(_)
-        )
+        match evaluate_connector_tool(&self.policy, tool) {
+            ConnectorToolDecision::ReadOnly(entry) => {
+                !self.policy_cache.last().is_some_and(|copy| {
+                    copy.effect(&entry.capability, READ_ONLY_TIER)
+                        .is_some_and(|decided| decided.effect == Effect::Denied)
+                })
+            }
+            ConnectorToolDecision::WriteGated(_) => true,
+            ConnectorToolDecision::Forbidden(_) => false,
+        }
     }
 
     /// Record the agent's `tools/list` request `id` as pending. Refused, so the
@@ -730,6 +975,19 @@ impl ProposalSink for RestProposalSink {
     }
 }
 
+impl PolicySource for RestProposalSink {
+    async fn effective_policy(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<SessionEffectivePolicy, String> {
+        self.target
+            .rest_client()
+            .session_capability_policy(session_id)
+            .await
+            .map_err(|err| crate::rest_cli::describe_rest_client_error(&err))
+    }
+}
+
 /// `ah extensions connector-gateway`: run a connector's MCP server behind the
 /// Connector Tool Gateway.
 #[derive(Debug, Clone, Args)]
@@ -750,6 +1008,15 @@ pub struct GatewayArgs {
     /// arguments carry an `[AH_TKN_…]` placeholder is refused
     #[arg(long, value_name = "CLASS")]
     pub session_trust_class: Option<String>,
+    /// The session's state directory, where the call log of the read-tier
+    /// calls the gateway forwards is appended (`connector-calls.jsonl`).
+    /// Absent, `<Agent Harbor state>/connector-gateway/<session>`. Taken from
+    /// this flag only, never from `AH_SESSION_STATE_DIR`: that variable names
+    /// the session's private state directory, which must not reach the
+    /// agent's sandbox the gateway runs in
+    /// (`crates/ah-agents/src/safety_permission_prompt.rs`)
+    #[arg(long, value_name = "DIR", hide = true)]
+    pub session_state_dir: Option<std::path::PathBuf>,
     /// The connector's real MCP server command and arguments
     #[arg(last = true, required = true, value_name = "COMMAND")]
     pub command: Vec<String>,
@@ -834,14 +1101,35 @@ impl GatewayArgs {
         )
         .map_err(|refusal| anyhow::anyhow!("refusing to start the connector gateway: {refusal}"))?;
         let (policy, origin) = load_connector(&self.extension)?;
+        let session = self.session.clone().filter(|id| !id.trim().is_empty());
         // Before the daemon is reached, so a built-in connector whose server
         // did not ship beside `ah` is refused without side effects.
         let (program, arguments) = self.command.split_first().context("no server command given")?;
         let program = connector_server_program(&self.extension, origin, program)?;
         let target = self.rest.client_or_start_local_daemon(&config.config).await?;
-        let interceptor = Interceptor::new(self.extension.clone(), policy, self.session.clone())
+        let mut interceptor = Interceptor::new(self.extension.clone(), policy, session.clone())
             .with_trust_class(trust_class);
+        // The call log's directory: the one the launch names, else the
+        // session's own under the state root. A gateway with neither a
+        // session nor a named directory logs at `ah_audit` only.
+        let state_dir = match (self.session_state_dir.clone(), &session) {
+            (Some(dir), _) => Some(dir),
+            (None, Some(session)) => Some(super::gateway_policy::default_state_dir(
+                &crate::agent::start::ah_managed_state_root()?,
+                session,
+            )),
+            (None, None) => None,
+        };
+        if let Some(state_dir) = state_dir {
+            interceptor =
+                interceptor.with_call_log(state_dir.join(super::gateway_policy::CALL_LOG_FILE));
+        }
         let sink = RestProposalSink { target };
+        // At start: read the session's effective policy. A read that fails is
+        // logged, and the read-tier calls are refused until one succeeds.
+        if session.is_some() {
+            let _ = interceptor.policy_cache().fresh(&sink).await;
+        }
         run_proxy(
             &interceptor,
             &sink,
@@ -879,7 +1167,7 @@ fn server_command(program: &std::ffi::OsStr, arguments: &[String]) -> tokio::pro
 /// Split out of [`GatewayArgs::run`] so tests can drive it over pipes.
 pub async fn run_proxy(
     interceptor: &Interceptor,
-    sink: &impl ProposalSink,
+    sink: &(impl ProposalSink + PolicySource),
     program: impl AsRef<std::ffi::OsStr>,
     arguments: &[String],
     agent_in: impl tokio::io::AsyncRead + Unpin,
@@ -908,6 +1196,8 @@ pub async fn run_proxy(
     // `tools/list`, which is filtered (or replaced by an error).
     let relay_out = Arc::clone(&out);
     let filter = interceptor.tools_list_filter();
+    let call_log = interceptor.call_log();
+    let relay_log = Arc::clone(&call_log);
     let relay = tokio::spawn(async move {
         let mut lines = BufReader::new(server_out);
         loop {
@@ -915,6 +1205,7 @@ pub async fn run_proxy(
                 Ok(BoundedLine::End) | Err(_) => break,
                 Ok(read) => read,
             };
+            record_answers(&relay_log, &read);
             let written = match filter.on_server_line(&read) {
                 Relay::Unchanged(bytes) => write_bytes(&relay_out, bytes).await,
                 Relay::Replaced(replies) => {
@@ -934,6 +1225,59 @@ pub async fn run_proxy(
         }
     });
 
+    let forwarded = forward_agent_lines(interceptor, sink, agent_in, &mut server_in, &out).await;
+    if forwarded.is_err() {
+        // The proxy stops on this error: the server is not waited for.
+        let _ = child.start_kill();
+    }
+    // The agent closed its side: let the server finish and flush its output.
+    drop(server_in);
+    let status = child.wait().await.context("waiting for the connector's MCP server");
+    let _ = relay.await;
+    // A forwarded call the connector never answered ends here.
+    call_log.finish();
+    forwarded?;
+    status
+}
+
+/// The connector's answers among the line `read`: each ends the forwarded
+/// read-tier call it answers, in the call log. Parsed only while a call
+/// waits.
+fn record_answers(call_log: &CallLog, read: &BoundedLine) {
+    if !call_log.has_pending() {
+        return;
+    }
+    let BoundedLine::Line(bytes) = read else {
+        return;
+    };
+    let Ok(message) = serde_json::from_slice::<Value>(without_terminator(bytes)) else {
+        return;
+    };
+    let answers = match &message {
+        Value::Array(batch) => batch.iter().collect(),
+        other => vec![other],
+    };
+    for answer in answers {
+        let response = answer.as_object().is_some_and(|object| {
+            object.contains_key("result")
+                || object.contains_key("error")
+                || !object.contains_key("method")
+        });
+        if let Some(id) = answer.get("id").filter(|_| response) {
+            call_log.answered(id, answer);
+        }
+    }
+}
+
+/// Read the agent's lines until it closes its side, and forward or answer each
+/// as the interceptor decides.
+async fn forward_agent_lines(
+    interceptor: &Interceptor,
+    sink: &(impl ProposalSink + PolicySource),
+    agent_in: impl tokio::io::AsyncRead + Unpin,
+    server_in: &mut tokio::process::ChildStdin,
+    out: &SharedOut,
+) -> Result<()> {
     let mut agent = BufReader::new(agent_in);
     loop {
         let bytes = match read_bounded_line(&mut agent, MAX_LINE_BYTES)
@@ -943,7 +1287,7 @@ pub async fn run_proxy(
             BoundedLine::End => break,
             BoundedLine::TooLong => {
                 write_line(
-                    &out,
+                    out,
                     &error_json(
                         INVALID_REQUEST,
                         "the message is larger than the gateway accepts",
@@ -958,7 +1302,7 @@ pub async fn run_proxy(
         // and the proxy goes on with the next.
         let Ok(line) = String::from_utf8(bytes) else {
             write_line(
-                &out,
+                out,
                 &error_json(PARSE_ERROR, "the message is not valid UTF-8"),
             )
             .await?;
@@ -974,15 +1318,11 @@ pub async fn run_proxy(
                 server_in.write_all(b"\n").await?;
                 server_in.flush().await?;
             }
-            LineAction::Reply(reply) => write_line(&out, &reply).await?,
+            LineAction::Reply(reply) => write_line(out, &reply).await?,
             LineAction::Drop => {}
         }
     }
-    // The agent closed its side: let the server finish and flush its output.
-    drop(server_in);
-    let status = child.wait().await.context("waiting for the connector's MCP server")?;
-    let _ = relay.await;
-    Ok(status)
+    Ok(())
 }
 
 /// One line read by [`read_bounded_line`] (from the agent, or from the
@@ -1060,6 +1400,19 @@ mod tests {
     //!   interceptor sends and answers; holding a proposal for real (artifact,
     //!   ledger, escalation) is `ah-extensions`' and the server's, tested there
     //!   and in `tests/connector_gateway_cli.rs` end to end.
+    //! - The same recorder is the gateway's policy endpoint
+    //!   (`GET /api/v1/sessions/{id}/capability-policy`): it answers the
+    //!   session's effective policy computed by the generic layer's own
+    //!   resolution (`ah_rest_api_contract::effective_effects`) over the
+    //!   connector registry of the test manifests, under `standard` and the
+    //!   admin entries a test sets, and it counts the reads. The claims here
+    //!   are what the gateway does with each effect, when it reads the policy
+    //!   again and how it fails closed, which need the effects, the revision
+    //!   and a failing read under the test's control; a real server answering
+    //!   this route is the end-to-end test's (`tests/connector_gateway_cli.rs`),
+    //!   and the route itself is the server's (`approval_requests.rs`).
+    //! - The clock is a manual one ([`ManualClock`]), so the 30-second rule is
+    //!   tested without waiting 30 seconds.
     //! - The connector's stdio MCP server is a shell script ([`STUB_CONNECTOR`])
     //!   that logs every line it receives and answers each request. The claims
     //!   under test are which calls reach the connector and that its answers
@@ -1081,6 +1434,7 @@ mod tests {
     use ah_extensions::test_support::{
         MERCURY_TREASURY_TOML, STRIPE_FINANCE_TOML, connector_policy,
     };
+    use ah_rest_api_contract::{PolicyEffects, PolicyEntry, PolicyRef, Preset, effective_effects};
 
     use super::*;
     use crate::unit_test_log::UnitLog;
@@ -1089,6 +1443,132 @@ mod tests {
     struct RecordingSink {
         held: Mutex<Vec<CreateProposalRequest>>,
         fail: bool,
+        /// The admin's entries of the session's workspace policy, over
+        /// `standard` (none: `standard` alone).
+        entries: Mutex<Vec<(String, Effect)>>,
+        /// The policy revision the server answers with.
+        revision: Mutex<u64>,
+        /// The policy cannot be read (as for a session the server does not
+        /// know).
+        policy_unreadable: Mutex<bool>,
+        /// The sessions whose policy was read, one per read.
+        policy_reads: Mutex<Vec<String>>,
+    }
+
+    impl RecordingSink {
+        fn with_entries(entries: &[(&str, Effect)]) -> Self {
+            let sink = Self::default();
+            sink.set_policy(entries, 1);
+            sink
+        }
+
+        fn set_policy(&self, entries: &[(&str, Effect)], revision: u64) {
+            *self.entries.lock().unwrap() =
+                entries.iter().map(|(key, effect)| (key.to_string(), *effect)).collect();
+            *self.revision.lock().unwrap() = revision;
+        }
+
+        fn reads(&self) -> usize {
+            self.policy_reads.lock().unwrap().len()
+        }
+    }
+
+    /// The effective policy of `session` at `revision`: `standard` with the
+    /// admin `entries`, resolved by the generic layer over the connector
+    /// registry of the test manifests.
+    fn effective_policy(
+        session: &str,
+        revision: u64,
+        entries: &[(String, Effect)],
+    ) -> SessionEffectivePolicy {
+        let manifests: Vec<ah_extensions::ExtraManifest> =
+            [STRIPE_FINANCE_TOML, MERCURY_TREASURY_TOML]
+                .iter()
+                .map(|text| toml::from_str(text).expect("manifest"))
+                .collect();
+        let registry =
+            ah_extensions::connector_capability::connector_capability_registry(manifests.iter())
+                .expect("registry");
+        let effects: PolicyEffects = entries
+            .iter()
+            .map(|(key, effect)| (key.clone(), PolicyEntry::effect(*effect)))
+            .collect();
+        let rows = effective_effects(
+            &registry,
+            PolicyRef {
+                preset: Preset::Standard,
+                effects: &effects,
+            },
+            &[],
+        );
+        SessionEffectivePolicy {
+            session_id: session.to_string(),
+            workspace: None,
+            inherited: false,
+            revision,
+            preset: Preset::Standard,
+            operations: rows
+                .into_iter()
+                .map(|row| ah_rest_api_contract::SessionOperationEffect {
+                    capability: row.capability,
+                    tier: row.tier,
+                    class: row.class,
+                    effect: row.session.effect,
+                    source: row.session.source,
+                })
+                .collect(),
+            warnings: Vec::new(),
+        }
+    }
+
+    impl PolicySource for RecordingSink {
+        async fn effective_policy(
+            &self,
+            session_id: &str,
+        ) -> std::result::Result<SessionEffectivePolicy, String> {
+            self.policy_reads.lock().unwrap().push(session_id.to_string());
+            if *self.policy_unreadable.lock().unwrap() {
+                return Err("404 Not Found: no such session".to_string());
+            }
+            let entries = self.entries.lock().unwrap().clone();
+            Ok(effective_policy(
+                session_id,
+                *self.revision.lock().unwrap(),
+                &entries,
+            ))
+        }
+    }
+
+    /// A clock the test moves by hand.
+    struct ManualClock {
+        base: std::time::Instant,
+        offset: Mutex<std::time::Duration>,
+    }
+
+    impl ManualClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                base: std::time::Instant::now(),
+                offset: Mutex::new(std::time::Duration::ZERO),
+            })
+        }
+
+        fn advance(&self, by: std::time::Duration) {
+            *self.offset.lock().unwrap() += by;
+        }
+    }
+
+    impl GatewayClock for ManualClock {
+        fn now(&self) -> std::time::Instant {
+            self.base + *self.offset.lock().unwrap()
+        }
+
+        fn wall(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::parse_from_rfc3339("2026-11-25T00:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+                + *self.offset.lock().unwrap()
+        }
     }
 
     impl ProposalSink for RecordingSink {
@@ -1115,7 +1595,7 @@ mod tests {
                         "status": "pending", "execution": { "state": "not_started" }
                     }))
                     .unwrap(),
-                    policy_revision: Some(1),
+                    policy_revision: Some(*self.revision.lock().unwrap()),
                 })
         }
     }
@@ -1309,6 +1789,360 @@ mod tests {
                 LineAction::Forward(_)
             ));
         }
+    }
+
+    /// The text of the tool error `action` answers.
+    fn refusal_text(action: &LineAction) -> String {
+        let answer = reply(action);
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        answer["result"]["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    /// Under `standard` (no admin entry), a read is forwarded, the policy is
+    /// read once for the session, and the call is recorded once in the call
+    /// log with exactly the section's fields when the connector answers
+    /// (Department SaaS Connectors § "Where a read run inside the session is
+    /// recorded").
+    #[tokio::test]
+    async fn an_unattended_read_is_forwarded_and_writes_one_call_log_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state").join(super::super::gateway_policy::CALL_LOG_FILE);
+        let clock = ManualClock::new();
+        let sink = RecordingSink::with_entries(&[]);
+        let interceptor = stripe().with_clock(clock.clone()).with_call_log(path.clone());
+        let action = interceptor
+            .on_agent_line(&call(json!(7), "stripe.balance.get", json!({})), &sink)
+            .await;
+        assert!(matches!(action, LineAction::Forward(_)), "{action:?}");
+        assert_eq!(sink.policy_reads.lock().unwrap().as_slice(), ["session-1"]);
+        assert!(!path.exists(), "recorded only when the call ends");
+
+        // The connector's answer ends it.
+        clock.advance(std::time::Duration::from_millis(250));
+        let answer = format!(
+            "{}\n",
+            json!({ "jsonrpc": "2.0", "id": 7, "result": { "content": [{ "type": "text", "text": "secret balance" }] } })
+        );
+        record_answers(
+            &interceptor.call_log(),
+            &BoundedLine::Line(answer.into_bytes()),
+        );
+        interceptor.call_log().finish();
+
+        let text = std::fs::read_to_string(&path).expect("the call log");
+        let records: Vec<Value> =
+            text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(records.len(), 1, "{text}");
+        assert_eq!(
+            records[0],
+            json!({
+                "session": "session-1",
+                "extension": "stripe-finance",
+                "tool": "stripe.balance.get",
+                "capability": "payments.read",
+                "tier": "read_only",
+                "context": "session",
+                "effect": "unattended",
+                "policy_revision": 1,
+                "time": "2026-11-25T00:00:00.250Z",
+                "outcome": "ok",
+            })
+        );
+        assert!(!text.contains("secret balance"), "no result is recorded");
+    }
+
+    /// A gateway without a session id keeps the behaviour from before the
+    /// policy layer: a read is forwarded without reading any policy, and
+    /// recorded with context `session`, effect `unattended`, and no session or
+    /// policy revision (`null`).
+    #[tokio::test]
+    async fn without_a_session_a_read_is_forwarded_and_logged_with_no_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.jsonl");
+        let sink = RecordingSink::with_entries(&[("payments.read", Effect::Denied)]);
+        let interceptor = Interceptor::new(
+            "stripe-finance",
+            connector_policy(STRIPE_FINANCE_TOML),
+            None,
+        )
+        .with_call_log(path.clone());
+        let action = interceptor
+            .on_agent_line(&call(json!(4), "stripe.balance.get", json!({})), &sink)
+            .await;
+        assert!(matches!(action, LineAction::Forward(_)), "{action:?}");
+        assert_eq!(sink.reads(), 0, "no policy is read without a session");
+        record_answers(
+            &interceptor.call_log(),
+            &BoundedLine::Line(br#"{"jsonrpc":"2.0","id":4,"result":{"content":[]}}"#.to_vec()),
+        );
+        let record: Value =
+            serde_json::from_str(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+        assert_eq!(record["session"], Value::Null);
+        assert_eq!(record["policy_revision"], Value::Null);
+        assert_eq!(record["context"], "session");
+        assert_eq!(record["effect"], "unattended");
+        assert_eq!(record["capability"], "payments.read");
+        assert_eq!(record["outcome"], "ok");
+    }
+
+    /// A connector's error answer is a `tool_error`, and a call the connector
+    /// never answered is a `transport_error` when the proxy ends.
+    #[tokio::test]
+    async fn the_call_log_records_tool_and_transport_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.jsonl");
+        let sink = RecordingSink::with_entries(&[]);
+        let interceptor = stripe().with_call_log(path.clone());
+        for id in [1, 2, 3] {
+            let action = interceptor
+                .on_agent_line(&call(json!(id), "stripe.invoices.list", json!({})), &sink)
+                .await;
+            assert!(matches!(action, LineAction::Forward(_)));
+        }
+        let log = interceptor.call_log();
+        record_answers(
+            &log,
+            &BoundedLine::Line(
+                br#"{"jsonrpc":"2.0","id":2,"result":{"content":[],"isError":true}}"#.to_vec(),
+            ),
+        );
+        record_answers(
+            &log,
+            &BoundedLine::Line(
+                br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"x"}}"#.to_vec(),
+            ),
+        );
+        log.finish();
+        let outcomes: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["outcome"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(outcomes, ["tool_error", "tool_error", "transport_error"]);
+    }
+
+    /// `denied`: the read-tier tool is removed from `tools/list`, and a call
+    /// of it gets a tool error naming the capability and the key that
+    /// decided; the connector never sees it. Other tools keep their listing.
+    #[tokio::test]
+    async fn a_denied_read_is_hidden_from_tools_list_and_refused() {
+        let sink = RecordingSink::with_entries(&[("payments.read", Effect::Denied)]);
+        let interceptor = stripe();
+        let action = interceptor
+            .on_agent_line(&call(json!(1), "stripe.balance.get", json!({})), &sink)
+            .await;
+        let text = refusal_text(&action);
+        assert!(text.contains("payments.read"), "{text}");
+        assert!(text.contains("denied"), "{text}");
+        assert!(text.contains("key payments.read"), "{text}");
+        assert!(text.contains("revision 1"), "{text}");
+
+        // A tools/list brings the copy up to date and hides the denied reads.
+        let list = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
+        assert!(matches!(
+            interceptor.on_agent_line(list, &sink).await,
+            LineAction::Forward(_)
+        ));
+        let filter = interceptor.tools_list_filter();
+        assert!(!filter.advertises("stripe.balance.get"));
+        assert!(!filter.advertises("stripe.invoices.list"));
+        assert!(
+            filter.advertises("stripe.refunds.create"),
+            "write-gated stays"
+        );
+        let answer = format!(
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 3, "result": { "tools": [
+                { "name": "stripe.balance.get" }, { "name": "stripe.refunds.create" }
+            ] } })
+        );
+        let line = BoundedLine::Line(answer.into_bytes());
+        let relayed = filter.on_server_line(&line);
+        let Relay::Replaced(lines) = relayed else {
+            panic!("filtered")
+        };
+        let filtered: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(
+            filtered["result"]["tools"],
+            json!([{ "name": "stripe.refunds.create" }])
+        );
+        assert!(sink.held.lock().unwrap().is_empty());
+    }
+
+    /// `approval`: the read is not forwarded and not held (holding reads is
+    /// not built); the agent is told so, with the capability and the key.
+    #[tokio::test]
+    async fn a_read_needing_approval_is_refused_without_forwarding() {
+        let sink = RecordingSink::with_entries(&[("tier:read_only", Effect::Approval)]);
+        let interceptor = stripe();
+        let text = refusal_text(
+            &interceptor
+                .on_agent_line(&call(json!(1), "stripe.balance.get", json!({})), &sink)
+                .await,
+        );
+        assert!(text.contains("payments.read"), "{text}");
+        assert!(text.contains("needs approval"), "{text}");
+        assert!(text.contains("key tier:read_only"), "{text}");
+        assert!(text.contains("not built yet"), "{text}");
+        assert!(sink.held.lock().unwrap().is_empty(), "nothing is held");
+        // Still listed: only `denied` hides a tool.
+        assert!(interceptor.tools_list_filter().advertises("stripe.balance.get"));
+    }
+
+    /// The copy is read again before a decision once it is 30 seconds old,
+    /// and once a server answer carried a newer revision; otherwise it is
+    /// reused.
+    #[tokio::test]
+    async fn the_policy_is_read_again_after_30_seconds_or_a_newer_revision() {
+        let clock = ManualClock::new();
+        let sink = RecordingSink::with_entries(&[]);
+        let interceptor = stripe().with_clock(clock.clone());
+        let read = |id: u64| call(json!(id), "stripe.balance.get", json!({}));
+        assert!(matches!(
+            interceptor.on_agent_line(&read(1), &sink).await,
+            LineAction::Forward(_)
+        ));
+        clock.advance(std::time::Duration::from_secs(29));
+        assert!(matches!(
+            interceptor.on_agent_line(&read(2), &sink).await,
+            LineAction::Forward(_)
+        ));
+        assert_eq!(sink.reads(), 1, "a copy younger than 30 s decides");
+
+        // 30 s after the read: read again, and the change applies.
+        sink.set_policy(&[("payments.read", Effect::Denied)], 2);
+        clock.advance(std::time::Duration::from_secs(1));
+        let text = refusal_text(&interceptor.on_agent_line(&read(3), &sink).await);
+        assert!(text.contains("revision 2"), "{text}");
+        assert_eq!(sink.reads(), 2);
+
+        // A proposal answer carrying a newer revision: read again at the next
+        // decision, though the copy is young.
+        sink.set_policy(&[], 3);
+        let held = interceptor
+            .on_agent_line(
+                &call(
+                    json!(4),
+                    "stripe.refunds.create",
+                    json!({ "amount_usd": 1 }),
+                ),
+                &sink,
+            )
+            .await;
+        assert_eq!(
+            reply(&held)["result"]["structuredContent"]["status"],
+            "proposal_queued"
+        );
+        assert_eq!(sink.reads(), 2, "holding a call does not read the policy");
+        assert!(matches!(
+            interceptor.on_agent_line(&read(5), &sink).await,
+            LineAction::Forward(_)
+        ));
+        assert_eq!(sink.reads(), 3);
+        // The same revision again changes nothing.
+        interceptor.policy_cache().note_revision(3);
+        assert!(matches!(
+            interceptor.on_agent_line(&read(6), &sink).await,
+            LineAction::Forward(_)
+        ));
+        assert_eq!(sink.reads(), 3);
+    }
+
+    /// A policy that cannot be read forwards nothing read-tier: no copy, and
+    /// a copy that was held is discarded when its re-read fails. Write-gated
+    /// calls are still held (the server decides them), and the next read that
+    /// succeeds restores the reads.
+    #[tokio::test]
+    async fn a_failed_policy_read_forwards_nothing_read_tier() {
+        let clock = ManualClock::new();
+        let sink = RecordingSink::with_entries(&[]);
+        *sink.policy_unreadable.lock().unwrap() = true;
+        let interceptor = stripe().with_clock(clock.clone());
+        let read = |id: u64| call(json!(id), "stripe.balance.get", json!({}));
+        let text = refusal_text(&interceptor.on_agent_line(&read(1), &sink).await);
+        assert!(text.contains("could not be read"), "{text}");
+        assert!(text.contains("payments.read"), "{text}");
+        let held = interceptor
+            .on_agent_line(
+                &call(
+                    json!(2),
+                    "stripe.refunds.create",
+                    json!({ "amount_usd": 1 }),
+                ),
+                &sink,
+            )
+            .await;
+        assert_eq!(
+            reply(&held)["result"]["structuredContent"]["status"],
+            "proposal_queued"
+        );
+
+        *sink.policy_unreadable.lock().unwrap() = false;
+        assert!(matches!(
+            interceptor.on_agent_line(&read(3), &sink).await,
+            LineAction::Forward(_)
+        ));
+        // The copy ages out and the re-read fails: discarded, refused again.
+        *sink.policy_unreadable.lock().unwrap() = true;
+        clock.advance(std::time::Duration::from_secs(30));
+        refusal_text(&interceptor.on_agent_line(&read(4), &sink).await);
+        assert!(
+            interceptor.policy_cache().last().is_none(),
+            "the copy is discarded"
+        );
+    }
+
+    /// Any id is forwarded, as before the policy layer, and each forwarded
+    /// read is matched with its answer by the id's JSON value: a fractional
+    /// id (valid JSON-RPC) and the ids JSON-RPC rejects (`true`, an array, an
+    /// object, which the gateway forwards today) are all recorded, while
+    /// `"1.5"` does not answer `1.5`.
+    #[tokio::test]
+    async fn a_read_with_any_id_is_forwarded_and_logged_by_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.jsonl");
+        let sink = RecordingSink::with_entries(&[]);
+        let interceptor = stripe().with_call_log(path.clone());
+        let ids = [
+            json!(1.5),
+            json!(true),
+            json!([1]),
+            json!({ "b": 1, "a": 2 }),
+        ];
+        for id in &ids {
+            let action = interceptor
+                .on_agent_line(&call(id.clone(), "stripe.balance.get", json!({})), &sink)
+                .await;
+            assert!(matches!(action, LineAction::Forward(_)), "{id}: {action:?}");
+        }
+        let log = interceptor.call_log();
+        // A string spelling of the fractional id answers nothing.
+        record_answers(
+            &log,
+            &BoundedLine::Line(br#"{"jsonrpc":"2.0","id":"1.5","result":{"content":[]}}"#.to_vec()),
+        );
+        assert!(!path.exists(), "\"1.5\" is not the id 1.5");
+        for id in &ids {
+            let answer = json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [] } });
+            record_answers(&log, &BoundedLine::Line(answer.to_string().into_bytes()));
+        }
+        log.finish();
+        let outcomes: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["outcome"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(outcomes, ["ok", "ok", "ok", "ok"]);
     }
 
     #[tokio::test]

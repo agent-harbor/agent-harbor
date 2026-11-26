@@ -13,6 +13,8 @@ import path from 'path';
 
 export default defineConfig({
   plugins: [solid()],
+  // One Solid: the WebUI's shared motion module (lib/motion) holds Solid signals.
+  resolve: { dedupe: ['solid-js'] },
   root: 'src/renderer/health',
   base: './',
   build: {
