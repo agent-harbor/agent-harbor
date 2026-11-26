@@ -131,6 +131,32 @@ pub fn context_of(workspace: &tempfile::TempDir) -> Arc<ManagerContextSource> {
     })
 }
 
+/// Commits a journal entry holding `entry` into the journal repository
+/// `journal` (`<journal>/.ah/manager-journal/2026/11/<name>.org`), as a
+/// Manager would.
+pub fn commit_journal_entry(journal: &std::path::Path, name: &str, entry: &str) {
+    let file = journal.join(format!(".ah/manager-journal/2026/11/{name}.org"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, entry).unwrap();
+    for args in [&["add", "-A"][..], &["commit", "-q", "-m", "journal"]] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(journal)
+            .args([
+                "-c",
+                "user.name=Manager Test",
+                "-c",
+                "user.email=manager@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    }
+}
+
 /// What kind of server the hub is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
@@ -190,6 +216,9 @@ pub struct Hub {
     base: String,
     auth: Auth,
     pub client: reqwest::Client,
+    /// Where the server keeps each tenant's Manager feed state and journal
+    /// (`<feed_state>/<tenant>/journal`), when the hub has a Manager.
+    pub feed_state: Option<std::path::PathBuf>,
     /// Kept alive: the seed's workspace, the Manager's directory, fixtures.
     _keep: Vec<Box<dyn std::any::Any + Send>>,
 }
@@ -237,6 +266,7 @@ impl Hub {
             });
             config.manager_executor = spec.manager_executor.clone();
         }
+        let feed_state = workdir.path().join("manager-feed");
         let controller = Arc::new(TestTaskController::new());
         let harness = match spec.database {
             Some(database) => {
@@ -255,6 +285,7 @@ impl Hub {
                 Shape::MultiTenant | Shape::Hosted => Auth::Jwt,
             },
             client: reqwest::Client::new(),
+            feed_state: spec.manager.then_some(feed_state),
             _keep: vec![Box::new(workspace), Box::new(workdir)],
         }
     }
@@ -266,6 +297,7 @@ impl Hub {
             base,
             auth,
             client: reqwest::Client::new(),
+            feed_state: None,
             _keep: keep,
         }
     }
