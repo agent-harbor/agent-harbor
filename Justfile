@@ -6739,6 +6739,10 @@ test-mitm-grok mode="ah":
 test-mitm-agy mode="ah":
     just test-mitm-agent agy "{{mode}}"
 
+# Manual MiniMax Code MITM smoke test (needs a MiniMax login or Token Plan key).
+test-mitm-minimax-code mode="ah":
+    just test-mitm-agent minimax-code "{{mode}}"
+
 
 
 # Manual Outbound Secret Shielding placeholder-format bake-off (needs a live model).
