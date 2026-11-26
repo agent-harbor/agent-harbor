@@ -3,7 +3,7 @@
 
 //! WA3 end to end: full workspace baselines and parked-repository session
 //! views (`specs/Workspace-Repositories.md` § "Full workspace starting points
-//! and session views"; campaign
+//! and session subsets"; campaign
 //! `milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org`,
 //! WA3 verification).
 //!
@@ -43,11 +43,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ah_domain_types::sandbox::SandboxKind;
-use ah_session_view::abort_points::{ABORT_AT_ENV, STAGES};
-use ah_session_view::{
+use ah_session_subset::abort_points::{ABORT_AT_ENV, STAGES};
+use ah_session_subset::{
     ClosureMaterializer, CowProvider, ExecutorPlacement, InstancePhase, PreparationPath,
-    PublishedSessionView, SelectionIsolation, SessionViewError, SessionViewRequest,
-    SessionViewStore, TenantClonesCache, ViewRepository, ZfsDaemonProvider,
+    PublishedSessionSubset, SelectionIsolation, SessionSubsetError, SessionSubsetRequest,
+    SessionSubsetStore, SubsetRepository, TenantClonesCache, ZfsDaemonProvider,
 };
 use common::*;
 
@@ -59,8 +59,8 @@ fn request<'a>(
     baseline: &str,
     selection: &[&str],
     placement: ExecutorPlacement,
-) -> SessionViewRequest<'a> {
-    SessionViewRequest {
+) -> SessionSubsetRequest<'a> {
+    SessionSubsetRequest {
         session_id: session.to_string(),
         baseline_id: baseline.to_string(),
         selection: selection.iter().map(|s| s.to_string()).collect(),
@@ -73,9 +73,9 @@ fn request<'a>(
 }
 
 /// A store over the copy stand-in, with its provider.
-fn copy_store(base: &Path) -> (SessionViewStore, Arc<CopyCowProvider>) {
+fn copy_store(base: &Path) -> (SessionSubsetStore, Arc<CopyCowProvider>) {
     let provider = Arc::new(CopyCowProvider::new(&base.join("cow")));
-    let store = SessionViewStore::new(
+    let store = SessionSubsetStore::new(
         base.join("state"),
         Some(provider.clone() as Arc<dyn CowProvider>),
     )
@@ -100,7 +100,7 @@ fn denied(stdout: &str, name: &str) -> bool {
 fn hiding_probes(
     ws: &Workspace,
     provider: &CopyCowProvider,
-    view: &PublishedSessionView,
+    view: &PublishedSessionSubset,
 ) -> String {
     let root = view.session_root().display().to_string();
     let base = ws.root.display().to_string();
@@ -537,7 +537,7 @@ probe selected_project {root}/.repo/projects/app.git/HEAD
     let refused = store.publish_baseline("b1", &ws.descriptor(TENANT), &ws.root).unwrap_err();
     log.line(format!("refused: {refused}"));
     assert!(
-        matches!(&refused, SessionViewError::UnsupportedLayout { repository, reason } if repository == "lib" && reason.contains(".git is a file")),
+        matches!(&refused, SessionSubsetError::UnsupportedLayout { repository, reason } if repository == "lib" && reason.contains(".git is a file")),
         "{refused}"
     );
     assert_eq!(
@@ -702,7 +702,7 @@ struct GitCloneMaterializer {
 impl ClosureMaterializer for GitCloneMaterializer {
     fn materialize(
         &self,
-        repositories: &[ViewRepository],
+        repositories: &[SubsetRepository],
         destination: &Path,
     ) -> Result<(), String> {
         for repo in repositories {
@@ -738,7 +738,7 @@ fn e2e_wa3_fallback_without_cow_reports_slower_path() {
         &["app", "lib", "tools"],
         Layout::Alternates,
     );
-    let store = SessionViewStore::new(base.path().join("state"), None).unwrap();
+    let store = SessionSubsetStore::new(base.path().join("state"), None).unwrap();
     store.publish_baseline("b1", &ws.descriptor(TENANT), &ws.root).unwrap();
     let materializer = GitCloneMaterializer {
         upstreams: ws.upstreams.clone(),
@@ -834,7 +834,10 @@ fn test_enforced_selection_refused_on_unmeasured_backend() {
         let text = error.to_string();
         log.line(&text);
         assert!(
-            matches!(error, SessionViewError::EnforcedIsolationUnavailable { .. }),
+            matches!(
+                error,
+                SessionSubsetError::EnforcedIsolationUnavailable { .. }
+            ),
             "{text}"
         );
         assert!(
@@ -882,7 +885,7 @@ fn test_enforced_selection_refused_on_unmeasured_backend() {
 /// build outputs (an incremental build rebuilds nothing), park the rest, and
 /// leave the baseline checksum-identical.
 fn two_subsets(
-    store: &SessionViewStore,
+    store: &SessionSubsetStore,
     baseline: &str,
     ws: &Workspace,
     baseline_root: &Path,
@@ -963,7 +966,7 @@ fn zfs_store(
     log: &mut TestLog,
     repos: &[&str],
 ) -> (
-    SessionViewStore,
+    SessionSubsetStore,
     String,
     Workspace,
     (tempfile::TempDir, tempfile::TempDir),
@@ -979,7 +982,7 @@ fn zfs_store(
     let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
     let provider: Arc<dyn CowProvider> = Arc::new(ZfsDaemonProvider::new(client, owner, 3600));
     let state = base_dir();
-    let store = SessionViewStore::new(state.path().join("state"), Some(provider)).unwrap();
+    let store = SessionSubsetStore::new(state.path().join("state"), Some(provider)).unwrap();
     let baseline = format!("zfs{}", std::process::id());
     store.publish_baseline(&baseline, &ws.descriptor(TENANT), &ws.root).unwrap();
     (store, baseline, ws, (base, state))
@@ -988,7 +991,7 @@ fn zfs_store(
 /// End every instance of `store`, release `baseline`, and show that nothing
 /// of this run is left on the host and no snapshot appeared outside the test
 /// dataset.
-fn zfs_teardown(store: &SessionViewStore, baseline: &str, host: &HostSnapshots, log: &TestLog) {
+fn zfs_teardown(store: &SessionSubsetStore, baseline: &str, host: &HostSnapshots, log: &TestLog) {
     for record in store.instances().unwrap() {
         store.end_session(&record.id).unwrap();
     }
@@ -1023,7 +1026,7 @@ fn e2e_wa3_two_subsets_from_one_baseline() {
     zfs_teardown(&store, &baseline, &host, &log);
 }
 
-/// The same scenario's session-view logic on the copy stand-in, so the
+/// The same scenario's session-subset logic on the copy stand-in, so the
 /// warm-output and baseline-integrity properties are exercised on hosts
 /// without a usable ZFS test dataset. This does not stand in for the ZFS
 /// test above.

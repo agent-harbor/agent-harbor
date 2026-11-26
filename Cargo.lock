@@ -64,7 +64,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-server",
- "ah-session-view",
+ "ah-session-subset",
  "ah-sudo-broker",
  "ah-tui",
  "ah-tui-multiplexer",
@@ -2766,7 +2766,7 @@ dependencies = [
  "ah-project-materializer",
  "ah-repo",
  "ah-rest-api-contract",
- "ah-session-view",
+ "ah-session-subset",
  "ah-starting-point",
  "ah-test-paths",
  "ci-skip-tracker",
@@ -3514,7 +3514,7 @@ dependencies = [
  "ah-process-output",
  "ah-project-materializer",
  "ah-rest-api-contract",
- "ah-session-view",
+ "ah-session-subset",
  "ah-vm",
  "hex",
  "jsonschema 0.29.1",
@@ -4129,7 +4129,7 @@ dependencies = [
  "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
- "ah-session-view",
+ "ah-session-subset",
  "ah-test-paths",
  "serde",
  "serde_json",
@@ -4336,8 +4336,8 @@ dependencies = [
  "ah-screen-activity",
  "ah-screen-archive",
  "ah-semantic-index",
+ "ah-session-subset",
  "ah-session-supervision",
- "ah-session-view",
  "ah-snapshot-service",
  "ah-spend-gate",
  "ah-starting-point",
@@ -4801,6 +4801,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-session-subset"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-execution-profiles",
+ "ah-fs-snapshots-daemon",
+ "ah-process-output",
+ "ci-skip-tracker",
+ "nix 0.30.1",
+ "proptest",
+ "sandbox-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "ah-session-supervision"
 version = "0.6.17"
 dependencies = [
@@ -4827,25 +4846,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
-]
-
-[[package]]
-name = "ah-session-view"
-version = "0.6.17"
-dependencies = [
- "ah-domain-types",
- "ah-execution-profiles",
- "ah-fs-snapshots-daemon",
- "ah-process-output",
- "ci-skip-tracker",
- "nix 0.30.1",
- "proptest",
- "sandbox-core",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
 ]
 
 [[package]]

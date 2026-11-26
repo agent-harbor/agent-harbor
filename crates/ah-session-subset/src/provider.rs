@@ -11,20 +11,20 @@
 //! daemon. A store without a [`CowProvider`] takes the fallback path
 //! (`crate::view`).
 //!
-//! Known defect: session views are not yet wired to the platform's real
+//! Known defect: session subsets are not yet wired to the platform's real
 //! providers, the `ah_fs_snapshots::provider_for` selection (AgentHarborFS
 //! on all three operating systems through FUSE, WinFsp or FSKit; Btrfs on
 //! Linux; ZFS on Linux with experimental macOS support). Until they are, a
 //! host without the ZFS daemon client, Windows included, takes the spec's
 //! fallback path. Tracked in
-//! `issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org`.
+//! `issues/2026-11-20-session-subsets-select-only-zfs-and-never-agentharborfs-or-btrfs.org`.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::SessionViewError;
+use crate::SessionSubsetError;
 
 // Only the ZFS snapshots-daemon client is gated: ZFS is a Linux provider
 // with experimental macOS support, and the client speaks to the daemon over
@@ -52,7 +52,8 @@ pub trait CowProvider: Send + Sync {
 
     /// Capture the prepared directory `root` as the immutable baseline
     /// `baseline_id`. Returns the image handle.
-    fn capture_baseline(&self, baseline_id: &str, root: &Path) -> Result<Value, SessionViewError>;
+    fn capture_baseline(&self, baseline_id: &str, root: &Path)
+    -> Result<Value, SessionSubsetError>;
 
     /// The handle [`Self::clone_instance`] will return for `instance_id`,
     /// known before the clone exists. Preparation records it first, so a
@@ -61,21 +62,21 @@ pub trait CowProvider: Send + Sync {
         &self,
         image: &Value,
         instance_id: &str,
-    ) -> Result<Value, SessionViewError>;
+    ) -> Result<Value, SessionSubsetError>;
 
     /// Clone instance `instance_id` from the baseline image `image`.
     fn clone_instance(
         &self,
         image: &Value,
         instance_id: &str,
-    ) -> Result<ClonedInstance, SessionViewError>;
+    ) -> Result<ClonedInstance, SessionSubsetError>;
 
     /// Destroy an instance by its handle. Destroying one that is already
     /// gone succeeds.
-    fn destroy_instance(&self, handle: &Value) -> Result<(), SessionViewError>;
+    fn destroy_instance(&self, handle: &Value) -> Result<(), SessionSubsetError>;
 
     /// Release a baseline image. Releasing one that is already gone succeeds.
-    fn release_baseline(&self, image: &Value) -> Result<(), SessionViewError>;
+    fn release_baseline(&self, image: &Value) -> Result<(), SessionSubsetError>;
 
     /// Paths through which the provider exposes private copies of a
     /// baseline: snapshot directories (`.zfs/snapshot`) and the directory

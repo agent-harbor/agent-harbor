@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Fixtures shared by the WA3 session-view tests: real Git workspaces in the
+//! Fixtures shared by the WA3 session-subset tests: real Git workspaces in the
 //! two supported shared-store layouts, a build recipe whose outputs show
 //! whether it rebuilt, a copy-on-write stand-in for hosts whose ZFS test
 //! dataset is not usable, and the sandbox probe helpers.
@@ -20,7 +20,7 @@ use ah_domain_types::workspace_starting_point::{
     DescriptorKeyInputs, DescriptorMaterializer, DescriptorPlatform, DescriptorRecipe,
     DescriptorRepository, DescriptorSource, IncidentalPaths, WorkspaceStartingPointDescriptor,
 };
-use ah_session_view::{ClonedInstance, CowProvider, SessionViewError};
+use ah_session_subset::{ClonedInstance, CowProvider, SessionSubsetError};
 use serde_json::{Value, json};
 
 // ---------------------------------------------------------------------------
@@ -339,17 +339,17 @@ impl CopyCowProvider {
         }
     }
 
-    fn copy(from: &Path, to: &Path) -> Result<(), SessionViewError> {
+    fn copy(from: &Path, to: &Path) -> Result<(), SessionSubsetError> {
         let status = Command::new("cp")
             .args(["-a", "--reflink=auto"])
             .arg(from)
             .arg(to)
             .status()
-            .map_err(|e| SessionViewError::Provider(e.to_string()))?;
+            .map_err(|e| SessionSubsetError::Provider(e.to_string()))?;
         if status.success() {
             Ok(())
         } else {
-            Err(SessionViewError::Provider(format!(
+            Err(SessionSubsetError::Provider(format!(
                 "cp {} {} failed",
                 from.display(),
                 to.display()
@@ -357,7 +357,7 @@ impl CopyCowProvider {
         }
     }
 
-    fn remove(&self, path: &Path) -> Result<(), SessionViewError> {
+    fn remove(&self, path: &Path) -> Result<(), SessionSubsetError> {
         assert!(
             path.starts_with(&self.store),
             "removing outside the store: {}",
@@ -366,7 +366,7 @@ impl CopyCowProvider {
         match std::fs::remove_dir_all(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(SessionViewError::Provider(e.to_string())),
+            Err(e) => Err(SessionSubsetError::Provider(e.to_string())),
         }
     }
 }
@@ -376,17 +376,25 @@ impl CowProvider for CopyCowProvider {
         "copy-stand-in"
     }
 
-    fn capture_baseline(&self, id: &str, root: &Path) -> Result<Value, SessionViewError> {
+    fn capture_baseline(&self, id: &str, root: &Path) -> Result<Value, SessionSubsetError> {
         let image = self.store.join("baselines").join(id);
         Self::copy(root, &image)?;
         Ok(json!({ "image": image }))
     }
 
-    fn planned_instance_handle(&self, _image: &Value, id: &str) -> Result<Value, SessionViewError> {
+    fn planned_instance_handle(
+        &self,
+        _image: &Value,
+        id: &str,
+    ) -> Result<Value, SessionSubsetError> {
         Ok(json!({ "instance": self.store.join("instances").join(id) }))
     }
 
-    fn clone_instance(&self, image: &Value, id: &str) -> Result<ClonedInstance, SessionViewError> {
+    fn clone_instance(
+        &self,
+        image: &Value,
+        id: &str,
+    ) -> Result<ClonedInstance, SessionSubsetError> {
         let image = PathBuf::from(image["image"].as_str().unwrap());
         let handle = self.planned_instance_handle(&Value::Null, id)?;
         let root = PathBuf::from(handle["instance"].as_str().unwrap());
@@ -395,11 +403,11 @@ impl CowProvider for CopyCowProvider {
         Ok(ClonedInstance { root, handle })
     }
 
-    fn destroy_instance(&self, handle: &Value) -> Result<(), SessionViewError> {
+    fn destroy_instance(&self, handle: &Value) -> Result<(), SessionSubsetError> {
         self.remove(Path::new(handle["instance"].as_str().unwrap()))
     }
 
-    fn release_baseline(&self, image: &Value) -> Result<(), SessionViewError> {
+    fn release_baseline(&self, image: &Value) -> Result<(), SessionSubsetError> {
         self.remove(Path::new(image["image"].as_str().unwrap()))
     }
 
@@ -442,7 +450,7 @@ pub fn require_sandbox(log: &mut TestLog) {
 /// Run `script` with bash in `view`'s sandbox (the whole host readable, as
 /// on the developer machine and in the sandbox model, so only the hidden
 /// paths differ between modes) and return its stdout.
-pub fn run_in_view(view: &ah_session_view::PublishedSessionView, script: &str) -> String {
+pub fn run_in_view(view: &ah_session_subset::PublishedSessionSubset, script: &str) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
     let command = sandbox_core::SessionCommand::new(["bash", "-c", script])
         .current_dir(view.session_root())
