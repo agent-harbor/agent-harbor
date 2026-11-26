@@ -414,6 +414,7 @@
 
 *** Deliverables
     - [ ] =serve-remote= answers a capture-records read that sends =Connection: keep-alive= with =connection: keep-alive= and a =content-length=, and serves the device's next request on the same connection, authenticated and routed as on a new one; idle for 60 s, it closes. Every other answer still closes ([[file:../specs/LLM-Traffic-Sources.md::### Proxy capture records][LLM-Traffic-Sources.md § Proxy capture records]]).
+    - [ ] The kept connections are bounded (audit lead, 2026-11-26): the next request must arrive in full within 60 s of the answer, and at most 1024 connections are kept at once over every device; past the cap a read is answered =connection: close=, so a slow or stuck client cannot pin tasks or descriptors.
     - [ ] The relay's =CaptureRecordsReader= keeps the connection between reads, frames each answer by =content-length=, and dials again when the proxy closed it (once per read) or answers =connection: close= (a proxy that predates this: one connection per read, as before). The 15 s report interval is the backoff after a failed read.
     - [ ] Chosen: HTTP/1.1 keep-alive on the existing hand-written client and server. A long-poll or a record stream would make an idle session send nothing at all, but neither end has one; it is left for the daemon link (RA-M3) if it is wanted.
 
@@ -423,4 +424,7 @@
       status: pending
     - test_name: a_connection_is_kept_only_when_asked
       description: The server keeps a connection only for a request whose =Connection= header names =keep-alive=.
+      status: pending
+    - test_name: kept_connections_are_bounded_and_freed_on_close
+      description: Keep-alive slots run out at their capacity, after which reads are answered and closed; a connection that closes frees its slot.
       status: pending

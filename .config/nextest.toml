@@ -3045,3 +3045,13 @@ filter = 'package(=ah-cli) & binary(=session_state_scenarios_e2e) & test(/test_n
 test-group = 'host-interactive-e2e'
 threads-required = 6
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+# ── the remote traffic report's connection reuse (RA-M10) ─────────────────
+# `the_remote_traffic_report_reuses_one_connection` keeps a remote-mode relay's
+# agent idle for 60 s so the relay makes its four 15 s capture-log reads and a
+# final one (milestones/2026-11-25-Single-Instance-Work.milestones.org,
+# RA-M10). The idle window is the property under test, so the default 60 s
+# budget cannot hold it; 120 s leaves room for the launch and the drain.
+[[profile.default.overrides]]
+filter = 'package(=llm-api-proxy) & binary(=relay_traffic_report) & test(=the_remote_traffic_report_reuses_one_connection)'
+slow-timeout = { period = "120s", terminate-after = 1, grace-period = "10s" }
