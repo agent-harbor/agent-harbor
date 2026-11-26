@@ -102,6 +102,20 @@ pub enum CredentialCommands {
         profile_dir: Option<PathBuf>,
         #[command(flatten)]
         cdp: crate::credentials::cdp_consent::CdpMintSettings,
+        /// Mint Claude Code's full claude.ai login (the one cloud sessions,
+        /// `--teleport` and the cloud-session API need) instead of a setup
+        /// token: run Claude Code's own OAuth grant in the signed-in
+        /// `--browser-profile` / `--profile-dir`, approve its consent page,
+        /// and hold the login on this vault device (CLD-M1).
+        #[arg(long, conflicts_with_all = ["from_stdin", "from_file"])]
+        full_login: bool,
+        /// With `--full-login`: the Claude account the login must belong to,
+        /// as at least 12 hex characters of the SHA-256 of its account uuid;
+        /// a profile signed in to another account stores nothing.
+        #[arg(long, value_name = "FINGERPRINT", requires = "full_login")]
+        expect_account_fingerprint: Option<String>,
+        #[command(flatten)]
+        full_login_endpoints: crate::credentials::mint::FullLoginSettings,
         #[command(flatten)]
         into: MintIntoArgs,
     },
@@ -358,6 +372,28 @@ pub enum CredentialCommands {
         /// The longest wait for the refresh, in seconds.
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_seconds: u64,
+    },
+    /// Re-login a held Claude full login without the operator: mint it again
+    /// in the account's managed browser profile, signing the profile in to
+    /// claude.ai through the email magic-link channel first when it is signed
+    /// out, and store it as a re-authentication (Cloud Sessions CLD-M1).
+    Relogin {
+        /// The Claude account (a held full login of this device).
+        account: String,
+        /// The re-login's options (boxed: they make the variant large).
+        #[command(flatten)]
+        args: Box<crate::credentials::full_login::ReloginArgs>,
+    },
+    /// Write a held Claude full login into the account's own Claude Code
+    /// configuration directory for one launch (the access token and a
+    /// placeholder refresh token; refreshed first under the held lock when it
+    /// expires soon), re-logging in first with `--relogin` when it is dead.
+    Materialize {
+        /// The Claude account (a held full login of this device).
+        account: String,
+        /// The materialization's options (boxed: they make the variant large).
+        #[command(flatten)]
+        args: Box<crate::credentials::full_login::MaterializeArgs>,
     },
     /// Re-authenticate an account by re-running acquisition
     Reauth {
@@ -1239,6 +1275,9 @@ impl CredentialsArgs {
                 browser_profile,
                 profile_dir,
                 cdp,
+                full_login,
+                expect_account_fingerprint,
+                full_login_endpoints,
                 into,
             } => {
                 let cdp = match (browser_profile, profile_dir) {
@@ -1264,6 +1303,10 @@ impl CredentialsArgs {
                         encrypted,
                         browser_cmd,
                         cdp,
+                        full_login: full_login.then_some(crate::credentials::mint::FullLoginMint {
+                            expect_account_fingerprint,
+                            endpoints: full_login_endpoints,
+                        }),
                         same_account: into.same_account,
                         device_code: into.device_code,
                         ui_to_stderr: false,
@@ -1679,6 +1722,26 @@ impl CredentialsArgs {
                     .await
                 }
             },
+            CredentialCommands::Relogin { account, args } => {
+                crate::credentials::full_login::run_relogin_command(
+                    config,
+                    &credentials_config,
+                    &account,
+                    *args,
+                    self.json,
+                )
+                .await
+            }
+            CredentialCommands::Materialize { account, args } => {
+                crate::credentials::full_login::run_materialize_command(
+                    config,
+                    &credentials_config,
+                    &account,
+                    *args,
+                    self.json,
+                )
+                .await
+            }
             CredentialCommands::Reauth {
                 account,
                 passphrase,

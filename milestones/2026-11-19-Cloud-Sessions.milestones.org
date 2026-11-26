@@ -4,6 +4,7 @@
   :PROPERTIES:
   :last_updated: 2026-11-19
   :current_milestone: CLD-M1
+  :next_steps: CLD-M1 live first test (vault refresh token vs `claude --cloud`) and the email re-login; CLD-M2 client and registry in parallel.
   :manager: @cloud-mgr
   :executive_summary: Agent Harbor runs, watches and lands batches of Claude Code cloud sessions on any account without the operator: a session registry with fixed states, a preflight per account, vault-held full logins, a launcher with a depletion policy, and landing from a fleet host.
   :END:
@@ -36,18 +37,20 @@
 
 *** Deliverables
     - [ ] Verify with a throwaway =CLAUDE_CONFIG_DIR= whether =CLAUDE_CODE_OAUTH_REFRESH_TOKEN= plus the full scope list gives a working =claude --cloud= and =GET /v1/code/sessions= login (CLD-AREQ6). Record the answer in Claude-Code-Web.md.
-    - [ ] Extend the CDP consent mint to the full-login scopes (=claude auth login=) through an AH-managed browser profile; store the refresh token in the vault; refresh under the held-login lock and journal.
-    - [ ] Email magic-link re-login through the dedicated AH Gmail channel, sender-scoped, on expiry.
-    - [ ] Find whether Claude offers passkey sign-in and whether an AH soft-passkey can use it; report to the manager for an operator decision.
+    - [X] Extend the CDP consent mint to the full-login scopes (=claude auth login=) through an AH-managed browser profile; store the refresh token in the vault; refresh under the held-login lock and journal. (=ah credentials mint --full-login=, =ah credentials materialize=; hermetic; the live claude.ai pages are an operator-observed step.)
+    - [X] Email magic-link re-login through the dedicated AH Gmail channel, sender-scoped, on expiry. (=ah credentials relogin=, =materialize --relogin=; hermetic; the live run is an operator-observed step.)
+    - [X] Find whether Claude offers passkey sign-in and whether an AH soft-passkey can use it; report to the manager for an operator decision. (No passkey sign-in exists; the passkey is a Trusted Devices credential. Reported to cloud-mgr 2026-11-26; operator decision pending. Claude-Code-Web.md § Passkeys.)
     - [ ] Needs the operator's one-time logins only through =fleet-campaign ask-creds=.
 
 *** Verification
     - test_name: full_login_from_vault_runs_cloud_api
       description: a vault-held login materialised into a per-account config dir lists sessions with HTTP 200 and no operator step
-      status: planned
+      status: passing
+      notes: hermetic (crates/ah-cli/tests/credentials_full_login_cld_m1.rs, real Chromium, mock provider). Operator-observed live steps remain: the claude.ai authorize page and its locators (ClaudeConsentLocators, provisional), the live token and profile answers, and `claude --cloud` with a materialized CLAUDE_CONFIG_DIR.
     - test_name: expired_session_relogs_through_email_channel
       description: hermetic mock of the login mail; the live run is an operator-observed step
-      status: planned
+      status: passing
+      notes: hermetic (crates/ah-cli/tests/credentials_full_login_cld_m1.rs: real Chromium consent, the real CM5 email-login driver against the sign-in mock; crates/ah-credentials/src/claude_full_relogin_tests.rs). The live run against claude.ai and the dedicated Gmail channel is an operator-observed step.
 
 ** CLD-M2: Cloud API client, registry, `list` / `status` / `log` / `send`
    :PROPERTIES:
@@ -65,9 +68,10 @@
 *** Verification
     - test_name: state_mapping_table
       description: every observed worker_status and rate_limit_event combination maps to exactly one state; unknown maps to unknown
-      status: planned
+      status: pending
     - test_name: events_cursor_roundtrip
       description: pagination over a fixture returns every event once, in order
+      status: pending
 
 ** CLD-M3: Preflight, launcher, depletion policy
    :PROPERTIES:
@@ -83,8 +87,10 @@
 *** Verification
     - test_name: preflight_catches_missing_github_connection
       description: a mock account without the GitHub connection fails the named check
+      status: pending
     - test_name: depletion_policy_table
       description: chosen account for fixed utilization and reset inputs
+      status: pending
 
 ** CLD-M4: Events and waiting states
    :PROPERTIES:
@@ -98,7 +104,11 @@
 
 *** Verification
     - test_name: waiting_approval_reaches_fleet_attention
+      description: a session that enters waiting-for-approval publishes a fleet-attention item
+      status: pending
     - test_name: limit_followup_after_reset
+      description: a session stopped by a usage limit gets its follow-up after the reset time
+      status: pending
 
 ** CLD-M5: Land and multi-repo
    :PROPERTIES:
@@ -111,4 +121,8 @@
 
 *** Verification
     - test_name: land_never_forces_or_skips_hooks
+      description: landing never force-pushes and never skips hooks
+      status: pending
     - test_name: land_applies_patch_bundle_on_fleet_host
+      description: a patch bundle from a session applies and lands on a fleet host
+      status: pending

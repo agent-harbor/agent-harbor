@@ -1309,7 +1309,7 @@ pub async fn refresh_held_login(
             reason: "encrypted_account".into(),
         });
     }
-    let _lock = lock_account_credentials(config, account).await.map_err(|error| {
+    let lock = lock_account_credentials(config, account).await.map_err(|error| {
         tracing::warn!(
             agent = account.agent.cli_arg(),
             account = %account.name,
@@ -1318,6 +1318,27 @@ pub async fn refresh_held_login(
         );
         unavailable("credential-file lock unavailable")
     })?;
+    refresh_held_login_while_locked(config, account, endpoints, request, &lock).await
+}
+
+/// [`refresh_held_login`] for a caller that already holds `account`'s
+/// credential-file lock (`_lock`, from [`lock_account_credentials`]), so that
+/// it can read the login, decide, refresh and use the result in one critical
+/// section (the launch materialization of a Claude full login,
+/// [`crate::claude_full_login::materialize`]). The same recovery, adoption,
+/// journal and commit; only the lock is the caller's.
+pub async fn refresh_held_login_while_locked(
+    config: &CredentialsConfig,
+    account: &Account,
+    endpoints: &RefreshEndpoints,
+    request: &RefreshRequest,
+    _lock: &crate::storage::CredentialFileLock,
+) -> Result<RefreshReport, HeldFailure> {
+    if account.encrypted {
+        return Err(HeldFailure::NeedsLogin {
+            reason: "encrypted_account".into(),
+        });
+    }
     let store_error = |what: &'static str| {
         move |error: crate::Error| {
             tracing::warn!(

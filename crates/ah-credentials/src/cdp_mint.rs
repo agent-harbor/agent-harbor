@@ -769,13 +769,29 @@ pub(crate) async fn click_selector(
     selector: &str,
     what: &str,
 ) -> Result<(), CdpMintError> {
+    let finder = format!(
+        "document.querySelector({})",
+        serde_json::to_string(selector).expect("string serializes")
+    );
+    click_found(cdp, session, &finder, what).await
+}
+
+/// Click the centre of the element the read-only JavaScript expression
+/// `finder` evaluates to (`null` when there is none) with real mouse events
+/// (`isTrusted` clicks). `what` names the element in the error when it is
+/// missing, invisible or disabled; the expression is never reported.
+pub(crate) async fn click_found(
+    cdp: &mut Cdp,
+    session: &str,
+    finder: &str,
+    what: &str,
+) -> Result<(), CdpMintError> {
     let script = format!(
-        "(() => {{ const e = document.querySelector({sel}); if (!e) return null; \
+        "(() => {{ const e = ({finder}); if (!e) return null; \
          e.scrollIntoView({{ block: 'center', inline: 'center' }}); \
          const r = e.getBoundingClientRect(); \
          if (r.width <= 0 || r.height <= 0 || e.disabled) return null; \
-         return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()",
-        sel = serde_json::to_string(selector).expect("string serializes"),
+         return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()"
     );
     // Mouse input only reaches a page the browser treats as the active one.
     cdp.call("Page.bringToFront", json!({}), Some(session)).await?;
@@ -831,7 +847,7 @@ impl std::fmt::Display for OrgFingerprint {
 pub const DEFAULT_PROBE_BASE_URL: &str = "https://api.anthropic.com";
 
 /// Whether the token may be sent to `base`: `https`, or `http` on loopback.
-fn probe_target_allowed(base: &Url) -> bool {
+pub(crate) fn probe_target_allowed(base: &Url) -> bool {
     match base.scheme() {
         "https" => true,
         "http" => match base.host() {
