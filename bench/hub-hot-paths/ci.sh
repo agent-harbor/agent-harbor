@@ -75,8 +75,10 @@ if [[ $(nproc) -ge 16 ]]; then
   [[ $loadgen_cpus != none ]] && pin+=(--loadgen-cpus "$loadgen_cpus")
 fi
 
-# Scale 0.05 of the reference workload (the loadgen's default scale).
-common=(--scale 0.05 "${extra[@]}")
+# Scale 0.05 of the reference workload (the loadgen's default scale), with a
+# fleet daemon's upload shape (AH_HUB_PERF_UPLOAD_SHAPE: daemon or in-vm), the
+# one whose followers take the live fan-out path.
+common=(--scale 0.05 --upload-shape "${AH_HUB_PERF_UPLOAD_SHAPE:-daemon}" "${extra[@]}")
 
 echo "seeding (scale 0.05) in $work; gate mode: $mode; pinning: ${pin[*]:-none}" >&2
 "$here/run.sh" --work "$work" --keep "${bins[@]}" "${pin[@]}" -- "${common[@]}" --seed-only

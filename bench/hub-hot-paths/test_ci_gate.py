@@ -206,6 +206,37 @@ class MainTests(unittest.TestCase):
             self.assertEqual(stored["paths"]["inbox"]["incomplete_per_run"], 0.0)
 
 
+class WorkloadTests(unittest.TestCase):
+    def run_gate(self, directory: Path, rep: dict, *extra: str) -> int:
+        path = directory / f"report-{len(list(directory.glob('report-*')))}.json"
+        path.write_text(json.dumps(rep))
+        return ci_gate.main(
+            ["--baseline-dir", str(directory / "b"), "--host", "h", "--mode", "enforce", *extra, str(path)]
+        )
+
+    def shaped(self, shape: str, p99: float) -> dict:
+        rep = report(inbox=(p99, 500))
+        rep["workload"] = {"scale": 0.05, "upload_shape": shape}
+        return rep
+
+    def test_a_run_of_another_workload_is_not_gated_nor_stored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.assertEqual(self.run_gate(d, self.shaped("in-vm", 10.0)), 0)
+            # A daemon-shaped run at 3x the in-vm p99 is not a regression of it.
+            self.assertEqual(self.run_gate(d, self.shaped("daemon", 30.0)), 0)
+            stored = json.loads((d / "b" / "h.json").read_text())
+            self.assertEqual(stored["workload"]["upload_shape"], "in-vm", "not stored without --update")
+            self.assertEqual(self.run_gate(d, self.shaped("daemon", 30.0), "--update"), 0)
+            self.assertEqual(self.run_gate(d, self.shaped("daemon", 90.0)), 1, "gated again on the new baseline")
+
+    def test_workload_changes_name_each_key(self) -> None:
+        changes = ci_gate.workload_changes({"workload": {"scale": 0.05}}, {"scale": 0.05, "upload_shape": "daemon"})
+        self.assertEqual(changes, ["upload_shape: - -> daemon"])
+        self.assertEqual(ci_gate.workload_changes(None, {"scale": 0.05}), [])
+        self.assertEqual(ci_gate.workload_changes({"workload": {"scale": 0.05}}, {"scale": 0.05}), [])
+
+
 class ReportOnlyTests(unittest.TestCase):
     def gate(self, directory: Path, rep: dict, *extra: str) -> int:
         path = directory / f"report-{len(list(directory.glob('report-*')))}.json"
