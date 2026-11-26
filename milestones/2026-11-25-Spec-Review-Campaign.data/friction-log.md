@@ -372,3 +372,23 @@ Entry format:
 - Category: tool-gap (no disk budget for `repository-fetcher` and `recordings`)
 - Project-agnostic? yes: a long-running agent daemon that caches repositories and recordings needs a budget
 - Follow-up: reported to the operator; candidates for them or the AH owners to bound
+
+<!-- imported from the attach-feature session's friction-notes.md, second import 2026-11-26 -->
+
+## 2026-11-26 Provisional filing needs an independent reader the session may not start
+
+- Where: ah-lib/guides/Provisional-Issues.md § "Check it before you file it", step 4 (fix-ah-bundle@spec-review, JOB 3, issue 2026-11-26-ah-research-ignores-repo-for-its-workspace-and-attached-bundles.org)
+- What happened: step 1 (measure instead) needed `ah research` to reach a provider, which the campaign forbids; step 4 needs a fresh session or sub-agent as reader, but the session had used its cap of two sub-agents on the fix reviews. The guide offers no route when neither is available, so the issue was filed provisional with the skipped check stated under \* Evidence.
+- Expected: the guide says what to do when the independent read cannot be made (file anyway and say so, hand the finding to the manager, or hold it), since "do not file" loses the finding and filing unchecked contradicts step 5.
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: none from this session; the guide is not edited here.
+
+## 2026-11-26 Whether a defect fixed in the same job needs an issue record is unstated
+
+- Where: ah-lib/guides/Recording-Issues.md § "Before filing" and § "Rules" (fix-ah-bundle@spec-review, JOB 3)
+- What happened: three verifier findings were demonstrated by failing tests and fixed in the same job. The guide says a fix ships with its test and closing is deleting the file, but not whether a record must be filed (and pushed, per "Push immediately") before a same-session fix. The manager's instruction ("file one issue per gap you do not fix") decided it; no records were filed for the fixed gaps.
+- Expected: one sentence saying a defect fixed in the change that finds it needs no record, or that it must be filed first.
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: none from this session.

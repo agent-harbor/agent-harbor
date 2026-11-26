@@ -45,3 +45,22 @@ conservative reading. The amendment is in `specs/CLI/ai-workflow.md`
    requires each name to appear at least once more than before. Should a second
    copy be a refusal (strict "exactly once")? A live run settles whether it
    happens.
+
+## Verifier round (nixos-ci-bare-002, 2026-11-26)
+
+10. **Symbolic links.** `--upload link.md` (a link to `real.md`) now attaches
+    the target's bytes under the name the caller gave, `link.md`. The
+    alternative is to refuse symbolic links. I chose "follow, keep the given
+    name" as the reading of "under its own file name". Is that what you want?
+11. **Where the "nothing is sent" guarantee must hold.** Before the send, the
+    host now refuses a file whose size or sha256 differs from what `ah ask`
+    inspected, and the adapter refuses to send until every file shows. The
+    comparison of the host's report with the request still runs after the
+    answer (a mismatch there fails the run, but the message was sent). Is that
+    enough, or must every check run before the send?
+12. **ChatGPT's 2M-token per-file cap** is documented as not enforced: `ah ask`
+    cannot count ChatGPT's tokens. Should a byte proxy (about 8 MB of text)
+    become a configured limit, or stay undocumented-as-enforced?
+13. **`-v` delivery lines** log digests and lengths of the typed message and of
+    any pasted or review.md text, not the text itself. Should `-v` also print
+    the typed message (it is short with `--upload`)?
