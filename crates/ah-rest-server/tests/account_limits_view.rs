@@ -9,9 +9,8 @@
 //!   is warm;
 //! - a write this process makes is seen by the next read;
 //! - a binding-only change is seen through its change notice;
-//! - commits seen only through the database's fingerprint (another process)
-//!   rebuild the view at most once per `EXTERNAL_REBUILD_INTERVAL`, and their
-//!   write shows within it.
+//! - a SQLite database has no watcher (RA-M1b S4b), so another connection's
+//!   unannounced commit is not polled for.
 //!
 //! @tag account-limits
 //! @tag hub-hot-path-performance
@@ -28,7 +27,7 @@ use ah_account_limits::{
     WindowStatus, WindowValues,
 };
 use ah_local_db::{AccountLimitStore, DEFAULT_TENANT_ID, Database, PoolConfig};
-use ah_rest_server::account_limits::view::{AccountLimitsView, EXTERNAL_REBUILD_INTERVAL};
+use ah_rest_server::account_limits::view::AccountLimitsView;
 use ah_rest_server::data_auth::{UiAuth, UiCredentialKind};
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::{Server, ServerConfig};
@@ -377,47 +376,33 @@ async fn a_binding_only_change_is_seen_through_its_notice() {
     assert_eq!(binding["at_ms"], at_ms);
 }
 
-/// Commits seen only through the database's fingerprint (another process's
-/// writes) rebuild the view at most once per `EXTERNAL_REBUILD_INTERVAL`,
-/// reads do not wait for those rebuilds, and the write shows within it.
+/// RA-M1b S4b: a SQLite database has no watcher, because while a daemon runs
+/// it is the file's only writer and announces what it writes. A commit by
+/// another connection that does not announce itself (the daemon-down fallback
+/// of a proxy, nobody serving then) is therefore not polled for: the view stays
+/// as it was and rebuilds nothing, however long the reads go on. A write that
+/// announces itself is seen at once (`an_in_process_write_is_seen_by_the_next_read`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn out_of_process_commits_rebuild_at_most_once_per_interval() {
+async fn a_sqlite_view_does_not_poll_for_other_connections_commits() {
     let server = start_server().await;
     assert_eq!(five_hour_used(&server.list().await), Some(20.0));
     let other = AccountLimitStore::new(server.other_db.pool());
-    let started = Instant::now();
     let full_before = server.view().full_rebuilds();
-    let mut seen_at = None;
-    let mut value = 30.0;
-    // Another process writes every 500 ms for two intervals while the
-    // reads poll every 100 ms.
-    while started.elapsed() < EXTERNAL_REBUILD_INTERVAL * 2 {
-        if started.elapsed().as_millis() % 500 < 100 {
-            record(&other, WindowKind::Rolling5h, value, now_ms()).await;
-            value += 0.5;
-        }
-        let read_started = Instant::now();
-        let used = five_hour_used(&server.list().await);
-        assert!(
-            read_started.elapsed() < Duration::from_secs(2),
-            "a read waited for a background rebuild"
+    let targeted_before = server.view().targeted_rebuilds();
+    record(&other, WindowKind::Rolling5h, 77.0, now_ms()).await;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(2_500) {
+        assert_eq!(
+            five_hour_used(&server.list().await),
+            Some(20.0),
+            "a commit nobody announced was picked up by polling"
         );
-        if seen_at.is_none() && used.is_some_and(|used| used >= 30.0) {
-            seen_at = Some(started.elapsed());
-        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let rebuilds = server.view().full_rebuilds() - full_before;
-    // Two intervals: at most one rebuild per interval, plus the one the
-    // first notice after the initial build may start at once.
-    assert!(
-        rebuilds <= 3,
-        "{rebuilds} full rebuilds in {:?}",
-        started.elapsed()
-    );
-    let seen_at = seen_at.expect("the other process's write was seen");
-    assert!(
-        seen_at <= EXTERNAL_REBUILD_INTERVAL + Duration::from_secs(3),
-        "seen after {seen_at:?}"
+    assert_eq!(server.view().full_rebuilds(), full_before, "no rebuild");
+    assert_eq!(
+        server.view().targeted_rebuilds(),
+        targeted_before,
+        "no rebuild"
     );
 }

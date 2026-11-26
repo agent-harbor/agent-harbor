@@ -3756,6 +3756,16 @@ recorded before the field). See
 [Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
 (FES-AREQ9, FES-AREQ10).
 
+_Amendment (FES-M2, proposed 2026-11-26, awaiting the operator's approval):_
+the request that creates a session names its origin: `originFrontEnd`
+(optional string, the same values) on `POST /api/v1/tasks`, `POST
+/api/v1/sessions` and `PUT /api/v1/sessions/{id}/direct`. A malformed value is
+refused. Absent, the session records the origin of its `parentSessionId`, else
+`unknown`; a direct session keeps the one its first registration named.
+`originFrontEnd` is always present on a `lifecycle` frame and on a session
+object, `session_removed` included; a client reading a server that predates it
+treats a missing field as `unknown`.
+
 #### Session Recording Upstream (M10)
 
 Lets a recording-producing process stream Agent Harbor Recording
@@ -6082,6 +6092,42 @@ the four ledger reads (`GET /areqs`, `/areqs/{key}`, `/active-branches`,
 ledger is one hub-wide ledger that is not tenant-scoped until FM25. (Recorded
 2026-11-26, option 1 of the Manager-marker issue; approved 2026-11-26 by
 operator, relayed by fm-mgr.)
+
+**A Manager's credential and the session's consent** (FM23, B38, decided
+2026-11-26; approved 2026-11-26 by operator, relayed by fm-mgr). The credential a
+Manager session gets for the ordinary CLI is an owner Bearer JWT: `sub` is the
+installer, `org_id` the Manager's organization, and one more claim,
+`ah_manager_session`, names the Manager session. The server sets that claim when
+it mints the token (executors do not hold the signing key) and it is inside the
+signed token, so a client cannot add or alter it; a token without it is the
+installer's own, and every other reader ignores it. Where a request's validated
+token carries the claim, the server enforces the consent of the session the
+request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
+/api/v1/sessions/{id}/input`, `POST /api/v1/sessions/{id}/feedback/{request}/respond`,
+`POST /api/v1/tasks/{id}/feedback/{fid}/respond` and `POST
+/api/v1/sessions/{id}/permissions/{reqId}`, `POST
+/api/v1/sessions/{id}/sudo-approvals/{rid}/decision` and `POST
+/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (the inbox answer and approve routes
+reuse the same check):
+
+- the claimed session must be a Manager session (its execution contract's launch
+  caller kind is `manager`) of the caller's organization, else `403` (a worker, a
+  missing session and another organization's Manager are all refused);
+- the target session, in the caller's organization (`404` otherwise, as for any
+  caller), must have given consent: its stored `manager` block
+  ([`autoAnswer`](../Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline))
+  must cover the act, with the categories read as the Manager's own consent
+  boundary reads them: answering a question needs `questions` (or `all`), deciding a
+  permission needs `permissions` (or `all`), and prompting the session needs
+  some consent. A session with no block, an empty set or `none` takes no Manager act at all, a bare
+  `continue` included. The refusal is `403` and names consent.
+
+The token is owner-wide in its tenant until scoped JWTs land
+(`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`):
+the consent check above bounds what a Manager does to a session it acts on, not what
+else the owner's token can reach. What keeps other processes on the machine from
+reading the token is the sandbox profile the Manager session is configured with
+(B39: the Manager follows the configured sandbox profile like any session).
 
 ###### `POST /api/v1/areqs/{key}/reject`
 
@@ -9227,6 +9273,17 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   they opened. Shape and rules:
   [Fleet-Balance/Fleet-Summary.md → Data sources and gaps](../Fleet-Balance/Fleet-Summary.md#data-sources-and-gaps)
   (G1). Not implemented: a client treats `404` as "no history".
+
+- ☐ Proposed 2026-11-25 (with [Balance-Model.md](../Fleet-Balance/Balance-Model.md#interfaces),
+  awaiting the operator): `GET /api/v1/fleet/balance[?detail=accounts,executors]`
+  returns the balance snapshot
+  ([schema](../Schemas/fleet-balance-snapshot.v1.schema.json)), and
+  `GET /api/v1/fleet/events` is the fleet event stream (Server-Sent Events)
+  carrying the `balance` event, whose data is one snapshot without the detail
+  arrays. An unknown or repeated `detail` value is `400`. A server that does
+  not compute the balance answers both with `501`, which clients show as
+  unavailable; one that does answers the snapshot endpoint with `501` until
+  its first snapshot, while the stream stays open and sends it when computed.
 
 - Tracing: provision → run → delivery spans with session id.
 

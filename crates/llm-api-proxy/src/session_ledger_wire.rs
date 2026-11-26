@@ -98,8 +98,13 @@ pub enum LedgerReply {
     Parked(bool),
     /// The session row refused the switch (`disjoint-data-source-policy`).
     PolicyRefused(DisjointDataSourcePolicy),
-    /// The operation failed; the text of the error.
-    Failed(String),
+    /// The operation failed, or the control socket's gate refused it; the text
+    /// of the error. The same shape as the registry reply's `Failed`, so a gate
+    /// refusal of either is read as one answer: not performed, and not to be
+    /// written directly.
+    Failed {
+        message: String,
+    },
     /// The daemon will not perform this: another database or protocol
     /// version. The proxy writes the file itself.
     Unsupported(String),
@@ -113,14 +118,18 @@ pub async fn perform(request: &LedgerRequest, database: &Database) -> LedgerRepl
         Some(org) => match TenantId::new(org) {
             Ok(org) => TenantContext::new(org),
             Err(error) => {
-                return LedgerReply::Failed(format!("invalid organization id {org:?}: {error}"));
+                return LedgerReply::Failed {
+                    message: format!("invalid organization id {org:?}: {error}"),
+                };
             }
         },
         None => TenantContext::default(),
     };
     let ledger =
         SessionAccountLedger::with_database(database.clone(), tenant, request.session_id.clone());
-    let failed = |error: anyhow::Error| LedgerReply::Failed(format!("{error:#}"));
+    let failed = |error: anyhow::Error| LedgerReply::Failed {
+        message: format!("{error:#}"),
+    };
     match &request.op {
         LedgerOp::Hello => LedgerReply::Done,
         LedgerOp::RecordSwitch {
@@ -244,11 +253,13 @@ impl LedgerRoute {
         let answer = match tokio::time::timeout(LEDGER_CALL_DEADLINE, exchange).await {
             Ok(answer) => answer,
             Err(_elapsed) => {
-                return Ok(LedgerReply::Failed(format!(
-                    "the daemon did not perform the ledger write within {}s: its database is \
-                     locked by another writer or is slow; not retried from this process",
-                    LEDGER_CALL_DEADLINE.as_secs()
-                )));
+                return Ok(LedgerReply::Failed {
+                    message: format!(
+                        "the daemon did not perform the ledger write within {}s: its database is \
+                         locked by another writer or is slow; not retried from this process",
+                        LEDGER_CALL_DEADLINE.as_secs()
+                    ),
+                });
             }
         };
         let value = answer.map_err(Unavailable)?;

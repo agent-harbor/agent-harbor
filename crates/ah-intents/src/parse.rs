@@ -184,7 +184,12 @@ fn percent_decode(text: &str, plus_is_space: bool) -> Option<String> {
     while i < bytes.len() {
         match bytes[i] {
             b'%' => {
+                // Exactly two hex digits: `from_str_radix` alone would also
+                // take a sign (`%+5`), which the Electron mirror refuses.
                 let hex = bytes.get(i + 1..i + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
                 let hex = std::str::from_utf8(hex).ok()?;
                 out.push(u8::from_str_radix(hex, 16).ok()?);
                 i += 3;
@@ -505,6 +510,7 @@ mod tests {
         assert_eq!(percent_decode("a%252F", false).as_deref(), Some("a%2F"));
         assert_eq!(percent_decode("a%2", false), None);
         assert_eq!(percent_decode("a%zz", false), None);
+        assert_eq!(percent_decode("a%+5", false), None);
         assert_eq!(percent_decode("a+b", true).as_deref(), Some("a b"));
         assert_eq!(percent_decode("a+b", false).as_deref(), Some("a+b"));
     }

@@ -1,0 +1,103 @@
+{
+  "at": "2026-11-09T10:15:00Z",
+  "horizon_hours": 5,
+  "sample_interval_seconds": 300,
+  "pools": [
+    {
+      "pool": "any",
+      "label": "Any",
+      "compute": 6,
+      "inference": 6.5,
+      "backlog": 7,
+      "operator": 20,
+      "throughput": 6,
+      "state": "backlog+compute+inference",
+      "deficit_sessions": 14,
+      "waiting_on_operator": {
+        "specs": 0,
+        "plans": 0,
+        "initiatives": 0,
+        "inbox": 0,
+        "issues": 0
+      },
+      "unknown": {
+        "executors": 1,
+        "accounts": 0,
+        "operator": 0
+      }
+    }
+  ],
+  "total": {
+    "compute": 6,
+    "inference": 6.5,
+    "backlog": 7,
+    "operator": 20,
+    "throughput": 6,
+    "waiting_on_operator": {
+      "specs": 0,
+      "plans": 0,
+      "initiatives": 0,
+      "inbox": 0,
+      "issues": 0
+    },
+    "unknown": {
+      "executors": 1,
+      "accounts": 0,
+      "operator": 0
+    }
+  },
+  "perishable": [],
+  "fleet": {
+    "machines": {
+      "room": 3,
+      "ok": 0,
+      "full": 1,
+      "unknown": 0,
+      "offline": 1,
+      "executors": [
+        {
+          "name": "mac-1",
+          "status": "room"
+        },
+        {
+          "name": "linux-1",
+          "status": "room"
+        },
+        {
+          "name": "linux-2",
+          "status": "room"
+        },
+        {
+          "name": "linux-3",
+          "status": "full"
+        },
+        {
+          "name": "linux-4",
+          "status": "offline"
+        }
+      ]
+    },
+    "accounts": {
+      "in_rotation": 7,
+      "exhausted": 1,
+      "soonest_reset_at": "2026-11-09T14:10:00Z",
+      "needs_login": 0
+    },
+    "work": {
+      "running": 6,
+      "ready": 1,
+      "waiting_on_operator": 0
+    }
+  },
+  "operator": {
+    "verdict": "ok",
+    "basis": "measured",
+    "attention_per_session_minutes": 1.2,
+    "attention_available_minutes_per_hour": 24.0,
+    "present_latency_p50_seconds": 410,
+    "target_response_seconds": 900,
+    "oldest_wait_seconds": 1260,
+    "capped": false,
+    "away_until": null
+  }
+}

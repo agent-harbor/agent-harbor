@@ -522,6 +522,9 @@ pub fn manager_task_request(
         "output": { "format": "text", "flavor": "native" },
         "agents": [agent],
         "labels": labels,
+        // Every session the Manager host launches is the Manager's
+        // (`specs/Session-Lifecycle.md` FES-AREQ10).
+        "originFrontEnd": ah_domain_types::OriginFrontEnd::Manager.as_str(),
     });
     if let Some(workdir) = workdir {
         request["workspace_path"] = workdir.into();

@@ -40,7 +40,10 @@ use std::{
     sync::{Mutex, RwLock},
 };
 
-use ah_llm_cost::{AccountCacheAttribution, AccountCacheTracker, UsageBreakdown, UsageDialect};
+use ah_llm_cost::{
+    AccountCacheAttribution, AccountCacheTracker, AccountCacheTrackerState, UsageBreakdown,
+    UsageDialect,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -563,6 +566,34 @@ impl AccountCacheSummary {
     }
 }
 
+/// Where [`AccountCacheLedger::resume_from`] picks up: the state a
+/// checkpoint holds after the ledger's entry `last_seq`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumePoint {
+    /// The account tracker after entry `last_seq`.
+    pub tracker: AccountCacheTrackerState,
+    /// The sequence number the next entry gets.
+    pub next_seq: u64,
+    /// The last entry the checkpoint covers; later entries are replayed.
+    pub last_seq: u64,
+}
+
+/// Open (create when absent) a ledger segment for appending, owner-only.
+fn open_segment(path: &Path) -> Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The ledger names accounts and sessions: owner only, like the rest
+        // of the proxy's state directory.
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("open cache affinity ledger {}", path.display()))
+}
+
 #[derive(Debug, Default)]
 struct LedgerState {
     file: Option<File>,
@@ -619,74 +650,140 @@ impl AccountCacheLedger {
     /// holds, and return those entries so the caller can rebuild whatever it
     /// derives from them (the cold-cache counters, LOSS-INV2).
     ///
+    /// [`Self::resume_from`] with no checkpoint, collecting the entries.
+    pub fn resume(path: &Path) -> Result<(Self, Vec<AccountCacheLedgerEntry>)> {
+        let mut entries = Vec::new();
+        let ledger = Self::resume_from(path, None, |entry| {
+            entries.push(entry);
+            Ok(())
+        })?;
+        Ok((ledger, entries))
+    }
+
+    /// Open the ledger of a long-lived process at `path`, picking up from
+    /// `from` (a checkpoint of the state after its entry `from.last_seq`) when
+    /// given, and hand every entry after that to `on_entry` in file order. The
+    /// file is read line by line, never whole.
+    ///
     /// What a restart must restore is exactly what the next record depends
     /// on: the sequence number continues after the last entry, and the
-    /// account tracker is replayed over the served entries, so a session's
-    /// first turn after the restart is still recognised as a switch of
-    /// account. Unlike [`Self::create`] this never truncates, and it does not
-    /// keep the recorded entries in memory: a proxy that serves turns for
-    /// weeks would otherwise grow with every one.
+    /// account tracker is the checkpoint's, replayed over the served entries
+    /// after it, so a session's first turn after the restart is still
+    /// recognised as a switch of account. Entries the checkpoint already
+    /// covers (a rotation interrupted between writing the checkpoint and
+    /// starting a new segment) are skipped, so nothing is counted twice. This
+    /// never truncates a whole entry, and it does not keep the entries in
+    /// memory: a proxy that serves turns for weeks would otherwise grow with
+    /// every one.
     ///
     /// A line that is not an entry is an error (a count derived from a
     /// silently shortened ledger is wrong in the quiet direction), with one
     /// exception: an unterminated last line is a write the previous process
-    /// did not finish, and is cut off.
-    pub fn resume(path: &Path) -> Result<(Self, Vec<AccountCacheLedgerEntry>)> {
-        let existing = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+    /// did not finish, and is cut off (or, when it is a whole entry that only
+    /// lacks its newline, terminated and kept).
+    pub fn resume_from(
+        path: &Path,
+        from: Option<ResumePoint>,
+        mut on_entry: impl FnMut(AccountCacheLedgerEntry) -> Result<()>,
+    ) -> Result<Self> {
+        use std::io::BufRead as _;
+        let (mut tracker, mut next_seq, covered) = match from {
+            Some(point) => (
+                AccountCacheTracker::from_state(point.tracker),
+                point.next_seq,
+                point.last_seq,
+            ),
+            None => (AccountCacheTracker::new(), 1, 0),
+        };
+        // The byte length of the complete lines, and what to do with an
+        // unterminated last line: `Some(true)` keep it (a whole entry),
+        // `Some(false)` cut it off.
+        let mut complete_len = 0_u64;
+        let mut torn: Option<bool> = None;
+        match File::open(path) {
+            Ok(file) => {
+                let mut reader = std::io::BufReader::new(file);
+                let mut line = Vec::new();
+                let mut number = 0_u64;
+                loop {
+                    line.clear();
+                    let read = reader.read_until(b'\n', &mut line).with_context(|| {
+                        format!("read cache affinity ledger {}", path.display())
+                    })?;
+                    if read == 0 {
+                        break;
+                    }
+                    number += 1;
+                    let terminated = line.ends_with(b"\n");
+                    if terminated {
+                        complete_len += read as u64;
+                    }
+                    if line.iter().all(u8::is_ascii_whitespace) {
+                        if !terminated {
+                            torn = Some(false);
+                        }
+                        continue;
+                    }
+                    let entry = match serde_json::from_slice::<AccountCacheLedgerEntry>(&line) {
+                        Ok(entry) => {
+                            if !terminated {
+                                torn = Some(true);
+                            }
+                            entry
+                        }
+                        Err(_) if !terminated => {
+                            torn = Some(false);
+                            break;
+                        }
+                        Err(error) => bail!(
+                            "ledger line {number} is not an entry ({}): {error}",
+                            path.display()
+                        ),
+                    };
+                    if entry.seq <= covered {
+                        continue;
+                    }
+                    if (200..300).contains(&entry.status) {
+                        // Only the cached total of a served turn moves the
+                        // tracker, so a breakdown carrying just the read and
+                        // the (untiered) write is the same input the live
+                        // turn gave it.
+                        tracker.observe_turn(
+                            &entry.session_id,
+                            &entry.credential_id,
+                            &entry.upstream_account_fingerprint,
+                            &UsageBreakdown {
+                                cache_read: entry.cache_read_tokens,
+                                cache_write_default: entry.cache_creation_tokens,
+                                ..UsageBreakdown::default()
+                            },
+                        );
+                    }
+                    next_seq = next_seq.max(entry.seq + 1);
+                    on_entry(entry)?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("read cache affinity ledger {}", path.display()));
             }
-        };
-        let entries = parse_ledger_text(&existing)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // The ledger names accounts and sessions: owner only, like the
-            // rest of the proxy's state directory.
-            options.mode(0o600);
         }
-        let file = options
-            .open(path)
-            .with_context(|| format!("open cache affinity ledger {}", path.display()))?;
-        if !existing.is_empty() && !existing.ends_with('\n') {
-            let complete = existing.rfind('\n').map_or(0, |index| index + 1);
-            if serde_json::from_str::<AccountCacheLedgerEntry>(&existing[complete..]).is_ok() {
-                // A whole entry that only lacks its newline was counted in
-                // `entries`: keep it, so a count never falls across a restart.
-                use std::io::Write as _;
-                (&file)
-                    .write_all(b"\n")
-                    .context("terminate the last cache affinity ledger line")?;
-            } else {
-                // Cut the unfinished line off, so the next entry starts on its
-                // own line and the file stays a ledger a later restart can read.
-                file.set_len(complete as u64)
-                    .context("cut an unfinished cache affinity ledger line")?;
-            }
+        let file = open_segment(path)?;
+        match torn {
+            // A whole entry that only lacks its newline was handed on: keep
+            // it, so a count never falls across a restart.
+            Some(true) => (&file)
+                .write_all(b"\n")
+                .context("terminate the last cache affinity ledger line")?,
+            // Cut the unfinished line off, so the next entry starts on its
+            // own line and the file stays a ledger a later restart can read.
+            Some(false) => file
+                .set_len(complete_len)
+                .context("cut an unfinished cache affinity ledger line")?,
+            None => {}
         }
-        let mut tracker = AccountCacheTracker::new();
-        for entry in entries.iter().filter(|entry| (200..300).contains(&entry.status)) {
-            // Only the cached total of a served turn moves the tracker, so a
-            // breakdown carrying just the read and the (untiered) write is
-            // the same input the live turn gave it.
-            tracker.observe_turn(
-                &entry.session_id,
-                &entry.credential_id,
-                &entry.upstream_account_fingerprint,
-                &UsageBreakdown {
-                    cache_read: entry.cache_read_tokens,
-                    cache_write_default: entry.cache_creation_tokens,
-                    ..UsageBreakdown::default()
-                },
-            );
-        }
-        let next_seq = entries.iter().map(|entry| entry.seq).max().unwrap_or(0) + 1;
-        let ledger = Self {
+        Ok(Self {
             path: Some(path.to_path_buf()),
             state: Mutex::new(LedgerState {
                 file: Some(file),
@@ -695,8 +792,75 @@ impl AccountCacheLedger {
                 retain: false,
                 entries: Vec::new(),
             }),
-        };
-        Ok((ledger, entries))
+        })
+    }
+
+    /// What a checkpoint must hold of this ledger to resume it
+    /// ([`Self::resume_from`]): the account tracker and the next sequence
+    /// number.
+    pub fn resume_state(&self) -> (AccountCacheTrackerState, u64) {
+        let state = self.lock_state();
+        (state.tracker.state(), state.next_seq)
+    }
+
+    /// Forget every session `keep` rejects in the account tracker.
+    pub fn retain_sessions(&self, keep: impl FnMut(&str) -> bool) {
+        self.lock_state().tracker.retain_sessions(keep);
+    }
+
+    /// The size of the file being appended to, in bytes (0 for a ledger
+    /// without a file).
+    pub fn segment_len(&self) -> Result<u64> {
+        let state = self.lock_state();
+        match &state.file {
+            Some(file) => Ok(file.metadata().context("stat cache affinity ledger")?.len()),
+            None => Ok(0),
+        }
+    }
+
+    /// Close the file being appended to, move it to `older` (replacing what
+    /// was there), and continue in a new, empty file at the ledger's path.
+    /// The sequence numbers and the tracker carry on. Fails, changing
+    /// nothing, for a ledger that never had a path.
+    ///
+    /// When the move succeeds but the new file cannot be opened, the ledger
+    /// is left with no file ([`Self::has_file`] is false), never with the
+    /// moved one, so nothing is appended to the older segment; the next call
+    /// opens the new file without moving anything.
+    pub fn rotate(&self, older: &Path) -> Result<()> {
+        let path = self
+            .path
+            .as_deref()
+            .ok_or_else(|| anyhow!("a ledger without a file does not rotate"))?;
+        let mut state = self.lock_state();
+        if let Some(mut file) = state.file.take() {
+            let moved = file.flush().context("flush cache affinity ledger").and_then(|()| {
+                std::fs::rename(path, older).with_context(|| {
+                    format!(
+                        "move cache affinity ledger {} to {}",
+                        path.display(),
+                        older.display()
+                    )
+                })
+            });
+            if let Err(error) = moved {
+                // Nothing moved: keep appending where we were.
+                state.file = Some(file);
+                return Err(error);
+            }
+        }
+        state.file = Some(open_segment(path)?);
+        Ok(())
+    }
+
+    /// Whether the ledger has a file to append to: false for an in-memory
+    /// ledger, and after a rotation that could not open its new file.
+    pub fn has_file(&self) -> bool {
+        self.lock_state().file.is_some()
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, LedgerState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn path(&self) -> Option<&Path> {
