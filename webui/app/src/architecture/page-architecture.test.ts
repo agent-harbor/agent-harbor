@@ -23,6 +23,7 @@ import { describe, expect, it } from 'vitest';
 
 import allowlist from './page-architecture-allowlist.json';
 import {
+  checkComponentStory,
   checkPageStory,
   checkRoute,
   checkStoryLayout,
@@ -179,6 +180,10 @@ describe('page architecture (repository scan)', () => {
     storyLayout: allStories
       .filter(p => checkStoryLayout(readFileSync(join(SRC, p), 'utf8')).length > 0)
       .sort(),
+    componentStory: allStories
+      .filter(p => !stories.includes(p))
+      .filter(p => checkComponentStory(readFileSync(join(SRC, p), 'utf8')).length > 0)
+      .sort(),
   };
 
   it('wta_areq6_allowlist_only_shrinks', () => {
@@ -189,6 +194,7 @@ describe('page architecture (repository scan)', () => {
       vm: [...allowlist.vm].sort(),
       story: [...allowlist.story].sort(),
       storyLayout: [...allowlist.storyLayout].sort(),
+      componentStory: [...allowlist.componentStory].sort(),
     });
   });
 
@@ -196,6 +202,49 @@ describe('page architecture (repository scan)', () => {
     expect(routes).toContain('routes/(app)/tasks/[id].tsx');
     expect(routes).toContain('routes/(app)/dashboard.tsx');
     expect(stories).toContain('stories/pages/Portal.stories.tsx');
+  });
+});
+
+describe('component story rule (fixtures)', () => {
+  it('wta_areq10_component_story_rule_fails_on_a_view_model_literal', () => {
+    const bad = `
+      import type { FleetPulseVM } from './fleet-pulse-vm';
+      import { stub } from '../../stand-ins/fleet-pulse';
+      import { FleetPulseStrip } from './FleetPulseStrip';
+      const vm: FleetPulseVM = { tiles: () => [] };
+      export default { title: 'Components/FleetPulse', component: FleetPulseStrip };
+      export const A = { args: { vm: { tiles: () => [] } } };
+      export const B = { render: () => <FleetPulseStrip vm={{ tiles: () => [] } as FleetPulseVM} /> };`;
+    expect(checkComponentStory(bad)).toEqual(['hand-writes a ViewModel: FleetPulseVM, vm']);
+  });
+
+  it('wta_areq10_component_story_rule_fails_on_hand_written_props', () => {
+    const bad = `
+      import { SessionCard } from './SessionCard';
+      import { sessions } from '../../stories/fixtures/sessions';
+      export default { title: 'Components/SessionCard', component: SessionCard };
+      export const Running = { args: { session: sessions[0] } };`;
+    expect(checkComponentStory(bad)).toEqual([
+      'renders hand-written props: no stand-in services and no production ViewModel',
+    ]);
+  });
+
+  it('wta_areq10_component_story_rule_passes_a_story_over_stand_ins_and_the_production_view_model', () => {
+    const good = `
+      import { createFleetPulseVM } from './fleet-pulse-vm';
+      import { createStandInFleetPulseServices } from '../../stand-ins/fleet-pulse';
+      import { FleetPulseStrip } from './FleetPulseStrip';
+      export default { title: 'Components/FleetPulse', component: FleetPulseStrip };
+      export const A = { render: () => { const vm = createFleetPulseVM(createStandInFleetPulseServices()); return <FleetPulseStrip vm={vm} />; } };`;
+    expect(checkComponentStory(good)).toEqual([]);
+  });
+
+  it('wta_areq10_a_presentational_component_takes_its_props', () => {
+    const good = `
+      import { Icon } from './Icon';
+      export default { title: 'Components/Icon', component: Icon };
+      export const Small = { args: { name: 'check', size: 12 } };`;
+    expect(checkComponentStory(good)).toEqual([]);
   });
 });
 

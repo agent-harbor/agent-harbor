@@ -471,7 +471,8 @@ surface:
   window (below 640 px) the buttons are full width and stack, the
   primary first. The whole step scrolls inside its host; the actions stay
   at the end of the content, not pinned.
-- **THM-9f Stories.** `Onboarding/OnboardingThemeStep`: `Default`
-  (account-linked), `LocalOnly`, `Narrow` (360 px), each under every theme
-  of the toolbar (dark and light captured), and the `/welcome` page in
-  `Pages/Welcome`.
+- **THM-9f Stories.** The `/welcome` page in `Pages/Welcome`, its View over
+  its ViewModel (WTA-AREQ10): `Hosted` (the account has no theme yet),
+  `LocalOnly` (a hub that keeps no preferences) and `Narrow` (a phone
+  viewport), each under every theme of the toolbar (dark and light
+  captured). The step has no component stories of its own.
