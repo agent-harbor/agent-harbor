@@ -15,7 +15,7 @@
  * open a microphone; the player records what it would play.
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createCallDemoClient, type CallDemoSocket } from '../call-demo-client';
 
 class FakeSocket implements CallDemoSocket {
@@ -67,6 +67,15 @@ function setup() {
         enqueue: (b: ArrayBuffer) => played.push(b),
         stop: stopPlayer,
         close: vi.fn(),
+        stats: () => ({
+          underruns: 2,
+          underrun_secs: 0.3,
+          context_rate: 24_000,
+          base_latency: 0.005,
+          output_latency: 0.02,
+          lead_secs: 0.16,
+        }),
+        bufferedSecs: () => 0.1,
       }),
       createRinger: () => ringer,
     },
@@ -108,6 +117,21 @@ describe('createCallDemoClient', () => {
       delay_s: 10,
       talker: 'cascade',
     });
+  });
+
+  it('stages an inbox call with its arm, and a plain call without one', () => {
+    const t = setup();
+    t.client.stage({ kind: 'urgent', talker: 'cascade', arm: 'long' });
+    t.client.stage({ kind: 'urgent', talker: 'cascade' });
+    const staged = t.socket.sentJson().filter(m => m.type === 'stage');
+    expect(staged[0]).toEqual({
+      type: 'stage',
+      kind: 'urgent',
+      delay_s: 0,
+      talker: 'cascade',
+      arm: 'long',
+    });
+    expect(staged[1]).not.toHaveProperty('arm');
   });
 
   it('rings without capturing anything', () => {
@@ -210,6 +234,72 @@ describe('createCallDemoClient', () => {
     expect(t.socket.sentJson().some(m => m.type === 'answer')).toBe(false);
     expect(t.socket.sentJson()).toContainEqual({ type: 'decline', call_id: 'call-1' });
     expect(t.events.some(e => e.type === 'error')).toBe(true);
+  });
+
+  describe('measures the playback and the connection (window 2: blips)', () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    it('only while in the call: pings and player stats every 2 s', async () => {
+      const t = setup();
+      t.ring();
+      vi.advanceTimersByTime(5000);
+      expect(t.socket.sentJson().some(m => m.type === 'ping' || m.type === 'player_stats')).toBe(
+        false,
+      );
+      await t.client.answer();
+      vi.advanceTimersByTime(2000);
+      const ping = t.socket.sentJson().find(m => m.type === 'ping');
+      expect(ping).toMatchObject({ type: 'ping', id: 1 });
+      const stats = t.socket.sentJson().find(m => m.type === 'player_stats');
+      expect(stats.player).toMatchObject({ underruns: 2, context_rate: 24_000, lead_secs: 0.16 });
+      expect(stats.samples).toHaveLength(8); // every 250 ms
+      expect(stats.samples.at(-1)).toEqual({ age_ms: 0, buffered_secs: 0.1 });
+      vi.advanceTimersByTime(15);
+      t.socket.json({ type: 'pong', id: ping.id, t: ping.t });
+      vi.advanceTimersByTime(1985);
+      const last = t.socket
+        .sentJson()
+        .filter(m => m.type === 'player_stats')
+        .at(-1);
+      expect(last.ws.rtt_ms).toEqual({ median: 15, p90: 15, max: 15, n: 1 });
+      expect(last.samples).toHaveLength(8); // only the new ones
+    });
+
+    it("measures the talker frames' arrival jitter against their 20 ms pace", async () => {
+      const t = setup();
+      t.ring();
+      await t.client.answer();
+      const frame = new Uint8Array(960).buffer;
+      for (const wait of [0, 20, 20, 60, 20]) {
+        vi.advanceTimersByTime(wait);
+        t.socket.bytes(frame);
+      }
+      vi.advanceTimersByTime(2000 - 120);
+      const stats = t.socket.sentJson().find(m => m.type === 'player_stats');
+      expect(stats.ws.jitter_ms).toMatchObject({ max: 40, n: 4 });
+    });
+
+    it('sends its last stats when the call ends, then stops measuring', async () => {
+      const t = setup();
+      t.ring();
+      await t.client.answer();
+      vi.advanceTimersByTime(500);
+      t.socket.json({ type: 'ended', reason: 'user_requested' });
+      const sent = t.socket.sentJson();
+      expect(sent.filter(m => m.type === 'player_stats')).toHaveLength(1);
+      vi.advanceTimersByTime(10_000);
+      expect(t.socket.sentJson()).toHaveLength(sent.length);
+    });
+
+    it('hanging up sends the last stats before the hangup', async () => {
+      const t = setup();
+      t.ring();
+      await t.client.answer();
+      await t.client.hangup();
+      const types = t.socket.sentJson().map(m => m.type);
+      expect(types.slice(-2)).toEqual(['player_stats', 'hangup']);
+    });
   });
 
   it('a ring answered elsewhere stops ringing here', () => {

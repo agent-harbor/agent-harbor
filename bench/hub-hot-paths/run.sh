@@ -9,14 +9,18 @@
 # Usage:
 #   bench/hub-hot-paths/run.sh [--ah PATH] [--loadgen PATH] [--work DIR]
 #                              [--port N] [--keep] [--hub-cpus LIST]
-#                              [--loadgen-cpus LIST] [--data-credential]
+#                              [--loadgen-cpus LIST] [--no-data-credential]
 #                              [-- <ah-hub-loadgen args>]
 #
-# --data-credential mints a UI credential from the started hub over its
-# control socket (`ah webui --gui-token`) and hands it to the load generator
-# in AH_LOADGEN_DATA_AUTHORIZATION, for the SDS5 data endpoints it calls
-# (GET /account-limits). Without it those requests are refused at the auth
-# check and never reach their handler. The token is never printed.
+# By default a UI credential is minted from the started hub over its control
+# socket (`ah webui --gui-token`), once the hub answers /healthz, and handed
+# to the load generator in AH_LOADGEN_DATA_AUTHORIZATION for the SDS5 data
+# endpoints it calls (GET /account-limits). Without one those requests would
+# be refused at the auth check and never reach their handler, so the load
+# generator then skips that traffic and its report's workload says so. If the
+# mint fails, run.sh warns and carries on without it. --no-data-credential
+# skips the mint. (--data-credential, the former opt-in, is accepted and does
+# nothing.) The token is never printed.
 #
 # --hub-cpus / --loadgen-cpus pin each process to a CPU list (taskset -c),
 # e.g. --hub-cpus 0-3 for a macbook-2012-class hub and --loadgen-cpus 8-15,
@@ -41,7 +45,7 @@ keep=0
 hub_cpus=""
 loadgen_cpus=""
 loadgen_args=()
-data_credential=0
+data_credential=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -75,6 +79,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --data-credential)
     data_credential=1
+    shift
+    ;;
+  --no-data-credential)
+    data_credential=0
     shift
     ;;
   --)
@@ -167,7 +175,7 @@ if [[ $data_credential -eq 1 ]]; then
   healthy=0
   for _ in $(seq 1 120); do
     if ! kill -0 "$hub_pid" 2>/dev/null; then
-      echo "--data-credential: the hub exited before it became healthy (see $work/hub.stderr.log)" >&2
+      echo "data credential: the hub exited before it became healthy (see $work/hub.stderr.log)" >&2
       exit 1
     fi
     if curl -fsS -o /dev/null "$base_url/api/v1/healthz" 2>/dev/null; then
@@ -177,11 +185,11 @@ if [[ $data_credential -eq 1 ]]; then
     sleep 0.5
   done
   if [[ $healthy -ne 1 ]]; then
-    echo "--data-credential: the hub did not answer /healthz within 60 s" >&2
+    echo "data credential: the hub did not answer /healthz within 60 s" >&2
     exit 1
   fi
   token=""
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 30); do
     token="$(env -i PATH="$PATH" HOME="$work/home" AH_HOME="$work/home" \
       XDG_RUNTIME_DIR="$work/run" AH_SOCKET_DIR="$work/run" \
       "$ah_bin" webui --gui-token 2>/dev/null |
@@ -189,13 +197,13 @@ if [[ $data_credential -eq 1 ]]; then
     [[ -n $token ]] && break
     sleep 1
   done
-  if [[ -z $token ]]; then
-    echo "--data-credential: the hub did not mint a UI credential (ah webui --gui-token)" >&2
-    exit 1
+  if [[ -n $token ]]; then
+    data_authorization="AhUiToken $token"
+    echo "data credential: minted (AhUiToken)" >&2
+  else
+    echo "data credential: WARNING: the hub did not mint a UI credential (ah webui --gui-token); the load generator skips the account-limits traffic" >&2
   fi
-  data_authorization="AhUiToken $token"
   unset token
-  echo "data credential: minted (AhUiToken)" >&2
 fi
 AH_LOADGEN_DATA_AUTHORIZATION="$data_authorization" \
   "${loadgen_pin[@]}" "$loadgen_bin" --base-url "$base_url" --hub-pid "$hub_pid" --report "$report" "${loadgen_args[@]}"

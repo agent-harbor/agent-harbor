@@ -3245,6 +3245,18 @@ async fn converge_session_delivery_policy(
                     )
                     .await?;
                 }
+                // `cloud_session_events` (CLD-M4) is unserved like the tables
+                // above but its `bigserial` is `seq`, not `id`: without this
+                // the request role kept the schema-wide USAGE/SELECT on
+                // `cloud_session_events_seq_seq` and the hosted boot check
+                // refused every hosted server.
+                converge_owned_sequence_acl(
+                    transaction.as_mut(),
+                    &format!("{schema}.\"cloud_session_events\""),
+                    "seq",
+                    None,
+                )
+                .await?;
 
                 // `start_token_uses` is the chat start-token JTI anti-replay
                 // set. The platform keeps it out of org RLS on purpose as a

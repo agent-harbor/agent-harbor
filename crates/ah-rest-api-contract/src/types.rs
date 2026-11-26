@@ -2869,6 +2869,19 @@ pub struct CreateTaskRequest {
     /// default-priority`. An unknown level is rejected when the body is parsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<ah_domain_types::SessionPriority>,
+    /// The front-end that creates the task (`cli`, `webui`, `tui`,
+    /// `manager`, an extension's front-end id), which each of its sessions
+    /// records as its origin (`specs/Session-Lifecycle.md` § Every Session on
+    /// the Lifecycle Feed, FES-AREQ10). Absent: a session started by another
+    /// (`parentSessionId`) records its parent's origin, any other `unknown`.
+    /// A malformed value is rejected when the body is parsed.
+    #[serde(
+        rename = "originFrontEnd",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, example = "webui"))]
+    pub origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
 }
 
 impl CreateTaskRequest {
@@ -3273,6 +3286,15 @@ pub struct Session {
     /// that omits it reads as `normal`.
     #[serde(default)]
     pub priority: ah_domain_types::SessionPriority,
+    /// The front-end the session was started from (`cli`, `ah-lite`,
+    /// `webui`, `tui`, `manager`, an extension's front-end id), set when the
+    /// session is created and never changed (`specs/Session-Lifecycle.md`
+    /// § Every Session on the Lifecycle Feed, FES-AREQ10). Always serialized;
+    /// a session recorded before the field, and a payload from an older
+    /// server that omits it, read `unknown`.
+    #[serde(rename = "originFrontEnd", default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, example = "cli"))]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
     /// The one-line label the operator gave the launch (`--description`,
     /// `specs/CLI/session.md`), shown by `ah session list` and `show`. For a
     /// session another machine registered it is what identifies the session
@@ -3462,6 +3484,15 @@ pub struct SessionActivity {
     // runner's frames"), § Display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_upgrade_failed: Option<String>,
+    /// The session is `running`, and these servers (catalog names, sorted)
+    /// have not yet accepted its registration from this host's daemon: a
+    /// reference to the session there answers `404` until they do. The
+    /// daemon keeps registering it. Clients show it as
+    /// `unregistered (<servers>)`. Set only by the daemon of the session's
+    /// own host; empty otherwise and from servers that predate it.
+    // specs/Auto-Daemonization.md AD-AREQ2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unregistered_with: Vec<String>,
 }
 
 /// The state of a session's prompt-cache warmth estimate.
@@ -11834,6 +11865,17 @@ pub struct CreateSessionRequest {
     /// permission requests mid-session. Omitted, the Manager drafts only.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub manager: Option<ManagerRequest>,
+    /// The front-end that creates the session (`cli`, `webui`, `tui`,
+    /// `manager`, an extension's front-end id), recorded as its origin
+    /// (`specs/Session-Lifecycle.md` FES-AREQ10). Absent: the origin of the
+    /// session `parentSessionId` names, else `unknown`.
+    #[serde(
+        rename = "originFrontEnd",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, example = "webui"))]
+    pub origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
 }
 
 /// Response body for session creation.

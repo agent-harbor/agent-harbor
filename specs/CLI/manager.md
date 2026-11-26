@@ -217,8 +217,14 @@ OPTIONS
                      nothing.
 ```
 
-◐ `--print-seed` works. The launch itself waits for the proxy's seed support
-(FM20).
+The launch: S, the baseline, runs `ah claude --non-interactive` in the current
+directory with the seed in its feed spec. When S's ledger records
+`manager_seed_handoff`, the operator's fork of S replaces the command, attached
+to the terminal. A failed seed ends the command with the proxy's reason. The
+state of each launch (feed state, the system prompt file, the captures with
+S's ledger) is under `<ah state>/manager-seed/<conversation>/`.
+☐ Event forks of this baseline: the daemon's Manager host does not adopt a
+baseline launched here yet, so events start no fork of it.
 
 ### ah manager journal
 

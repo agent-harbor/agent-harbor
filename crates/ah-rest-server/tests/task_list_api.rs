@@ -1234,6 +1234,7 @@ async fn seed_event_backed_session(
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
         priority: Default::default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     };
     let events = vec![

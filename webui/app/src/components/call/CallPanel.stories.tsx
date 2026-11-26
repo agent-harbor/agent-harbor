@@ -56,6 +56,24 @@ export const InCall: Story = {
   },
 };
 
+export const ThinkingAssistantActivity: Story = {
+  args: {
+    state: 'listening',
+    timings: [],
+    brain: [
+      {
+        turn: 1,
+        state: 'finding',
+        question: 'Which job is it on?',
+        text: 'Merge matrices is still running on both Linux and Darwin.',
+        secs: 9.4,
+      },
+      { turn: 2, state: 'nothing', question: 'Okay.', secs: 3.2 },
+      { turn: 3, state: 'asked', question: 'Has it merged?' },
+    ],
+  },
+};
+
 export const CascadeListening: Story = {
   args: { state: 'listening', talker: 'cascade', timings: [] },
 };

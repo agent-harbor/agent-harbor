@@ -3,7 +3,7 @@
 
 //! The seeded history and the replayed workload.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -82,6 +82,12 @@ impl Hub {
                 .ok()
                 .filter(|value| !value.is_empty()),
         })
+    }
+
+    /// Whether a credential for the data endpoints is configured (its own,
+    /// or the general `--authorization`).
+    pub fn has_data_credential(&self) -> bool {
+        self.data_authorization.is_some() || self.authorization.is_some()
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -411,6 +417,9 @@ pub struct Recorder {
     errors: Mutex<HashMap<&'static str, u64>>,
     incomplete: Mutex<HashMap<&'static str, u64>>,
     timed_out: Mutex<HashMap<&'static str, u64>>,
+    /// Failed measured requests by path and cause (an HTTP status code, or
+    /// `connection` for a request that got no response).
+    errors_by_status: Mutex<HashMap<&'static str, BTreeMap<String, u64>>>,
     ingested_bytes: AtomicU64,
 }
 
@@ -463,6 +472,25 @@ impl Recorder {
             if !ok {
                 *self.errors.lock().expect("errors lock").entry(ticket.target).or_default() += 1;
             }
+        }
+    }
+
+    /// The request of `ticket` failed with `cause` (an HTTP status code, or
+    /// `connection`): counted as an error and by cause. A path's first
+    /// failure of the run is also printed, so a CI log shows why it fails.
+    fn finish_failed(&self, ticket: Ticket, cause: String) {
+        let target = ticket.target;
+        let measured = self.in_window(ticket.started);
+        self.finish(ticket, false);
+        let mut by_status = self.errors_by_status.lock().expect("errors_by_status lock");
+        let causes = by_status.entry(target).or_default();
+        if causes.is_empty() {
+            crate::progress(&format!("first failure of {target}: {cause}"));
+        }
+        if measured {
+            *causes.entry(cause).or_default() += 1;
+        } else {
+            causes.entry(cause).or_default();
         }
     }
 
@@ -542,6 +570,13 @@ pub struct Outcome {
     pub incomplete: HashMap<&'static str, u64>,
     /// Measured requests that hit the client's request timeout.
     pub timed_out: HashMap<&'static str, u64>,
+    /// Failed measured requests by path and cause.
+    pub errors_by_status: HashMap<&'static str, BTreeMap<String, u64>>,
+    /// The account-limits traffic actually run (wrappers, streams): zero
+    /// without a data credential.
+    pub wrappers_run: (usize, usize),
+    /// Whether a credential for the hub's data endpoints was configured.
+    pub data_credential: bool,
     pub ingested_bytes: u64,
     pub measured: Duration,
     pub proc_start: Option<ProcSample>,
@@ -606,6 +641,16 @@ fn fresh_session_spec(seeded: &SessionSpec, run_tag: u64) -> SessionSpec {
         id: format!("{}-fresh-{run_tag}", seeded.id),
         device: seeded.device.clone(),
         seed_bytes: 0,
+    }
+}
+
+/// The account-limits traffic actually run: none without a data credential
+/// for the hub's data endpoints (see [`DATA_AUTHORIZATION_ENV`]).
+pub fn effective_wrappers(hub: &Hub, args: &Args) -> (usize, usize) {
+    if hub.has_data_credential() {
+        (args.wrappers, args.wrapper_streams)
+    } else {
+        (0, 0)
     }
 }
 
@@ -857,8 +902,18 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
 
     // Foreground wrappers (ah-redundancy-audit R4): each polls the account
     // limits every 30 s, and some hold the account-limits event stream,
-    // reconnecting every 5-15 min.
-    for w in 0..args.wrappers {
+    // reconnecting every 5-15 min. Both are SDS5 data endpoints: without a
+    // data credential every request would be refused at the auth check, so
+    // the traffic is skipped (and the report's workload says so).
+    let (wrappers, wrapper_streams) = effective_wrappers(&hub, args);
+    if (wrappers, wrapper_streams) != (args.wrappers, args.wrapper_streams) {
+        crate::progress(&format!(
+            "no data credential ({DATA_AUTHORIZATION_ENV} unset): skipping the account-limits traffic \
+             ({} wrappers, {} streams); run.sh mints one unless --no-data-credential",
+            args.wrappers, args.wrapper_streams
+        ));
+    }
+    for w in 0..wrappers {
         let jitter = Duration::from_millis((w as u64 * 97) % 30_000);
         spawn_poller(
             &mut tasks,
@@ -871,7 +926,7 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
             jitter,
         );
     }
-    for w in 0..args.wrapper_streams {
+    for w in 0..wrapper_streams {
         let (hub, recorder, stop) = (Arc::clone(&hub), Arc::clone(&recorder), Arc::clone(&stop));
         let mut rng = Prng::fork(args.rng_seed, 50_000 + w as u64);
         tasks.spawn(async move {
@@ -924,11 +979,16 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
     let errors = std::mem::take(&mut *recorder.errors.lock().expect("errors lock"));
     let incomplete = std::mem::take(&mut *recorder.incomplete.lock().expect("incomplete lock"));
     let timed_out = std::mem::take(&mut *recorder.timed_out.lock().expect("timed_out lock"));
+    let errors_by_status =
+        std::mem::take(&mut *recorder.errors_by_status.lock().expect("errors_by_status lock"));
     Ok(Outcome {
         samples,
         errors,
         incomplete,
         timed_out,
+        errors_by_status,
+        wrappers_run: (wrappers, wrapper_streams),
+        data_credential: hub.has_data_credential(),
         ingested_bytes: recorder.ingested_bytes.load(Ordering::Relaxed),
         measured,
         proc_start,
@@ -966,15 +1026,16 @@ async fn timed_get(hub: &Hub, recorder: &Recorder, target: &'static str, path: &
     let ticket = recorder.begin(target);
     let outcome = match hub.request(Method::GET, path).send().await {
         Ok(response) => {
-            let ok = response.status().is_success();
-            response.bytes().await.map(|_| ok)
+            let status = response.status();
+            response.bytes().await.map(|_| status)
         }
         Err(error) => Err(error),
     };
     match outcome {
-        Ok(ok) => recorder.finish(ticket, ok),
+        Ok(status) if status.is_success() => recorder.finish(ticket, true),
+        Ok(status) => recorder.finish_failed(ticket, status.as_u16().to_string()),
         Err(error) if error.is_timeout() => recorder.finish_timed_out(ticket),
-        Err(_) => recorder.finish(ticket, false),
+        Err(_) => recorder.finish_failed(ticket, "connection".to_string()),
     }
 }
 
@@ -1220,6 +1281,30 @@ mod tests {
             Some(&1)
         );
         assert_eq!(recorder.measured_inflight(), 0);
+    }
+
+    #[test]
+    fn a_failed_request_is_counted_by_its_cause() {
+        let recorder = Recorder::default();
+        recorder.open_window();
+        let refused = recorder.begin(target::ACCOUNT_LIMITS);
+        recorder.finish_failed(refused, "401".to_string());
+        let refused_again = recorder.begin(target::ACCOUNT_LIMITS);
+        recorder.finish_failed(refused_again, "401".to_string());
+        let dropped = recorder.begin(target::ACCOUNT_LIMITS);
+        recorder.finish_failed(dropped, "connection".to_string());
+        let slow = recorder.begin(target::ACCOUNT_LIMITS);
+        recorder.finish_timed_out(slow);
+        recorder.close_window();
+        assert_eq!(
+            recorder.errors.lock().unwrap().get(target::ACCOUNT_LIMITS),
+            Some(&3)
+        );
+        let by_status = recorder.errors_by_status.lock().unwrap();
+        let causes = by_status.get(target::ACCOUNT_LIMITS).expect("causes");
+        assert_eq!(causes.get("401"), Some(&2));
+        assert_eq!(causes.get("connection"), Some(&1));
+        assert_eq!(causes.len(), 2, "a timeout is not a failure cause");
     }
 
     #[test]

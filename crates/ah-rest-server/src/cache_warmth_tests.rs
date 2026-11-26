@@ -138,6 +138,7 @@ fn claude_session(id: &str, api_endpoint: bool) -> Session {
             logs: format!("/api/v1/sessions/{id}/logs"),
         },
         priority: Default::default(),
+        origin_front_end: Default::default(),
         allowed_tools: None,
     }
 }
