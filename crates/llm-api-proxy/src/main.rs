@@ -2199,14 +2199,11 @@ fn run_cold_cache_ledger_report(
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use llm_api_proxy::cold_cache_loss::{
-        COLD_CACHE_LEDGER_FILE, CacheLifetimeTable, REPORT_LOOKBACK_TURNS, TURN_CLASSES,
-        report_ledger,
+        CacheLifetimeTable, REPORT_LOOKBACK_TURNS, TURN_CLASSES, report_state_dir,
     };
-    let path = state_dir.join(COLD_CACHE_LEDGER_FILE);
-    let file = std::fs::File::open(&path)
-        .map_err(|error| format!("open the cold-cache ledger {}: {error}", path.display()))?;
-    let report = report_ledger(std::io::BufReader::new(file), CacheLifetimeTable::default())
-        .map_err(|error| format!("cold-cache ledger {}: {error:#}", path.display()))?;
+    let path = state_dir;
+    let report = report_state_dir(state_dir, CacheLifetimeTable::default())
+        .map_err(|error| format!("cold-cache ledger in {}: {error:#}", state_dir.display()))?;
     // The report is the command's output, not a log line: it is written to
     // stdout through `std::io::Write` (specs/Logging-Guidelines.md, "A failed
     // write to stdout or stderr is not a panic").
@@ -2219,10 +2216,13 @@ fn run_cold_cache_ledger_report(
         let count = |counts: &std::collections::BTreeMap<&str, u64>, class: &str| {
             counts.get(class).copied().unwrap_or_default()
         };
-        writeln!(text, "ledger: {}", path.display())?;
+        writeln!(text, "state directory: {}", path.display())?;
+        if let Some(last) = report.checkpoint_last_seq {
+            writeln!(text, "checkpoint: entries up to {last}")?;
+        }
         writeln!(
             text,
-            "entries: {}  sessions: {}",
+            "entries on disk: {}  sessions: {}",
             report.entries, report.sessions
         )?;
         writeln!(text, "turns by class:")?;
