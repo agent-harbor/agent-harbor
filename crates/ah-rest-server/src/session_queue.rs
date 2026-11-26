@@ -185,15 +185,24 @@ pub async fn answer(
     }
 }
 
-/// Wake the monitors waiting on this route for queue writes the daemon did
-/// not make (RA-M7a): one it declined with "write it yourself"
-/// (`RefusalKind::falls_back_to_direct_write`) is written straight to the
-/// file, and its writer's process cannot signal this one.
+/// The **queue foreign-write watch** (RA-M7a): wake the monitors waiting
+/// on this route for queue writes the daemon did not make. One it declined
+/// with "write it yourself" (`RefusalKind::falls_back_to_direct_write`) is
+/// written straight to the file, and its writer's process cannot signal
+/// this one.
 ///
 /// [`ForeignQueueWrites::watch`](ah_notification_routing::queue_signal::ForeignQueueWrites::watch)
 /// on the notification store's SQLite pool, which holds the queue whatever
 /// the daemon's main database is, once a second, for the process's
 /// lifetime.
+///
+/// This is not the account-limits `data_version` watcher
+/// (`ah_local_db::account_limit_changes`, which runs only while something
+/// subscribes, and which RA-M1b S4 removes). It has its own connection and
+/// does not depend on that one. Remove it only once a declined write can no
+/// longer fall back to a direct write while the daemon is up: until then a
+/// waiting monitor learns of such a write only from this watch, or else
+/// after its backstop (90 s).
 pub fn spawn_foreign_queue_write_watch(pool: sqlx::SqlitePool) -> tokio::task::JoinHandle<()> {
     use ah_notification_routing::queue_signal::{
         FOREIGN_WRITE_LOOK_INTERVAL, ForeignQueueWrites, QueueSignals,
