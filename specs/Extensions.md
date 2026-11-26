@@ -1251,6 +1251,17 @@ that wrote it, whose fix goes through the same review before it runs. Every
 pack keeps its version history, and a site that starts blocking is reported,
 never retried harder.
 
+**Settled reading (SP3, 2026-11-25).** "On a schedule" means: the installed
+real-site schedule (`ah browser real-sites schedule install`, the operator's
+opt-in per-user supervisor job of BRW-AREQ1) covers every installed pack's
+health check. Installing a pack registers nothing with the supervisor; the
+next run of the installed schedule picks the pack up. `ah browser real-sites
+schedule status` lists the installed packs' checks (`pack_checks`) and says
+whether they are scheduled (`pack_checks_scheduled`): with no schedule
+installed they are listed as not scheduled, and run only when someone runs
+`ah browser real-sites` by hand. See
+[Health checks (SP3)](#health-checks-sp3).
+
 ### SITE-AREQ6: Agents reuse before they write `[status:approved]`
 
 When an agent needs to work with a site, it first takes the cheapest source
@@ -1397,7 +1408,7 @@ and every refused host (`domain_refused`) is appended to
 
 **Not in SP1.** Enablement of bundled packs (disabled until a person enables
 one) is SP4; promotion and publication are SP2; scheduled health checks are
-SP3.
+SP3 ([Health checks (SP3)](#health-checks-sp3)).
 
 ### Promotion and publication (SP2)
 
@@ -1562,6 +1573,127 @@ Marketplace and the account, so an approval for a mirror does not cover it.
 site-pack audit log (`promotion_refused`, `promoted`, `publication_refused`,
 `published`, with the pack hash, the requester, the approval request and the
 approver).
+
+### Health checks (SP3)
+
+Fixed by milestone SP3; implemented in `crates/ah-cli/src/browser_site_pack_health.rs`
+(owners, the health ledger, the issue and repair-task sinks) and
+`crates/ah-cli/src/browser_real_sites.rs` (the run), with the enumeration of
+installed packs in `crates/ah-extensions/src/site_pack.rs`
+(`installed_site_packs`). The real-site suite
+([Browser-Command.md § Site packs' health checks](Browser-Automation/Browser-Command.md#site-packs-health-checks))
+runs them.
+
+**Which packs, on which schedule.** Every run of `ah browser real-sites`
+checks every site pack of the installed Extensions, besides the sites of the
+operator's suite file. The schedule is the suite's own
+(`ah browser real-sites schedule install`, the per-user supervisor job of
+[BRW-AREQ1](Browser-Automation/Browser-Command.md#on-a-schedule)): the job
+re-reads the installed packs each time, so installing a pack schedules its
+check and removing one takes it out of the schedule, without the schedule being touched;
+`schedule status` lists the checks the next run covers (`pack_checks`) and
+whether they are scheduled (`pack_checks_scheduled`, false while no
+schedule is installed: the checks are then listed as not scheduled). A
+bundled pack is checked once a person enabled it (SP4). A pack whose default
+mode is `operator-only` is not run (agents may not use the site) and is listed
+as skipped.
+
+**The check.** The pack's `health_check` names one of its scripts and the page
+it starts on. One attempt is three `ah browser run-script` runs on one fresh
+instance of the check's own profile, `real-sites-pack-<extension>-<pack>`,
+whose site modes are `read-only` everywhere, the pack's domains included (a
+health check is a read-only flow):
+
+1. the suite's own flow loads `health_check.url` (a GET) and judges it as it
+   judges a site's start page: a challenge or a block ends the attempt before
+   the pack's code runs;
+2. the pack's script runs on that page, through the SP1 gate and domain
+   confinement exactly as `ah browser run-script --pack` runs it;
+3. if the script failed, the suite's flow judges the page it left, loading
+   nothing: a challenge or a block there is the site's doing.
+
+**The health-check script's contract.** It starts on `health_check.url`, only
+reads, and either returns (healthy) or throws. It may instead return
+`{ "healthy": false, "reason": "<token>" }` when it finds the site changed
+under it. Whatever else it returns stays out of the report.
+
+**Outcomes**, per pack, in the suite's report (`packs/<id>.json`):
+
+| Outcome     | When                                                                                                                                                                                                                                                                              |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pass`      | the page loaded and the script returned healthy                                                                                                                                                                                                                                   |
+| `challenge` | a captcha or bot-check interstitial on the check's page or on the page the failed script left; never retried                                                                                                                                                                      |
+| `block`     | HTTP `403`/`429`, an access-denied page or a refused connection, there; retried at most the suite's `retries` times in the run                                                                                                                                                    |
+| `broken`    | the site answered with ordinary pages and the script failed on them (`script_failed`, `selector_not_found`, `navigation_failed`, `timeout`, `outside_pack_domains`, `site_mode_refused`, a reason it returned), or the check's page is gone (`http_404`, `http_410`); not retried |
+| `error`     | not judged: the version is not approved (`unapproved`, the gate's approval request named), the pack does not load (`pack_invalid`), or the run itself failed (no envelope, the host busy)                                                                                         |
+
+SITE-AREQ5's "blocked" is the suite's `block`. Only `broken` counts against
+the pack. A site that starts blocking is reported and retried no harder: at
+most `retries` (0-3, `[defaults]` of the suite file, default 1) further
+attempts in a run, none for a challenge or a broken pack, and the next run
+comes at the schedule's interval, not sooner.
+
+**Owners.** A broken version raises one action for its owner:
+
+- a **bundled** pack: an issue for Agent Harbor (publisher `agent-harbor`);
+- a **Marketplace** (or organization-registry) pack whose signature verified
+  at install: an issue for that publisher;
+- a pack installed from a local directory (`ah extensions add|install
+--from`, the path an agent-written pack takes): a **repair task** for the
+  workspace that wrote it. The install records the directory it was added
+  from (`source_dir` in the Extension's `.provenance.toml`); the workspace is
+  the git work tree holding it (else the directory itself);
+- anything else (a hand-placed Extension, an install that predates the
+  recorded directory, a Marketplace install whose bytes changed): no owner is
+  known, the report says `owner: unknown`, and nothing is raised.
+
+**Publisher issues.** `PublisherIssueSink`; this build's implementation is a
+local outbox, `<Extensions store>/site-pack-issues/<publisher>/<extension>-<pack>-<hash prefix>.json`
+(the pack, its hash and version identity, the reason token, the health-check
+script and URL, first and last seen, the number of broken runs, and
+`resolvedAt` once a run finds the version passing again). Nothing is sent
+over a network. Delivering an issue to a publisher through the hosted
+Marketplace is a second implementation of the same interface, not built yet:
+it needs the Marketplace's issue endpoint for a listing and an authenticated
+Agent Harbor installation to file from, and it would send exactly this
+record, which holds no page content.
+
+**Repair tasks.** `RepairTaskSink`; this build's implementation writes a
+**task draft** to the daemon's database (the `drafts` table of
+`GET /api/v1/drafts` and the dashboard) for the workspace's repository
+(`file://` URL, runtime `local`, delivery `branch`, no agent chosen), its
+prompt naming the pack, the broken version, the reason, the source directory,
+the report, and how the fix is approved. A person launches it like any draft;
+nothing runs on its own. Its id is derived from the workspace and the pack, so
+a workspace has at most one open repair task per pack.
+
+**The fix goes through the same review.** A repaired pack is a new pack
+version (its hash changes with any script or descriptor), and an unsigned
+version runs only after a person approved it (the SP1 gate, step kind
+`site_pack`, category `org.change`). The next health check finds the new
+version unapproved: it loads nothing, the gate raises (or names) the approval
+request, and the pack is reported `error` / `unapproved` until a person
+approves; only then does the fix run, in the health check or anywhere else.
+
+**Deduplication.** The health ledger,
+`<Extensions store>/site-pack-health.json`, records per pack the last outcome,
+reason, version and time, and, while it stays broken, the broken version, the
+number of runs that found it broken and what it raised; it is updated under
+an exclusive lock (`site-pack-health.lock`). A broken version raises its
+issue or repair task once: a later run that finds the same version broken
+updates the issue's `lastSeen` and `runs`, and raises no second repair task,
+even after the first one's draft was launched. Another broken version (the
+repair produced one, or the publisher shipped one) raises anew, but an open
+repair draft for the pack is reused rather than doubled. A challenge, a block
+or an error leaves the broken state as it was; a pass clears it and marks a
+publisher's issue resolved. Version history stays where SP2 keeps it
+(`site-pack-history.jsonl` of the organization's set, the Marketplace's
+immutable versions); the ledger keeps only the latest state.
+
+**Audit.** Each check is a `health_checked` line of the site-pack audit log
+(outcome, reason, and what it raised), beside the gate's own `run_refused`
+for an unapproved version; the gate's `run_allowed` is written once per check,
+by the pack's run.
 
 ## Extensions Marketplace
 

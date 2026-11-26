@@ -817,6 +817,23 @@ impl ControlPeer {
         }
     }
 
+    /// Whether this connection may start or reconfigure work: the launch
+    /// boundary (`LaunchTask`, `SetMcpConfigPath`, `SaveDraftTask`,
+    /// `PrepareWorkspace`; see
+    /// `steering_request` for each verdict and [`authorize_work_start`] for
+    /// the attestation, which is the steering gate's).
+    ///
+    /// # Errors
+    ///
+    /// Carries why, for the refusal the client is sent.
+    pub fn may_start_work(&self) -> Result<(), String> {
+        match self.attested {
+            true => authorize_work_start(&self.peer),
+            // Unattested connections, as in [`Self::may_steer_sessions`].
+            false => Ok(()),
+        }
+    }
+
     /// Also mint the limit-ingest capability of a session's capture wrapper
     /// (`MintSessionCapability`, Account Limits Dashboard AL2c) with
     /// `minter`, for a peer that [`authorize_ui_credential_peer`] accepts.
@@ -1002,17 +1019,39 @@ pub fn authorize_ui_credential_peer(peer: &ah_ipc::PeerProcess) -> Result<(), St
 /// steering call is refused — failing closed on a platform Agent Harbor does
 /// not ship rather than failing open on one it does.
 pub fn authorize_session_steering(peer: &ah_ipc::PeerProcess) -> Result<(), String> {
+    authorize_unsandboxed(peer, "steer a session")
+}
+
+/// Whether `peer` may start or reconfigure work through the daemon: ask it to
+/// launch (`LaunchTask`, locally or on a connected server), point the MCP
+/// configuration of every session it prepares next at a path
+/// (`SetMcpConfigPath`), write a draft (`SaveDraftTask`), or prepare a
+/// workspace at a path of its choosing (`PrepareWorkspace`).
+///
+/// The same attestation as [`authorize_session_steering`], with its own
+/// wording: a sandboxed process that may not steer a session may not conjure
+/// one or reconfigure the next one either, since the daemon launches it
+/// outside that sandbox's policy (`specs/Halt-Discovery.md` § "Investigation
+/// of silent sessions", the launch boundary decided on 2026-11-25).
+pub fn authorize_work_start(peer: &ah_ipc::PeerProcess) -> Result<(), String> {
+    authorize_unsandboxed(peer, "start or reconfigure work through the daemon")
+}
+
+/// The attestation both control-socket gates share: `Ok` for a peer the
+/// kernel attests runs outside every sandbox (and on Windows, see
+/// [`authorize_session_steering`]); otherwise why `peer` cannot `what`.
+fn authorize_unsandboxed(peer: &ah_ipc::PeerProcess, what: &str) -> Result<(), String> {
     if cfg!(windows) {
         return Ok(());
     }
     match peer.sandbox_attestation() {
         ah_ipc::SandboxAttestation::Unsandboxed => Ok(()),
-        ah_ipc::SandboxAttestation::Sandboxed(reason) => Err(format!(
-            "a sandboxed process cannot steer a session: {reason}"
-        )),
+        ah_ipc::SandboxAttestation::Sandboxed(reason) => {
+            Err(format!("a sandboxed process cannot {what}: {reason}"))
+        }
         ah_ipc::SandboxAttestation::Unknown(reason) => Err(format!(
             "the connecting process could not be attested to run outside every sandbox, so it \
-             cannot steer a session: {reason}"
+             cannot {what}: {reason}"
         )),
     }
 }
@@ -1517,7 +1556,10 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         // handler: a request that can reach a running session (`StopTask`,
         // `ClearTask`, `SendPrompt`, the session-socket tunnel, the routed
         // attach and M3's routed stop and prompt) is refused to a peer that
-        // does not attest unsandboxed ([`authorize_session_steering`]).
+        // does not attest unsandboxed ([`authorize_session_steering`]), and
+        // so is a request that starts or reconfigures work (`LaunchTask`,
+        // `SetMcpConfigPath`, `SaveDraftTask`, `PrepareWorkspace`: the launch boundary,
+        // [`authorize_work_start`]).
         //
         // Its position is load-bearing, not tidiness. The handlers below
         // `continue` or hijack the stream, so a gate placed after any of
@@ -1851,17 +1893,34 @@ where
 /// See [`SteeringKind::refusal`] for the shapes, one per request.
 fn refuse_steering(req: &ControlRequest, control_peer: &ControlPeer) -> Option<ControlResponse> {
     let (request_id, kind) = steering_request(req)?;
-    let Err(reason) = control_peer.may_steer_sessions() else {
+    let verdict = if kind.starts_work() {
+        control_peer.may_start_work()
+    } else {
+        control_peer.may_steer_sessions()
+    };
+    let Err(reason) = verdict else {
         return None;
     };
-    tracing::warn!(
-        target: "ah_audit",
-        event = "session_steering_refused",
-        peer_pid = ?control_peer.peer.pid(),
-        request = kind.name(),
-        reason = %reason,
-        "refusing a session-steering request from a peer that is not attested unsandboxed"
-    );
+    if kind.starts_work() {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "work_start_refused",
+            peer_pid = ?control_peer.peer.pid(),
+            request = kind.name(),
+            reason = %reason,
+            "refusing a request that starts or reconfigures work from a peer that is not \
+             attested unsandboxed"
+        );
+    } else {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "session_steering_refused",
+            peer_pid = ?control_peer.peer.pid(),
+            request = kind.name(),
+            reason = %reason,
+            "refusing a session-steering request from a peer that is not attested unsandboxed"
+        );
+    }
     Some(kind.refusal(request_id, reason))
 }
 
@@ -1992,36 +2051,56 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // verdict is not written here has not been audited, whatever the
         // compiler says.
 
-        // Starts work rather than touching existing work: the separate
-        // boundary recorded in
-        // `issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org`.
-        // `LocalTaskManager::launch_task` is in fact a hard failure today
-        // ("launch_task moved to ah-tui-multiplexer's SessionLauncher"), so
-        // on this socket it starts nothing at all.
-        ControlRequest::LaunchTask(_) => None,
-        // Pure function: `TaskManager::launch_commands` computes the argv a
-        // launch would use from the caller's own params and mutates nothing.
+        // ── The launch boundary ─────────────────────────────────────────
+        //
+        // Requests that start or reconfigure work rather than act on a
+        // session that exists. Decided on 2026-11-25 (manager ruling on the
+        // launch-boundary issue 2026-10-31 and on the visible-`AH_HOME`
+        // issue of 2026-11-25; `specs/Halt-Discovery.md` § "Investigation of
+        // silent sessions"): a peer that may not steer a session may not
+        // conjure one or reconfigure the next one, because the daemon
+        // launches it outside the asking sandbox's policy. Same attestation
+        // ([`authorize_work_start`]), its own refusal wording and audit
+        // event ([`SteeringKind::starts_work`]). No sandboxed caller is lost:
+        // the senders are `RpcTaskManager`'s production callers, the
+        // dashboard, the TUI and the CLI, which create sandboxes.
+
+        // Starts work. `LocalTaskManager::launch_task` is a hard failure
+        // today ("launch_task moved to ah-tui-multiplexer's
+        // SessionLauncher"), but since Self-Hosted-Fleet M14 a launch whose
+        // `fleet` names a connected server is created on that server through
+        // the daemon's pooled, credentialed connection (`launch_on_fleet`),
+        // before the task manager is consulted.
+        ControlRequest::LaunchTask(r) => Some((r.request_id, SteeringKind::Launch)),
+        // Daemon-wide: `get_agent_command` appends the path as
+        // `--mcp-config <path>` to every session the daemon prepares
+        // afterwards, and an MCP configuration names programs the next agent
+        // starts. Carries no session id, which is why the steering reading
+        // missed it.
+        ControlRequest::SetMcpConfigPath(r) => Some((r.request_id, SteeringKind::McpConfig)),
+        // Upserts a draft — a dashboard composition nobody has launched —
+        // under a caller-chosen `draft_id` (`LocalTaskManager::save_draft_task`
+        // → `db_manager.save_draft`). A collision defaces someone's unsent
+        // draft; it reaches no session and spawns nothing, but it is
+        // persisted state no sandboxed caller has a reason to write.
+        ControlRequest::SaveDraftTask(r) => Some((r.request_id, SteeringKind::SaveDraft)),
+        // Creates a workspace at a caller-chosen path: the daemon serves it
+        // itself (`prepare_workspace_local` runs `ah branch create` there, or
+        // the remote proxy forwards it), and the daemon is unsandboxed, so it
+        // would let a sandboxed workload create files outside its sandbox
+        // (manager ruling of 2026-11-26). That a name collision fails at
+        // allocation, and that the rollback verifies the caller's own branch
+        // and lease ids, keeps it from overwriting a workspace; it does not
+        // keep it inside the asking sandbox. Its one production sender,
+        // `RpcTaskManager::prepare_workspace`, is the TUI's launch path,
+        // which also sends the already-gated `PrepareSession`.
+        ControlRequest::PrepareWorkspace(r) => Some((r.request_id, SteeringKind::PrepareWorkspace)),
+        // Of the same boundary, but answered, for a stated reason: a pure
+        // function. `TaskManager::launch_commands` computes the argv a launch
+        // would use from the caller's own params and mutates nothing. It
+        // discloses the daemon's MCP configuration path, if one is set,
+        // which the caller cannot change.
         ControlRequest::LaunchCommands(_) => None,
-        // Daemon-wide, and genuinely a poisoning primitive for every FUTURE
-        // launch (`ah_core::agent_executor`) — but it carries no session id
-        // and touches no existing session, so it belongs to the launch
-        // boundary above rather than to this one. Named in that issue.
-        ControlRequest::SetMcpConfigPath(_) => None,
-        // Resource creation at a caller-chosen path, which is the same
-        // launch boundary. Its payload carries a caller-chosen `task_id`
-        // that becomes `ah branch create --task-id`, so it is not keyed by
-        // the repository path alone; what makes it safe is that a name
-        // collision fails at allocation rather than overwriting, and the
-        // rollback path (`cleanup_workspace_exact`) verifies the caller's
-        // own branch and lease ids rather than accepting a key.
-        ControlRequest::PrepareWorkspace(_) => None,
-        // Upserts a draft — a dashboard composition nobody has launched — under a
-        // caller-chosen `draft_id` (`LocalTaskManager::save_draft_task` →
-        // `db_manager.save_draft`). A collision defaces someone's unsent
-        // draft, which is persisted state and so is recorded in the launch
-        // boundary issue; it reaches no session, spawns nothing and destroys
-        // no workspace, so it is not this gate's.
-        ControlRequest::SaveDraftTask(_) => None,
         // Takes no caller-chosen field at all (`ReconcileFleetRequest` is a
         // bare `request_id`) and runs an injected closure with no arguments
         // that enrols *this* host. There is no key with which to name
@@ -2165,9 +2244,24 @@ enum SteeringKind {
     CleanupArena,
     CleanupWorkspace,
     QueueWrite,
+    // The launch boundary: requests that start or reconfigure work.
+    Launch,
+    McpConfig,
+    SaveDraft,
+    PrepareWorkspace,
 }
 
 impl SteeringKind {
+    /// Whether this request starts or reconfigures work (the launch
+    /// boundary) rather than acting on a session that exists. Both are
+    /// refused to the same peers; the refusal says which boundary.
+    fn starts_work(self) -> bool {
+        matches!(
+            self,
+            Self::Launch | Self::McpConfig | Self::SaveDraft | Self::PrepareWorkspace
+        )
+    }
+
     /// The request's wire name, for the audit record.
     fn name(self) -> &'static str {
         match self {
@@ -2183,6 +2277,10 @@ impl SteeringKind {
             Self::CleanupArena => "CleanupArenaWorkspace",
             Self::CleanupWorkspace => "CleanupWorkspace",
             Self::QueueWrite => "QueueWrite",
+            Self::Launch => "LaunchTask",
+            Self::McpConfig => "SetMcpConfigPath",
+            Self::SaveDraft => "SaveDraftTask",
+            Self::PrepareWorkspace => "PrepareWorkspace",
         }
     }
 
@@ -2195,6 +2293,41 @@ impl SteeringKind {
     /// own message, which still refuses.
     fn refusal(self, request_id: u64, reason: String) -> ControlResponse {
         match self {
+            // The launch reply carries a `TaskLaunchResult`, whose failure
+            // the client already surfaces.
+            Self::Launch => {
+                let result = TaskLaunchResult::Failure { error: reason };
+                ControlResponse::LaunchTask(LaunchTaskResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            // So does the draft reply, with a `SaveDraftResult`.
+            Self::SaveDraft => {
+                let result = SaveDraftResult::Failure { error: reason };
+                ControlResponse::SaveDraftTask(SaveDraftResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            // The workspace reply carries a JSON `Result`, the same shape its
+            // handler sends; `RpcTaskManager::prepare_workspace` surfaces the
+            // `Err` as the launch's error.
+            Self::PrepareWorkspace => {
+                let result: Result<PreparedWorkspace, String> = Err(reason);
+                ControlResponse::PrepareWorkspace(PrepareWorkspaceResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            // `SetMcpConfigPath`'s acknowledgement carries no result at all,
+            // so it is refused as a control-plane error of its own kind
+            // rather than acknowledged: an acknowledgement would read as
+            // "applied".
+            Self::McpConfig => ControlResponse::refused(request_id, &reason),
             Self::Prompt => {
                 let result: Result<(), String> = Err(reason);
                 ControlResponse::SendPrompt(SendPromptResponse {

@@ -61,10 +61,9 @@ use ssz::Encode;
 use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
@@ -942,8 +941,12 @@ pub struct NotificationSocketServer {
     listener: Option<ah_ipc::IpcListener>,
     /// Broadcast channel for publishing events to all connection handlers
     event_tx: broadcast::Sender<ExpectedEventRequest>,
-    /// Shutdown flag for graceful termination
-    shutdown: Arc<AtomicBool>,
+    /// Cancelled for graceful termination. The accept loop and every
+    /// client's writer wait on it in their `select!`, so an idle server has
+    /// no timer to wake for (AD-AREQ9, finding R7: the 100 ms and 50 ms
+    /// shutdown-flag polls it replaced woke each idle proxy 30 times a
+    /// second).
+    shutdown: CancellationToken,
     /// Tracks per-client handler tasks so callers can drain them after
     /// signalling shutdown. Without this, a handler that has not yet
     /// flushed a queued `LlmRequest` event to the socket is killed when
@@ -1030,7 +1033,7 @@ impl NotificationSocketServer {
         Self {
             listener,
             event_tx,
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown: CancellationToken::new(),
             client_tracker: TaskTracker::new(),
             greeting: None,
             recorder_turn: crate::otel::RecorderTurn::default(),
@@ -1169,23 +1172,20 @@ impl NotificationSocketServer {
     pub async fn run(mut self) -> Result<(), io::Error> {
         // A sink-only server has nothing to accept: its one connection was
         // made by `attach_outbound` and is tracked by `client_tracker`. It
-        // only waits for the shutdown flag, so callers drive both kinds the
-        // same way.
+        // only waits for shutdown, so callers drive both kinds the same way.
         let Some(mut listener) = self.listener.take() else {
-            while !self.shutdown.load(Ordering::Relaxed) {
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            }
+            self.shutdown.cancelled().await;
             info!("Notification socket server (sink only) shut down");
             return Ok(());
         };
         info!("Notification socket server starting accept loop");
 
         loop {
-            if self.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-
             tokio::select! {
+                // Shutdown wins over a connection that arrives at the same
+                // moment, as the flag checked before each accept did.
+                biased;
+                () = self.shutdown.cancelled() => break,
                 accept_result = listener.accept() => {
                     match accept_result {
                         Ok(stream) => {
@@ -1215,9 +1215,6 @@ impl NotificationSocketServer {
                         }
                     }
                 }
-                _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => {
-                    // Periodic check for shutdown flag
-                }
             }
         }
 
@@ -1233,15 +1230,16 @@ impl NotificationSocketServer {
 
     /// Signal the server to shut down.
     ///
-    /// This sets the shutdown flag, which will cause the `run` method to
-    /// complete after the current accept timeout.
+    /// This cancels the shutdown token: the `run` method returns at once,
+    /// and each client's writer flushes what is queued and ends.
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.cancel();
     }
 
-    /// Get a clone of the shutdown flag, so external callers can request
-    /// graceful shutdown even after `run()` has consumed `self`.
-    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+    /// A clone of the shutdown token, so external callers can request
+    /// graceful shutdown (`cancel()`) even after `run()` has consumed
+    /// `self`.
+    pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.clone()
     }
 }
@@ -1268,7 +1266,7 @@ pub(crate) fn is_client_disconnect(error: &io::Error) -> bool {
 /// Receives events from the broadcast channel and forwards them to the client
 /// using length-prefixed SSZ encoding. Optionally waits for acknowledgments.
 ///
-/// On graceful shutdown (`shutdown` flag set by a caller after every
+/// On graceful shutdown (`shutdown` cancelled by a caller after every
 /// producer has finished calling `event_tx.send(...)`), the handler still
 /// drains any events currently queued in the broadcast buffer via
 /// `try_recv` before returning. Without this drain, a `LlmRequest` event
@@ -1284,7 +1282,7 @@ async fn handle_client_connection(
     stream: ah_ipc::BoxedIpcStream,
     greeting: Option<ExpectedEventRequest>,
     mut event_rx: broadcast::Receiver<ExpectedEventRequest>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: CancellationToken,
     turn: crate::otel::RecorderTurn,
     usage_timing: bool,
 ) -> io::Result<()> {
@@ -1314,18 +1312,13 @@ async fn handle_client_connection(
     }
 
     loop {
-        if shutdown.load(Ordering::Relaxed) {
-            break;
-        }
-
-        // Wait for a request to send. Use a short timeout so we observe
-        // the shutdown flag promptly (the flag is set after all producers
-        // have stopped, and we then drain the broadcast buffer below).
+        // Wait for a request to send, or for shutdown. Shutdown is cancelled
+        // after every producer has stopped, and the broadcast buffer is then
+        // drained below, so checking it first loses nothing. No timer runs
+        // here: an idle connection sleeps until one of the two happens.
         let request = tokio::select! {
             biased;
-            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
-                continue;
-            }
+            () = shutdown.cancelled() => break,
             recv = event_rx.recv() => match recv {
                 Ok(request) => request,
                 Err(broadcast::error::RecvError::Lagged(count)) => {
@@ -2067,7 +2060,7 @@ mod tests {
             local_capture_sources_declaration(false),
         ));
         let clients = server.client_tracker();
-        let shutdown = server.shutdown_flag();
+        let shutdown = server.shutdown_token();
         // The client connects and closes before the server runs at all, so
         // the server's first write, the greeting, goes to a closed peer. This
         // test's runtime has one thread: nothing below runs until it awaits.
@@ -2081,7 +2074,7 @@ mod tests {
                 break;
             }
         }
-        shutdown.store(true, Ordering::Relaxed);
+        shutdown.cancel();
         clients.close();
         clients.wait().await;
         let _ = run.await;
@@ -2443,7 +2436,7 @@ mod tests {
         let mut delivered = sink.accept().await.expect("the server connects to the sink");
 
         let tx = server.event_sender();
-        let shutdown = server.shutdown_flag();
+        let shutdown = server.shutdown_token();
         let tracker = server.client_tracker();
         let run = tokio::spawn(server.run());
         let call = |model: &[u8]| {
@@ -2455,7 +2448,7 @@ mod tests {
         };
         tx.send(call(b"first")).expect("a subscriber is attached");
         tx.send(call(b"last")).expect("a subscriber is attached");
-        shutdown.store(true, Ordering::Relaxed);
+        shutdown.cancel();
         tracker.close();
         tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
             .await
@@ -2494,7 +2487,7 @@ mod tests {
             .expect("attach to the sink");
         let mut delivered = sink.accept().await.expect("the server connects to the sink");
         let tx = server.event_sender();
-        let shutdown = server.shutdown_flag();
+        let shutdown = server.shutdown_token();
         let tracker = server.client_tracker();
         let run = tokio::spawn(server.run());
         let call = ExpectedEventRequest::LlmApiCall(LlmApiCallData {
@@ -2503,7 +2496,7 @@ mod tests {
             ..Default::default()
         });
         tx.send(call.clone()).expect("the sink is subscribed");
-        shutdown.store(true, Ordering::Relaxed);
+        shutdown.cancel();
         tracker.close();
         tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
             .await
