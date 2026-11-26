@@ -703,3 +703,12 @@ Entry format:
 - Category: process (decision queue), tool-defect (`check_cmd.py`), guide-gap (protocol prose out of date)
 - Project-agnostic? yes: list the decisions that gate the most work first
 - Follow-up: `check_cmd.py` fixed in a following commit; D13 raised to the operator as the single highest-leverage question
+
+## 2026-11-26 The `-v` delivery lines go to a log file, not stderr, and the digest is of trimmed text: the harness read the wrong place
+
+- Where: `experiment/attachments-verification-2.md` (second verification of `feat/ask-real-attachments`), against `tools/run_cell.py` (reads `<cell>.stderr`) and the amendment ("logs to stderr")
+- What happened: `ah ask` always logs to a file (default `$HOME/.local/share/agent-harbor/agent-harbor.log`, shared and appended by every `ah` run; `AH_LOG_FILE` or `ah --log-file` redirects; ANSI colour escapes unless `NO_COLOR=1`). The amendment says stderr, so the protocol's per-cell `.stderr` would hold none of the delivery lines and every cell would be `rejected:delivery`. The prompt digest in the log is of the trimmed prompt text, not of the file bytes (a prompt file with surrounding whitespace logs a different sha256 than the file's own), so a delivery check that hashes the file fails on a correct delivery. `delivered` lines are written before the send and say nothing about the outcome; no outcome line exists. No test pins the logging call sites: removing either `info!` call leaves all 31 tests green. Items 2 to 8 of the nine fixes hold and each has a test that goes red without the fix; item 1 holds only partly
+- Expected: a delivery check that works the first time it meets a real `ah`
+- Category: spec-gap (the amendment is wrong about stderr), tool-defect (harness), test-gap
+- Project-agnostic? yes: verify a log contract by running the tool, not by reading its spec
+- Follow-up: harness fix (per-cell AH_LOG_FILE, NO_COLOR, hash of the trimmed text); the branch author is asked to correct the amendment, add an outcome line and pin the call sites
