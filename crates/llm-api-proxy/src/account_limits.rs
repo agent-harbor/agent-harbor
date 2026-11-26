@@ -206,6 +206,74 @@ impl AccountLimitSink for DaemonDatabaseSink {
     }
 }
 
+/// Sink (a) when a daemon answers (RA-M1b S3): the observations are posted to
+/// the daemon ([`IngestBufferSink`], which the daemon commits and de-duplicates
+/// per account and window), and the cached windows the proxy still reads
+/// (`exhausted_window`, [`AccountLimitSink::latest_windows`]) come from the
+/// daemon database through one read-only connection. The proxy then opens the
+/// file for no write and runs no migration.
+#[derive(Debug)]
+pub struct DaemonIngestSink {
+    ingest: IngestBufferSink,
+    path: PathBuf,
+    org_id: String,
+    reader: tokio::sync::OnceCell<ah_local_db::AnyPool>,
+}
+
+impl DaemonIngestSink {
+    /// Post through `ingest`; read the windows of the database at `path`.
+    pub fn new(ingest: IngestBufferSink, path: PathBuf, org_id: String) -> Self {
+        Self {
+            ingest,
+            path,
+            org_id,
+            reader: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The read-only pool of one connection, opened on the first read; a
+    /// failed open is retried on the next.
+    async fn reader(&self) -> anyhow::Result<&ah_local_db::AnyPool> {
+        self.reader
+            .get_or_try_init(|| async {
+                ah_local_db::connection::open_sqlite_read_only_with_max(&self.path, 1)
+                    .await
+                    .with_context(|| {
+                        format!("open the daemon database {} read-only", self.path.display())
+                    })
+            })
+            .await
+    }
+}
+
+impl AccountLimitSink for DaemonIngestSink {
+    fn record(&self, observations: Vec<WindowObservation>) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.ingest.record(observations)
+    }
+
+    fn latest_windows<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<WindowValues>>> {
+        Box::pin(async move {
+            let pool = self.reader().await?;
+            let rows = AccountLimitStore::new(pool)
+                .latest_windows(&self.org_id, Some(account_id))
+                .await
+                .with_context(|| format!("read the limit windows of {account_id}"))?;
+            Ok(rows.into_iter().map(|row| row.values).collect())
+        })
+    }
+
+    fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
+        self.ingest.ingest_snapshot()
+    }
+
+    fn bindings_recorded(&self) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.ingest.bindings_recorded()
+    }
+}
+
 /// The most observations [`IngestBufferSink`] holds while its receiver does
 /// not take them. A session's proxy produces a few observations per
 /// response, so this is minutes of traffic with the receiver down; beyond it

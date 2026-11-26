@@ -241,9 +241,49 @@ impl SessionAccountBinding {
 /// database and its durable event log.
 #[derive(Debug, Clone)]
 pub struct SessionAccountLedger {
-    database: Database,
+    database: LedgerDatabase,
     tenant: TenantContext,
     session_id: String,
+}
+
+/// The database a ledger writes: one opened by the caller, or the file at a
+/// path, opened on the ledger's first use (RA-M1b S3). A session that never
+/// switches accounts or waits out a limit never opens the file, and one that
+/// does keeps no connection while idle.
+#[derive(Debug, Clone)]
+enum LedgerDatabase {
+    Open(Database),
+    OnFirstUse {
+        path: std::path::PathBuf,
+        cell: std::sync::Arc<tokio::sync::OnceCell<Database>>,
+    },
+}
+
+impl LedgerDatabase {
+    async fn get(&self) -> Result<&Database> {
+        match self {
+            Self::Open(database) => Ok(database),
+            Self::OnFirstUse { path, cell } => {
+                cell.get_or_try_init(|| async {
+                    // At most two connections, none kept while idle: the
+                    // proxy runs for hours and writes here a few times.
+                    let config = ah_local_db::PoolConfig {
+                        min_connections: 0,
+                        max_connections: 2,
+                        idle_timeout: Some(5),
+                        ..ah_local_db::PoolConfig::default()
+                    };
+                    Database::open_sqlite_path(path, &config).await.with_context(|| {
+                        format!(
+                            "open the session registry {} for the session's account",
+                            path.display()
+                        )
+                    })
+                })
+                .await
+            }
+        }
+    }
 }
 
 impl SessionAccountLedger {
@@ -255,14 +295,10 @@ impl SessionAccountLedger {
         let (Some(session_id), Some(path)) = (&binding.session_id, &binding.database) else {
             return Ok(None);
         };
-        let database = Database::open_sqlite_path(path, &ah_local_db::PoolConfig::default())
-            .await
-            .with_context(|| {
-                format!(
-                    "open the session registry {} for the session's account",
-                    path.display()
-                )
-            })?;
+        let database = LedgerDatabase::OnFirstUse {
+            path: path.clone(),
+            cell: std::sync::Arc::new(tokio::sync::OnceCell::new()),
+        };
         let tenant = match binding.org_id.as_deref() {
             Some(org) => TenantContext::new(
                 TenantId::new(org).with_context(|| format!("invalid organization id {org:?}"))?,
@@ -279,7 +315,7 @@ impl SessionAccountLedger {
     /// A ledger over an already open database (tests and in-process hosts).
     pub fn with_database(database: Database, tenant: TenantContext, session_id: String) -> Self {
         Self {
-            database,
+            database: LedgerDatabase::Open(database),
             tenant,
             session_id,
         }
@@ -290,12 +326,18 @@ impl SessionAccountLedger {
         &self.session_id
     }
 
-    fn store(&self) -> SessionStore {
-        SessionStore::for_database(&self.database, &self.tenant)
+    async fn store(&self) -> Result<SessionStore> {
+        Ok(SessionStore::for_database(
+            self.database.get().await?,
+            &self.tenant,
+        ))
     }
 
-    fn events(&self) -> SessionEventStore<'_> {
-        SessionEventStore::for_database(&self.database, self.tenant.org_id().as_str())
+    async fn events(&self) -> Result<SessionEventStore<'_>> {
+        Ok(SessionEventStore::for_database(
+            self.database.get().await?,
+            self.tenant.org_id().as_str(),
+        ))
     }
 
     /// Atomically re-bind the session to `to_account` (its row's
@@ -310,6 +352,7 @@ impl SessionAccountLedger {
     ) -> Result<Option<String>> {
         let previous = self
             .store()
+            .await?
             .record_account_switch(&self.session_id, to_account, provider, reason, at_ms)
             .await
             .context("record the session's new associated_account")?;
@@ -320,6 +363,7 @@ impl SessionAccountLedger {
             reason,
         };
         self.events()
+            .await?
             .append_account_event(DURABLE_ACCOUNT_EVENT_CODEC, &self.session_id, &event, at_ms)
             .await
             .context("record SessionAccountSwitched")?;
@@ -333,6 +377,7 @@ impl SessionAccountLedger {
     ) -> Result<Vec<ah_domain_types::DataSourceGovernance>> {
         Ok(self
             .store()
+            .await?
             .account_affinity(&self.session_id)
             .await
             .context("read the session's data-source governing set")?
@@ -343,6 +388,7 @@ impl SessionAccountLedger {
     /// Record `SessionWaitingForRateLimitReset` for an in-flight hold.
     pub async fn record_waiting(&self, wait: &SessionAccountEvent, at_ms: u64) -> Result<()> {
         self.events()
+            .await?
             .append_account_event(DURABLE_ACCOUNT_EVENT_CODEC, &self.session_id, wait, at_ms)
             .await
             .context("record SessionWaitingForRateLimitReset")?;
@@ -357,7 +403,7 @@ impl SessionAccountLedger {
         at_ms: u64,
     ) -> Result<()> {
         ah_local_db::complete_rate_limit_wait(
-            &self.events(),
+            &self.events().await?,
             DURABLE_ACCOUNT_EVENT_CODEC,
             &self.session_id,
             account,
@@ -380,8 +426,8 @@ impl SessionAccountLedger {
             }
         ));
         ah_local_db::park_session_for_rate_limit(
-            &self.store(),
-            &self.events(),
+            &self.store().await?,
+            &self.events().await?,
             DURABLE_ACCOUNT_EVENT_CODEC,
             &self.session_id,
             wait,
@@ -450,5 +496,28 @@ mod tests {
         assert_eq!(binding.preference_tier("corp-b"), 0);
         assert_eq!(binding.preference_tier("corp-a"), 1);
         assert!(SessionAccountBinding::default().permits("anything"));
+    }
+
+    /// RA-M1b S3: a ledger opened from a binding holds no connection and
+    /// creates no file until it writes; the first write opens the file.
+    #[tokio::test]
+    async fn a_ledger_opens_its_database_on_the_first_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        let binding = SessionAccountBinding {
+            session_id: Some("session-ledger".into()),
+            database: Some(path.clone()),
+            ..SessionAccountBinding::default()
+        };
+        let ledger = SessionAccountLedger::open(&binding)
+            .await
+            .expect("a ledger opens")
+            .expect("a binding with a session and a database has one");
+        assert!(!path.exists(), "opening the ledger touched the file");
+        // The first use opens (and migrates) the file; there is no such session
+        // row, so the read finds an empty governing set.
+        let sources = ledger.governing_data_sources().await.expect("the read opens the file");
+        assert!(sources.is_empty());
+        assert!(path.exists(), "the first use opened the file");
     }
 }

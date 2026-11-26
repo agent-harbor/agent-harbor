@@ -124,3 +124,34 @@ def test_a_record_without_the_new_parts_still_reports(tmp_path):
     (call / "call.json").write_text(json.dumps(old))
     text = ca.report(call)
     assert "no trace in this record" in text and "## Verdict" in text and "no verdict.md" in text
+
+
+def test_single_voice_breaks_and_guessed_options_are_flagged():
+    # Window 3b, call 2: "The agent notes that ..." (a second agent heard in speech), and
+    # "That would mean choosing Option C" to "it should be optional" (it was opt-in within A).
+    rec = record()
+    rec["transcript"] += [
+        {"type": "transcript", "role": "user", "turn": 10, "text": "I like this, but it should be optional"},
+        {"type": "transcript", "role": "assistant", "turn": 10, "kind": "reply",
+         "text": "That would mean choosing Option C, where the backup only handles static keys."},
+        {"type": "transcript", "role": "assistant", "turn": 10, "kind": "note",
+         "text": "The agent notes that this can be an opt-in choice per account."},
+        {"type": "transcript", "role": "assistant", "turn": 10, "kind": "note",
+         "text": "It takes over within ten seconds, so the agent never notices."},
+        {"type": "transcript", "role": "user", "turn": 12, "text": "Okay, this makes sense."},
+        {"type": "transcript", "role": "assistant", "turn": 12, "kind": "reply", "text": "So: Option A. OK?"},
+        {"type": "transcript", "role": "user", "turn": 11, "text": "Explain option A."},
+        {"type": "transcript", "role": "assistant", "turn": 11, "kind": "reply", "text": "Option A means a second login."},
+    ]
+    assert ca.voice_breaks(rec) == [{"turn": 10, "text": "The agent notes that this can be an opt-in choice per account."}]
+    assert ca.guessed_options(rec) == [{"turn": 10, "user": "I like this, but it should be optional",
+                                        "reply": "That would mean choosing Option C, where the backup only handles "
+                                                 "static keys."}]
+    import json as _json, tempfile, pathlib
+    with tempfile.TemporaryDirectory() as d:
+        p = pathlib.Path(d) / "c"
+        p.mkdir()
+        (p / "call.json").write_text(_json.dumps(rec))
+        text = ca.report(p)
+    assert "## Single voice" in text and "The agent notes" in text
+    assert "named an option the user did not" in text and "Option C" in text

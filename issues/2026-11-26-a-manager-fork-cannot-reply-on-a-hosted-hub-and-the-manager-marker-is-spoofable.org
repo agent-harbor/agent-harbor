@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved (2026-11-26), option 1 chosen; approved 2026-11-26 by operator, relayed by fm-mgr; the ledger routes stay refused on a multi-tenant hub until FM25
   :recorded: 2026-11-26
   :observed_in: agent-harbor @ manager-act d52c6ad7c (agents)
   :area: `crates/ah-rest-server/src/data_auth.rs` (~1395, `is_session_manager_route`, `authorize_session_manager_route`), `handlers/manager_conversations.rs`, `handlers/areqs.rs`, `handlers/tasks.rs` (label policing)
@@ -51,3 +51,25 @@
   and list; a non-Manager session token of tenant A is refused on these routes; single-user behaviour unchanged.
   Mutations: take the tenant from the default context (cross-tenant case goes red); drop the Manager check
   (non-Manager case goes red).
+
+* Decision and resolution
+
+  Decided 2026-11-26: approved 2026-11-26 by operator, relayed by fm-mgr. Option 1: a Manager session is the one
+  whose execution contract's caller kind is =manager= (server-written, not spoofable), checked in the route layer on
+  every Manager route; on a multi-tenant hub the tenant and team are the session's own and the principal has no user
+  and no organization role. The =ah.manager.role= label is no longer trusted for authorization. The four ledger
+  routes (=/areqs=, =/areqs/{key}=, =/active-branches=, =/initiatives=) read the one hub-wide AREQ ledger with no
+  tenant filter, so they are refused to a session token on a multi-tenant hub (=403=, naming FM25) until the ledger
+  is tenant-scoped; a single-user daemon keeps them.
+
+  Where: =crates/ah-rest-server/src/data_auth.rs= (=manager_session=, =authorize_session_manager_route=,
+  =is_areq_ledger_read_route=) and =handlers/manager_conversations.rs= (=caller()= asks the same helper). A session
+  token of a non-Manager session (a worker carrying the label, or a session with no contract) is refused =403= on every
+  one of these routes, single-user included.
+
+  Tests (=crates/ah-rest-server/tests/manager_fork_reply.rs=, hosted PostgreSQL fixture and a single-user hub):
+  =a_worker_carrying_the_manager_label_is_refused=, =a_manager_session_of_tenant_a_cannot_read_tenant_b=,
+  =a_manager_on_a_hosted_hub_can_reply=, =the_ledger_routes_are_refused_to_a_session_on_a_multi_tenant_hub=,
+  =a_single_user_manager_session_still_replies=; and =areq_ledger_rest.rs= (a label-only session is refused, a
+  Manager session carries a Manager contract). Option 2 (a server-owned label) was not taken; option 3's ledger
+  refusal is part of this resolution.

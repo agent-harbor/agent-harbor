@@ -1178,12 +1178,12 @@ enum Commands {
         /// `AH_ACCOUNT_LIMITS_INGEST_URL` and `AH_ACCOUNT_LIMITS_INGEST_TOKEN`
         /// (never from the command line) and removed from the agent's
         /// environment. Requires `--account-limits-device-id` and
-        /// `--account-limits-agent`; excludes `--account-limits-database`.
+        /// `--account-limits-agent`. With `--account-limits-database` as well (a
+        /// launch on the host whose daemon answers), the observations go through
+        /// the ingest route and the database is only read, through one
+        /// read-only connection.
         /// Without the two variables nothing is recorded.
-        #[arg(
-            long = "account-limits-ingest",
-            conflicts_with = "account_limits_database"
-        )]
+        #[arg(long = "account-limits-ingest")]
         account_limits_ingest: bool,
 
         /// Collection mode for `AGENT` (`claude`, `codex` or `gemini`;
@@ -3054,8 +3054,8 @@ fn build_account_limit_recorder_with_env(
     Box<dyn std::error::Error>,
 > {
     use llm_api_proxy::account_limits::{
-        AccountLimitRecorder, AccountLimitSink, DaemonDatabaseSink, INGEST_BUFFER_CAPACITY,
-        IngestBufferSink,
+        AccountLimitRecorder, AccountLimitSink, DaemonDatabaseSink, DaemonIngestSink,
+        INGEST_BUFFER_CAPACITY, IngestBufferSink,
     };
     let invalid = |message: String| -> Box<dyn std::error::Error> {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
@@ -3076,46 +3076,63 @@ fn build_account_limit_recorder_with_env(
             ));
         }
     };
-    if args.account_limits_database.is_some() && args.account_limits_ingest {
-        return Err(invalid(
-            "--account-limits-database and --account-limits-ingest exclude each other".to_string(),
-        ));
-    }
     let agent: ah_domain_types::AgentSoftware = agent
         .parse()
         .map_err(|_| invalid(format!("unknown --account-limits-agent '{agent}'")))?;
     if device_id.trim().is_empty() {
         return Err(invalid("--account-limits-device-id is empty".to_string()));
     }
-    let sink: std::sync::Arc<dyn AccountLimitSink> = match &args.account_limits_database {
-        Some(database) => std::sync::Arc::new(DaemonDatabaseSink::new(
+    // The ingest coordinates of a launch whose daemon answered (the session
+    // listener's URL and the token), when this wrapper was given an ingest sink
+    // and they are usable.
+    let ingest = if args.account_limits_ingest {
+        let url = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV);
+        let token = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV);
+        match (url, token) {
+            (Some(url), Some(token)) => {
+                match IngestBufferSink::new(&url, token, INGEST_BUFFER_CAPACITY) {
+                    Ok(sink) => Some(sink),
+                    Err(error) => {
+                        tracing::debug!(
+                            error = %format!("{error:#}"),
+                            "account limits: the ingest coordinates are unusable"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                tracing::debug!(
+                    "account limits: --account-limits-ingest without the session listener's \
+                     coordinates in the environment"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let sink: std::sync::Arc<dyn AccountLimitSink> = match (&args.account_limits_database, ingest) {
+        // RA-M1b S3: a launch on the host whose daemon answered. The daemon
+        // commits the observations; the proxy only reads the cached windows,
+        // through one read-only connection.
+        (Some(database), Some(ingest)) => std::sync::Arc::new(DaemonIngestSink::new(
+            ingest,
             database.clone(),
             ah_local_db::DEFAULT_TENANT_ID.to_string(),
         )),
-        None => {
-            // Sink (b): a launch whose sandbox reaches no session listener
-            // hands over no coordinates, and the session simply records
-            // nothing; the agent's launch never fails over it.
-            let url = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV);
-            let token = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV);
-            let (Some(url), Some(token)) = (url, token) else {
-                tracing::debug!(
-                    "account limits: --account-limits-ingest without the session listener's \
-                     coordinates in the environment; recording nothing"
-                );
-                return Ok(None);
-            };
-            match IngestBufferSink::new(&url, token, INGEST_BUFFER_CAPACITY) {
-                Ok(sink) => std::sync::Arc::new(sink),
-                Err(error) => {
-                    tracing::debug!(
-                        error = %format!("{error:#}"),
-                        "account limits: the ingest coordinates are unusable; recording nothing"
-                    );
-                    return Ok(None);
-                }
-            }
-        }
+        // Sink (a): the daemon database, written directly. The launch gave no
+        // ingest coordinates (no daemon answered, or an old one), or they are
+        // unusable.
+        (Some(database), None) => std::sync::Arc::new(DaemonDatabaseSink::new(
+            database.clone(),
+            ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        )),
+        // Sink (b): a launch whose sandbox reaches no session listener hands
+        // over no coordinates, and the session simply records nothing; the
+        // agent's launch never fails over it.
+        (None, Some(ingest)) => std::sync::Arc::new(ingest),
+        (None, None) => return Ok(None),
     };
     let recorder = AccountLimitRecorder::new(sink, agent, device_id.trim().to_string());
     // AL22: a wrapper on the host (sink (a)) reports breakage over the
@@ -13580,6 +13597,9 @@ timeline:
                 .expect("an unusable URL is no recording")
                 .is_none()
         );
+        // RA-M1b S3: both options name a launch on the host whose daemon
+        // answered. The observations go through the ingest route and the
+        // database is only read.
         assert!(
             Cli::try_parse_from([
                 "llm-api-proxy",
@@ -13595,9 +13615,26 @@ timeline:
                 "--",
                 "true",
             ])
-            .is_err(),
-            "the two sinks exclude each other"
+            .is_ok(),
+            "a host launch hands over the ingest route and the database to read"
         );
+        let host = AccountCacheCliArgs {
+            account_limits_database: Some(std::path::PathBuf::from("/tmp/daemon.sqlite")),
+            ..args.clone()
+        };
+        let routed = build_account_limit_recorder_with_env(&host, coordinates)
+            .expect("the host recorder builds")
+            .expect("a recorder");
+        let rendered = format!("{routed:?}");
+        assert!(rendered.contains("DaemonIngestSink"), "{rendered}");
+        assert!(!rendered.contains("invented-ingest-token"), "{rendered}");
+        // The fallback: no usable coordinates (no daemon answered at launch),
+        // so the proxy writes the database itself, as before.
+        let direct = build_account_limit_recorder_with_env(&host, |_| None)
+            .expect("the host recorder builds")
+            .expect("a recorder");
+        let rendered = format!("{direct:?}");
+        assert!(rendered.contains("DaemonDatabaseSink"), "{rendered}");
         assert!(
             build_account_limit_recorder_with_env(
                 &AccountCacheCliArgs {

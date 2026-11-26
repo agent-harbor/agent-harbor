@@ -140,6 +140,16 @@ pub fn sqlite_url_from_path(path: &Path) -> crate::Result<String> {
 /// The schema is whatever the owner last migrated it to; callers read only
 /// tables they know exist in it.
 pub async fn open_sqlite_read_only(path: &Path) -> crate::Result<AnyPool> {
+    open_sqlite_read_only_with_max(path, 2).await
+}
+
+/// [`open_sqlite_read_only`] with at most `max_connections` connections: a
+/// process that only follows another's rows (the session proxy reading the
+/// cached limit windows, RA-M1b) holds one.
+pub async fn open_sqlite_read_only_with_max(
+    path: &Path,
+    max_connections: u32,
+) -> crate::Result<AnyPool> {
     if path.as_os_str().is_empty() || path.to_str().is_none() {
         return Err(crate::Error::generic(
             "SQLite filename must be nonempty UTF-8",
@@ -166,7 +176,7 @@ pub async fn open_sqlite_read_only(path: &Path) -> crate::Result<AnyPool> {
         .map_err(|error| crate::Error::generic(format!("invalid SQLite URL: {error}")))?
         .disable_statement_logging();
     AnyPoolOptions::new()
-        .max_connections(2)
+        .max_connections(max_connections)
         .acquire_timeout(Duration::from_secs(10))
         .after_connect(move |conn, _meta| {
             let key = key.clone();
