@@ -274,16 +274,30 @@ async fn assert_same_index_reads(stores: &Stores, ids: &[&str]) {
                     agent: agent.map(str::to_string),
                     limit: 10,
                 };
-                // The hits, their ranking and the features are the same; the
-                // candidate counts are not compared: the blind index finds
-                // the entries holding every 3-gram of every word, the FTS5
-                // segments those holding every word as a substring, a
-                // smaller set the ranker then verifies alike (operator
-                // decision 2026-11-25; the PostgreSQL seam,
-                // `sds3_session_index_features`, compares them too).
+                // The sessions found, each hit's metadata, and the features
+                // are the same. The ranking and the candidate counts are not
+                // compared: the SDS8 store verifies its candidates (every
+                // 3-gram of every word in its blind index) against their
+                // transcripts and ranks by turn, the SDS3 store ranks its
+                // candidates (every word in its FTS5 segments) from the index
+                // alone (`specs/Encrypted-Chat-History-Database.md`, "Search
+                // ranks from the index"; the PostgreSQL seam,
+                // `sds3_session_index_features`, compares the ranking too).
                 let l = left.search_session_index(&mut lc, org, &search).await.expect("search");
                 let r = right.search_session_index(&mut rc, org, &search).await.expect("search");
-                assert_eq!(l.hits, r.hits, "search {org} {query:?} {agent:?}");
+                let found = |hits: &[ah_local_db::SessionIndexHit]| {
+                    let mut found: Vec<(String, SessionIndexMetadata)> = hits
+                        .iter()
+                        .map(|hit| (hit.session_id.clone(), hit.metadata.clone()))
+                        .collect();
+                    found.sort_by(|a, b| a.0.cmp(&b.0));
+                    found
+                };
+                assert_eq!(
+                    found(&l.hits),
+                    found(&r.hits),
+                    "search {org} {query:?} {agent:?}"
+                );
                 assert_eq!(l.truncated, r.truncated, "search {org} {query:?} {agent:?}");
                 assert_eq!(l.features, r.features, "search {org} {query:?} {agent:?}");
                 assert!(

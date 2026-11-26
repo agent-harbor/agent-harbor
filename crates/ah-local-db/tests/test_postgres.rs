@@ -819,6 +819,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
+            origin_front_end: Default::default(),
             governing_data_sources: Vec::new(),
         })
         .await
@@ -2365,7 +2366,7 @@ async fn cloud_sessions_roundtrip_on_real_postgres() {
 }
 
 /// CLD-M3: the launcher's account records and launch log (the PostgreSQL
-/// half of migration `20261126000300_cloud_launcher`) behave on a real
+/// half of migration `20261126002000_cloud_launcher`) behave on a real
 /// PostgreSQL as on SQLite: one row per key, the newer copy wins in either
 /// order, a change clears `shared` and the hub's equal answer sets it, an
 /// invalid record writes nothing, and the launch log answers the host's

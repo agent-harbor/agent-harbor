@@ -111,6 +111,7 @@ mod task_names {
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
+    pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
     pub(super) const USAGE_BINDING_WRITER: &str = "remote-proxy usage binding writer";
@@ -530,6 +531,15 @@ impl Server {
         // every `areq-ledger.refresh-interval`.
         let refresher = state.config.areq_ledger.start_refresher();
         dependency_tasks.push(task_names::AREQ_LEDGER_REFRESHER, refresher.abort_handle());
+
+        // FM-AREQ48: with `manager.conversation-summarize-on-expiry` on, a
+        // settled conversation is summarized before it is hidden.
+        if let Some(sweeper) = crate::manager_conversation_summary::start_summary_sweeper(&state) {
+            dependency_tasks.push(
+                task_names::CONVERSATION_SUMMARY_SWEEPER,
+                sweeper.abort_handle(),
+            );
+        }
 
         // Spend Circuit-Breakers M5: a session whose recorder reports a
         // tripped budget is moved to `paused_by_budget` and its approver is
@@ -6046,13 +6056,19 @@ mod tests {
         };
         config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
-        // Dependency construction spawns three: the executor, the
-        // durable-delivery recovery and the wait-state backfill
+        // Dependency construction spawns seven: the executor, the
+        // durable-delivery recovery, the wait-state backfill
         // (`crate::wait_state::start_backfill`, which a single-user server
-        // over an in-memory database starts as well).
+        // over an in-memory database starts as well), the roster's journal
+        // writer and row checks (HHP-M3), and the session topics' eviction
+        // and warmth router (HHP-M4 F5, F7).
         assert_eq!(
             server.dependency_tasks.names(),
             expected_dependency_task_names(&[
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,

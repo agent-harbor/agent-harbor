@@ -715,7 +715,7 @@ off (logged with the key) and the rest of the daemon runs.
 shared machine-wide reader `host_section`); applied to
 `ah_rest_server::badge_periodic_merge::DetectorSettings` by `with_badges_settings`, which the REST
 server's TOML file (`[badges]`, unknown keys refused) and the daemon's own configuration
-(`ah-cli` `badges_config`) both use (badge milestone M6, D7; approval pending)
+(`ah-cli` `badges_config`) both use (badge milestone M6, D7; approved 2026-11-26 by operator, relayed by fm-mgr)
 
 Configuration keys (both security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
 proposal; the daemon and `ah server start` read the section only from the system, managed and user

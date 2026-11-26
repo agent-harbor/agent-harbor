@@ -1872,7 +1872,9 @@ files the Manager will edit (the Behavior Files, the Workspace Index,
 `standing-state.org`) are Read, never `cat`'ed through Bash: Claude Code edits only a
 file it has Read.
 
-**Assembly from the workspace** (`ah manager tui --workspace <dir>`, ◐ in progress):
+**Assembly from the workspace** (`ah manager tui --workspace <dir>`; the assembly,
+the launch of S and the operator's fork are built; ☐ the daemon adopting S, so
+events fork it):
 
 1. The system prompt file: the product's Manager role prompt
    (`ah-lib/agents/Manager-Agent.md`), then the workspace's system-prompt file when
@@ -2952,8 +2954,8 @@ When a task starts and is received by the Manager session:
 2. **Workspace repository reduction**: During **Task Analysis** and **Decision & Action**, the
    Manager Agent determines which repositories in the workspace are needed for the implementation
    work and reduces the workspace for spawned implementation sub-sessions (via sub-session
-   `repositories` grants or execution-profile session views; see
-   [Workspace Repositories → Full workspace starting points and session views](Workspace-Repositories.md#full-workspace-starting-points-and-session-views)
+   `repositories` grants or execution-profile session subsets; see
+   [Workspace Repositories → Full workspace starting points and session subsets](Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets)
    and [CLI Repository Selection](CLI-Repository-Selection.md)). Excluded repositories remain parked
    in `<session-root>/.ah-parked/<repo-id>` and hidden by the session sandbox.
 3. **Clean-history handoff and remaining-repository credential selection**:

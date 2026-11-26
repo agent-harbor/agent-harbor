@@ -365,8 +365,8 @@ members = [
   "crates/ah-secret-prompt",
   "crates/ah-semantic-index",
   "crates/ah-server",
+  "crates/ah-session-subset",
   "crates/ah-session-supervision",
-  "crates/ah-session-view",
   "crates/ah-snapshot-service",
   "crates/ah-source-snapshot",
   "crates/ah-spend-gate",
@@ -404,6 +404,9 @@ members = [
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
+  # ELF/Mach-O image inspection shared by `ah branch exec` and the
+  # AgentHarborFS interpose shim (which images a bound process may start)
+  "crates/ah-unix-image",
   "crates/ah-user-presence",
   # Local single-user vault (M1 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault",
@@ -723,8 +726,8 @@ ah-screen-archive = { path = "./crates/ah-screen-archive" }
 ah-secret-prompt = { path = "./crates/ah-secret-prompt" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }
+ah-session-subset = { path = "./crates/ah-session-subset" }
 ah-session-supervision = { path = "./crates/ah-session-supervision" }
-ah-session-view = { path = "./crates/ah-session-view" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-source-snapshot = { path = "./crates/ah-source-snapshot" }
 ah-spend-gate = { path = "./crates/ah-spend-gate" }
@@ -743,6 +746,7 @@ ah-transparency-log = { path = "./crates/ah-transparency-log" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
+ah-unix-image = { path = "./crates/ah-unix-image" }
 ah-user-presence = { path = "./crates/ah-user-presence" }
 ah-vault = { path = "./crates/ah-vault" }
 ah-vault-crypto = { path = "./crates/ah-vault-crypto" }
@@ -1265,7 +1269,7 @@ panic = "abort"
 # The release configuration without the release build's link-time cost, for
 # tests that must judge what a RELEASE build of a crate contains (WA3's
 # `test_preparation_abort_points_absent_from_release_builds` scans a program
-# linking `ah-session-view` for the test-only abort points). It inherits every
+# linking `ah-session-subset` for the test-only abort points). It inherits every
 # setting that decides what is compiled in — `debug-assertions = false` (the
 # `cfg(debug_assertions)` the abort points are gated on), `opt-level = 3`,
 # `panic = "abort"`, no overflow checks — and changes only how the code is

@@ -311,6 +311,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 
@@ -375,6 +376,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 
@@ -488,6 +490,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 
@@ -790,6 +793,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 
@@ -931,6 +935,7 @@ mod tests {
             name: None,
             replace: false,
             manager: None,
+            origin_front_end: None,
         };
 
         // Verify serialization includes taskExecutor

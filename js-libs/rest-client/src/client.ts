@@ -31,6 +31,7 @@
 
 import { ApiClientError, assertDeliveryAccepted } from './errors.js';
 import type {
+  OriginFrontEnd,
   ApproveBudgetRequest,
   ApproveBudgetResponse,
   InboxResponse,
@@ -1111,6 +1112,14 @@ export interface ApiClientOptions {
    * Useful for testing or for environments where global fetch is not available.
    */
   fetch?: typeof fetch;
+
+  /**
+   * The front-end this client belongs to (`webui`, an extension's front-end
+   * id, ...). `createTask` sends it as the request's `originFrontEnd` when the
+   * request names none, so every session the front-end starts records it
+   * (specs/Session-Lifecycle.md FES-AREQ10).
+   */
+  originFrontEnd?: OriginFrontEnd;
 }
 
 // =============================================================================
@@ -1136,6 +1145,8 @@ export class ApiClient {
   private readonly baseUrl: string;
   private readonly headers: Record<string, string>;
   private readonly fetchFn: typeof fetch;
+  /** See {@link ApiClientOptions.originFrontEnd}. */
+  private readonly originFrontEnd: OriginFrontEnd | undefined;
   /**
    * Browser-selected team routing hint. It is deliberately mutable because the
    * singleton WebUI client survives route navigation. The server treats the
@@ -1156,12 +1167,14 @@ export class ApiClient {
       // Use arrow function wrapper to avoid "Illegal invocation" errors
       // that occur when fetch loses its window context
       this.fetchFn = (...args: Parameters<typeof fetch>) => fetch(...args);
+      this.originFrontEnd = undefined;
     } else {
       this.baseUrl = options.baseUrl.replace(/\/$/, '');
       this.headers = options.headers ?? {};
       // Wrap custom fetch or default fetch to preserve context
       const baseFetch = options.fetch ?? fetch;
       this.fetchFn = (...args: Parameters<typeof fetch>) => baseFetch(...args);
+      this.originFrontEnd = options.originFrontEnd;
     }
   }
 
@@ -1337,9 +1350,13 @@ export class ApiClient {
    * @throws ApiClientError if the request fails
    */
   async createTask(data: CreateTaskRequest): Promise<CreateTaskResponse> {
+    const body: CreateTaskRequest =
+      data.originFrontEnd === undefined && this.originFrontEnd !== undefined
+        ? { ...data, originFrontEnd: this.originFrontEnd }
+        : data;
     return this.request('/tasks', {
       method: 'POST',
-      body: JSON.stringify(data),
+      body: JSON.stringify(body),
     });
   }
 

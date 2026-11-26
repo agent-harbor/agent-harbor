@@ -68,6 +68,7 @@ pub mod session_account;
 pub mod session_event;
 pub mod session_execution_profile;
 pub mod session_handle;
+pub mod session_origin;
 pub mod session_priority;
 pub mod session_spec;
 pub mod session_supervision;
@@ -131,6 +132,10 @@ pub use session_event::{
 pub use session_execution_profile::{
     ProfileChangeKind, ProfileSubject, ProfileVersionRef, SESSION_EXECUTION_PROFILE_CHANGED_EVENT,
     SessionExecutionProfileChanged,
+};
+pub use session_origin::{
+    MAX_FRONT_END_ID_LEN, ORIGIN_FRONT_END_ENV, OriginFrontEnd, ParseOriginFrontEndError,
+    is_valid_front_end_id,
 };
 pub use session_priority::{ParseSessionPriorityError, SessionPriority};
 pub use session_spec::SessionSpec;

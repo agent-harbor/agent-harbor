@@ -142,12 +142,27 @@ impl PackPlan {
     /// Plan the check of `resolved` with the suite's `retries` and
     /// `timeout_secs`.
     pub fn new(resolved: &ResolvedSitePack, retries: u32, timeout_secs: u64) -> Result<Self> {
-        let url = Url::parse(&resolved.pack.health_check.url).with_context(|| {
+        let mut url = Url::parse(&resolved.pack.health_check.url).with_context(|| {
             format!(
                 "site pack {}: health_check.url is not a URL",
                 resolved.qualified_name()
             )
         })?;
+        let mut domains = resolved.pack.normalized_domains();
+        // Test-only: the check's page and the pack's confinement moved to a
+        // loopback fixture (refused outside the test harness), never by
+        // editing the shipped pack.
+        if let Some(origin) =
+            crate::browser_site_pack::test_site_pack_redirect(&resolved.qualified_name())
+                .map_err(|message| anyhow::anyhow!(message))?
+        {
+            url = Url::parse(
+                &crate::browser_site_pack::redirected_url(url.as_str(), &origin)
+                    .map_err(|message| anyhow::anyhow!(message))?,
+            )?;
+            domains =
+                vec![origin.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string()];
+        }
         Ok(Self {
             id: pack_check_id(&resolved.extension, &resolved.pack.name),
             qualified: resolved.qualified_name(),
@@ -157,7 +172,7 @@ impl PackPlan {
             owner: owner_of(resolved),
             script: resolved.pack.health_check.script.clone(),
             url,
-            domains: resolved.pack.normalized_domains(),
+            domains,
             operator_only: resolved.pack.effective_default_mode()
                 == agent_browser_profiles::SiteMode::OperatorOnly,
             retries,
