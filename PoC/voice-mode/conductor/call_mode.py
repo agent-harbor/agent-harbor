@@ -74,16 +74,23 @@ _END = re.compile(
 END_REPLY_GRACE_SECS = 10.0
 DEFAULT_MAX_DURATION_SECS = 600.0
 
+# The opening's shape (window 3b, the operator, 2026-11-26: "I need to [be]
+# given a bit more context in the opening sentence"): who is calling and what
+# about, then why it matters, then the question; never a question first.
 _OPENING_URGENT = (
-    "[call opens] The user has just answered this urgent call. Speak first. In one sentence, say why "
-    "this call cannot wait, from the brief's Why now, in plain words; then ask the brief's first question "
-    "in one short sentence, in plain words, and end with: \"If this can wait, say later.\" Name no "
-    "identifier."
+    "[call opens] The user has just answered this urgent call and has not heard anything yet. Speak first, "
+    "now. First sentence: who is calling and what about, in plain words, from the brief's plain words or "
+    "Situation (for example: \"Hi, it's Harbor, calling about [the subject]: [what is waiting on the "
+    "user].\"). Do not ask anything in the first sentence. Then, in one sentence, why it matters and why it "
+    "cannot wait, from the brief's Why now. Then ask the brief's first question in one short sentence, in "
+    "plain words, and end with: \"If this can wait, say later.\" Name no identifier."
 )
 _OPENING_REQUEST = (
-    "[call opens] The user has just accepted this call request. Speak first. In one sentence, state the "
-    "brief's Situation in plain words; then ask the brief's first question in one short sentence, in plain "
-    "words. Name no identifier."
+    "[call opens] The user has just accepted this call request and has not heard anything yet. Speak first, "
+    "now. First sentence: who is calling and what about, in plain words, from the brief's plain words or "
+    "Situation (for example: \"Hi, it's Harbor, calling about [the subject]: [what is waiting on the "
+    "user].\"). Do not ask anything in the first sentence. Then, in one sentence, why it matters. Then ask the "
+    "brief's first question in one short sentence, in plain words. Name no identifier."
 )
 
 
@@ -116,8 +123,19 @@ PLAIN_VOICE_CLAUSE = (
     "the brief writes it. You and everything that helps you are one mind to the user: Never mention an "
     "assistant, an agent, a colleague or anyone you would pass a question to. When the brief does not answer "
     "a question, say \"Let me check.\" or \"Let me think about this.\" and stop there; what you find will "
-    "reach you, and you tell it as your own."
+    "reach you, and you tell it as your own: never say \"the agent\", \"the assistant\" or \"they found\"; say "
+    "\"I checked\" or just say it. When the user proposes something that is not plainly one of the brief's "
+    "options (a variant, a condition, a different framing), do not map it to an option yourself: say \"Let me "
+    "think about this.\""
 )
+
+# The call's note item (window 3b: the cascade said "The agent notes that ...").
+# The "[from the agent]" prefix is the one the pre-registered talker prompt
+# knows (notes.NOTE_TEMPLATE, which VUC-C9 pins and is not edited); the rest
+# tells the talker the finding is its own.
+CALL_NOTE_TEMPLATE = ("[from the agent] {note}\n(This is what you found yourself. Tell the user now, briefly, in "
+                      "your own words and in your own voice; never mention the agent or anyone else.)")
+OPENING_GRACE_SECS = 1.0  # the opening is not cut by speech until it has been heard this long
 
 # Every "let me check" is a promise the call keeps (S3 (ii) as the operator
 # redirected it): when the thinking assistant has nothing for that turn, this
@@ -247,6 +265,7 @@ class CallConductor(Conductor):
         self.end_turn = None  # the turn whose words were an end phrase
         self._timers: list[asyncio.Task] = []
         self.state = None
+        self.note_template = CALL_NOTE_TEMPLATE
         super().__init__(args, talker, stt, brain, timeline, detector, screen_sources=screen_sources)
 
     def audio_stats(self) -> dict:
@@ -321,6 +340,23 @@ class CallConductor(Conductor):
             self.refused_frames += 1
             return
         await super().on_frame(frame)
+
+    async def barge_in(self):
+        """Speech while the talker is busy. The opening is not cut by a "hello" before it
+        has been heard (window 3b, call 1: the operator's "Hello!" cancelled it): the
+        user's words are answered after it."""
+        if any(r.get("kind") == "opening" for r in self.requests):  # asked for, not started yet
+            self.mark("opening_protected", time.time(), self.turn_no, response_id=None, heard_secs=0.0)
+            return
+        for rid, resp in self.responses.items():
+            if resp.get("kind") != "opening" or resp.get("interrupted"):
+                continue
+            heard = self.player.played_ms(rid) / 1000
+            playing = not resp.get("done") or self.player.current == rid or self.player.queued_bytes > 0
+            if playing and heard < OPENING_GRACE_SECS:
+                self.mark("opening_protected", time.time(), self.turn_no, response_id=rid, heard_secs=heard)
+                return
+        await super().barge_in()
 
     async def talker_loop(self):
         await super().talker_loop()

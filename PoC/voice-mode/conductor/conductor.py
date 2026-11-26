@@ -1038,7 +1038,8 @@ class Conductor:
         if t is not None:
             t["note_injected"] = now
         self.mark("note_injected", now, notes[-1].user_turn, waited=waited, text=text)
-        await self.talker.inject_text(NOTE_TEMPLATE.format(note=text), role=self.args.note_role)
+        await self.talker.inject_text(getattr(self, "note_template", NOTE_TEMPLATE).format(note=text),
+                                      role=self.args.note_role)
 
     # -- screen context (README.md "Screen context") ------------------------------
     async def _on_screen(self, snap):
