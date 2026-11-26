@@ -1046,7 +1046,16 @@ the record is sent before the message, a submit that then fails or times out
 still has these lines. A failed submit with no delivery record logs
 `… delivered: nothing reported before the failure`: either the message was not
 sent (for example an attachment did not show) or the host predates delivery
-records.
+records. `delivered` means placed in the composer, not sent: the record is
+taken before the send, so on its own it overstates a send that then fails.
+Every run therefore ends each provider's record with exactly one outcome line,
+whatever happened: `ask [gemini] outcome: answered after <seconds> s`,
+`… outcome: timed out after <seconds> s: <error>` or `… outcome: failed after
+<seconds> s: <error>`, where the seconds are the wall-clock time of that
+provider's query, retries included, and the error is the first line of its
+error text. A timeout is any wait that ended at a deadline: an adapter's
+`errorCode: "Timeout"`, the client's `--timeout` deadline or the host's
+session timeout.
 
 ☐ **A timeout is reported as a timeout.** This replaces the unqualified
 `--timeout <SECONDS>  Per-service timeout (default: 120)` above. When the wait

@@ -117,13 +117,17 @@ pub(crate) async fn query_parallel(
             warn!(error = %e, "Failed to ensure display session");
             return providers
                 .iter()
-                .map(|p| ProviderResult {
-                    provider: p.name().to_string(),
-                    content: String::new(),
-                    model: None,
-                    duration_ms: None,
-                    error: Some(format!("Display session error: {}", e)),
-                    conversation_id: None,
+                .map(|p| {
+                    let result = ProviderResult {
+                        provider: p.name().to_string(),
+                        content: String::new(),
+                        model: None,
+                        duration_ms: None,
+                        error: Some(format!("Display session error: {}", e)),
+                        conversation_id: None,
+                    };
+                    log_outcome(config, &result, std::time::Duration::ZERO);
+                    result
                 })
                 .collect();
         }
@@ -170,8 +174,29 @@ pub(crate) async fn query_parallel(
     results
 }
 
-/// Query a single provider.
+/// Query a single provider, and end its record with the outcome line.
 async fn query_single(
+    question: &str,
+    provider: &Provider,
+    config: &QueryConfig,
+    display_session: &Arc<DisplaySession>,
+) -> ProviderResult {
+    let started = std::time::Instant::now();
+    let result = query_single_provider(question, provider, config, display_session).await;
+    log_outcome(config, &result, started.elapsed());
+    result
+}
+
+/// Write `result`'s outcome line (`ask [<provider>] outcome: …`).
+fn log_outcome(config: &QueryConfig, result: &ProviderResult, elapsed: std::time::Duration) {
+    config.delivery_log.line(&crate::ask_upload::outcome_line(
+        &result.provider,
+        result.error.as_deref(),
+        elapsed,
+    ));
+}
+
+async fn query_single_provider(
     question: &str,
     provider: &Provider,
     config: &QueryConfig,
@@ -723,6 +748,49 @@ pub(crate) fn render_filename_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every query ends its record with one outcome line, failures
+    /// included. An unknown agent fails before anything is launched, so no
+    /// display, browser or agent CLI is needed; the display session is a
+    /// named stand-in that is never connected to.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn every_query_ends_with_one_outcome_line() {
+        let terminal = crate::ask_upload::tests::SharedBuffer::default();
+        let config = QueryConfig {
+            timeout_secs: 5,
+            uploads: Vec::new(),
+            stream: false,
+            deep_research: false,
+            thinking_level: ThinkingLevel::Instant,
+            continuation: ChatContinuation::default(),
+            browser_engine: BrowserEngine::Electron,
+            incognito: false,
+            non_interactive: true,
+            agent_llm_endpoint: None,
+            delivery_log: crate::ask_upload::DeliveryLog::copying_to(terminal.clone()),
+        };
+        let display = Arc::new(DisplaySession::for_test_wayland("wayland-test-outcome"));
+        let result = query_single(
+            "q",
+            &Provider::Agent {
+                name: "no-such-agent".to_string(),
+            },
+            &config,
+            &display,
+        )
+        .await;
+        assert!(result.error.is_some());
+        let text = terminal.text();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(
+            lines[0].starts_with("ask [no-such-agent] outcome: failed after ")
+                && lines[0].ends_with(" s: Unknown agent: no-such-agent"),
+            "{text}"
+        );
+    }
 
     // Regression (dogfooding a rigid `ah spec refine` round): the copilot
     // reviewer aborted every round with

@@ -232,6 +232,40 @@ pub(crate) fn delivery_log_lines(service: &str, record: &DeliveryRecord) -> Vec<
     lines
 }
 
+/// The last line of a provider's record: how its run ended, and after how
+/// many seconds of wall-clock time. `ah ask` writes exactly one per provider
+/// at the end of every run, because a `delivered` line says only what was
+/// placed in the composer, before the send; this line says whether an answer
+/// came back. A failure names its first line of error text.
+pub(crate) fn outcome_line(
+    provider: &str,
+    error: Option<&str>,
+    elapsed: std::time::Duration,
+) -> String {
+    let seconds = elapsed.as_secs_f64();
+    match error {
+        None => format!("ask [{provider}] outcome: answered after {seconds:.1} s"),
+        Some(error) => {
+            let kind = if is_timeout(error) {
+                "timed out"
+            } else {
+                "failed"
+            };
+            let first_line = error.lines().next().unwrap_or_default().trim();
+            format!("ask [{provider}] outcome: {kind} after {seconds:.1} s: {first_line}")
+        }
+    }
+}
+
+/// Whether a provider's error text reports a timeout: an adapter's
+/// `errorCode: "Timeout"` (carried in the RPC error's details), the client's
+/// own deadline, or the host's session timeout.
+fn is_timeout(error: &str) -> bool {
+    error.contains("\"errorCode\":\"Timeout\"")
+        || error.contains("Timeout waiting for response")
+        || error.contains("timed out")
+}
+
 /// Inspect every `--upload` path: an existing, non-empty regular file
 /// (symbolic links are followed), with a unique file name.
 ///
@@ -565,6 +599,47 @@ pub(crate) mod tests {
         pub(crate) fn text(&self) -> String {
             String::from_utf8(self.0.lock().expect("buffer lock").clone()).expect("utf-8")
         }
+    }
+
+    /// One outcome per run: answered, timed out (however the timeout was
+    /// reported) or failed, with the elapsed seconds.
+    #[test]
+    fn the_outcome_line_says_how_the_run_ended() {
+        let elapsed = std::time::Duration::from_millis(12_340);
+        assert_eq!(
+            outcome_line("gemini", None, elapsed),
+            "ask [gemini] outcome: answered after 12.3 s"
+        );
+        assert_eq!(
+            outcome_line(
+                "chatgpt",
+                Some(
+                    "RPC error (code -32003): Streaming failed: no answer\n\
+                     Details: {\"errorCode\":\"Timeout\",\"recoverable\":false}"
+                ),
+                elapsed
+            ),
+            "ask [chatgpt] outcome: timed out after 12.3 s: RPC error (code -32003): Streaming \
+             failed: no answer"
+        );
+        assert!(
+            outcome_line(
+                "gemini",
+                Some("Timeout waiting for response from chat service."),
+                elapsed
+            )
+            .starts_with("ask [gemini] outcome: timed out after 12.3 s: ")
+        );
+        assert_eq!(
+            outcome_line(
+                "gemini",
+                Some(
+                    "RPC error (code -32003): Streaming failed: x\nDetails: {\"errorCode\":\"RATE_LIMIT\"}"
+                ),
+                elapsed
+            ),
+            "ask [gemini] outcome: failed after 12.3 s: RPC error (code -32003): Streaming failed: x"
+        );
     }
 
     /// At `-v` each line reaches stderr exactly once, as plain text, and the
