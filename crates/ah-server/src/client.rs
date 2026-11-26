@@ -330,7 +330,7 @@ pub trait DaemonSpawner: Send + Sync {
 struct ExternalSpawner<'a>(&'a dyn DaemonSpawner);
 
 impl Spawner for ExternalSpawner<'_> {
-    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
+    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<SpawnedDaemon>> {
         // The in-process test mode must never start a real daemon, whoever
         // would start it (the same refusal as [`ProductionSpawner`]).
         if std::env::var(INPROC_ENV_VAR).is_ok() {
@@ -354,22 +354,46 @@ pub async fn ensure_daemon_running_with_spawner(
     ensure_daemon_running_inner(opts, ExternalSpawner(spawner)).await
 }
 
+/// How the client learns whether a daemon it started came up or died during
+/// initialisation.
+pub enum SpawnedDaemon {
+    /// The daemon signals readiness on a pipe it inherited; the pipe's EOF
+    /// reports a death at once.
+    Readiness(ReadinessWaiter),
+    /// The daemon is the main process of a user unit of its own
+    /// (`crate::daemon_placement`): no pipe crosses `systemd-run`, so the
+    /// client watches that process while it waits for the PID file and the
+    /// control socket ([`wait_for_unit_daemon`]).
+    Unit(crate::daemon_placement::StartedUnit),
+}
+
+impl SpawnedDaemon {
+    /// The readiness waiter, if the daemon was given one.
+    pub fn readiness(self) -> Option<ReadinessWaiter> {
+        match self {
+            Self::Readiness(waiter) => Some(waiter),
+            Self::Unit(_) => None,
+        }
+    }
+}
+
 trait Spawner {
-    /// Spawn the daemon. Returns `Some(waiter)` when the spawn established an
-    /// event-driven readiness channel (production fork+exec path), or `None`
-    /// when readiness must be observed by PID-file polling instead (in-process
-    /// test spawner, or if the channel could not be created).
+    /// Spawn the daemon. Returns how to watch it come up: its readiness
+    /// channel (the detached fork+exec path), or the unit it runs in (a user
+    /// unit on Linux, watched by its process); `None` when readiness can only
+    /// be observed by PID-file polling (in-process test spawner, launchd, or
+    /// a readiness channel that could not be created).
     ///
     /// Takes `&self` (not `self`) so the discovery loop can respawn the daemon
     /// after a transient crash-during-initialisation without reconstructing the
     /// spawner — see the retry loop in [`ensure_daemon_running_after_lock`].
-    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>>;
+    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<SpawnedDaemon>>;
 }
 
 struct ProductionSpawner;
 
 impl Spawner for ProductionSpawner {
-    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
+    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<SpawnedDaemon>> {
         let launchd = crate::launchd_start::LaunchdRoute::for_this_process(
             opts.launchd_registration.clone(),
         )?;
@@ -387,7 +411,7 @@ impl Spawner for ProductionSpawner {
 pub fn production_spawn(
     opts: &EnsureDaemonOptions,
     launchd: Option<&crate::launchd_start::LaunchdRoute>,
-) -> Result<Option<ReadinessWaiter>> {
+) -> Result<Option<SpawnedDaemon>> {
     if std::env::var(INPROC_ENV_VAR).is_ok() {
         bail!(
             "{} is set but no in-process daemon entry was provided; \
@@ -419,17 +443,16 @@ pub fn production_spawn(
     };
     // On Linux the daemon runs in a user unit of its own, which carries its
     // memory limit, rather than in this process's cgroup (PMB-AREQ4,
-    // `crate::daemon_placement`). Readiness is then observed by PID-file
-    // polling: the readiness pipe does not cross `systemd-run`.
-    if crate::daemon_placement::start(&crate::daemon_placement::DaemonSpawn {
+    // `crate::daemon_placement`). The readiness pipe does not cross
+    // `systemd-run`, so the caller watches the unit's main process instead
+    // ([`SpawnedDaemon::Unit`]).
+    if let Some(unit) = crate::daemon_placement::start(&crate::daemon_placement::DaemonSpawn {
         pid_file: &opts.pid_file_path,
         args: &opts.spawn_args,
         env: &opts.spawn_env,
         exact_env: prepared.exact_env,
-    })?
-    .is_some()
-    {
-        return Ok(None);
+    })? {
+        return Ok(Some(SpawnedDaemon::Unit(unit)));
     }
     // Establish a readiness channel and hand its token to the daemon via the
     // environment. Best-effort: if channel creation fails, spawn without it
@@ -489,7 +512,7 @@ pub fn production_spawn(
     // or hours later — does not stay a zombie of this launcher
     // (`specs/Auto-Daemonization.md` § "Reaping the spawned daemon").
     drop(child);
-    Ok(Some(waiter))
+    Ok(Some(SpawnedDaemon::Readiness(waiter)))
 }
 
 /// Start the daemon `opts` describes, from the host's current build, without
@@ -601,7 +624,7 @@ where
     F: FnOnce(EnsureDaemonOptions) -> Fut + Send + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<ReadinessWaiter>> {
+    fn spawn(&self, opts: &EnsureDaemonOptions) -> Result<Option<SpawnedDaemon>> {
         let inproc_daemon = self
             .inproc_daemon
             .lock()
@@ -892,8 +915,39 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
             spawner.spawn(&opts)?
         };
 
-        match waiter {
-            Some(w) => match wait_for_readiness(w, &opts.pid_file_path, deadline).await? {
+        // A unit's daemon is watched by its process; how its unit ended goes
+        // into the report of a death.
+        let mut unit_end = String::new();
+        let outcome = match waiter {
+            Some(SpawnedDaemon::Readiness(w)) => {
+                Some(wait_for_readiness(w, &opts.pid_file_path, deadline).await?)
+            }
+            Some(SpawnedDaemon::Unit(unit)) => {
+                let outcome = wait_for_unit_daemon(
+                    &unit,
+                    &opts.pid_file_path,
+                    &opts.control_sock_path,
+                    deadline,
+                )
+                .await;
+                if matches!(outcome, ReadinessOutcome::Died) {
+                    let state = unit.end_state();
+                    unit_end = format!(
+                        "; its unit {}.service ended{}",
+                        unit.unit,
+                        if state.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({state})")
+                        }
+                    );
+                }
+                Some(outcome)
+            }
+            None => None,
+        };
+        match outcome {
+            Some(outcome) => match outcome {
                 ReadinessOutcome::Ready => {}
                 ReadinessOutcome::Died => {
                     if daemon_instance_running(&opts.pid_file_path) {
@@ -923,6 +977,7 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                         warn!(
                             attempt,
                             pid_file = %opts.pid_file_path.display(),
+                            unit = %unit_end,
                             "daemon exited during initialisation before signalling readiness; \
                              cleaning up and respawning after backoff (transient under load)"
                         );
@@ -934,7 +989,7 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                     }
                     return Err(anyhow!(
                         "daemon exited during initialisation before signalling readiness \
-                         after {attempt} attempt(s) (PID file {}){}",
+                         after {attempt} attempt(s) (PID file {}{unit_end}){}",
                         opts.pid_file_path.display(),
                         daemon_log_excerpt(&opts.spawn_args, DaemonFate::Exited)
                     ));
@@ -1216,6 +1271,37 @@ async fn wait_for_readiness(
                     .map(|()| ReadinessOutcome::Ready);
             }
         }
+    }
+}
+
+/// Wait for a daemon started in a user unit ([`SpawnedDaemon::Unit`]): ready
+/// once its PID file exists and its control socket accepts a connection; died
+/// as soon as its process is gone, so the caller cleans up and respawns it
+/// like a detached daemon whose readiness pipe reported its death. Before,
+/// such a daemon was waited for until the discovery deadline (AH-MEM-CAP
+/// MEM7: about 133 s instead of 23 s for a daemon that died during
+/// initialisation on nixos-ci-bare-003, 2026-11-26).
+async fn wait_for_unit_daemon(
+    unit: &crate::daemon_placement::StartedUnit,
+    pid_file_path: &Path,
+    control_sock_path: &Path,
+    deadline: Instant,
+) -> ReadinessOutcome {
+    let budget = deadline.saturating_duration_since(Instant::now());
+    loop {
+        if pid_file_path.exists() && ah_ipc::connect_trusted(control_sock_path).await.is_ok() {
+            return ReadinessOutcome::Ready;
+        }
+        if !unit.alive() {
+            // It may have published both just before it exited, or handed
+            // over to a daemon that won the instance lock: the caller checks
+            // the instance lock before respawning.
+            return ReadinessOutcome::Died;
+        }
+        if Instant::now() >= deadline {
+            return ReadinessOutcome::TimedOut(budget);
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
