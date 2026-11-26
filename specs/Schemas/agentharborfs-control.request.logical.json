@@ -11,6 +11,7 @@
       "enum": [
         "snapshot.create",
         "snapshot.list",
+        "snapshot.delete",
         "snapshot.native",
         "snapshot.copy_active",
         "branch.create",
@@ -40,6 +41,14 @@
     {
       "if": { "properties": { "op": { "const": "snapshot.list" } } },
       "then": {
+        "additionalProperties": false
+      }
+    },
+    {
+      "if": { "properties": { "op": { "const": "snapshot.delete" } } },
+      "then": {
+        "required": ["snapshot"],
+        "properties": { "snapshot": { "$ref": "#/$defs/SnapshotId" } },
         "additionalProperties": false
       }
     },

@@ -717,10 +717,13 @@ fn agentharborfs_snapshots(profile: &Path, mount: &str) -> Vec<serde_json::Value
 /// Linux AgentHarborFS FUSE (this checkout's snapshot daemon serves the
 /// mount). The same shape inside one daemon: deleting B leaves C1, C2 and D
 /// with their content, writable, and their recorded parent; the snapshot of
-/// B that C1 was made from is listed as orphaned and goes with C1. (The
-/// `EBUSY` of deleting an orphan with a dependent, and the blob reclaim, are
-/// covered at the core by `a_branch_keeps_its_genesis_parent_and_its_orphan_snapshot`:
-/// the control plane has no `snapshot.delete` request.)
+/// B that C1 was made from is listed as orphaned and goes with C1. A
+/// snapshot of B taken with `ah snapshot create` (S) that branch E was made
+/// from is orphaned too, and `snapshot.delete` of it (`ah snapshot delete`)
+/// is refused `EBUSY` while E lives, before and after B is deleted, then
+/// succeeds once E is gone. (The blob reclaim is covered at the core by
+/// `a_branch_keeps_its_genesis_parent_and_its_orphan_snapshot`.) Red before
+/// `snapshot.delete`: the control plane had no such request.
 #[test]
 fn tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse() {
     let root = ah_cli::test_config::get_preferred_test_filesystem_root()
@@ -740,8 +743,23 @@ fn tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse() {
     let c2 = id(&create_inside_with(&profile, &b, "agentharborfs"));
     exec_in(&profile, &c1, "echo c1 > in-c1.txt");
     let d = id(&create_inside_with(&profile, &c1, "agentharborfs"));
+    let s_snap = snapshot_branch(&profile, &b)["id"].as_str().expect("snapshot id").to_string();
+    let e = id(&create_from_snapshot(
+        &profile,
+        &source,
+        &s_snap,
+        "cow-overlay",
+    ));
+    snapshot_delete_refused_busy(&profile, &s_snap, "while E, made from it, lives");
 
     delete(&profile, &b);
+    snapshot_delete_refused_busy(&profile, &s_snap, "after B is deleted, while E lives");
+    delete(&profile, &e);
+    snapshot_delete(&profile, &s_snap);
+    assert!(
+        !local_snapshots(&profile).iter().any(|s| s["id"] == s_snap.as_str()),
+        "a deleted snapshot is no longer listed"
+    );
     for (child, files) in [
         (&c1, "cat in-b.txt"),
         (&c2, "cat in-b.txt later.txt"),
@@ -832,6 +850,27 @@ fn local_snapshots(profile: &Path) -> Vec<serde_json::Value> {
         .as_array()
         .expect("snapshots")
         .clone()
+}
+
+/// `ah snapshot delete <snapshot>` fails because a live branch was made from
+/// the snapshot (`EBUSY` from `snapshot.delete`), and the snapshot stays
+/// recorded, so the delete is retryable.
+fn snapshot_delete_refused_busy(profile: &Path, snapshot: &str, when: &str) {
+    let out = ah(profile).args(["snapshot", "delete", snapshot]).reliable_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "snapshot delete {snapshot} is refused {when}:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("in use") && stderr.contains("errno=16"),
+        "the refusal says the snapshot is in use (EBUSY) {when}:\n{stderr}"
+    );
+    assert!(
+        local_snapshots(profile).iter().any(|s| s["id"] == snapshot),
+        "a refused delete keeps the snapshot recorded {when}"
+    );
 }
 
 fn snapshot_delete(profile: &Path, snapshot: &str) {
@@ -1082,4 +1121,336 @@ fn tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs() {
     assert!(left.is_empty(), "the tree leaves nothing behind: {left:#?}");
     host_snapshots
         .assert_none_new("tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs");
+}
+
+// ---------------------------------------------------------------------------
+// WA3b F1: the interpose cells. An AgentHarborFS interpose branch is served
+// by a long-lived daemon (this test's own `ah-fs-snapshots-daemon`
+// supervising `agentharborfs-daemon`, `common/interpose_branches.rs`) and is
+// entered by binding (`specs/CLI/snapshot.md` § `ah branch exec`, "Branches
+// isolated by process interposition"). No host filesystem is needed: these
+// run wherever the daemons are built.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+#[path = "common/interpose_branches.rs"]
+mod interpose_branches;
+
+/// `ah` with `profile` and the interpose supervisor at `daemon`, nothing
+/// inherited from the caller's branch or binding.
+#[cfg(target_os = "linux")]
+fn ah_interpose(profile: &Path, daemon: &interpose_branches::SnapshotsDaemon) -> Command {
+    let mut cmd = ah(profile);
+    for key in interpose_branches::CLEARED_ENV {
+        cmd.env_remove(key);
+    }
+    cmd.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket());
+    let (key, shim) = interpose_branches::shim_env();
+    cmd.env(key, shim);
+    let (key, hint) = daemon.runtime_hint_env();
+    cmd.env(key, hint);
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+const INTERPOSE: &[&str] = &[
+    "branch",
+    "create",
+    "--json",
+    "--working-copy",
+    "cow-overlay",
+    "--fs-snapshots",
+    "agentharborfs-interpose",
+];
+
+/// A root interpose branch at `source`.
+#[cfg(target_os = "linux")]
+fn interpose_root(
+    profile: &Path,
+    daemon: &interpose_branches::SnapshotsDaemon,
+    source: &Path,
+) -> String {
+    let out = ah_interpose(profile, daemon)
+        .args(INTERPOSE)
+        .arg("--cwd")
+        .arg(source)
+        .current_dir(source)
+        .reliable_output()
+        .unwrap();
+    id(&json(&ok("branch create (interpose)", &out)))
+}
+
+/// An interpose branch created inside `parent`, through `ah branch exec`.
+#[cfg(target_os = "linux")]
+fn interpose_inside(
+    profile: &Path,
+    daemon: &interpose_branches::SnapshotsDaemon,
+    parent: &str,
+) -> String {
+    let out = ah_interpose(profile, daemon)
+        .args(["branch", "exec", parent, "--", env!("CARGO_BIN_EXE_ah")])
+        .args(INTERPOSE)
+        .reliable_output()
+        .unwrap();
+    id(&json(&ok(
+        &format!("branch create inside {parent} (interpose)"),
+        &out,
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn interpose_exec(
+    profile: &Path,
+    daemon: &interpose_branches::SnapshotsDaemon,
+    b: &str,
+    script: &str,
+) -> Output {
+    ah_interpose(profile, daemon)
+        .args(["branch", "exec", b, "--", "sh", "-ec", script])
+        .reliable_output()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn interpose_list(
+    profile: &Path,
+    daemon: &interpose_branches::SnapshotsDaemon,
+) -> Vec<serde_json::Value> {
+    let out = ah_interpose(profile, daemon)
+        .args(["branch", "list", "--json"])
+        .reliable_output()
+        .unwrap();
+    json(&ok("branch list --json", &out))["branches"]
+        .as_array()
+        .expect("branches")
+        .clone()
+}
+
+#[cfg(target_os = "linux")]
+fn interpose_delete(
+    profile: &Path,
+    daemon: &interpose_branches::SnapshotsDaemon,
+    b: &str,
+) -> Output {
+    ah_interpose(profile, daemon)
+        .args(["branch", "delete", b])
+        .reliable_output()
+        .unwrap()
+}
+
+/// Linux interpose: inside `ah branch exec B`, `ah branch create --json`
+/// makes a branch whose `parent_branch_id` is B, holding B's content at that
+/// moment; B's later writes do not reach it. Red before: `exec` refused the
+/// interpose branch, and a bound create asked for a blank branch with a
+/// policy of its own, which the daemon refuses on a bound connection.
+#[cfg(target_os = "linux")]
+#[test]
+fn tree_nested_create_records_the_parent_interpose() {
+    let daemon = interpose_branches::SnapshotsDaemon::start("tree-nested");
+    let fixture = TempDir::new().unwrap();
+    let (source, profile) = host_repo(fixture.path());
+    let b = interpose_root(&profile, &daemon, &source);
+    ok(
+        "write in B",
+        &interpose_exec(&profile, &daemon, &b, "echo b > in-b.txt"),
+    );
+    let c = interpose_inside(&profile, &daemon, &b);
+    ok(
+        "later write in B",
+        &interpose_exec(&profile, &daemon, &b, "echo later > later.txt"),
+    );
+    let rows = interpose_list(&profile, &daemon);
+    assert_eq!(row(&rows, &c)["parent_branch_id"], b.as_str(), "{rows:#?}");
+    let printed = ok(
+        "read in C",
+        &interpose_exec(&profile, &daemon, &c, "cat in-b.txt; test ! -e later.txt"),
+    );
+    assert_eq!(
+        printed, "b\n",
+        "C holds B's content at that moment, not B's later writes"
+    );
+    assert!(!source.join("in-b.txt").exists(), "the source is untouched");
+    for branch in [&c, &b] {
+        ok("delete", &interpose_delete(&profile, &daemon, branch));
+    }
+}
+
+/// Linux interpose. The FUSE cell's shape inside one daemon: B; children C1
+/// and C2 made inside it (C2 after a later write); grandchild D of C1. After
+/// `ah branch delete B` the children keep their content, stay writable and
+/// list B as their deleted parent. A local snapshot S of B, with branch E
+/// made from it, is refused deletion (`EBUSY`) while E lives, then deleted.
+/// Red before: an interpose branch did not outlive the `ah` that created it.
+#[cfg(target_os = "linux")]
+#[test]
+fn tree_deleting_a_parent_keeps_its_children_agentharborfs_interpose() {
+    let daemon = interpose_branches::SnapshotsDaemon::start("tree-delete");
+    let fixture = TempDir::new().unwrap();
+    let (source, profile) = host_repo(fixture.path());
+    let exec_ok = |b: &str, script: &str| ok(script, &interpose_exec(&profile, &daemon, b, script));
+    let b = interpose_root(&profile, &daemon, &source);
+    exec_ok(&b, "echo b > in-b.txt");
+    let c1 = interpose_inside(&profile, &daemon, &b);
+    exec_ok(&b, "echo later > later.txt");
+    let c2 = interpose_inside(&profile, &daemon, &b);
+    exec_ok(&c1, "echo c1 > in-c1.txt");
+    let d = interpose_inside(&profile, &daemon, &c1);
+
+    let out = ah_interpose(&profile, &daemon)
+        .args(["snapshot", "create", "--json", "--branch", &b])
+        .reliable_output()
+        .unwrap();
+    let s_snap = json(&ok("snapshot create --branch B", &out))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let out = ah_interpose(&profile, &daemon)
+        .args(["branch", "create", "--json", "--from-snapshot", &s_snap])
+        .args(["--working-copy", "cow-overlay", "--cwd"])
+        .arg(&source)
+        .current_dir(&source)
+        .reliable_output()
+        .unwrap();
+    let e = id(&json(&ok("branch create --from-snapshot S", &out)));
+    let refused = |when: &str| {
+        let out = ah_interpose(&profile, &daemon)
+            .args(["snapshot", "delete", &s_snap])
+            .reliable_output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "S is refused {when}: {stderr}");
+        assert!(
+            stderr.contains("in use"),
+            "the refusal says S is in use {when}: {stderr}"
+        );
+    };
+    refused("while E lives");
+
+    ok("delete B", &interpose_delete(&profile, &daemon, &b));
+    for (child, files) in [
+        (&c1, "cat in-b.txt"),
+        (&c2, "cat in-b.txt later.txt"),
+        (&d, "cat in-b.txt in-c1.txt"),
+        (&e, "cat in-b.txt"),
+    ] {
+        let printed = exec_ok(child, &format!("{files}; echo w > still-writable"));
+        assert!(
+            printed.starts_with("b\n"),
+            "{child} keeps B's content: {printed:?}"
+        );
+    }
+    let rows = interpose_list(&profile, &daemon);
+    for child in [&c1, &c2] {
+        assert_eq!(row(&rows, child)["parent_branch_id"], b.as_str());
+        assert_eq!(row(&rows, child)["parent_deleted"], true);
+    }
+    refused("after B is deleted, while E lives");
+    ok("delete E", &interpose_delete(&profile, &daemon, &e));
+    let out = ah_interpose(&profile, &daemon)
+        .args(["snapshot", "delete", &s_snap])
+        .reliable_output()
+        .unwrap();
+    ok("snapshot delete S once E is gone", &out);
+    for branch in [&d, &c1, &c2] {
+        ok("delete", &interpose_delete(&profile, &daemon, branch));
+    }
+    assert!(!source.join("in-b.txt").exists(), "the source is untouched");
+}
+
+/// Linux interpose. With a process bound to C (a child of B), `delete B`
+/// succeeds and `delete C` exits 1 naming C (the daemon's `EBUSY`: a live
+/// process is bound to it); once that process ends, `delete C` succeeds.
+#[cfg(target_os = "linux")]
+#[test]
+fn tree_deleting_a_branch_in_use_refuses_only_that_branch() {
+    let daemon = interpose_branches::SnapshotsDaemon::start("tree-busy");
+    let fixture = TempDir::new().unwrap();
+    let (source, profile) = host_repo(fixture.path());
+    let b = interpose_root(&profile, &daemon, &source);
+    let c = interpose_inside(&profile, &daemon, &b);
+    let mut holder = ah_interpose(&profile, &daemon)
+        .args(["branch", "exec", &c, "--", "sh", "-ec"])
+        .arg(
+            "touch ready; i=0; while [ ! -f stop ]; do i=$((i+1)); \
+             [ $i -lt 600 ] || exit 3; sleep 0.1; done",
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ok(
+        "probe",
+        &interpose_exec(&profile, &daemon, &c, "test -f ready && echo y || echo n"),
+    )
+    .starts_with('y')
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the holder did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    ok("delete B", &interpose_delete(&profile, &daemon, &b));
+    let refused = interpose_delete(&profile, &daemon, &c);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "delete C is refused: {stderr}"
+    );
+    assert!(
+        stderr.contains(&c) && stderr.contains("in use"),
+        "the refusal names C: {stderr}"
+    );
+
+    ok(
+        "stop the holder",
+        &interpose_exec(&profile, &daemon, &c, "touch stop"),
+    );
+    let status = holder.wait().unwrap();
+    assert!(status.success(), "the holder ended normally: {status}");
+    ok(
+        "delete C once nothing is bound",
+        &interpose_delete(&profile, &daemon, &c),
+    );
+}
+
+/// Linux interpose (D5). Inside C (a child of B), `ah branch exec` of C's
+/// own child runs; `exec` of B (C's parent) and of C2 (C's sibling) exit 1,
+/// naming C.
+#[cfg(target_os = "linux")]
+#[test]
+fn tree_nested_exec_enters_only_the_subtree_interpose() {
+    let daemon = interpose_branches::SnapshotsDaemon::start("tree-subtree");
+    let fixture = TempDir::new().unwrap();
+    let (source, profile) = host_repo(fixture.path());
+    let b = interpose_root(&profile, &daemon, &source);
+    let c = interpose_inside(&profile, &daemon, &b);
+    let c2 = interpose_inside(&profile, &daemon, &b);
+    let grandchild = interpose_inside(&profile, &daemon, &c);
+    let ah_bin = env!("CARGO_BIN_EXE_ah");
+    let inside_c = |target: &str| {
+        ah_interpose(&profile, &daemon)
+            .args([
+                "branch", "exec", &c, "--", ah_bin, "branch", "exec", target, "--", "true",
+            ])
+            .reliable_output()
+            .unwrap()
+    };
+    ok("exec of C's child inside C", &inside_c(&grandchild));
+    for outside in [&b, &c2] {
+        let out = inside_c(outside);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "exec of {outside} inside C is refused: {stderr}"
+        );
+        assert!(stderr.contains(&c), "the refusal names C: {stderr}");
+    }
+    for branch in [&grandchild, &c, &c2, &b] {
+        ok("delete", &interpose_delete(&profile, &daemon, branch));
+    }
 }

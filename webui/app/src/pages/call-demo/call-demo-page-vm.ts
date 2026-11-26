@@ -9,12 +9,14 @@
 
 import { createSignal } from 'solid-js';
 import type {
+  CallDemoBrainActivity,
   CallDemoClient,
   CallDemoEvent,
   CallDemoKind,
   CallDemoPhase,
   CallDemoRing,
   CallDemoTalker,
+  CallDemoWarming,
 } from '~/lib/voice/call-demo-client';
 import type { CallPanelEntry, CallPanelTiming } from '~/components/call/CallPanel';
 
@@ -27,10 +29,14 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
   const [ring, setRing] = createSignal<CallDemoRing | null>(null);
   const [callState, setCallState] = createSignal<string>('connecting');
   const [entries, setEntries] = createSignal<CallPanelEntry[]>([]);
+  const [brain, setBrain] = createSignal<CallDemoBrainActivity[]>([]);
   const [timings, setTimings] = createSignal<CallPanelTiming[]>([]);
   const [decisions, setDecisions] = createSignal<{ turn: number; text: string }[]>([]);
   const [brief, setBrief] = createSignal('');
   const [endedReason, setEndedReason] = createSignal<string | undefined>(undefined);
+  // The pages connected to the call server, this one included: every one rings.
+  const [pagesOpen, setPagesOpen] = createSignal(1);
+  const [warming, setWarming] = createSignal<CallDemoWarming | null>(null);
   const [errors, setErrors] = createSignal<string[]>([]);
   const [talkerInCall, setTalkerInCall] = createSignal<CallDemoTalker>('minicpm');
   const [kind, setKind] = createSignal<CallDemoKind>('urgent');
@@ -39,6 +45,17 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
 
   const onEvent = (event: CallDemoEvent) => {
     switch (event.type) {
+      case 'hello':
+        if (event.pages) setPagesOpen(event.pages);
+        break;
+      case 'pages':
+        setPagesOpen(event.count);
+        break;
+      case 'warming': {
+        const { type: _type, ...state } = event;
+        setWarming(state);
+        break;
+      }
       case 'phase':
         setPhase(event.phase);
         break;
@@ -48,6 +65,7 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
         setBrief(event.brief);
         setTalkerInCall(event.talker);
         setEntries([]);
+        setBrain([]);
         setTimings([]);
         setDecisions([]);
         setEndedReason(undefined);
@@ -71,6 +89,17 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
       case 'finding':
         setEntries(list => [...list, { type: 'finding', turn: event.turn, text: event.text }]);
         break;
+      case 'brain': {
+        // One row per turn: the outcome replaces "asked" and keeps its question.
+        const { type: _type, ...activity } = event;
+        setBrain(list => {
+          const at = list.findIndex(a => a.turn === activity.turn);
+          if (at < 0) return [...list, activity];
+          const merged = { ...list[at]!, ...activity };
+          return [...list.slice(0, at), merged, ...list.slice(at + 1)];
+        });
+        break;
+      }
       case 'timing':
         setTimings(list => [...list, { turn: event.turn, what: event.what, secs: event.secs }]);
         break;
@@ -96,11 +125,14 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
     ring,
     callState,
     entries,
+    brain,
     timings,
     decisions,
     brief,
     endedReason,
     errors,
+    pagesOpen,
+    warming,
     talkerInCall,
     kind,
     setKind,

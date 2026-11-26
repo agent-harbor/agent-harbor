@@ -3084,6 +3084,25 @@ impl AgentHarborFsWinFsp {
                     }
                 }
             }
+            // `snapshot.delete`: `EBUSY` while a live branch was made from the
+            // snapshot (`AgentHarborFS-Control-Messages.md` § Operations).
+            Request::SnapshotDelete((_, req)) => {
+                let snapshot = String::from_utf8_lossy(&req.snapshot).into_owned();
+                let snapshot_id = snapshot
+                    .parse::<agentharborfs_core::SnapshotId>()
+                    .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                let response = match self.core.snapshot_delete_reclaiming(snapshot_id) {
+                    Ok(bytes_reclaimed) => Response::snapshot_delete(req.snapshot, bytes_reclaimed),
+                    Err(agentharborfs_core::FsError::Busy) => Response::error(
+                        format!("snapshot {snapshot} is in use: a live branch was made from it"),
+                        Some(16),
+                    ),
+                    Err(err) => {
+                        Response::error(format!("{:?}", err), Some(Self::fs_error_to_errno(&err)))
+                    }
+                };
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
             Request::BranchList(_) => {
                 let branches = self.core.branch_list();
                 let infos = branches

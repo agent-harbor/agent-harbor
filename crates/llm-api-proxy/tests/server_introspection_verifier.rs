@@ -10,6 +10,10 @@
 //! accepted before while the server is unreachable, and registers its CA
 //! fingerprint with the server. The scripted-hub scenarios of Q117 (stalls,
 //! `500`s, restarts, the answers file) are in `tests/device_token_hub_outage.rs`.
+//! LOSS-T-19 of `specs/Loss-Metrics.md` (milestone LSM8): a running
+//! `serve-remote` whose service token carries `account-limits:read` exports the
+//! unspent-limits-loss series from the hub's history; one whose token only
+//! writes exports none.
 //!
 //! # Mocks
 //!
@@ -118,6 +122,41 @@ impl Server {
             body["token"].as_str().expect("token").to_string(),
             body["token_id"].as_str().expect("token_id").to_string(),
         )
+    }
+
+    /// Mint a service token with `scopes` (`ah servers proxy service-token
+    /// mint --scope …`); returns the token.
+    async fn service_token_with(&self, scopes: &[&str]) -> String {
+        let (status, body) = self
+            .call(
+                reqwest::Method::POST,
+                "/service-tokens",
+                Some(json!({"name": "test-proxy", "scopes": scopes})),
+            )
+            .await;
+        assert_eq!(status, 201, "mint service token: {body}");
+        body["token"].as_str().expect("token").to_string()
+    }
+
+    /// How many history rows the server holds for `account_id`'s
+    /// `window_kind` window, read with the owner key.
+    async fn history_rows(&self, account_id: &str, window_kind: &str) -> usize {
+        let response = self
+            .http
+            .get(format!(
+                "{}/api/v1/account-limits/{}/history?window_kind={window_kind}",
+                self.url(),
+                account_id.replace(':', "%3A")
+            ))
+            .header("authorization", format!("ApiKey {}", self.owner_key))
+            .send()
+            .await
+            .expect("history request");
+        if !response.status().is_success() {
+            return 0;
+        }
+        let body: Value = response.json().await.expect("history json");
+        body["rows"].as_array().map_or(0, Vec::len)
     }
 
     /// Issue a device token for `device`; returns `(token, token_id)`.
@@ -1011,4 +1050,195 @@ async fn serve_remote_marks_its_store_and_registers_held_accounts() {
     ah_credentials::storage::save_registry(&config, &registry).await.expect("save");
     wait_for_held(&server, &["held-later"], &mut log).await;
     drop(proxy);
+}
+
+// ---------------------------------------------------------------------------
+// LOSS-T-19: the unspent-limits-loss series of a running serve-remote
+// ---------------------------------------------------------------------------
+
+const LOSS_ADMIN_TOKEN: &str = "ahadm_test_admin_token_loss_t19";
+
+/// The value of the sample `series` (name and labels, as written) in `text`.
+fn sample(text: &str, series: &str) -> Option<f64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+}
+
+/// Whether `text` holds any sample of `family`.
+fn has_samples(text: &str, family: &str) -> bool {
+    text.lines().any(|line| line.starts_with(family) && !line.starts_with('#'))
+}
+
+/// LOSS-T-19 (`specs/Loss-Metrics.md`; milestones LSM2b and LSM8). Two real
+/// `serve-remote` processes verify device tokens at the real hub; one's
+/// service token carries `account-limits:read` and `account-limits:write`,
+/// the other's only `account-limits:write`. Each serves one Claude response
+/// whose weekly window stands at 40% and resets six seconds later; each
+/// reports it to the hub. Once the hub holds the reading and the reset has
+/// passed, the first proxy's `/metrics` counts one ended window as a loss of
+/// 0.60 (the hub's history, read with its token); the second exports the two
+/// families with no sample, because the hub refuses it the read.
+///
+/// Mocks: the simulated provider (this file's header), which supplies the
+/// limit headers; everything else is real: both proxy binaries, the hub, its
+/// mint, ingest and history routes, and the clock (the reset is six seconds
+/// away, not simulated).
+#[tokio::test]
+async fn serve_remote_exports_the_unspent_limit_loss_from_the_hub() {
+    let mut log = TestLog::new("serve_remote_exports_the_unspent_limit_loss_from_the_hub");
+    let server = Server::start().await;
+    let reset_secs = chrono::Utc::now().timestamp() + 6;
+    let account_id = format!("claude:{HOST_CLAUDE_ACCOUNT}");
+    let ratio = format!(
+        "ah_llm_proxy_account_unspent_limit_loss_ratio_total{{agent=\"claude\",account=\"{HOST_CLAUDE_ACCOUNT}\",window=\"weekly\",cause=\"expired\"}}"
+    );
+    let ended = format!(
+        "ah_llm_proxy_account_windows_ended_total{{agent=\"claude\",account=\"{HOST_CLAUDE_ACCOUNT}\",window=\"weekly\",outcome=\"loss\"}}"
+    );
+
+    let mut proxies = Vec::new();
+    for (name, scopes) in [
+        (
+            "reader",
+            &["account-limits:write", "account-limits:read"][..],
+        ),
+        ("writer", &["account-limits:write"][..]),
+    ] {
+        let work = tempfile::tempdir().expect("tempdir");
+        let provider = ProviderSim::start_with(
+            work.path(),
+            Arc::new(move |_: &ObservedRequest| {
+                let mut response = SimResponse::ok();
+                response.headers.extend([
+                    (
+                        "anthropic-ratelimit-unified-7d-utilization".to_string(),
+                        "0.40".to_string(),
+                    ),
+                    (
+                        "anthropic-ratelimit-unified-7d-reset".to_string(),
+                        reset_secs.to_string(),
+                    ),
+                    (
+                        "anthropic-ratelimit-unified-7d-status".to_string(),
+                        "allowed".to_string(),
+                    ),
+                ]);
+                response
+            }),
+        )
+        .await;
+        let service = server.service_token_with(scopes).await;
+        let service_file = work.path().join("service-token");
+        std::fs::write(&service_file, format!("{service}\n")).expect("write service token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&service_file, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod");
+        }
+        let hashes = work.path().join("admin-token-hashes");
+        std::fs::write(
+            &hashes,
+            format!(
+                "# throwaway admin token\n{} ops\n",
+                DeviceToken::new(LOSS_ADMIN_TOKEN).sha256_hex()
+            ),
+        )
+        .expect("write admin hashes");
+        let mut setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+        setup.token_verifier_args = Some(vec![
+            "--token-verifier".to_string(),
+            format!("server:{}", server.url()),
+            "--server-service-token-file".to_string(),
+            service_file.display().to_string(),
+        ]);
+        setup.extra_args.extend([
+            "--admin-auth".to_string(),
+            format!("token-hashes:{}", hashes.display()),
+        ]);
+        let proxy = setup.start(&mut log, name).await;
+        let ca_pem = setup.ca_pem();
+        let (token, _) = server.device_token(&device_id()).await;
+        let session = open_capture_session(
+            proxy.addr(),
+            &ca_pem,
+            &token,
+            &json!({"ah_session_id": format!("loss-t19-{name}"), "agent": "claude"}),
+        )
+        .await;
+        assert_eq!(
+            session.status,
+            201,
+            "capture session: {}",
+            session.body_text()
+        );
+        let auth = basic(&capture_session_id(&session), &token);
+        let served = provider_request(&proxy, &ca_pem, &auth).await;
+        assert_eq!(served.status, 200, "served: {}", served.body_text());
+        proxies.push((name, proxy, ca_pem, provider, setup, work));
+    }
+
+    // The hub holds the reading, and the window has reset. The first scrape
+    // computes the counters (they are then kept for a refresh interval), so
+    // nothing is scraped before.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let stored = server.history_rows(&account_id, "weekly").await;
+        if stored > 0 && chrono::Utc::now().timestamp() > reset_secs + 1 {
+            log.line(format!(
+                "the hub holds {stored} weekly reading(s); the window has reset"
+            ));
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            log.fail(format!("the hub holds {stored} weekly readings after 60 s"));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    for (name, proxy, ca_pem, ..) in &proxies {
+        let request = format!(
+            "GET /.well-known/agent-harbor/metrics HTTP/1.1\r\nHost: proxy\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
+            bearer(LOSS_ADMIN_TOKEN)
+        );
+        let response = fetch(proxy.addr(), ca_pem, &request).await;
+        assert_eq!(
+            response.status,
+            200,
+            "{name} metrics: {}",
+            response.body_text()
+        );
+        let text = response.body_text();
+        log.line(format!("{name} metrics:\n{text}"));
+        for family in [
+            "ah_llm_proxy_account_unspent_limit_loss_ratio_total",
+            "ah_llm_proxy_account_windows_ended_total",
+        ] {
+            log.check(
+                text.contains(&format!("# TYPE {family} counter")),
+                format!("{name}: {family} is described"),
+            );
+        }
+        if *name == "reader" {
+            log.check(
+                sample(&text, &ended) == Some(1.0),
+                format!("reader: one weekly window ended as a loss ({ended})"),
+            );
+            let loss = sample(&text, &ratio).unwrap_or(-1.0);
+            log.check(
+                (loss - 0.60).abs() < 1e-9,
+                format!("reader: the loss is 0.60 of the window, got {loss}"),
+            );
+        } else {
+            for family in [
+                "ah_llm_proxy_account_unspent_limit_loss_ratio_total",
+                "ah_llm_proxy_account_windows_ended_total",
+            ] {
+                log.check(
+                    !has_samples(&text, family),
+                    format!("writer: no {family} sample without the read scope"),
+                );
+            }
+        }
+    }
 }

@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the bundled Hetzner server auction site pack
+# (specs/Extensions.md, "Site packs", SITE-AREQ2 and SITE-AREQ4; milestone SP4
+# of milestones/2026-11-17-Site-Packs.milestones.org).
+#
+# Terms posture, from a reading on 2026-11-26 of Hetzner Online's public terms:
+# the General Terms and Conditions (version 2.0.1, last updated 2026-11-17)
+# and the System Policies say nothing about automated reading of the public
+# website (their only automation clause, section 5.2, forbids using Hetzner's
+# servers for (d)DoS attacks; section 1.7 concerns the Inference API), and
+# https://www.hetzner.com/robots.txt allows `/` for every user agent. They do
+# not clearly allow automated reading, so the pack declares no more than
+# reading: `allows-reading`, with `default_mode = "read-only"` stated
+# explicitly. An agent may read the auction's public lots; it may not post
+# anything to the site.
+#
+# The pack reads; it never orders. Renting a server goes through the approval
+# and prepared-order flows (specs/Interactive-Login-Requests.md), never
+# through a pack script.
+#
+# Bundled, so signed; disabled until a person enables it (no
+# `default_enabled`).
+name = "hetzner-server-auction"
+title = "Hetzner server auction"
+version = "1.0.0"
+description = "Hetzner's public server auction as a site pack: read-only listing of the auction's lots (hardware, monthly price, datacenter). No account, no login, no ordering."
+readme = "README.md"
+
+[[site_packs]]
+name = "server-auction"
+title = "Hetzner server auction"
+class = "hosting-provider"
+domains = ["www.hetzner.com"]
+login = "none"
+terms_posture = "allows-reading"
+terms_url = "https://www.hetzner.com/legal/terms-and-conditions/"
+default_mode = "read-only"
+fixtures = ["fixtures"]
+health_check = { script = "list-lots", url = "https://www.hetzner.com/sb/" }
+
+[[site_packs.scripts]]
+name = "list-lots"
+path = "scripts/list-lots.js"
+description = "List the auction's current lots (id, CPU, RAM, disks, monthly and setup price in EUR, datacenter) from the public data the auction page itself loads. Read-only: one GET."

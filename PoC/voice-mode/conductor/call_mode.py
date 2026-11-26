@@ -74,14 +74,23 @@ _END = re.compile(
 END_REPLY_GRACE_SECS = 10.0
 DEFAULT_MAX_DURATION_SECS = 600.0
 
+# The opening's shape (window 3b, the operator, 2026-11-26: "I need to [be]
+# given a bit more context in the opening sentence"): who is calling and what
+# about, then why it matters, then the question; never a question first.
 _OPENING_URGENT = (
-    "[call opens] The user has just answered this urgent call. Speak first. In one sentence, say why "
-    "this call cannot wait, from the brief's Why now; then ask the brief's first question in one short "
-    "sentence, and end with: \"If this can wait, say later.\""
+    "[call opens] The user has just answered this urgent call and has not heard anything yet. Speak first, "
+    "now. First sentence: who is calling and what about, in plain words, from the brief's plain words or "
+    "Situation (for example: \"Hi, it's Harbor, calling about [the subject]: [what is waiting on the "
+    "user].\"). Do not ask anything in the first sentence. Then, in one sentence, why it matters and why it "
+    "cannot wait, from the brief's Why now. Then ask the brief's first question in one short sentence, in "
+    "plain words, and end with: \"If this can wait, say later.\" Name no identifier."
 )
 _OPENING_REQUEST = (
-    "[call opens] The user has just accepted this call request. Speak first. In one sentence, state the "
-    "brief's Situation; then ask the brief's first question in one short sentence."
+    "[call opens] The user has just accepted this call request and has not heard anything yet. Speak first, "
+    "now. First sentence: who is calling and what about, in plain words, from the brief's plain words or "
+    "Situation (for example: \"Hi, it's Harbor, calling about [the subject]: [what is waiting on the "
+    "user].\"). Do not ask anything in the first sentence. Then, in one sentence, why it matters. Then ask the "
+    "brief's first question in one short sentence, in plain words. Name no identifier."
 )
 
 
@@ -98,10 +107,48 @@ DECISION_CLAUSE = (
     "to end the call, say a short goodbye."
 )
 
+# The plain voice (the operator's verdict after window 2, 2026-11-26: "PR
+# numbers, etc, are meaningless in this context ... speak in terms of why
+# the decision at hand matters and what it consists of"), and one mind
+# (question 5, S3, the operator, 2026-11-26: "We want to create the
+# illusion of talking to a single brain"): speech never mentions a thinking
+# assistant or handing anything on; the talker says "Let me check" or "Let
+# me think about this", and the call keeps that promise (FOLLOW_UP below).
+PLAIN_VOICE_CLAUSE = (
+    "\n\nSpeak in plain words, as to a busy person who cannot see the brief: say why the decision matters "
+    "and what each option means for the user, from the brief's plain words when it has them. Do not read "
+    "out identifiers: pull request or issue numbers, commit hashes or revisions, file names or paths, task, "
+    "milestone or question ids, configuration keys, host names. Say what each stands for instead (\"the "
+    "change to the voice server\"), unless the user asks for the identifier itself; then give it exactly as "
+    "the brief writes it. You and everything that helps you are one mind to the user: Never mention an "
+    "assistant, an agent, a colleague or anyone you would pass a question to. When the brief does not answer "
+    "a question, say \"Let me check.\" or \"Let me think about this.\" and stop there; what you find will "
+    "reach you, and you tell it as your own: never say \"the agent\", \"the assistant\" or \"they found\"; say "
+    "\"I checked\" or just say it. When the user proposes something that is not plainly one of the brief's "
+    "options (a variant, a condition, a different framing), do not map it to an option yourself: say \"Let me "
+    "think about this.\""
+)
+
+# The call's note item (window 3b: the cascade said "The agent notes that ...").
+# The "[from the agent]" prefix is the one the pre-registered talker prompt
+# knows (notes.NOTE_TEMPLATE, which VUC-C9 pins and is not edited); the rest
+# tells the talker the finding is its own.
+CALL_NOTE_TEMPLATE = ("[from the agent] {note}\n(This is what you found yourself. Tell the user now, briefly, in "
+                      "your own words and in your own voice; never mention the agent or anyone else.)")
+OPENING_GRACE_SECS = 1.0  # the opening is not cut by speech until it has been heard this long
+
+# Every "let me check" is a promise the call keeps (S3 (ii) as the operator
+# redirected it): when the thinking assistant has nothing for that turn, this
+# reaches the talker as a finding, and the question is recorded as open.
+PROMISE = re.compile(r"\b(let me (check|think|look|find out|see)|i'?ll (check|look|find out|come back)|one moment)\b",
+                     re.IGNORECASE)
+FOLLOW_UP = ("I couldn't find that just now. Tell the user, in your own words, that you will come back to it "
+             "after the call.")
+
 
 def call_talker_instructions(name: str) -> str:
-    """The talker's instructions on a prepared call: the brief prompt plus the decision contract."""
-    return talker_instructions(name, persona=DECISION_CLAUSE, brief=True)
+    """The talker's instructions on a prepared call: the brief prompt, the decision contract and the plain voice."""
+    return talker_instructions(name, persona=DECISION_CLAUSE + PLAIN_VOICE_CLAUSE, brief=True)
 
 
 def opening_text(kind: str) -> str:
@@ -116,6 +163,55 @@ def opening_text(kind: str) -> str:
 def wants_to_end(text: str) -> bool:
     """Whether the user's words end the call (an end phrase, as a phrase of its own)."""
     return bool(text) and _END.search(text.strip()) is not None
+
+
+LATE_SECS = 0.1  # a chunk counts as late when it comes more than this after the audio before it ran out
+
+
+def talker_audio_stats(responses: dict) -> dict:
+    """How the talker's audio arrived and how often playback ran dry, for the call record.
+
+    talker_chunks: per response and overall, the chunks (count, bytes), the pace
+    (`realtime_ratio`: seconds of audio received after the first chunk per second
+    of wall time from the first chunk to the last; below 1 the talker falls behind
+    real time), and the late chunks: a chunk's lateness is the time since the
+    previous chunk arrived minus that chunk's own duration (how long playback had
+    to wait for it, had it started at once); `gaps_over_100ms` counts chunks
+    later than LATE_SECS, `max_gap_secs` is the latest.
+    server_player: the stalls (the player ran dry mid-reply and resumed) and
+    their total silence, from the conductor's own count (conductor._on_play_start).
+    """
+    per, total_count, total_bytes, late, max_late = [], 0, 0, 0, 0.0
+    audio_after_first, wall = 0.0, 0.0
+    stalls, stall_secs = 0, 0.0
+    for rid, resp in responses.items():
+        log = resp.get("chunk_log") or []
+        stalls += resp.get("stalls", 0)
+        stall_secs += resp.get("gaps", 0.0)
+        if not log:
+            continue
+        secs = [n / 2 / OUT_RATE for _t, n in log]
+        lateness = [log[i][0] - log[i - 1][0] - secs[i - 1] for i in range(1, len(log))]
+        span = log[-1][0] - log[0][0]
+        after = sum(secs[1:])
+        per.append({"response_id": rid, "kind": resp.get("kind"), "turn": resp.get("turn"), "chunks": len(log),
+                    "audio_secs": round(sum(secs), 3),
+                    "realtime_ratio": round(after / span, 3) if span > 0 else None,
+                    "late_chunks": sum(1 for x in lateness if x > LATE_SECS),
+                    "max_late_secs": round(max(lateness, default=0.0), 3),
+                    "stalls": resp.get("stalls", 0), "stall_secs": round(resp.get("gaps", 0.0), 3)})
+        total_count += len(log)
+        total_bytes += sum(n for _t, n in log)
+        late += per[-1]["late_chunks"]
+        max_late = max(max_late, per[-1]["max_late_secs"])
+        if span > 0:
+            audio_after_first += after
+            wall += span
+    return {"talker_chunks": {"count": total_count, "bytes": total_bytes, "gaps_over_100ms": late,
+                              "max_gap_secs": round(max_late, 3),
+                              "realtime_ratio": round(audio_after_first / wall, 3) if wall > 0 else None,
+                              "responses": per},
+            "server_player": {"underruns": stalls, "underrun_secs": round(stall_secs, 3)}}
 
 
 def talker_is_shared(talker) -> bool:
@@ -135,7 +231,8 @@ class CallConductor(Conductor):
     """A Conductor that runs one prepared call and reports it as page events."""
 
     def __init__(self, args, talker, stt, brain, timeline, detector, *, kind, summary, emit,
-                 max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), record=None, screen_sources=None):
+                 max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), record=None, screen_sources=None,
+                 primed=False):
         if kind not in KINDS:
             raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
         if not summary or not summary.strip():
@@ -143,6 +240,9 @@ class CallConductor(Conductor):
         # Set before Conductor.__init__, whose set-up may already mark stages.
         # Every page event also goes to the call record (call_record.py), if any.
         self.record = record
+        # The brief item is already in the talker's conversation (call_server.py
+        # prepared and warmed the talker while the call rang): Answer sends the opening only.
+        self.primed = primed
         self._page_emit = emit
         self.answered_at = None
         self.kind = kind
@@ -157,10 +257,20 @@ class CallConductor(Conductor):
         self.ended_event = asyncio.Event()
         self.refused_frames = 0
         self.decisions: list[dict] = []  # confirmed decisions, in order: {"turn", "text", "t"}
+        # Promises kept (PROMISE): the turns whose reply promised to check, the brain's
+        # outcome per turn, and what stayed open: [{"turn", "question"}], for the verdict.
+        self.promised: dict[int, str] = {}
+        self.brain_outcome: dict[int, str] = {}
+        self.open_items: list[dict] = []
         self.end_turn = None  # the turn whose words were an end phrase
         self._timers: list[asyncio.Task] = []
         self.state = None
+        self.note_template = CALL_NOTE_TEMPLATE
         super().__init__(args, talker, stt, brain, timeline, detector, screen_sources=screen_sources)
+
+    def audio_stats(self) -> dict:
+        """The talker's audio arrival and the playback's stalls (talker_audio_stats)."""
+        return talker_audio_stats(self.responses)
 
     def stt_prompt(self):
         """The STT prompt: the brief's identifiers, else the conductor's own (screen) prompt."""
@@ -183,14 +293,19 @@ class CallConductor(Conductor):
         await super()._transcribe(n, pcm)
 
     # -- lifecycle ------------------------------------------------------------
-    async def answer(self):
-        """The user answered: open the call. Sends the brief, then the opening."""
+    async def answer(self, at=None):
+        """The user answered (at `at`, default now): open the call. Sends the brief, then the opening.
+
+        `at` is when the page's Answer arrived, which may be before the call's
+        parts were ready (call_server.py warms them while it rings): the
+        opening's time counts from it, as the user hears it."""
         if self.answered or self.ended:
             return
         self.answered = True
-        self.answered_at = time.time()
+        self.answered_at = time.time() if at is None else at
         self._set_state("connected")
-        await self.talker.inject_text(brief_item(self.summary), role="system", respond=False)
+        if not self.primed:
+            await self.talker.inject_text(brief_item(self.summary), role="system", respond=False)
         self.requests.append({"kind": "opening", "turn": 0})
         await self.talker.inject_text(opening_text(self.kind), role="system", respond=True)
         if self.max_duration:
@@ -226,6 +341,23 @@ class CallConductor(Conductor):
             return
         await super().on_frame(frame)
 
+    async def barge_in(self):
+        """Speech while the talker is busy. The opening is not cut by a "hello" before it
+        has been heard (window 3b, call 1: the operator's "Hello!" cancelled it): the
+        user's words are answered after it."""
+        if any(r.get("kind") == "opening" for r in self.requests):  # asked for, not started yet
+            self.mark("opening_protected", time.time(), self.turn_no, response_id=None, heard_secs=0.0)
+            return
+        for rid, resp in self.responses.items():
+            if resp.get("kind") != "opening" or resp.get("interrupted"):
+                continue
+            heard = self.player.played_ms(rid) / 1000
+            playing = not resp.get("done") or self.player.current == rid or self.player.queued_bytes > 0
+            if playing and heard < OPENING_GRACE_SECS:
+                self.mark("opening_protected", time.time(), self.turn_no, response_id=rid, heard_secs=heard)
+                return
+        await super().barge_in()
+
     async def talker_loop(self):
         await super().talker_loop()
         if self.answered and not self.ended:
@@ -239,6 +371,8 @@ class CallConductor(Conductor):
 
     def mark(self, stage, t=None, turn=None, **data):
         event = super().mark(stage, t, turn, **data)
+        if self.record is not None:
+            self.record.trace(event)
         if self.answered and not self.ended:
             self._forward(stage, event)
         return event
@@ -268,6 +402,8 @@ class CallConductor(Conductor):
             if text:
                 self.emit({"type": "transcript", "role": "assistant", "turn": event.get("turn"),
                            "kind": event.get("kind"), "text": text, "interrupted": bool(event.get("cut"))})
+            if event.get("kind") == "reply" and event.get("turn") and PROMISE.search(text):
+                self._promise(event["turn"])
         elif stage == "talker_audible_playback":
             # Per-turn latency (what the demo is for: the pace of the conversation):
             # end of speech (the VAD's) -> the first audible sample of the reply or the finding.
@@ -281,7 +417,50 @@ class CallConductor(Conductor):
                                "secs": round(event["t"] - eos, 3)})
         elif stage == "note_injected":
             self.emit({"type": "finding", "turn": event.get("turn"), "text": event.get("text")})
-        elif stage == "brain_done" and event.get("decision"):
+        elif stage == "brain_sent":
+            # The thinking assistant's activity, shown live on the page (window 2:
+            # the operator could not tell whether it did anything).
+            asked = [(self.turns.get(n) or {}).get("text") or "" for n in event.get("turns") or []]
+            self.emit({"type": "brain", "turn": event.get("turn"), "state": "asked",
+                       "question": " ".join(a for a in asked if a).strip()})
+        elif stage == "brain_done":
+            turn = event.get("turn")
+            if turn:
+                self.brain_outcome[turn] = "finding" if event.get("note") else "nothing"
+                if turn in self.promised and not event.get("note"):
+                    self._keep_promise(turn)
+            outcome = {"type": "brain", "turn": event.get("turn"), "secs": round(event.get("secs") or 0.0, 3)}
+            if event.get("status") not in (None, "completed"):
+                outcome.update(state="failed", status=event.get("status"))
+            elif event.get("note"):
+                outcome.update(state="finding", text=event["note"])
+            else:
+                outcome.update(state="nothing")
+            self.emit(outcome)
+            self._decision(event)
+        elif stage == "brain_note_dropped":
+            self.emit({"type": "brain", "turn": event.get("turn"), "state": "dropped", "text": event.get("note")})
+
+    def _promise(self, turn):
+        """The reply to `turn` promised to check: keep it if the brain already had nothing."""
+        if turn in self.promised:
+            return
+        self.promised[turn] = (self.turns.get(turn) or {}).get("text") or ""
+        if self.brain_outcome.get(turn) == "nothing":
+            self._keep_promise(turn)
+
+    def _keep_promise(self, turn):
+        """Nothing was found for a promised check: say so in the one voice, and record it as open."""
+        if any(o["turn"] == turn for o in self.open_items):
+            return
+        item = {"turn": turn, "question": self.promised.get(turn, "")}
+        self.open_items.append(item)
+        self.emit({"type": "open", **item})
+        self._schedule_note(FOLLOW_UP, turn)
+        asyncio.get_running_loop().create_task(self.maybe_deliver())
+
+    def _decision(self, event):
+        if event.get("decision"):
             # The decision contract: the brain reports a decision only after
             # the user's OK to its read-back (../brain/brain.py, CALL_BRIEF).
             decision = {"turn": event.get("turn"), "text": event["decision"], "t": event["t"]}

@@ -111,16 +111,7 @@ impl BundleArgs {
             return self.run_list(&bundles);
         }
 
-        // The one discovery rule every repository-scoped command shares
-        // (`config_core::paths::discover_repo_root` behind it), so the bundle
-        // is packed from the repository whose `.agents/` declared it.
-        let repo_root = crate::config_commands::config_repo_root(repo).ok_or_else(|| {
-            anyhow::anyhow!(
-                "the working directory is in no version-control repository, and `ah bundle` \
-                 resolves its patterns against one; run it inside a repository or pass \
-                 `--repo <path>`"
-            )
-        })?;
+        let repo_root = bundle_repo_root(repo)?;
 
         let name_glob = self
             .name
@@ -136,26 +127,12 @@ impl BundleArgs {
             );
         }
 
-        // A pattern that matches no file is a document the bundle's reader
-        // silently never sees (a renamed file, a typo, the wrong repository).
-        // specs/Spec-Writing.md: "a bundle whose `include` or `primer` pattern
-        // matches no file is refused rather than packed without that
-        // document". Every selected bundle is checked before any is packed,
-        // so a refused selection writes nothing at all.
-        let mut refusals = Vec::new();
-        for (bundle_name, bundle_config) in &selected {
-            let unmatched = unmatched_patterns(bundle_config, &repo_root)?;
-            if !unmatched.is_empty() {
-                refusals.push(format!("bundle {bundle_name:?}: {}", unmatched.join(", ")));
-            }
-        }
-        if !refusals.is_empty() {
-            anyhow::bail!(
-                "refusing to pack: these patterns match no file under {}:\n  {}",
-                repo_root.display(),
-                refusals.join("\n  ")
-            );
-        }
+        // Every selected bundle is checked before any is packed, so a refused
+        // selection writes nothing at all.
+        refuse_unmatched_patterns(
+            selected.iter().map(|(name, cfg)| (name.as_str(), *cfg)),
+            &repo_root,
+        )?;
 
         for (bundle_name, bundle_config) in &selected {
             let output = pack_bundle(
@@ -165,7 +142,7 @@ impl BundleArgs {
                 self.format,
                 self.max_tokens,
             )?;
-            self.write_output(bundle_name, bundle_config, &output)?;
+            self.write_output(bundle_name, bundle_config, &output, &repo_root)?;
         }
 
         Ok(())
@@ -202,7 +179,13 @@ impl BundleArgs {
     }
 
     #[allow(clippy::disallowed_methods)]
-    fn write_output(&self, name: &str, cfg: &BundleConfig, content: &str) -> Result<()> {
+    fn write_output(
+        &self,
+        name: &str,
+        cfg: &BundleConfig,
+        content: &str,
+        repo_root: &Path,
+    ) -> Result<()> {
         if self.stdout {
             print!("{content}");
             return Ok(());
@@ -217,7 +200,11 @@ impl BundleArgs {
         let out_path = if let Some(ref p) = self.out {
             p.clone()
         } else {
-            let dir = self.out_dir.clone().unwrap_or_else(|| PathBuf::from(".ah/bundles"));
+            // The default is the repository's bundle cache (specs/CLI/ai-workflow.md,
+            // `--out-dir`: "default: repo bundle cache dir"), not `.ah/bundles`
+            // under whatever directory the command ran in. An explicit
+            // `--out-dir` stays relative to the working directory, like `--out`.
+            let dir = self.out_dir.clone().unwrap_or_else(|| repo_root.join(".ah/bundles"));
             std::fs::create_dir_all(&dir)
                 .with_context(|| format!("cannot create bundle output dir {}", dir.display()))?;
             dir.join(format!("{name}.{ext}"))
@@ -248,6 +235,59 @@ impl BundleArgs {
 
         Ok(())
     }
+}
+
+/// The repository a bundle's `include` and `primer` patterns are relative to:
+/// `--repo` when given, otherwise the nearest version-control root at or above
+/// the working directory (`specs/Configuration.md` § "Repository discovery").
+///
+/// Every consumer that packs a bundle (`ah bundle`, `ah ask --attach-bundle`)
+/// resolves it here, through the one discovery rule every repository-scoped
+/// command shares (`config_core::paths::discover_repo_root` behind
+/// [`crate::config_commands::config_repo_root`]), so a bundle is packed from the
+/// repository whose `.agents/` declared it. A `--repo` that is not a directory
+/// is reported as a missing repository, not as patterns that match no file.
+pub fn bundle_repo_root(repo: Option<&str>) -> Result<PathBuf> {
+    let root = crate::config_commands::config_repo_root(repo).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the working directory is in no version-control repository, and bundles \
+             resolve their patterns against one; run inside a repository or pass \
+             `--repo <path>`"
+        )
+    })?;
+    if !root.is_dir() {
+        anyhow::bail!("repository not found: {} (named by --repo)", root.display());
+    }
+    Ok(root)
+}
+
+/// Refuse `bundles` when any `include` or `primer` pattern of any of them
+/// matches no file under `root`, naming every such pattern per bundle.
+///
+/// A pattern that matches no file is a document the bundle's reader silently
+/// never sees (a renamed file, a typo, the wrong repository).
+/// specs/Spec-Writing.md: "a bundle whose `include` or `primer` pattern matches
+/// no file is refused rather than packed without that document". Callers check
+/// every bundle they are about to pack before packing any.
+pub fn refuse_unmatched_patterns<'a>(
+    bundles: impl IntoIterator<Item = (&'a str, &'a BundleConfig)>,
+    root: &Path,
+) -> Result<()> {
+    let mut refusals = Vec::new();
+    for (bundle_name, bundle_config) in bundles {
+        let unmatched = unmatched_patterns(bundle_config, root)?;
+        if !unmatched.is_empty() {
+            refusals.push(format!("bundle {bundle_name:?}: {}", unmatched.join(", ")));
+        }
+    }
+    if !refusals.is_empty() {
+        anyhow::bail!(
+            "refusing to pack: these patterns match no file under {}:\n  {}",
+            root.display(),
+            refusals.join("\n  ")
+        );
+    }
+    Ok(())
 }
 
 /// Select bundle configs whose names match a glob pattern.
@@ -869,5 +909,76 @@ max-tokens = 50000
             written.is_empty(),
             "a refused selection writes no bundle; found {written:?}"
         );
+    }
+
+    // ── the default output dir is the repository's bundle cache ─────────
+    // specs/CLI/ai-workflow.md, `ah bundle --out-dir`: "default: repo bundle
+    // cache dir". Without `--out`/`--out-dir`/`--stdout` the bundle goes to
+    // `<repo>/.ah/bundles/<name>.md`, not to `.ah/bundles/` under whatever
+    // directory the command happened to run in. The bundle name is unique to
+    // this test; a stray copy written under the working directory (the
+    // pre-fix behaviour) is removed before asserting, so a red run does not
+    // leave files in the source tree.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn bundle_default_output_goes_to_the_repository_bundle_cache() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("doc.md"), "CACHED-DOC\n").unwrap();
+        let name = "default-out-dir-regression-probe";
+        let stray = std::env::current_dir().unwrap().join(".ah/bundles").join(format!("{name}.md"));
+        let config = config_with_bundles(serde_json::json!({
+            "default-out-dir-regression-probe": { "include": ["doc.md"] }
+        }));
+        let args = BundleArgs {
+            out: None,
+            ..bundle_args(name, Path::new("unused"))
+        };
+
+        let result = args.run(&config, Some(repo.path().to_str().unwrap())).await;
+        let wrote_stray = stray.exists();
+        if wrote_stray {
+            std::fs::remove_file(&stray).unwrap();
+        }
+        result.expect("packing into the default output dir succeeds");
+
+        let expected = repo.path().join(".ah/bundles").join(format!("{name}.md"));
+        assert!(
+            !wrote_stray,
+            "the bundle was written under the working directory ({})",
+            stray.display()
+        );
+        assert!(
+            std::fs::read_to_string(&expected)
+                .map(|packed| packed.contains("CACHED-DOC"))
+                .unwrap_or(false),
+            "the bundle is written to the repository's cache, {}",
+            expected.display()
+        );
+    }
+
+    // ── a --repo that does not exist is reported as such ────────────────
+    // A mistyped `--repo` used to surface as "these patterns match no file
+    // under <path>", which sends the user looking for missing documents
+    // rather than at the flag.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn bundle_with_a_nonexistent_repo_says_the_repository_is_missing() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("no-such-repo");
+        let out = parent.path().join("out.md");
+        let config = config_with_bundles(serde_json::json!({
+            "probe": { "include": ["doc.md"] }
+        }));
+
+        let err = bundle_args("probe", &out)
+            .run(&config, Some(missing.to_str().unwrap()))
+            .await
+            .expect_err("a nonexistent --repo is refused");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("repository not found") && message.contains("no-such-repo"),
+            "the error names the missing repository; got: {message}"
+        );
+        assert!(!out.exists(), "nothing is written");
     }
 }

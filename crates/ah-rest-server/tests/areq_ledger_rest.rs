@@ -170,6 +170,17 @@ async fn session_with_labels(harness: &RestHarness, labels: &[(&str, &str)]) -> 
         .expect("session id")
 }
 
+/// A session of the Manager as the server launches one: it carries the role
+/// label and its execution contract names the Manager as its launch caller,
+/// which is what the Manager routes check (a label alone is a worker's).
+async fn launched_manager_session(harness: &RestHarness, role: &str) -> String {
+    let session = session_with_labels(harness, &[("ah.manager.role", role)]).await;
+    ah_rest_server::test_harness::record_manager_launch(harness.db.as_ref(), &session, role)
+        .await
+        .expect("record the Manager's launch contract");
+    session
+}
+
 async fn get(client: &Client, url: String) -> Value {
     let response = client.get(&url).send().await.expect("GET");
     assert_eq!(response.status(), StatusCode::OK, "{url}");
@@ -337,7 +348,7 @@ async fn conversations_start_reply_settle_and_reopen_over_rest() {
 
     // The Manager answers (as `ah agent conversation reply` posts it, with
     // its session's capability token: the author comes from the token).
-    let manager_session = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let manager_session = launched_manager_session(&harness, "evaluation").await;
     let manager_token = harness
         .sdk_tokens
         .mint_session_capability_token(&manager_session, &[])
@@ -463,8 +474,22 @@ async fn only_the_managers_session_posts_manager_turns() {
         .unwrap();
     assert_eq!(by_worker.status(), StatusCode::FORBIDDEN);
 
+    // A worker that carries the Manager's role label is not the Manager: a task
+    // launch can set any label, so the route checks the session's execution
+    // contract (the server's Manager launch is its only writer of the caller).
+    let spoofer = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let spoofer_token = harness.sdk_tokens.mint_session_capability_token(&spoofer, &[]).unwrap();
+    let by_spoofer = client
+        .post(format!("{base}/{id}/turns"))
+        .header("authorization", format!("AhSessionToken {spoofer_token}"))
+        .json(&json!({ "text": "I carry the label" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(by_spoofer.status(), StatusCode::FORBIDDEN);
+
     // The Manager's session starts one: its message is a Manager turn, origin event.
-    let manager = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let manager = launched_manager_session(&harness, "evaluation").await;
     let token = harness.sdk_tokens.mint_session_capability_token(&manager, &[]).unwrap();
     let started: Value = client
         .post(&base)

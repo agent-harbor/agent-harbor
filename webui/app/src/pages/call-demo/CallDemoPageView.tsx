@@ -81,6 +81,26 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
         </span>
       </section>
 
+      <Show when={vm.warming()}>
+        {w => (
+          <p class="text-sm text-secondary" data-testid="call-demo-warming">
+            {w().state === 'preparing'
+              ? 'Preparing the call: warming the voice…'
+              : w().state === 'ready'
+                ? `The call is ready (prepared in ${(w().secs ?? 0).toFixed(1)} s).`
+                : `Preparing the call failed: ${w().error ?? 'unknown error'}`}
+          </p>
+        )}
+      </Show>
+      <Show when={vm.pagesOpen() > 1}>
+        <p
+          class="rounded-md border border-default p-2 text-sm text-secondary"
+          data-testid="call-demo-pages"
+        >
+          This page is open in {vm.pagesOpen()} tabs or windows, and every one rings. Answer in one;
+          close the others.
+        </p>
+      </Show>
       <Show when={vm.errors().length > 0}>
         <ul
           class="rounded-lg border border-status-error p-3 text-sm text-status-error"
@@ -109,6 +129,7 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
           endedReason={vm.endedReason()}
           talker={vm.talkerInCall()}
           entries={vm.entries()}
+          brain={vm.brain()}
           timings={vm.timings()}
           decisions={vm.decisions()}
           brief={vm.brief()}

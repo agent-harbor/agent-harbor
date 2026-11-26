@@ -159,6 +159,15 @@ plus `branch_id`:
 - `cleanup_token` — provider-prefixed teardown handle. It is a convenience
   mirror of the durable ledger obligation, **not** the sole record: a crashed
   caller's branch is still reclaimed by the reaper even if the token is lost.
+- `interpose` — present only for an AgentHarborFS interpose branch:
+  `{ "endpoint": "<daemon socket>", "branch_id": "<daemon branch id>" }`, the
+  binding `ah branch exec` binds to ([Branches isolated by process
+  interposition](#branches-isolated-by-process-interposition)). The branch's
+  working-copy record keeps the same binding, so `exec`, `enter`, `delete`
+  and `ah snapshot create --branch` reach the branch through that endpoint;
+  interposition is never inferred from `exec_path`. For such a branch
+  `exec_path` is where the daemon keeps the branch's upper layer (or the
+  source path, when the daemon reports no separate one).
 
 **Stacking with `ah sandbox` and `ah <agent>`.** `ah branch` composes with
 process isolation and agent launchers just as `ah agent branch` does — a branch
@@ -436,9 +445,24 @@ daemon. `ah branch exec` therefore runs `CMD` bound to the branch:
 - The binding belongs to the branch, not to the launcher. The daemon keeps
   serving an interpose branch made by `ah branch create` after `ah branch
 create` exits. It stops when `ah branch delete` reclaims the branch.
+  `delete` deletes it without force: while a live process is bound to the
+  branch the daemon refuses (`EBUSY`), the branch stays, and `ah branch
+  delete` exits `1` naming it. A branch whose daemon is gone went with it,
+  and `delete` only discharges its record. Each interpose branch made by
+  `ah branch create` has a daemon session of its own on this host, which
+  serves it, the branches made inside it and their snapshots; creating
+  another interpose branch, of this source or another, starts another
+  session and ends none. The session ends when `ah branch delete` or
+  `ah snapshot delete` removes the last branch or snapshot it holds, and
+  its runtime directory (the daemon's socket, status and log) is removed
+  with it.
 - The binding is filesystem isolation only, not a sandbox. A nested
   `ah sandbox` or `ah <agent>` inside `CMD` stays in the branch and binds every
-  process it starts.
+  process it starts. Paths outside the source are the host's: a bound process
+  reads and writes them as an unbound one would (the branch's path policy
+  makes everything outside the source a writable carve-out), so a nested `ah`
+  keeps its ledger and logs where it always does. A sandbox narrows that for
+  the processes it starts.
 
 `ah branch enter`, `ah branch create --exec` and the `[branch] post-create`
 hook use the same launcher, so each of them runs bound in an interpose branch.
@@ -463,16 +487,17 @@ apply. A branch created under `CMD` is a child of `X`
 the others are extensions or legacy aliases that readers should treat as
 fallbacks:
 
-| Variable                    | Value                                                                                                                                                                                                  |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `AH_BRANCH_ID`              | the branch id                                                                                                                                                                                          |
-| `AH_BRANCH_PATH`            | where the working copy is **visible** — the working directory                                                                                                                                          |
-| `AH_SNAPSHOT_PROVIDER`      | `git`, `zfs`, `btrfs` or `agentharborfs`; **unset** for any other value, because `none` would disable snapshotting rather than mean "unknown"                                                          |
-| `AH_BRANCH_EXEC_PATH`       | legacy alias: where the **provider** created the working copy. Equal to `AH_BRANCH_PATH` unless the view is bound over the source path, in which case a snapshot of this branch must resolve this path |
-| `AH_BRANCH_EXEC_INODE`      | extension: `<device>:<inode>` of the provider's working copy as the exporting launcher saw it — what a nested launch confirms a branch used at its own path against                                    |
-| `AH_BRANCH_PROVIDER`        | legacy alias: the raw provider name, including `pending` and `none`                                                                                                                                    |
-| `AH_BRANCH_TASK_ID`         | the git task branch `--task-id` checked out, when there is one                                                                                                                                         |
-| `AH_SNAPSHOT_CLEANUP_TOKEN` | **removed** — it belongs to whichever workspace an outer launcher prepared                                                                                                                             |
+| Variable                    | Value                                                                                                                                                                                                                                                                                           |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AH_BRANCH_ID`              | the branch id                                                                                                                                                                                                                                                                                   |
+| `AH_BRANCH_PATH`            | where the working copy is **visible** — the working directory                                                                                                                                                                                                                                   |
+| `AH_SNAPSHOT_PROVIDER`      | `git`, `zfs`, `btrfs` or `agentharborfs`; **unset** for any other value, because `none` would disable snapshotting rather than mean "unknown"                                                                                                                                                   |
+| `AH_BRANCH_EXEC_PATH`       | legacy alias: where the **provider** created the working copy. Equal to `AH_BRANCH_PATH` unless the view is bound over the source path, in which case a snapshot of this branch must resolve this path                                                                                          |
+| `AH_BRANCH_EXEC_INODE`      | extension: `<device>:<inode>` of the provider's working copy as the exporting launcher saw it — what a nested launch confirms a branch used at its own path against                                                                                                                             |
+| `AH_BRANCH_PROVIDER`        | legacy alias: the raw provider name, including `pending` and `none`                                                                                                                                                                                                                             |
+| `AH_BRANCH_TASK_ID`         | the git task branch `--task-id` checked out, when there is one                                                                                                                                                                                                                                  |
+| `AH_SNAPSHOT_CLEANUP_TOKEN` | **removed** — it belongs to whichever workspace an outer launcher prepared                                                                                                                                                                                                                      |
+| `AH_BRANCH_BINDING`         | extension: `interpose` in a process bound to an AgentHarborFS interpose branch (with `AGENTHARBORFS_INTERPOSE_SOCKET` and `AGENTHARBORFS_BRANCH_ID` naming the binding); **removed** for every other branch. A nested launch confirms it by the shim being loaded into it, not by the variables |
 
 **Exit status.**
 

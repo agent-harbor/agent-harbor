@@ -685,6 +685,7 @@ dependencies = [
  "agentharborfs-proto",
  "ah-ipc",
  "ah-process-output",
+ "ah-unix-image",
  "ah-win-device-map",
  "ah-win-image",
  "ah-win-short-names",
@@ -1218,6 +1219,7 @@ dependencies = [
  "ashpd",
  "async-trait",
  "block2 0.6.2",
+ "chrono",
  "config-core",
  "dirs 5.0.1",
  "futures",
@@ -1569,6 +1571,7 @@ dependencies = [
  "ah-test-process-tree",
  "ah-tui",
  "ah-tui-multiplexer",
+ "ah-unix-image",
  "ah-vault",
  "ah-vault-crypto",
  "ah-vault-sync-client",
@@ -5203,6 +5206,13 @@ dependencies = [
  "tokio",
  "tracing",
  "which 8.0.3",
+]
+
+[[package]]
+name = "ah-unix-image"
+version = "0.6.17"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

@@ -1,0 +1,671 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The daemon's half of "the daemon is the only writer of `daemon.sqlite`" for
+//! the session registry (RA-M1b S2,
+//! `milestones/2026-11-25-Single-Instance-Work.milestones.org`).
+//!
+//! A wrapper sends a [`SessionWriteRequest`] (`crate::session_write`) over the
+//! control socket; this module performs it with the same [`RunSessions`] code
+//! the wrapper runs when it writes the file itself, on the daemon's pool. The
+//! daemon:
+//!
+//! - checks the request names **its** database, so a test's file or a
+//!   supervisor's other one is written by the process that holds it, not by a
+//!   daemon that does not own it;
+//! - keeps one [`RunSessions`] per run for the run's life, because the run's
+//!   state is part of the rules: the children a parent must not end over, the
+//!   Git baselines still being captured, the suspension after a lock timeout.
+//!   The wrapper sends its child set with every request, so a daemon that
+//!   restarted mid-run rebuilds it, and forgets a run once it has ended and
+//!   no baseline is pending (or after [`IDLE_RUN`] without a request);
+//! - opens its pool lazily, on the first request that needs it, so a daemon
+//!   nobody registers a run through holds no extra descriptors
+//!   (`daemon::nofile`), and shares that one pool across every run.
+//!
+//! It tolerates a pinned wrapper that still writes the file directly: that
+//! wrapper's writes and this module's are ordinary SQLite writers of one WAL
+//! file, serialised by SQLite's lock with the busy handler both pools carry.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ah_core::db::DatabaseManager;
+use tokio::sync::{OnceCell, RwLock};
+use tracing::{debug, warn};
+
+use crate::run_sessions::{LaunchRunDescriptor, RunSessions};
+use crate::session_write::{
+    LaunchWire, SESSION_WRITE_PROTOCOL_VERSION, SessionOp, SessionWriteReply, SessionWriteRequest,
+};
+
+/// How long a run's state is kept with no request for it. A wrapper that is
+/// killed cannot end its run, so its entry would otherwise stay for the life
+/// of the daemon. An hour is longer than any pause inside a run, and a run
+/// that outlives it is rebuilt by its next request.
+const IDLE_RUN: Duration = Duration::from_secs(60 * 60);
+
+/// One run's state in the daemon.
+struct Entry {
+    runs: Arc<RwLock<RunSessions>>,
+    /// The launch baseline wait this copy was last told.
+    applied_wait_ms: Option<u64>,
+    last_used: Instant,
+}
+
+/// Performs wrappers' session-registry writes on the daemon's database.
+pub struct DaemonSessionWriter {
+    /// The daemon's database, absolute.
+    database: PathBuf,
+    /// The one pool every run's copy writes on, opened on first use.
+    manager: OnceCell<DatabaseManager>,
+    runs: tokio::sync::Mutex<HashMap<String, Entry>>,
+}
+
+impl DaemonSessionWriter {
+    /// A writer for the daemon whose database is `database`.
+    #[must_use]
+    pub fn new(database: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            database: std::path::absolute(database).unwrap_or_else(|_| database.to_path_buf()),
+            manager: OnceCell::new(),
+            runs: tokio::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The closure the control socket carries: JSON request in, JSON
+    /// [`SessionWriteReply`] out. Every failure is a reply, so the `Err` side
+    /// (a daemon that cannot answer at all) is never used.
+    #[must_use]
+    pub fn into_control_writer(self: Arc<Self>) -> ah_server::rpc::server::SessionWriter {
+        Arc::new(move |payload: Vec<u8>| {
+            let writer = self.clone();
+            Box::pin(async move {
+                // The proxy's session account ledger sends its writes through
+                // the same request (RA-M1b S3b); its payload carries a
+                // `ledger_version` field no registry request has.
+                if llm_api_proxy::session_ledger_wire::is_ledger_payload(&payload) {
+                    let reply = writer.perform_ledger(&payload).await;
+                    return serde_json::to_vec(&reply)
+                        .map_err(|error| format!("encode the ledger write reply: {error}"));
+                }
+                let reply = writer.perform(&payload).await;
+                serde_json::to_vec(&reply)
+                    .map_err(|error| format!("encode the session write reply: {error}"))
+            })
+        })
+    }
+
+    /// Perform the proxy ledger write `payload` carries
+    /// ([`llm_api_proxy::session_ledger_wire`]).
+    pub async fn perform_ledger(
+        &self,
+        payload: &[u8],
+    ) -> llm_api_proxy::session_ledger_wire::LedgerReply {
+        use llm_api_proxy::session_ledger_wire::{
+            LEDGER_PROTOCOL_VERSION, LedgerReply, LedgerRequest, perform,
+        };
+        let request: LedgerRequest = match serde_json::from_slice(payload) {
+            Ok(request) => request,
+            Err(error) => {
+                return LedgerReply::Unsupported(format!(
+                    "this daemon cannot decode the ledger write: {error}"
+                ));
+            }
+        };
+        if request.ledger_version != LEDGER_PROTOCOL_VERSION {
+            return LedgerReply::Unsupported(format!(
+                "this daemon speaks ledger protocol {LEDGER_PROTOCOL_VERSION}, the request is \
+                 version {}",
+                request.ledger_version
+            ));
+        }
+        if !same_file(&request.database, &self.database) {
+            return LedgerReply::Unsupported(format!(
+                "this daemon owns {}, not {}",
+                self.database.display(),
+                request.database.display()
+            ));
+        }
+        if matches!(
+            request.op,
+            llm_api_proxy::session_ledger_wire::LedgerOp::Hello
+        ) {
+            return LedgerReply::Done;
+        }
+        let manager = match self.manager().await {
+            Ok(manager) => manager,
+            Err(message) => return LedgerReply::Unsupported(message),
+        };
+        perform(&request, manager.database()).await
+    }
+
+    /// Perform the write `payload` carries.
+    pub async fn perform(&self, payload: &[u8]) -> SessionWriteReply {
+        let unsupported = |message: String| SessionWriteReply::Unsupported { message };
+        let request: SessionWriteRequest = match serde_json::from_slice(payload) {
+            Ok(request) => request,
+            Err(error) => {
+                return unsupported(format!(
+                    "this daemon cannot decode the session write: {error}"
+                ));
+            }
+        };
+        if request.version != SESSION_WRITE_PROTOCOL_VERSION {
+            return unsupported(format!(
+                "this daemon speaks session-write protocol {SESSION_WRITE_PROTOCOL_VERSION}, the \
+                 request is version {}",
+                request.version
+            ));
+        }
+        if !same_file(&request.database, &self.database) {
+            return unsupported(format!(
+                "this daemon owns {}, not {}",
+                self.database.display(),
+                request.database.display()
+            ));
+        }
+        if matches!(request.op, SessionOp::Hello) {
+            return SessionWriteReply::Done;
+        }
+        let manager = match self.manager().await {
+            Ok(manager) => manager,
+            Err(message) => return unsupported(message),
+        };
+        let ends_run = request.op.ends_run();
+        let run_id = request.run_id.clone();
+        let entry = self.entry_for(&manager, &request).await;
+        let reply = {
+            let runs = entry.read().await;
+            runs.remember_reviewers(&request.reviewers);
+            execute(&runs, request.op).await
+        };
+        if ends_run {
+            self.forget_if_finished(&run_id).await;
+        }
+        reply
+    }
+
+    /// The daemon's pool, opened on first use.
+    async fn manager(&self) -> Result<DatabaseManager, String> {
+        self.manager
+            .get_or_try_init(|| async {
+                let url = format!("sqlite:{}", self.database.display());
+                DatabaseManager::with_path_and_migration_lock_wait(
+                    &url,
+                    ah_local_db::MigrationLockWait::AtMost(
+                        crate::run_sessions::launch_database_lock_wait(),
+                    ),
+                )
+                .await
+                .map_err(|error| {
+                    format!(
+                        "the daemon could not open its session database {}: {error:#}",
+                        self.database.display()
+                    )
+                })
+            })
+            .await
+            .cloned()
+    }
+
+    /// The run's copy, created on its first request, with the baseline wait
+    /// the wrapper last said applied.
+    async fn entry_for(
+        &self,
+        manager: &DatabaseManager,
+        request: &SessionWriteRequest,
+    ) -> Arc<RwLock<RunSessions>> {
+        let now = Instant::now();
+        let (runs, needs_wait) = {
+            let mut table = self.runs.lock().await;
+            // Forget what nothing has asked for in a long time, and holds no
+            // baseline: a wrapper that was killed never ends its run.
+            table.retain(|run, entry| {
+                let idle = now.duration_since(entry.last_used) > IDLE_RUN;
+                let finished_baseline = entry
+                    .runs
+                    .try_read()
+                    .map(|runs| !runs.has_pending_baselines())
+                    .unwrap_or(false);
+                let keep = !(idle && finished_baseline);
+                if !keep {
+                    debug!(
+                        component = "ah-cli",
+                        operation = "session_writer",
+                        run_id = %run,
+                        "forgetting an idle run"
+                    );
+                }
+                keep
+            });
+            let entry = table.entry(request.run_id.clone()).or_insert_with(|| Entry {
+                runs: Arc::new(RwLock::new(RunSessions::from_manager(
+                    manager.clone(),
+                    &self.database,
+                    &request.run_id,
+                ))),
+                applied_wait_ms: None,
+                last_used: now,
+            });
+            entry.last_used = now;
+            let needs_wait = request
+                .launch_baseline_wait_ms
+                .filter(|wanted| entry.applied_wait_ms != Some(*wanted));
+            if let Some(wanted) = needs_wait {
+                entry.applied_wait_ms = Some(wanted);
+            }
+            (entry.runs.clone(), needs_wait)
+        };
+        if let Some(millis) = needs_wait {
+            runs.write()
+                .await
+                .wait_for_launch_baselines_at_most(Duration::from_millis(millis));
+        }
+        runs
+    }
+
+    /// Drop the run's copy once it has ended, unless a Git baseline of one of
+    /// its sessions is still being captured (the session's end finishes it).
+    async fn forget_if_finished(&self, run_id: &str) {
+        let mut table = self.runs.lock().await;
+        let finished = match table.get(run_id) {
+            Some(entry) => {
+                entry.runs.try_read().map(|runs| !runs.has_pending_baselines()).unwrap_or(false)
+            }
+            None => false,
+        };
+        if finished {
+            table.remove(run_id);
+        }
+    }
+
+    /// How many runs the daemon holds state for, for the tests.
+    #[cfg(test)]
+    pub(crate) async fn runs_held(&self) -> usize {
+        self.runs.lock().await.len()
+    }
+}
+
+/// Run one operation on the run's copy and describe the outcome.
+async fn execute(runs: &RunSessions, op: SessionOp) -> SessionWriteReply {
+    match op {
+        SessionOp::Hello => SessionWriteReply::Done,
+        SessionOp::RegisterRun {
+            summary,
+            repo_root,
+            agent,
+            reviewers,
+        } => {
+            runs.register_run(&summary, &repo_root, agent, &reviewers).await;
+            SessionWriteReply::Done
+        }
+        SessionOp::TryRegisterLaunch { descriptor } => {
+            let borrowed = descriptor_of(&descriptor);
+            result_reply(runs.try_register_launch(&borrowed).await)
+        }
+        SessionOp::RegisterReviewers {
+            reviewers,
+            workspace,
+            agent,
+        } => {
+            runs.register_reviewers(&reviewers, &workspace, agent).await;
+            SessionWriteReply::Done
+        }
+        SessionOp::RegisterReviewer {
+            reviewer,
+            workspace,
+            console_log,
+            agent,
+        } => {
+            runs.register_reviewer(&reviewer, &workspace, console_log.as_deref(), agent)
+                .await;
+            SessionWriteReply::Done
+        }
+        SessionOp::SetReviewerState { reviewer, state } => {
+            runs.set_reviewer_state(&reviewer, state.into()).await;
+            SessionWriteReply::Done
+        }
+        SessionOp::FinishReviewer { reviewer, outcome } => {
+            runs.finish_reviewer(&reviewer, outcome.into()).await;
+            SessionWriteReply::Done
+        }
+        SessionOp::ReviewerWorkEnded { reviewer } => {
+            runs.reviewer_work_ended(&reviewer).await;
+            SessionWriteReply::Done
+        }
+        SessionOp::FinishRun {
+            outcome,
+            children_released,
+            pending_phases,
+        } => {
+            let phases: Vec<&str> = pending_phases.iter().map(String::as_str).collect();
+            runs.finish_run_with_phases(outcome.into(), children_released, &phases).await;
+            SessionWriteReply::Done
+        }
+        SessionOp::EndRunDormant { end } => {
+            runs.end_run_dormant(end).await;
+            SessionWriteReply::Done
+        }
+        SessionOp::SpawnedBy => SessionWriteReply::Strings {
+            values: runs.spawned_by().await,
+        },
+        SessionOp::RunStatus => SessionWriteReply::Status {
+            value: runs.run_status().await,
+        },
+        SessionOp::RunPriority => match runs.run_priority().await {
+            Ok(value) => SessionWriteReply::Priority { value, error: None },
+            Err(error) => SessionWriteReply::Priority {
+                value: None,
+                error: Some(format!("{error:#}")),
+            },
+        },
+        SessionOp::RecordOwnerPid { pid } => {
+            runs.record_owner_pid(pid).await;
+            SessionWriteReply::Done
+        }
+        SessionOp::RecordWorkspace {
+            provider,
+            mount_path,
+            bound_clone,
+        } => {
+            runs.record_workspace(
+                &provider,
+                &mount_path,
+                bound_clone.as_ref().map(|(path, name)| (path.as_path(), name.as_str())),
+            )
+            .await;
+            SessionWriteReply::Done
+        }
+        SessionOp::RefuseAHeldName { requested } => {
+            result_reply(runs.refuse_a_held_name_for_launch(&requested).await)
+        }
+        SessionOp::FinishLaunchBaseline { session_id } => {
+            runs.finish_launch_baseline(&session_id).await;
+            SessionWriteReply::Done
+        }
+        SessionOp::ReconcileParentTask { session_id } => {
+            runs.reconcile_parent_task(&session_id).await;
+            SessionWriteReply::Done
+        }
+    }
+}
+
+/// The borrowed descriptor `wire` describes.
+fn descriptor_of(wire: &LaunchWire) -> LaunchRunDescriptor<'_> {
+    LaunchRunDescriptor {
+        unit: &wire.unit,
+        role: &wire.role,
+        worker_noun: &wire.worker_noun,
+        prompt: wire.prompt.clone(),
+        workspace_path: &wire.workspace_path,
+        workspace_provider: wire.workspace_provider.as_deref(),
+        agent: wire.agent,
+        workers: &wire.workers,
+        priority: wire.priority,
+        description: wire.description.as_deref(),
+        name: wire.name.as_ref(),
+        manager: wire.manager.as_ref(),
+    }
+}
+
+/// The reply for an operation that returns an `anyhow::Result<()>`: a held
+/// name keeps its shape, which the launcher reports to the operator.
+fn result_reply(result: anyhow::Result<()>) -> SessionWriteReply {
+    match result {
+        Ok(()) => SessionWriteReply::Done,
+        Err(error) => match error.downcast_ref::<ah_local_db::Error>() {
+            Some(ah_local_db::Error::SessionNameHeld {
+                name,
+                holder_session_id,
+            }) => SessionWriteReply::NameHeld {
+                name: name.clone(),
+                holder_session_id: holder_session_id.clone(),
+            },
+            _ => {
+                warn!(
+                    component = "ah-cli",
+                    operation = "session_writer",
+                    "a session write failed: {error:#}"
+                );
+                SessionWriteReply::Failed {
+                    message: format!("{error:#}"),
+                }
+            }
+        },
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_domain_types::AgentSoftware;
+
+    fn request(database: &Path, run_id: &str, op: SessionOp) -> Vec<u8> {
+        serde_json::to_vec(&SessionWriteRequest {
+            version: SESSION_WRITE_PROTOCOL_VERSION,
+            database: database.to_path_buf(),
+            run_id: run_id.to_string(),
+            reviewers: Vec::new(),
+            launch_baseline_wait_ms: None,
+            op,
+        })
+        .expect("encode a request")
+    }
+
+    /// A wrapper asks first whether the daemon performs session writes; the
+    /// answer must not cost the daemon its database.
+    /// RA-M1b S3b: the proxy's ledger write reaches the daemon through the same
+    /// request, and the daemon answers it on its own pool; another database or
+    /// protocol version is declined (the proxy then writes the file itself).
+    #[tokio::test]
+    async fn a_ledger_write_is_performed_and_a_foreign_one_is_declined() {
+        use llm_api_proxy::session_ledger_wire::{
+            LEDGER_PROTOCOL_VERSION, LedgerOp, LedgerReply, LedgerRequest,
+        };
+        let directory = tempfile::tempdir().expect("a temp dir");
+        let path = directory.path().join("daemon.sqlite");
+        let writer = DaemonSessionWriter::new(&path);
+        let bytes = |database: &Path, version: u32, op: LedgerOp| {
+            serde_json::to_vec(&LedgerRequest {
+                ledger_version: version,
+                database: database.to_path_buf(),
+                session_id: "session-proxy-ledger".to_string(),
+                org_id: None,
+                op,
+            })
+            .expect("encode")
+        };
+        assert_eq!(
+            writer
+                .perform_ledger(&bytes(&path, LEDGER_PROTOCOL_VERSION, LedgerOp::Hello))
+                .await,
+            LedgerReply::Done
+        );
+        assert_eq!(
+            writer
+                .perform_ledger(&bytes(
+                    &path,
+                    LEDGER_PROTOCOL_VERSION,
+                    LedgerOp::GoverningDataSources
+                ))
+                .await,
+            LedgerReply::Sources(Vec::new()),
+            "performed on the daemon's pool, which migrated the file"
+        );
+        assert!(path.exists());
+        let other = directory.path().join("other.sqlite");
+        assert!(matches!(
+            writer
+                .perform_ledger(&bytes(
+                    &other,
+                    LEDGER_PROTOCOL_VERSION,
+                    LedgerOp::GoverningDataSources
+                ))
+                .await,
+            LedgerReply::Unsupported(_)
+        ));
+        assert!(matches!(
+            writer
+                .perform_ledger(&bytes(&path, LEDGER_PROTOCOL_VERSION + 1, LedgerOp::Hello))
+                .await,
+            LedgerReply::Unsupported(_)
+        ));
+        assert!(llm_api_proxy::session_ledger_wire::is_ledger_payload(
+            &bytes(&path, LEDGER_PROTOCOL_VERSION, LedgerOp::Hello)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_hello_opens_no_database() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("daemon.sqlite");
+        let writer = DaemonSessionWriter::new(&database);
+        let reply = writer.perform(&request(&database, "run-1", SessionOp::Hello)).await;
+        assert_eq!(reply, SessionWriteReply::Done);
+        assert!(
+            !database.exists(),
+            "a Hello must not create or open the database"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_for_another_database_is_declined() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let owned = dir.path().join("daemon.sqlite");
+        let other = dir.path().join("other.sqlite");
+        let writer = DaemonSessionWriter::new(&owned);
+        let reply = writer.perform(&request(&other, "run-1", SessionOp::Hello)).await;
+        assert!(
+            matches!(reply, SessionWriteReply::Unsupported { .. }),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_of_another_version_is_declined() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("daemon.sqlite");
+        let writer = DaemonSessionWriter::new(&database);
+        let payload = serde_json::to_vec(&SessionWriteRequest {
+            version: SESSION_WRITE_PROTOCOL_VERSION + 1,
+            database: database.clone(),
+            run_id: "run-1".to_string(),
+            reviewers: Vec::new(),
+            launch_baseline_wait_ms: None,
+            op: SessionOp::Hello,
+        })
+        .expect("encode");
+        let reply = writer.perform(&payload).await;
+        assert!(
+            matches!(reply, SessionWriteReply::Unsupported { .. }),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_payload_that_is_not_a_request_is_declined() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let writer = DaemonSessionWriter::new(&dir.path().join("daemon.sqlite"));
+        let reply = writer.perform(b"{\"not\":\"a request\"}").await;
+        assert!(
+            matches!(reply, SessionWriteReply::Unsupported { .. }),
+            "{reply:?}"
+        );
+    }
+
+    /// The daemon registers the run on its own pool, answers reads from the
+    /// same state, and forgets the run once it has ended.
+    #[tokio::test]
+    async fn a_run_registered_through_the_writer_is_recorded_and_forgotten_when_it_ends() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("daemon.sqlite");
+        let writer = DaemonSessionWriter::new(&database);
+
+        let registered = writer
+            .perform(&request(
+                &database,
+                "run-1",
+                SessionOp::RegisterRun {
+                    summary: "writer test".to_string(),
+                    repo_root: dir.path().to_path_buf(),
+                    agent: AgentSoftware::Acp,
+                    reviewers: Vec::new(),
+                },
+            ))
+            .await;
+        assert_eq!(registered, SessionWriteReply::Done);
+        assert_eq!(
+            writer.runs_held().await,
+            1,
+            "the run's state is held while it runs"
+        );
+
+        let status = writer.perform(&request(&database, "run-1", SessionOp::RunStatus)).await;
+        assert_eq!(
+            status,
+            SessionWriteReply::Status {
+                value: Some("running".to_string())
+            }
+        );
+
+        let ended = writer
+            .perform(&request(
+                &database,
+                "run-1",
+                SessionOp::EndRunDormant {
+                    end: crate::run_sessions::DormantEnd::Stopped,
+                },
+            ))
+            .await;
+        assert_eq!(ended, SessionWriteReply::Done);
+        assert_eq!(
+            writer.runs_held().await,
+            0,
+            "an ended run's state is forgotten"
+        );
+
+        let status = writer.perform(&request(&database, "run-1", SessionOp::RunStatus)).await;
+        assert_eq!(
+            status,
+            SessionWriteReply::Status {
+                value: Some("stopped".to_string())
+            },
+            "the row, not the daemon's memory, holds the outcome"
+        );
+    }
+
+    /// Two wrappers' runs share the daemon's one pool and do not see each
+    /// other's state.
+    #[tokio::test]
+    async fn two_runs_are_two_entries_on_one_database() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("daemon.sqlite");
+        let writer = DaemonSessionWriter::new(&database);
+        for run in ["run-a", "run-b"] {
+            let reply = writer
+                .perform(&request(
+                    &database,
+                    run,
+                    SessionOp::RegisterRun {
+                        summary: "two runs".to_string(),
+                        repo_root: dir.path().to_path_buf(),
+                        agent: AgentSoftware::Acp,
+                        reviewers: Vec::new(),
+                    },
+                ))
+                .await;
+            assert_eq!(reply, SessionWriteReply::Done);
+        }
+        assert_eq!(writer.runs_held().await, 2);
+    }
+}

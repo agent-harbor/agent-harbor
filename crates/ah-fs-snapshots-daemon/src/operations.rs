@@ -583,20 +583,39 @@ pub async fn handle_mount_agentharborfs_interpose(
     }
 }
 
+/// `socket` names the session by its socket path (the request's payload);
+/// empty unmounts every session, as an older client's request meant.
 pub async fn handle_unmount_agentharborfs_interpose(
     manager: &AgentHarborFsInterposeManager,
+    socket: &[u8],
 ) -> Response {
-    match manager.unmount().await {
+    let result = if socket.is_empty() {
+        manager.unmount().await
+    } else {
+        manager.unmount_session(&interpose_socket_path(socket)).await
+    };
+    match result {
         Ok(()) => Response::success(),
         Err(err) => Response::error(err.to_string()),
     }
 }
 
+/// `socket` names the session by its socket path; empty answers for the
+/// newest session, as an older client's request meant.
 pub async fn handle_status_agentharborfs_interpose(
     manager: &AgentHarborFsInterposeManager,
+    socket: &[u8],
 ) -> Response {
-    let status = manager.status().await;
+    let status = if socket.is_empty() {
+        manager.status().await
+    } else {
+        manager.status_of(&interpose_socket_path(socket)).await
+    };
     Response::agentharborfs_interpose_status(status)
+}
+
+fn interpose_socket_path(bytes: &[u8]) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
 pub async fn handle_unmount_agentharborfs_fuse(
