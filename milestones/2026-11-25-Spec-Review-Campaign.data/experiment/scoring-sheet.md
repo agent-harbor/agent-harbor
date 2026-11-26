@@ -18,7 +18,7 @@ cell id beside a blind id (protocol §6):
 Every number cites its source: a blind answer id, a judge output, or a
 submission-log line.
 
-Codes: clusters `RQ` runquota-observation-store, `RS` rb-store-and-local-caching,
+Codes: clusters `RQ` runquota-observation-store, `RS` rb-test-edges-daemons-and-resources,
 `BP` bod-partner-finance, `LD2` and `LD3` the ladder rungs; formats `P` packed, `F`
 files, `Z` zip; services `CG` ChatGPT Pro Extended, `GM` Gemini Deep Think; reps
 `r1`, `r2`. A **block** is one cluster on one service in one repetition.
@@ -36,9 +36,9 @@ day is `split-day`.
 
 Matrix (36 planned, **32 run**): every `<cluster>-<format>-<service>-<rep>` for
 cluster in `RQ RS BP`, format in `P F Z`, service in `CG GM`, rep in `r1 r2`, except
-`RS-F-GM-r1`, `RS-F-GM-r2`, `RS-Z-GM-r1` and `RS-Z-GM-r2` (13 files against
+`RS-F-GM-r1`, `RS-F-GM-r2`, `RS-Z-GM-r1` and `RS-Z-GM-r2` (15 files against
 Gemini's 10-file cap, vendor claim, applied to files and zip alike): recorded
-`not-run:predicted (13 > 10)`, which is not a failure, run only if the optional
+`not-run:predicted (15 > 10)`, which is not a failure, run only if the optional
 probes `PR-F11-GM` and `PR-Z11-GM` show the cap does not bind. Ladder (8, in `P`):
 `LD2-P-<service>-<rep>` and `LD3-P-<service>-<rep>`. Probes (3, plus 2 optional):
 `PR-M-GM` (the Gemini marker test; one more prompt is typed by the operator),
@@ -209,12 +209,12 @@ per measure, mean J. Gemini isolation precondition passed (memory off and
 
 | Service | Rung | Tokens (checked, Appendix B) | Spec files | Hard failure (which rep, which type) | P3 (r1, r2, mean) | RS-rung r1 to r2 range of P3 | Findings per 10K tokens (context) |
 | ------- | ---- | ---------------------------- | ---------- | ------------------------------------ | ----------------- | ---------------------------- | --------------------------------- |
-|         | RS   | 62,808                       | 7          | n/a                                  |                   |                              |                                   |
-|         | LD2  | 141,667                      | 18         |                                      |                   |                              |                                   |
-|         | LD3  | 398,288                      | 99         |                                      |                   |                              |                                   |
+|         | RS   | 120,321                      | 9          | n/a                                  |                   |                              |                                   |
+|         | LD2  | 239,062                      | 24         |                                      |                   |                              |                                   |
+|         | LD3  | 454,432                      | 35         |                                      |                   |                              |                                   |
 
 There is no soft fall-off column (protocol §5.6). Cap bracket (largest rung without
-a hard fall-off, next rung): **\_\_**; on Gemini it is (`LD2`, `LD3`) by
+a hard fall-off, next rung): **\_\_**; on Gemini it is (`RS`, `LD2`) by
 construction. Rungs differ in topic. Tokeniser ratio recorded in R0: **\_\_**.
 
 ### 3.5 Blinding checks

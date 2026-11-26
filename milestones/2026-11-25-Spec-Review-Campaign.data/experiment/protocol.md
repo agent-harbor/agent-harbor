@@ -125,13 +125,13 @@ All three formats carry byte-identical file contents and the same `MANIFEST.md`
 (§3.3). At the planned n no quality ranking is decidable (§5.5); what is decidable
 is the hard failures. Each hypothesis says what would be reported, not a test.
 
-| ID  | Hypothesis                                                                                                   | What is reported (§5)                                                                                                           |
-| --- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| H1  | Separate attachments are read less completely than one packed file                                           | Uncited files (hard check), planted-defect recall on RS, false externals, `F` against `P`, per cluster                          |
-| H2  | A service that cannot, or cannot reliably, unpack a zip reads a zip worse or not at all                      | The probe result and the `Z` delivery failures (decidable); the same descriptive measures as H1 otherwise                       |
-| H3  | _Withdrawn._ It was worded as an outcome and was circular with the decision rule                             | Run-to-run range and overlap are reported beside every difference as an observation (§5.4)                                      |
-| H4  | Quality falls off as a cluster grows, between the pilots (31K to 138K tokens) and about 400K, on one service | Hard failures at a rung (decidable); planted-defect recall per rung beside the `RS` range, descriptive (§5.6)                   |
-| H5  | The formats find the same things                                                                             | Overlap of valid findings between formats beside the within-format overlap, descriptive, with the caveat on D's grouping (§5.3) |
+| ID  | Hypothesis                                                                                                            | What is reported (§5)                                                                                                           |
+| --- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| H1  | Separate attachments are read less completely than one packed file                                                    | Uncited files (hard check), planted-defect recall on RS, false externals, `F` against `P`, per cluster                          |
+| H2  | A service that cannot, or cannot reliably, unpack a zip reads a zip worse or not at all                               | The probe result and the `Z` delivery failures (decidable); the same descriptive measures as H1 otherwise                       |
+| H3  | _Withdrawn._ It was worded as an outcome and was circular with the decision rule                                      | Run-to-run range and overlap are reported beside every difference as an observation (§5.4)                                      |
+| H4  | Quality falls off as a cluster grows, between the pilots (44.5K to 140K review tokens) and about 450K, on one service | Hard failures at a rung (decidable); planted-defect recall per rung beside the `RS` range, descriptive (§5.6)                   |
+| H5  | The formats find the same things                                                                                      | Overlap of valid findings between formats beside the within-format overlap, descriptive, with the caveat on D's grouping (§5.3) |
 
 Also recorded as results: each service's attachment-count and size limits, its
 zip behaviour (§3), and how `ah ask` delivers each shape.
@@ -153,22 +153,29 @@ zip behaviour (§3), and how `ah ask` delivers each shape.
 files of the master-table cluster **without ledger files** (decision D2, default
 skip, open), **plus the primer once**, plus `MANIFEST.md`. The primer is part of
 what the reviewer reads and is counted in tokens and files, and is excluded from
-the read checks of §5.2. Sizes are the pilot report's measured packs
-([`pilot-bundles.md`](pilot-bundles.md); bytes / 4, the same estimator the packer
-uses) and `master-table.json`. The pilot's packed file has **no** `MANIFEST.md`
-(about 1.6 to 2.0 KB, roughly 500 tokens) and starts each file with the heading
-``## `<path>` `` (backticked). R0 builds `P` with `MANIFEST.md` first and recounts;
-the recount replaces the table below in `inputs-manifest.md`.
+the read checks of §5.2. Sizes are `master-table-v2.json` (every file re-resolved at its repository's
+mainline ref; bytes / 4, the estimator the packer uses). **They are generated:**
+run `tools/ladder_check.py` (Appendix B); it fails when a figure here differs from
+the table. The pilot report's packs ([`pilot-bundles.md`](pilot-bundles.md)) were
+built from the stale v1 table and are superseded for sizes. A packed file has
+**no** `MANIFEST.md` (about 1.6 to 2.0 KB, roughly 500 tokens) and starts each file
+with the heading ``## `<path>` `` (backticked); the packer's per-heading overhead
+(146 and 150 tokens on the two v1 packs) is not in the table below. R0 builds `P`
+with `MANIFEST.md` first and recounts; the recount replaces the table below in
+`inputs-manifest.md`.
 
-| Cluster                                             | Spec files | Primer files |  Ledgers left out | Paths in `P` |                                     Tokens, `P` (pilot) | Files in `F` and `Z`, with MANIFEST | Against Gemini's 10-file cap |
-| --------------------------------------------------- | ---------: | -----------: | ----------------: | -----------: | ------------------------------------------------------: | ----------------------------------: | ---------------------------- |
-| `RQ` `runquota-observation-store`, two repositories |          6 |            2 |                 0 |            8 | 49,981 (31,335 spec + 18,500 primer = 49,835, plus 146) |                                   9 | under                        |
-| `RS` `rb-store-and-local-caching`                   |          7 |            5 | 4 (23,947 tokens) |           12 | 62,958 (42,553 spec + 20,255 primer = 62,808, plus 150) |                                  13 | **over: 13 > 10**            |
-| `BP` `bod-partner-finance`                          |          9 |            0 |                 0 |            9 |                                                 138,141 |                                  10 | **at the cap**               |
+| Cluster                                             | Spec files | Primer files |   Ledgers left out | Paths in `P` |                             Tokens, `P` (table v2) | Files in `F` and `Z`, with MANIFEST | Against Gemini's 10-file cap |
+| --------------------------------------------------- | ---------: | -----------: | -----------------: | -----------: | -------------------------------------------------: | ----------------------------------: | ---------------------------- |
+| `RQ` `runquota-observation-store`, two repositories |          6 |            2 |                  0 |            8 | 91,777 (44,519 spec + 47,257 primer, one rounding) |                                   9 | under                        |
+| `RS` `rb-test-edges-daemons-and-resources`          |          9 |            5 | 8 (184,993 tokens) |           14 |              120,321 (96,321 spec + 24,000 primer) |                                  15 | **over: 15 > 10**            |
+| `BP` `bod-partner-finance`                          |          9 |            0 |                  0 |            9 |                                            140,166 |                                  10 | **at the cap**               |
 
-The "plus 146" and "plus 150" are the packer's per-heading overhead. The review of
-this protocol used 31K, 43K and 11 files for RS, which were the table's review
-tokens and its file count including ledgers. The input is the row above.
+`RS` was `rb-store-and-local-caching` (v1 table: 42,553 review tokens) until the
+v2 table showed it at mainline as 149,416 review tokens and 173,417 with its
+primer, which left Gemini about 19K for thinking and output; it is replaced as
+`sizes-v2.md` records. `RQ` and `BP` are unchanged clusters whose files grew.
+Earlier reviews of this protocol used 31K, 43K and 11 files for the old `RS`.
+The input is the row above.
 
 - **`P` is one file.** `RQ` spans two checkouts and `ah bundle` resolves patterns
   against the current directory (issue filed), so the pilot made two packed files.
@@ -184,8 +191,8 @@ tokens and its file count including ledgers. The input is the row above.
   shapes. `P` keeps one heading per file, ``## `<path>` `` as the packer writes it.
 - **Gemini's 10-file cap (vendor, `claimed-not-confirmed`; `service-limits.md`
   §2.3: a zip "may contain up to 10 files").** The cap is applied to `F` and `Z`
-  alike. `RS` has 13 files in both shapes, so **`RS-F-GM` and `RS-Z-GM`, `r1` and
-  `r2` (four cells), are not run** and are recorded `not-run:predicted (13 > 10)`,
+  alike. `RS` has 15 files in both shapes, so **`RS-F-GM` and `RS-Z-GM`, `r1` and
+  `r2` (four cells), are not run** and are recorded `not-run:predicted (15 > 10)`,
   which is not a failure. They are run once each only if the operator asks for the
   optional probes `PR-F11-GM` and `PR-Z11-GM` (§3.3) to show that more than 10
   files are accepted. `BP-F-GM` and `BP-Z-GM` (10 files) sit on the cap and run.
@@ -197,20 +204,27 @@ tokens and its file count including ledgers. The input is the row above.
 The ladder keeps **one repository** (`reprobuild-specs`) so every rung is one
 checkout and one `ah bundle` output. The rungs still differ in topic, which cannot
 be avoided; that is stated in the analysis. Ledgers excluded (D2), primer once,
-files de-duplicated, all rungs in `P`. Targets: 63K, 150K, 400K tokens; tolerance
-15 percent for the last two (127.5K to 172.5K, 340K to 460K).
+files de-duplicated, all rungs in `P`. Targets: the pilot's own size (120K), and
+about 2x and 4x of it, 240K and 450K tokens; tolerance 15 percent for the last two
+(204K to 276K, 382.5K to 517.5K). The base is the pilot, so the ladder cannot start
+at 50K: a pilot meets the size rule at 30K review tokens or more and carries a 24K
+primer. A ladder of about 50K, 150K and 400K exists in the v2 table but needs its
+own base cells and a second planted copy, which is a design change for the operator
+(`sizes-v2.md`). **Figures are generated:** run `tools/ladder_check.py`; it fails
+when a figure in this section, §2.1 or the scoring sheet differs from the table.
 
-| Rung  | Composition (clusters of `master-table.json`)                                         | Spec files + primer | Tokens (bytes / 4) |
-| ----- | ------------------------------------------------------------------------------------- | ------------------: | -----------------: |
-| `RS`  | `rb-store-and-local-caching` (the pilot; its `P` cells are the rung)                  |          7 + 5 = 12 |             62,808 |
-| `LD2` | `RS` + `rb-build-engine-and-incremental-invalidation` (a named seam of `RS`)          |         18 + 5 = 23 |            141,667 |
-| `LD3` | `LD2` + `rb-locking-and-lock-files` + `rb-workspace-and-multirepo` + `rb-cli-surface` |        99 + 5 = 104 |            398,288 |
+| Rung  | Composition (clusters of `master-table.json`)                                 | Spec files + primer | Tokens (bytes / 4) |
+| ----- | ----------------------------------------------------------------------------- | ------------------: | -----------------: |
+| `RS`  | `rb-test-edges-daemons-and-resources` (the pilot; its `P` cells are the rung) |          9 + 5 = 14 |            120,321 |
+| `LD2` | `RS` + `rb-hcr-and-codetracer-integration` (a named seam of `RS`)             |         24 + 5 = 29 |            239,062 |
+| `LD3` | `LD2` + `rb-build-engine-and-incremental-invalidation` (a named seam of `RS`) |         35 + 5 = 40 |            454,432 |
 
-Check them with Appendix B (`python3 -I ladder_check.py master-table.json`; it
-printed exactly these three lines on 2026-11-26). The pilot's packed `RS` is
-62,958 tokens: the 150 above are the packer's per-heading overhead. After packing,
-`wc -c <packed> / 4` must be within 1 percent of the table's figure, else the
-difference is recorded in `inputs-manifest.md` and the rung is rebuilt.
+Check them with Appendix B (`python3 -I ladder_check.py --table
+master-table-v2.json`; it printed these three rung lines and the three pilot lines
+of §2.1 on 2026-11-26 and exited 0). The packer adds a per-heading overhead of
+roughly 12 to 18 tokens per file on top. After packing, `wc -c <packed> / 4` must
+be within 1 percent of the table's figure, else the difference is recorded in
+`inputs-manifest.md` and the rung is rebuilt.
 
 **The estimator is checked before the rungs are fixed.** In R0, tokenise the `RS`
 pack once with a real tokeniser (for example `tiktoken`) and record the ratio of
@@ -219,15 +233,18 @@ byte than prose. If the ratio is above 1.15, the targets and tolerances are
 divided by the ratio and the rungs are re-chosen with Appendix B before any input
 is built.
 
-`LD3` exceeds the roughly 190K single-submission budget of
+`LD2` and `LD3` exceed the roughly 190K single-submission budget of
 `platform/specs/Review-Methodology.md` on purpose. Gemini Deep Think's window is
 reported as 192K (`service-limits.md`, confidence M, `claimed-not-confirmed`).
-For Gemini the ladder is therefore **a window check only**: `LD2` (142K) fits but
-leaves about 50K for thinking and output, `LD3` is over the window by design, and
-the Gemini cap bracket is (`LD2`, `LD3`) by construction. On ChatGPT the window is
-unknown; `service-limits.md` notes a possible 110K-token context prefix on
-Enterprise, which `BP` (138K) and `LD2` already exceed, so the uncited-file check
-and planted recall (§5.2, §5.3) are what would show it.
+For Gemini the ladder is therefore **a window check only**: `RS` (120K) fits and
+leaves about 72K for thinking and output, `LD2` (239K) and `LD3` (454K) are over
+the window by design, and the Gemini cap bracket is (`RS`, `LD2`) by construction.
+The Gemini `LD3` cells add no bracket information on that reading; they stay in
+the plan only as a second window datum (open: `sizes-v2.md`). On ChatGPT the
+window is unknown; `service-limits.md` notes a possible 110K-token context prefix
+on Enterprise, which `RS` (120K), `BP` (140K) and both larger rungs exceed (only
+`RQ`, 92K, is under it), so the uncited-file check and planted recall (§5.2, §5.3)
+are what would show it.
 
 **Deviation from the plan, recorded.** The plan says the ladder runs "in the format
 that works best". The matrix has not yet said which that is, so the ladder runs in
@@ -295,18 +312,18 @@ Gemini submission of a **different input** has run, where `RQ`, `RS`, `BP`, `LD2
 and `LD3` are five different inputs. This is a second line of defence behind the
 isolation precondition (rule 2), not a replacement for it.
 
-| Step | What                                                                                                                                                           | Why now                                                                                                               | Submissions |
-| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ----------: |
-| R0   | Offline pre-flight (§3), no submission; seed; tokeniser ratio; flat names; planted copy (§3.4); `ah ask --help` records native upload (D10); `-v` lines (§3.2) | Cheapest facts first                                                                                                  |           0 |
-| R1   | `PR-M-GM`, `PR-Z-CG`, `PR-F13-CG`                                                                                                                              | Isolation, limits and the delivery and completion checks before real cells are spent                                  |           3 |
-| R2   | `RQ` `r1`: both services, three formats each, block order randomised                                                                                           | Smallest cluster: hard failures at the lowest cost                                                                    |           6 |
-| R3   | `RS` `r1`: `CG` three formats, `GM` `P` only (`RS-F-GM`, `RS-Z-GM` not run, §2.1)                                                                              | Second cluster; the ladder base; the Gemini different-input submission between `RQ` `r1`, `r2`                        |           4 |
-| R4   | `RQ` `r2`: both services, three formats each, one same-day block per service                                                                                   | The noise pair, for every format                                                                                      |           6 |
-| R5   | `LD2-P` `r1`, both services                                                                                                                                    | First size signal                                                                                                     |           2 |
-| R6   | `BP` `r1`: both services, three formats each                                                                                                                   | The top of the range: where size and the 10-file cap bite                                                             |           6 |
-| R7   | `RS` `r2`: same cells as R3                                                                                                                                    | Completes `RS`; it is the different-input submission between `BP` `r1` and `r2` on Gemini                             |           4 |
-| R8   | `BP` `r2`: both services, three formats each                                                                                                                   | Completes the matrix                                                                                                  |           6 |
-| R9   | In this order: `LD3-P-CG-r1`, `LD3-P-GM-r1`, `LD2-P-CG-r2`, `LD2-P-GM-r2`, `LD3-P-CG-r2`, `LD3-P-GM-r2`; `LD3` only after the `LD2` `r1` result is read        | `LD3` is over Gemini's window by design; do not spend it blind. `LD2-P-GM-r2` separates `LD3` `r1` and `r2` on Gemini |           6 |
+| Step | What                                                                                                                                                           | Why now                                                                                                                             | Submissions |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ----------: |
+| R0   | Offline pre-flight (§3), no submission; seed; tokeniser ratio; flat names; planted copy (§3.4); `ah ask --help` records native upload (D10); `-v` lines (§3.2) | Cheapest facts first                                                                                                                |           0 |
+| R1   | `PR-M-GM`, `PR-Z-CG`, `PR-F13-CG`                                                                                                                              | Isolation, limits and the delivery and completion checks before real cells are spent                                                |           3 |
+| R2   | `RQ` `r1`: both services, three formats each, block order randomised                                                                                           | Smallest cluster: hard failures at the lowest cost                                                                                  |           6 |
+| R3   | `RS` `r1`: `CG` three formats, `GM` `P` only (`RS-F-GM`, `RS-Z-GM` not run, §2.1)                                                                              | Second cluster; the ladder base; the Gemini different-input submission between `RQ` `r1`, `r2`                                      |           4 |
+| R4   | `RQ` `r2`: both services, three formats each, one same-day block per service                                                                                   | The noise pair, for every format                                                                                                    |           6 |
+| R5   | `LD2-P` `r1`, both services                                                                                                                                    | First size signal                                                                                                                   |           2 |
+| R6   | `BP` `r1`: both services, three formats each                                                                                                                   | The top of the range: where size and the 10-file cap bite                                                                           |           6 |
+| R7   | `RS` `r2`: same cells as R3                                                                                                                                    | Completes `RS`; it is the different-input submission between `BP` `r1` and `r2` on Gemini                                           |           4 |
+| R8   | `BP` `r2`: both services, three formats each                                                                                                                   | Completes the matrix                                                                                                                |           6 |
+| R9   | In this order: `LD3-P-CG-r1`, `LD3-P-GM-r1`, `LD2-P-CG-r2`, `LD2-P-GM-r2`, `LD3-P-CG-r2`, `LD3-P-GM-r2`; `LD3` only after the `LD2` `r1` result is read        | `LD2` and `LD3` are over Gemini's window by design; do not spend `LD3` blind. `LD2-P-GM-r2` separates `LD3` `r1` and `r2` on Gemini |           6 |
 
 Check against the rules: `RQ-*-GM` `r1` (R2) and `r2` (R4) have `RS-P-GM-r1` (R3)
 between them; `RS-P-GM` `r1` (R3) and `r2` (R7) have `RQ`, `LD2` and `BP`
@@ -414,8 +431,9 @@ defect.
 
 **Probes** (**2 submissions on ChatGPT**, plus the marker test of rule 2 on Gemini;
 all `--deep-think`; each needs D10 except the marker test). Material:
-13 small files `f01.md` to `f13.md` (13 is `RS`'s file count, the largest `F`
-need), each with the line `CANARY-<8 random hex characters>` and about 2000
+13 small files `f01.md` to `f13.md` (13 was the old `RS`'s file count; the
+largest `F` need is now `RS`'s 15, which its own cells close as `RQ`'s 9 and `BP`'s
+10 do), each with the line `CANARY-<8 random hex characters>` and about 2000
 characters of filler from a public specification, plus `MANIFEST.md`. Canaries
 are fresh per probe. `PR-F13-CG` attaches the 13 files and the manifest;
 `PR-Z-CG` attaches one archive of the same. **There are two prompt files**,
@@ -437,8 +455,8 @@ Limits of what a probe shows, recorded in `preflight.md`:
   availability in that chat, so `PR-Z-CG` is n = 1 for `Z`. It is not a basis for
   skipping any cell: **no real cell is skipped on a probe's result.**
 - `PR-F13-CG` says nothing about 9 or 10 files if it is refused: it gives a bracket
-  (accepted counts up to 13, or refused at 13) that the real `RQ` (9) and `BP` (10)
-  cells then close at their own cost. Do not bisect (more deep-think submissions).
+  (accepted counts up to 13, or refused at 13) that the real `RQ` (9), `BP` (10) and
+  `RS` (15) cells then close at their own cost. Do not bisect (more deep-think submissions).
 - The probe reads only the first line of each file, so it is an **opening test**:
   a retrieval index could answer it without reading the body. It does not show
   that a file was read in full.
@@ -451,7 +469,7 @@ the 10-file claim.
 ### 3.4 Planted defects (ground truth)
 
 Quality judged by an LLM has no ground truth. `RS` therefore uses a **copy** of its
-seven specification files with **six planted defects**, in every input that
+nine specification files with **six planted defects**, in every input that
 contains the `RS` files (`RS` cells, `LD2`, `LD3`). The spec repository is never
 touched: the copy lives under `experiment/inputs/`.
 
@@ -741,8 +759,8 @@ bracket (the largest rung that did not fall off, and the next); this experiment
 does not narrow it, and no rule says the bracket is too wide.
 
 - **Hard fall-off (decidable):** a refused, `cannot-open`, `cut` or timed-out
-  answer at a rung in either rep. Gemini `LD3` is expected to fall off here
-  (over the reported window), and the Gemini bracket is (`LD2`, `LD3`) by
+  answer at a rung in either rep. Gemini `LD2` and `LD3` are expected to fall off here
+  (over the reported window), and the Gemini bracket is (`RS`, `LD2`) by
   construction (§2.2).
 - **Descriptive:** planted-defect recall `P3` per rung and rep, beside the `RS`
   rung's own r1 to r2 range, and findings per 10K tokens, as context. **There is no
@@ -875,7 +893,7 @@ Per service, in this order:
    experiment (more repetitions, one cluster), not a recommendation.
 3. **Per service.** The recommendation can differ only where step 2 differs.
 4. **Size cap per shape.** The largest rung that did not fall off (§5.6), in tokens
-   and files, per service, as a bracket. On Gemini it is (`LD2`, `LD3`) by
+   and files, per service, as a bracket. On Gemini it is (`RS`, `LD2`) by
    construction.
 5. **Reviewer instruction.** The `{{MATERIAL}}` sentence of the recommended shape,
    with the manifest, becomes part of the standard reviewer prompt.
@@ -1020,19 +1038,23 @@ Tests (`base` is a valid ChatGPT argv; each line must hold):
 
 ## Appendix B. Ladder check
 
-Save as `tools/ladder_check.py` and run
-`python3 -I ladder_check.py ../master-table.json`. On 2026-11-26 it printed the
-three lines of §2.2.
+The committed `tools/ladder_check.py` does this and more: it recomputes the pilot
+rows of §2.1 (files, ledgers, the Gemini cap, the flat-name rule) and checks seam
+adjacency, the one-repository rule and the text of this protocol and the scoring
+sheet. Run `python3 -I tools/ladder_check.py --table master-table-v2.json`; it
+exits 0 only when every quoted figure matches. The sketch below is the core of the
+rung computation (it counts a path that is both spec and primer twice; the
+committed script reports that and does not).
 
 ```python
 import json, sys
 t = json.load(open(sys.argv[1]))
 cl = {c["name"]: c for c in t["clusters"]}
 RUNGS = {
- "RS":  (63000, ["rb-store-and-local-caching"]),
- "LD2": (150000, ["rb-store-and-local-caching", "rb-build-engine-and-incremental-invalidation"]),
- "LD3": (400000, ["rb-store-and-local-caching", "rb-build-engine-and-incremental-invalidation",
-                  "rb-locking-and-lock-files", "rb-workspace-and-multirepo", "rb-cli-surface"]),
+ "RS":  (120000, ["rb-test-edges-daemons-and-resources"]),
+ "LD2": (240000, ["rb-test-edges-daemons-and-resources", "rb-hcr-and-codetracer-integration"]),
+ "LD3": (450000, ["rb-test-edges-daemons-and-resources", "rb-hcr-and-codetracer-integration",
+                  "rb-build-engine-and-incremental-invalidation"]),
 }
 for rung, (target, names) in RUNGS.items():
     spec, primer = {}, {}
