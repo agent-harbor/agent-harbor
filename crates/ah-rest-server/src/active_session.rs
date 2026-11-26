@@ -1157,4 +1157,4 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 #[path = "active_session_tests.rs"]
-mod tests;
+pub(crate) mod tests;
