@@ -81,3 +81,13 @@ def test_the_talker_summary_leads_with_the_plain_words(monkeypatch):
     plain_free, *_ = writer.write_summary(Client(transport=Script("The written summary.")), MD, "urgent",
                                           lambda s: len(s.split()))
     assert plain_free == "The written summary."
+
+
+def test_option_labels_written_as_option_a_with_its_title_are_the_briefs_labels():
+    # gpu-server-001's model, window 3a (2026-11-26): "Option A: Second login per account".
+    reply = json.loads(plain_json())
+    reply["options"] = [{"label": "Option A: Keep the work", "meaning": o["meaning"]} if o["label"] == "A"
+                        else {"label": "B. Stop now", "meaning": o["meaning"]} for o in reply["options"]]
+    script = Script(json.dumps(reply))
+    plain = writer.write_plain(Client(transport=script), MD, BRIEF)
+    assert [o.label for o in plain.options] == ["A", "B"] and len(script.requests) == 1

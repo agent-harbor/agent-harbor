@@ -102,20 +102,30 @@ DECISION_CLAUSE = (
 
 # The plain voice (the operator's verdict after window 2, 2026-11-26: "PR
 # numbers, etc, are meaningless in this context ... speak in terms of why
-# the decision at hand matters and what it consists of"), and no promise of
-# what no one on the call can do (window 2's "Let me check if it has merged":
-# the thinking assistant reads the brief and the workspace, and has no
-# network or shell to look anything up).
+# the decision at hand matters and what it consists of"), and one mind
+# (question 5, S3, the operator, 2026-11-26: "We want to create the
+# illusion of talking to a single brain"): speech never mentions a thinking
+# assistant or handing anything on; the talker says "Let me check" or "Let
+# me think about this", and the call keeps that promise (FOLLOW_UP below).
 PLAIN_VOICE_CLAUSE = (
     "\n\nSpeak in plain words, as to a busy person who cannot see the brief: say why the decision matters "
     "and what each option means for the user, from the brief's plain words when it has them. Do not read "
     "out identifiers: pull request or issue numbers, commit hashes or revisions, file names or paths, task, "
     "milestone or question ids, configuration keys, host names. Say what each stands for instead (\"the "
     "change to the voice server\"), unless the user asks for the identifier itself; then give it exactly as "
-    "the brief writes it. Never promise to check, look up or do anything yourself. When the brief does not "
-    "answer a question, say you will pass it to the thinking assistant; when it is something no one on the "
-    "call can find out now (a live status, a merge, a running job), say you cannot check that on this call."
+    "the brief writes it. You and everything that helps you are one mind to the user: Never mention an "
+    "assistant, an agent, a colleague or anyone you would pass a question to. When the brief does not answer "
+    "a question, say \"Let me check.\" or \"Let me think about this.\" and stop there; what you find will "
+    "reach you, and you tell it as your own."
 )
+
+# Every "let me check" is a promise the call keeps (S3 (ii) as the operator
+# redirected it): when the thinking assistant has nothing for that turn, this
+# reaches the talker as a finding, and the question is recorded as open.
+PROMISE = re.compile(r"\b(let me (check|think|look|find out|see)|i'?ll (check|look|find out|come back)|one moment)\b",
+                     re.IGNORECASE)
+FOLLOW_UP = ("I couldn't find that just now. Tell the user, in your own words, that you will come back to it "
+             "after the call.")
 
 
 def call_talker_instructions(name: str) -> str:
@@ -229,6 +239,11 @@ class CallConductor(Conductor):
         self.ended_event = asyncio.Event()
         self.refused_frames = 0
         self.decisions: list[dict] = []  # confirmed decisions, in order: {"turn", "text", "t"}
+        # Promises kept (PROMISE): the turns whose reply promised to check, the brain's
+        # outcome per turn, and what stayed open: [{"turn", "question"}], for the verdict.
+        self.promised: dict[int, str] = {}
+        self.brain_outcome: dict[int, str] = {}
+        self.open_items: list[dict] = []
         self.end_turn = None  # the turn whose words were an end phrase
         self._timers: list[asyncio.Task] = []
         self.state = None
@@ -351,6 +366,8 @@ class CallConductor(Conductor):
             if text:
                 self.emit({"type": "transcript", "role": "assistant", "turn": event.get("turn"),
                            "kind": event.get("kind"), "text": text, "interrupted": bool(event.get("cut"))})
+            if event.get("kind") == "reply" and event.get("turn") and PROMISE.search(text):
+                self._promise(event["turn"])
         elif stage == "talker_audible_playback":
             # Per-turn latency (what the demo is for: the pace of the conversation):
             # end of speech (the VAD's) -> the first audible sample of the reply or the finding.
@@ -371,6 +388,11 @@ class CallConductor(Conductor):
             self.emit({"type": "brain", "turn": event.get("turn"), "state": "asked",
                        "question": " ".join(a for a in asked if a).strip()})
         elif stage == "brain_done":
+            turn = event.get("turn")
+            if turn:
+                self.brain_outcome[turn] = "finding" if event.get("note") else "nothing"
+                if turn in self.promised and not event.get("note"):
+                    self._keep_promise(turn)
             outcome = {"type": "brain", "turn": event.get("turn"), "secs": round(event.get("secs") or 0.0, 3)}
             if event.get("status") not in (None, "completed"):
                 outcome.update(state="failed", status=event.get("status"))
@@ -382,6 +404,24 @@ class CallConductor(Conductor):
             self._decision(event)
         elif stage == "brain_note_dropped":
             self.emit({"type": "brain", "turn": event.get("turn"), "state": "dropped", "text": event.get("note")})
+
+    def _promise(self, turn):
+        """The reply to `turn` promised to check: keep it if the brain already had nothing."""
+        if turn in self.promised:
+            return
+        self.promised[turn] = (self.turns.get(turn) or {}).get("text") or ""
+        if self.brain_outcome.get(turn) == "nothing":
+            self._keep_promise(turn)
+
+    def _keep_promise(self, turn):
+        """Nothing was found for a promised check: say so in the one voice, and record it as open."""
+        if any(o["turn"] == turn for o in self.open_items):
+            return
+        item = {"turn": turn, "question": self.promised.get(turn, "")}
+        self.open_items.append(item)
+        self.emit({"type": "open", **item})
+        self._schedule_note(FOLLOW_UP, turn)
+        asyncio.get_running_loop().create_task(self.maybe_deliver())
 
     def _decision(self, event):
         if event.get("decision"):

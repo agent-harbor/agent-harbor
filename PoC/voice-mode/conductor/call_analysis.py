@@ -204,7 +204,9 @@ def report(call_dir) -> str:
 
     lines += ["## Hosts", ""]
     for s in rec.get("host_load") or []:
-        lines.append(f"- {_secs(s.get('rel'))} s {s.get('host')}: load1 {s.get('load1')}"
+        shown = {k: v for k, v in s.items() if k not in ("t", "rel", "host", "error", "load5", "load15")}
+        lines.append(f"- {_secs(s.get('rel'))} s {s.get('host')}: "
+                     + ", ".join(f"{k} {v}" for k, v in shown.items())
                      + (f", error {s['error']}" if s.get("error") else ""))
     if not rec.get("host_load"):
         lines.append("(no host samples)")
