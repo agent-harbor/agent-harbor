@@ -2,7 +2,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# cspell:ignore slugs slug dedup setext unpiped gpgsign ünïcode
+# cspell:ignore slugs slug dedup setext unpiped gpgsign ünïcode symlink symlinked pickaxe tracker's unsnapshotted cacheinfo
 """Tests for spec_lint.py.
 
 Justification for the fixture trees: the real inputs are 1000+ files in about
@@ -11,6 +11,15 @@ every test builds a tiny tree in a temporary directory instead. That is the
 only stand-in; the checker itself, the file system and (for the one git test)
 real ``git`` are used unmocked. The git-date check otherwise takes an injected
 date function, because commit dates of a fixture would depend on the clock.
+
+The snapshot-mode tests (``Snapshot*``) build throw-away git repositories with
+``git init`` and ``git commit`` in a temporary directory and run the real
+``git ls-tree``/``git show``/``git log`` against them. That is the only stand-in
+and it is deliberate: the snapshot mode exists to read a commit and NOT the
+working tree, so the tests need a repository whose commit and working tree
+differ (hermetic, offline, fixed commit dates through ``GIT_COMMITTER_DATE``),
+which no mock of ``git`` could show to behave like git. The real inputs are
+about 35 checkouts of other people's repositories at moving commits.
 
 Run: ``python3 -I -m unittest test_spec_lint`` from this directory, or
 ``python3 -I test_spec_lint.py``.
@@ -450,6 +459,407 @@ class DriverTests(Base):
         self.assertEqual(len({(x.check, x.clusters[0]) for x in a}), 9)
         self.assertNotEqual([x.id for x in a], [x.id for x in sl.stratified_sample(fs, 9, 8)])
         self.assertEqual(len(sl.stratified_sample(fs[:2], 10, 1)), 2)
+
+
+# --------------------------------------------------------------------------- #
+# snapshot mode
+# --------------------------------------------------------------------------- #
+
+
+class GitRepo:
+    """A throw-away git repository: ``commit({"a.md": "text"}, date="2021-03-04")`` returns the sha."""
+
+    def __init__(self, parent: str, name: str):
+        self.root = os.path.join(parent, name)
+        os.makedirs(self.root)
+        self.env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+        self.git("init", "-q", "-b", "main")
+
+    def git(self, *a, date: str = "2021-03-04T10:00:00") -> str:
+        env = dict(self.env, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+        r = subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@x",
+                            "-c", "commit.gpgsign=false", *a], check=True, capture_output=True, env=env, text=True)
+        return r.stdout.strip()
+
+    def write(self, files: dict) -> None:
+        for rel, text in files.items():
+            p = os.path.join(self.root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+    def commit(self, files: dict, date: str = "2021-03-04T10:00:00", message: str = "c") -> str:
+        self.write(files)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message, date=date)
+        return self.git("rev-parse", "HEAD")
+
+    def symlink(self, rel: str, target: str) -> None:
+        p = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        os.symlink(target, p)
+
+
+class SnapBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.parent = os.path.join(self._tmp.name, "ws")
+        os.makedirs(self.parent)
+
+    def repo(self, name: str) -> GitRepo:
+        return GitRepo(self.parent, name)
+
+    def group(self, **commits) -> sl.SnapshotGroup:
+        return sl.SnapshotGroup({os.path.join(self.parent, n): c for n, c in commits.items()})
+
+    def lint(self, grp: sl.SnapshotGroup, name: str, rel: str, check: str | None = None) -> list:
+        co = grp.checkout(os.path.join(self.parent, name))
+        return [f for f in sl.lint_file(co, rel).findings if check is None or f.check == check]
+
+
+class SnapshotReadsTheCommitTests(SnapBase):
+    def test_link_to_file_present_at_commit_but_gone_from_working_tree_is_fine(self):
+        r = self.repo("a")
+        sha = r.commit({"spec/a.md": "[x](b.md)\n", "spec/b.md": "# B\n"})
+        os.remove(os.path.join(r.root, "spec/b.md"))  # working tree no longer has it
+        self.assertEqual(self.lint(self.group(a=sha), "a", "spec/a.md", "link-file"), [])
+        # the working-tree driver does see the broken link: the two modes really differ
+        self.assertEqual(len(sl.lint_file(sl.Checkout(r.root), "spec/a.md").findings), 1)
+
+    def test_link_to_file_only_in_working_tree_is_a_finding(self):
+        r = self.repo("a")
+        sha = r.commit({"a.md": "[x](new.md)\n"})
+        r.write({"new.md": "# untracked\n"})  # exists on disk, not at the commit
+        fs = self.lint(self.group(a=sha), "a", "a.md", "link-file")
+        self.assertEqual(len(fs), 1)
+        self.assertIn("new.md", fs[0].detail)
+
+    def test_text_is_read_from_the_commit_not_the_working_tree(self):
+        r = self.repo("a")
+        sha = r.commit({"a.md": "[x](gone.md)\n"})
+        r.write({"a.md": "no links any more\n"})  # edited after the snapshot commit
+        fs = self.lint(self.group(a=sha), "a", "a.md", "link-file")
+        self.assertEqual(len(fs), 1)
+
+    def test_anchor_is_resolved_in_the_snapshot_of_the_target(self):
+        r = self.repo("a")
+        sha = r.commit({"a.md": "[ok](b.md#old-title) [bad](b.md#new-title)\n", "b.md": "# Old title\n"})
+        r.write({"b.md": "# New title\n"})
+        fs = self.lint(self.group(a=sha), "a", "a.md", "link-anchor")
+        self.assertEqual([("new-title" in f.detail) for f in fs], [True])
+
+    def test_exact_case_and_directories(self):
+        r = self.repo("a")
+        sha = r.commit({"a.md": "[d](docs/) [w](Docs/B.md) [ok](docs/B.md)\n", "docs/B.md": "x\n"})
+        fs = self.lint(self.group(a=sha), "a", "a.md", "link-file")
+        self.assertEqual(len(fs), 1)
+        self.assertIn("Docs/B.md", fs[0].detail)
+
+    def test_link_through_a_symlink_and_to_a_symlink(self):
+        r = self.repo("a")
+        r.write({"real/b.md": "# B\n", "a.md": "[x](alias/b.md#b) [y](link.md#b) [z](alias/nope.md)\n"})
+        r.symlink("alias", "real")
+        r.symlink("link.md", "real/b.md")
+        sha = r.commit({})
+        fs = self.lint(self.group(a=sha), "a", "a.md")
+        self.assertEqual([f.detail for f in fs if "nope" not in f.detail], [])
+        self.assertEqual(len([f for f in fs if "nope" in f.detail]), 1)
+
+    def test_front_matter_date_comes_from_the_history_of_the_commit(self):
+        r = self.repo("a")
+        fm = "---\nstatus: Draft\nlast_updated: 2020-01-01\n---\n"
+        old = r.commit({"a.md": fm}, date="2021-03-04T10:00:00")
+        new = r.commit({"b.md": "x\n"}, date="2022-05-06T10:00:00")  # touches another file
+        co = self.group(a=old).checkout(os.path.join(self.parent, "a"))
+        self.assertEqual(co.file_date("a.md"), dt.date(2021, 3, 4))
+        self.assertEqual(len(self.lint(self.group(a=new), "a", "a.md", "front-matter-date")), 1)
+        # a commit before the file existed has no date: no finding
+        first = r.git("rev-list", "--max-parents=0", "HEAD")
+        self.assertIsNone(self.group(a=first).checkout(os.path.join(self.parent, "a")).file_date("b.md"))
+
+    def test_git_is_only_asked_to_read(self):
+        r = self.repo("a")
+        r.commit({"a.md": "x\n"})
+        for bad in ("checkout", "reset", "stash", "fetch", "commit", "add"):
+            with self.assertRaises(sl.GitError):
+                sl.run_git(r.root, bad)
+        with self.assertRaises(sl.GitError):
+            sl.run_git(r.root, "show", "no-such-commit:a.md")
+        # reading left the repository exactly as it was
+        self.assertEqual(r.git("status", "--porcelain"), "")
+
+    def test_unknown_commit_is_an_error_not_a_crash_of_the_checks(self):
+        r = self.repo("a")
+        r.commit({"a.md": "x\n"})
+        co = self.group(a="0" * 40).checkout(r.root)
+        with self.assertRaises(sl.GitError):
+            sl.lint_file(co, "a.md")
+
+
+class SnapshotSiblingTests(SnapBase):
+    def test_external_link_is_resolved_in_the_sibling_snapshot(self):
+        a, b = self.repo("a"), self.repo("b")
+        sa = a.commit({"s/a.md": "[ok](../../b/x.md) [bad](../../b/y.md)\n"})
+        sb = b.commit({"x.md": "# X\n"})
+        b.write({"y.md": "on disk only\n"})
+        fs = self.lint(self.group(a=sa, b=sb), "a", "s/a.md")
+        self.assertEqual([(f.check, f.status) for f in fs], [("link-file-external", "candidate")])
+        self.assertIn("y.md", fs[0].detail)
+        self.assertIn(sb[:10], fs[0].detail)
+
+    def test_sibling_without_snapshot_is_undecidable_not_a_candidate(self):
+        a = self.repo("a")
+        sa = a.commit({"a.md": "[x](../nobody/x.md)\n"})
+        fs = self.lint(self.group(a=sa), "a", "a.md")
+        self.assertEqual([(f.check, f.status) for f in fs], [("link-file-external", "undecidable")])
+        self.assertIn(sl.UNDECIDABLE, fs[0].detail)
+
+    def test_sibling_found_by_directory_name_in_another_workspace(self):
+        a = self.repo("a")
+        os.makedirs(os.path.join(self._tmp.name, "other-ws"))
+        other = GitRepo(os.path.join(self._tmp.name, "other-ws"), "b")
+        sa = a.commit({"a.md": "[ok](../b/x.md) [bad](../b/z.md)\n"})
+        so = other.commit({"x.md": "x\n"})
+        grp = sl.SnapshotGroup({a.root: sa, other.root: so})
+        fs = [f for f in sl.lint_file(grp.checkout(a.root), "a.md").findings]
+        self.assertEqual([("z.md" in f.detail, f.status) for f in fs], [(True, "candidate")])
+
+    def test_renamed_pm_repository_is_looked_up_under_its_old_name(self):
+        a, spec = self.repo("a"), self.repo("codetracer-specs")
+        sa = a.commit({"a.md": "[ok](../codetracer-pm/spec/x.md) [bad](../codetracer-pm/spec/y.md)\n"})
+        ss = spec.commit({"spec/x.md": "x\n"})
+        fs = self.lint(self.group(a=sa, **{"codetracer-specs": ss}), "a", "a.md")
+        self.assertEqual([("y.md" in f.detail, f.status) for f in fs], [(True, "candidate")])
+
+    def test_target_only_on_the_unstable_branch_is_promotion_lag(self):
+        a, b = self.repo("a"), self.repo("b")
+        sa = a.commit({"a.md": "[x](../b/t.md) [y](../b/never.md)\n"})
+        sb = b.commit({"x.md": "x\n"})
+        b.git("checkout", "-q", "-b", "agents")
+        sb_agents = b.commit({"t.md": "landed on agents only\n"})
+        grp = sl.SnapshotGroup({a.root: sa, b.root: sb}, unstable={b.root: sb_agents})
+        fs = sorted(sl.lint_file(grp.checkout(a.root), "a.md").findings, key=lambda f: f.line + len(f.detail))
+        self.assertEqual(sorted((("t.md" in f.detail), f.status) for f in fs),
+                         [(False, "candidate"), (True, "promotion-lag")])
+
+    def test_nested_repository_wins_over_the_enclosing_one(self):
+        outer, inner = self.repo("outer"), None
+        os.makedirs(os.path.join(outer.root, "sub"), exist_ok=True)
+        inner = GitRepo(outer.root, "sub-repo")
+        si = inner.commit({"x.md": "x\n"})
+        so = outer.commit({"a.md": "[ok](sub-repo/x.md) [bad](sub-repo/y.md)\n"})
+        grp = sl.SnapshotGroup({outer.root: so, inner.root: si})
+        fs = sl.lint_file(grp.checkout(outer.root), "a.md").findings
+        self.assertEqual([("y.md" in f.detail, f.check) for f in fs], [(True, "link-file-external")])
+
+    def test_unsnapshotted_submodule_paths_are_not_judged(self):
+        outer = self.repo("outer")
+        outer.commit({"a.md": "[x](vendor/lib/x.md)\n", "keep": "k\n"})
+        sub = self.repo("elsewhere")
+        sub_sha = sub.commit({"x.md": "x\n"})
+        outer.git("update-index", "--add", "--cacheinfo", f"160000,{sub_sha},vendor/lib")
+        outer.git("commit", "-q", "-m", "gitlink")
+        sha = outer.git("rev-parse", "HEAD")
+        self.assertEqual(self.lint(self.group(outer=sha), "outer", "a.md"), [])
+
+
+class SnapshotRunTests(SnapBase):
+    def master(self, a_root, **kw):
+        cl = {"name": "c1", "tier": "A", "files": {a_root: [["s/a.md", 1], ["s/gone.md", 1], ["s/data.json", 1]]},
+              "resolved_at": [{"repo": a_root, "ref": "origin/dev", "commit": kw["sha"], "date": "x"}]}
+        return {"refs": {a_root: {"ref": "origin/dev", "commit": kw["sha"], "date": "x"}},
+                "clusters": [cl,
+                             {"name": "unresolved", "tier": "B", "files": {a_root: [["s/a.md", 1]]}},
+                             {"name": "partial", "tier": "B", "needs_attention": True,
+                              "attention_reasons": ["1 of 2 listed files have no match"],
+                              "missing_at_ref": [{"path": "s/old.md"}],
+                              "unresolved_checkouts": ["~/nowhere"],
+                              "files": {a_root: [["s/a.md", 1]], "~/nowhere": [["x.md", 1]]},
+                              "resolved_at": [{"repo": a_root, "ref": "origin/dev", "commit": kw["sha"], "date": "x"}]},
+                             {"name": "tier-c", "tier": "C", "files": {a_root: [["s/a.md", 1]]}, "resolved_at": []}]}
+
+    def test_run_snapshot_lints_resolved_clusters_and_lists_the_rest(self):
+        r = self.repo("a")
+        sha = r.commit({"s/a.md": "[x](missing.md) `a/none.md`\n", "s/data.json": "{}\n"})
+        res = sl.run_snapshot(self.master(r.root, sha=sha), "AB", home=None)
+        self.assertEqual(res["files_linted"], 1)
+        self.assertEqual({(s["file"].split("/")[-1], s["reason"]) for s in res["files_skipped"]},
+                         {("gone.md", "missing at the commit"), ("data.json", "not a .md/.org file")})
+        self.assertEqual(res["clusters_skipped"], [{"cluster": "unresolved", "reason": "no resolved_at"}])
+        self.assertEqual([c["cluster"] for c in res["clusters_partial"]], ["partial"])
+        self.assertEqual(res["clusters_partial"][0]["missing_at_ref"], ["s/old.md"])
+        self.assertEqual([f.check for f in res["findings"]], ["link-file", "path-ref"])
+        self.assertEqual(res["findings"][0].commit, sha)
+        self.assertEqual(res["findings"][0].clusters, ["c1", "partial"])
+        self.assertEqual([f.status for f in res["findings"]], ["candidate", "counts-only"])
+        self.assertEqual(res["snapshot"], {r.root: sha})
+
+    def test_cluster_filter_and_cli_reproduction_command(self):
+        import contextlib
+        import io
+        import json
+        r = self.repo("a")
+        sha = r.commit({"s/a.md": "[x](missing.md)\n# H\n\n| a | b |\n| - | - |\n| 1 |\n", "s/data.json": "{}\n"})
+        mp = os.path.join(self._tmp.name, "master.json")
+        with open(mp, "w", encoding="utf-8") as fh:
+            json.dump(self.master(r.root, sha=sha), fh)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = sl.main(["--snapshot", "--master", mp, "--check", "link-file", "--cluster", "c1"])
+        self.assertEqual(rc, 0)
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("link-file [candidate]", lines[0])
+        self.assertIn("s/a.md:1", lines[0])
+        self.assertIn("@" + sha[:10], lines[0])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sl.main(["--snapshot", "--master", mp, "--repo", os.path.join(self._tmp.name, "elsewhere")])
+        self.assertEqual(out.getvalue(), "")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sl.main(["--snapshot", "--master", mp, "--repo", r.root, "--status", "counts-only"])
+        self.assertEqual(len(out.getvalue().splitlines()), 0)
+        jp = os.path.join(self._tmp.name, "out.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            sl.main(["run", "--snapshot", "--master", mp, "--json", jp, "--cluster", "c1"])
+        with open(jp, encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.assertEqual({f["check"] for f in data["findings"]}, {"link-file", "table"})
+        self.assertTrue(all(f["commit"] == sha for f in data["findings"]))
+
+    def test_unknown_commit_in_the_table_is_reported_as_an_error(self):
+        import contextlib
+        import io
+        import json
+        r = self.repo("a")
+        r.commit({"s/a.md": "x\n"})
+        mp = os.path.join(self._tmp.name, "master.json")
+        with open(mp, "w", encoding="utf-8") as fh:
+            json.dump(self.master(r.root, sha="1" * 40), fh)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(sl.main(["--snapshot", "--master", mp]), 2)
+        self.assertIn("error:", err.getvalue())
+
+
+class StatusTests(Base):
+    def test_check_status_table(self):
+        self.assertEqual({c for c, s in sl.CHECK_STATUS.items() if s == sl.CANDIDATE},
+                         {"link-file", "link-file-external", "link-anchor", "dup-heading-target", "table", "org-drawer"})
+        self.assertEqual({c for c, s in sl.CHECK_STATUS.items() if s == sl.COUNTS_ONLY}, {"path-ref", "section-ref"})
+        self.assertEqual(set(sl.CHECK_STATUS), set(sl.CHECKS))
+        self.assertEqual(sl.Finding("path-ref", "MEDIUM", "a.md", 1, "q", "d").status, "counts-only")
+        self.assertEqual(sl.Finding("table", "MEDIUM", "a.md", 1, "q", "d").status, "candidate")
+
+    def test_working_tree_findings_carry_a_status(self):
+        t = self.tree({"a.md": "[x](gone.md)\n`docs/none.md`\n", "docs/z.md": "z\n"})
+        self.assertEqual({(f.check, f.status) for f in t.lint("a.md")},
+                         {("link-file", "candidate"), ("path-ref", "counts-only")})
+
+    def test_sample_takes_candidates_only(self):
+        import contextlib
+        import io
+        import json
+        fs = [sl.Finding("link-file", "HIGH", "a.md", 1, "q", "d1", clusters=["c"]),
+              sl.Finding("path-ref", "MEDIUM", "a.md", 2, "q", "d2", clusters=["c"]),
+              sl.Finding("link-file-external", "MEDIUM", "a.md", 3, "q", "d3", clusters=["c"], status=sl.UNDECIDABLE)]
+        p = os.path.join(tempfile.mkdtemp(), "f.json")
+        self.addCleanup(lambda: os.remove(p))
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump({"findings": [vars(f) for f in fs]}, fh)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sl.main(["sample", "--json", p, "--n", "10", "--seed", "1"])
+        self.assertEqual([json.loads(x)["check"] for x in out.getvalue().splitlines()], ["link-file"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sl.main(["sample", "--json", p, "--n", "10", "--seed", "1", "--all"])
+        self.assertEqual(len(out.getvalue().splitlines()), 3)
+
+
+def _f(check, file, line, quote, detail, root="/r", **kw):
+    return {"check": check, "root": root, "file": file, "line": line, "quote": quote, "detail": detail,
+            "id": f"{check}-{file}-{line}", "clusters": ["c"], **kw}
+
+
+class CompareTests(unittest.TestCase):
+    def test_key_ignores_line_numbers(self):
+        a = _f("link-file", "a.md", 3, "[x](gone.md)", "link target 'gone.md' does not exist")
+        b = _f("link-file", "a.md", 99, "[x](gone.md)", "link target 'gone.md' does not exist")
+        self.assertEqual(sl.finding_key(a), sl.finding_key(b))
+        self.assertNotEqual(sl.finding_key(a), sl.finding_key(_f("link-file", "a.md", 3, "q", "link target 'other.md' does not exist")))
+
+    def test_disappeared_new_and_still_present(self):
+        old = [
+            _f("link-file", "old.md", 1, "[a](x.md)", "link target 'x.md' does not exist"),  # moved + link fixed
+            _f("link-file", "keep.md", 1, "[a](y.md)", "link target 'y.md' does not exist"),  # unchanged
+            _f("link-file", "keep.md", 5, "[a](z.md)", "link target 'z.md' does not exist"),  # line still there
+            _f("link-file", "dropped.md", 1, "[a](q.md)", "link target 'q.md' does not exist"),  # file left the set
+        ]
+        new = [
+            _f("link-file", "spec/keep.md", 1, "[a](y.md)", "link target 'y.md' does not exist"),
+            _f("link-file", "spec/keep.md", 7, "[b](n.md)", "link target 'n.md' does not exist"),  # new text
+            _f("link-file", "added.md", 1, "[b](m.md)", "link target 'm.md' does not exist"),  # new file
+        ]
+        # keep.md moved to spec/keep.md; old.md moved to spec/old.md
+        remap = {("/r", "keep.md"): "spec/keep.md", ("/r", "old.md"): "spec/old.md"}
+        old_files = {("/r", "old.md"), ("/r", "keep.md"), ("/r", "dropped.md")}
+        new_files = {("/r", "spec/old.md"), ("/r", "spec/keep.md"), ("/r", "added.md")}
+        texts = {("/r", "spec/old.md"): "[a](moved/x.md)\n", ("/r", "spec/keep.md"): "[a](y.md)\n[a](z.md)\n"}
+        res = sl.compare_runs(old, new, remap, old_files, new_files,
+                              old_text=lambda r, p: "[b](n.md)\n" if p == "keep.md" else None,
+                              new_text=lambda r, p: texts.get((r, p)))
+        self.assertEqual(res["still_present"], 1)
+        self.assertEqual({(f["file"], f["cause"]) for f in res["disappeared"]}, {
+            ("old.md", "line changed or removed"),
+            ("keep.md", "resolved differently (same line still present)"),
+            ("dropped.md", "file-not-in-new-run")})
+        self.assertEqual({(f["file"], f["cause"]) for f in res["new"]}, {
+            ("spec/keep.md", "resolved differently (same line existed before)"),
+            ("added.md", "file-not-in-old-run")})
+
+    def test_matching_is_one_to_one(self):
+        o = _f("link-file", "a.md", 1, "[a](x.md)", "link target 'x.md' does not exist")
+        res = sl.compare_runs([o, dict(o, line=2)], [dict(o, line=9)], {}, {("/r", "a.md")}, {("/r", "a.md")})
+        self.assertEqual((res["still_present"], len(res["disappeared"]), len(res["new"])), (1, 1, 0))
+
+    def test_remap_table_reads_the_clusters(self):
+        m = {"clusters": [{"remapped": [{"checkout": "/r", "from": "a.md", "to": "spec/a.md"}]}, {}]}
+        self.assertEqual(sl.remap_table(m), {("/r", "a.md"): "spec/a.md"})
+
+
+class DedupTests(SnapBase):
+    def test_tokens_per_check(self):
+        self.assertEqual(sl.finding_tokens(_f("link-file", "a.md", 1, "q", "link target '../x/Foo.md#h' does not exist")), [["foo.md"]])
+        self.assertEqual(sl.finding_tokens(_f("link-anchor", "a.md", 1, "q", "anchor '#My-Frag' matches no heading")), [["my-frag"]])
+        self.assertIn("cells", sl.finding_tokens(_f("table", "a.md", 1, "q", "row has 3 cells"))[0])
+        self.assertIn("drawer", sl.finding_tokens(_f("org-drawer", "a.md", 1, "q", "x"))[0])
+
+    def test_load_tracker_reads_open_issues_at_a_ref_and_dedup_finds_them(self):
+        r = self.repo("pm")
+        r.commit({"issues/2026-01-01-spec-a-links-to-gone.md": "# `spec/A.md` links to Gone.md\nline 4\n",
+                  "issues/2026-01-02-unrelated.md": "Mentions A.md only, nothing about the link\n",
+                  "issues/2026-01-03-other.md": "nothing\n", "README.md": "A.md Gone.md\n"})
+        r.git("branch", "feature")
+        tr = sl.load_tracker("pm", r.root, "main")
+        self.assertEqual(len(tr.issues), 3)  # only below issues/
+        self.assertEqual(tr.date, "2021-03-04")
+        res = sl.dedup_findings(
+            [_f("link-file", "spec/A.md", 4, "q", "link target 'Gone.md' does not exist"),
+             _f("link-file", "spec/A.md", 5, "q", "link target 'Other.md' does not exist"),
+             _f("link-file", "spec/B.md", 5, "q", "link target 'Gone.md' does not exist")],
+            lambda f: [tr])
+        self.assertEqual(res[0]["strict"], ["pm:issues/2026-01-01-spec-a-links-to-gone.md"])
+        self.assertEqual(res[1]["strict"], [])
+        self.assertEqual(len(res[1]["loose"]), 2)  # two issues name A.md
+        self.assertEqual((res[2]["strict"], res[2]["loose"]), ([], []))
+
+    def test_empty_tracker(self):
+        r = self.repo("pm")
+        r.commit({"a.md": "x\n"})
+        self.assertEqual(sl.load_tracker("pm", r.root, "main").issues, {})
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 
 # cspell:ignore slugger slugs slug urlsplit unquote unescaped setext cairo
 # cspell:ignore recognised milestones nimble refdef dups tdups ections ection ification absf backticked
+# cspell:ignore cands gitlinks gitlink surrogateescape unsnapshotted crel nrel newj
 """Deterministic, program-detectable defect checks over specification files.
 
 This is the "a program can detect the defect" kind of check of the spec-review
@@ -83,6 +84,37 @@ Checks (ids are the ``check`` field of a finding):
     ``TODO``/``TBD``/``FIXME``/``XXX`` words outside fenced code. Org headline
     state keywords (``* TODO item``) are task states, counted apart.
 
+Status of a check (``Finding.status``, ``CHECK_STATUS``)
+    ``candidate``: ``link-file``, ``link-file-external``, ``link-anchor``,
+    ``dup-heading-target``, ``table``, ``org-drawer``. The hand-checked samples of
+    the first run showed these to be mostly real mismatches; a person still reads
+    each one before anything is filed. ``undecidable``: a ``link-file-external``
+    whose sibling repository has no snapshot (snapshot mode only).
+    ``promotion-lag``: its target is missing at the sibling's mainline snapshot
+    but exists at the tip of the sibling's unstable branch (``--unstable agents``).
+    ``counts-only``: ``path-ref`` and
+    ``section-ref`` (2 of 20 and 1 of 20 true in the first run): reported as
+    counts, never as filing candidates. ``informational``: ``fence`` and
+    ``front-matter-date`` (zero findings, respectively low value).
+
+Snapshot mode (``--snapshot``, ``run_snapshot``)
+    Working trees move (some checkouts sit on feature branches thousands of
+    commits behind), so a "broken link" in a working tree may already be fixed at
+    the mainline. In snapshot mode no working-tree file is read: every file's
+    bytes come from ``git show <commit>:<path>`` of the ``resolved_at`` commit of
+    its cluster, existence checks use ``git ls-tree -r`` of that commit, and
+    links, anchors and path references are resolved INSIDE THE SAME SNAPSHOT (a
+    link to a file that exists at that commit but not in the working tree is
+    fine; one to a file missing at that commit is a finding). A link that leaves
+    the repository (``../sibling/x.md``) is resolved in the snapshot of the
+    sibling repository when the master table resolved it (nested repositories
+    such as ``agent-harbor/platform`` and siblings of another workspace by
+    directory name); a sibling that has no snapshot cannot be decided and is
+    reported as ``link-file-external`` with the marker ``undecidable``. Git dates for the
+    front-matter check come from the history of the commit
+    (``git log -1 --format=%cs <commit> -- file``). Git is only ever asked to
+    read (``show``, ``ls-tree``, ``cat-file``, ``log``).
+
 Library use (no global state, nothing is written)::
 
     from spec_lint import Checkout, lint_file
@@ -93,6 +125,9 @@ Library use (no global state, nothing is written)::
 Command line::
 
     python3 -I spec_lint.py run --master master-table.json --json OUT.json
+    python3 -I spec_lint.py run --snapshot --master master-table-v2.json --json OUT.json
+    python3 -I spec_lint.py --snapshot --unstable agents --master master-table-v2.json \\
+        --check link-file --cluster NAME --repo ~/m/dev/reprobuild   # print matching findings
     python3 -I spec_lint.py file ROOT REL...
     python3 -I spec_lint.py sample --json OUT.json --n 40 --seed 20261126
 """
@@ -114,7 +149,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 from urllib.parse import unquote
 
-SCHEMA = "spec-lint-findings/v1"
+SCHEMA = "spec-lint-findings/v2"  # v2: findings carry status and commit
 
 SEVERITY = {
     "link-file": "HIGH",
@@ -129,6 +164,28 @@ SEVERITY = {
     "front-matter-date": "LOW",
 }
 CHECKS = tuple(SEVERITY)
+
+# What a finding of a check may be used for (see the module docstring).
+CANDIDATE, COUNTS_ONLY, INFORMATIONAL = "candidate", "counts-only", "informational"
+CHECK_STATUS = {
+    "link-file": CANDIDATE,
+    "link-file-external": CANDIDATE,
+    "link-anchor": CANDIDATE,
+    "dup-heading-target": CANDIDATE,
+    "table": CANDIDATE,
+    "org-drawer": CANDIDATE,
+    "fence": INFORMATIONAL,
+    "front-matter-date": INFORMATIONAL,
+    "path-ref": COUNTS_ONLY,
+    "section-ref": COUNTS_ONLY,
+}
+# Status (and detail marker) of a link-file-external whose sibling repository has no
+# snapshot in the run: the target may well exist, nothing can be said.
+UNDECIDABLE = "undecidable"
+# Status (and detail marker) of a link-file-external whose target is absent at the
+# sibling's mainline snapshot but present on its unstable (``agents``) branch: the
+# product repository has not promoted it yet. A landing-order effect, not a defect.
+PROMOTION_LAG = "promotion-lag"
 
 STALE_DAYS = 30
 MIN_NUMBERED_HEADINGS = 3
@@ -159,8 +216,12 @@ class Finding:
     root: str = ""
     clusters: list = field(default_factory=list)
     id: str = ""
+    status: str = ""  # CHECK_STATUS of the check
+    commit: str = ""  # snapshot mode: the commit the file was read at
 
     def __post_init__(self) -> None:
+        if not self.status:
+            self.status = CHECK_STATUS.get(self.check, INFORMATIONAL)
         if not self.id:
             raw = f"{self.check}|{self.root}|{self.file}|{self.line}|{self.detail}"
             self.id = f"SL-{self.check}-" + hashlib.sha1(raw.encode()).hexdigest()[:8]
@@ -522,6 +583,17 @@ class Checkout:
     def is_inside(self, path: str | os.PathLike) -> bool:
         return (os.path.normpath(str(path)) + os.sep).startswith(str(self.root) + os.sep)
 
+    def is_file(self, path: str | os.PathLike) -> bool:
+        return os.path.isfile(str(path))
+
+    def file_date(self, rel: str) -> Optional[_dt.date]:
+        """Date of the last commit touching ``rel`` (front-matter check)."""
+        return self.git_date(self.root, rel)
+
+    def outside_note(self, path: str | os.PathLike) -> str:
+        """Detail suffix of a ``link-file-external`` finding for ``path``."""
+        return " (resolves outside the checkout)"
+
     def doc(self, abspath: str | os.PathLike) -> Optional[Doc]:
         key = os.path.normpath(str(abspath))
         if key not in self._docs:
@@ -550,6 +622,255 @@ class Checkout:
                         s.add("/".join(parts[k:]))
             self._suffixes = s
         return self._suffixes
+
+
+# --------------------------------------------------------------------------- #
+# snapshot checkout (git object database view of one commit)
+# --------------------------------------------------------------------------- #
+
+
+class GitError(RuntimeError):
+    """A read-only git invocation failed (unknown commit, missing path, ...)."""
+
+
+# Only these git subcommands are ever run: the snapshot mode must never change
+# a repository, and the operator's checkouts are read only.
+_GIT_READ_ONLY = frozenset({"show", "ls-tree", "cat-file", "log"})
+_SYMLINK_MODE = "120000"
+_GITLINK_MODE = "160000"
+_MAX_SYMLINK_DEPTH = 8
+
+
+def run_git(root: str | os.PathLike, *args: str, timeout: int = 300, stdin: Optional[bytes] = None) -> bytes:
+    """Run a read-only git subcommand in ``root`` and return its stdout bytes."""
+    if not args or args[0] not in _GIT_READ_ONLY:
+        raise GitError(f"refusing non read-only git subcommand: {args[:1]}")
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    try:
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, input=stdin,
+                           timeout=timeout, check=False, env=env)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise GitError(f"git {' '.join(args)} in {root}: {e}") from e
+    if r.returncode != 0:
+        raise GitError(f"git {' '.join(args)} in {root}: {r.stderr.decode('utf-8', 'replace').strip()}")
+    return r.stdout
+
+
+# The pm repositories are renames of the former specs repositories (the table of
+# metacraft-dev-guidelines/policies/project-management-repositories.md, "rename of").
+# The campaign's master table names the old clones, so a link to ``../codetracer-pm/x``
+# is resolved in the snapshot of ``codetracer-specs`` when no ``codetracer-pm`` root exists.
+REPO_RENAMES = {
+    "reprobuild-pm": "reprobuild-specs",
+    "codetracer-pm": "codetracer-specs",
+    "metacraft-pm": "metacraft-specs",
+    "grip-pm": "grip-specs",
+    "isonim-pm": "isonim-specs",
+    "vivafolio-pm": "vivafolio-specs",
+    "turing-db-pm": "turing-db-specs",
+}
+
+
+class SnapshotGroup:
+    """The set of repository snapshots of one run: absolute root -> commit.
+
+    Resolves an absolute path to the snapshot that owns it: the deepest known
+    root containing the path (so ``agent-harbor/platform`` wins over
+    ``agent-harbor``), else, for a path beside the asking checkout
+    (``../sibling/x.md``), the root whose directory name is the sibling's name
+    (preferring the one sharing the longest path prefix with the asker); a
+    renamed repository (``REPO_RENAMES``) is looked up under its old name.
+    """
+
+    def __init__(self, commits: dict, git: Callable = run_git, unstable: Optional[dict] = None,
+                 renames: Optional[dict] = None):
+        self.renames = dict(REPO_RENAMES if renames is None else renames)
+        self.commits = {os.path.normpath(r): c for r, c in commits.items()}
+        self.git = git
+        self.unstable = {os.path.normpath(r): c for r, c in (unstable or {}).items()}
+        self._cos: dict = {}
+        self._unstable_cos: dict = {}
+
+    def on_unstable(self, owner: "SnapshotCheckout", rel: str) -> bool:
+        """True when ``rel`` exists at the tip of ``owner``'s unstable branch."""
+        key = str(owner.root)
+        if key not in self.unstable:
+            return False
+        if key not in self._unstable_cos:
+            self._unstable_cos[key] = SnapshotCheckout(key, self.unstable[key], self)
+        return self._unstable_cos[key]._canon(rel)[0] is not None
+
+    def checkout(self, root: str | os.PathLike) -> "SnapshotCheckout":
+        key = os.path.normpath(str(root))
+        if key not in self._cos:
+            self._cos[key] = SnapshotCheckout(key, self.commits[key], self)
+        return self._cos[key]
+
+    def locate(self, path: str | os.PathLike, near: "Optional[SnapshotCheckout]" = None):
+        """(owner snapshot, path relative to its root) or ``(None, None)``."""
+        p = os.path.normpath(str(path))
+        best = None
+        for r in self.commits:
+            if (p + os.sep).startswith(r + os.sep) and (best is None or len(r) > len(best)):
+                best = r
+        if best is not None:
+            rel = "" if p == best else os.path.relpath(p, best).replace(os.sep, "/")
+            return self.checkout(best), rel
+        if near is not None:
+            parent = str(near.root.parent)
+            if (p + os.sep).startswith(parent + os.sep) and p != parent:
+                head, _, rest = os.path.relpath(p, parent).partition(os.sep)
+                cands = [r for r in self.commits if os.path.basename(r) == head]
+                if not cands and head in self.renames:
+                    cands = [r for r in self.commits if os.path.basename(r) == self.renames[head]]
+                if cands:
+                    def shared(r: str) -> int:
+                        return len(os.path.commonpath([r, str(near.root)]))
+                    r = sorted(cands, key=lambda c: (-shared(c), c))[0]
+                    return self.checkout(r), rest.replace(os.sep, "/")
+        return None, None
+
+
+class SnapshotCheckout(Checkout):
+    """A :class:`Checkout` whose files are the tree of one git commit.
+
+    ``root`` is only the nominal location (path arithmetic of links is done on
+    it); file bytes come from ``git show <commit>:<path>`` and existence from
+    ``git ls-tree -r`` of the commit. Nothing in the working tree is read.
+    """
+
+    def __init__(self, root: str | os.PathLike, commit: str, group: SnapshotGroup):
+        super().__init__(root)
+        self.commit = commit
+        self.group = group
+        self._files: Optional[dict] = None  # rel -> mode (blobs and symlinks)
+        self._dirs: set = set()
+        self._gitlinks: set = set()
+        self._blobs: dict = {}
+
+    # -- tree ---------------------------------------------------------------- #
+
+    def _load(self) -> dict:
+        if self._files is None:
+            out = self.group.git(self.root, "ls-tree", "-r", "-z", "--full-tree", self.commit)
+            files: dict = {}
+            dirs: set = set()
+            for ent in out.split(b"\0"):
+                if not ent:
+                    continue
+                meta, _, name = ent.partition(b"\t")
+                mode = meta.split()[0].decode()
+                rel = name.decode("utf-8", "surrogateescape")
+                parts = rel.split("/")
+                for k in range(1, len(parts)):
+                    dirs.add("/".join(parts[:k]))
+                if mode == _GITLINK_MODE:
+                    self._gitlinks.add(rel)  # a submodule: its content is another repository
+                else:
+                    files[rel] = mode
+            self._files, self._dirs = files, dirs
+        return self._files
+
+    @property
+    def files(self) -> dict:
+        return self._load()
+
+    def blob(self, rel: str) -> bytes:
+        """Bytes of ``rel`` at the commit (``git show <commit>:<rel>``)."""
+        if rel not in self._blobs:
+            self._blobs[rel] = self.group.git(self.root, "show", f"{self.commit}:{rel}")
+        return self._blobs[rel]
+
+    def _canon(self, rel: str, depth: int = 0):
+        """Resolve symlinks inside the tree. Returns (kind, rel) with kind in
+        ``file``/``dir``/``opaque`` (inside an unsnapshotted submodule)/None."""
+        files = self.files
+        if rel in ("", "."):
+            return "dir", ""
+        parts = rel.split("/")
+        for k in range(1, len(parts) + 1):
+            cur = "/".join(parts[:k])
+            if cur in self._gitlinks:
+                return "opaque", None
+            mode = files.get(cur)
+            if mode == _SYMLINK_MODE:
+                if depth >= _MAX_SYMLINK_DEPTH:
+                    return None, None
+                tgt = self.blob(cur).decode("utf-8", "replace").strip()
+                new = os.path.normpath(os.path.join(os.path.dirname(cur), tgt)).replace(os.sep, "/")
+                if tgt.startswith("/") or new.startswith(".."):
+                    return None, None  # leaves the repository: not decidable here
+                return self._canon("/".join([new] + parts[k:]), depth + 1)
+            if mode is not None:
+                return ("file", cur) if k == len(parts) else (None, None)
+            if cur not in self._dirs:
+                return None, None
+        return "dir", rel
+
+    # -- Checkout interface ---------------------------------------------------- #
+
+    def _owner(self, path):
+        return self.group.locate(path, near=self)
+
+    def exists_exact(self, path) -> bool:
+        owner, rel = self._owner(path)
+        if owner is None:
+            return False
+        kind, _ = owner._canon(rel)
+        return kind is not None
+
+    def is_inside(self, path) -> bool:
+        owner, _ = self._owner(path)
+        return owner is self
+
+    def is_file(self, path) -> bool:
+        owner, rel = self._owner(path)
+        return owner is not None and owner._canon(rel)[0] == "file"
+
+    def outside_note(self, path) -> str:
+        owner, _ = self._owner(path)
+        if owner is None:
+            return f" (resolves outside the checkout; {UNDECIDABLE}: no snapshot of that repository)"
+        note = f" (resolves outside the checkout, in the snapshot of {owner.root.name} at {owner.commit[:10]})"
+        owner_rel = self._owner(path)[1]
+        if self.group.on_unstable(owner, owner_rel):
+            note += f"; {PROMOTION_LAG}: the file exists only on its unstable branch"
+        return note
+
+    def doc(self, abspath) -> Optional[Doc]:
+        owner, rel = self._owner(abspath)
+        if owner is None:
+            return None
+        key = os.path.normpath(str(abspath))
+        if key not in self._docs:
+            kind = "md" if key.endswith(".md") else "org" if key.endswith(".org") else None
+            d = None
+            canon_kind, crel = owner._canon(rel)
+            if kind and canon_kind == "file":
+                try:
+                    d = Doc(owner.blob(crel).decode("utf-8", "replace"), kind)
+                except GitError:
+                    d = None
+            self._docs[key] = d
+        return self._docs[key]
+
+    def suffix_index(self) -> set:
+        if self._suffixes is None:
+            s: set = set()
+            for rel in list(self.files) + sorted(self._dirs):
+                parts = rel.split("/")
+                for k in range(len(parts)):
+                    s.add("/".join(parts[k:]))
+            self._suffixes = s
+        return self._suffixes
+
+    def file_date(self, rel: str) -> Optional[_dt.date]:
+        """Date (committer, ``%cs``) of the last commit of the ref's history touching ``rel``."""
+        try:
+            out = self.group.git(self.root, "log", "-1", "--format=%cs", self.commit, "--", rel).decode().strip()
+            return _dt.date.fromisoformat(out) if out else None
+        except (GitError, ValueError):
+            return None
 
 
 # --------------------------------------------------------------------------- #
@@ -606,14 +927,15 @@ def check_links(co: Checkout, rel: str, doc: Doc) -> list:
             target_abs = Path(os.path.normpath(here / path_part))
             if not co.exists_exact(target_abs):
                 inside = co.is_inside(target_abs)
+                note = "" if inside else co.outside_note(target_abs)
                 out.append(Finding(
                     "link-file" if inside else "link-file-external",
                     "HIGH" if inside else "MEDIUM", rel, i + 1, _quote(src),
-                    f"link target '{dest}' does not exist"
-                    + ("" if inside else " (resolves outside the checkout)"),
-                    root=str(co.root)))
+                    f"link target '{dest}' does not exist" + note,
+                    root=str(co.root),
+                    status=UNDECIDABLE if UNDECIDABLE in note else PROMOTION_LAG if PROMOTION_LAG in note else ""))
                 continue
-            if frag and target_abs.is_file():
+            if frag and co.is_file(target_abs):
                 target_doc = co.doc(target_abs) if str(target_abs).endswith(".md") else None
             else:
                 target_doc = None
@@ -848,7 +1170,7 @@ def _qualified(line: str, start: int, end: int) -> bool:
 def companion_md(co: Checkout, rel: str) -> Optional[Doc]:
     if rel.endswith(".milestones.org"):
         p = co.root / (rel[: -len(".milestones.org")] + ".md")
-        if p.is_file():
+        if co.is_file(p):
             return co.doc(p)
     return None
 
@@ -918,7 +1240,7 @@ def check_front_matter(co: Checkout, rel: str, doc: Doc) -> list:
         declared = _dt.date.fromisoformat(lu[:10])
     except ValueError:
         return []
-    actual = co.git_date(co.root, rel)
+    actual = co.file_date(rel)
     if actual is None:
         return []
     delta = (actual - declared).days
@@ -973,20 +1295,26 @@ def lint_file(co: Checkout, rel: str) -> LintResult:
     return res
 
 
-def run_master(master: dict, tiers: str = "AB", home: Optional[str] = None,
-               git_date: Callable = default_git_date) -> dict:
-    """Lint every file of the tier-A/B clusters of a master table (read only)."""
-    checkouts: dict = {}
+def _expand_root(root: str, home: Optional[str]) -> str:
+    r = os.path.expanduser(root) if home is None else root.replace("~", home, 1)
+    return os.path.abspath(r)
+
+
+def _collect_files(master: dict, tiers: str, home: Optional[str], keep: Callable) -> dict:
+    """{absolute file: (root, rel, [cluster names])} over the selected clusters.
+
+    ``keep(cluster, root)`` decides whether a cluster's files below ``root`` are
+    taken. One physical file listed under two roots keeps the deepest root.
+    """
     files: dict = {}  # (root, rel) -> clusters
     for cl in master["clusters"]:
         if cl.get("tier") not in tiers:
             continue
         for root, entries in cl["files"].items():
-            r = os.path.expanduser(root) if home is None else root.replace("~", home, 1)
+            if not keep(cl, root):
+                continue
             for ent in entries:
-                key = (os.path.abspath(r), ent[0])
-                files.setdefault(key, []).append(cl["name"])
-    # one physical file may be listed under two roots; keep the deepest root
+                files.setdefault((_expand_root(root, home), ent[0]), []).append(cl["name"])
     by_abs: dict = {}
     for (root, rel), cls in files.items():
         absf = os.path.join(root, rel)
@@ -995,14 +1323,16 @@ def run_master(master: dict, tiers: str = "AB", home: Optional[str] = None,
             by_abs[absf] = (root, rel, cls)
         else:
             cur[2].extend(c for c in cls if c not in cur[2])
-    sibling_pool: list = []
+    return by_abs
+
+
+def _lint_collected(by_abs: dict, make_checkout: Callable, commit_of: Callable = lambda co: "") -> dict:
+    checkouts: dict = {}
     for root in sorted({r for r, _, _ in by_abs.values()}):
-        co = Checkout(root, git_date)
-        checkouts[root] = co
-        sibling_pool.append(co)
+        checkouts[root] = make_checkout(root)
+    sibling_pool = list(checkouts.values())
     findings: list = []
     markers: Counter = Counter()
-    per_file_markers: dict = {}
     skipped: list = []
     n = 0
     for absf in sorted(by_abs):
@@ -1017,10 +1347,9 @@ def run_master(master: dict, tiers: str = "AB", home: Optional[str] = None,
         n += 1
         for f in res.findings:
             f.clusters = sorted(set(cls))
+            f.commit = commit_of(co)
             findings.append(f)
         markers.update(res.markers)
-        if res.markers:
-            per_file_markers[absf] = dict(res.markers)
     return {
         "schema": SCHEMA,
         "files_linted": n,
@@ -1028,6 +1357,93 @@ def run_master(master: dict, tiers: str = "AB", home: Optional[str] = None,
         "findings": findings,
         "markers": dict(markers),
     }
+
+
+def run_master(master: dict, tiers: str = "AB", home: Optional[str] = None,
+               git_date: Callable = default_git_date) -> dict:
+    """Lint every file of the tier-A/B clusters of a master table in the working trees (read only)."""
+    by_abs = _collect_files(master, tiers, home, lambda cl, root: True)
+    return _lint_collected(by_abs, lambda root: Checkout(root, git_date))
+
+
+def snapshot_commits(master: dict, home: Optional[str] = None) -> dict:
+    """{absolute repository root: commit} of every repository the table resolved."""
+    out: dict = {}
+    for root, ref in (master.get("refs") or {}).items():
+        if ref and ref.get("commit"):
+            out[_expand_root(root, home)] = ref["commit"]
+    for cl in master["clusters"]:
+        for ra in cl.get("resolved_at") or []:
+            out.setdefault(_expand_root(ra["repo"], home), ra["commit"])
+    return out
+
+
+def unstable_commits(commits: dict, name: str, git: Callable = run_git) -> dict:
+    """{root: commit} of the remote-tracking branch ``origin/<name>`` of each repository that has one
+    (no fetch: whatever the local clone already knows)."""
+    out: dict = {}
+    for root in commits:
+        try:
+            sha = git(root, "log", "-1", "--format=%H", f"origin/{name}").decode().strip()
+        except GitError:
+            continue
+        if sha:
+            out[root] = sha
+    return out
+
+
+def run_snapshot(master: dict, tiers: str = "AB", home: Optional[str] = None,
+                 clusters: Optional[Iterable] = None, git: Callable = run_git,
+                 unstable: Optional[str] = None) -> dict:
+    """Lint the files of the resolved tier-A/B clusters at their ``resolved_at`` commits.
+
+    No working-tree file is read (see "Snapshot mode" in the module docstring).
+    A cluster without ``resolved_at`` is skipped and listed under
+    ``clusters_skipped``; a cluster that is resolved but lists files that are
+    unresolved (``unresolved_checkouts``) is linted without those roots and listed
+    under ``clusters_partial``, together with its ``missing_at_ref`` files.
+    """
+    wanted = set(clusters) if clusters else None
+    commits = snapshot_commits(master, home)
+    alt = unstable_commits(commits, unstable, git) if unstable else {}
+    group = SnapshotGroup(commits, git, alt)
+    skipped_cl: list = []
+    partial_cl: list = []
+    unresolved_roots: dict = {}
+    for cl in master["clusters"]:
+        if cl.get("tier") not in tiers or (wanted and cl["name"] not in wanted):
+            continue
+        if not cl.get("resolved_at"):
+            skipped_cl.append({"cluster": cl["name"], "reason": "no resolved_at"})
+            continue
+        bad = {_expand_root(r, home) for r in cl.get("unresolved_checkouts") or []}
+        for r in cl["files"]:
+            if _expand_root(r, home) not in commits:
+                bad.add(_expand_root(r, home))
+        unresolved_roots[cl["name"]] = bad
+        if bad or cl.get("needs_attention"):
+            partial_cl.append({
+                "cluster": cl["name"], "reasons": cl.get("attention_reasons") or [],
+                "unresolved_roots": sorted(bad),
+                "missing_at_ref": [m.get("path") for m in cl.get("missing_at_ref") or []]})
+    skipped_names = {x["cluster"] for x in skipped_cl}
+
+    def keep(cl: dict, root: str) -> bool:
+        return (cl["name"] not in skipped_names and (not wanted or cl["name"] in wanted)
+                and _expand_root(root, home) not in unresolved_roots.get(cl["name"], ()))
+
+    by_abs = _collect_files(master, tiers, home, keep)
+    res = _lint_collected(by_abs, lambda root: group.checkout(root), lambda co: co.commit)
+    # a file the commit does not have is not "unreadable": say so
+    for sk in res["files_skipped"]:
+        root, rel, _ = by_abs[sk["file"]]
+        if sk["reason"] == "unreadable" and rel not in group.checkout(root).files:
+            sk["reason"] = "missing at the commit"
+    res["snapshot"] = {r: commits[r] for r in sorted({r for r, _, _ in by_abs.values()})}
+    res["unstable"] = alt
+    res["clusters_skipped"] = skipped_cl
+    res["clusters_partial"] = partial_cl
+    return res
 
 
 def summarize(findings: list) -> dict:
@@ -1078,6 +1494,199 @@ def stratified_sample(findings: list, n: int, seed: int) -> list:
     return out
 
 
+# --------------------------------------------------------------------------- #
+# comparing two runs (working trees vs mainline snapshots)
+# --------------------------------------------------------------------------- #
+
+_FIRST_QUOTED = re.compile(r"'([^']*)'")
+
+
+def finding_key(f: dict) -> tuple:
+    """Identity of a finding across runs: stable under line-number shifts.
+
+    Link checks are identified by the quoted destination of the detail, the
+    other checks by the quoted line (``front-matter-date`` by its file only).
+    """
+    chk = f["check"]
+    if chk in ("link-file", "link-file-external", "link-anchor", "dup-heading-target"):
+        m = _FIRST_QUOTED.search(f["detail"])
+        tok = m.group(1) if m else f["quote"]
+    elif chk == "front-matter-date":
+        tok = ""
+    elif chk == "path-ref":
+        m = _FIRST_QUOTED.search(f["detail"])
+        tok = m.group(1) if m else f["quote"]
+    else:
+        tok = f["quote"]
+    return (chk, f["root"], f["file"], tok)
+
+
+def _line_present(quote: str, text: Optional[str]) -> bool:
+    """True when the (possibly ``...``-truncated) quoted line occurs in ``text``."""
+    if text is None:
+        return False
+    q = quote[:-3] if quote.endswith("...") else quote
+    return q in text
+
+
+def remap_table(master: dict, home: Optional[str] = None) -> dict:
+    """{(absolute root, old relative path): new relative path} from the clusters' ``remapped`` lists."""
+    out: dict = {}
+    for cl in master["clusters"]:
+        for r in cl.get("remapped") or []:
+            out[(_expand_root(r["checkout"], home), r["from"])] = r["to"]
+    return out
+
+
+def compare_runs(old: list, new: list, remap: dict, old_files: set, new_files: set,
+                 old_text: Callable = lambda root, rel: None,
+                 new_text: Callable = lambda root, rel: None) -> dict:
+    """Findings that disappeared between two runs, and findings that are new.
+
+    ``old``/``new`` are finding dicts; ``old_files``/``new_files`` are sets of
+    ``(root, relative path)`` linted by each run; ``remap`` maps old paths to
+    their path at the new ref. A finding that is gone is ``fixed-or-changed``
+    when its file was linted again, with the cause ``line changed or removed``
+    (its line no longer occurs) or ``resolved differently`` (the same line no
+    longer produces it); ``file-not-in-new-run`` otherwise. New findings are
+    split the same way (``file-not-in-old-run``, ``line new or changed``,
+    ``resolved differently``). Matching is one-to-one per finding key.
+    """
+    inv = {(r, to): frm for (r, frm), to in remap.items()}
+    olds: dict = defaultdict(list)
+    for f in old:
+        olds[(f["check"], f["root"], remap.get((f["root"], f["file"]), f["file"])) + finding_key(f)[3:]].append(f)
+    news: dict = defaultdict(list)
+    for f in new:
+        news[finding_key(f)].append(f)
+    gone: list = []
+    still = 0
+    for k, fs in olds.items():
+        matched = min(len(fs), len(news.get(k, ())))
+        still += matched
+        for f in fs[matched:]:
+            root, nrel = f["root"], remap.get((f["root"], f["file"]), f["file"])
+            if (root, nrel) not in new_files:
+                cause = "file-not-in-new-run"
+            elif _line_present(f["quote"], new_text(root, nrel)):
+                cause = "resolved differently (same line still present)"
+            else:
+                cause = "line changed or removed"
+            gone.append({**f, "new_file": nrel, "cause": cause})
+    fresh: list = []
+    for k, fs in news.items():
+        matched = min(len(fs), len(olds.get(k, ())))
+        for f in fs[matched:]:
+            root = f["root"]
+            orel = inv.get((root, f["file"]), f["file"])
+            if (root, orel) not in old_files:
+                cause = "file-not-in-old-run"
+            elif _line_present(f["quote"], old_text(root, orel)):
+                cause = "resolved differently (same line existed before)"
+            else:
+                cause = "line new or changed"
+            fresh.append({**f, "old_file": orel, "cause": cause})
+    return {"still_present": still, "disappeared": gone, "new": fresh}
+
+
+def _read_working(root: str, rel: str) -> Optional[str]:
+    try:
+        with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# deduplication against recorded issues
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class Tracker:
+    """The open issues of one tracker folder at one commit: ``{path: lower-cased text}``."""
+
+    name: str
+    ref: str
+    commit: str
+    date: str
+    issues: dict
+
+
+def load_tracker(name: str, repo: str | os.PathLike, ref: str, subdir: str = "issues",
+                 git: Callable = run_git) -> Tracker:
+    """Read every file below ``subdir`` of ``ref`` (``ls-tree`` plus one ``cat-file --batch``). Read only."""
+    commit = git(repo, "log", "-1", "--format=%H %cs", ref).decode().split()
+    tree = git(repo, "ls-tree", "-r", "-z", "--full-tree", commit[0], "--", subdir + "/").split(b"\0")
+    paths, shas = [], []
+    for ent in tree:
+        if not ent:
+            continue
+        meta, _, name_b = ent.partition(b"\t")
+        mode, typ, sha = meta.split()
+        if typ == b"blob":
+            paths.append(name_b.decode("utf-8", "surrogateescape"))
+            shas.append(sha)
+    issues: dict = {}
+    if shas:
+        out = git(repo, "cat-file", "--batch", stdin=b"\n".join(shas) + b"\n")
+        pos = 0
+        for pth in paths:
+            nl = out.index(b"\n", pos)
+            size = int(out[pos:nl].split()[2])
+            issues[pth] = out[nl + 1 : nl + 1 + size].decode("utf-8", "replace").lower()
+            pos = nl + 1 + size + 1
+    return Tracker(name, ref, commit[0], commit[1], issues)
+
+
+def finding_tokens(f: dict) -> list:
+    """Groups of lower-cased alternatives an issue must each match to be about this finding.
+
+    Besides the source file's name (checked by :func:`dedup_findings`): the
+    missing link target's file name, the missing anchor, or a word of the kind
+    of construct (a table's ``cells``/``columns``/``delimiter``, an Org
+    ``drawer``/``:END:``). Words alone never make a strict match for a link.
+    """
+    chk, detail = f["check"], f["detail"]
+    groups: list = []
+    if chk in ("link-file", "link-file-external"):
+        m = _FIRST_QUOTED.search(detail)
+        if m:
+            groups.append([os.path.basename(m.group(1).split("#")[0].rstrip("/"))])
+    elif chk in ("link-anchor", "dup-heading-target"):
+        m = _FIRST_QUOTED.search(detail)
+        if m:
+            groups.append([m.group(1).lstrip("#")])
+    elif chk == "table":
+        groups.append(["cells", "columns", "delimiter", "ragged", "unescaped pipe", "pipe in a code span"])
+    elif chk == "org-drawer":
+        groups.append(["drawer", ":end:"])
+    return [[a.lower() for a in g if a] for g in groups if any(g)]
+
+
+def dedup_findings(findings: list, trackers_of: Callable) -> list:
+    """For each finding dict: issues that mention it (``strict``) or only its file (``loose``).
+
+    ``trackers_of(finding)`` returns the :class:`Tracker` list governing the
+    finding's repository. ``strict`` = the issue names the source file (full
+    relative path or base name) and every token of :func:`finding_tokens`;
+    ``loose`` = it names the source file only.
+    """
+    out = []
+    for f in findings:
+        base = os.path.basename(f["file"]).lower()
+        groups = finding_tokens(f)
+        strict, loose = [], []
+        for tr in trackers_of(f):
+            for pth, text in tr.issues.items():
+                if base not in text:
+                    continue
+                hit = all(any(a in text for a in g) for g in groups)
+                (strict if hit else loose).append(f"{tr.name}:{pth}")
+        out.append({"id": f["id"], "strict": sorted(strict), "loose": sorted(loose)})
+    return out
+
+
 def _to_json(result: dict) -> dict:
     d = dict(result)
     d["findings"] = [asdict(f) for f in result["findings"]]
@@ -1085,32 +1694,130 @@ def _to_json(result: dict) -> dict:
     return d
 
 
+def format_finding(f: Finding) -> str:
+    where = f"{f.root}/{f.file}:{f.line}" + (f" @{f.commit[:10]}" if f.commit else "")
+    return f"{f.severity} {f.check} [{f.status}] {where}: {f.detail} | {f.quote}"
+
+
 def main(argv: Optional[list] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0].startswith("-") and argv[0] not in ("-h", "--help"):
+        argv.insert(0, "run")  # `spec_lint.py --snapshot --master ...` is `spec_lint.py run ...`
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="lint all tier A/B clusters of a master table")
     r.add_argument("--master", required=True)
-    r.add_argument("--json", required=True, help="output findings JSON")
+    r.add_argument("--json", help="output findings JSON (default: print the findings)")
     r.add_argument("--tiers", default="AB")
+    r.add_argument("--snapshot", action="store_true",
+                   help="read every file from the git commit of its cluster's resolved_at, not the working tree")
+    r.add_argument("--unstable", default="", metavar="BRANCH",
+                   help="snapshot mode: a link-file-external whose target exists on origin/BRANCH of the sibling "
+                        "(e.g. agents) is promotion-lag, not a candidate")
+    r.add_argument("--check", default="", help="comma list: only report these checks")
+    r.add_argument("--cluster", action="append", default=[], help="only lint this cluster (repeatable)")
+    r.add_argument("--repo", action="append", default=[], metavar="ROOT",
+                   help="only report findings of files of this checkout root, e.g. ~/m/dev/reprobuild (repeatable)")
+    r.add_argument("--status", default="", help="comma list: only report findings of these statuses (e.g. candidate)")
     f = sub.add_parser("file", help="lint files below one checkout root")
     f.add_argument("root")
     f.add_argument("files", nargs="+")
+    c = sub.add_parser("compare", help="what disappeared / is new between a working-tree run and a snapshot run")
+    c.add_argument("--old", required=True, help="findings JSON of the working-tree run")
+    c.add_argument("--old-master", required=True)
+    c.add_argument("--new", required=True, help="findings JSON of the snapshot run")
+    c.add_argument("--new-master", required=True)
+    c.add_argument("--json", required=True)
+    c.add_argument("--tiers", default="AB")
+    d = sub.add_parser("dedup", help="which findings an open issue of the governing tracker already mentions")
+    d.add_argument("--json", required=True, help="findings JSON")
+    d.add_argument("--tracker", action="append", default=[], metavar="NAME=REPO@REF[:DIR]",
+                   help="an issue folder: git repository, ref and directory (default issues)")
+    d.add_argument("--map", action="append", default=[], metavar="ROOT=NAME[,NAME]",
+                   help="findings below checkout ROOT (e.g. ~/m/dev/reprobuild) are governed by these trackers")
+    d.add_argument("--out", required=True)
     s = sub.add_parser("sample", help="print a seeded stratified sample of a findings JSON")
     s.add_argument("--json", required=True)
     s.add_argument("--n", type=int, default=40)
     s.add_argument("--seed", type=int, required=True)
     s.add_argument("--checks", default="", help="comma list: only sample these checks")
+    s.add_argument("--all", action="store_true",
+                   help="also sample counts-only, informational and undecidable findings (default: candidates only)")
     a = ap.parse_args(argv)
     if a.cmd == "run":
         with open(a.master, encoding="utf-8") as fh:
-            res = run_master(json.load(fh), a.tiers)
+            master = json.load(fh)
+        try:
+            res = (run_snapshot(master, a.tiers, clusters=a.cluster, unstable=a.unstable or None) if a.snapshot
+                   else run_master(master, a.tiers))
+        except GitError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        only = {c for c in a.check.split(",") if c}
+        if a.cluster and not a.snapshot:
+            res["findings"] = [x for x in res["findings"] if set(x.clusters) & set(a.cluster)]
+        if only:
+            res["findings"] = [x for x in res["findings"] if x.check in only]
+        if a.repo:
+            roots = {_expand_root(r, None) for r in a.repo}
+            res["findings"] = [x for x in res["findings"] if x.root in roots]
+        if a.status:
+            res["findings"] = [x for x in res["findings"] if x.status in set(a.status.split(","))]
+        if a.json:
+            with open(a.json, "w", encoding="utf-8") as fh:
+                json.dump(_to_json(res), fh, indent=1, sort_keys=True)
+                fh.write("\n")
+            sm = summarize(res["findings"])
+            print(f"files linted {res['files_linted']}, findings {len(res['findings'])}")
+            for k, v in sorted(sm["by_check"].items()):
+                print(f"  {k:20s} {v}")
+        else:
+            for x in res["findings"]:
+                print(format_finding(x))
+        return 0
+    if a.cmd == "compare":
+        with open(a.old, encoding="utf-8") as fh:
+            old = json.load(fh)["findings"]
+        with open(a.new, encoding="utf-8") as fh:
+            newj = json.load(fh)
+        with open(a.old_master, encoding="utf-8") as fh:
+            om = json.load(fh)
+        with open(a.new_master, encoding="utf-8") as fh:
+            nm = json.load(fh)
+        files_of = lambda m: {(r, rel) for r, rel, _ in _collect_files(m, a.tiers, None, lambda cl, root: True).values()}  # noqa: E731
+        group = SnapshotGroup(snapshot_commits(nm), run_git)
+
+        def new_text(root: str, rel: str) -> Optional[str]:
+            d = group.checkout(root).doc(os.path.join(root, rel)) if root in group.commits else None
+            return "\n".join(d.lines) if d else None
+
+        res = compare_runs(old, newj["findings"], remap_table(nm), files_of(om), files_of(nm),
+                           _read_working, new_text)
         with open(a.json, "w", encoding="utf-8") as fh:
-            json.dump(_to_json(res), fh, indent=1, sort_keys=True)
+            json.dump(res, fh, indent=1, sort_keys=True)
             fh.write("\n")
-        sm = summarize(res["findings"])
-        print(f"files linted {res['files_linted']}, findings {len(res['findings'])}")
-        for k, v in sorted(sm["by_check"].items()):
-            print(f"  {k:20s} {v}")
+        print(f"still present {res['still_present']}, disappeared {len(res['disappeared'])}, new {len(res['new'])}")
+        return 0
+    if a.cmd == "dedup":
+        trackers: dict = {}
+        for spec in a.tracker:
+            name, _, rest = spec.partition("=")
+            repo_ref, _, sub_dir = rest.partition(":")
+            repo, _, ref = repo_ref.rpartition("@")
+            trackers[name] = load_tracker(name, os.path.expanduser(repo), ref, sub_dir or "issues")
+        gov = {_expand_root(k, None): v.split(",") for k, _, v in (m.partition("=") for m in a.map)}
+        with open(a.json, encoding="utf-8") as fh:
+            fs = json.load(fh)["findings"]
+        fs = [x for x in fs if x["status"] == CANDIDATE]
+        res = dedup_findings(fs, lambda f: [trackers[n] for n in gov.get(f["root"], [])])
+        out = {"trackers": {n: {"ref": t.ref, "commit": t.commit, "date": t.date, "issues": len(t.issues)}
+                            for n, t in trackers.items()},
+               "governed_by": gov, "findings": res}
+        with open(a.out, "w", encoding="utf-8") as fh:
+            json.dump(out, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+        print(f"findings {len(res)}, with a strict match {sum(1 for r in res if r['strict'])}, "
+              f"with a loose match {sum(1 for r in res if r['loose'] and not r['strict'])}")
         return 0
     if a.cmd == "file":
         co = Checkout(a.root)
@@ -1122,6 +1829,8 @@ def main(argv: Optional[list] = None) -> int:
         data = json.load(fh)
     only = {c for c in a.checks.split(",") if c}
     fs = [Finding(**x) for x in data["findings"] if not only or x["check"] in only]
+    if not a.all:
+        fs = [x for x in fs if x.status == CANDIDATE]
     for x in stratified_sample(fs, a.n, a.seed):
         print(json.dumps(asdict(x)))
     return 0
