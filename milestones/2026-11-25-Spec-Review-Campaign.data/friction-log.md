@@ -269,3 +269,79 @@ Entry format:
 - Category: tool-defect (hook memory use inside the agent's cgroup), environment
 - Project-agnostic? yes: any pre-commit hook that compiles the whole project can kill a session on a memory-limited host
 - Follow-up: session moved to `nixos-ci-bare-002`; its brief says commit in small steps, bound the build, and check the journal on a kill. Candidate for M6/M7: run heavy hooks under `systemd-run --scope -p MemoryMax=` so only the hook dies
+
+<!-- imported from the attach-feature session's friction-notes.md on 2026-11-26 -->
+
+# Friction notes (attach-feature@spec-review)
+
+## 2026-11-26 An open record has no stated place for a read-only reach or narrowing claim
+
+- Where: ah-lib/guides/Provisional-Issues.md § "The lifecycle" ("This holds claim by claim ... the record is `provisional` and says which is which") and § "Confirming" step 8 ("split the record"); Recording-Issues.md template ("If a claim is inferred rather than measured, say so").
+- What happened: the timeout issue's adapter defect was demonstrated by a failing test. Two further statements were read, not run: that `ah ask --timeout` is already reported as an error because the outer deadlines win, and that the 30 s no-response window reaches `ah ask` as an empty answer with exit 0. Provisional-Issues says a record that mixes run and read claims is `provisional`, or is split. Recording-Issues says to label inferred claims inside the record. The two guides disagree on which applies when the read statement describes the defect's reach (or a narrowing of the original claim) rather than a separate defect.
+- Expected: one rule. For example: claims that the record asserts as defects are split by status, while reach, impact and narrowing analysis may stay inside an `open` record, labelled "read, not run".
+- Category: guide-gap
+- Project-agnostic? yes
+- Follow-up: I filed `open` and labelled the read statements under `* Observed` (Narrowed) and `* Evidence`. A reviewer should confirm that this reading is the intended one.
+
+## 2026-11-26 The guide's preferred home for a failing test conflicts with a docs-only issue commit
+
+- Where: Provisional-Issues.md § "Where the failing test lives" (option 1: in the suite as an expected failure, e.g. Playwright `test.fail()`).
+- What happened: the task required the issue commit on `agents` to be docs-only, so option 1 (commit the test to `agents` marked as an expected failure) was not available. I used option 2: one `provisional/<property>` branch per test, one commit on top of `origin/agents`.
+- Expected: either the guide says that a campaign may require option 2, or the prompt says which option to use.
+- Category: prompt-gap
+- Project-agnostic? yes
+- Follow-up: none needed. Both branches are pushed and named in the records.
+
+## 2026-11-26 The pre-push gate refuses a push of two branches at once
+
+- Where: `git push origin provisional/a provisional/b` (repro check --mode=pre-push, reprobuild 0.2.35).
+- What happened: `outgoing-current requires exactly one pushed ref` refused the push. The message says retrying will not help, but not what will: push one ref at a time, from the branch that ref names.
+- Expected: the refusal names the remedy ("push each ref separately with that branch checked out").
+- Category: tool-defect
+- Project-agnostic? yes
+- Follow-up: not filed. It is outside this job's scope, so it is noted here for the manager.
+
+## 2026-11-26 A `repro branch --unstable` workspace lacks the platform submodule and the record store
+
+- Where: ~/ah/spec-review-attach (agent-harbor checkout).
+- What happened: `platform/` was empty, so `yarn install --immutable` refused ("lockfile would have been modified"; it dropped the `@agent-harbor/platform` workspace entry), and the push gate failed on `cargo metadata`. `.repro/records` was also absent. I ran `git submodule update --init platform` and cloned the record store, as the AGENTS.md files direct. Before the submodule was initialised, I ran the tests once with a local, uncommitted `yarn.lock` change, which I then restored.
+- Expected: a workspace cut for agent work arrives with the submodule initialised, or its first-entry hook says so.
+- Category: environment
+- Project-agnostic? no
+- Follow-up: none. Both are fixed in this checkout.
+
+## 2026-11-26 The research claim about timed-out `ah ask` did not hold at the CLI boundary
+
+- Where: the task prompt's A1, which came from service-limits.md section 3 item 5 ("a `--deep-think` run without `--timeout` will be cut early and the partial text ... is returned as `completed`").
+- What happened: the research read only the adapters. The CLI deadline and the RPC session timer are the same length as the adapter's, and they start earlier, so an `ah ask --timeout` expiry is already an error ("Research brief timed out in Electron" or "Timeout waiting for response"), with a non-zero exit. The defect is real at the adapter layer, and it reaches `ah ask` only through the 30 s no-response window in non-reasoning modes.
+- Expected: research that makes an end-to-end claim traces the whole path, CLI to adapter.
+- Category: prompt-gap
+- Project-agnostic? yes
+- Follow-up: the issue is filed narrowed. The campaign's belief that "a deep-think run cut by the 120 s default returns partial text" should be corrected: it fails loudly, but too early. Pass `--timeout`.
+
+## 2026-11-26 The continuation workspace on nixos-ci-bare-002 again lacked the platform submodule, the record store and node_modules
+
+- Where: ~/ah/spec-review-attach on nixos-ci-bare-002 (continuation after the OOM kill on arch).
+- What happened: `platform/` was empty and `.repro/records` absent, as on arch; I ran `git submodule update --init platform` and cloned the record store. The first commit then failed in the eslint hook ("Couldn't find the node_modules state file") after a 15-minute scoped clippy had passed, because `yarn install` had not been run; a second commit re-ran the whole clippy.
+- Expected: a cut workspace arrives ready to commit, or the hook order checks cheap preconditions (node_modules present) before the expensive clippy.
+- Category: environment
+- Project-agnostic? no
+- Follow-up: none; fixed in this checkout. The hook-order point is a possible improvement for the agent-harbor hook config.
+
+## 2026-11-26 The carried-over prototype had a red test the earlier session never ran
+
+- Where: crates/ah-cli/src/ask_upload.rs, test a_zip_is_recognised_by_content_and_its_files_counted (in attach-staged.patch).
+- What happened: the test failed on first run here. Its hand-built zip wrote 14 bytes where APPNOTE 4.3.12 has 12; the parser was correct. The resume prompt's "do NOT trust the earlier work" was warranted.
+- Expected: a WIP export records which tests were run and their results, so a continuation knows what is unverified.
+- Category: prompt-gap
+- Project-agnostic? yes
+- Follow-up: fixed on feat/ask-real-attachments with a cross-check against an archive written by Python's zipfile.
+
+## 2026-11-26 Harness reports exit 130 for background commands that keep running
+
+- Where: Claude Code background Bash tasks on nixos-ci-bare-002 (cargo check, git commit with hooks).
+- What happened: task notifications said "failed with exit code 130" while the command kept running and later wrote `EXIT 0` to its log; the processes were alive under `ps`.
+- Expected: the notification reflects the command's exit, or says the wrapper was detached.
+- Category: tool-defect
+- Project-agnostic? yes
+- Follow-up: worked around by writing `EXIT $?` into a log and waiting on it.
