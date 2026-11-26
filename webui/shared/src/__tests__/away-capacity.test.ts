@@ -12,6 +12,7 @@ import {
   awayEvidenceHolds,
   awayHours,
   awaySummary,
+  awayWaste,
   fmtWindow,
   typicalAwayWindow,
 } from '../lib/fleet-summary/away-capacity';
@@ -159,5 +160,37 @@ describe('away-capacity-unused', () => {
     // A policy that uses the nights: the shares fall and it no longer holds.
     const used = nights.map(s => ({ ...s, running: 19, waiting_on_operator: 0, spare_compute: 0 }));
     expect(awayEvidenceHolds(awayCapacityUnused(used, away, 3600, 105), WEEK)).toBe(false);
+  });
+
+  it('names as waste the resources whose unused share raised it, per night', () => {
+    const away = awayHours(week);
+    const noon = sample(DAY0 + 12 * HOUR, 12, 20, 20, 0);
+    // Both mostly unused: 693 compute and 1197 inference session-hours over 8 nights.
+    const both = awayCapacityUnused(
+      [...[...away].map(t => sample(t, 12, 20, 2, 1)), noon],
+      away,
+      3600,
+      105,
+    );
+    expect(awayWaste(both, WEEK)).toEqual({
+      away_nights: 8,
+      compute: 693 / 8,
+      inference: 1197 / 8,
+    });
+    // The machines full at night (8 working, no spare CPU): only inference
+    // raised it (12 of 20 unused an hour), and the remedy's
+    // combined figure is under the minimum, so its line carries none.
+    const busy = awayCapacityUnused(
+      [...[...away].map(t => sample(t, 8, 20, 8, 0, 0)), noon],
+      away,
+      3600,
+      105,
+    );
+    expect(awayWaste(busy, WEEK)).toEqual({ away_nights: 8, compute: null, inference: 756 / 8 });
+    expect(awaySummary(busy, WEEK)).toBe(
+      "Use the hours you're away by asking the manager to plan for them",
+    );
+    // Not holding: no waste.
+    expect(awayWaste({ ...both, present_hours: 4 }, WEEK)).toBeNull();
   });
 });
