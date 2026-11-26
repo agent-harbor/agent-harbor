@@ -319,9 +319,11 @@ daemon on such a host; the runners a session needs are units of their own
 there, so the daemon's limit never covers an agent's processes:
 
 - **One unit per spawn.** The unit is named for the daemon's PID file and the
-  spawn (`ah-daemon-<hash of the PID-file path>-<spawner pid>`). A
-  predecessor and its successor overlap during a hot upgrade, so the name
-  cannot be one per daemon. Which spawner starts the daemon is decided as
+  spawn (`ah-daemon-<hash of the PID-file path>-<spawner pid>-<spawn number>`).
+  A predecessor and its successor overlap during a hot upgrade, so the name
+  cannot be one per daemon, and a daemon respawned after the first died
+  during initialisation does not take over the first one's name, which the
+  manager may still hold (both ran as one unit on bare-003, 2026-11-26). Which spawner starts the daemon is decided as
   before, by the per-PID-file spawn lock and the daemon's instance lock;
   systemd's unit names play no part in it.
 - **The limit.** The spawner resolves the daemon's cap as the guard would for
@@ -340,7 +342,16 @@ there, so the daemon's limit never covers an agent's processes:
   child of today, in the spawner's cgroup, and the spawner logs once why.
 - **Choosing.** `AH_DAEMON_PLACEMENT` in the spawner's environment: `auto`
   (the default) tries the unit and falls back, `unit` fails the spawn when
-  the unit cannot be started, `detached` never starts one.
+  the unit cannot be started, `detached` never starts one. A spawner under
+  the test harness (`NEXTEST` or `AH_TEST_HARNESS` set) that names none
+  starts the daemon detached: in a unit of its own a test's daemon left the
+  test run's cgroup, which the harness ends with the test, and outlived its
+  test by hours (bare-003, 2026-11-26).
+- **A death during initialisation.** No readiness pipe crosses
+  `systemd-run`, so the spawner watches the unit's main process while it
+  waits for the PID file and the control socket; a death is respawned like
+  a detached daemon's, at most five times, and the last error names how the
+  unit ended.
 - **The successor.** The hot upgrade's successor
   (`spawn_activation_successor`) still starts in its coordinator's cgroup:
   ☐ it is to be placed the same way.
