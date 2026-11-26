@@ -45,7 +45,9 @@ use ah_project_materializer::{
     ProjectMaterializerPreparer,
 };
 use ah_rest_api_contract::ContractContraction;
-use ah_session_view::{CowProvider, ExecutorPlacement, SessionViewStore, ZfsDaemonProvider};
+use ah_session_view::{CowProvider, ExecutorPlacement, SessionViewStore};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ah_session_view::ZfsDaemonProvider;
 
 use crate::config::DeploymentMode;
 use crate::state::AppState;
@@ -53,6 +55,7 @@ use crate::workspace_materializers::builtin_plain_git;
 
 /// How long an instance lease of the snapshots provider lasts: a crashed
 /// session's instance is reclaimed by the daemon's reaper after it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROVIDER_LEASE_SECS: u64 = 3600;
 
 /// What admission reads about a named starting point.
@@ -287,6 +290,13 @@ fn open_preparer(
         })?;
     let backend =
         shipped_backend(&state, publication.backend.mode).map_err(|error| error.to_string())?;
+    // `ZfsDaemonProvider` is the only `CowProvider` implemented so far, and
+    // it is `#[cfg(any(target_os = "linux", target_os = "macos"))]`-gated in
+    // `ah-session-view` (see its module doc's "Known defect": session views
+    // are not yet wired to the platform's real providers, so a host without
+    // the ZFS daemon client — Windows included — takes the fallback path
+    // below regardless of what the caller asked for).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let provider: Option<Arc<dyn CowProvider>> = if copy_on_write {
         let owner = std::env::var("AH_DEPLOYMENT_ID")
             .ok()
@@ -298,6 +308,14 @@ fn open_preparer(
             PROVIDER_LEASE_SECS,
         )))
     } else {
+        None
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let provider: Option<Arc<dyn CowProvider>> = {
+        // No `CowProvider` exists for this platform yet, so a caller's
+        // request is honored the same way a request without one is: the
+        // fallback path in `SessionViewStore::new` below.
+        let _ = copy_on_write;
         None
     };
     let views =
