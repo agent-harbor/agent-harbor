@@ -4281,6 +4281,9 @@ fn terminate_process(pid: u32) {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
         let mut system = System::new();
         let target = Pid::from_u32(pid);
+        // Off Linux sysinfo reads only the pid asked for, so this check keeps it
+        // (`ah_proc_contain::identity` falls back to the same call; RA-M6).
+        #[allow(clippy::disallowed_methods)]
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[target]),
             true,

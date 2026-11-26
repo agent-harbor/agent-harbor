@@ -3733,8 +3733,13 @@ and every implicit choice of the local launcher: each selection strategy (`balan
 `round-robin`, `highest-limit`) with its single-account shortcut, its fallbacks and its
 every-account-at-its-limit choice, and the account resolution ahead of them (the single-active-account
 shortcut, a task's account hint and the configured default account, which are preferences like the
-proxy's hints: § Accounts known to be at a limit, rule 2), and a local continuation's re-binding of a
-session that is not `Live` (its persisted account, and its fallback inside the persisted policy). None of them binds an account at its bound,
+proxy's hints: § Accounts known to be at a limit, rule 2), a local continuation's re-binding of a
+session that is not `Live` (its persisted account, and its fallback inside the persisted policy), and
+the choice a local launch makes for the launches it starts (the `ah review codebase` fan-out's account
+for each reviewer, the account of the Manager's manifest-only triage launch). Such a choice is an
+implicit choice, not the person's named account, so it is bounded where it is made; and where the
+child binds later than the choice was made, it reaches the child as a preference the child re-checks
+at its own bind (`--account-hint`, as a task's account hint), never as a named `--account`. None of them binds an account at its bound,
 and none binds an account this stage refused (`MAS-INV2`, `MAS-INV32`); a hint, task hint or configured
 default that would is not honoured and the launch spills to the selection. A strategy other than
 `balanced` orders only the accounts with room; with none, the launch ends as the scored selection's
@@ -3770,18 +3775,35 @@ room is taken first and, with none, the gate's override or the logged `cap_overr
 may keep the persisted account. Assumptions pending approval (EWS9 S2c): the continuation selects as
 an interactive launch, as the launcher's account resolution does (it has no launch class, so a
 continuation never waits); and at the launcher only a `running` row is live, so a crash-restored
-session, whose row is `interrupted`, is a new binding there. 🚧 Not yet at two local paths that make
-an implicit choice and hand it to the child launch as `--account`, which that launch then treats as a
-named account outside the bound: the `ah review codebase` fan-out
-(`review::invocation::fan_out_accounts_via_policy`, `select_assignments` with no live sessions
-counted, the shipped weights and no admission stage), and the Manager's manifest-only triage launch
-(the first account `[manager_agent.llm-policy]` permits for the agent,
-`session_policy::bind_account`, passed by `manager.rs`)
-([issue](../issues/2026-11-17-the-fail-safe-cap-of-25-is-not-enforced-on-the-proxys-own-binding-paths.org)).
+session, whose row is `interrupted`, is a new binding there. Implemented at the two local paths that
+choose an account for a child launch too (EWS9 S3): the `ah review codebase` fan-out
+(`review::invocation::fan_out_accounts_via_policy`) plans through
+`credential_selection::select_credentials_for_slots` (the live sessions of this device and the load
+other devices report, the 5-hour and weekly gates, the configured cap and overdue boost; one slot per
+reviewer, each counting the ones placed before it). The plan is made once, before any reviewer starts,
+and the review loop starts reviewers in waves, so each reviewer's planned account reaches its launcher
+as `--account-hint` (the envelope slot's `accountHint`), which the launcher honours only if the account
+is still below its bound and not refused by the gate when that reviewer binds, and otherwise selects as
+without it; the operator's `--account` reaches every reviewer as named. The Manager's manifest-only triage launch
+(`repo_llm_policy::triage_account`) chooses through `select_credential_with_admission` among the
+launch-usable accounts of this host that `[manager_agent.llm-policy]` permits; with none (no permitted
+account is stored here, or it is a custom provider) the policy resolver's first permitted account
+stands, as there is no stored account to bound. The triage account is handed to the Manager's
+launch as `--account`: that launch starts at once, with no wave between the choice and the bind, and
+the triage root it runs in holds no member, so a launch left to select for itself could choose an
+account `[manager_agent.llm-policy]` does not permit. Assumption pending approval (EWS9 S3): both select
+as an interactive launch (`ah review codebase` and `ah manager run` are the operator's launches in a
+terminal, and no other class is defined for them), so a reviewer or a triage that no account can take
+within its bound takes `cap_override` with its WARN, or the gate's logged override when the gate
+refuses every account, and never waits. Every path that binds a new session is bounded.
 
 **Several slots.** `select_assignments` for $N$ slots (and concurrent openings, which the proxy
 serializes) places the slots one at a time; each admitted slot joins the live set at its
-predicted burn before the next is tested, so a burst cannot all pass on the same snapshot.
+predicted burn before the next is tested, so a burst cannot all pass on the same snapshot. The
+local launcher's fan-out (`ah review codebase`, one slot per reviewer) places its slots the same
+way; a slot the selection no longer places (every account it could take is at its bound, or every
+account is held at a limit) is chosen as one more launch of the same class with every slot before it
+counted live, so it ends as "When no account passes" below says.
 
 **When no account passes** (the eligible set after `MAS-INV1` stage 1 is nonempty but stage 2 is
 empty), by launch class:
@@ -5849,11 +5871,14 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
 - **Multi-slot wiring in `ah review codebase` (shipped)**: with
   `--accounts-strategy auto` (or `accounts.toml`'s
   `selection-strategy = "auto"`) and 2+ active accounts for the agent,
-  the per-reviewer launcher loop calls
-  `select_assignments(slots_needed = reviewer_count)` and forwards a
-  distinct `--account NAME` per reviewer (e.g. 6 reviewers × 3 accounts
-  → 2-2-2). Failures loading the registry are non-fatal and degrade
-  gracefully back to the per-launcher single-account resolver.
+  the per-reviewer launcher loop places one slot per reviewer through the
+  launcher's admission-aware selection (the live sessions per account, the
+  5-hour and weekly gates, the configured cap; § Five-hour admission, "Every
+  binding path") and forwards a distinct `--account-hint NAME` per reviewer,
+  which that reviewer's launcher re-checks at its own bind (e.g. 6 reviewers ×
+  3 idle accounts at a cap of 2 → 2-2-2). Failures loading the registry are
+  non-fatal and degrade gracefully back to the per-launcher single-account
+  resolver.
 
 - **`SelectionStrategy::Auto` activation defaults (partly shipped)**: `ah review codebase`
   defaults to `Auto` when no explicit `--account` or `--accounts-strategy` is supplied. Other

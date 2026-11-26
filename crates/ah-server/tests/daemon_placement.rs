@@ -160,3 +160,123 @@ fn a_detached_placement_starts_the_child_in_the_spawners_cgroup() {
     end(pid);
     assert_eq!(placed, cgroup("self"));
 }
+
+/// A spawn of a stand-in daemon that runs `body` (a shell script) after
+/// recording its start in `<dir>/starts`, and the time `ensure_daemon_running`
+/// took to give up on it.
+fn ensure_a_daemon_that(dir: &Path, placement: &str, body: &str) -> (anyhow::Error, Duration) {
+    let script = format!("echo start >> {dir}/starts; {body}", dir = dir.display());
+    let mut opts = EnsureDaemonOptions::new(dir.join("server.pid"), dir.join("control.sock"));
+    opts.spawn_args = vec![
+        sh().into_os_string(),
+        OsString::from("-c"),
+        OsString::from(script),
+    ];
+    opts.spawn_env = vec![(
+        OsString::from("AH_DAEMON_PLACEMENT"),
+        OsString::from(placement),
+    )];
+    opts.overall_timeout = Duration::from_secs(120);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let started = Instant::now();
+    let error = match runtime.block_on(ah_server::client::ensure_daemon_running(opts)) {
+        Ok(_) => panic!("a daemon that never starts was reported running"),
+        Err(error) => error,
+    };
+    (error, started.elapsed())
+}
+
+fn starts(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("starts"))
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+/// AH-MEM-CAP MEM7: a daemon started in a user unit that dies during
+/// initialisation is respawned, five times at most, and the spawn fails
+/// promptly naming how its unit ended. Before, the client saw no death (no
+/// readiness pipe crosses `systemd-run`) and waited for the PID file until
+/// the 120 s discovery deadline, with the spawn lock held, never respawning
+/// (133 s on nixos-ci-bare-003, 2026-11-26, against 23 s detached).
+#[test]
+fn a_unit_daemon_that_dies_during_initialisation_is_respawned_and_reported_promptly() {
+    if !user_manager_answers() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // A second into its initialisation, as a daemon that fails to open its
+    // database or bind its sockets does.
+    let (error, took) = ensure_a_daemon_that(dir.path(), "unit", "sleep 1; exit 3");
+    let message = format!("{error:#}");
+    assert!(
+        took < Duration::from_secs(60),
+        "gave up only after {took:?}: {message}"
+    );
+    assert_eq!(
+        starts(dir.path()),
+        5,
+        "the daemon was not respawned five times: {message}"
+    );
+    assert!(message.contains("after 5 attempt(s)"), "{message}");
+    assert!(
+        message.contains(".service ended"),
+        "the unit's end is not reported: {message}"
+    );
+}
+
+/// A daemon that ends before the user manager can name its unit's main
+/// process is a death during initialisation too: respawned, not a unit that
+/// could not be started (which `auto` would answer with a detached child).
+#[test]
+fn a_unit_daemon_that_ends_as_it_starts_is_respawned() {
+    if !user_manager_answers() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (error, took) = ensure_a_daemon_that(dir.path(), "unit", "exit 3");
+    let message = format!("{error:#}");
+    assert!(
+        took < Duration::from_secs(60),
+        "gave up only after {took:?}: {message}"
+    );
+    assert_eq!(starts(dir.path()), 5, "{message}");
+    assert!(message.contains("after 5 attempt(s)"), "{message}");
+}
+
+/// A daemon that published its PID file and then died before its control
+/// socket accepted a connection is a death too, not a daemon to wait for.
+#[test]
+fn a_unit_daemon_that_dies_after_its_pid_file_is_respawned() {
+    if !user_manager_answers() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!(
+        "echo $$ > {}/server.pid; sleep 1; exit 3",
+        dir.path().display()
+    );
+    let (error, took) = ensure_a_daemon_that(dir.path(), "unit", &body);
+    let message = format!("{error:#}");
+    assert!(
+        took < Duration::from_secs(60),
+        "gave up only after {took:?}: {message}"
+    );
+    assert_eq!(starts(dir.path()), 5, "{message}");
+}
+
+/// The same death without a unit (the detached child's readiness pipe) is
+/// reported as promptly: the reference both unit cases are held to.
+#[test]
+fn a_detached_daemon_that_dies_during_initialisation_is_reported_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (error, took) = ensure_a_daemon_that(dir.path(), "detached", "exit 3");
+    let message = format!("{error:#}");
+    assert!(
+        took < Duration::from_secs(60),
+        "gave up only after {took:?}: {message}"
+    );
+    assert_eq!(starts(dir.path()), 5, "{message}");
+}

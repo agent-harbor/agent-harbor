@@ -257,6 +257,10 @@ security-framework = "2.9"
 [target.'cfg(unix)'.dependencies]
 # The `auto_background` takeover transport (`command_trace_bridge::relay_takeover`).
 ah-command-relay = { workspace = true }
+# One process's liveness and environment, without a process-table walk
+# (`agy_session::source`, RA-M6).
+ah-proc-contain = { workspace = true }
+ah-proc-inspect = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
