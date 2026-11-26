@@ -1717,13 +1717,15 @@ timeoutMs, persistent }`, `scheduleWakeup { inSeconds }`,
 are checked when given. A `needsInput` that contradicts the state is a load
 error, as is a step with no `expect`.
 
-### Fleet scenarios (☐ proposed, FES-M0, awaiting operator approval)
+### Fleet scenarios (FES-M0)
 
-> **Status:** ☐ Proposed, 2026-11-26, for FES-M1 of
-> `milestones/2026-11-03-Front-End-Surfaces.milestones.org`. Nothing here is
-> implemented. Design only: it serves FES-AREQ9 and FES-AREQ10
-> ([Session-Lifecycle.md](Session-Lifecycle.md#every-session-on-the-lifecycle-feed--proposed-fes-m0-awaiting-operator-approval))
+> **Status:** ✓ Approved by the operator, 2026-11-26. Not implemented yet:
+> FES-M1 of `milestones/2026-11-03-Front-End-Surfaces.milestones.org` builds
+> it. Design: it serves FES-AREQ9 and FES-AREQ10
+> ([Session-Lifecycle.md](Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0))
 > by letting front-ends test those behaviors against the mock server.
+>
+> OPERATOR DIRECTION (2026-11-26, Note 349): fleet scenarios approved.
 
 A **fleet scenario** describes several sessions, each with its own timeline,
 and the fleet-level events around them, so a front-end's tests can watch a

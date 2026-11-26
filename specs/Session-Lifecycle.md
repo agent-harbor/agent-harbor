@@ -291,17 +291,20 @@ or withdrawn. Unknown attribution must not claim a system or human delivery and
 must not count as a Manager-prevented halt. Recorder question lifecycle events use
 Unix milliseconds so question and resume events within one second retain their order.
 
-## Every Session on the Lifecycle Feed (☐ proposed, FES-M0, awaiting operator approval)
+## Every Session on the Lifecycle Feed (FES-M0)
 
-> **Status:** ☐ Proposed, 2026-11-26, for FES-M2 of
-> `milestones/2026-11-03-Front-End-Surfaces.milestones.org`. Nothing here is
-> implemented. The two requirements below are proposals: they become
-> authoritative only when the developer confirms them
-> ([Spec-Driven-Development](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+> **Status:** ✓ Requirements approved by the operator, 2026-11-26 (FES-AREQ9,
+> FES-AREQ10, and the answers to the two open questions below). Not
+> implemented yet: FES-M2 of
+> `milestones/2026-11-03-Front-End-Surfaces.milestones.org` builds it.
+>
+> OPERATOR DIRECTION (2026-11-26, Note 349): FES-AREQ9 and FES-AREQ10
+> approved; `session_removed` is emitted at server deletion; `manager` is its
+> own `originFrontEnd` value.
 
 ### FES-AREQ9: Every session appears live to every front-end, direct sessions included
 
-☐ Proposed. A session started through any Agent Harbor surface, direct launches
+✓ Approved (operator, 2026-11-26). A session started through any Agent Harbor surface, direct launches
 (`ah claude`, `ai --ah-lite`) included, appears to every front-end that follows
 the server's sessions as soon as the server learns of it, shows its status as
 it changes, and disappears when it is deleted. Why: the operator follows all
@@ -312,7 +315,7 @@ within one registration round trip, without a reload.
 
 ### FES-AREQ10: A session shows the front-end it was started from
 
-☐ Proposed. Every session records the front-end it was started from, and any
+✓ Approved (operator, 2026-11-26). Every session records the front-end it was started from, and any
 front-end can show it beside the session. Why: the operator tells apart work
 they started at the desk, from a phone or by a Manager, and a front-end decides
 which sessions to open on its own by where they came from. Observed: a session
@@ -342,7 +345,7 @@ FES-AREQ9.
 
 **The originating front-end.** A session carries `originFrontEnd`, set once when
 the session is created and never changed: `cli` (an `ah` launcher in a
-terminal, including `ah claude`), `ah-lite` (`ai --ah-lite`), `webui`, `tui`,
+terminal, including `ah claude`), `ah-lite` (`ai --ah-lite`), `webui`, `tui`, `manager` (a session a Manager agent launched, whatever launcher it used),
 or a front-end id an extension contributes (front-end descriptors, FES-M0). It
 is stored on the session row, returned on every row of `GET /api/v1/sessions`
 and in every `lifecycle` frame of `GET /api/v1/session-lifecycle/events`
@@ -350,14 +353,12 @@ and in every `lifecycle` frame of `GET /api/v1/session-lifecycle/events`
 A session recorded before the field existed reads `unknown`; a front-end shows
 no label for it rather than guessing. Serves: FES-AREQ10.
 
-**Open questions for the operator.**
+**Decisions (operator, 2026-11-26).**
 
-1. Is `session_removed` at server deletion (proposed above) right, or should a
-   front-end keep showing a deleted direct session until its origin has
-   acknowledged the deletion?
-2. Should a Manager-launched session read `cli` (how it was launched) or a
-   separate `manager` origin? Proposed: `manager`, since it is the surface that
-   decided to start it.
+1. `session_removed` is emitted when the server deletes the row, not when the
+   origin acknowledges the deletion.
+2. A session a Manager launched reads `manager`, its own `originFrontEnd`
+   value, not `cli`.
 
 ## Relationship to Other Specs
 

@@ -2910,56 +2910,102 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
 
 <a id="inbox-cursors"></a>
 
-#### Inbox cursors (☐ proposed, FES-M0 for FES-M13, awaiting operator approval)
+#### Inbox cursors (FES-M0 for FES-M13)
 
-> **Status:** ☐ Proposed, 2026-11-26. Not implemented. It gives the shared
-> cursor of [Inbox-Prioritization.md § CLI and Streaming](../Inbox-Prioritization.md#cli-and-streaming)
+<!-- cspell:ignore asynchronity (the operator's word, quoted verbatim) -->
+
+> **Status:** ✓ FES-AREQ11 and the cursor contract below approved by the
+> operator, 2026-11-26. The latency mechanism in § Fast Next and Prev is ☐
+> proposed, awaiting operator approval. Not implemented yet: FES-M13 of
+> `milestones/2026-11-03-Front-End-Surfaces.milestones.org` builds it. It gives
+> the shared cursor of [Inbox-Prioritization.md § CLI and Streaming](../Inbox-Prioritization.md#cli-and-streaming)
 > ("server state per user: the item it is on and the items it visited") a wire
-> contract, so that every front-end walks the inbox with one cursor. Proposed
-> requirement for the operator to confirm:
+> contract, so that every front-end walks the inbox with one cursor.
 >
-> **☐ FES-AREQ11: Any front-end continues the operator's walk through the
-> inbox where another left off.** Why: the operator moves between the WebUI,
-> the TUI, a terminal and CodeTracer on one machine and expects Next and Prev
-> to mean the same thing in each. Observed: pressing Next in the WebUI and
-> then Next in CodeTracer opens the second item in the inbox's order, not the
-> first again; Prev in CodeTracer then returns to the first.
+> OPERATOR DIRECTION (2026-11-26, Note 349): FES-AREQ11 approved; one walk per
+> user across devices; Prev at the first item wraps to the last. On FES-AREQ11,
+> verbatim: "Server-side cursors are fine, but ideally they won't slow down the
+> transitions. Either the server will hand in advance what the client should
+> switch to on the next few next/prev presses or we introduce some
+> asynchronity in the book-keeping to keep it fast."
+
+**✓ FES-AREQ11: Any front-end continues the operator's walk through the inbox
+where another left off** (approved, operator, 2026-11-26). Why: the operator
+moves between the WebUI, the TUI, a terminal and CodeTracer and expects Next and
+Prev to mean the same thing in each. Observed: pressing Next in the WebUI and
+then Next in CodeTracer opens the second item in the inbox's order, not the
+first again; Prev in CodeTracer then returns to the first.
+
+**Design requirement (from the operator's direction of 2026-11-26): a Next or
+Prev press never waits on a server round-trip.** The front-end switches to the
+next item at once, from what it already holds; the server's bookkeeping follows
+asynchronously. Serves: FES-AREQ11.
 
 - `POST /api/v1/inbox/cursors/{name}/next`
 - `POST /api/v1/inbox/cursors/{name}/prev`
 
 Same credentials, scoping and `org_id`/`project_id` filters as
 `GET /api/v1/inbox`. `{name}` names a cursor of the caller: `default` is the
-caller's cursor for the client device that sends `X-AH-Device-Id` (so the
-terminal and the browser on one machine share it, as the spec above says), and
-any other name (`[a-z0-9-]{1,64}`) is a cursor a tool keeps for itself. A cursor
-is created on first use, holds the item it is on and the stack of items it
-visited, and lives in the server's store, so it survives a restart. Serves:
-FES-AREQ11.
+caller's one walk through the inbox, shared by all of the caller's devices and
+front-ends (operator, 2026-11-26), and any other name (`[a-z0-9-]{1,64}`) is a
+cursor a tool keeps for itself. A cursor is created on first use, holds the item
+it is on and the stack of items it visited, and lives in the server's store, so
+it survives a restart. Serves: FES-AREQ11.
 
 - `next` moves to the first item of the selector's current order
   ([§ Next-Item Selector](../Inbox-Prioritization.md#next-item-selector)) that is
-  not the item the cursor is on, pushes the item it was on onto the visited
-  stack, and answers `200` with `{"item": <the inbox item, as GET /api/v1/inbox
-lists it>, "visitedDepth": <n>}`. With no other item waiting it answers `200`
-  with `{"item": null, "visitedDepth": <n>}` and leaves the cursor unchanged.
+  not the item the cursor is on, and pushes the item it was on onto the visited
+  stack. With no other item waiting the cursor is unchanged and `item` is
+  `null`.
 - `prev` pops the visited stack to the most recent item that is still listed,
   skipping and discarding items that left the inbox (answered, dismissed, their
-  session deleted), and answers like `next`. With nothing left on the stack it
-  answers `{"item": null, ...}` and leaves the cursor unchanged.
+  session deleted). At the first item, with nothing left on the stack, it wraps
+  to the last item of the selector's current order (operator, 2026-11-26).
+  With no item at all, `item` is `null`.
 - An item that leaves the inbox stays on no cursor: a cursor on it moves to
   nothing, and the next `next` starts from the top of the order.
-- The cursor's position is told to other readers by the inbox stream: a move
-  sends a `changed` frame with `reasons: ["cursor"]` and `cursors: ["<name>"]` on
-  the caller's streams, so a front-end showing the cursor's item follows a move
-  made in another (Serves: FES-AREQ11).
+- The answer is `200` with
+  `{"item": <the inbox item, as GET /api/v1/inbox lists it> | null, "visitedDepth": <n>, "cursorVersion": <n>, "ahead": {...}}`
+  (`ahead`: see below).
+- A move is told to other readers by the inbox stream: a `changed` frame with
+  `reasons: ["cursor"]` and `cursors: [{"name", "itemId", "cursorVersion"}]` on
+  each of the caller's streams, so a front-end showing the cursor's item
+  follows a move made in another (Serves: FES-AREQ11).
 - The mock server serves both endpoints for fleet scenarios
-  ([Scenario-Format.md § Fleet scenarios](../Scenario-Format.md#fleet-scenarios--proposed-fes-m0-awaiting-operator-approval)).
+  ([Scenario-Format.md § Fleet scenarios](../Scenario-Format.md#fleet-scenarios-fes-m0)).
 
-Open questions for the operator: (1) Should `default` be per user and device
-(proposed, as the spec above says), or per user across devices, so that a walk
-started on the desktop continues on the phone? (2) Should `prev` past the start
-of the stack wrap to the last item of the order, or stop (proposed: stop)?
+##### Fast Next and Prev (☐ proposed, awaiting operator approval)
+
+Serves: the design requirement above, and FES-AREQ11.
+
+1. **Targets in advance.** Every cursor answer, every `GET /api/v1/inbox`
+   response read with `?cursor=<name>`, and every `changed` frame with a
+   `cursor` reason carry `ahead`:
+   `{"next": [<item id>, …], "prev": [<item id>, …], "basedOn": <cursorVersion>}`,
+   the ids the next three `next` presses and the next three `prev` presses
+   would land on if nothing changed in between, computed with the same rules
+   (the selector's order, the visited stack, the wrap). The items themselves are
+   the ones the reader already holds from `GET /api/v1/inbox`.
+2. **The press is local.** On Next or Prev the front-end switches at once to
+   the first id of `ahead.next` or `ahead.prev`, shifts its local `ahead`, and
+   sends the matching `POST …/next` or `…/prev` with
+   `{"expectedVersion": <the cursorVersion its ahead was based on>, "landedOn": <the id it switched to>}`
+   without waiting for the answer. Presses made before an answer arrives queue in
+   order behind it; with three ids each way a burst of up to three presses never
+   waits.
+3. **Reconciled on the stream.** The server applies the move, records
+   `landedOn` as the cursor's item when `expectedVersion` is current (so the
+   server agrees with what the operator sees), and otherwise applies its own
+   rules from the current state. Either way it bumps `cursorVersion` and sends
+   the new position and `ahead` on the inbox stream. A front-end whose screen
+   differs from the reconciled item does not jump away from what the operator is
+   reading: it keeps the item on screen, takes the new `ahead`, and the next
+   press continues from the server's position.
+4. **Empty or stale ahead.** When `ahead` in a direction is empty (the reader
+   has pressed past it, or the inbox changed under it) the press waits for the
+   answer, the one case where it does; the front-end shows the press as pending.
+   This happens only on bursts longer than three presses or right after a
+   change to the inbox.
 
 <a id="viewing-heartbeat"></a>
 
@@ -3666,7 +3712,7 @@ Frames:
 
 The cursor can also be passed as `?from=` or the `Last-Event-ID` header (the query wins). A server whose session store keeps no journal answers `501`.
 
-_Amendment (FES-M0 for FES-M2, ☐ proposed, awaiting operator approval):_ direct
+_Amendment (FES-M0 for FES-M2, ✓ approved by the operator, 2026-11-26):_ direct
 sessions (`PUT /sessions/{id}/direct`) appear on this feed like any other:
 `session_created` on first registration, `session_status_changed` /
 `session_completed` when a re-registration changes the status, and
@@ -3675,7 +3721,7 @@ origin's recording. Every `lifecycle` frame, and every row of
 `GET /api/v1/sessions`, carries `originFrontEnd` (`cli`, `ah-lite`, `webui`,
 `tui`, `manager`, an extension's front-end id, or `unknown` for sessions
 recorded before the field). See
-[Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed--proposed-fes-m0-awaiting-operator-approval)
+[Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
 (FES-AREQ9, FES-AREQ10).
 
 #### Session Recording Upstream (M10)
