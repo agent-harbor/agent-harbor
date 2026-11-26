@@ -137,6 +137,47 @@ impl World {
         self.ok(&format!("exec in {b}: {script}"), &out)
     }
 
+    /// A second git repository in this world, beside `source`.
+    fn add_source(&self, name: &str) -> PathBuf {
+        let source = self._dir.path().join(name);
+        std::fs::create_dir(&source).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.com"],
+            &["config", "user.name", "Test User"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git(&source, args);
+        }
+        std::fs::write(source.join("README.md"), format!("# {name}\n")).unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-q", "-m", "init"]);
+        source
+    }
+
+    /// `ah branch create --fs-snapshots agentharborfs-interpose --json` of
+    /// `source` as production runs it: no runtime hint, so each create asks
+    /// the supervisor for a fresh session under `$XDG_RUNTIME_DIR`, which is
+    /// `runtime` (a private directory of this world's).
+    fn create_unhinted(&self, source: &Path, runtime: &Path) -> serde_json::Value {
+        let out = self
+            .ah()
+            .env_remove("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR_HINT")
+            .env("XDG_RUNTIME_DIR", runtime)
+            .args([
+                "branch",
+                "create",
+                "--json",
+                "--working-copy",
+                "cow-overlay",
+            ])
+            .args(["--fs-snapshots", "agentharborfs-interpose", "--cwd"])
+            .arg(source)
+            .reliable_output()
+            .unwrap();
+        json(&self.ok("branch create (interpose, no runtime hint)", &out))
+    }
+
     fn delete(&self, b: &str) {
         let out = self.ah().args(["branch", "delete", b]).reliable_output().unwrap();
         self.ok(&format!("branch delete {b}"), &out);
@@ -188,6 +229,65 @@ fn f1_interpose_branch_outlives_its_creator() {
     world.delete(&b);
     let out = world.exec_sh(&b, "true");
     assert!(!out.status.success(), "a deleted branch cannot be entered");
+}
+
+/// Two interpose branches of two repositories, and a second one of the
+/// first repository, each created as production does (no runtime hint):
+/// every branch stays enterable after the later creates, deleting one leaves
+/// the others, and once all are deleted their sessions are gone and so are
+/// their runtime directories (`specs/CLI/snapshot.md` § `ah branch exec`,
+/// "The binding belongs to the branch";
+/// `issues/2026-11-26-the-interpose-supervisor-serves-one-session-so-a-second-interpose-branch-ends-the-first.org`).
+/// Red before: the second create replaced the first branch's session, so
+/// `exec` of the first branch failed (its daemon and socket were gone), and
+/// a deleted branch's runtime directory stayed behind.
+#[test]
+fn f1_interpose_branches_of_two_repositories_keep_their_sessions() {
+    let world = World::new("two-repos");
+    let other = world.add_source("ws2");
+    // A short root, as `/run/user/<uid>` is: the session's socket goes
+    // below `<runtime>/agentharborfs-interpose-sessions/agentharborfs-driver-*/`
+    // and must fit a Unix socket path (`unix(7)`), which the test's own
+    // temporary directory does not leave room for.
+    let runtime_dir = tempfile::Builder::new()
+        .prefix("wa3b-xdg-")
+        .tempdir_in("/tmp")
+        .expect("short runtime directory");
+    let runtime = runtime_dir.path().to_path_buf();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let a = id(&world.create_unhinted(&world.source, &runtime));
+    world.exec_ok(&a, "echo a > f");
+    let b = id(&world.create_unhinted(&other, &runtime));
+    world.exec_ok(&b, "echo b > f");
+    let a2 = id(&world.create_unhinted(&world.source, &runtime));
+    world.exec_ok(&a2, "echo a2 > f");
+
+    assert_eq!(
+        world.exec_ok(&a, "cat f"),
+        "a\n",
+        "A keeps its session after later creates"
+    );
+    assert_eq!(world.exec_ok(&b, "cat f"), "b\n", "B keeps its session");
+    assert_eq!(world.exec_ok(&a2, "cat f"), "a2\n", "A2 keeps its session");
+    assert!(!world.source.join("f").exists() && !other.join("f").exists());
+
+    world.delete(&b);
+    assert_eq!(world.exec_ok(&a, "cat f"), "a\n", "deleting B leaves A");
+    assert_eq!(world.exec_ok(&a2, "cat f"), "a2\n", "deleting B leaves A2");
+    world.delete(&a);
+    world.delete(&a2);
+
+    let sessions = runtime.join("agentharborfs-interpose-sessions");
+    let left: Vec<PathBuf> = std::fs::read_dir(&sessions)
+        .map(|dir| dir.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    assert!(
+        left.is_empty(),
+        "every session's runtime directory is reclaimed with it: {left:?}"
+    );
 }
 
 /// A grandchild of `CMD` writes into the branch; two concurrent `ah branch

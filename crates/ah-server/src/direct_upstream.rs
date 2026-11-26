@@ -498,7 +498,13 @@ struct Inner {
     device_id: std::sync::OnceLock<String>,
     local: Arc<dyn LocalSessions>,
     config: DirectUpstreamConfig,
+    /// Wakes the upload workers ([`Inner::wake_workers`]), with `wakes`.
     wake: Notify,
+    /// How many times the workers were woken. [`Notify::notify_waiters`]
+    /// stores no permit, so a wake while a worker is in its upload pass would
+    /// otherwise reach it only at its next poll; the worker compares this
+    /// count before it waits instead (HHP-M5).
+    wakes: std::sync::atomic::AtomicU64,
     /// Sessions that may owe something to some server.
     tracked: Mutex<BTreeSet<String>>,
     /// Sessions whose recorder is connected now.
@@ -511,6 +517,17 @@ struct Inner {
     /// Which catalog entry holds the reverse stream to each hub ([`HubsHeld`]).
     hubs_held: HubsHeld,
     supervisor: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Inner {
+    /// Wake every server's upload worker: one waiting now at once, one in
+    /// its upload pass when that pass ends ([`run_upload_worker`]). One
+    /// `Notify` serves all the workers, so `notify_one` (which keeps a
+    /// permit) would wake only one of them.
+    fn wake_workers(&self) {
+        self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_waiters();
+    }
 }
 
 impl Drop for Inner {
@@ -586,7 +603,7 @@ impl DirectUpstream {
                 Ok(Ok(device_id)) => {
                     if let Some(inner) = weak.upgrade() {
                         let _ = inner.device_id.set(device_id);
-                        inner.wake.notify_waiters();
+                        inner.wake_workers();
                     }
                 }
                 Ok(Err(err)) => warn!(
@@ -613,6 +630,7 @@ impl DirectUpstream {
                 local,
                 config,
                 wake: Notify::new(),
+                wakes: std::sync::atomic::AtomicU64::new(0),
                 tracked: Mutex::new(BTreeSet::new()),
                 live: Mutex::new(HashSet::new()),
                 workers: Mutex::new(BTreeMap::new()),
@@ -631,7 +649,7 @@ impl DirectUpstream {
             };
             if let Some(inner) = weak.upgrade() {
                 lock(&inner.tracked).extend(owed.into_iter().map(|(session_id, _)| session_id));
-                inner.wake.notify_waiters();
+                inner.wake_workers();
             }
         });
         let weak = Arc::downgrade(&this.inner);
@@ -688,18 +706,18 @@ impl DirectUpstream {
             );
         }
         lock(&self.inner.tracked).insert(session_id.to_string());
-        self.inner.wake.notify_waiters();
+        self.inner.wake_workers();
     }
 
     /// The session's recording grew.
     pub fn events_written(&self, _session_id: &str) {
-        self.inner.wake.notify_waiters();
+        self.inner.wake_workers();
     }
 
     /// The session's recorder disconnected.
     pub fn session_disconnected(&self, session_id: &str) {
         lock(&self.inner.live).remove(session_id);
-        self.inner.wake.notify_waiters();
+        self.inner.wake_workers();
     }
 
     /// Stop every worker.
@@ -1177,16 +1195,29 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
     // reported (once each).
     let mut reported_not_owed: HashSet<String> = HashSet::new();
     let mut backoff = Duration::ZERO;
+    // The wakes this worker has answered: a pass that starts after reading
+    // the count sees what every wake counted in it announced.
+    let mut answered = weak.upgrade().map_or(0, |inner| {
+        inner.wakes.load(std::sync::atomic::Ordering::SeqCst)
+    });
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let wait = inner.config.poll_interval + backoff;
         {
+            // Armed before the count is read: a wake after the read is caught
+            // by the waiter, one before it (during the last pass, say) by the
+            // count, so the worker never waits out the poll for it (HHP-M5).
             let notified = inner.wake.notified();
-            tokio::select! {
-                _ = notified => {}
-                _ = tokio::time::sleep(wait) => {}
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if inner.wakes.load(std::sync::atomic::Ordering::SeqCst) == answered {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
         }
+        answered = inner.wakes.load(std::sync::atomic::Ordering::SeqCst);
         let status = inner.pool.status_of(&server);
         let Some(status) = status else { return };
         let tracked: BTreeSet<String> = lock(&inner.tracked).clone();
