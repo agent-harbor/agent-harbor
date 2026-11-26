@@ -367,6 +367,10 @@ pub struct ActiveSessionMeta {
     /// ([`ActiveSession::update_meta`]); the topic is evicted
     /// [`ActiveSessionConfig::linger_after_end`] after it.
     pub ended: Option<Instant>,
+    /// What the roster (HHP-M3, [`crate::roster`]) projects `session` from:
+    /// the stored row, the folded recording summary and the owning team.
+    /// Written only by the roster's feeds.
+    pub roster: crate::roster::RosterFacts,
 }
 
 impl ActiveSessionMeta {
@@ -377,6 +381,7 @@ impl ActiveSessionMeta {
             last_event_at: None,
             events_published: 0,
             ended,
+            roster: crate::roster::RosterFacts::default(),
         }
     }
 }
@@ -1085,6 +1090,9 @@ impl ActiveSession {
 pub struct ActiveSessions {
     topics: DashMap<Arc<str>, Arc<ActiveSession>>,
     config: ActiveSessionConfig,
+    /// The roster's own state (HHP-M3, [`crate::roster`]): whether its
+    /// startup seed completed.
+    pub roster: crate::roster::RosterState,
 }
 
 impl ActiveSessions {
@@ -1092,6 +1100,7 @@ impl ActiveSessions {
         Self {
             topics: DashMap::new(),
             config,
+            roster: Default::default(),
         }
     }
 

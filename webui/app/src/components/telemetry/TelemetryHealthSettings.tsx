@@ -31,18 +31,17 @@ import {
   type TelemetryHealthView,
   type TestExportState,
 } from '@agent-harbor/webui-shared/viewmodel/telemetry-health-vm';
-import { telemetryHealthClient } from '~/lib/api';
 import { POLL_HIDDEN_MS, startBackedOffPoll, type BackedOffPoll } from '~/lib/backed-off-poll';
 
 export interface TelemetryHealthSettingsProps {
-  /** The REST client; defaults to the WebUI's. Tests pass their own. */
-  client?: Pick<TelemetryHealthClient, 'getStatus' | 'runTestExport'>;
+  /** The REST client: the page's service (the live client, a stand-in, a test's). */
+  client: Pick<TelemetryHealthClient, 'getStatus' | 'runTestExport'>;
   /** The viewer's clock (ms); defaults to `Date.now`. */
   now?: () => number;
 }
 
 export function TelemetryHealthSettings(props: TelemetryHealthSettingsProps) {
-  const client = () => props.client ?? telemetryHealthClient;
+  const client = () => props.client;
   const now = () => (props.now ?? Date.now)();
 
   const [view, setView] = createSignal<TelemetryHealthView | null>(null);

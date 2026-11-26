@@ -1,0 +1,74 @@
+#+TITLE: A branch created inside a Btrfs or AgentHarborFS FUSE branch does not hold the enclosing branch's content
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-26, WA3b slice 5)
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =wa3b-impl-3= @ =8e62ac79518= plus the WA3b ZFS-promote slice, on high-mem-server (real Btrfs loop device, this checkout's ah-fs-snapshots daemon and AgentHarborFS FUSE mount)
+  :area: =crates/ah-cli/src/rest_branch_cmd.rs= (=RestBranchCreateArgs::run_local=); =crates/ah-fs-snapshots/src/btrfs.rs=; =crates/ah-fs-snapshots/src/agentharborfs.rs=
+  :owner: =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3b (deliverable "Branch trees with genesis parentage", =tree_nested_create_records_the_parent= for Btrfs and AgentHarborFS)
+  :severity: high for D1 on those providers (the child is recorded as B's child but does not hold B's state)
+  :END:
+
+* Observed
+
+  =tree_deleting_a_parent_keeps_its_children_btrfs= and
+  =tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse=
+  (=crates/ah-cli/tests/branch_tree.rs=, =just test-branch-tree-host-fs=)
+  create B, write =in-b.txt= in B through =ah branch exec B=, then run
+  =ah branch create --fs-snapshots btrfs|agentharborfs --working-copy
+  cow-overlay= inside =ah branch exec B=. The child C1 is created and
+  recorded with =parent_branch_id= = B, but =cat in-b.txt= inside C1 fails:
+  "No such file or directory". The ZFS cell, with the same steps, holds
+  B's content.
+
+  Inside B the working directory is the source path with B's working copy
+  over it (=AH_BRANCH_PATH=; =AH_BRANCH_EXEC_PATH= names B's provider path).
+  The ZFS provider resolves the dataset from the mount table it sees, which
+  is B's clone. The Btrfs provider asks the privileged daemon to snapshot
+  the subvolume at the source path, which outside the branch's mount
+  namespace is the source itself; the AgentHarborFS provider likewise
+  branches the source rather than B.
+
+* Expected
+
+  =specs/CLI/snapshot.md= § =ah branch create=, "Parent": run inside branch
+  =B=, =create= without =--from-snapshot= "branches =B='s current state at
+  =--cwd=". The branch-context table says =AH_BRANCH_EXEC_PATH= is the path
+  "a snapshot of this branch must resolve". A nested create on Btrfs should
+  snapshot B's subvolume (its provider path), and on AgentHarborFS take a
+  snapshot of B (=snapshot.create { branch_id: B }=) and branch that.
+
+* Fix plan (test first)
+
+  The two cells above are the red tests. Resolve the snapshot source of a
+  nested create through the confirmed branch context (the provider path of
+  the enclosing branch), keeping the recorded source path the visible one,
+  for every provider whose daemon does not see the caller's mount
+  namespace.
+
+* Resolution (2026-11-26)
+
+  =ah branch create= run inside a branch bound over its source gives the
+  provider the enclosing branch's provider path (=AH_BRANCH_EXEC_PATH= with
+  the same relative path, =branch_context::enclosing_provider_path=) as what
+  to snapshot, and still records the visible source path. Btrfs then
+  snapshots B's subvolume; AgentHarborFS discovers the mount from B's
+  branch directory and snapshots the branch whose directory holds the
+  workspace (=enclosing_branch_of_workspace=), and a workspace at a
+  branch's root re-parents to the new branch's root
+  (=compute_branch_exec_path=). Found with it: =ah branch delete= of an
+  AgentHarborFS branch deleted nothing ("No resources found") and left its
+  ledger row =running=, because the closure reaper inventories AgentHarborFS
+  branches only on one injected mount; the reap now discharges the branch's
+  =agentharborfs-branch= rows through their cleanup tokens.
+
+  Red before, green after, on high-mem-server (real Btrfs loop device, this
+  checkout's snapshots daemon and FUSE mount, =just test-branch-tree-host-fs=):
+  =tree_deleting_a_parent_keeps_its_children_btrfs= and
+  =tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse=; unit tests
+  =workspace_at_an_existing_branch_root=,
+  =the_enclosing_branch_of_a_workspace_is_read_from_its_path=
+  (=crates/ah-fs-snapshots/src/agentharborfs.rs=) and
+  =a_path_inside_a_bound_branch_maps_to_its_provider_path=
+  (=crates/ah-cli/src/branch_context.rs=).

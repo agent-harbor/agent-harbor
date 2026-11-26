@@ -1707,6 +1707,19 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         None
     }
 
+    /// Stored rows for the roster of active sessions ([`crate::roster`],
+    /// HHP-M3), in the single-user server's organization: the rows of
+    /// `session_ids` (those that exist), or with `None` every row whose
+    /// status is active (the roster's startup seed, read through the
+    /// `(org_id, status)` index). The default: none (a store without a
+    /// roster).
+    async fn roster_rows(
+        &self,
+        _session_ids: Option<&[String]>,
+    ) -> anyhow::Result<Vec<crate::roster::RosterRowRecord>> {
+        Ok(Vec::new())
+    }
+
     /// Optional subscription for live session events (used by mock implementations).
     async fn subscribe_session_events(
         &self,
@@ -2909,7 +2922,7 @@ impl DatabaseSessionStore {
     }
 
     fn new_with_access(db: Arc<Database>, database_access: SessionDatabaseAccess) -> Self {
-        Self {
+        let store = Self {
             db,
             database_access,
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2936,7 +2949,11 @@ impl DatabaseSessionStore {
             session_credentials: None,
             #[cfg(feature = "test-support")]
             insert_probe: None,
-        }
+        };
+        // The roster of active sessions (HHP-M3) hears every write the
+        // journal is told of.
+        store.lifecycle.feed_roster(Arc::clone(&store.active_sessions));
+        store
     }
 
     /// Construct the explicitly broad background-worker variant. This is never
@@ -2971,7 +2988,7 @@ impl DatabaseSessionStore {
         database_access: SessionDatabaseAccess,
     ) -> Self {
         let event_storage_policy = ahr_event_writers.policy();
-        Self {
+        let store = Self {
             db,
             database_access,
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2998,7 +3015,11 @@ impl DatabaseSessionStore {
             session_credentials: None,
             #[cfg(feature = "test-support")]
             insert_probe: None,
-        }
+        };
+        // The roster of active sessions (HHP-M3) hears every write the
+        // journal is told of.
+        store.lifecycle.feed_roster(Arc::clone(&store.active_sessions));
+        store
     }
 
     /// Build a store for another database principal while retaining the same
@@ -3910,7 +3931,7 @@ impl DatabaseSessionStore {
         self.sessions.read().await.clone()
     }
 
-    fn apply_session_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
+    pub(crate) fn apply_session_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
         if let Some(status_filter) = &filters.status {
             sessions
                 .retain(|session| session.status.to_string().eq_ignore_ascii_case(status_filter));
@@ -5191,6 +5212,55 @@ impl SessionStore for DatabaseSessionStore {
         Some(Arc::clone(&self.active_sessions))
     }
 
+    async fn roster_rows(
+        &self,
+        session_ids: Option<&[String]>,
+    ) -> anyhow::Result<Vec<crate::roster::RosterRowRecord>> {
+        let org_id = ah_local_db::DEFAULT_TENANT_ID;
+        let tenant = Self::tenant_context(org_id)?;
+        let session_store = self.db_session_store(&tenant);
+        let records = match session_ids {
+            Some([]) => return Ok(Vec::new()),
+            Some(session_ids) => session_store.list_by_ids(session_ids).await?,
+            None => {
+                let mut records = Vec::new();
+                for status in crate::roster::active_statuses() {
+                    records.extend(session_store.list_by_status(&status.to_string()).await?);
+                }
+                records
+            }
+        };
+        let agent_configs = records
+            .iter()
+            .map(|record| {
+                let state = PersistedAgentConfigState::from_raw(record.agent_config.as_deref());
+                state.report_if_invalid(&record.id);
+                (record.id.clone(), state)
+            })
+            .collect::<HashMap<_, _>>();
+        let task_store = self.db_task_store(&tenant);
+        let sessions = self
+            .merge_persisted_records_over_cache(records, &task_store, Some(org_id))
+            .await?;
+        let mut rows = Vec::with_capacity(sessions.len());
+        for (session_id, session) in sessions {
+            let cached_team = self.session_team_ids.read().await.get(&session_id).cloned();
+            let team = match cached_team {
+                Some(team) => Some(team),
+                None => session_store.team_scope(&session_id).await?,
+            };
+            rows.push(crate::roster::RosterRowRecord {
+                agent_config: agent_configs
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or(PersistedAgentConfigState::Missing),
+                session,
+                team,
+            });
+        }
+        Ok(rows)
+    }
+
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
         matches!(
             self.database_access,
@@ -5832,6 +5902,9 @@ impl SessionStore for DatabaseSessionStore {
                 None => false,
             }
         };
+        // The only session write that bypasses `update_session` and the
+        // lifecycle journal: the roster's copy of the row is told here.
+        crate::roster::priority_changed(&self.active_sessions, session_id, priority);
         if !persisted && !cached {
             // Resolved by `get_session` but held by neither: nothing exists
             // that could carry the new level, and saying it changed would be

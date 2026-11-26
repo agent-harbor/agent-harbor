@@ -1136,3 +1136,411 @@ fn a_non_bundle_start_execs_the_installed_app_bundle_in_place_and_only_then() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Two task-manager sockets across the exec (`specs/Auto-Daemonization.md`
+// AD-AREQ10): `<dir>/tm.sock` stands for `$AH_HOME/task-manager.sock`, the
+// transition path, and `<dir>/run/tm.sock` for `$AH_HOME/run/task-manager/task-manager.sock`.
+// The probe serves them with `AH_TEST_PROBE_TASK_MANAGER=both`; a build that
+// predates `run/` is the probe with `AH_TEST_PROBE_PRE_MOVE_WHEN=<start mode>`,
+// which takes the first passed task-manager socket by role alone, as such a
+// build does (the test cannot build an older binary; the role-only take is
+// the behaviour that matters across the exec).
+// ---------------------------------------------------------------------------
+
+fn legacy_tm(dir: &Path) -> PathBuf {
+    dir.join("tm.sock")
+}
+
+fn run_tm(dir: &Path) -> PathBuf {
+    dir.join("run").join("tm.sock")
+}
+
+/// The answer of the task-manager socket at `path`, which the probe writes
+/// on accepting a connection: `(pid, start mode)`.
+fn tm_answer(path: &Path) -> Result<(u32, String), String> {
+    let stream = std::os::unix::net::UnixStream::connect(path)
+        .map_err(|e| format!("connect {}: {e} ({:?})", path.display(), e.kind()))?;
+    stream.bound();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+    let mut words = line.split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("pong"), Some(pid), Some(mode)) => Ok((
+            pid.parse().map_err(|e| format!("pid {pid}: {e}"))?,
+            mode.to_string(),
+        )),
+        _ => Err(format!(
+            "unexpected answer {line:?} from {}",
+            path.display()
+        )),
+    }
+}
+
+/// What a current client of the probe's task-manager sockets reaches, run/
+/// first then the transition path
+/// (`ah_core::task_manager_wire::connect_task_manager_socket`), how long that
+/// took, and the answer.
+fn tm_client(dir: &Path) -> (PathBuf, Duration, Result<(u32, String), String>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let candidates = vec![run_tm(dir), legacy_tm(dir)];
+    let started = Instant::now();
+    let connected = runtime.block_on(ah_core::task_manager_wire::connect_task_manager_socket(
+        &candidates,
+        ah_core::task_manager_wire::TASK_MANAGER_CANDIDATE_PROBE_TIMEOUT,
+    ));
+    let took = started.elapsed();
+    match connected {
+        Ok((path, stream)) => {
+            drop(stream);
+            let answer = tm_answer(&path);
+            (path, took, answer)
+        }
+        Err(error) => (PathBuf::new(), took, Err(format!("connect: {error}"))),
+    }
+}
+
+/// The task-manager paths each probe image served, as its sockets said.
+fn served(dir: &Path) -> Vec<Vec<Option<PathBuf>>> {
+    let mut out = Vec::new();
+    for n in 0.. {
+        let Ok(body) = std::fs::read(dir.join(format!("served-{n}.json"))) else {
+            break;
+        };
+        out.push(serde_json::from_slice(&body).expect("served"));
+    }
+    out
+}
+
+/// The task-manager entries an image's report says it adopted, by path.
+fn adopted_task_managers(report: &serde_json::Value) -> Vec<Option<PathBuf>> {
+    report["adopted"]
+        .as_array()
+        .expect("adopted")
+        .iter()
+        .filter(|passed| passed["role"] == "task-manager")
+        .map(|passed| passed["path"].as_str().map(PathBuf::from))
+        .collect()
+}
+
+/// AD-AREQ10: an in-place exec of a daemon that serves both task-manager
+/// sockets passes both, the new image adopts both (each at the path it is
+/// bound to), and both answer the new image, under the same pid. With the
+/// hand-over keyed by role alone, the first socket was dropped from the
+/// passed set when the second registered.
+#[test]
+fn both_task_manager_sockets_cross_an_exec_and_both_answer() {
+    let mut log = TestLog::create("both_task_manager_sockets_cross_an_exec_and_both_answer");
+    let dir = short_dir("tmboth");
+    let target = bundle_program(&dir);
+    install_build(&target);
+    let job = Job::start(
+        &target,
+        &dir,
+        &[("AH_TEST_PROBE_TASK_MANAGER", "both".to_string())],
+        0,
+    );
+    let pid = job.pid();
+    for path in [legacy_tm(&dir), run_tm(&dir)] {
+        assert_eq!(
+            tm_answer(&path),
+            Ok((pid, "Fresh".to_string())),
+            "before: {}; {}",
+            path.display(),
+            log.hint()
+        );
+    }
+    install_build(&target);
+    let outcome = hand_over_in_place(&job.pid_file(), pid, &target, budgets());
+    log.record(format!("outcome: {outcome:?}"));
+    log.record(format!("served: {:?}", served(&dir)));
+    let reports = reports(&dir);
+    log.record(format!("reports: {reports:#?}"));
+    assert_eq!(
+        outcome.as_ref().ok(),
+        Some(&InPlaceOutcome::Serving),
+        "{}",
+        log.hint()
+    );
+    for path in [legacy_tm(&dir), run_tm(&dir)] {
+        assert_eq!(
+            tm_answer(&path),
+            Ok((pid, "ExecTarget".to_string())),
+            "after: {}; {}",
+            path.display(),
+            log.hint()
+        );
+    }
+    let new_image = reports.last().expect("the new image's report");
+    assert_eq!(
+        adopted_task_managers(new_image),
+        vec![Some(legacy_tm(&dir)), Some(run_tm(&dir))],
+        "both adopted, the transition path first; {}",
+        log.hint()
+    );
+    assert_eq!(
+        served(&dir).last().cloned(),
+        Some(vec![Some(legacy_tm(&dir)), Some(run_tm(&dir))]),
+        "each served where it is bound, none bound afresh; {}",
+        log.hint()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AD-AREQ10: an in-place exec of a daemon that predates `run/` (it serves the
+/// transition path alone) passes that one socket; the new image adopts it at
+/// its own path, never as `run/`, creates the `run/` leaf directory
+/// owner-only (AQ7 (b): no other step of an exec'd image creates it) and binds
+/// `run/` afresh, and both answer.
+#[test]
+fn an_exec_of_a_build_that_predates_run_serves_both_paths_after() {
+    let mut log = TestLog::create("an_exec_of_a_build_that_predates_run_serves_both_paths_after");
+    let dir = short_dir("tmpre");
+    let target = bundle_program(&dir);
+    install_build(&target);
+    let job = Job::start(
+        &target,
+        &dir,
+        &[
+            ("AH_TEST_PROBE_TASK_MANAGER", "both".to_string()),
+            ("AH_TEST_PROBE_PRE_MOVE_WHEN", "fresh".to_string()),
+        ],
+        0,
+    );
+    let pid = job.pid();
+    assert_eq!(tm_answer(&legacy_tm(&dir)), Ok((pid, "Fresh".to_string())));
+    assert!(
+        tm_answer(&run_tm(&dir)).is_err(),
+        "the older build serves no run/ socket; {}",
+        log.hint()
+    );
+    install_build(&target);
+    let outcome = hand_over_in_place(&job.pid_file(), pid, &target, budgets());
+    log.record(format!("outcome: {outcome:?}"));
+    log.record(format!("served: {:?}", served(&dir)));
+    let reports = reports(&dir);
+    log.record(format!("reports: {reports:#?}"));
+    assert_eq!(
+        outcome.as_ref().ok(),
+        Some(&InPlaceOutcome::Serving),
+        "{}",
+        log.hint()
+    );
+    for path in [legacy_tm(&dir), run_tm(&dir)] {
+        assert_eq!(
+            tm_answer(&path),
+            Ok((pid, "ExecTarget".to_string())),
+            "after: {}; {}",
+            path.display(),
+            log.hint()
+        );
+    }
+    assert_eq!(
+        adopted_task_managers(reports.last().expect("the new image's report")),
+        vec![Some(legacy_tm(&dir))],
+        "the one passed socket, at the transition path; {}",
+        log.hint()
+    );
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.join("run")).expect("run/").permissions().mode();
+        assert_eq!(
+            mode & 0o7777,
+            0o700,
+            "the leaf is created owner-only; {}",
+            log.hint()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AD-AREQ10, AQ7 (b) and the manager's ruling of 2026-11-25: the image an
+/// in-place exec starts from a build that predates `run/` refuses a `run/`
+/// leaf directory it finds that is not a `0700` directory of this user's
+/// (here one left `0755`): it binds nothing in it and does not tighten it.
+/// The refusal does not fail its start: the hand-over completes, the new
+/// image serves the transition path alone and reports the reason (naming the
+/// directory and its mode), and the directory is left as it was.
+#[test]
+fn an_exec_refuses_a_run_directory_that_is_not_private_and_serves_the_transition_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut log = TestLog::create(
+        "an_exec_refuses_a_run_directory_that_is_not_private_and_serves_the_transition_path",
+    );
+    let dir = short_dir("tmloose");
+    let target = bundle_program(&dir);
+    install_build(&target);
+    let job = Job::start(
+        &target,
+        &dir,
+        &[
+            ("AH_TEST_PROBE_TASK_MANAGER", "both".to_string()),
+            ("AH_TEST_PROBE_PRE_MOVE_WHEN", "fresh".to_string()),
+        ],
+        0,
+    );
+    let pid = job.pid();
+    std::fs::create_dir(dir.join("run")).expect("a loose run/");
+    std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o755))
+        .expect("0755");
+    install_build(&target);
+    let outcome = hand_over_in_place(&job.pid_file(), pid, &target, budgets());
+    log.record(format!("outcome: {outcome:?}"));
+    log.record(format!("served: {:?}", served(&dir)));
+    log.record(format!("reports: {:#?}", reports(&dir)));
+    assert_eq!(
+        outcome.as_ref().ok(),
+        Some(&InPlaceOutcome::Serving),
+        "the refusal does not fail the start; {}",
+        log.hint()
+    );
+    assert_eq!(
+        tm_answer(&legacy_tm(&dir)),
+        Ok((pid, "ExecTarget".to_string())),
+        "the new image serves the transition path; {}",
+        log.hint()
+    );
+    assert!(
+        tm_answer(&run_tm(&dir)).is_err(),
+        "nothing bound in run/; {}",
+        log.hint()
+    );
+    assert_eq!(
+        served(&dir).last().cloned(),
+        Some(vec![Some(legacy_tm(&dir))]),
+        "{}",
+        log.hint()
+    );
+    let problem = std::fs::read_to_string(dir.join("task-manager-problem")).unwrap_or_default();
+    assert!(
+        problem.contains("refusing the task-manager socket directory")
+            && problem.contains(&dir.join("run").display().to_string())
+            && problem.contains("755"),
+        "the report names the directory and its mode: {problem:?}; {}",
+        log.hint()
+    );
+    assert_eq!(
+        std::fs::metadata(dir.join("run")).unwrap().permissions().mode() & 0o7777,
+        0o755,
+        "refused, not tightened; {}",
+        log.hint()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AD-AREQ10 and step 6 of the in-place hand-over: a new build that fails
+/// before it is ready execs the previous build with both task-manager
+/// sockets, and both still answer (the previous build's), under the same pid.
+#[test]
+fn a_fallback_with_two_task_manager_sockets_answers_on_both() {
+    let mut log = TestLog::create("a_fallback_with_two_task_manager_sockets_answers_on_both");
+    let dir = short_dir("tmfall");
+    let target = bundle_program(&dir);
+    install_build(&target);
+    let job = Job::start(
+        &target,
+        &dir,
+        &[
+            ("AH_TEST_PROBE_TASK_MANAGER", "both".to_string()),
+            (
+                ah_server::exec_handover::TEST_FAULT_ENV,
+                "fail-startup".to_string(),
+            ),
+            (ah_server::exec_handover::READY_TIMEOUT_ENV, "2".to_string()),
+        ],
+        0,
+    );
+    let pid = job.pid();
+    install_build(&target);
+    let outcome = hand_over_in_place(&job.pid_file(), pid, &target, budgets());
+    log.record(format!("outcome: {outcome:?}"));
+    log.record(format!("served: {:?}", served(&dir)));
+    log.record(format!("reports: {:#?}", reports(&dir)));
+    assert!(
+        matches!(&outcome, Ok(InPlaceOutcome::FellBack { pid: p, .. }) if *p == pid),
+        "{outcome:?}; {}",
+        log.hint()
+    );
+    for path in [legacy_tm(&dir), run_tm(&dir)] {
+        assert_eq!(
+            tm_answer(&path),
+            Ok((pid, "Fallback".to_string())),
+            "after the fallback: {}; {}",
+            path.display(),
+            log.hint()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AD-AREQ10 and step 6 of the in-place hand-over, falling back to a build
+/// that predates `run/`: that build takes the first passed task-manager socket
+/// (the transition path, which the daemon registers first) and nothing takes
+/// `run/`. A current client, trying `run/` first, still gets an answer within
+/// its probe budget, from the transition path: `run/` is closed once the
+/// previous build is ready, and before that a `run/` socket nobody accepts on
+/// is skipped when it does not answer the probe.
+#[test]
+fn a_fallback_to_a_build_that_predates_run_still_answers_within_the_bound() {
+    let mut log =
+        TestLog::create("a_fallback_to_a_build_that_predates_run_still_answers_within_the_bound");
+    let dir = short_dir("tmfpre");
+    let target = bundle_program(&dir);
+    install_build(&target);
+    let job = Job::start(
+        &target,
+        &dir,
+        &[
+            ("AH_TEST_PROBE_TASK_MANAGER", "both".to_string()),
+            ("AH_TEST_PROBE_PRE_MOVE_WHEN", "fallback".to_string()),
+            (
+                ah_server::exec_handover::TEST_FAULT_ENV,
+                "fail-startup".to_string(),
+            ),
+            (ah_server::exec_handover::READY_TIMEOUT_ENV, "2".to_string()),
+        ],
+        0,
+    );
+    let pid = job.pid();
+    install_build(&target);
+    let outcome = hand_over_in_place(&job.pid_file(), pid, &target, budgets());
+    log.record(format!("outcome: {outcome:?}"));
+    log.record(format!("served: {:?}", served(&dir)));
+    log.record(format!("reports: {:#?}", reports(&dir)));
+    assert!(
+        matches!(&outcome, Ok(InPlaceOutcome::FellBack { pid: p, .. }) if *p == pid),
+        "{outcome:?}; {}",
+        log.hint()
+    );
+    assert_eq!(
+        served(&dir).last().cloned(),
+        Some(vec![Some(legacy_tm(&dir))]),
+        "the older build took the transition path; {}",
+        log.hint()
+    );
+    let bound =
+        ah_core::task_manager_wire::TASK_MANAGER_CANDIDATE_PROBE_TIMEOUT + Duration::from_secs(2);
+    for attempt in 0..3 {
+        let (path, took, answer) = tm_client(&dir);
+        log.record(format!(
+            "client {attempt}: {} in {took:?}: {answer:?}",
+            path.display()
+        ));
+        assert_eq!(
+            answer,
+            Ok((pid, "Fallback".to_string())),
+            "client {attempt}; {}",
+            log.hint()
+        );
+        assert_eq!(path, legacy_tm(&dir), "client {attempt}; {}", log.hint());
+        assert!(
+            took < bound,
+            "client {attempt} took {took:?}, over {bound:?}; {}",
+            log.hint()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

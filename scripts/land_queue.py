@@ -414,6 +414,36 @@ class Store:
             return "direct"
         return mode if mode in ("queue", "direct") else "direct"
 
+    def public_history(self) -> bool:
+        """Whether the target's history is public: ``public_history = true`` in ``config.toml``.
+
+        A public repository's merge messages name no session, because a
+        session's handle names internal hosts and managers; notices and bounce
+        records stay private and keep it. A missing ``config.toml``, or one
+        without the key, is ``false``: the private history agent-harbor has
+        always had. Unlike ``mode``, this setting fails closed: a key that is
+        present with any value but a TOML boolean (``"true"``, ``1``), or a
+        ``config.toml`` that cannot be read or parsed (``public_history =
+        True`` is not TOML), raises ``LandQueueError`` naming the key and the
+        file, so a typo on a public repository stops landing instead of
+        publishing session handles.
+        """
+
+        path = self.root / "config.toml"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise LandQueueError(f"cannot read public_history from {path}: {error}") from error
+        try:
+            value = tomllib.loads(text).get("public_history", False)
+        except tomllib.TOMLDecodeError as error:
+            raise LandQueueError(f"cannot read public_history from {path}: {error}") from error
+        if not isinstance(value, bool):
+            raise LandQueueError(f"public_history in {path} must be a TOML boolean (true or false), not {value!r}")
+        return value
+
     def github_app(self) -> dict | None:
         """This repository's ``[github_app]`` setting (§6): ``app_id`` and ``installation_id``, or None.
 
@@ -756,6 +786,49 @@ def missing_store(start: Path, env: dict[str, str] | None = None) -> str | None:
         "or clone the store here: git clone -b latest "
         "https://github.com/agent-harbor/agent-harbor-manifests.git .repro/records"
     )
+
+
+#: The first lines of reprobuild's managed hook dispatcher (``repro hooks ensure --vcs``).
+_MANAGED_HOOK_MARKER = "# reprobuild hook dispatcher"
+#: A sibling checkout ``repro.nim`` imports by relative path and ``repro.lock`` does not pin.
+SIBLING_REPOS = ("reprobuild-llm-agent-packages",)
+
+
+def push_setup_problems(checkout: Path) -> list[str]:
+    """What a checkout lacks for its pushes to run the gate, one warning each; empty if nothing.
+
+    A fresh ``git clone`` has only git's sample hooks, so a push from it runs
+    no pre-push check at all, and says nothing (roster's b44489f034, 2026-11-26;
+    only the queue's gate of the merged tree caught its clippy error). And
+    ``repro.nim`` imports ``../reprobuild-llm-agent-packages``, which
+    ``repro.lock`` does not pin, so without that sibling no dev shell starts.
+    Not a git checkout: nothing to say.
+    """
+
+    top = git(checkout, "rev-parse", "--show-toplevel", check=False, timeout=10)
+    if top.returncode != 0 or not top.stdout.strip():
+        return []
+    root = Path(top.stdout.strip())
+    problems = []
+    hook = git(root, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", check=False, timeout=10)
+    path = Path(hook.stdout.strip()) if hook.returncode == 0 and hook.stdout.strip() else None
+    try:
+        managed = path is not None and os.access(path, os.X_OK) and _MANAGED_HOOK_MARKER in path.read_text(
+            encoding="utf-8", errors="replace")[:500]
+    except OSError:
+        managed = False
+    if not managed:
+        problems.append(
+            f"{root} has no managed pre-push hook ({path or 'hooks/pre-push'}), so a push from it runs no "
+            f"check at all. Run: repro hooks ensure --vcs {root}"
+        )
+    for name in SIBLING_REPOS:
+        if not (root.parent / name / ".git").exists():
+            problems.append(
+                f"{root.parent / name} is missing: repro.nim imports it and repro.lock does not pin it, so no "
+                f"dev shell starts. Create it beside {root.name} (a clone or a worktree of {name})."
+            )
+    return problems
 
 
 def pre_push_check(env: dict[str, str], cwd: Path, repo: str = REPO) -> str | None:
@@ -1402,6 +1475,7 @@ class Queue:
         """Merges ``candidates`` onto ``base`` in order; returns what merged and what bounced."""
 
         self._clean_checkout(base)
+        public = self.store.public_history()
         merged: list[Merged] = []
         bounces: list[Bounce] = []
         for cand in candidates:
@@ -1411,9 +1485,11 @@ class Queue:
                 # would make no commit, and the batch would "land" the base).
                 self.state["handled"][cand.branch] = cand.sha
                 continue
+            # A public history gets no session handle (``Store.public_history``).
+            landed_by = "Landed by the landing queue." if public else f"Landed by the landing queue for session {cand.session}."
             message = (
                 f"Merge {cand.branch} ({cand.sha[:12]}) into {self.c.target}\n\n"
-                f"Landed by the landing queue for session {cand.session}.\n\n"
+                f"{landed_by}\n\n"
                 f"Landing-Branch: {cand.branch}\nLanding-Snapshot: {cand.sha}\n"
             )
             result = self._git("merge", "-q", "--no-ff", "--no-verify", "-m", message, cand.sha, check=False)
@@ -2031,6 +2107,13 @@ class Queue:
             if self.c.clock() < self.suspect_until:
                 # The gate host is suspected or the queue hit its own error:
                 # a split batch's remaining candidates wait too.
+                return
+            try:
+                # Read before merging: a malformed setting must stop landing,
+                # never land with session handles in a public history (P4).
+                self.store.public_history()
+            except LandQueueError as error:
+                self.on_queue_error(["public_history_malformed"], str(error), None)
                 return
             base = self._fetch_target()
             merged, bounces = self.merge_batch(base, candidates)
@@ -2657,7 +2740,9 @@ def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_s
     return lines
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The command line ``main`` parses; separate so a unit file's ``ExecStart`` can be checked without running."""
+
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("register", "close", "status"):
@@ -2719,7 +2804,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--app-key", type=Path, default=_default_app_key(),
                      help="the landing-queue GitHub App's private key (default: $CREDENTIALS_DIRECTORY/github-app.pem)")
     sub.add_parser("pre-push-check")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     try:
         if args.command == "pre-push-check":
@@ -2739,6 +2828,10 @@ def main(argv: list[str] | None = None) -> int:
             by = os.environ.get("USER", "") + "@" + socket.gethostname()
             reg = register(store, args.branch, args.session, by, manager=args.manager)
             print(f"registered {reg.repo} {reg.branch} -> {reg.session}" + (f" (manager {reg.manager})" if reg.manager else ""))
+            # A warning, not a refusal: a manager may register from its own
+            # checkout, not the one the session pushes from.
+            for problem in push_setup_problems(Path.cwd()):
+                print(f"land-queue: warning: {problem}", file=sys.stderr)
         elif args.command == "close":
             close(store, args.branch)
             print(f"closed {args.repo} {args.branch}")

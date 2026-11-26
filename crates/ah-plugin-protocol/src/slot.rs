@@ -390,6 +390,7 @@ mod tests {
             panel: Some("detail".to_string()),
             command: None,
             href: Some(href.to_string()),
+            url: None,
             extra: Default::default(),
         };
         let mut params = SlotUpsertParams {

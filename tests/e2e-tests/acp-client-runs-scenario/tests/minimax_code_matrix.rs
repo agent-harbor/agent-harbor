@@ -1,11 +1,13 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! MiniMax Code's cells of the ACP matrices (MiniMax Code campaign M11).
+//! MiniMax Code's cells of the ACP matrices (MiniMax Code campaign M11; the
+//! multi-turn, advanced and thinking cells are M20).
 //!
-//! `matrix_simple.rs` and `matrix_tools.rs` list `AgentType::MinimaxCode` in
-//! their agent vectors, so a full matrix run includes it. These tests run the
-//! same cells, one scenario each through the shared
+//! `matrix_simple.rs`, `matrix_tools.rs`, `matrix_multi_turn.rs`,
+//! `matrix_advanced.rs` and `matrix_thinking.rs` list `AgentType::MinimaxCode`
+//! in their agent vectors, so a full matrix run includes it. These tests run
+//! the same cells, one scenario each through the shared
 //! [`run_agent_scenario_test`], for MiniMax Code alone, so they can be run
 //! while iterating without every other agent's binary. A host without `mcode`
 //! records a tracked skip.
@@ -57,4 +59,39 @@ async fn minimax_code_matrix_tool_write_file() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn minimax_code_matrix_tool_terminal() -> Result<()> {
     cell("tool_terminal.yaml").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn minimax_code_matrix_multi_turn_basic() -> Result<()> {
+    cell("multi_turn_basic.yaml").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn minimax_code_matrix_multi_turn_context() -> Result<()> {
+    cell("multi_turn_context.yaml").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn minimax_code_matrix_file_edits() -> Result<()> {
+    cell("file_edits.yaml").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn minimax_code_matrix_permissions() -> Result<()> {
+    cell("permissions.yaml").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn minimax_code_matrix_cancellation() -> Result<()> {
+    cell("cancellation.yaml").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn minimax_code_matrix_mode_change() -> Result<()> {
+    cell("mode_change.yaml").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn minimax_code_matrix_thinking() -> Result<()> {
+    cell("thinking.yaml").await
 }
