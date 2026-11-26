@@ -734,6 +734,82 @@ pub(crate) async fn session_effective_policy(
     })
 }
 
+/// What the policy of session `session_id`'s workspace does with one
+/// connector operation, as the server's own resolution decides it.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectorOperationEffect {
+    /// The effect in the `session` context.
+    pub effect: Effect,
+    /// Where it came from.
+    pub source: EffectSource,
+    /// The policy revision it was resolved under.
+    pub revision: u64,
+}
+
+impl ConnectorOperationEffect {
+    /// The policy key that decided the effect, as the policy names it: the
+    /// entry's, the preset's or the cap's key, through any `refines`; or the
+    /// source itself when no key did (`default`).
+    pub fn key(&self) -> String {
+        fn key_of(source: &EffectSource) -> String {
+            match source {
+                EffectSource::Entry { key }
+                | EffectSource::Preset { key, .. }
+                | EffectSource::Cap { key, .. } => key.clone(),
+                EffectSource::Refines { from, .. } => key_of(from),
+                other => other.to_string(),
+            }
+        }
+        key_of(&self.source)
+    }
+}
+
+/// Resolve the operation `(capability, tier)` of a connector call made by
+/// session `session_id`, in the `session` context
+/// (`specs/Department-SaaS-Connectors.md` § "What each effect does to a
+/// connector call"), exactly as the session's effective policy resolves it
+/// ([`session_effective_policy`]): the policy of the session's workspace (or
+/// the tenant default), the organization's and the org configuration's caps
+/// from the server's registry, and the tightenings of the session's
+/// workspace files. A `deny` spec of the session only turns `unattended`
+/// into `approval`, which holds the call either way, so it is not read here.
+pub(crate) async fn connector_operation_effect(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+    capability: &str,
+    tier: &str,
+) -> ServerResult<ConnectorOperationEffect> {
+    let workspace = session_workspace(state.db.as_ref(), tenant, session_id).await?;
+    let (body, revision) =
+        match workspace_policy(state.db.as_ref(), tenant, workspace.as_deref()).await? {
+            Some((row, _)) => {
+                let document = policy_document(&row)?;
+                (document.policy, document.revision)
+            }
+            None => (CapabilityPolicyBody::default(), 0),
+        };
+    let policy = PolicyRef {
+        preset: body.preset,
+        effects: &body.effects,
+    };
+    let (layers, _warnings) = session_cap_layers(state, tenant, Some(session_id), policy).await?;
+    let caps = cap_refs(&layers);
+    let resolution = resolve_effect(
+        state.capability_registry.as_ref(),
+        policy,
+        &caps,
+        Operation::in_tier(capability, tier),
+        PolicyContext::Session,
+    )
+    .map_err(ServerError::Internal)?;
+    Ok(ConnectorOperationEffect {
+        effect: resolution.effect,
+        source: resolution.source,
+        revision,
+    })
+}
+
 /// The capabilities session `session_id` is narrowed away from: a `deny`
 /// grant of its own in force, or a `deny` default of its workspace it holds no
 /// grant record of (a default it was given and then raised is its own grant).

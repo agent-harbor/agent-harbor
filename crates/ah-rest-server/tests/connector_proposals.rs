@@ -34,6 +34,13 @@
 //!   tests: the notification store and its sinks are another subsystem's; the
 //!   claim here is that the right `DraftApproval` notices are handed to the
 //!   router the server publishes through.
+//!
+//! The capability policy a test sets is written to the server's database
+//! through the policy store (`seed_policy`), not through
+//! `PUT /api/v1/capability-policy`: that route's person credential,
+//! `org.change` and confirmation are its own claims (`approval_requests.rs`).
+//! The record is the real one, and the proposal route reads it with the
+//! server's own resolution.
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
@@ -47,7 +54,8 @@ use ah_notification_routing::{
     NotificationState, ResolvedNotification, RouterError,
 };
 use ah_rest_api_contract::{
-    CreateProposalRequest, DecideProposalRequest, Proposal, ProposalStatus,
+    CapabilityPolicyBody, CapabilityPolicyDocument, CreateProposalRequest, CreateProposalResponse,
+    DecideProposalRequest, PolicyScope, Proposal, ProposalStatus,
 };
 use ah_rest_server::ServerConfig;
 use ah_rest_server::auth::Claims;
@@ -1794,6 +1802,424 @@ async fn a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a
         effects[1].outcome.as_ref().map(|outcome| outcome.outcome.as_str()),
         Some("executed")
     );
+}
+
+// ---------------------------------------------------------------------------
+// The server's own capability check (`specs/Department-SaaS-Connectors.md`
+// § "Capabilities and Grant Bundles for Connector Tool Calls", "What each
+// effect does to a connector call": a `write_gated` call whose effect is
+// `denied` is refused with `403` `capability-denied`, and no proposal is held)
+// ---------------------------------------------------------------------------
+
+/// A Google Docs-like connector whose suggestion tool escalates to
+/// `docs.suggest.legal` on a folder the operator listed (decision O), and
+/// whose reply tool has no condition.
+const DOCS_SUGGEST_TOML: &str = r#"
+name = "docs-suggest"
+version = "1.0.0"
+description = "Document suggestions connector."
+categories = ["saas-connector"]
+
+[[options]]
+key = "legal_folder_ids"
+type = "json"
+schema = { type = "array", items = { type = "string" } }
+
+[connector_policy]
+department = "legal"
+allowed_egress_hosts = ["docs.googleapis.com"]
+write_gated_tools = [
+  { tool = "gdocs.suggestions.create", capability = "docs.suggest", artifact_dir = "departments/legal/outbox/suggestions", escalate = [
+    { field = "$.folder_id", in_option = "legal_folder_ids", capability = "docs.suggest.legal" },
+  ] },
+  { tool = "gdocs.comments.reply", capability = "docs.suggest", artifact_dir = "departments/legal/outbox/suggestions" },
+]
+"#;
+
+/// Install one more connector Extension in the fixture's home. Called before
+/// the server is built, so the server's capability registry, built at start
+/// from its Extension store, holds its operations.
+fn install(fx: &Fixture, name: &str, manifest: &str) {
+    let dir = fx._home.path().join("extensions").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("extension.toml"), manifest).unwrap();
+}
+
+/// Record the tenant-default workspace policy at `revision`, with the admin
+/// `effects` over `standard`, in the server's own database: the record a
+/// `PUT /api/v1/capability-policy/workspace` leaves, which the session's
+/// steps read (the fixture's session runs for no catalog workspace).
+///
+/// It is written through the store, not the route: the route needs the
+/// person's credential, `org.change` and the APR-AREQ6 confirmation, which
+/// are the policy routes' claims (`approval_requests.rs`), not this route's.
+/// What is read back is the real record, by the server's own resolution.
+async fn seed_policy(state: &AppState, revision: u64, effects: Value) {
+    seed_record(
+        state,
+        PolicyScope::Workspace,
+        revision,
+        CapabilityPolicyBody {
+            effects: serde_json::from_value(effects).expect("policy entries"),
+            ..Default::default()
+        },
+    )
+    .await;
+}
+
+/// Record the organization policy with the cap `cap` (APR-AREQ9), as
+/// [`seed_policy`] records a workspace policy.
+async fn seed_org_cap(state: &AppState, cap: Value) {
+    seed_record(
+        state,
+        PolicyScope::Org,
+        1,
+        CapabilityPolicyBody {
+            cap: serde_json::from_value(cap).expect("cap entries"),
+            ..Default::default()
+        },
+    )
+    .await;
+}
+
+async fn seed_record(
+    state: &AppState,
+    scope: PolicyScope,
+    revision: u64,
+    policy: CapabilityPolicyBody,
+) {
+    let document = CapabilityPolicyDocument {
+        scope,
+        workspace: None,
+        revision,
+        policy,
+        uses: Default::default(),
+        audit: Vec::new(),
+    };
+    ah_local_db::LoginRequestStore::new(state.db.as_ref(), &tenant())
+        .create_approval(&ah_local_db::CreateApprovalRequestParams {
+            kind: ah_local_db::RequestKind::CapabilityPolicy,
+            task_id: None,
+            session_id: None,
+            owner: Some("operator".to_string()),
+            approval: serde_json::to_value(&document).expect("a policy document"),
+            expires_at: None,
+        })
+        .await
+        .expect("the policy record");
+}
+
+/// `POST /api/v1/proposals` with `request`, answered in full.
+async fn hold(
+    state: &AppState,
+    request: CreateProposalRequest,
+) -> Result<CreateProposalResponse, ServerError> {
+    Box::pin(create_proposal(
+        Extension(tenant()),
+        State(state.clone()),
+        Json(request),
+    ))
+    .await
+    .map(|(status, Json(answer))| {
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+        answer
+    })
+}
+
+async fn listed(state: &AppState) -> Vec<Proposal> {
+    list_proposals(
+        Extension(tenant()),
+        State(state.clone()),
+        Query(ProposalListQuery::default()),
+    )
+    .await
+    .expect("list")
+    .0
+    .proposals
+}
+
+/// Assert `refused` is the `403` `capability-denied` problem naming
+/// `capability`, `key` and the policy `revision`, as members a client reads
+/// without parsing the detail.
+fn assert_denied(refused: &ServerError, capability: &str, key: &str, revision: u64) {
+    let problem = refused.to_problem();
+    assert_eq!(problem.status, Some(403), "{problem:?}");
+    assert!(
+        problem.problem_type.ends_with("/capability-denied"),
+        "{problem:?}"
+    );
+    assert_eq!(
+        problem.errors.get("capability").map(Vec::as_slice),
+        Some([capability.to_string()].as_slice()),
+        "{problem:?}"
+    );
+    assert_eq!(
+        problem.errors.get("key").map(Vec::as_slice),
+        Some([key.to_string()].as_slice()),
+        "{problem:?}"
+    );
+    assert_eq!(
+        ah_rest_api_contract::problem_policy_revision(&problem),
+        Some(revision),
+        "{problem:?}"
+    );
+    assert!(
+        problem.detail.contains(capability) && problem.detail.contains(key),
+        "{problem:?}"
+    );
+    // The members survive the wire: what a client deserializes is the same.
+    let wire: ah_rest_api_contract::ProblemDetails =
+        serde_json::from_value(serde_json::to_value(&problem).unwrap()).unwrap();
+    assert_eq!(
+        ah_rest_api_contract::problem_policy_revision(&wire),
+        Some(revision)
+    );
+}
+
+/// A policy that denies the refund's capability, by any kind of key that
+/// covers it, refuses the call with `403` `capability-denied` naming the
+/// capability, the key and the revision. Nothing is held: no proposal, no
+/// artifact, no notice, and the connector is never called.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_write_the_policy_denies_is_refused_with_403_and_nothing_is_held() {
+    let fx = fixture(
+        "a_write_the_policy_denies_is_refused_with_403_and_nothing_is_held",
+        Some(ORG),
+    );
+    for key in [
+        "payments.refund",
+        "family:payments",
+        "class:spend",
+        "bundle:spend.approve",
+        "tier:write_gated",
+    ] {
+        let state = state(&fx, &[]).await;
+        seed_policy(&state, 5, json!({ key: { "effect": "denied" } })).await;
+        let refused = hold(
+            &state,
+            refund_request(json!({ "amount_usd": 150, "charge": "ch_1" })),
+        )
+        .await
+        .expect_err("a denied write is refused");
+        fx.note(format_args!("{key}: {refused:?}"));
+        assert_denied(&refused, "payments.refund", key, 5);
+        assert!(listed(&state).await.is_empty(), "{key}: nothing is held");
+    }
+    assert!(
+        !fx.workspace.path().join("departments").exists(),
+        "no artifact was written"
+    );
+    assert!(fx.router.all().is_empty(), "nobody was told");
+    assert!(fx.stub.calls().is_empty(), "the connector was never called");
+}
+
+/// Any effect but `denied` holds the call for a person exactly as before:
+/// `approval`, and `unattended` too, because policy settlement of a write is
+/// not built. Another capability's denial does not touch it. Every answer
+/// carries the policy revision (APR-AREQ11), the `201` and the `403` alike,
+/// and `0` when no policy was ever written.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn any_other_effect_holds_the_call_as_before_and_every_answer_carries_the_revision() {
+    let fx = fixture(
+        "any_other_effect_holds_the_call_as_before_and_every_answer_carries_the_revision",
+        Some(ORG),
+    );
+    // No policy at all: `standard`, revision 0.
+    let state_0 = state(&fx, &[]).await;
+    let held = hold(
+        &state_0,
+        refund_request(json!({ "amount_usd": 150, "charge": "ch_1" })),
+    )
+    .await
+    .expect("held under standard");
+    assert_eq!(held.status, "proposal_queued");
+    assert_eq!(held.policy_revision, Some(0));
+
+    for (effect, revision) in [("approval", 7), ("unattended", 8)] {
+        let state = state(&fx, &[]).await;
+        seed_policy(
+            &state,
+            revision,
+            json!({
+                "payments.refund": { "effect": effect },
+                "cms.publish.public": { "effect": "denied" },
+            }),
+        )
+        .await;
+        let held = hold(
+            &state,
+            refund_request(json!({ "amount_usd": 150, "charge": "ch_1" })),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{effect}: held, got {err:?}"));
+        fx.note(format_args!("{effect}: {held:?}"));
+        assert_eq!(held.status, "proposal_queued", "{effect}");
+        assert_eq!(held.approval_category, "spend.approve", "{effect}");
+        assert_eq!(held.proposal.status, ProposalStatus::Pending, "{effect}");
+        assert!(held.proposal.decision.is_none(), "{effect}: nobody decided");
+        assert_eq!(held.policy_revision, Some(revision), "{effect}");
+        assert_eq!(held.proposal.policy_revision, Some(revision), "{effect}");
+        assert_eq!(
+            show(&state, &held.proposal_id).await.policy_revision,
+            Some(revision)
+        );
+        // The denied publication, in the same workspace, is refused.
+        let refused = hold(
+            &state,
+            CreateProposalRequest {
+                extension: "cms-publisher".to_string(),
+                tool: "cms.publish_post".to_string(),
+                arguments: json!({ "title": "Launch" }),
+                session_id: SESSION.to_string(),
+                supporting_documents: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("the denied capability is refused");
+        assert_denied(
+            &refused,
+            "cms.publish.public",
+            "cms.publish.public",
+            revision,
+        );
+        assert_eq!(listed(&state).await.len(), 1, "{effect}");
+    }
+    assert!(fx.stub.calls().is_empty(), "a held call never runs");
+}
+
+/// Without trusted option values the server cannot tell whether an
+/// `escalate` condition matches, so it judges the call under the strictest
+/// effect of the rule's own capability and every condition's. That is what
+/// keeps it closed where the refinement is looser than the rule's capability:
+/// an admin entry on the refinement itself (APR-AREQ7: a refinement inherits
+/// only "when R has no entry of its own"), and an organization cap, which
+/// matches a capability by its exact name. Each of these is refused with
+/// `403`, naming the capability and the key that denied it; nothing is held.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn without_trusted_options_a_call_takes_the_strictest_of_its_candidate_capabilities() {
+    let fx = fixture(
+        "without_trusted_options_a_call_takes_the_strictest_of_its_candidate_capabilities",
+        Some(ORG),
+    );
+    install(&fx, "docs-suggest", DOCS_SUGGEST_TOML);
+    let suggestion = || CreateProposalRequest {
+        extension: "docs-suggest".to_string(),
+        tool: "gdocs.suggestions.create".to_string(),
+        arguments: json!({ "document_id": "doc-1", "folder_id": "marketing", "text": "s" }),
+        session_id: SESSION.to_string(),
+        supporting_documents: Vec::new(),
+    };
+
+    // Finding 1: the refinement's own entry is looser than the rule's.
+    let state_entries = state(&fx, &[]).await;
+    seed_policy(
+        &state_entries,
+        3,
+        json!({
+            "docs.suggest": { "effect": "denied" },
+            "docs.suggest.legal": { "effect": "approval" },
+        }),
+    )
+    .await;
+    let refused = hold(&state_entries, suggestion())
+        .await
+        .expect_err("the rule's own capability is denied");
+    fx.note(format_args!("refinement entry: {refused:?}"));
+    assert_denied(&refused, "docs.suggest", "docs.suggest", 3);
+    assert!(listed(&state_entries).await.is_empty());
+
+    // Finding 2: an organization cap on the rule's capability, no workspace
+    // entry; the cap does not reach the refinement by name.
+    let state_cap = state(&fx, &[]).await;
+    seed_org_cap(
+        &state_cap,
+        json!({ "docs.suggest": { "effect": "denied" } }),
+    )
+    .await;
+    let refused = hold(&state_cap, suggestion())
+        .await
+        .expect_err("the capped capability is denied");
+    fx.note(format_args!("org cap: {refused:?}"));
+    assert_denied(&refused, "docs.suggest", "docs.suggest", 0);
+    assert!(listed(&state_cap).await.is_empty());
+
+    // The refinement denied, the rule's own capability at approval: still
+    // refused, naming the refinement.
+    let state_legal = state(&fx, &[]).await;
+    seed_policy(
+        &state_legal,
+        4,
+        json!({
+            "docs.suggest": { "effect": "approval" },
+            "docs.suggest.legal": { "effect": "denied" },
+        }),
+    )
+    .await;
+    let refused = hold(&state_legal, suggestion()).await.expect_err("the refinement is denied");
+    assert_denied(&refused, "docs.suggest.legal", "docs.suggest.legal", 4);
+    assert!(listed(&state_legal).await.is_empty());
+    assert!(fx.stub.calls().is_empty());
+}
+
+/// The server, not the gateway, judges a call's `escalate` capabilities
+/// (decision O): a suggestion whose condition can select
+/// `docs.suggest.legal`, which the policy denies, is refused although the
+/// rule's own `docs.suggest` needs only approval. No trusted value of
+/// `legal_folder_ids` is resolved, so whatever folder the call names, the call
+/// takes the strictest effect of both capabilities. The reply tool, with no
+/// condition, is held under `docs.suggest`.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_escalated_capability_the_policy_denies_is_refused_by_the_server() {
+    let fx = fixture(
+        "an_escalated_capability_the_policy_denies_is_refused_by_the_server",
+        Some(ORG),
+    );
+    install(&fx, "docs-suggest", DOCS_SUGGEST_TOML);
+    let state = state(&fx, &[]).await;
+    seed_policy(
+        &state,
+        2,
+        json!({
+            "docs.suggest": { "effect": "approval" },
+            "docs.suggest.legal": { "effect": "denied" },
+        }),
+    )
+    .await;
+    let request = |tool: &str, arguments: Value| CreateProposalRequest {
+        extension: "docs-suggest".to_string(),
+        tool: tool.to_string(),
+        arguments,
+        session_id: SESSION.to_string(),
+        supporting_documents: Vec::new(),
+    };
+    for folder in [json!("marketing"), Value::Null] {
+        let refused = hold(
+            &state,
+            request(
+                "gdocs.suggestions.create",
+                json!({ "document_id": "doc-1", "folder_id": folder, "text": "s" }),
+            ),
+        )
+        .await
+        .expect_err("the escalated capability is denied");
+        fx.note(format_args!("folder {folder}: {refused:?}"));
+        assert_denied(&refused, "docs.suggest.legal", "docs.suggest.legal", 2);
+    }
+    let held = hold(
+        &state,
+        request(
+            "gdocs.comments.reply",
+            json!({ "document_id": "doc-1", "folder_id": "marketing", "text": "r" }),
+        ),
+    )
+    .await
+    .expect("the reply is held under its own capability");
+    assert_eq!(held.status, "proposal_queued");
+    assert_eq!(listed(&state).await.len(), 1);
 }
 
 // ---------------------------------------------------------------------------
