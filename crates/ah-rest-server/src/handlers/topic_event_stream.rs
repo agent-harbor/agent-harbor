@@ -524,6 +524,14 @@ impl Follow {
     }
 }
 
+/// The streams a follower of a topic merges: its timeline, and its
+/// session's cache-warmth changes (HHP-M4 F7: from the topic, not from the
+/// tracker's channel every stream would otherwise filter).
+pub(crate) struct TopicStreams {
+    pub timeline: SessionSseStream,
+    pub warmth: SessionSseStream,
+}
+
 /// The session's event stream served from its topic: catch-up then live,
 /// every frame with its id, a `lagged` frame and a resume when the follower
 /// falls behind. `None` when the session has no topic this module can serve
@@ -533,8 +541,9 @@ pub(crate) async fn topic_event_stream(
     session_id: &str,
     cursor: StreamCursor,
     policy: RedactionPolicy,
-) -> Option<SessionSseStream> {
+) -> Option<TopicStreams> {
     let topic = state.session_store.follower_topic(session_id).await?;
+    let warmth = warmth_stream(&topic);
     let frames = follow_topic(
         topic,
         state_history(state),
@@ -543,7 +552,33 @@ pub(crate) async fn topic_event_stream(
         policy,
     )
     .await?;
-    Some(Box::pin(frames.map(Frame::into_event)))
+    Some(TopicStreams {
+        timeline: Box::pin(frames.map(Frame::into_event)),
+        warmth,
+    })
+}
+
+/// The `cache_warmth` frames of `topic`: every later change of its
+/// session's estimate. Frames carry no id (the estimate is derived state and
+/// is never replayed), so `Last-Event-ID` keeps naming the timeline cursor.
+fn warmth_stream(topic: &ActiveSession) -> SessionSseStream {
+    let changes = topic.watch_warmth();
+    Box::pin(stream::unfold(changes, |mut changes| async move {
+        loop {
+            changes.changed().await.ok()?;
+            let update = changes.borrow_and_update().clone();
+            let Some(update) = update else { continue };
+            match serde_json::to_string(&*update) {
+                Ok(payload) => {
+                    let frame = Event::default()
+                        .event(ah_rest_api_contract::CACHE_WARMTH_SSE_EVENT)
+                        .data(payload);
+                    return Some((Ok(frame), changes));
+                }
+                Err(error) => tracing::warn!(%error, "SSE: could not encode a cache_warmth update"),
+            }
+        }
+    }))
 }
 
 /// [`topic_event_stream`]'s frames over `topic`, reading history with

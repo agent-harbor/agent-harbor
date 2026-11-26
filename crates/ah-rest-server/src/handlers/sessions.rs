@@ -3663,6 +3663,7 @@ fn legacy_internal_session_from_summary_and_recorders(
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         },
         logs: Vec::new(),
@@ -4818,6 +4819,15 @@ pub async fn create_session(
     let hosted = crate::hosted_placement::refuse_unavailable_execution(&state.config)?
         == crate::hosted_placement::SessionExecution::OrgExecutor;
 
+    // The front-end the session records as its origin (FES-AREQ10).
+    let origin_front_end = crate::models::origin_front_end_of(
+        state.session_store.as_ref(),
+        request.origin_front_end.as_ref(),
+        request.parent_session_id.as_deref(),
+    )
+    .await
+    .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+
     // Use workspace path from the request
     let output = request.output.unwrap_or_default();
     let workspace_path = request.workspace_path.clone();
@@ -5003,6 +5013,7 @@ pub async fn create_session(
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        origin_front_end: origin_front_end.clone(),
         governing_data_sources: Vec::new(),
     };
 
@@ -5108,6 +5119,7 @@ pub async fn create_session(
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
             priority: Default::default(),
+            origin_front_end: origin_front_end.clone(),
             allowed_tools: None,
         },
         logs: Vec::new(),
@@ -6829,6 +6841,7 @@ async fn create_hosted_session_branch(
         // independent afterwards (`specs/Inbox-Prioritization.md`, Session
         // Priority).
         priority: parent.session.priority,
+        origin_front_end: parent.session.origin_front_end.clone(),
         // A branch or fork runs under its parent's tool allow-list, as it
         // runs under its sandbox.
         allowed_tools: parent.session.allowed_tools.clone(),
@@ -7372,6 +7385,7 @@ async fn create_session_branch_from_request(
         // A fork inherits its parent's priority at creation and is independent
         // afterwards (`specs/Inbox-Prioritization.md`, Session Priority).
         priority: parent.session.priority,
+        origin_front_end: parent.session.origin_front_end.clone(),
         // A branch or fork runs under its parent's tool allow-list, as it
         // runs under its sandbox.
         allowed_tools: parent.session.allowed_tools.clone(),
@@ -12640,6 +12654,7 @@ mod session_logs_tests {
             name: None,
             replace: false,
             manager: None,
+            origin_front_end: None,
         }
     }
 
@@ -14229,22 +14244,18 @@ pub(crate) async fn build_session_event_sse(
     // HHP-M4: a session with a topic is served from it (ids on every frame,
     // the ring for recent history, one history read for the rest); the
     // legacy stream below serves the rest.
-    if let Some(timeline) = Box::pin(super::topic_event_stream::topic_event_stream(
-        state,
-        session_id,
-        cursor.clone(),
-        redact,
-    ))
+    if let Some(super::topic_event_stream::TopicStreams { timeline, warmth }) = Box::pin(
+        super::topic_event_stream::topic_event_stream(state, session_id, cursor.clone(), redact),
+    )
     .await
     {
         let usage: SessionSseStream = match usage {
             Some(usage) => usage.frames,
             None => Box::pin(stream::pending()),
         };
-        let warmth_stream = cache_warmth_sse_stream(state, session_id);
         let timeline = timeline.map(Some).chain(stream::once(async { None }));
         let merged: SessionSseStream = Box::pin(
-            stream::select(timeline, stream::select(warmth_stream, usage).map(Some))
+            stream::select(timeline, stream::select(warmth, usage).map(Some))
                 .take_while(|item| futures::future::ready(item.is_some()))
                 .filter_map(|item| async move { item }),
         );
@@ -18047,6 +18058,7 @@ mod tests {
                 logs: format!("/api/v1/sessions/{id}/logs"),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         }
     }

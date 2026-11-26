@@ -119,7 +119,7 @@ def cancelled(request_id):
 def prompt(request_id, params):
     session = params["sessionId"]
     text = "".join(p.get("text", "") for p in params.get("prompt", []))
-    record(event="prompt", id=request_id, text=text)
+    record(event="prompt", id=request_id, text=text, session=session)
     limit = SCRIPT.get("limit")
     warmup = "Reply to this message with just: Ready." in text
     if limit and (limit.get("on") == "all" or (limit.get("on") == "thinker") != warmup):
@@ -186,8 +186,12 @@ def main():
         if method == "initialize":
             send({"jsonrpc": "2.0", "id": message["id"], "result": {"protocolVersion": 1, "agentCapabilities": {}}})
         elif method == "session/new":
-            record(event="session_new", meta=message.get("params", {}).get("_meta"))
-            send({"jsonrpc": "2.0", "id": message["id"], "result": {"sessionId": "fake-session"}})
+            # Each session/new is a new session (the inbox call's reset arm asks for one per item).
+            with state_lock:
+                state["sessions"] = state.get("sessions", 0) + 1
+                sid = "fake-session" if state["sessions"] == 1 else f"fake-session-{state['sessions']}"
+            record(event="session_new", meta=message.get("params", {}).get("_meta"), session=sid)
+            send({"jsonrpc": "2.0", "id": message["id"], "result": {"sessionId": sid}})
         elif method == "session/prompt":
             # Active from the moment it is read, so a cancel that follows it on
             # stdin always finds it.

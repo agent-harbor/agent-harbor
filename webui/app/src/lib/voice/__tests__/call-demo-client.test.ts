@@ -119,6 +119,21 @@ describe('createCallDemoClient', () => {
     });
   });
 
+  it('stages an inbox call with its arm, and a plain call without one', () => {
+    const t = setup();
+    t.client.stage({ kind: 'urgent', talker: 'cascade', arm: 'long' });
+    t.client.stage({ kind: 'urgent', talker: 'cascade' });
+    const staged = t.socket.sentJson().filter(m => m.type === 'stage');
+    expect(staged[0]).toEqual({
+      type: 'stage',
+      kind: 'urgent',
+      delay_s: 0,
+      talker: 'cascade',
+      arm: 'long',
+    });
+    expect(staged[1]).not.toHaveProperty('arm');
+  });
+
   it('rings without capturing anything', () => {
     const t = setup();
     t.ring();

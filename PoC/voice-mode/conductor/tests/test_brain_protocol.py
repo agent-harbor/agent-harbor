@@ -67,6 +67,8 @@ def make_brain(reply):
     b.agent, b.responder, b.lock, b.thinker_primed = FakeAgent(reply), None, threading.Lock(), False
     b.req_lock, b.requests, b.facts, b.telemetry, b.cwd = threading.Lock(), {}, False, None, "."
     b.brief = None  # no prepared call (Brain.__init__ default)
+    # No inbox call (Brain.__init__'s defaults for item()).
+    b.item_n, b.item_sessions, b.spare_session, b.pending_item, b.history = None, {}, None, None, None
     return b
 
 
