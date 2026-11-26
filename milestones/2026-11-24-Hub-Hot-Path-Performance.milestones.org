@@ -544,15 +544,17 @@
       - landing 1 in agents d281fbee38: I5, I6, I7, I12, and the =append_events= seam;
       - landing 2 in agents 596dbf6b67: the group-committed HWM upsert, the passive checkpointer, I1 one-read existence, the index row on the read pool, I4, I11, the 500 ms I8 debounce, step timing with read attribution;
       - I2 in agents dfbdec3da2: the ingest slot on =ActiveSession= and =ingest_facts.rs=, with the race test =an_append_that_read_before_a_generation_change_writes_nothing=; fanout has reviewed it;
-      - I10 queued as hub-perf-ingest 2c82c1a9be: the summary folds of several sessions in one transaction, one savepoint per session, and the decode permit no longer held across the write. Measured (debug): fold commits 42 → 30; =hwm_commit= per append mean 20.0 → 15.1 ms, max 81.8 → 38.5 ms.
-      Waiting on fanout's commit 2a: the publish seam at =event_idx= and =producer_restarted()=.
-      With I2, a steady-state append is the group commit plus no read; the session lookup is 0.04 ms (was 0.82). Next: I10, the summary folds batched across sessions.
+      - I10 in agents 29d0d52b21: the summary folds of several sessions in one transaction, one savepoint per session, and the decode permit no longer held across the write. Measured (debug): fold commits 42 → 30; =hwm_commit= per append mean 20.0 → 15.1 ms, max 81.8 → 38.5 ms.
+      - in agents 9184a17180 (hub-perf-ingest d3b947af06), on fanout's 2a (agents e42943b7d8): uploads are published at their record's =event_idx= (the seam), and =ingest_facts::generation_changed= (invalidate plus =ActiveSession::producer_restarted()=) runs at the two re-import sites, the only places a generation advances.
+      With I2, a steady-state append is the group commit plus no read; the session lookup is 0.04 ms (was 0.82).
     - [ ] =ensure_row= only on a topic's first sight; the high-water mark kept in the topic and persisted in batches (I3); summary folds of several sessions in one transaction (I10).
     - [ ] Session index: appends debounced per session and built on the blocking pool; index rows append-only instead of reseal-the-entry (I8), with sds3-fix.
     - [ ] Parse once, zero-copy; batches over 1 MiB parsed on the blocking pool (I4).
     - [ ] Finalize: off the worker on the generation path; badge attribution collected during appends (I11).
     - [ ] SQLite under =synchronous=FULL= (HHP-M0): every derived-state write batched into few commits; =wal_autocheckpoint= ≥ 4,000 pages with a passive checkpoint on a background task (X3). The harness tables before and after batching go to agent-upgrades for the operator's reassessment of =NORMAL=.
     - [ ] The QUIC ingest batched and on the blocking pool before it is wired into production (I12).
+    - [ ] The daemon's direct upload (=ah-server/src/direct_upstream.rs=, =run_upload_worker=) sends an event written during an upload pass when that pass ends, not at the next 500 ms poll. Before the fix, =events_written()= woke the workers with =Notify::notify_waiters()=, which keeps no permit, so under steady output every live event waited 0–500 ms in the daemon. Every wake is now counted, and a worker skips its wait when the count moved during its pass; =notify_one()= would wake only one server's worker. Test: =an_event_written_during_an_upload_is_sent_without_waiting_for_the_poll=; without the fix the event waited 504.9 ms after the pass on nixos-ci-bare-001. A production reading follows the landing.
+    - [ ] The M10 =AhrUploader= (=ah-server/src/uploader.rs=, used by the recorder's =enqueue_upstream= and the in-VM services) sends at once when idle and batches only under load. It used to sleep =DEFAULT_BATCH_INTERVAL= (250 ms) before every flush, adding 0–250 ms in the end-to-end budget on the non-direct upload path, and it kept polling at that rate while idle. The early flush at =batch_size= that its doc promised was not implemented. Now the ingest task signals a per-session =Notify= (=notify_one=, since one driver serves the session). The driver flushes at once while frames are pending and waits on the =Notify= while none are, with no polling. Frames queued during an in-flight append go together in the next append, up to =batch_size=. The backoff is kept, and the batch interval is an optional linger that defaults to 0. Tests (=uploader_wake=): =a_frame_queued_while_idle_is_sent_at_once= and =frames_queued_during_an_append_go_together_in_the_next=. Without the fix, both measured ~252 ms on nixos-ci-bare-001.
 
 *** Verification
     - test_name: append_takes_no_registry_wide_lock_across_io
@@ -584,6 +586,25 @@
       - unchanged: hub CPU at 3.9 of 4 cores, list page 50 at ~23 s, the sidebar timing out (80 of 100), the inbox.
       On a base without L1, the per-row list rebuilds saturate the CPU and mask most of HHP-M5's gain; L1 and HHP-M5 should add up.
       Caution: the same base binary measured up to ~25 % slower here than in quick's pair 1, run earlier. ABBA controls this within a pair, so compare numbers within a pair, not across pairs.
+
+    - The daemon-side upload fixes (013ca5cb1f, the direct upload's lost wakeup; 98c74a06dc, the M10 uploader's 250 ms interval) have no xps pair: =ah-hub-loadgen= posts to =/recording/append= itself, standing in for the daemon, so no =ah-server= uploader runs there, and =--upload-shape daemon= reproduces only the shape of what a daemon sends. Their measurement is their tests, each checked against a revert on nixos-ci-bare-001 (debug), and they land on those:
+      - test_name: an_event_written_during_an_upload_is_sent_without_waiting_for_the_poll
+        description: A stand-in hub holds the first append 200 ms; an event written and announced meanwhile is appended under 100 ms after that append is answered, with the poll at 500 ms. Without the fix: 504.9 ms.
+        status: passing
+      - test_name: a_frame_queued_while_idle_is_sent_at_once
+        description: Three frames, each queued to an idle M10 uploader, each reach the server under 50 ms, and no append is made without a frame. Without the fix: 252.5 ms.
+        status: passing
+      - test_name: frames_queued_during_an_append_go_together_in_the_next
+        description: Three frames queued while an append is held go in one append, under 50 ms after it is answered. Without the fix: 252.4 ms.
+        status: passing
+    - Production reading after the deploy, read-only: the end-to-end time from an agent event's write on its fleet daemon to its arrival at a hub follower, split at the hub's acknowledgment of the upload. It needs no writes, restarts or signals on the hub or the daemon, and it is taken only when agent-upgrades gives the go.
+      1. Pick a live direct session on a fleet daemon host D that is owed to the production hub H and writes steadily (a running agent).
+      2. Keep everything on D, so one clock times both ends. Clock skew drops out, and nothing runs on H.
+      3. The write time of each record is its =ts_ns= in D's =<recordings>/<id>/events.ahr=: the recorder stamps it as it writes the record (=session_event_to_record=, =now_ns()=). The record's 1-based ordinal is its upload sequence and, with 2b, its id on H's topic.
+      4. The upload's acknowledgment: D's worker replaces =<recordings>/<id>/upstream/<server>.json= by an atomic rename after each acknowledged batch (=write_outbox=), and its =acked= field is the acknowledged record count. =inotifywait -m -e moved_to= on that directory, plus a read of the file at each event, gives the time ordinals (previous acked, acked] were acknowledged. On the M10 path the equivalent is =<events.ahr>.uploaded= (=write_marker_atomic=).
+      5. The arrival at a follower: one read-only =GET /api/v1/sessions/{id}/events= (=Accept: text/event-stream=) to H from D, with a read-only credential, timestamping each SSE event as it arrives. The SSE =id= is the ordinal on a producer-numbered topic. Without 2b, match by the payload instead.
+      6. Take ~10 minutes, then read D's =events.ahr= read-only with an =AhrReader=-based dump of (ordinal, =ts_ns=) for agent events: a small tool built off-host, never writing to the file. Join the three times by ordinal. Report p50/p99 of: daemon write → acknowledged (the daemon's wait plus the upload; this is where 013ca5cb1f shows), acknowledged → follower (the hub's append and fan-out), and write → follower (end to end), against HPA-AREQ2's 20 ms fan-out p99.
+      7. Caveats: the follower is one more connection on H, a read; agent-upgrades' go covers it. The last block of a live =events.ahr= may not be flushed yet, so it is read after the window. A session with idle stretches gives few samples, so pick a busy one.
 
 ** HHP-M6: Late joiners read the recent past from memory and older history by index
    :PROPERTIES:

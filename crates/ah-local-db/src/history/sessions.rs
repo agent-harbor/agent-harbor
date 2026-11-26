@@ -658,6 +658,39 @@ pub trait SessionIndexStore: Send + Sync {
         query: &crate::chat_history::session_index::SessionIndexQuery,
     ) -> ChatHistoryResult<crate::chat_history::session_index::SessionIndexSearch>;
 
+    /// The hits of `query` ranked, without their details: each hit's id,
+    /// score, tier and phrase flag, but no snippet, matched turn or metadata
+    /// (`specs/Encrypted-Chat-History-Database.md`, "Search ranks from the
+    /// index"). A caller that drops hits after ranking (the REST route drops
+    /// those its caller may not address) ranks first and reads the details
+    /// of the hits it returns only ([`Self::session_index_hit_details`]),
+    /// since reading them is the one cost per hit left. By default the
+    /// search itself, whose hits carry their details already.
+    async fn rank_session_index(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        query: &crate::chat_history::session_index::SessionIndexQuery,
+    ) -> ChatHistoryResult<crate::chat_history::session_index::SessionIndexSearch> {
+        self.search_session_index(conn, org_id, query).await
+    }
+
+    /// `hits` (from [`Self::rank_session_index`] for `query`) with their
+    /// details: each entry decoded once, its snippet, matched turn and
+    /// metadata filled in. A hit that has its details already (a non-empty
+    /// `metadata.updated_at`, which every entry has) is returned as it is,
+    /// and one whose entry is gone is dropped. By default the hits as they
+    /// are.
+    async fn session_index_hit_details(
+        &self,
+        _conn: &mut sqlx::AnyConnection,
+        _org_id: &str,
+        _query: &crate::chat_history::session_index::SessionIndexQuery,
+        hits: Vec<crate::chat_history::session_index::SessionIndexHit>,
+    ) -> ChatHistoryResult<Vec<crate::chat_history::session_index::SessionIndexHit>> {
+        Ok(hits)
+    }
+
     /// [`EncryptedChatHistoryStore::session_index_excerpt`].
     #[allow(clippy::too_many_arguments)]
     async fn session_index_excerpt(
@@ -872,6 +905,25 @@ impl SessionIndexStore for super::Fts5HistoryStore {
         query: &crate::chat_history::session_index::SessionIndexQuery,
     ) -> ChatHistoryResult<crate::chat_history::session_index::SessionIndexSearch> {
         self.search_entries(org_id, query).await
+    }
+
+    async fn rank_session_index(
+        &self,
+        _conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        query: &crate::chat_history::session_index::SessionIndexQuery,
+    ) -> ChatHistoryResult<crate::chat_history::session_index::SessionIndexSearch> {
+        self.rank_entries(org_id, query).await
+    }
+
+    async fn session_index_hit_details(
+        &self,
+        _conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        query: &crate::chat_history::session_index::SessionIndexQuery,
+        hits: Vec<crate::chat_history::session_index::SessionIndexHit>,
+    ) -> ChatHistoryResult<Vec<crate::chat_history::session_index::SessionIndexHit>> {
+        self.entry_hit_details(org_id, query, hits).await
     }
 
     async fn session_index_excerpt(
