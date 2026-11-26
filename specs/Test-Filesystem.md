@@ -137,6 +137,14 @@ an `ah` started there outside a test reaches the production daemon
 privilege escalation (since the root user cannot detect the git worktree
 context).
 
+The suffix separates worktrees from each other, not a test from the
+developer: a namespace of the real user's own state root sits beside that
+user's configuration. An `ah` daemon under the test harness is therefore
+refused in one
+([Auto-Daemonization.md § Test-run binding](Auto-Daemonization.md#test-run-binding),
+"Never the real user's locations, namespaced or not"); a test gives its daemon
+an `AH_HOME` of its own.
+
 ### Windows
 
 Isolation is achieved at the shell level. Each dev shell (`env.ps1` +

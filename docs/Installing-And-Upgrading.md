@@ -87,6 +87,21 @@ choice, and the module leaves it to you.
 
 ## Native Linux Packages
 
+Agent Harbor is one package, `agent-harbor`, in every Linux format. It carries
+the CLI core and the desktop app, and installs its two components,
+`agent-harbor-fs` and `agent-harbor-ai-tools`, at its own version. The CLI-only
+`agent-harbor-cli` of v0.6.17 and earlier is retired, and an `agent-harbor`
+from before the change upgrades in place
+([Migration Guide](./Migration-Guide-Lightweight-Packages.md)). A host without
+a display can leave out the recommended desktop stack
+(`apt install --no-install-recommends agent-harbor`).
+
+On Debian and Fedora the recommended packages include the distribution's
+Chromium, which `--browser chromium` drives. On Ubuntu they do not: Ubuntu's
+`chromium` package only installs the Chromium snap (and `snapd`), so the
+package leaves it out. Install a Chromium yourself on Ubuntu if you want
+`--browser chromium`; without it the bundled Electron app is the browser.
+
 Native Linux packages use the ordinary package-manager upgrade path, such as
 `apt upgrade`, `dnf upgrade`, `apk upgrade`, or `pacman -Syu`.
 
@@ -162,10 +177,12 @@ bundle:
    SIGTERM, and the daemon shuts down gracefully. Do not run other `ah`
    commands after this step, because a command that needs the daemon starts
    a new one.
-4. If you let the app install its privileged sandbox LaunchDaemon, unload it
-   with `sudo launchctl bootout system/com.agentharbor.daemon`, because it
-   also runs from the bundle. Load it again after the copy with
-   `sudo launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist`.
+4. If you let the app install its privileged sandbox LaunchDaemon, it runs
+   from a copy under
+   `/Library/Application Support/Agent Harbor/privileged/`, not from the
+   bundle, so the copy below does not disturb it. After the copy, run
+   `sudo "/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon" install`
+   to restart it on the new version.
 5. Wait until
    `pgrep -fl "/Applications/Agent Harbor.app/Contents/"` prints nothing.
    Only then run the `rm -rf` and `ditto` commands above.

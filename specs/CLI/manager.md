@@ -196,6 +196,45 @@ DESCRIPTION
   Unregister a communication channel.
 ```
 
+### ah manager tui
+
+```text
+ah manager tui --workspace <DIR> [--print-seed]
+
+DESCRIPTION
+  Launch the Manager as an interactive TUI in the current directory, seeded
+  from the workspace (Manager-Agent.md § The seed script, FM-AREQ4,
+  FM-AREQ36; approved by the operator 2026-11-24). The current directory
+  supplies the tools and the environment; the workspace supplies the
+  Manager's state, configured in <DIR>/.agents/config.toml
+  ([manager_agent.context], [manager_agent.seed]).
+
+OPTIONS
+  --workspace <DIR>  The workspace root repository.
+  --print-seed       Print the assembled seed as JSON (the script, the system
+                     prompt, the allowed tools, the watches and the names of
+                     the inherited variables, never their values) and launch
+                     nothing.
+```
+
+◐ `--print-seed` works. The launch itself waits for the proxy's seed support
+(FM20).
+
+### ah manager journal
+
+```text
+ah manager journal --workspace <DIR> [--window-tokens <N>]
+
+DESCRIPTION
+  Print the Manager Journal's current window: one line stating the cut (how
+  many of the entries, and where the older ones are), then each entry under
+  its path, oldest first. Committed entries come in the order the workspace
+  root repository's history added them, then uncommitted new entries
+  (marked so). The window is manager-journal-window-tokens unless
+  --window-tokens is given, estimated as bytes / 4, and always holds the
+  newest entry. The seeded start's journal step runs it.
+```
+
 ## The Manager's conversation and AREQ tools (`ah agent conversation`, `ah agent areq`)
 
 Decided (operator, 2026-11-18: "When I say that the manager is given tools to

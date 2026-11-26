@@ -331,7 +331,7 @@ check-ref-format` (no space, control character, `~ ^ : ? * [ \` or `..`, not
 - **Absent is not failed.** A missing branch is `null` in `getBranches`, a
   missing ref makes `compareRefs` `null`, and a missing `compareTo` leaves
   `aheadBy` out; none of them is an error.
-- **Errors.** A failed call carries a code beside its message (protocol 1.4
+- **Errors.** A failed call carries a code beside its message (protocol 1.5
   `service/result` `code`, [Plugin Framework](Plugin-Framework.md#plugin-protocol)):
   `not-found` (the forge does not know the repository, or the provider's
   credential cannot see it), `rate-limited` (the message says until when),

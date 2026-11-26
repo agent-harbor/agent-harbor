@@ -15,7 +15,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 
-import { ActivityTimeline } from '../ActivityTimeline';
+import { ActivityFeed } from '../ActivityFeed';
 import type { SessionEvent } from '~/lib/api';
 
 const START = Date.UTC(2026, 10, 19, 10, 0, 0);
@@ -71,7 +71,7 @@ function longSession(count: number): SessionEvent[] {
 function feed(events: SessionEvent[], verbosity: Verbosity, focusTimestampMs?: number) {
   return render(() => (
     <div style={{ height: '600px' }}>
-      <ActivityTimeline
+      <ActivityFeed
         sessionId="s-1"
         sessionStatus="completed"
         initialEvents={events}
@@ -84,68 +84,89 @@ function feed(events: SessionEvent[], verbosity: Verbosity, focusTimestampMs?: n
   ));
 }
 
-const rows = (container: HTMLElement) =>
-  [...container.querySelectorAll<HTMLElement>('[data-row-key]')].map(
-    row => `${row.dataset['rowKind']}:${row.textContent?.replace(/\s+/g, ' ').trim().slice(0, 40)}`,
+const topRows = (container: HTMLElement) =>
+  [...container.querySelectorAll<HTMLElement>('.af-feed [data-feed-row]')].filter(
+    row => !row.parentElement?.closest('[data-feed-row]'),
   );
 
-describe('afp the GUI feed renders the presentation rows', () => {
+describe('the activity feed renders the presentation rows in a GUI style', () => {
   afterEach(() => cleanup());
 
-  it('coalesces the reads and expands the group in place', async () => {
-    const { container, getByTestId } = feed(session(), 1);
-    await waitFor(() => expect(getByTestId('activity-group-header')).toBeTruthy());
-    expect(getByTestId('activity-group-header').textContent).toContain('Read 3 files');
-    expect(container.querySelectorAll('[data-row-kind="technical"]')).toHaveLength(0);
-    // Expanding shows the three reads as rows of their own.
-    fireEvent.click(getByTestId('activity-group-header'));
-    await waitFor(() =>
-      expect(container.querySelectorAll('[data-row-key^="event:"]').length).toBeGreaterThan(4),
+  it('Compact: the reads are one collapsed row; opening it shows them', async () => {
+    const { container } = feed(session(), 1);
+    await waitFor(() => expect(container.querySelector('[data-group-kinds="read"]')).toBeTruthy());
+    const group = container.querySelector<HTMLElement>('[data-group-kinds="read"]')!;
+    // The title names the files (FST-B-48); its tooltip, the most detailed form.
+    expect(group.querySelector('[data-group-title]')?.getAttribute('title')).toBe(
+      'Read a.rs, b.rs, c.rs',
     );
-    expect(getByTestId('activity-group-header').getAttribute('aria-expanded')).toBe('true');
+    expect(container.querySelectorAll('[data-row-kind="technical"]')).toHaveLength(0);
+    fireEvent.click(group.querySelector<HTMLElement>('[data-af-disclosure]')!);
+    await waitFor(() =>
+      expect(group.querySelectorAll('.af-members [data-feed-row]')).toHaveLength(3),
+    );
+    // FST-B-39a: a group of N ≥ 2 opens to its N rows, each still one line.
+    expect(group.querySelectorAll('.af-members [data-feed-row] .af-out')).toHaveLength(0);
   });
 
-  it('shortens a long output with "… +N lines (show all)"', async () => {
-    const { getByTestId, queryByTestId } = feed(session(), 1);
-    await waitFor(() => expect(getByTestId('activity-show-all')).toBeTruthy());
-    expect(getByTestId('activity-show-all').textContent).toContain('+26 lines');
-    fireEvent.click(getByTestId('activity-show-all'));
-    await waitFor(() => expect(queryByTestId('activity-show-all')).toBeNull());
+  it('Compact: a group of ONE call opens straight to its content, not to a row of one (FST-B-39a)', async () => {
+    const { container } = feed(session(), 1);
+    await waitFor(() =>
+      expect(container.querySelector('[data-group-kinds="command"]')).toBeTruthy(),
+    );
+    const group = container.querySelector<HTMLElement>('[data-group-kinds="command"]')!;
+    // The title ladder is unchanged: the group's line names the call.
+    expect(group.querySelector('[data-group-title]')?.getAttribute('title')).toMatch(/cargo test/);
+    expect(group.querySelector('.af-out')).toBeNull();
+    fireEvent.click(group.querySelector<HTMLElement>('[data-af-disclosure]')!);
+    // One step: the call's whole output, under the group's own line.
+    await waitFor(() => expect(group.querySelector('.af-out')).toBeTruthy());
+    expect(group.querySelector('.af-out')!.textContent).toContain('test 29 ... ok');
+    expect(group.querySelector('.af-members')).toBeNull();
+    expect(group.querySelectorAll('[data-feed-row]')).toHaveLength(0);
+    expect(group.querySelectorAll('.af-line')).toHaveLength(1);
+    // Its "less" closes the group itself.
+    const less = [...group.querySelectorAll<HTMLElement>('.af-more')].find(
+      button => button.textContent === 'less',
+    )!;
+    fireEvent.click(less);
+    await waitFor(() => expect(group.querySelector('.af-out')).toBeNull());
+    expect(group.getAttribute('data-af-level')).toBe('0');
   });
 
-  it('the row menu shows the hidden events here', async () => {
-    const { container, getByTestId } = feed(session(), 1);
-    await waitFor(() => expect(getByTestId('activity-group-header')).toBeTruthy());
-    // The session's initial metadata is a marker; a click reveals it.
-    const marker = getByTestId('activity-hidden-marker');
-    expect(marker.textContent).toContain('1 hidden');
+  it('Detailed: a long output is shortened with "… +N lines", which opens it', async () => {
+    const { container } = feed(session(), 2);
+    await waitFor(() => expect(container.querySelector('.af-more')).toBeTruthy());
+    const more = container.querySelector<HTMLElement>('.af-more')!;
+    expect(more.textContent).toMatch(/\+\d+ lines/);
+    fireEvent.click(more);
+    await waitFor(() =>
+      expect(container.querySelector('.af-more[aria-expanded="true"]')?.textContent).toBe('less'),
+    );
+  });
+
+  it('the hidden-events divider reveals the technical events it stands for', async () => {
+    const { container } = feed(session(), 2);
+    await waitFor(() => expect(container.querySelector('.af-divider-label')).toBeTruthy());
+    const marker = container.querySelector<HTMLElement>('button.af-divider-label')!;
+    expect(marker.textContent).toMatch(/1 hidden event/);
     fireEvent.click(marker);
     await waitFor(() =>
-      expect(container.querySelectorAll('[data-row-kind="technical"]')).toHaveLength(1),
-    );
-    // The group's menu: the hidden run right after it (the llm_usage), and Expand.
-    const group = getByTestId('activity-group-header').closest<HTMLElement>('[data-row-key]')!;
-    fireEvent.contextMenu(group, { clientX: 10, clientY: 10 });
-    await waitFor(() => expect(getByTestId('activity-row-menu')).toBeTruthy());
-    expect(getByTestId('activity-row-menu-hidden').textContent).toBe('Show hidden events here (1)');
-    expect(getByTestId('activity-row-menu-expand').textContent).toBe('Expand');
-    fireEvent.click(getByTestId('activity-row-menu-hidden'));
-    await waitFor(() =>
-      expect(container.querySelectorAll('[data-row-kind="technical"]')).toHaveLength(2),
+      expect(container.querySelectorAll('[data-row-kind="technical"]').length).toBeGreaterThan(0),
     );
   });
 
-  it('level 3 shows the technical events as quiet rows; level 0 one line per turn', async () => {
-    const everything = feed(session(), 3);
+  it('Full shows the technical events as quiet rows; Executive a summary per turn', async () => {
+    const full = feed(session(), 3);
     await waitFor(() =>
-      expect(everything.container.querySelectorAll('[data-row-kind="technical"]')).toHaveLength(2),
+      expect(full.container.querySelectorAll('[data-row-kind="technical"]')).toHaveLength(2),
     );
     cleanup();
-    const summary = feed(session(), 0);
-    await waitFor(() =>
-      expect(summary.container.querySelector('[data-row-kind="summary"]')).toBeTruthy(),
+    const executive = feed(session(), 0);
+    await waitFor(() => expect(executive.container.querySelector('[data-executive]')).toBeTruthy());
+    expect(executive.container.querySelector('[data-executive]')?.textContent).toMatch(
+      /read 3 files/i,
     );
-    expect(rows(summary.container).some(row => /Worked .*read 3 files/.test(row))).toBe(true);
   });
 });
 
@@ -179,7 +200,7 @@ describe('tdp_areq25 the virtualized feed', () => {
         Number(container.querySelector('[data-row-count]')?.getAttribute('data-row-count')),
       ).toBe(2751),
     );
-    const rendered = container.querySelectorAll('[data-row-key]').length;
+    const rendered = topRows(container).length;
     expect(rendered).toBeGreaterThan(0);
     expect(rendered).toBeLessThan(80);
     cleanup();
@@ -188,13 +209,13 @@ describe('tdp_areq25 the virtualized feed', () => {
     const moment = START + 1000 * 2000;
     const seeked = feed(events, 2, moment);
     await waitFor(() => {
-      const outlined = seeked.container.querySelector<HTMLElement>('.outline-amber-400\\/80');
+      const outlined = seeked.container.querySelector<HTMLElement>('[data-seek]');
       expect(outlined?.textContent).toContain('echo 1999');
       expect(
         seeked.container.querySelector('[data-row-count]')?.getAttribute('data-seek-row'),
-      ).toBe(outlined?.getAttribute('data-row-key'));
+      ).toBe(outlined?.getAttribute('data-row-id'));
     });
-    expect(seeked.container.querySelectorAll('[data-row-key]').length).toBeLessThan(80);
+    expect(topRows(seeked.container).length).toBeLessThan(80);
   });
 
   it("a seek's end returns to following the bottom, and the same moment seeks again", async () => {
@@ -202,7 +223,7 @@ describe('tdp_areq25 the virtualized feed', () => {
     const [moment, setMoment] = createSignal<number | undefined>();
     const { container, queryByTestId } = render(() => (
       <div style={{ height: '600px' }}>
-        <ActivityTimeline
+        <ActivityFeed
           sessionId="s-1"
           sessionStatus="completed"
           initialEvents={events}
@@ -213,7 +234,7 @@ describe('tdp_areq25 the virtualized feed', () => {
         />
       </div>
     ));
-    await waitFor(() => expect(container.querySelector('[data-row-key]')).toBeTruthy());
+    await waitFor(() => expect(container.querySelector('[data-feed-row]')).toBeTruthy());
     expect(queryByTestId('jump-to-latest-button')).toBeNull();
     const at = START + 1000 * 100;
     setMoment(at);
@@ -225,7 +246,61 @@ describe('tdp_areq25 the virtualized feed', () => {
     setMoment(at);
     await waitFor(() => {
       expect(queryByTestId('jump-to-latest-button')).toBeTruthy();
-      expect(container.querySelector('.outline-amber-400\\/80')?.textContent).toContain('echo 99');
+      expect(container.querySelector('[data-seek]')?.textContent).toContain('echo 99');
     });
+  });
+});
+
+describe('feed_51 Jump to latest', () => {
+  afterEach(() => cleanup());
+
+  it('is a small round button in the corner that counts the events since the reader scrolled up', async () => {
+    let emit: ((event: SessionEvent) => void) | undefined;
+    const { container, findByTestId, queryByTestId } = render(() => (
+      <div style={{ height: '600px' }}>
+        <ActivityFeed
+          sessionId="s-1"
+          sessionStatus="running"
+          initialEvents={session()}
+          initialEventsOwnerSessionId="s-1"
+          subscribeToSessionEvents={(_id: string, handler: (event: SessionEvent) => void) => {
+            emit = handler;
+            return () => {};
+          }}
+          verbosity={2}
+        />
+      </div>
+    ));
+    await waitFor(() => expect(container.querySelector('[data-feed-row]')).toBeTruthy());
+    expect(queryByTestId('jump-to-latest-button')).toBeNull();
+
+    // A scroll up by the user: following stops, the button shows, nothing new yet.
+    const scroller = await findByTestId('activity-timeline-scroll-container');
+    fireEvent.wheel(scroller, { deltaY: -120 });
+    const jump = await findByTestId('jump-to-latest-button');
+    expect(jump.tagName).toBe('BUTTON');
+    expect(jump.classList.contains('af-jump')).toBe(true);
+    // No words in the button: the arrow, and the words are the tooltip and name.
+    expect(jump.textContent).toBe('');
+    expect(jump.getAttribute('title')).toBe('Jump to latest');
+    expect(jump.getAttribute('aria-label')).toBe('Jump to latest');
+    expect(queryByTestId('unseen-event-count')).toBeNull();
+
+    // Events arrive while scrolled up: the badge counts them.
+    for (let i = 0; i < 3; i++) {
+      emit?.({
+        type: 'thinking',
+        sessionId: 's-1',
+        thought: `Still working ${i}`,
+        ts: new Date(START + 10_000 + i * 1000).toISOString(),
+      } as SessionEvent);
+    }
+    await waitFor(() => expect(queryByTestId('unseen-event-count')?.textContent).toBe('3'));
+    expect(jump.getAttribute('title')).toBe('Jump to latest (3 new)');
+    expect(jump.getAttribute('aria-label')).toBe('Jump to latest (3 new)');
+
+    // A click follows again: the button goes.
+    fireEvent.click(jump);
+    await waitFor(() => expect(queryByTestId('jump-to-latest-button')).toBeNull());
   });
 });

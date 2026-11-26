@@ -34,6 +34,13 @@ by `test_muse_agent_request_fixtures_are_redacted`. See
 [`specs/3rd-Party-Agents/Muse.md`](../specs/3rd-Party-Agents/Muse.md)
 ("Provider wire shape").
 
+`zcode/0.18.0/tools.json` is canonicalized from the normalized ZCode capture in
+`crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/zcode/0.18.0/`
+(`just record-agent-archive zcode 0.18.0`). ZCode has no rolling window yet,
+so the directory is allowlisted; `test_zcode_agent_request_fixture_matches_tool_profile`
+pins the scenario tool profile's `ZCODE_TOOLS` to it. See
+[`specs/3rd-Party-Agents/Zai-ZCode.md`](../specs/3rd-Party-Agents/Zai-ZCode.md).
+
 ## Change-point corpus (rolling window)
 
 For each agent's rolling compatibility window (`nix/agent-versions.nix`), this is

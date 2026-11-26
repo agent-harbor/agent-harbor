@@ -88,6 +88,12 @@ pub enum NodejsInterpreterError {
     /// An I/O error occurred while validating the interpreter.
     #[error("I/O error while validating interpreter: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The Electron automation host cannot start: the app, one of its
+    /// libraries, or (on a host without a display) `sway` is missing
+    /// (specs/Packaging.md § Package Hierarchy; BPP-M2p).
+    #[error("{0}")]
+    AutomationHost(crate::automation_host::AutomationHostProblem),
 }
 
 /// Result type for Node.js interpreter operations.
@@ -707,12 +713,26 @@ pub fn find_electron_for_automation() -> Result<ElectronLaunchConfig> {
         return Err(NodejsInterpreterError::NotFound {
             message: format!(
                 "Resolved bare Electron binary at {}, but no built Agent Harbor Electron app was \
-                 found. Browser automation needs either an installed Agent Harbor GUI application \
-                 or a development checkout with electron-app/dist-electron/index.js. Run the \
-                 Electron app build before using browser automation from a checkout.",
+                 found. Browser automation needs either the Agent Harbor app of the installed \
+                 agent-harbor package or a development checkout with \
+                 electron-app/dist-electron/index.js. Run the Electron app build before using \
+                 browser automation from a checkout.",
                 binary_path.display()
             ),
         });
+    }
+
+    // The loader pre-check (BPP-M2p): the Electron runtime libraries are
+    // dependencies of the agent-harbor package, so name the one that is
+    // missing instead of letting Electron die at exec with a loader error.
+    let missing = crate::automation_host::missing_libraries(&binary_path);
+    if !missing.is_empty() {
+        return Err(NodejsInterpreterError::AutomationHost(
+            crate::automation_host::AutomationHostProblem::LibrariesMissing {
+                binary: binary_path,
+                sonames: missing,
+            },
+        ));
     }
 
     tracing::debug!(
@@ -759,34 +779,20 @@ fn resolve_electron_binary(dev_app_dir: &Option<PathBuf>) -> Result<PathBuf> {
         return Ok(path);
     }
 
-    // Build a helpful error message
+    // Name the package the app belongs to, then where it was looked for
+    // (BPP-M2p; specs/Packaging.md § Package Hierarchy).
     let dev_hint = if dev_app_dir.is_some() {
-        "Found electron-app/ but no usable Electron binary.\n\
-         - On NixOS: set AH_ELECTRON_PATH in the nix devshell\n\
-         - Otherwise: run `yarn install` to get node_modules/electron\n"
+        "  Found electron-app/ but no usable Electron binary: on NixOS set \
+         AH_ELECTRON_PATH in the nix devshell, otherwise run `yarn install` to get \
+         node_modules/electron.\n"
     } else {
-        "For development:\n\
-         - Run from the workspace root (containing electron-app/)\n\
-         - Ensure node_modules are installed: yarn install\n\
-         - Build the Electron app: cd electron-app && npm run build:dev\n"
+        ""
     };
-
-    Err(NodejsInterpreterError::NotFound {
-        message: format!(
-            "Could not find Electron for automation mode.\n\
-             \n\
-             {dev_hint}\
-             \n\
-             For production:\n\
-             - Install the Agent Harbor GUI application\n\
-             \n\
-             Or set AH_ELECTRON_PATH to point to a specific Electron binary.\n\
-             \n\
-             Checked installed locations:\n\
-             {}",
-            expected_electron_paths_help()
-        ),
-    })
+    Err(NodejsInterpreterError::AutomationHost(
+        crate::automation_host::AutomationHostProblem::AppMissing {
+            searched: format!("{dev_hint}{}", expected_electron_paths_help()),
+        },
+    ))
 }
 
 /// Find the dev `electron-app/` directory by walking up from exe and CWD.
@@ -1953,6 +1959,118 @@ mod tests {
             config.pre_args,
             vec![temp_dir.path().join("electron-app").to_string_lossy()]
         );
+    }
+
+    // ------------------------------------------------------------------
+    // BPP-M2p: the automation host's errors name what is missing
+    // (specs/Packaging.md § Package Hierarchy, last paragraph).
+    // ------------------------------------------------------------------
+
+    /// Restores AH_ACTIVATION_STORE besides AH_ELECTRON_PATH and the cwd.
+    #[cfg(target_os = "linux")]
+    struct StoreGuard(Option<std::ffi::OsString>);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for StoreGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("AH_ACTIVATION_STORE", value),
+                None => std::env::remove_var("AH_ACTIVATION_STORE"),
+            }
+        }
+    }
+
+    /// An empty activation store, a cwd with no checkout and no override:
+    /// nothing to find unless this host has a system-wide install.
+    #[cfg(target_os = "linux")]
+    fn isolated_store(temp_dir: &TempDir) -> (PathBuf, StoreGuard) {
+        let guard = StoreGuard(std::env::var_os("AH_ACTIVATION_STORE"));
+        let store = temp_dir.path().join("store");
+        fs::create_dir_all(&store).unwrap();
+        std::env::set_var("AH_ACTIVATION_STORE", &store);
+        std::env::remove_var("AH_ELECTRON_PATH");
+        std::env::set_current_dir(temp_dir.path()).unwrap();
+        (store, guard)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn system_install_present() -> bool {
+        electron_binary_candidates().iter().skip(1).any(|candidate| candidate.is_file())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(env)]
+    fn automation_without_the_app_names_the_agent_harbor_package() {
+        let _lock = electron_resolution_lock();
+        let _guard = EnvCwdGuard::capture();
+        let temp_dir = TempDir::new().unwrap();
+        let (store, _store_guard) = isolated_store(&temp_dir);
+        assert!(
+            !system_install_present(),
+            "this host has a system-wide Agent Harbor app, which the test cannot hide"
+        );
+
+        match find_electron_for_automation() {
+            Err(NodejsInterpreterError::AutomationHost(
+                crate::automation_host::AutomationHostProblem::AppMissing { .. },
+            )) => {}
+            other => panic!("expected AutomationHost(AppMissing), got {other:?}"),
+        }
+        let text = find_electron_for_automation().unwrap_err().to_string();
+        assert!(text.contains("agent-harbor package"), "{text}");
+        assert!(
+            text.contains(
+                &store
+                    .join("current/opt/agent-harbor/electron/agent-harbor-gui")
+                    .display()
+                    .to_string()
+            ),
+            "the error should name the package's path: {text}"
+        );
+        assert!(!text.contains("No Node.js interpreter"), "{text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(env)]
+    fn automation_with_a_missing_library_names_it() {
+        let patchelf = which("patchelf").expect("patchelf on PATH (the dev shell has it)");
+        let _lock = electron_resolution_lock();
+        let _guard = EnvCwdGuard::capture();
+        let temp_dir = TempDir::new().unwrap();
+        let (store, _store_guard) = isolated_store(&temp_dir);
+        // A real executable, given one NEEDED entry no host has, standing in
+        // for the package's Electron executable.
+        let app = store.join("current/opt/agent-harbor/electron/agent-harbor-gui");
+        fs::create_dir_all(app.parent().unwrap()).unwrap();
+        let ls = fs::canonicalize(which("ls").unwrap()).unwrap();
+        fs::copy(&ls, &app).unwrap();
+        // The store copy is read-only; patchelf rewrites the file in place.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let status = Command::new(patchelf)
+            .args(["--add-needed", "libah-test-missing.so.7"])
+            .arg(&app)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        match find_electron_for_automation() {
+            Err(NodejsInterpreterError::AutomationHost(
+                crate::automation_host::AutomationHostProblem::LibrariesMissing { binary, sonames },
+            )) => {
+                assert_eq!(binary, app);
+                assert_eq!(sonames, vec!["libah-test-missing.so.7".to_string()]);
+            }
+            other => panic!("expected AutomationHost(LibrariesMissing), got {other:?}"),
+        }
+
+        // Vacuity guard: the same app with its libraries resolves.
+        fs::copy(&ls, &app).unwrap();
+        assert_eq!(find_electron_for_automation().unwrap().binary_path, app);
     }
 
     /// Test explicit Path mode with valid interpreter.

@@ -34,7 +34,7 @@ import {
   ModifiedFilesVM,
   type ModifiedFileEntry,
   type FileStatus,
-} from '~/viewmodel/modified-files-vm';
+} from '@agent-harbor/webui-shared/viewmodel/modified-files-vm';
 
 // =============================================================================
 // Types

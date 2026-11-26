@@ -23,10 +23,10 @@ fn test_unknown_protocol_fields_preserved() {
     assert_eq!(negotiated.as_version_string().as_deref(), Some("1.3"));
 
     // A peer of a newer minor than this host still negotiates DOWN to the
-    // host's minor.
-    let newer = negotiate("1.5");
-    assert_eq!(newer, Negotiation::Agreed { major: 1, minor: 4 });
-    assert_eq!(newer.as_version_string().as_deref(), Some("1.4"));
+    // host's minor (1.5, the core providers).
+    let newer = negotiate("1.6");
+    assert_eq!(newer, Negotiation::Agreed { major: 1, minor: 5 });
+    assert_eq!(newer.as_version_string().as_deref(), Some("1.5"));
 
     // Top-level unknown field survived deserialization into `extra`.
     assert!(

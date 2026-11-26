@@ -20,7 +20,7 @@
  * difference is that dispatch travels the wire to a live worker instead of calling
  * an in-process handler.
  *
- * **Core providers (protocol 1.4).** A provider may also be the server itself
+ * **Core providers (protocol 1.5).** A provider may also be the server itself
  * (`core:github`, the server's `forge.provider@1.1` for GitHub, which holds the
  * server's own token): it is listed to a consumer beside the plugin providers,
  * but only to one whose `consumes` entry requires minor 1 or later of the
@@ -102,6 +102,8 @@ export interface CollectedSlotUpsert {
   visible: boolean;
   forms: { text: string; style?: string }[];
   action?: Record<string, unknown>;
+  /** Protocol 1.4: the viewer the content is addressed to. */
+  viewer?: string;
 }
 
 /** A collected inbox upsert from a consumer worker. */
@@ -248,7 +250,7 @@ export interface LiveServiceHostOptions {
    */
   sessionsSource?: (request: SessionsRequest) => Promise<SessionsAnswer>;
   /**
-   * The providers the core implements (protocol 1.4), listed to consumers that
+   * The providers the core implements (protocol 1.5), listed to consumers that
    * require the interface at minor 1 or later. Default: the recorded
    * `core:github` when the environment selects one (tests), else the core
    * providers the supervisor named in `AH_PLUGIN_HOST_CORE_PROVIDERS`.
@@ -732,6 +734,7 @@ export class LiveServiceHost {
           visible: m.visible,
           forms: m.forms,
           ...(m.action !== undefined ? { action: m.action as Record<string, unknown> } : {}),
+          ...(typeof m.viewer === 'string' ? { viewer: m.viewer } : {}),
         };
         if (rec.role === 'consumer') {
           this.onConsumerSlotUpsert?.(rec.pluginId, upsert, originOf(rec));
@@ -932,7 +935,7 @@ export class LiveServiceHost {
       });
     }
     out.sort((a, b) => a.plugin.localeCompare(b.plugin));
-    // Core providers (1.4) after the plugin ones, for a tenant-tier consumer
+    // Core providers (1.5) after the plugin ones, for a tenant-tier consumer
     // that requires minor 1 or later.
     if (consumer.ctx.tenant !== undefined) {
       for (const core of this.coreProviders) {
@@ -962,7 +965,7 @@ export class LiveServiceHost {
   }
 
   /**
-   * Broker a call to a core provider (protocol 1.4): the same enablement,
+   * Broker a call to a core provider (protocol 1.5): the same enablement,
    * consume and rate checks as a plugin provider, then the
    * {@link coreServiceSource} with the consumer's own tenant. The answer's
    * error code reaches the consumer beside the message.
@@ -1097,7 +1100,7 @@ export class LiveServiceHost {
     if (!this.caps.isEnabled(tenant, consumer.pluginId)) {
       return deny('denied-not-enabled', `consumer ${consumer.pluginId} not enabled`, 'not-granted');
     }
-    // 1b. A core provider (protocol 1.4): the server answers, not a worker.
+    // 1b. A core provider (protocol 1.5): the server answers, not a worker.
     const core = this.coreProviders.find(c => c.id === providerId);
     if (core) {
       return this.brokerCoreCall(consumer, callId, core, method, args, tenant, deny);

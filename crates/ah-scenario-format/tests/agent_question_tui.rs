@@ -91,12 +91,16 @@ fn parse_question(timeline_body: &str) -> AgentQuestionData {
 /// @spec specs/Agent-Question-Automation.md
 #[test]
 fn test_tui_question_recognizer_detects_and_drives() {
+    zcode_single_choice();
+    zcode_multi_choice();
     codex_single_choice();
     claude_single_choice();
     claude_multi_choice();
     gemini_multi_choice();
     qwen_single_choice();
     grok_single_choice();
+    minimax_code_single_choice();
+    minimax_code_multi_choice();
     no_native_tui_surface_agents_have_no_recognizer();
     copilot_numbered_tool_approval();
     opencode_permission_dialog_approval();
@@ -614,6 +618,183 @@ fn codex_single_choice() {
     assert!(!driver.confirm_landed(parser.screen(), 0));
 }
 
+/// ZCode single-select (real 0.18.0 capture, 80x24): the cursor is on `Teal`.
+/// The `Other` row is ZCode's own. Answering the last question opens
+/// `Review answers`, which a second Enter submits (measured: the tool result
+/// reaches the model only after it), so the drive ends with two Enters.
+fn zcode_single_choice() {
+    let parser = golden_parser("zcode_single_choice");
+    let recognized =
+        recognize(QuestionAgent::Zcode, parser.screen()).expect("zcode question detected");
+    assert_eq!(
+        recognized.prompt,
+        "Which colour should the invented widget be?"
+    );
+    assert!(recognized.review_step, "1/1 is the last question");
+    assert!(!recognized.gate);
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(!multi_select);
+            let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+            assert_eq!(labels, ["Teal", "Amber", "Other"]);
+            assert_eq!(recognized.focused_index(), Some(0));
+            assert!(options[0].selected && !options[1].selected);
+        }
+        other => panic!("expected choice, got {other:?}"),
+    }
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which colour should the invented widget be?"
+          kind: single_choice
+          options:
+            - label: "Teal"
+            - label: "Amber"
+          expectedAnswer:
+            optionLabels: ["Amber"]"#,
+    );
+    let keystrokes = drive(&recognized, &question.questions[0]);
+    assert_eq!(
+        keystrokes,
+        vec![Keystroke::Down, Keystroke::Enter, Keystroke::Enter]
+    );
+
+    // A question before the last one has no review step: its Enter moves on
+    // to the next question, which is recognized afresh.
+    let first_of_two = render_sized(
+        &std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/golden-screens/zcode_single_choice.screen"),
+        )
+        .expect("read golden")
+        .replace("Question 1/1", "Question 1/2"),
+        80,
+        24,
+    );
+    let first = recognize(QuestionAgent::Zcode, first_of_two.screen()).expect("detected");
+    assert!(!first.review_step);
+    assert_eq!(
+        drive(&first, &question.questions[0]),
+        vec![Keystroke::Down, Keystroke::Enter]
+    );
+
+    // The review panel and other agents' pickers are not ZCode questions.
+    let review = golden_parser("zcode_negative_review_answers");
+    assert_eq!(recognize(QuestionAgent::Zcode, review.screen()), None);
+    let claude = golden_parser("claude_single_choice");
+    assert_eq!(recognize(QuestionAgent::Zcode, claude.screen()), None);
+}
+
+/// ZCode multi-select (real capture after one Space): `[x] Teal` is checked
+/// and focused. Selecting Amber as well toggles it (Down, Space), then Enter
+/// reviews and Enter submits.
+fn zcode_multi_choice() {
+    let parser = golden_parser("zcode_multi_choice");
+    let recognized =
+        recognize(QuestionAgent::Zcode, parser.screen()).expect("zcode multi question detected");
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(multi_select);
+            assert!(options[0].selected && options[0].focused);
+            assert!(!options[1].selected);
+        }
+        other => panic!("expected choice, got {other:?}"),
+    }
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which colour should the invented widget be?"
+          kind: multi_choice
+          options:
+            - label: "Teal"
+            - label: "Amber"
+          expectedAnswer:
+            optionLabels: ["Amber"]"#,
+    );
+    assert_eq!(
+        drive(&recognized, &question.questions[0]),
+        vec![
+            Keystroke::Down,
+            Keystroke::Space,
+            Keystroke::Enter,
+            Keystroke::Enter
+        ]
+    );
+}
+
+/// MiniMax Code 0.7.6 `ask_user` single-select (real 80x24 PTY capture): the
+/// card is recognized below the welcome card's `› …` tips and the echoed
+/// prompt, the focus is on the first option, and `Other…` is the free-text
+/// row. Answering `SQLite` moves down once and sends.
+fn minimax_code_single_choice() {
+    let parser = golden_parser("minimax_code_single_choice");
+    let recognized = recognize(QuestionAgent::MinimaxCode, parser.screen())
+        .expect("minimax code question detected");
+    assert_eq!(recognized.prompt, "Which database should the service use?");
+    assert!(!recognized.gate);
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(!multi_select);
+            let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+            assert_eq!(labels, ["PostgreSQL", "SQLite", "MongoDB", "Other…"]);
+            assert_eq!(recognized.focused_index(), Some(0));
+            assert_eq!(recognized.selected_indices(), vec![0]);
+        }
+        other => panic!("expected choice, got {other:?}"),
+    }
+    let question = parse_question(
+        r#"  - agentQuestion:
+      questions:
+        - prompt: "Which database should the service use?"
+          kind: single_choice
+          options:
+            - label: "PostgreSQL"
+            - label: "SQLite"
+            - label: "MongoDB"
+          expectedAnswer:
+            optionLabels: ["SQLite"]"#,
+    );
+    let keystrokes = drive(&recognized, &question.questions[0]);
+    assert_eq!(keystrokes, vec![Keystroke::Down, Keystroke::Enter]);
+}
+
+/// MiniMax Code 0.7.6 `ask_user` multi-select (real 80x24 PTY capture):
+/// `→ ○ N  Label` rows, `o  Other…`, and the `Space toggle` hint.
+fn minimax_code_multi_choice() {
+    let parser = golden_parser("minimax_code_multi_choice");
+    let recognized = recognize(QuestionAgent::MinimaxCode, parser.screen())
+        .expect("minimax code multi question detected");
+    assert_eq!(
+        recognized.prompt,
+        "Which features should the first release include?"
+    );
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(*multi_select);
+            let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+            assert_eq!(labels, ["Login", "Search", "Export", "Other…"]);
+            assert_eq!(recognized.focused_index(), Some(0));
+            assert!(
+                recognized.selected_indices().is_empty(),
+                "nothing checked yet"
+            );
+        }
+        other => panic!("expected choice, got {other:?}"),
+    }
+}
+
 /// Claude single-select: cursor already on `JWT (Recommended)` → just Enter.
 fn claude_single_choice() {
     let parser = golden_parser("claude_single_choice");
@@ -1076,10 +1257,13 @@ fn test_native_tui_recognizer_per_supported_agent() {
     let qwen_frame = "│ Which auth method?          │\n│ \u{276f} 1. JWT (Recommended)   │\n│   2. Session cookies        │\n";
     let radio_frame = "Which auth method?\n\u{25cf} JWT\n\u{25cb} Session cookies\n";
     let confirm_frame = "Apply the changes? (Y)es/(N)o [Yes]:\n";
+    let zcode_frame = " \u{250c}\u{2500}Question 1/1: Auth\u{2500}\u{2500}\u{2510}\n \u{2502} Which auth method?                               \u{2502}\n \u{2502} > (*) JWT (Recommended) - Signed tokens         \u{2502}\n \u{2502}   ( ) Session cookies - Server sessions          \u{2502}\n \u{2502}   ( ) Other - Type a custom answer               \u{2502}\n \u{2502} Enter answers, s skips, o edits Other, Esc declines \u{2502}\n \u{2514}\u{2500}\u{2500}\u{2518}\n";
     // OpenCode's genuine consent surface is its "△ Permission required" dialog with
     // an "Allow once / Allow always / Reject" button row (not a y/N line), captured
     // first-hand from opencode 1.14.31. It is ApprovalPromptOnly but keys on this
     // dialog rather than the generic y/N heuristic, so it gets its own confirm frame.
+    // MiniMax Code's `ask_user` card (shape of the 0.7.6 capture).
+    let minimax_code_frame = "  ╭─ Ask ─────────────── 1 of 1 ─╮\n  │ Which auth method?           │\n  │                              │\n  │ › 1  JWT (Recommended)       │\n  │   2  Session cookies         │\n  ├──────────────────────────────┤\n  │ ↑↓ move · 1-2 select · Enter │\n  ╰──────────────────────────────╯\n";
     let opencode_permission_frame = "△ Permission required\n\n# Shell command\n\necho hi >> notes.md\n\nAllow once   Allow always   Reject\n";
 
     // Every supported agent gets EXACTLY ONE explicit verdict + the choice frame
@@ -1143,6 +1327,14 @@ fn test_native_tui_recognizer_per_supported_agent() {
             codex_frame,
             opencode_permission_frame,
         ),
+        // ZCode's AskUserQuestion: a boxed `Question i/n: <header>` picker with
+        // `(*)`/`( )` radio rows (real 0.18.0 capture: zcode_single_choice).
+        (
+            QuestionAgent::Zcode,
+            StructuredChoice,
+            zcode_frame,
+            confirm_frame,
+        ),
         (
             QuestionAgent::Grok,
             NoNativeTuiSurface,
@@ -1153,6 +1345,12 @@ fn test_native_tui_recognizer_per_supported_agent() {
             QuestionAgent::Goose,
             NoNativeTuiSurface,
             codex_frame,
+            confirm_frame,
+        ),
+        (
+            QuestionAgent::MinimaxCode,
+            StructuredChoice,
+            minimax_code_frame,
             confirm_frame,
         ),
     ];
@@ -1374,4 +1572,65 @@ fn codex_description_rows_and_trailing_composer_preserve_menu() {
             (4, "Other")
         ]
     );
+}
+
+/// Claude Code's tool-permission dialog ("Do you want to proceed?" over
+/// `❯ 1. Yes` / `2. Yes, and don't ask again …` / `3. No, …`) is a permission
+/// gate, not an `AskUserQuestion`: the recognizer marks it `gate`, with its
+/// three options and the bare `Yes` focused
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+#[test]
+fn claude_permission_dialog_is_recognized_as_a_gate() {
+    let parser = golden_parser("claude_safety_negative_permission_prompt");
+    let recognized = recognize(QuestionAgent::Claude, parser.screen())
+        .expect("the permission dialog is recognized");
+    assert!(recognized.gate, "the dialog is a gate: {recognized:?}");
+    assert_eq!(recognized.prompt, "Do you want to proceed?");
+    let RecognizedKind::Choice {
+        options,
+        multi_select,
+    } = &recognized.kind
+    else {
+        panic!("expected a choice, got {:?}", recognized.kind);
+    };
+    assert!(!multi_select);
+    let labels: Vec<&str> = options.iter().map(|option| option.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Yes",
+            "Yes, and don't ask again for cat commands in this project",
+            "No, and tell Claude what to do differently (esc)",
+        ]
+    );
+    assert_eq!(recognized.focused_index(), Some(0));
+}
+
+/// Claude's genuine `AskUserQuestion` picker stays a question, not a gate.
+#[test]
+fn claude_ask_user_question_is_not_a_gate() {
+    for name in ["claude_single_choice", "claude_multi_choice"] {
+        let parser = golden_parser(name);
+        let recognized =
+            recognize(QuestionAgent::Claude, parser.screen()).expect("claude question detected");
+        assert!(!recognized.gate, "{name} is a question: {recognized:?}");
+    }
+}
+
+/// The same dialog as Claude Code 2.1.322 renders it for a Bash call an `ask`
+/// rule gates, captured from the real binary: a permission-rule line above
+/// the question, and only `Yes` and `No`. It is a gate, with `Yes` focused.
+#[test]
+fn claude_2_1_322_permission_prompt() {
+    let parser = golden_parser("claude_2_1_322_permission_prompt");
+    let recognized = recognize(QuestionAgent::Claude, parser.screen())
+        .expect("the 2.1.322 permission dialog is recognized");
+    assert!(recognized.gate, "the dialog is a gate: {recognized:?}");
+    assert_eq!(recognized.prompt, "Do you want to proceed?");
+    let RecognizedKind::Choice { options, .. } = &recognized.kind else {
+        panic!("expected a choice, got {:?}", recognized.kind);
+    };
+    let labels: Vec<&str> = options.iter().map(|option| option.label.as_str()).collect();
+    assert_eq!(labels, ["Yes", "No"]);
+    assert_eq!(recognized.focused_index(), Some(0));
 }

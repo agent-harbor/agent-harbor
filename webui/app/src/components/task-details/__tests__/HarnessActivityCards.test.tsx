@@ -15,7 +15,7 @@ import {
   SubAgentActivityCard,
   DelegationActivityCard,
   OrchestrationActivityCard,
-} from '../HarnessActivityCards';
+} from '@agent-harbor/webui-shared/components/task-details/HarnessActivityCards';
 
 // =============================================================================
 // SubAgentActivityCard
@@ -36,9 +36,25 @@ describe('SubAgentActivityCard', () => {
       />
     ));
 
+    // The header names the sub-agent; the body says its status once.
+    expect(screen.getByTestId('card-title').textContent).toBe('sess-child-1');
+    expect(screen.getByTestId('sub-agent-card').textContent).toContain('Starting');
+  });
+
+  it('does not repeat a status-only activity line', () => {
+    render(() => (
+      <SubAgentActivityCard
+        subAgentId="sess-child-9"
+        parentSessionId="sess-parent-0"
+        latestActivity="Status: completed"
+        status="completed"
+        timestamp="10:30:00"
+      />
+    ));
+
     const card = screen.getByTestId('sub-agent-card');
-    expect(card).toBeTruthy();
-    expect(card.textContent).toContain('sess-child-1');
+    expect(card.textContent).toContain('Completed');
+    expect(card.textContent).not.toContain('Status: completed');
   });
 
   it('shows latest activity summary', () => {
@@ -167,8 +183,7 @@ describe('DelegationActivityCard', () => {
       />
     ));
 
-    const card = screen.getByTestId('delegation-card');
-    expect(card.textContent).toMatch(/started/i);
+    expect(screen.getByTestId('card-title').textContent).toBe('Started');
   });
 
   it('shows description text', () => {

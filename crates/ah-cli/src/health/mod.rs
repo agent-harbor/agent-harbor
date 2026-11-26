@@ -5,6 +5,7 @@
 //! Health check commands
 
 pub(crate) mod agents;
+mod automation_host_check;
 mod browser_profiles;
 mod caches;
 pub(crate) use agent_browser_profiles_utils::cookie_check;
@@ -200,7 +201,7 @@ pub enum HealthCommand {
     /// elsewhere.
     FixScreenRecording(grant_fix::FixGrantArgs),
     /// Restart the Agent Harbor daemon from this build, replacing a daemon of
-    /// another build or one that is not eligible for the desktop grants
+    /// another build (on macOS through launchd)
     /// (`specs/CLI/repo.md` § ah health fix-daemon, decision D4).
     FixDaemon(daemon_fix::FixDaemonArgs),
 }

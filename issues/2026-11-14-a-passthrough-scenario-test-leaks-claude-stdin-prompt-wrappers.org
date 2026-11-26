@@ -31,3 +31,13 @@ wrapper and its shell when the session ends.
 
 * Evidence
 =/proc/<pid>/environ= of each leaked process, as above.
+
+* Seen again (2026-11-23)
+
+  Two =just test-rust-package ah-cli= runs on nixos-ci-bare-002 (agents
+  8625b36304, with and without the EWS9 S2b change) left 19 such relays, 11 to
+  17 hours old, parent pid 1, no children, their working directories under the
+  runs' removed =~/.aht-<hash>/run-<pid>/.tmp<random>/work=. SIGTERM did not end
+  them (the relay's shell traps TERM to forward it to an agent pid that no
+  longer exists); SIGKILL did. The same runs leaked test daemons, recorded in
+  =2026-11-23-ah-cli-test-daemons-outlive-their-test-run-and-pin-deleted-binaries=.

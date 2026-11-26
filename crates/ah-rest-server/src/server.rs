@@ -94,6 +94,7 @@ mod task_names {
     pub(super) const OPERATION_ORPHAN_SWEEPER: &str = "operation orphan sweeper";
     pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
     pub(super) const REPOSITORY_FETCHER: &str = "repository state fetcher";
+    pub(super) const BADGE_PERIODIC_MERGE_DETECTOR: &str = "badge periodic merge detector";
     pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
     pub(super) const SUGGESTION_AUTO_APPROVAL_REAPER: &str = "suggestion auto-approval reaper";
     pub(super) const LOGIN_SURFACE_IDLE_REAPER: &str = "login-surface idle reaper";
@@ -122,6 +123,10 @@ mod task_names {
 /// This follows the same pattern as `llm-api-proxy` to enable dynamic port discovery
 /// when the server is spawned as a subprocess with `--bind-addr 127.0.0.1:0`.
 pub const PORT_ANNOUNCEMENT_PREFIX: &str = "[ah-rest-server] Server listening on port ";
+
+/// The largest body of a session's snapshot-intent request: a plan or an
+/// identity, a few hundred bytes (`crate::session_snapshot_intents`).
+const SESSION_INTENT_BODY_LIMIT: usize = 4 * 1024;
 
 /// REST API server
 pub struct Server {
@@ -210,6 +215,8 @@ pub struct BoundServer {
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
     product_request_pool: sqlx::AnyPool,
     product_worker_pool: sqlx::AnyPool,
+    /// Where to serve `GET /metrics` ([`ServerConfig::metrics_listen`]).
+    metrics_listen: Option<SocketAddr>,
 }
 
 /// A [`Server`] construction or bind step, on the heap.
@@ -330,6 +337,18 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // Open the session index store, and with it migrate the legacy chat
+        // history into `history.sqlite` (SDS3), in the background and once:
+        // no request waits for it, and none has to start it.
+        crate::session_index::start_background_open(&state);
+        // RSF-M1 stage 4: a multi-tenant server refuses to start with
+        // `[repository-fetcher] mirror-location = "reprobuild-clones"`, however
+        // the configuration reached it (its TOML file refuses it on load).
+        crate::repository_fetcher::check_repository_fetcher_deployment(
+            &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(ServerError::Internal)?;
         // Department SaaS Connectors M3: the connector proposal directory and
         // its approver credential exist before this server serves its first
         // request (idempotent; the dependency builder and the daemon do it too).
@@ -352,7 +371,7 @@ impl Server {
                 crate::handlers::sessions::allow_unscoped_sessions(&state),
             ),
         ));
-        // Protocol 1.4 core providers (PMON-M4, the operator's decision (2) of
+        // Protocol 1.5 core providers (PMON-M4, the operator's decision (2) of
         // 2026-11-22): the server's own `forge.provider@1.1` for GitHub,
         // `core:github`, reading GitHub with the server's own token when one is
         // configured, so a plugin never holds it. Registered before the plugin
@@ -574,10 +593,21 @@ impl Server {
         // this server knows into mirrors of its own, never the user's
         // checkouts, and session finalization nudges it
         // (`crate::repository_fetcher`). Its rounds are not daemon activity.
-        if let Some((fetcher, _service)) =
+        if let Some((fetcher, service)) =
             crate::repository_fetcher::start_repository_fetcher(&state)
         {
             dependency_tasks.push(task_names::REPOSITORY_FETCHER, fetcher.abort_handle());
+            // Badge milestone M6: the periodic merge detector, a consumer of
+            // the fetcher (`specs/Public-Telemetry-Badges.md` §1 item 5,
+            // "Periodic detection"; `crate::badge_periodic_merge`).
+            if let Some(detector) =
+                crate::badge_periodic_merge::start_periodic_merge_detector(&state, &service)
+            {
+                dependency_tasks.push(
+                    task_names::BADGE_PERIODIC_MERGE_DETECTOR,
+                    detector.abort_handle(),
+                );
+            }
         }
 
         // Graph-Workflows GW2: the operation progress driver. Every replica
@@ -1014,6 +1044,13 @@ impl Server {
         let middleware_stack = ServiceBuilder::new()
             .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
             .layer(PropagateRequestIdLayer::x_request_id())
+            // HHP-M1: per-route timing, in-flight and counts, the slow-request
+            // log, and the request's context for pool waits and blocked-worker
+            // reports (`crate::perf`). Inside the request-id layers, so a slow
+            // request's line carries its id.
+            .layer(axum::middleware::from_fn(
+                crate::perf::request_metrics_middleware,
+            ))
             // The request span records the method and the path only, never
             // the query: a query can carry a single-use secret (the WebUI's
             // login code, SDS5) and must not reach the log.
@@ -1104,6 +1141,8 @@ impl Server {
             .route("/healthz", get(handlers::health::health_check))
             .route("/readyz", get(handlers::health::readiness_check))
             .route("/version", get(handlers::health::version))
+            // Authenticated deployment facts (not a probe: no auth exemption).
+            .route("/server/status", get(handlers::health::server_status))
             .route("/openapi.json", get(handlers::openapi::openapi_spec))
             // Voice transcription for editor integrations
             .route(
@@ -1583,6 +1622,31 @@ impl Server {
             // Session capability token only (`crate::data_auth`); a session
             // cannot raise a handoff (`crate::browser_handoffs`).
             .route("/browser-handoffs", get(crate::browser_handoffs::list))
+            // A sandboxed session's own rows of the daemon database, which its
+            // sandbox never opens (SDS3 items 8 and 9): its notification queue
+            // (`crate::session_queue`) and its retained snapshots' resource
+            // intents (`crate::session_snapshot_intents`). Session capability
+            // token only (`crate::data_auth::is_session_ledger_route`).
+            .route(
+                "/session-queue/:reader",
+                post(crate::session_queue::answer).layer(DefaultBodyLimit::max(
+                    crate::session_queue::MAX_REQUEST_BYTES,
+                )),
+            )
+            .route(
+                "/session-snapshot-intents",
+                post(crate::session_snapshot_intents::commit)
+                    .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
+            )
+            .route(
+                "/session-snapshot-intents/:token",
+                get(crate::session_snapshot_intents::get),
+            )
+            .route(
+                "/session-snapshot-intents/:token/:transition",
+                post(crate::session_snapshot_intents::transition)
+                    .layer(DefaultBodyLimit::max(SESSION_INTENT_BODY_LIMIT)),
+            )
             .route(
                 "/browser-runs",
                 post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
@@ -1730,15 +1794,9 @@ impl Server {
                 "/approval-requests/:id/surface/verify",
                 post(handlers::approval_surfaces::verify_surface_completion),
             )
-            // Session capabilities (APR-AREQ4): policy, grants, revocation.
-            .route(
-                "/capability-policy",
-                get(handlers::session_capabilities::get_capability_policy),
-            )
-            .route(
-                "/capability-policy/:scope",
-                put(handlers::session_capabilities::put_capability_policy),
-            )
+            // Session capabilities (APR-AREQ4) and the capability policy
+            // (APR-AREQ7 to APR-AREQ11), built in their own function.
+            .merge(capability_policy_routes())
             .route(
                 "/capability-grants",
                 post(handlers::session_capabilities::create_capability_grants)
@@ -1938,9 +1996,14 @@ impl Server {
             )
             .route("/areqs/:key/approve", post(handlers::areqs::approve_areq))
             .route("/areqs/:key/reject", post(handlers::areqs::reject_areq))
-            // WHOME-AREQ2: initiatives with per-campaign progress, from the
-            // workspace's milestones files.
-            .route("/initiatives", get(handlers::areqs::list_initiatives))
+            // Active branches with per-campaign progress, from the
+            // workspace's milestones files (API.md § Active branches);
+            // `/initiatives` is its deprecated alias until the WebUI moves.
+            .route(
+                "/active-branches",
+                get(handlers::areqs::list_active_branches),
+            )
+            .route("/initiatives", get(handlers::areqs::list_active_branches))
             // Manager conversations (specs/REST-Service/API.md § Manager
             // Conversations; Manager-Agent.md FM-AREQ45..48).
             .route(
@@ -1969,6 +2032,11 @@ impl Server {
             .route(
                 "/manager/conversations/:id/read",
                 post(handlers::manager_conversations::mark_read),
+            )
+            // FB-8: the conversation's questions (its forks' feedback requests).
+            .route(
+                "/manager/conversations/:id/feedback",
+                get(handlers::manager_conversations::list_conversation_feedback),
             )
             // Department SaaS Connectors M3: write-gated tool proposals — the
             // Connector Tool Gateway's hold endpoint, the proposal reads, and the
@@ -2197,6 +2265,12 @@ impl Server {
             .route(
                 "/sessions/:id/permissions/:req_id",
                 post(handlers::running_agent::post_respond_permission),
+            )
+            // AQA-AREQ1: a person's answer to a question the session is held
+            // on, a feedback request or a question its recorder parked.
+            .route(
+                "/sessions/:id/feedback/:request/respond",
+                post(handlers::session_question_answer::respond_to_session_question),
             )
             // Logs and events
             .route(
@@ -3318,6 +3392,9 @@ impl Server {
                 // Breakage Ingestion BI5b: the device daemon's outbox (local
                 // routes; `breakage_reports_routes`).
                 .merge(breakage_reports_routes())
+                // The cloud-session registry (CLD-AREQ1): open server only,
+                // like the account standings (`cloud_session_routes`).
+                .merge(cloud_session_routes())
         } else {
             api_routes
         };
@@ -4030,6 +4107,11 @@ impl Server {
             self.pending_state.branch_maintenance_shutdown_tx.clone();
         let product_request_pool = self.pending_state.db.pool().clone();
         let product_worker_pool = self.pending_state.background_db.pool().clone();
+        // HHP-M1: the pools' occupancy, sampled at each scrape.
+        crate::perf::register_database_pools(
+            &self.pending_state.db,
+            &self.pending_state.background_db,
+        );
         Ok(BoundServer {
             listener,
             session_listener: None,
@@ -4044,6 +4126,7 @@ impl Server {
             hosted_cell: self.hosted_cell,
             product_request_pool,
             product_worker_pool,
+            metrics_listen: self.config.metrics_listen,
         })
     }
 
@@ -4846,6 +4929,48 @@ fn terminal_handoff_host_routes() -> Router<AppState> {
         )
 }
 
+/// The capability policy routes, relative to `/api/v1`
+/// (`specs/Interactive-Login-Requests.md` APR-AREQ7 to APR-AREQ11): the
+/// policy, its presets, preview and pending settlements, the registry, and a
+/// session's effective policy. Built here, not in `build_app`'s route chain,
+/// whose frame in an unoptimized build is already close to a test thread's
+/// stack (see [`ServerFuture`]): chained inline, they pushed three server
+/// tests that start a server from their body past a 2 MiB debug stack.
+#[inline(never)]
+fn capability_policy_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/capability-policy",
+            get(handlers::capability_policy::get_capability_policy),
+        )
+        .route(
+            "/capability-policy/presets",
+            get(handlers::capability_policy::list_policy_presets),
+        )
+        .route(
+            "/capability-policy/:scope/pending-settlements",
+            get(handlers::capability_policy::list_pending_settlements)
+                .post(handlers::capability_policy::settle_pending_requests),
+        )
+        .route(
+            "/capability-policy/:scope/preview",
+            post(handlers::capability_policy::preview_capability_policy),
+        )
+        .route(
+            "/capability-policy/:scope",
+            put(handlers::capability_policy::put_capability_policy)
+                .patch(handlers::capability_policy::patch_capability_policy),
+        )
+        .route(
+            "/capabilities",
+            get(handlers::capability_policy::list_capabilities),
+        )
+        .route(
+            "/sessions/:id/capability-policy",
+            get(handlers::capability_policy::get_session_capability_policy),
+        )
+}
+
 /// The budget-approval routes, relative to `/api/v1`
 /// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
 /// Built here, not in `build_app`'s route chain, whose frame in an
@@ -4991,6 +5116,31 @@ fn telemetry_badge_routes() -> Router<AppState> {
             "/org/telemetry-badge-settings",
             get(handlers::badges::get_org_badge_settings)
                 .put(handlers::badges::put_org_badge_settings),
+        )
+        .route(
+            "/user/badge-observations",
+            post(handlers::badges::post_badge_observations),
+        )
+}
+
+/// The cloud-session registry's routes, relative to `/api/v1`
+/// (`specs/3rd-Party-Agents/Claude-Code-Web.md` § "Registry (CLD-AREQ1)":
+/// the hub store). They take the server's normal authentication (the tenant
+/// middleware's [`ah_local_db::TenantContext`]), not a data-endpoint
+/// credential. Open server only: `cloud_sessions` is one of the real-hosted
+/// posture's unserved tenant tables
+/// (`dependencies::REAL_HOSTED_UNSERVED_TENANT_TABLES`).
+#[inline(never)]
+fn cloud_session_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/cloud-sessions",
+            get(handlers::cloud_sessions::list_cloud_sessions)
+                .post(handlers::cloud_sessions::exchange_cloud_sessions),
+        )
+        .route(
+            "/cloud-sessions/:id",
+            get(handlers::cloud_sessions::get_cloud_session),
         )
 }
 
@@ -5228,7 +5378,18 @@ impl BoundServer {
             println!("{}{}", PORT_ANNOUNCEMENT_PREFIX, addr.port());
         }
 
-        info!("Starting server on {}", addr);
+        // The announcement through tracing as well, with the log file's path,
+        // so the journal and the log say where the hub listens and logs
+        // (HHP-M1; `specs/CLI/server.md` § `ah server start`).
+        info!(
+            target: ah_hub_metrics::PERF_TARGET,
+            port = addr.port(),
+            %addr,
+            log_file = %ah_logging::get_current_log_file_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(stderr)".to_string()),
+            "Server listening"
+        );
 
         let BoundServer {
             listener,
@@ -5244,7 +5405,25 @@ impl BoundServer {
             hosted_cell,
             product_request_pool,
             product_worker_pool,
+            metrics_listen,
         } = self;
+
+        // HHP-M1: the runtime watchdog (once per process) and `GET /metrics`
+        // on its own listener while this server runs. A metrics listener that
+        // cannot bind is reported and the hub serves without it.
+        ah_hub_metrics::watchdog::start(&tokio::runtime::Handle::current());
+        let _metrics_listener_guard = match metrics_listen {
+            Some(metrics_addr) => match TcpListener::bind(metrics_addr).await {
+                Ok(metrics_listener) => Some(crate::channel_inbound::AbortOnDrop(
+                    crate::perf::spawn_metrics_listener(metrics_listener),
+                )),
+                Err(error) => {
+                    tracing::error!(%metrics_addr, %error, "cannot serve metrics: bind failed");
+                    None
+                }
+            },
+            None => None,
+        };
 
         // SDS5: the session listener serves the same application behind the
         // token-only gate. It lives exactly as long as the main listener: the
@@ -5797,11 +5976,13 @@ mod tests {
     /// the server has a project materializer directory (both callers give it
     /// one of their own, so the sweep never reads this user's), and the
     /// repository state fetcher, which starts on a single-tenant server with
-    /// a state directory (that same directory, for an in-memory database).
+    /// a state directory (that same directory, for an in-memory database),
+    /// with the badge periodic merge detector as its consumer.
     fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
         let mut expected = names.to_vec();
         expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
         expected.push(task_names::REPOSITORY_FETCHER);
+        expected.push(task_names::BADGE_PERIODIC_MERGE_DETECTOR);
         expected.sort_unstable();
         expected
     }

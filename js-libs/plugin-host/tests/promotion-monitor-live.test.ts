@@ -140,7 +140,7 @@ const NO_SESSION_SOURCE: CoreAnswer = () => ({
   error: { code: 'unavailable', message: 'this server has no session source for plugins' },
 });
 
-/** A `service/invoke` line the host wrote (protocol 1.4), as the core reads it. */
+/** A `service/invoke` line the host wrote (protocol 1.5), as the core reads it. */
 type ServiceInvokeLine = { tenant?: string; scope?: string; params: Record<string, unknown> };
 
 /**
@@ -224,7 +224,7 @@ function serveMonitor(
           },
         });
       } else if (msg.method === 'service/invoke' && coreServices.service) {
-        // The core's side of a core provider call (protocol 1.4): one answer
+        // The core's side of a core provider call (protocol 1.5): one answer
         // per call, echoing its request id and plugin, tagged with its tenant.
         services.push(msg);
         void coreServices.service(msg).then(answer =>
@@ -618,7 +618,7 @@ describe('promotion-monitor owning sessions from the live host', () => {
   });
 });
 
-describe('promotion-monitor reads GitHub through the core provider (protocol 1.4)', () => {
+describe('promotion-monitor reads GitHub through the core provider (protocol 1.5)', () => {
   it('asks the core for every forge call, tagged with its tenant, and shows promotion-status phases', async () => {
     // The core's side: the server's `core:github` stands here as the recorded
     // provider over the capture (the server's own is held to the same golden,
@@ -679,7 +679,7 @@ describe('promotion-monitor reads GitHub through the core provider (protocol 1.4
     }
   });
 
-  it('a core that does not answer (one of protocol 1.3) leaves the panel saying why', async () => {
+  it('a core that does not answer (one of protocol 1.4 or older) leaves the panel saying why', async () => {
     const clockDir = mkdtempSync(join(tmpdir(), 'ah-pmon-clock-'));
     cleanups.push(() => rmSync(clockDir, { recursive: true, force: true }));
     const host = serveMonitor(
@@ -693,7 +693,7 @@ describe('promotion-monitor reads GitHub through the core provider (protocol 1.4
           ]),
           AH_PLUGIN_HOST_SERVICE_TIMEOUT_MS: '300',
         },
-        // A core of protocol 1.3 drops the method: no answer at all.
+        // A core of protocol 1.4 or older drops the method: no answer at all.
       },
     );
     await host.ready;

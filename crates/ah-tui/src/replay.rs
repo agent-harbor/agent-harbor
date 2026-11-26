@@ -282,7 +282,10 @@ pub fn replay_view_model(
 /// - the version popup's sources (§ Version popup, "In a replay"): the local
 ///   version `ah_version` (`ah --version`'s line after `ah `), this machine's
 ///   daemon for the hubs, and the agent the recording's `session_metadata`
-///   event names ([`recorded_agent`]).
+///   event names ([`recorded_agent`]);
+/// - the recorded session's id ([`recorded_session_id`]), which each
+///   contributed status row widget's plugin is told with the view
+///   (`specs/Plugin-Framework.md` § Per-viewer slot content).
 pub async fn configure_replay_viewer(
     viewer: &mut crate::viewer::ReplayViewer,
     events: &[ah_recorder::AhrEvent],
@@ -291,6 +294,7 @@ pub async fn configure_replay_viewer(
 ) {
     let usage = recording_usage_with_lineage(events).await;
     viewer.set_session_usage_with_settings(usage, settings);
+    viewer.set_viewed_session(recorded_session_id(events));
     let agent = recorded_agent(events);
     viewer.set_version_sources(crate::view_model::version_popup::VersionSources {
         local: ah_version.map(crate::view_model::version_popup::LocalVersion::from_version_line),
@@ -300,6 +304,33 @@ pub async fn configure_replay_viewer(
         agent_pending: false,
         replay: true,
     });
+}
+
+/// The session id a recording's last `session_metadata` event names (its
+/// `targetSessionId`, which the recorder writes from the launch's session),
+/// or `None` when it names none or the recording has no such event.
+pub fn recorded_session_id(events: &[ah_recorder::AhrEvent]) -> Option<String> {
+    use ah_rest_api_contract::SessionEvent;
+    events
+        .iter()
+        .rev()
+        .filter_map(|event| match event {
+            ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                serde_json::from_slice::<SessionEvent>(payload).ok()
+            }
+            _ => None,
+        })
+        .find_map(|event| match event {
+            SessionEvent::Orchestration(orchestration)
+                if orchestration.kind.as_slice() == b"session_metadata" =>
+            {
+                Some(orchestration.target_session_id)
+            }
+            _ => None,
+        })
+        .flatten()
+        .and_then(|id| String::from_utf8(id).ok())
+        .filter(|id| !id.is_empty())
 }
 
 /// The agent a recording's `session_metadata` event names: the software of

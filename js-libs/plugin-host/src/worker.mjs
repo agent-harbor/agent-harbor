@@ -111,6 +111,8 @@ async function run() {
         visible: content.visible,
         forms: content.forms,
         ...(content.action !== undefined ? { action: content.action } : {}),
+        // Protocol 1.4: content addressed to one viewer.
+        ...(typeof content.viewer === 'string' ? { viewer: content.viewer } : {}),
       });
     },
     onEvent(handler) {
@@ -237,7 +239,7 @@ async function run() {
           pendingCalls.delete(msg.callId);
           if (msg.ok) pending.resolve(msg.value);
           else {
-            // Protocol 1.4: the broker or the (core) provider names why.
+            // Protocol 1.5: the broker or the (core) provider names why.
             const err = new Error(msg.error ?? 'service call denied');
             if (typeof msg.code === 'string') err.code = msg.code;
             pending.reject(err);

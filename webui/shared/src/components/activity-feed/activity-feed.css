@@ -1,0 +1,1742 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Feed style `feed` (activity-feed-gui.md §3, round 3). Scoped to the feed
+ * scroller (`[data-activity-feed]`); tokens only, one definition for every theme.
+ *
+ * Type scale (FST-29): prose 14 / 1.55 at ≤ 31 em (≤ 75 real characters); work-line headers 13 px (verb
+ * medium) on 24 px lines; code and output 12.5 px mono / 1.5; metadata
+ * 12 px; times 11 px. Spacing on 4 px: 4 inside a turn, 12 between turns,
+ * 8 inside surfaces. Radii (FST-31): 6 (chips, actions), 8 (open lines,
+ * panels), 12 (bubbles).
+ *
+ * One right line (FST-B-8): every row ends in the same rail — the time
+ * (48 px, the newest always shown) and a 24 px corner (the mark; on rows
+ * without one, the disclosure) — and the whole conversation is capped at
+ * the prose measure + 24 px + the rail, so prose, bubbles, work-line
+ * metadata, times and marks share one right edge at every width. Prose and
+ * bubble rows float the rail (on a narrow column only their first line
+ * gives way); work lines end in it. The person mark sits in the rail,
+ * outside the bubble.
+ *
+ * One surface per open entry (FST-26, FST-B-9): the header, output,
+ * stages, details and raw event are hairline sections of one card.
+ */
+
+[data-activity-feed] {
+  /* The shared blocks, feed's way (feed-detail.css). */
+  --af-d-radius: 8px;
+  --af-d-radius-sm: 6px;
+  --af-d-code-size: var(--content-code-size, 12.5px);
+  --af-d-code-line: var(--content-code-line, 1.5);
+  --af-d-label-size: 11px;
+  --af-d-value-size: 12px;
+  --af-d-gap: 8px;
+  --af-d-surface: var(--af-surface);
+  --af-d-surface-raised: var(--af-surface-2);
+  --af-d-border: var(--af-edge);
+  --af-d-border-strong: var(--border-interactive);
+  --af-d-label-fg: var(--text-secondary);
+  --af-d-muted-fg: var(--text-secondary);
+  --af-d-rule: var(--af-edge);
+  --af-d-block-surface: transparent;
+  --af-d-block-border: transparent;
+  --af-d-block-pad: 8px 0 0;
+  --af-d-pre-surface: transparent;
+  --af-d-details-max: 240px;
+  --af-d-raw-max: 280px;
+
+  /*
+   * The conversation's geometry (FST-B-34/36/37): no column is reserved
+   * across entries. An avatar (24, the 20 px mark inside) is drawn only
+   * where the author or model changes, floated at its entry's top-right
+   * with an 8 px gap (32 in all) the text wraps around; continuation
+   * entries run to the column's edge. `t2` (Slack's slot) is the one
+   * exception: a 40 px slot on every entry. Times take no width (below).
+   */
+  --af-rail: 24px;
+  --af-rail-gap: 8px;
+  --af-slot: 40px;
+  /* Work-line metadata: one right-aligned tabular column. */
+  --af-meta: 132px;
+
+  /*
+   * Feed's own surfaces, every theme from its text colour: one step above
+   * the page, a hairline >= 1.3:1 on the section. Controls (choices, Stop,
+   * the answer field) take the theme's control edge, --border-interactive.
+   */
+  --af-surface: color-mix(in oklch, var(--text-primary) 3%, transparent);
+  --af-surface-2: color-mix(in oklch, var(--text-primary) 5%, transparent);
+  --af-edge: color-mix(in oklch, var(--text-primary) 14%, transparent);
+  --af-hover: color-mix(in oklch, var(--text-primary) 3%, transparent);
+  --af-guide: color-mix(in oklch, var(--text-secondary) 28%, transparent);
+  --af-output: var(--text-secondary);
+  --af-dot-ok: var(--status-success);
+  /*
+   * FST-B-16: collapsed work rows sit below the prose. On --surface-page
+   * (sRGB contrast, OKLCH mix computed by script): work text >= 7.6:1 and
+   * work icons >= 4.2:1 in every theme (Neon Cyan 10.1 / 5.2, Figma Clean
+   * 9.1 / 4.5). Hover, focus and open restore --text-primary.
+   */
+  --af-work-fg: color-mix(in oklch, var(--text-secondary) 82%, var(--text-primary));
+  --af-work-icon: color-mix(in oklch, var(--text-secondary) 78%, var(--surface-page));
+}
+
+/* ---- The feed ------------------------------------------------------------ */
+
+.af-feed {
+  /*
+   * --af-text-right: how far the TEXT EDGE sits in from the feed column's
+   * right (the rail: avatar column + gap). Prose, bubbles, open surfaces,
+   * code blocks and panels end there (margin-right / inset-right from a box
+   * spanning the column); only avatars live in the avatar column, and times
+   * overlay the gap + avatar column (FST-B-28).
+   */
+  --af-text-right: 0px;
+  /* The same edge under the name PIPE's panels (.af-pipe-panel) read. */
+  --af-text-right-inset: var(--af-text-right);
+  /* The tail of a clipped preview fades into the feed's own surface. */
+  --af-code-tail-bg: var(--surface-section);
+  display: flex;
+  flex-direction: column;
+  /*
+   * One right edge: prose measure + 24 px + the rail. TDP-22: 12 px in, so
+   * the feed's text starts where the composer's does.
+   */
+  padding: 12px 12px 16px;
+  container-type: inline-size;
+  font-size: var(--content-prose-size, 14px);
+  color: var(--text-primary);
+}
+
+/*
+ * FST-B-52: the spacing knob, a personal per-GUI-style setting
+ * (`ui.activity.styles.<style>.spacing`): the prose line height, the gap
+ * between paragraphs (and lists, quotes, tables, code blocks), and what is
+ * added to every gap between rows (4 px in a turn, 12 px between turns,
+ * 8 px at dividers; work lines in a strip stay flush). Comfortable is the
+ * default (the operator, 2026-11-23: "just a little bit more vertical
+ * whitespace"); Tight is the earlier density.
+ */
+.af-feed,
+.af-feed[data-spacing='comfortable'] {
+  --af-line-height: 1.6;
+  --af-paragraph-gap: 6px;
+  --af-row-gap: 2px;
+}
+
+.af-feed[data-spacing='tight'] {
+  --af-line-height: 1.5;
+  --af-paragraph-gap: 4px;
+  --af-row-gap: 0px;
+}
+
+.af-feed[data-spacing='relaxed'] {
+  --af-line-height: 1.7;
+  --af-paragraph-gap: 8px;
+  --af-row-gap: 4px;
+}
+
+/* ---- Rows ---------------------------------------------------------------- */
+
+.af {
+  position: relative;
+  display: flow-root;
+  min-width: 0;
+  /* The hover tint reaches 8 px past the text on both sides; the text stays put. */
+  margin-inline: -8px;
+  padding-inline: 8px;
+  border-radius: 8px;
+  transition: background-color var(--af-d-fade) ease-out;
+}
+
+.af:hover:not(:has(.af:hover)) {
+  background: var(--af-hover);
+}
+
+.af .af {
+  margin-inline: -8px;
+}
+
+.af:focus-visible {
+  outline: 2px solid var(--af-d-focus);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* ---- The rail: time, mark (FST-B-34/36/37) ------------------------------ */
+
+/*
+ * In the flow (`data-flow`: a drawn avatar, a pinned time) the rail is a
+ * float at its entry's top-right (prose, bubbles; the text wraps around
+ * it) or the last cell of a work line: `[time] [avatar]`, the avatar's
+ * right edge on the column's edge, so every drawn avatar has one x.
+ * Otherwise it takes no width: an anchor at the entry's top-right for the
+ * hover chip.
+ */
+.af-rail {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+  height: 24px;
+  margin-left: var(--af-rail-gap);
+}
+
+.af-feed .af-rail:not([data-flow]) {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 0;
+  margin: 0;
+}
+
+/* Its anchor: the rail's parent (a header line, a grid, a divider row). */
+.af-feed :has(> .af-rail:not([data-flow])) {
+  position: relative;
+}
+
+/* A sub-agent's card pads 8 px past the text edge: the anchor stays on the edge. */
+.af-feed .af-card > .af-rail:not([data-flow]) {
+  right: 8px;
+}
+
+/* A prose row or a bubble: the rail (first in the DOM) floats right; the text wraps around it. */
+.af-grid {
+  position: relative;
+  display: flow-root;
+}
+
+.af-grid > .af-rail[data-flow] {
+  float: right;
+}
+
+/* A bubble beside a float narrows (a flex row is a BFC); prose lines wrap around it. */
+.af-grid > :not(.af-rail) {
+  min-width: 0;
+}
+
+/* T2 (Slack's avatar slot): a 40 px slot on every entry, the avatar or the hover time in it. */
+.af-feed[data-time-variant='t2'] {
+  --af-text-right: var(--af-slot);
+}
+
+.af-feed[data-time-variant='t2'] .af-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) calc(var(--af-slot) - var(--af-rail-gap));
+  column-gap: var(--af-rail-gap);
+  align-items: start;
+}
+
+.af-feed[data-time-variant='t2'] .af-grid > .af-rail {
+  grid-column: 2;
+  grid-row: 1;
+  margin-left: 0;
+}
+
+.af-feed[data-time-variant='t2'] .af-grid > :not(.af-rail) {
+  grid-column: 1;
+}
+
+.af-feed[data-time-variant='t2'] .af-rail {
+  position: relative;
+  width: calc(var(--af-slot) - var(--af-rail-gap));
+}
+
+.af-feed[data-time-variant='t2'] .af-line > .af-rail,
+.af-feed[data-time-variant='t2'] .af-reply > .af-rail {
+  margin-left: calc(var(--af-rail-gap) - 6px);
+}
+
+/* Prose lines are 21.7 px: centre the rail's 24 px on the first one. */
+.af-rail[data-at='prose'] {
+  margin-top: -1px;
+}
+
+/* A bubble's first text line: 1 px edge + 6 px padding in. */
+.af-rail[data-at='bubble'] {
+  margin-top: 6px;
+}
+
+/*
+ * FST-B-40 / FST-B-49: a human bubble's time sits BELOW the avatar, in the
+ * avatar column (right-aligned on the avatar's right edge, so every avatar
+ * keeps one x), never in front of it. The rail is a column in the flow —
+ * the avatar, a 4 px gap (6 px from the mark's edge), the time — as wide
+ * as the time, 12 px clear of the bubble's border; the row grows to hold
+ * it, so the time is never clipped or drawn over the next entry. Without
+ * an avatar (a continuation message that is the newest) the time takes
+ * the avatar's place.
+ */
+.af-feed:not([data-time-variant='t2']) .af-grid > .af-rail[data-at='bubble'][data-flow] {
+  flex-direction: column-reverse;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 4px;
+  height: auto;
+  margin-left: 12px;
+}
+
+.af-feed:not([data-time-variant='t2'])
+  .af-rail[data-at='bubble'][data-flow][data-marked]
+  > .af-time {
+  height: 16px;
+}
+
+.af-feed:not([data-time-variant='t2'])
+  .af-rail[data-at='bubble'][data-flow][data-marked]
+  > .af-time
+  .af-d-time {
+  line-height: 16px;
+}
+
+/* ---- The disclosure (FST-B-11/24): inline after the subject, turning in place. */
+
+.af-disclosure.af-d-disclosure {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  width: 24px;
+  height: 24px;
+  margin: 0 -6px 0 -4px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--af-work-icon);
+  opacity: 0;
+  transition: opacity var(--af-d-fade) ease-out;
+}
+
+.af-disclosure.af-d-disclosure svg {
+  transition: transform var(--af-d-fade) ease-out;
+}
+
+.af-disclosure.af-d-disclosure[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+
+.af-disclosure.af-d-disclosure:hover {
+  background: var(--af-surface-2);
+  color: var(--text-primary);
+}
+
+.af-disclosure.af-d-disclosure:focus-visible {
+  outline: 2px solid var(--af-d-focus);
+  outline-offset: -2px;
+}
+
+/* The disclosure shows while its row is hovered or focused, and while open. */
+[data-feed-row]:hover > * .af-disclosure,
+[data-feed-row]:focus-within > * .af-disclosure,
+.af-disclosure.af-d-disclosure[aria-expanded='true'] {
+  opacity: 1;
+}
+
+/* …but a nested row's hover shows its own, not its parent's. */
+[data-feed-row]:hover
+  [data-feed-row]:not(:hover):not(:focus-within)
+  .af-disclosure[aria-expanded='false'] {
+  opacity: 0;
+}
+
+.af-disclosure.af-d-disclosure[aria-expanded='true'] {
+  color: var(--text-secondary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .af-disclosure.af-d-disclosure,
+  .af-disclosure.af-d-disclosure svg {
+    transition: none;
+  }
+}
+
+/*
+ * FST-B-28/37: `HH:MM` (the TUI Control Box's format; seconds and the date
+ * in its tooltip), 11 px. In the flow it sits left of the avatar (`t1` run
+ * headers, the newest, `t4`). Off the flow (`t1` continuation entries) it
+ * is an opaque chip on the entry's top-right corner, over the header
+ * line's metadata end (never its disclosure or pipe counters, which sit
+ * left of the metadata), shown on hover / keyboard focus. In `t2` it sits
+ * in the slot (under the avatar when the entry has one). Revealing it is
+ * an opacity change only (0 px shift).
+ */
+.af-time {
+  position: relative;
+  z-index: 1;
+  height: 24px;
+  pointer-events: none;
+}
+
+.af-time .af-d-time {
+  display: block;
+  line-height: 24px;
+  white-space: nowrap;
+}
+
+.af-feed .af-rail:not([data-flow]) > .af-time {
+  position: absolute;
+  top: 2px;
+  right: 0;
+  height: 20px;
+}
+
+/*
+ * FST-B-41: an in-flow rail (a drawn avatar) whose time is not pinned — the
+ * first agent entry after a human message — shows it as the same hover
+ * chip, left of the avatar, taking no width.
+ */
+.af-feed .af-rail[data-flow][data-time-chip]:not([data-at='bubble']) > .af-time {
+  position: absolute;
+  top: 2px;
+  right: calc(100% + 4px);
+  height: 20px;
+}
+
+/* The chip: the popup surface and edge; 11 px text-secondary on it is 6.9:1 dark, 7.6:1 light. */
+.af-feed:not([data-time-variant='t2']) .af-rail[data-time-chip]:not([data-at='bubble']) .af-d-time,
+.af-feed:not([data-time-variant='t2']) .af-rail:not([data-flow]) .af-d-time {
+  padding: 0 6px;
+  line-height: 18px;
+  border-radius: 6px;
+  background: var(--surface-popup);
+  border: 1px solid var(--border-popup);
+}
+
+.af-feed[data-time-variant='t2'] .af-rail > .af-time {
+  top: 0;
+  height: 24px;
+}
+
+.af-feed[data-time-variant='t2'] .af-rail[data-marked] > .af-time {
+  top: 24px;
+}
+
+/* `t4`: after a human's name, part of the bubble's first line. */
+.af-time-inline.af-d-time {
+  margin-right: 6px;
+}
+
+/* `t3`: a quiet centred divider where more than 5 min pass between entries. */
+.af-time-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 20px;
+  margin-top: 8px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.af-time-divider::before,
+.af-time-divider::after {
+  content: '';
+  flex: 1 1 0;
+  height: 1px;
+  background: var(--af-edge);
+}
+
+/*
+ * Which times show (FST-21/22, FST-B-28): the newest top-level entry's, and
+ * the entry's OWN time only — the innermost row under the pointer, or the
+ * innermost row holding KEYBOARD focus (:focus-visible; a mouse click on a
+ * disclosure leaves focus behind and must not pin the time). A hot row never
+ * reveals the times of the rows nested in it (group members, an executive
+ * turn's entries, open panels). This overrides feed-detail.css's generic
+ * descendant reveal.
+ */
+[data-activity-feed] .af-feed .af-d-time:not([data-newest]) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+[data-activity-feed]
+  .af-feed
+  [data-feed-row]:is(
+    :hover:not(:has([data-feed-row]:hover)),
+    :focus-visible,
+    :has(:focus-visible):not(:has([data-feed-row]:focus-visible, [data-feed-row] :focus-visible))
+  )
+  .af-d-time {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+[data-activity-feed]
+  .af-feed
+  [data-feed-row]:is(
+    :hover:not(:has([data-feed-row]:hover)),
+    :focus-visible,
+    :has(:focus-visible):not(:has([data-feed-row]:focus-visible, [data-feed-row] :focus-visible))
+  )
+  [data-feed-row]
+  .af-d-time:not([data-newest]) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* The tooltip (full date and time) only while the time is shown. */
+.af-time .af-d-time[data-newest] {
+  pointer-events: auto;
+}
+
+.af-corner,
+.af-mark {
+  display: inline-flex;
+  min-width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  align-items: center;
+  /* A person mark wider than 24 px (FST-B-42) grows leftward: every avatar keeps one right x. */
+  justify-content: flex-end;
+}
+
+/* A model mark (20 px) stays centred in the 24 px column. */
+.af-mark:has(> [data-testid='activity-model-mark']) {
+  justify-content: center;
+}
+
+/*
+ * Avatars (FST-31, R4 iteration 2): 20 px, a tinted fill and a 1.5 px ring
+ * in the author colour at full strength (every --author-* is >= 4.6:1 on
+ * the page, section, card and hover surfaces in every theme, so the ring is
+ * >= 3:1); the glyph leans toward --text-primary; the model tier
+ * keeps its ring style (double large, solid standard, dashed small).
+ */
+.af-mark [data-testid='activity-model-mark'],
+.af-mark [data-testid='activity-person-mark'] {
+  box-sizing: border-box !important;
+  width: 20px !important;
+  height: 20px !important;
+  min-width: 20px !important;
+  border-width: 1.5px !important;
+  border-color: var(--af-author, var(--author-agent)) !important;
+  background: color-mix(
+    in oklch,
+    var(--af-author, var(--author-agent)) 18%,
+    var(--surface-page)
+  ) !important;
+}
+
+.af-mark [data-testid='activity-model-mark'] {
+  color: color-mix(
+    in oklch,
+    var(--af-author, var(--author-agent)) 65%,
+    var(--text-primary)
+  ) !important;
+}
+
+.af-mark [data-testid='activity-model-mark'] svg {
+  width: 13px;
+  height: 13px;
+}
+
+.af-mark [data-testid='activity-model-mark'][data-tier='large'] {
+  box-shadow:
+    0 0 0 1.5px var(--surface-page),
+    0 0 0 3px var(--af-author, var(--author-agent)) !important;
+}
+
+/*
+ * FST-B-42: a person's mark is a rounded box sized for two initials — 20 px
+ * tall like the model marks, at least 20 px wide, 3 px of padding either
+ * side of the letters, so "ZM", "CC" and "WW" clear the ring at 11 px.
+ */
+.af-mark [data-testid='activity-person-mark'] {
+  width: auto !important;
+  padding: 0 3px !important;
+  border-radius: 6px !important;
+  letter-spacing: 0 !important;
+  color: var(--af-author) !important;
+}
+
+/* ---- Prose (agent turns, FST-B-2) ---------------------------------------- */
+
+.af-prose {
+  font-size: var(--content-prose-size, 14px);
+}
+
+/* FST-B-46: the content prose size; FST-B-52: the line height of the spacing knob. */
+.af-prose .ah-markdown {
+  font-size: var(--content-prose-size, 14px) !important;
+  line-height: var(--af-line-height, var(--content-prose-line, 1.55)) !important;
+}
+
+.af-prose--sub,
+.af-prose--sub .ah-markdown {
+  font-size: 13px !important;
+  color: var(--text-secondary);
+}
+
+.af-prose--thought .ah-markdown {
+  font-size: 13px !important;
+  font-style: italic;
+  color: var(--text-secondary);
+}
+
+.af-prose .ah-markdown h1 {
+  font-size: 16px;
+}
+.af-prose .ah-markdown h2 {
+  font-size: 15px;
+}
+.af-prose .ah-markdown h3 {
+  font-size: 14px;
+}
+.af-prose .ah-markdown :is(p, ul, ol, blockquote, table, .md-code, .md-table-wrap) {
+  margin-top: var(--af-paragraph-gap, 4px);
+  margin-bottom: var(--af-paragraph-gap, 4px);
+}
+.af-prose .ah-markdown ul {
+  list-style: disc;
+}
+.af-prose .ah-markdown ol {
+  list-style: decimal;
+}
+.af-prose .ah-markdown :is(ul, ol) {
+  padding-left: 20px;
+}
+.af-prose .ah-markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin-top: 8px;
+  margin-bottom: 4px;
+}
+.af-prose .ah-markdown > :first-child {
+  margin-top: 0;
+}
+.af-prose .ah-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.af-completed {
+  float: left;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21.7px;
+  margin-right: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--status-success-text);
+}
+
+/* ---- Bubbles (FST-B-1, FST-B-4) ------------------------------------------ */
+
+/*
+ * FST-B-14: every human bubble ends at the time slot, its right edge on the
+ * avatar column; as wide as its text needs, up to the whole text column (no
+ * cap of its own). The corner nearest the avatar is the small one.
+ */
+.af-bubble-row {
+  display: flex;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.af-bubble {
+  display: flow-root;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 12px;
+  border-radius: 12px;
+  border-top-right-radius: 4px;
+  background: color-mix(in oklch, var(--af-author) 8%, transparent);
+  border: 1px solid color-mix(in oklch, var(--af-author) 32%, transparent);
+}
+
+/* The question stays the agent's: left, its tail on the left. */
+.af-bubble-row--question {
+  justify-content: flex-start;
+}
+
+.af-bubble-row--question .af-bubble {
+  border-top-right-radius: 12px;
+  border-top-left-radius: 4px;
+}
+
+.af-question-close {
+  float: right;
+  margin: -1px -6px 0 8px;
+}
+
+.af-bubble-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.af-bubble .af-prose {
+  max-width: none;
+}
+
+/* `t4`: the time and the first paragraph share one line (FST-B-38). */
+.af-bubble > .af-prose,
+.af-bubble > .af-prose > .ah-markdown,
+.af-bubble > .af-prose > .ah-markdown > p:first-child {
+  display: inline;
+}
+
+.af-question {
+  background: var(--question-bg);
+  border-color: var(--question-border);
+}
+
+.af-question[data-answered] {
+  border-color: color-mix(in oklch, var(--question-border) 65%, transparent);
+}
+
+.af-question-label {
+  float: left;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 21.7px;
+  margin-right: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.af-question-label::before {
+  content: '?';
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--question-edge);
+  color: var(--surface-page);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.af-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+
+.af-choice {
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-interactive);
+  background: var(--af-surface-2);
+  font-size: 13px;
+  color: var(--text-primary);
+  text-align: left;
+}
+
+.af-choice[data-recommended] {
+  border-color: var(--question-edge);
+}
+
+.af-choice:not(:disabled):hover {
+  background: var(--af-hover);
+}
+
+.af-choice:disabled {
+  opacity: 0.75;
+}
+
+.af-answered {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* ---- Work strip (FST-B-3) ------------------------------------------------ */
+
+.af-strip {
+  margin-left: 2px;
+  padding-left: 12px;
+  border-left: 2px solid var(--af-guide);
+}
+
+.af-strip[data-sub] {
+  margin-left: 14px;
+}
+
+/* A line row: a 24 px header, then what it shows. */
+.af-card {
+  border-radius: 8px;
+  margin: 0 -8px;
+  padding: 0 8px;
+}
+
+.af-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 24px;
+  font-size: 13px;
+  color: var(--af-work-fg);
+  cursor: pointer;
+  transition: color var(--af-d-fade) ease-out;
+}
+
+/* The metadata ends at the text edge: the line's 6 px gap is part of the rail gap. */
+.af-line > .af-rail {
+  margin-left: calc(var(--af-rail-gap) - 6px);
+}
+
+/* FST-B-9: an open line is one contained surface; details and raw nest in it. */
+/*
+ * One right edge (R4 iteration 3): an open line's surface ends at the text
+ * edge (--af-text-right in from the column's right), like the bubbles and
+ * prose; its time and avatar stay outside it, in their slots.
+ */
+.af:not([data-af-level='0']) > .af-strip > .af-card,
+.af:not([data-af-level='0']) > .af-card {
+  position: relative;
+  isolation: isolate;
+  padding-bottom: 8px;
+  margin-bottom: 4px;
+}
+
+.af:not([data-af-level='0']) > .af-strip > .af-card::before,
+.af:not([data-af-level='0']) > .af-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 var(--af-text-right) 0 0;
+  z-index: -1;
+  border-radius: 8px;
+  background: var(--af-surface);
+  box-shadow: inset 0 0 0 1px var(--af-edge);
+  pointer-events: none;
+}
+
+/* An open prose row or bubble: its ladder is the one surface. */
+.af-box {
+  margin: 6px -8px 2px;
+  padding: 0 8px 8px;
+  border-radius: 8px;
+  background: var(--af-surface);
+  box-shadow: inset 0 0 0 1px var(--af-edge);
+}
+
+.af-box:empty {
+  display: none;
+}
+
+.af-lead {
+  display: inline-flex;
+  width: 14px;
+  height: 24px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  color: var(--af-work-icon);
+}
+
+.af-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--af-dot-ok);
+}
+
+/*
+ * A failure is a cross, not only a red dot (colour is never the only cue,
+ * WUI-HF-6): the same glyph on a call's line and on a group's, beside the
+ * `exit N` / `N failed` word in --status-error-text.
+ */
+.af-dot[data-state='failed'] {
+  width: 10px;
+  height: 10px;
+  border-radius: 0;
+  background: var(--status-error);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M2 2l6 6M8 2 2 8'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+
+.af-dot[data-state='running'] {
+  background: var(--status-active);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--status-active) 22%, transparent);
+  animation: af-pulse 1.4s ease-in-out infinite;
+}
+
+.af-dot[data-state='group'] {
+  background: transparent;
+  border: 1.5px solid var(--af-work-icon);
+}
+
+@keyframes af-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .af-dot[data-state='running'] {
+    animation: none;
+  }
+}
+
+.af-verb {
+  flex-shrink: 0;
+  /* One weight for every work-row title (verbs, tools, groups): dimming reads evenly. */
+  font-weight: 500;
+  color: inherit;
+}
+
+.af-subject {
+  display: flex;
+  min-width: 0;
+  flex-shrink: 4;
+  overflow: hidden;
+  white-space: pre;
+}
+
+.af-mono {
+  font-family: var(--font-jetbrains-mono);
+  font-size: var(--content-code-size, 12.5px);
+}
+
+.af-subject.af-mono {
+  color: inherit;
+}
+
+/* The completion closes the session: a hairline above it, the summary below. */
+[data-row-kind='completed'] {
+  margin-top: 4px !important;
+  padding-top: 8px;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  background-image: linear-gradient(var(--af-edge), var(--af-edge));
+  background-size: calc(100% - 16px) 1px;
+  background-position: 8px 0;
+  background-repeat: no-repeat;
+}
+
+.af-line > .truncate {
+  flex-shrink: 4;
+}
+
+.af-fill {
+  flex: 1;
+  min-width: 8px;
+}
+
+.af-detail {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-content: flex-start;
+  width: var(--af-meta);
+  height: 24px;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 24px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.af-add {
+  color: var(--status-success-text);
+}
+.af-del {
+  color: var(--status-error-text);
+}
+.af-fail {
+  color: var(--status-error-text);
+  font-weight: 600;
+}
+
+/* Output under the header: 12.5 mono / 1.5, the connector on the first line. */
+.af-out {
+  padding: 0 0 2px 20px;
+  font-family: var(--font-jetbrains-mono);
+  font-size: var(--content-code-size, 12.5px);
+  line-height: 18px;
+  color: var(--af-output);
+}
+
+.af-more {
+  margin-left: 8px;
+  padding: 4px 0;
+  margin-top: -4px;
+  margin-bottom: -4px;
+  font-family: var(--font-manrope, inherit);
+  font-size: 12px;
+  font-style: normal;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.af-more:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+/* The ladder inside an open line, or under a prose row / bubble. */
+.af-ladder > :first-child {
+  margin-top: 8px;
+}
+
+.af-sub-steps {
+  margin-top: 2px;
+}
+
+.af-members {
+  margin: 2px 0 0 6px;
+  padding-left: 10px;
+  border-left: 1px solid var(--af-edge);
+}
+
+/* ---- Dividers (FST-B-5) -------------------------------------------------- */
+
+.af-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 24px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.af-divider::before,
+.af-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--af-edge);
+}
+
+.af-divider-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 70%;
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+button.af-divider-label:hover {
+  background: var(--af-hover);
+  color: var(--text-primary);
+}
+
+.af-tech {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 20px;
+  font-family: var(--font-jetbrains-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.af-line.af-tech {
+  height: 20px;
+}
+
+.af-tech .af-rail {
+  margin-top: -2px;
+  margin-bottom: -2px;
+}
+
+.af-tech-text {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.af-qmark::before {
+  content: '?';
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 1.5px solid var(--question-edge);
+  color: var(--question-fg);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+/* ---- A question's folded answer (FST-B-4: the answer once) --------------- */
+
+.af-reply {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 0 4px;
+}
+
+.af-reply-elbow {
+  flex-shrink: 0;
+  width: 10px;
+  height: 12px;
+  margin: 0 0 0 6px;
+  border-left: 1.5px solid var(--af-guide);
+  border-bottom: 1.5px solid var(--af-guide);
+  border-bottom-left-radius: 6px;
+}
+
+.af-reply-bubble {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 3px 12px;
+  border-radius: 14px;
+  background: color-mix(in oklch, var(--af-author) 8%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--af-author) 28%, transparent);
+  font-size: 13px;
+  line-height: 22px;
+  color: var(--text-primary);
+}
+
+.af-reply-mark {
+  width: 22px;
+  height: 22px;
+}
+
+.af-reply-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.af-reply .af-time .af-d-time {
+  line-height: 24px;
+}
+
+.af-reply-rail {
+  margin-top: 2px;
+}
+
+.af-choice[data-chosen] {
+  border-color: var(--status-success);
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+/* ---- Iteration 3: geometry ----------------------------------------------- */
+
+/*
+ * Prose, bubbles and questions: the turn box is the prose measure + 24 px,
+ * and its time and mark sit on that box's right edge (FST-B-8), not on the
+ * column's. Work lines (the strips) use the whole column, so they truncate
+ * only against the real width.
+ */
+
+@container (max-width: 520px) {
+  .af {
+    --af-meta: 112px;
+  }
+}
+
+/* The overall result leads; a recovered chain's failed stage is a note. */
+.af-warn {
+  color: var(--status-warning-text);
+  font-weight: 600;
+}
+
+/*
+ * FST-B-31: no "stronger first line" on a turn's opening entry. The rule hit
+ * the whole first paragraph (reflow makes it one block), so the agent's
+ * first message after the user read as accidental bold. Prose keeps the
+ * prose weight; only the agent's own `**span**` is strong.
+ */
+
+@container (min-width: 640px) {
+  .af {
+    --af-meta: 184px;
+  }
+}
+
+/* ---- Round 4 ------------------------------------------------------------- */
+
+/*
+ * FST-B-16/17: a collapsed work row is quieter than the prose; hovering or
+ * focusing it, or opening it, restores full contrast. Status cues (failed,
+ * running, diff counts) keep their own colours at every state.
+ */
+[data-feed-row]:hover > * > .af-line,
+[data-feed-row]:hover > * > * > .af-line,
+[data-feed-row]:focus-within > * > .af-line,
+[data-feed-row]:focus-within > * > * > .af-line,
+.af:not([data-af-level='0']) > .af-card > .af-line,
+.af:not([data-af-level='0']) > .af-strip > .af-card > .af-line {
+  color: var(--text-primary);
+}
+
+/* …a nested row's hover lights its own line, not its parent's. */
+[data-feed-row]:hover [data-feed-row]:not(:hover):not(:focus-within)[data-af-level='0'] .af-line {
+  color: var(--af-work-fg);
+}
+
+[data-feed-row]:hover > * .af-line .af-lead,
+[data-feed-row]:focus-within > * .af-line .af-lead,
+.af:not([data-af-level='0']) .af-line .af-lead {
+  color: var(--text-secondary);
+}
+
+.af-line .af-detail {
+  color: inherit;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .af-line {
+    transition: none;
+  }
+}
+
+/* Output under a line (FST-B-24): one code block, its gutter at rest and open. */
+.af-out {
+  position: relative;
+  padding: 0 0 2px 20px;
+}
+
+.af-out::before {
+  content: '';
+  position: absolute;
+  left: 7px;
+  top: 0;
+  width: 8px;
+  height: 9px;
+  border-left: 1.5px solid var(--af-guide);
+  border-bottom: 1.5px solid var(--af-guide);
+  border-bottom-left-radius: 4px;
+}
+
+.af-out .af-code {
+  color: var(--af-output);
+}
+
+.af:not([data-af-level='0']) > .af-card .af-out .af-code,
+.af:not([data-af-level='0']) > .af-strip > .af-card .af-out .af-code {
+  color: var(--text-primary);
+}
+
+/*
+ * FST-B-35: a numbered block needs no connector or indent of its own — its
+ * gutter starts at the row's text edge (the lead's x), so with 1–2 digit
+ * numbers the code starts at about the subject's x; the gutter's hairline
+ * carries the "under this line" structure.
+ */
+.af-out:has(> .af-code) {
+  padding-left: 0;
+}
+
+.af-out:has(> .af-code)::before {
+  content: none;
+}
+
+.af-out-more {
+  display: flex;
+  align-items: center;
+  height: 18px;
+  padding-left: 0;
+}
+
+/* An 18 px line, a 24 px target. */
+.af-out-more .af-more {
+  margin: -3px 0;
+  padding: 3px 0;
+  line-height: 18px;
+}
+
+.af-diff-out .af-code {
+  border: 1px solid var(--af-edge);
+  border-radius: 6px;
+  overflow: hidden;
+  color: var(--text-secondary);
+}
+
+/*
+ * FST-B-48: a Compact group's title is the most detailed candidate of its
+ * ladder that fits the line (FitTitle). The wrap takes the line's free
+ * space (the title then the chevron inside it); the candidates are measured
+ * once in an invisible, inert copy; only the last one is cut with an ellipsis.
+ */
+.af-fit-wrap {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  min-width: 0;
+}
+
+.af-fit {
+  position: relative;
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.af-fit-shown {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.af-fit-measure {
+  position: absolute;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.af-fit-candidate {
+  display: block;
+  width: max-content;
+  white-space: nowrap;
+}
+
+.af-fit-verb {
+  font-weight: 500;
+}
+
+/* A file name, a pattern or a command name: the code face. */
+.af-fit-name {
+  font-family: var(--font-jetbrains-mono);
+  font-size: var(--content-code-size, 12.5px);
+}
+
+/* A full command line (production's CommandLine) inline in the sentence, on one line. */
+.af-fit-cmd {
+  display: inline-flex;
+  vertical-align: baseline;
+  max-width: none;
+}
+
+.af-fit-cmd > div,
+.af-fit-cmd > div > div {
+  display: inline;
+  white-space: pre !important;
+}
+
+.af-line:has(> .af-fit-wrap) > .af-detail {
+  width: auto;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+/* The row context menu and the toast (portalled: global, on the popup surface). */
+.af-menu {
+  position: fixed;
+  z-index: 60;
+  width: 220px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--surface-popup);
+  border: 1px solid var(--border-popup);
+  box-shadow: var(--shadow-popup);
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.af-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 6px;
+  text-align: left;
+}
+
+.af-menu-item:hover,
+.af-menu-item:focus-visible {
+  background: var(--surface-hover);
+  outline: none;
+}
+
+.af-menu-item:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--brand-primary);
+}
+
+.af-menu-icon {
+  display: inline-flex;
+  width: 14px;
+  color: var(--brand-primary);
+}
+
+.af-menu-hint {
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-jetbrains-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.af-toast-host {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  z-index: 70;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.af-toast {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--surface-popup);
+  border: 1px solid var(--border-popup);
+  box-shadow: var(--shadow-popup);
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.af-toast-icon {
+  display: inline-flex;
+  color: var(--brand-primary);
+}
+
+/* ---- Executive (FST-B-19): the turn summary, then one quiet row ---------- */
+
+/* The summary: its own quiet surface, framed by the one hairline (FST-B-19;
+   no coloured left rail: Design-System.md, "No left-edge accent bars"). */
+.af-exec-body {
+  padding: 10px 14px 10px 12px;
+  border: 1px solid var(--af-edge);
+  border-radius: 8px;
+}
+
+/* The avatar on the heading's first line (17 px / 24 px, 10 px in). */
+.af-exec .af-rail[data-at='prose'] {
+  margin-top: 10px;
+}
+
+.af[data-executive] .af-prose--exec .ah-markdown > h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  line-height: 24px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: var(--text-heading);
+}
+
+.af-prose--exec .ah-markdown a {
+  color: var(--brand-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.af-prose--exec .ah-markdown table {
+  margin: 8px 0;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Header and body cells share one padding: nothing sits flush on the table's edge. */
+.af-prose--exec .ah-markdown :is(th, td) {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--af-edge);
+  text-align: left;
+  vertical-align: top;
+}
+
+.af-prose--exec .ah-markdown th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+/* At narrow widths the table reflows: the command on its own line, result and time under it. */
+@container (max-width: 560px) {
+  .af-prose--exec .ah-markdown :is(table, thead, tbody, tr) {
+    display: block;
+  }
+  .af-prose--exec .ah-markdown thead {
+    display: none;
+  }
+  .af-prose--exec .ah-markdown tr {
+    padding: 4px 0;
+    border-bottom: 1px solid var(--af-edge);
+  }
+  .af-prose--exec .ah-markdown td {
+    display: inline;
+    padding: 0 12px 0 0;
+    border: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .af-prose--exec .ah-markdown td:first-child {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-primary);
+  }
+}
+
+/* The result column: right-aligned under a right-aligned header. */
+.af-prose--exec .ah-markdown :is(th, td):last-child {
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* A failed step's result (the summary writes it bold): the error tone (FST-B-18). */
+.af-prose--exec .ah-markdown td:last-child strong {
+  font-weight: 600;
+  color: var(--status-error-text);
+}
+
+/* A nested open row inside an open group: a tint, not a second frame. */
+.af-members .af:not([data-af-level='0']) > .af-card::before,
+.af-members .af:not([data-af-level='0']) > .af-strip > .af-card::before {
+  background: var(--af-surface-2);
+  box-shadow: none;
+}
+
+/* Content under a line (code, diffs, stages, thoughts, reports) ends at the text edge. */
+.af-card > .af-out,
+.af-card > pre,
+.af-card > .pl-5,
+.af-card > .pb-1 {
+  margin-right: var(--af-text-right);
+}
+
+.af-exec-expand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  margin: 4px 0 0 4px;
+  padding: 0 8px 0 4px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.af-exec-expand:hover {
+  background: var(--af-hover);
+  color: var(--text-primary);
+}
+
+.af-exec-expand:focus-visible {
+  outline: 2px solid var(--af-d-focus);
+  outline-offset: 1px;
+}
+
+.af-exec-chevron {
+  transition: transform var(--af-d-fade) ease-out;
+}
+
+.af-exec-expand[aria-expanded='true'] .af-exec-chevron {
+  transform: rotate(90deg);
+}
+
+/* The opened turn: indented under a rail, so where it ends is plain. */
+/* The opened turn, below its summary and the expand row: indented under a rail. */
+.af-exec-entries {
+  display: flex;
+  flex-direction: column;
+  margin: 2px 0 8px 9px;
+  padding: 2px 0 4px 13px;
+  border-left: 2px solid var(--af-guide);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .af-exec-chevron {
+    transition: none;
+  }
+}
+
+/* A plain command (production's CommandLine): one line, an ellipsis at the end. */
+.af-subject.af-shell {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
+.af-mark [data-testid='activity-model-mark'] svg {
+  stroke-width: 1.7;
+}
+
+/* ---- A sub-agent's prompt and response (FST-B-44) ------------------------ */
+
+.af-sub-io {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 4px;
+}
+
+.af-sub-label {
+  margin-top: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.af-sub-io > .af-sub-label:first-child {
+  margin-top: 2px;
+}
+
+/* Open content is not dimmed (FST-B-17): prompt and response read at the prose colour. */
+.af-sub-io .af-prose--sub,
+.af-sub-io .af-prose--sub .ah-markdown {
+  color: var(--text-primary);
+}
+
+/* ---- The page's cards and the fork ---------------------------------------- */
+
+/* A row drawn as the page's production card (an open question, a plan, a
+   sub-agent's events): the card's own surface, the feed's rhythm around it. */
+.af[data-card] {
+  padding-block: 2px;
+}
+
+/* Rows after a chosen fork point (the branch insertion points). */
+.af[data-dimmed] {
+  opacity: 0.45;
+}
+
+/* A page card inside the feed (FST-B-54): the card's own look, the feed's column. */
+.af-page-card {
+  min-width: 0;
+}
+
+/* The running session's Stop at the end of the feed (the hero card's). */
+.af-running {
+  display: flex;
+  padding-inline: 12px;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.af-running-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--status-active);
+  animation: af-pulse 1.6s ease-in-out infinite;
+}
+
+.af-running-stop {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-interactive);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.af-running-stop:hover {
+  border-color: var(--status-error);
+  color: var(--status-error-text);
+}
+
+.af-running-stop:focus-visible {
+  outline: 2px solid var(--af-d-focus, var(--brand-primary));
+  outline-offset: 1px;
+}
+
+@keyframes af-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .af-running-dot {
+    animation: none;
+  }
+}
+
+/* Jump to latest (FEED-51), while the reader is scrolled up: a 32 px round
+   button in the feed's bottom-right corner, clear of the scrollbar (10 px),
+   small so it covers little of the rows (the operator, 2026-11-23). Opaque on
+   the popup surface; the count of events that arrived since is a badge on
+   its corner. */
+.af-jump {
+  position: absolute;
+  right: 20px;
+  bottom: 12px;
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-popup);
+  background: var(--surface-popup);
+  color: var(--brand-primary);
+  box-shadow: var(--shadow-popup);
+  cursor: pointer;
+}
+
+.af-jump:hover {
+  border-color: var(--brand-primary);
+}
+
+.af-jump:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+
+.af-jump-count {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--brand-primary);
+  color: var(--text-inverse);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The row a seek brought to the top, outlined briefly (TDP-AREQ7). */
+.af[data-seek] {
+  outline: 2px solid color-mix(in oklch, var(--brand-primary) 60%, transparent);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+/* Text with clickable file paths (M6): the raw text, its line breaks kept. */
+.af-linked {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: var(--af-line-height, 1.55);
+}

@@ -1,6 +1,6 @@
 # Core forge provider fixtures
 
-Two consumer plugins for `tests/core-providers.test.ts` (protocol 1.4 core
+Two consumer plugins for `tests/core-providers.test.ts` (protocol 1.5 core
 providers, PMON-M4). Each lists the `forge.provider` providers for a GitHub
 repository, calls `core:github`'s `compareRefs` through the broker, and pushes
 one web frame: the JSON of its tenant, the providers it was offered, the

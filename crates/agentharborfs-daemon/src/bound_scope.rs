@@ -44,6 +44,13 @@ pub enum BoundRefusal {
     /// `branch.create` naming a path policy or workspace prefix: a child
     /// takes its parent's.
     PolicyInherited,
+    /// `branch.delete` or `close_session` naming the caller's own branch: a
+    /// branch cannot change its own details.
+    OwnBranchImmutable,
+    /// A daemon-wide request (`interpose.set`, `backstore.*`,
+    /// `snapshot.export` and its release, `daemon_state.*`): none of them
+    /// is a request about the caller's own subtree.
+    DaemonScope(&'static str),
 }
 
 impl BoundRefusal {
@@ -59,6 +66,12 @@ impl BoundRefusal {
             BoundRefusal::PolicyInherited => "branch_policy_inherited: a branch created from \
                  a bound connection takes its parent's path policy and workspace prefix"
                 .to_string(),
+            BoundRefusal::OwnBranchImmutable => "own_branch_immutable: a bound connection cannot \
+                 delete or close its own branch; only a strict descendant"
+                .to_string(),
+            BoundRefusal::DaemonScope(what) => {
+                format!("daemon_scope_refused: {what} is a daemon-wide request")
+            }
         }
     }
 }
@@ -145,5 +158,7 @@ mod tests {
         assert!(BoundRefusal::Rebind("x").message().starts_with("bound_connection_rebind"));
         assert!(BoundRefusal::OutsideScope.message().starts_with("outside_branch_scope"));
         assert!(BoundRefusal::PolicyInherited.message().starts_with("branch_policy_inherited"));
+        assert!(BoundRefusal::OwnBranchImmutable.message().starts_with("own_branch_immutable"));
+        assert!(BoundRefusal::DaemonScope("x").message().starts_with("daemon_scope_refused"));
     }
 }

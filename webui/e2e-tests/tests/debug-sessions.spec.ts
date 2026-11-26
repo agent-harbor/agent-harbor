@@ -22,7 +22,7 @@ test.describe('Debug: Session Data', () => {
       }
     });
 
-    await page.goto('/');
+    await page.goto('/dashboard');
     await page.waitForTimeout(3000); // Wait for any async loading
 
     // Check what's in the DOM

@@ -9,7 +9,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 These are real recorded sessions for the Storybook stand-ins of the task page's
 centre column, with one set of files per mode: GUI (the activity feed), TUI (the
-terminal replay) and RAW LLM (the LLM traffic). Each is one run of a scenario
+terminal replay) and LLM (the LLM traffic). Each is one run of a scenario
 file. A single run of the production pipeline produces all three modes, and only
 the model is mocked.
 
@@ -95,7 +95,7 @@ credentials. Each run takes about a minute and works as follows:
    scenario's `userInputs` into the composer at its `relativeTime`, waits for
    each turn, and quits the agent with its own command (`/quit`, `/exit`) after
    the last one. The recorder keeps the proxy's traffic too, so the GUI, TUI
-   and RAW LLM come from one run. The agent's key is the runner's placeholder,
+   and LLM come from one run. The agent's key is the runner's placeholder,
    which the forwarding proxy maps to `test-key-main_agent`. The first run
    compiles that test crate.
 4. `ah session import` converts the agent's native session file to AHR, which
@@ -113,16 +113,16 @@ that directory without recording again.
 
 ## Files in each recording
 
-| File                         | Mode    | Shape (consumer)                                                                                                                                                                                                                                                                                                                                                                      |
-| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pty-sse.json`               | TUI     | Array of the `data` payloads of the `event: pty` frames that `GET /api/v1/sessions/{id}/pty` streams: `{type:"terminal",encoding:"base64",data,timestamp}` and `{type:"terminal_resize",cols,rows,timestamp}`. `TerminalPanel`'s `playRecording()` reads `type`, `data`, `cols` and `rows`. Records written within 50 ms are joined into one frame.                                   |
-| `terminal.cast`              | TUI     | The same bytes as asciicast v2, for asciinema-player or eyeballing.                                                                                                                                                                                                                                                                                                                   |
-| `keyframes.json`             | TUI     | The terminal's keyframes over `pty-sse.json` (a screen every 2 s or 64 KB, `crates/ah-recorder/src/bin/ahr_keyframes.rs`): the stand-in's `GET …/recording/keyframes` for the strip's scrub (TDP-AREQ7).                                                                                                                                                                              |
-| `events.feed.json`           | GUI     | `SessionEvent[]` in the TypeScript union of `js-libs/rest-client/src/types.ts` (`thinking`, `tool_execution`, `file_edit`, `diff`, `file_read`, `user_input`, `llm_request`, `sub_agent`, `log`, `orchestration`, `turn_complete`, `status`). This is what `convertSessionEventToCard` renders today, and it is a drop-in for `TaskDetailsFixture.events`.                            |
-| `events.wire.json`           | GUI     | The same session as the server publishes it on `GET /api/v1/sessions/{id}/events` (SSE `event: session`): the AHR session-event payloads, with `timestamp` in ms as `public_session_event_json` sets it. Its types are `thought`, `tool_use`, `tool_result`, `llm_request`, `llm_usage`, `user_input`, `log`, `orchestration` and `session_activity_observation`.                     |
-| `llm-traffic.list.json`      | RAW LLM | `LlmTrafficList`, the response of `GET …/llm-traffic`, produced by the production assembler (`ah session traffic --ahr --list`). It includes `availability` (`LlmTrafficAvailability`).                                                                                                                                                                                               |
-| `llm-traffic.exchanges.json` | RAW LLM | `{ [exchangeId]: LlmTrafficExchangeDetail }`, the responses of `GET …/llm-traffic/exchanges/{id}`, with `summary`, `request` and `response` (`headers` and `body`), and the parsed `conversation` and `responseContent` the real assembler builds at record time (`ah --json session traffic --ahr … --list --details`; an `ah` without `--details` leaves them out, with a warning). |
-| `meta.json`                  | all     | The scenario, agent and `ah` versions, a tally of event types, the files edited, the trims applied, and the size of every file.                                                                                                                                                                                                                                                       |
+| File                         | Mode | Shape (consumer)                                                                                                                                                                                                                                                                                                                                                                      |
+| ---------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pty-sse.json`               | TUI  | Array of the `data` payloads of the `event: pty` frames that `GET /api/v1/sessions/{id}/pty` streams: `{type:"terminal",encoding:"base64",data,timestamp}` and `{type:"terminal_resize",cols,rows,timestamp}`. `TerminalPanel`'s `playRecording()` reads `type`, `data`, `cols` and `rows`. Records written within 50 ms are joined into one frame.                                   |
+| `terminal.cast`              | TUI  | The same bytes as asciicast v2, for asciinema-player or eyeballing.                                                                                                                                                                                                                                                                                                                   |
+| `keyframes.json`             | TUI  | The terminal's keyframes over `pty-sse.json` (a screen every 2 s or 64 KB, `crates/ah-recorder/src/bin/ahr_keyframes.rs`): the stand-in's `GET …/recording/keyframes` for the strip's scrub (TDP-AREQ7).                                                                                                                                                                              |
+| `events.feed.json`           | GUI  | `SessionEvent[]` in the TypeScript union of `js-libs/rest-client/src/types.ts` (`thinking`, `tool_execution`, `file_edit`, `diff`, `file_read`, `user_input`, `llm_request`, `sub_agent`, `log`, `orchestration`, `turn_complete`, `status`). This is what `convertSessionEventToCard` renders today, and it is a drop-in for `TaskDetailsFixture.events`.                            |
+| `events.wire.json`           | GUI  | The same session as the server publishes it on `GET /api/v1/sessions/{id}/events` (SSE `event: session`): the AHR session-event payloads, with `timestamp` in ms as `public_session_event_json` sets it. Its types are `thought`, `tool_use`, `tool_result`, `llm_request`, `llm_usage`, `user_input`, `log`, `orchestration` and `session_activity_observation`.                     |
+| `llm-traffic.list.json`      | LLM  | `LlmTrafficList`, the response of `GET …/llm-traffic`, produced by the production assembler (`ah session traffic --ahr --list`). It includes `availability` (`LlmTrafficAvailability`).                                                                                                                                                                                               |
+| `llm-traffic.exchanges.json` | LLM  | `{ [exchangeId]: LlmTrafficExchangeDetail }`, the responses of `GET …/llm-traffic/exchanges/{id}`, with `summary`, `request` and `response` (`headers` and `body`), and the parsed `conversation` and `responseContent` the real assembler builds at record time (`ah --json session traffic --ahr … --list --details`; an `ah` without `--details` leaves them out, with a warning). |
+| `meta.json`                  | all  | The scenario, agent and `ah` versions, a tally of event types, the files edited, the trims applied, and the size of every file.                                                                                                                                                                                                                                                       |
 
 ### What was trimmed or changed
 
@@ -138,7 +138,7 @@ that directory without recording again.
 - **Streamed responses:** consecutive SSE delta events are merged into one.
   This covers OpenAI `response.*.delta` and Anthropic `content_block_delta`.
   The accumulated text is unchanged, and `meta.json` has the count.
-- **Wire events:** recorder `llm_traffic` chunks are dropped because RAW LLM
+- **Wire events:** recorder `llm_traffic` chunks are dropped because LLM
   carries them. So are the importer's debug logs, which are the native records
   verbatim, and the recorder's placeholder tool results ("protocol tool result
   accepted for snapshot"). Strings over 4000 characters are cut.
@@ -197,7 +197,7 @@ The three kinds with no fixture are missing for these reasons:
 ### AHR session-event types (wire)
 
 These types are present: `user_input`, `thought`, `tool_use`, `tool_result`,
-`llm_request`, `llm_usage`, `llm_traffic` (in RAW LLM), `log`, `orchestration`
+`llm_request`, `llm_usage`, `llm_traffic` (in LLM), `log`, `orchestration`
 (`monitoring_capabilities`) and `session_activity_observation`.
 
 `ah agent record` alone does not emit the following, because the daemon or the
@@ -214,7 +214,7 @@ them needs a session launched through the daemon (`ah agent start` / the REST
 
 `index.ts` imports the three recordings above through the plugin and types them
 as `RecordedFixture`; `CODEX_ALL_EVENTS` is the default every page story with
-the GUI/TUI/RAW LLM switch serves. `stories/pages/recorded-task-details.ts`
+the GUI/TUI/LLM switch serves. `stand-ins/recorded-task-details.ts`
 (`recordedTaskDetailsFixture(recording, view)`) turns one into the task page's
 stand-in fixture, and `stories/pages/scenario-picker.tsx` is the Storybook
 control (`argTypes` select over `ah-recording:index`) of the stories that show a
@@ -232,7 +232,7 @@ one not recorded yet shows a loading state while it records.
   so the page plays `/pty`. The page services' `terminal.createEventSource`
   hands `TerminalPanel` a stand-in that replays `pty-sse.json`, paced by the
   recorded timestamps with each pause capped at 400 ms, then ends the stream.
-- **RAW LLM:** the `raw-llm` centre view renders `LlmTrafficView` through the
+- **LLM:** the `raw-llm` centre view renders `LlmTrafficView` through the
   page services' `llmTraffic` (`LlmTrafficServices`), the same view model as
   the `/traffic/{id}` page. The stand-in serves `llm-traffic.list.json` and
   `llm-traffic.exchanges.json`, whose details carry the assembler's parsed

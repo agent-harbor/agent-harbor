@@ -80,7 +80,7 @@ fn core_service_goldens_round_trip() {
 
 #[test]
 fn a_newer_minors_fields_are_kept_and_an_older_call_still_parses() {
-    // A 1.0-shaped call (no plugin, no provider) still parses: the 1.4 fields
+    // A 1.0-shaped call (no plugin, no provider) still parses: the 1.5 fields
     // are optional.
     let old: ServiceInvokeParams = serde_json::from_value(json!({
         "requestId": "r1", "interface": "forge.provider@1.0", "method": "listCommits",

@@ -12,8 +12,9 @@ import {
   SIDEBAR_TOGGLE_DOUBLE_CLICK_MS,
   TaskDetailsSidebarToggleButton,
   fitSidebarWidths,
-} from '../TaskDetailsShell';
-import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
+} from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
+import { createShownSidebars } from '@agent-harbor/webui-shared/lib/sidebar-preference';
 
 describe('TaskDetailsShell', () => {
   afterEach(() => {
@@ -294,17 +295,12 @@ describe('TaskDetailsShell', () => {
   });
 
   describe('resizable', () => {
-    function renderResizable(
-      initial: 'left' | 'right' | null = null,
-      always: { taskList?: boolean; files?: boolean } = {},
-    ) {
+    function renderResizable(initial: 'left' | 'right' | null = null) {
       const [expanded, setExpanded] = createSignal<'left' | 'right' | null>(initial);
       const onExpandedChange = vi.fn((side: 'left' | 'right' | null) => setExpanded(side));
       render(() => (
         <TaskDetailsShell
           resizable
-          taskListAlwaysVisible={always.taskList === true}
-          filesAlwaysVisible={always.files === true}
           layout={new TaskDetailsLayoutVM()}
           expanded={expanded()}
           onExpandedChange={onExpandedChange}
@@ -362,27 +358,274 @@ describe('TaskDetailsShell', () => {
       expect(onExpandedChange).toHaveBeenLastCalledWith(null);
     });
 
-    it('hides the sidebars only on a phone-sized window (below md), never at 1280 or 1440', () => {
+    it('never hides a sidebar the toggle shows by a breakpoint (at 1440 both sit beside the centre)', () => {
       const { onExpandedChange } = renderResizable();
       const list = screen.getByTestId('task-details-task-list-panel');
       const files = screen.getByTestId('task-details-files-panel');
-      expect(list.className).toContain('hidden md:flex');
-      expect(files.className).toContain('hidden md:flex');
-      // No breakpoint above md hides a sidebar the viewer turned on.
+      expect(screen.getByTestId('task-details-shell').dataset['sidebars']).toBe('side-by-side');
       for (const el of [list, files]) {
-        expect(el.className).not.toMatch(/\b(lg|xl):flex/);
+        expect(el.className).not.toMatch(/(^|\s)hidden(\s|$)|\b(md|lg|xl):flex/);
+        expect(el.getAttribute('role')).toBeNull();
       }
-      expect(screen.getByTestId('task-details-left-resize-handle').className).toContain(
-        'hidden md:block',
-      );
-      expect(screen.getByTestId('task-details-right-resize-handle').className).toContain(
-        'hidden md:block',
-      );
       // Widened to the full width (the Files full-width icon), the files show at any width.
       fireEvent.keyDown(screen.getByTestId('task-details-right-resize-handle'), { key: 'Enter' });
       expect(onExpandedChange).toHaveBeenLastCalledWith('right');
       expect(files.classList.contains('hidden')).toBe(false);
       expect(files.style.width).toBe('100%');
+    });
+
+    describe('narrow windows (shell-layout.ts, WUI-SH-12)', () => {
+      /** jsdom lays nothing out: every element reports this width (the shell's, on mount). */
+      function shellWidth(px: number) {
+        Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+          configurable: true,
+          get: () => px,
+        });
+      }
+      afterEach(() => {
+        delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+        document.documentElement.style.overflow = '';
+      });
+
+      function renderNarrow(px: number, initial: { left: boolean; right: boolean }) {
+        shellWidth(px);
+        const [left, setLeft] = createSignal(initial.left);
+        const [right, setRight] = createSignal(initial.right);
+        const onSidebarHide = vi.fn((side: 'left' | 'right', _cause: 'layout') =>
+          (side === 'left' ? setLeft : setRight)(false),
+        );
+        render(() => (
+          <>
+            <TaskDetailsSidebarToggleButton
+              side="right"
+              active={right()}
+              onClick={() => setRight(v => !v)}
+            />
+            <TaskDetailsShell
+              resizable
+              layout={
+                new TaskDetailsLayoutVM({
+                  initialTaskListVisible: left(),
+                  initialFilesVisible: right(),
+                })
+              }
+              onSidebarHide={onSidebarHide}
+              sidebarLabels={{ right: 'Changes' }}
+              taskList={<input data-testid="tree-search" />}
+              center={<button type="button">Centre action</button>}
+              files={
+                <>
+                  <button type="button" data-testid="files-first">
+                    First
+                  </button>
+                  <button type="button" data-testid="files-last">
+                    Last
+                  </button>
+                </>
+              }
+            />
+          </>
+        ));
+        return { left, right, setLeft, setRight, onSidebarHide };
+      }
+
+      it('below 808 px shows one sidebar at a time: opening one hides the other', () => {
+        const { left, right, setLeft, onSidebarHide } = renderNarrow(700, {
+          left: false,
+          right: true,
+        });
+        expect(screen.getByTestId('task-details-shell').dataset['sidebars']).toBe('one-at-a-time');
+        // Beside the centre, not over it.
+        const files = screen.getByTestId('task-details-files-panel');
+        expect(files.getAttribute('role')).toBeNull();
+        expect(screen.getByTestId('task-details-right-resize-handle')).toBeTruthy();
+        setLeft(true);
+        expect(onSidebarHide).toHaveBeenLastCalledWith('right', 'layout');
+        expect(left()).toBe(true);
+        expect(right()).toBe(false);
+      });
+
+      it('below 584 px opens a sidebar as a full-screen overlay, modal, closed by Escape', async () => {
+        const { right, setRight, onSidebarHide } = renderNarrow(500, {
+          left: false,
+          right: false,
+        });
+        expect(screen.getByTestId('task-details-shell').dataset['sidebars']).toBe('overlay');
+        const toggle = screen.getByTestId('task-details-right-sidebar-toggle');
+        toggle.focus();
+        fireEvent.click(toggle);
+        expect(right()).toBe(true);
+        const files = screen.getByTestId('task-details-files-panel');
+        expect(files.getAttribute('role')).toBe('dialog');
+        expect(files.getAttribute('aria-modal')).toBe('true');
+        expect(files.getAttribute('aria-label')).toBe('Changes');
+        expect(files.className).toContain('absolute inset-0');
+        // The toggle shows it pressed; no resize handle; the page behind is inert.
+        expect(toggle.getAttribute('aria-pressed')).toBe('true');
+        expect(screen.queryByTestId('task-details-right-resize-handle')).toBeNull();
+        const centre = screen.getByTestId('task-details-activity-panel');
+        // Solid sets `inert` as the property (jsdom does not reflect it).
+        expect((centre as HTMLElement & { inert?: boolean }).inert).toBe(true);
+        expect(centre.getAttribute('aria-hidden')).toBe('true');
+        expect(document.documentElement.style.overflow).toBe('hidden');
+        // The focus moves to its close button.
+        await Promise.resolve();
+        const close = screen.getByTestId('task-details-right-overlay-close');
+        expect(document.activeElement).toBe(close);
+        expect(close.getAttribute('aria-label')).toBe('Close the changes');
+
+        // An Escape typed in a field is the field's.
+        fireEvent.keyDown(screen.getByTestId('files-first'), { key: 'Escape' });
+        expect(onSidebarHide).toHaveBeenLastCalledWith('right', 'layout');
+        expect(right()).toBe(false);
+        expect(document.documentElement.style.overflow).toBe('');
+        // The focus returns to the toggle that opened it.
+        expect(document.activeElement).toBe(toggle);
+
+        // The close button closes it too.
+        setRight(true);
+        fireEvent.click(screen.getByTestId('task-details-right-overlay-close'));
+        expect(right()).toBe(false);
+      });
+
+      describe("the width hides sidebars, the user's choice stays (createShownSidebars)", () => {
+        /** A ResizeObserver the test drives: `resize(px)` is the window narrowing or widening. */
+        function drivenWidth(px: number) {
+          shellWidth(px);
+          const observers: (() => void)[] = [];
+          vi.stubGlobal(
+            'ResizeObserver',
+            class {
+              constructor(callback: () => void) {
+                observers.push(callback);
+              }
+              observe() {}
+              disconnect() {}
+            },
+          );
+          return (next: number) => {
+            shellWidth(next);
+            for (const notify of observers) notify();
+          };
+        }
+        afterEach(() => vi.unstubAllGlobals());
+
+        function renderChosen(px: number, chosen: { left: boolean; right: boolean }) {
+          const resize = drivenWidth(px);
+          const [leftWant, setLeftWant] = createSignal(chosen.left);
+          const [rightWant, setRightWant] = createSignal(chosen.right);
+          const saved: string[] = [];
+          const sidebars = createShownSidebars(
+            [
+              leftWant,
+              v => {
+                setLeftWant(v);
+                saved.push(`left:${v}`);
+              },
+            ],
+            [
+              rightWant,
+              v => {
+                setRightWant(v);
+                saved.push(`right:${v}`);
+              },
+            ],
+          );
+          render(() => (
+            <>
+              <TaskDetailsSidebarToggleButton
+                side="left"
+                active={sidebars.left.shown()}
+                onClick={() => sidebars.left.set(v => !v)}
+              />
+              <TaskDetailsShell
+                resizable
+                layout={
+                  new TaskDetailsLayoutVM({
+                    initialTaskListVisible: sidebars.left.shown(),
+                    initialFilesVisible: sidebars.right.shown(),
+                  })
+                }
+                onSidebarHide={sidebars.onSidebarHide}
+                onSidebarsFit={sidebars.onSidebarsFit}
+                taskList={<div />}
+                center={<div />}
+                files={<div />}
+              />
+            </>
+          ));
+          return { resize, sidebars, saved, leftWant, rightWant };
+        }
+
+        it('narrowing into the overlay width hides both, widening shows them again, nothing saved', () => {
+          const { resize, sidebars, saved, leftWant, rightWant } = renderChosen(1600, {
+            left: true,
+            right: true,
+          });
+          expect(sidebars.left.shown()).toBe(true);
+          expect(sidebars.right.shown()).toBe(true);
+          resize(500);
+          expect(sidebars.left.shown()).toBe(false);
+          expect(sidebars.right.shown()).toBe(false);
+          expect([leftWant(), rightWant()]).toEqual([true, true]);
+          resize(1600);
+          expect(sidebars.left.shown()).toBe(true);
+          expect(sidebars.right.shown()).toBe(true);
+          expect(saved).toEqual([]);
+        });
+
+        it('at a medium width shows one at a time, and widening shows both, nothing saved', () => {
+          const { resize, sidebars, saved } = renderChosen(1600, { left: true, right: true });
+          resize(700);
+          expect(screen.getByTestId('task-details-shell').dataset['sidebars']).toBe(
+            'one-at-a-time',
+          );
+          // The one shown last (the right one) stays.
+          expect(sidebars.left.shown()).toBe(false);
+          expect(sidebars.right.shown()).toBe(true);
+          // Showing the left one with its toggle hides the right one, for the width.
+          sidebars.left.set(v => !v);
+          expect(sidebars.left.shown()).toBe(true);
+          expect(sidebars.right.shown()).toBe(false);
+          expect(
+            screen.getByTestId('task-details-left-sidebar-toggle').getAttribute('aria-pressed'),
+          ).toBe('true');
+          resize(1600);
+          expect(sidebars.left.shown()).toBe(true);
+          expect(sidebars.right.shown()).toBe(true);
+          expect(saved.filter(entry => entry.endsWith(':false'))).toEqual([]);
+        });
+
+        it("a toggle while the width hides a sidebar shows it, and the user's close is saved", () => {
+          const { resize, sidebars, saved } = renderChosen(1600, { left: true, right: false });
+          resize(500);
+          expect(sidebars.left.shown()).toBe(false);
+          sidebars.left.set(v => !v);
+          expect(sidebars.left.shown()).toBe(true);
+          sidebars.left.set(v => !v);
+          expect(sidebars.left.shown()).toBe(false);
+          expect(saved).toEqual(['left:true', 'left:false']);
+          resize(1600);
+          expect(sidebars.left.shown()).toBe(false);
+        });
+      });
+
+      it('keeps the focus inside the overlay (Tab and Shift+Tab wrap)', () => {
+        renderNarrow(500, { left: false, right: true });
+        const files = screen.getByTestId('task-details-files-panel');
+        // jsdom has no layout: every element counts as rendered.
+        const rects = vi
+          .spyOn(HTMLElement.prototype, 'getClientRects')
+          .mockReturnValue([{}] as unknown as DOMRectList);
+        const close = screen.getByTestId('task-details-right-overlay-close');
+        const last = screen.getByTestId('files-last');
+        last.focus();
+        fireEvent.keyDown(files, { key: 'Tab' });
+        expect(document.activeElement).toBe(close);
+        fireEvent.keyDown(files, { key: 'Tab', shiftKey: true });
+        expect(document.activeElement).toBe(last);
+        rects.mockRestore();
+      });
     });
 
     it('the right sidebar toggle shows and hides the right column (operator, 2026-11-18)', () => {
@@ -417,7 +660,7 @@ describe('TaskDetailsShell', () => {
     });
 
     it('narrows the sidebars to fit, the right one first, so the centre keeps 360 px', () => {
-      // A 1140 px canvas: 288 + 384 + 360 = 1032 fits.
+      // A 1140 px canvas: 288 + 384 + 2 × 4 (the handles) + 360 = 1040 fits.
       expect(
         fitSidebarWidths({
           width: 1140,
@@ -427,7 +670,8 @@ describe('TaskDetailsShell', () => {
           rightVisible: true,
         }),
       ).toEqual({ left: 288, right: 384 });
-      // A 980 px canvas (a 1280 window with Storybook's sidebar): the right gives 52 px.
+      // A 980 px canvas (a 1280 window with Storybook's sidebar): the right gives
+      // 60 px, so the centre keeps 360 px beside the two 4 px handles.
       expect(
         fitSidebarWidths({
           width: 980,
@@ -436,7 +680,7 @@ describe('TaskDetailsShell', () => {
           leftVisible: true,
           rightVisible: true,
         }),
-      ).toEqual({ left: 288, right: 332 });
+      ).toEqual({ left: 288, right: 324 });
       // Narrower still: both stop at 220.
       expect(
         fitSidebarWidths({
@@ -459,28 +703,16 @@ describe('TaskDetailsShell', () => {
       ).toEqual({ left: 0, right: 384 });
     });
 
-    it('keeps a sidebar the page shows at every width (the home tree and changes)', () => {
-      renderResizable(null, { taskList: true, files: true });
-      for (const id of [
-        'task-details-task-list-panel',
-        'task-details-files-panel',
-        'task-details-left-resize-handle',
-        'task-details-right-resize-handle',
-      ]) {
-        expect(screen.getByTestId(id).classList.contains('hidden')).toBe(false);
-      }
-    });
-
     it('widens the sidebar to the full width when a drag goes on past its widest', () => {
       const { onExpandedChange, expanded } = renderResizable();
       const left = screen.getByTestId('task-details-left-resize-handle');
       const panel = screen.getByTestId('task-details-task-list-panel');
       // 1440 px, the files at the even split's 572 (kept once dragging starts):
-      // the left sidebar stops at 1440 - 572 - 360 = 508.
+      // the left sidebar stops at 1440 - 572 - 360 - 2 × 4 (the handles) = 500.
       fireEvent.pointerDown(left, { button: 0, clientX: 288, pointerId: 1 });
       for (let x = 328; x <= 568; x += 40)
         fireEvent.pointerMove(window, { clientX: x, pointerId: 1 });
-      expect(panel.style.width).toBe('508px');
+      expect(panel.style.width).toBe('500px');
       expect(onExpandedChange).not.toHaveBeenCalled();
       // The pointer goes on, in small steps, beyond the overshoot.
       for (let x = 608; x <= 648; x += 40)
@@ -493,7 +725,7 @@ describe('TaskDetailsShell', () => {
     });
 
     it('drags from the widths as drawn in a shell too narrow for both sidebars', () => {
-      // A 1000 px shell: the files are drawn at 1000 - 288 - 360 = 352, not 384.
+      // A 1000 px shell: the files are drawn at 1000 - 288 - 360 - 2 × 4 = 344, not 384.
       const observers: Array<() => void> = [];
       vi.stubGlobal(
         'ResizeObserver',

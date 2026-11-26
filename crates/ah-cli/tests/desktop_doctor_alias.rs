@@ -171,7 +171,7 @@ fn doctor_json_equals_the_health_desktop_section() {
 fn request_permissions_reaches_the_fix_accessibility_request() {
     let sandbox = Sandbox::new();
     let (script, calls) = sandbox.fake(json!({
-        "daemon": "running", "eligible": true, "accessibility": "denied", "screen_recording": "granted",
+        "daemon": "running", "accessibility": "denied", "screen_recording": "granted",
         "on_request": { "accessibility": "prompt-raised" },
     }));
     let output = sandbox.ah(

@@ -140,9 +140,22 @@ pub struct ContributionOpenParams {
     pub time_range: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Protocol 1.4: the id of the session a status row widget's viewer shows
+    /// (`specs/Plugin-Framework.md` § Per-viewer slot content).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Protocol 1.4: the view that viewer shows it in, one of [`SLOT_VIEWS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+
+/// The views a status row widget is opened in (protocol 1.4,
+/// `contribution/open`'s `view`): the native live recorder, the native
+/// post-record viewer (and the `.ahr` replay viewer), and the Agent Activity
+/// view, named as the per-view template keys name them.
+pub const SLOT_VIEWS: [&str; 3] = ["native-live", "post-record", "activity"];
 
 /// The payload of a `contribution/event`: a typed interaction the container
 /// forwards to a panel. `type` is one of `action`, `input`, `key`, `scope`,
@@ -187,6 +200,10 @@ pub struct ContributionResizeParams {
 #[serde(rename_all = "camelCase")]
 pub struct ContributionCloseParams {
     pub contribution_id: String,
+    /// Protocol 1.4: the session viewer that stopped showing a status row
+    /// widget; absent when the contribution's box was removed for everyone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -726,7 +743,7 @@ impl Message {
 
 /// The protocol version this build of the contract implements.
 pub const PROTOCOL_MAJOR: u32 = 1;
-/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 4. Minor 1
+/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 5. Minor 1
 /// is the `slot/upsert` method and the manifest's slot `location`
 /// (`specs/Plugin-Framework.md` § Extension Points, `slot`); minor 2 is the
 /// 2026-11-11 additions (§ Plugin Protocol): the optional `span` on `panels[]`
@@ -735,14 +752,16 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 /// ([`PluginOptionsParams`]); minor 3 is the 2026-11-22 `sessions.read`
 /// capability: the manifest's `capabilities.sessions` and the
 /// `sessions/query` / `sessions/result` pair ([`SessionsQueryParams`],
-/// [`SessionsResultParams`]); minor 4 is the 2026-11-22 core providers: a
+/// [`SessionsResultParams`]); minor 4 is the 2026-11-23 per-viewer status row
+/// content: `session` and `view` on [`ContributionOpenParams`] and `viewer`
+/// on [`ContributionCloseParams`]; minor 5 is the 2026-11-22 core providers: a
 /// `service/invoke` whose provider is the core (`core:github`, the server's
 /// own `forge.provider@1.1` for GitHub) travels Host→Core tagged with the
 /// consumer's tenant and carries the calling `plugin` and the `provider`, and
 /// the core answers with one `service/result` that echoes the `plugin` and
 /// names a failure's `code` ([`crate::services::ServiceInvokeParams`],
 /// [`crate::services::ServiceResultParams`]).
-pub const PROTOCOL_MINOR: u32 = 4;
+pub const PROTOCOL_MINOR: u32 = 5;
 
 /// Parse a `major[.minor]` protocol string into `(major, minor)`.
 fn parse_version(v: &str) -> Option<(u32, u32)> {

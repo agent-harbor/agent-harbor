@@ -7,9 +7,11 @@
  * index.html and write plain semantic HTML: the page then looks like the
  * WebUI around it.
  *
- * - Tokens: the WebUI's (webui/app/src/app.css), both themes. The theme is
- *   the one the parent sends in `ah.feedback.init` (feedback-client.js sets
- *   <html data-theme="dark|light">); before that, the system's.
+ * - Tokens: the WebUI's (webui/app/src/app.css), both base themes. The theme
+ *   is the one the parent sends in `ah.feedback.init` (feedback-client.js sets
+ *   <html data-theme="dark|light">); before that, the system's. A WebUI that
+ *   sends `tokens` (the `--ah-*` values resolved in its theme: Fjord,
+ *   Daylight, ...) has them set on <html>, over these defaults.
  * - Classless defaults for text, headings, tables, inputs, selects, radios,
  *   checkboxes, sliders and buttons.
  * - Layout classes: ah-stack, ah-row, ah-grid, ah-card, ah-compare,
@@ -20,7 +22,8 @@
 
 :root {
   color-scheme: dark;
-  --ah-page: #05070d;
+  /* The page is the popup surface the WebUI frames it in (--surface-popup). */
+  --ah-page: #16213a;
   --ah-card: #0a101f;
   --ah-elevated: #131b2e;
   --ah-inset: #080d18;
@@ -28,14 +31,21 @@
   --ah-hover: #1a2542;
   --ah-text: #f7f5fd;
   --ah-text-secondary: #abaab1;
-  --ah-text-muted: #6b7fa8;
+  --ah-text-muted: #8190b5;
   --ah-heading: #f7f5fd;
   --ah-inverse: #05070d;
-  --ah-border: #1e2a3f;
-  --ah-border-subtle: #151c2c;
+  /* Controls' edges (--border-interactive, >= 3:1); dividers and cards. */
+  --ah-border: #56688f;
+  --ah-border-subtle: #2a3654;
   --ah-brand: #8ff5ff;
   --ah-brand-hover: #00deec;
   --ah-brand-light: rgba(143, 245, 255, 0.1);
+  /* The main action's fill, hover and label (the submit): the brand unless
+     the host's theme gives its main action a colour of its own (Daylight's
+     green, --action-primary). Declared once: var() follows each theme's brand. */
+  --ah-action: var(--ah-brand);
+  --ah-action-hover: var(--ah-brand-hover);
+  --ah-action-text: var(--ah-inverse);
   --ah-success: #4ade80;
   --ah-warning: #facc15;
   --ah-error: #ff716c;
@@ -47,8 +57,8 @@
   --ah-chart-4: #4ade80;
   --ah-chart-5: #facc15;
   --ah-chart-6: #ff716c;
-  --ah-chart-grid: #1e2a3f;
-  --ah-chart-axis: #6b7fa8;
+  --ah-chart-grid: #2a3654;
+  --ah-chart-axis: #8190b5;
   --ah-radius: 8px;
   --ah-radius-sm: 4px;
   --ah-gap: 12px;
@@ -67,26 +77,26 @@
   --ah-hover: #f1f3f5;
   --ah-text: #111827;
   --ah-text-secondary: #4b5563;
-  --ah-text-muted: #6b7280;
+  --ah-text-muted: #626b79;
   --ah-heading: #000000;
   --ah-inverse: #ffffff;
-  --ah-border: #d1d5db;
+  --ah-border: #8b95a5;
   --ah-border-subtle: #e2e8f0;
-  --ah-brand: #2881ff;
+  --ah-brand: #1a66d9;
   --ah-brand-hover: #0044ff;
   --ah-brand-light: rgba(40, 129, 255, 0.08);
-  --ah-success: #16a34a;
+  --ah-success: #15803d;
   --ah-warning: #ca8a04;
   --ah-error: #dc2626;
   --ah-active: #ea580c;
-  --ah-chart-1: #2881ff;
+  --ah-chart-1: #1a66d9;
   --ah-chart-2: #ea580c;
   --ah-chart-3: #9333ea;
   --ah-chart-4: #16a34a;
   --ah-chart-5: #ca8a04;
   --ah-chart-6: #dc2626;
   --ah-chart-grid: #e5e7eb;
-  --ah-chart-axis: #6b7280;
+  --ah-chart-axis: #626b79;
 }
 
 @media (prefers-color-scheme: light) {
@@ -100,30 +110,37 @@
     --ah-hover: #f1f3f5;
     --ah-text: #111827;
     --ah-text-secondary: #4b5563;
-    --ah-text-muted: #6b7280;
+    --ah-text-muted: #626b79;
     --ah-heading: #000000;
     --ah-inverse: #ffffff;
-    --ah-border: #d1d5db;
+    --ah-border: #8b95a5;
     --ah-border-subtle: #e2e8f0;
-    --ah-brand: #2881ff;
+    --ah-brand: #1a66d9;
     --ah-brand-hover: #0044ff;
     --ah-brand-light: rgba(40, 129, 255, 0.08);
-    --ah-success: #16a34a;
+    --ah-success: #15803d;
     --ah-warning: #ca8a04;
     --ah-error: #dc2626;
     --ah-active: #ea580c;
-    --ah-chart-1: #2881ff;
+    --ah-chart-1: #1a66d9;
     --ah-chart-2: #ea580c;
     --ah-chart-3: #9333ea;
     --ah-chart-4: #16a34a;
     --ah-chart-5: #ca8a04;
     --ah-chart-6: #dc2626;
     --ah-chart-grid: #e5e7eb;
-    --ah-chart-axis: #6b7280;
+    --ah-chart-axis: #626b79;
   }
 }
 
 /* ------------------------------------------------------ element defaults -- */
+
+/* The question restated as the page's heading (<h2 data-ah-title>): the
+   WebUI shows the question as the form's title, so inside it (once it has
+   sent ah.feedback.init) the page does not repeat it. */
+:root[data-ah-hosted] [data-ah-title] {
+  display: none;
+}
 
 *,
 *::before,
@@ -181,6 +198,13 @@ p:last-child,
 ul:last-child,
 ol:last-child {
   margin-bottom: 0;
+}
+/* Prose keeps a readable measure however wide the frame is. */
+p,
+li,
+blockquote,
+figcaption {
+  max-width: 72ch;
 }
 
 small,
@@ -306,14 +330,17 @@ th.num {
 
 /* Forms ----------------------------------------------------------------- */
 
+/* A fieldset groups by its legend and spacing, without a box: the form sits
+   in the host's popover, whose edge already frames it (one boundary per
+   separation). */
 fieldset {
   margin: 0 0 var(--ah-gap);
-  padding: 10px 12px;
-  border: 1px solid var(--ah-border-subtle);
-  border-radius: var(--ah-radius);
+  padding: 0;
+  border: 0;
 }
 legend {
-  padding: 0 4px;
+  margin-bottom: 6px;
+  padding: 0;
   color: var(--ah-text-secondary);
   font-weight: 600;
   font-size: 13px;
@@ -330,46 +357,98 @@ label:has(> input[type='radio']) {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 24px;
   color: var(--ah-text);
+  font-size: 14px;
   cursor: pointer;
 }
 
+/* The WebUI's field: 32 px, the interactive edge, the input surface. */
 input:not([type='checkbox'], [type='radio'], [type='range'], [type='color']),
 select,
 textarea {
   display: block;
   width: 100%;
+  height: 32px;
   margin-top: 4px;
-  padding: 6px 10px;
+  padding: 0 10px;
   border: 1px solid var(--ah-border);
-  border-radius: var(--ah-radius-sm);
+  border-radius: 6px;
   background: var(--ah-input);
   color: var(--ah-text);
   font: inherit;
   font-size: 13px;
 }
 textarea {
+  height: auto;
   min-height: 72px;
+  padding: 6px 10px;
+  line-height: 1.5;
   resize: vertical;
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--ah-text-muted);
 }
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
 button:focus-visible {
   outline: 2px solid var(--ah-brand);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
-input[type='checkbox'],
-input[type='radio'],
 input[type='range'] {
   accent-color: var(--ah-brand);
 }
+/* The WebUI's drawn checkbox and radio (app.css, POP-22): unchecked is the
+   input fill inside the >= 3:1 edge; checked is a brand fill with an
+   inverse check or dot. */
 input[type='checkbox'],
 input[type='radio'] {
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
   width: 16px;
   height: 16px;
   margin: 0;
   flex: none;
+  border: 1px solid var(--ah-border);
+  border-radius: 4px;
+  background: var(--ah-input);
+  color: var(--ah-inverse);
+  cursor: pointer;
+}
+input[type='radio'] {
+  border-radius: 50%;
+}
+input[type='checkbox']::before,
+input[type='radio']::before {
+  content: '';
+  width: 10px;
+  height: 10px;
+  background: currentColor;
+  transform: scale(0);
+  transition: transform 100ms;
+}
+input[type='checkbox']::before {
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 8.5l3.25 3.25L13 4.75'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+input[type='radio']::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+input:is([type='checkbox'], [type='radio']):checked {
+  border-color: var(--ah-brand);
+  background: var(--ah-brand);
+}
+input:is([type='checkbox'], [type='radio']):checked::before {
+  transform: scale(1);
+}
+input:is([type='checkbox'], [type='radio']):disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 input[type='range'] {
   width: 100%;
@@ -390,38 +469,43 @@ output {
   font-size: 12px;
 }
 
+/* The WebUI's .btn: 32 px, 13 px, a bordered secondary by default. */
 button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 6px 14px;
+  height: 32px;
+  padding: 0 12px;
   border: 1px solid var(--ah-border);
-  border-radius: var(--ah-radius-sm);
-  background: var(--ah-elevated);
+  border-radius: 6px;
+  background: transparent;
   color: var(--ah-text);
   font: inherit;
   font-size: 13px;
   font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
 }
-button:hover {
+button:not(:disabled):hover {
   background: var(--ah-hover);
 }
-/* The primary action: the submit button, or one marked primary. */
+/* The primary action (.btn-primary): the submit button, or one marked primary. */
 button[data-ah-submit]:not([data-ah-secondary]),
 button.ah-primary {
-  border-color: var(--ah-brand);
-  background: var(--ah-brand);
-  color: var(--ah-inverse);
+  border-color: var(--ah-action);
+  background: var(--ah-action);
+  color: var(--ah-action-text);
+  font-weight: 600;
 }
-button[data-ah-submit]:not([data-ah-secondary]):hover,
-button.ah-primary:hover {
-  border-color: var(--ah-brand-hover);
-  background: var(--ah-brand-hover);
+button[data-ah-submit]:not([data-ah-secondary]):not(:disabled):hover,
+button.ah-primary:not(:disabled):hover {
+  border-color: var(--ah-action-hover);
+  background: var(--ah-action-hover);
 }
 button.ah-danger {
-  border-color: var(--ah-error);
+  border-color: color-mix(in srgb, var(--ah-error) 55%, transparent);
   background: transparent;
   color: var(--ah-error);
 }
@@ -537,18 +621,55 @@ label.ah-card:has(input:checked) {
 }
 
 /* The submit row: the actions at the end, the primary last. */
+/* It stays at the frame's bottom edge while the page scrolls (a frame the
+   WebUI caps to the space it has), so the actions are never below the fold. */
 .ah-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
   align-items: center;
   gap: 8px;
   margin-top: var(--ah-gap);
-  padding-top: var(--ah-gap);
+  padding: var(--ah-gap) 0 12px;
   border-top: 1px solid var(--ah-border-subtle);
+  background: var(--ah-page);
 }
 .ah-actions > .ah-start {
   margin-right: auto;
+}
+/* While the page scrolls under the row, a fade above it says more is below,
+   and a focused field scrolls clear of it (never sits under the row). */
+html:has(.ah-actions) {
+  scroll-padding-bottom: 72px;
+}
+.ah-actions::before {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 1px);
+  left: 0;
+  height: 24px;
+  background: linear-gradient(to bottom, transparent, var(--ah-page));
+  opacity: 0;
+  pointer-events: none;
+}
+@supports (animation-timeline: scroll()) {
+  .ah-actions::before {
+    animation: ah-more-below linear both;
+    animation-timeline: scroll(root);
+  }
+}
+@keyframes ah-more-below {
+  0%,
+  98% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
 }
 
 /* A chart's box (AhFeedback.chart draws into it). */

@@ -31,8 +31,7 @@ import { getLoginRedirectPolicy, getLoginRoute, handleUnauthorized } from '~/lib
 const PANEL_CLASS =
   'w-full max-w-md rounded-lg border border-bdr bg-surface-card p-6 text-center shadow-sm';
 const SCREEN_CLASS = 'flex min-h-screen items-center justify-center bg-surface-page p-6';
-const ACTION_CLASS =
-  'mt-6 inline-flex items-center rounded-md bg-brand px-4 py-2 text-sm font-medium text-black hover:bg-brand-hover';
+const ACTION_CLASS = 'btn btn-primary mt-6 h-9 px-4 text-sm';
 
 /**
  * Shown while the browser is on its way to the sign-in page.

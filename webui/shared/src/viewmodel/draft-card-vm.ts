@@ -39,13 +39,16 @@
 
 import type { CreateTaskRequest, DraftTask } from '../api.js';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus.js';
-import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect.js';
-import type { DraftRepository } from '../components/task-feed/draft/draftCardUtils.js';
+import type {
+  AgentSelection,
+  DraftRepository,
+} from '../components/task-feed/draft/draftCardUtils.js';
 import type {
   LaunchExtraOption,
   LaunchOptions,
   LaunchFleetSource,
   LaunchAccountSource,
+  LaunchSchedulingSource,
 } from '../components/task-feed/draft/LaunchOptionsModal.js';
 import type { DraftSaveState } from '../state/types/index.js';
 import type { SpecSuggestionItem } from './spec-suggestions-vm.js';
@@ -433,6 +436,12 @@ export interface DraftCardViewProps {
   launchAccounts?: LaunchAccountSource;
 
   /**
+   * The launch dialog's Scheduling section (POP-29, Phase S.8): its ViewModel
+   * and what Schedule does; absent: no Scheduling section.
+   */
+  launchScheduling?: LaunchSchedulingSource;
+
+  /**
    * Called when the launch dialog is applied. The supplied {@link LaunchOptions}
    * carry the structured per-task `extras` request the consumer threads onto the
    * `CreateTaskRequest` for this task.
@@ -553,6 +562,9 @@ export interface DraftCardVMConfig {
 
   /** The account picker's source for the launch dialog's Account rows (WPAR-AREQ4). */
   launchAccounts?: LaunchAccountSource;
+
+  /** The launch dialog's Scheduling section and its Schedule action (POP-29). */
+  launchScheduling?: LaunchSchedulingSource;
 
   /**
    * Called when the launch dialog is applied (carries the per-task Extras).
@@ -804,6 +816,11 @@ export class DraftCardVM {
     return this.config.launchAccounts;
   }
 
+  /** The launch dialog's Scheduling section, if any. */
+  get launchScheduling(): LaunchSchedulingSource | undefined {
+    return this.config.launchScheduling;
+  }
+
   /** Launch-dialog apply handler (carries the per-task Extras). Defaults no-op. */
   get onApplyLaunchOptions(): (options: LaunchOptions) => void {
     return this.config.onApplyLaunchOptions ?? (() => {});
@@ -858,6 +875,7 @@ export class DraftCardVM {
       launchExtras: this.launchExtras,
       ...(this.launchFleet !== undefined ? { launchFleet: this.launchFleet } : {}),
       ...(this.launchAccounts !== undefined ? { launchAccounts: this.launchAccounts } : {}),
+      ...(this.launchScheduling !== undefined ? { launchScheduling: this.launchScheduling } : {}),
       onApplyLaunchOptions: this.onApplyLaunchOptions,
       specSuggestions: this.specSuggestions,
     };

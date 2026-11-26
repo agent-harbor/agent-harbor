@@ -44,7 +44,7 @@ export function ScheduledTasksList(props: ScheduledTasksListProps) {
       <Show when={state().error}>
         <div
           data-testid="scheduled-tasks-error"
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-3 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-3 text-sm text-status-error-text"
           role="alert"
         >
           {state().error}
@@ -116,7 +116,7 @@ function Row(props: {
           {label => (
             <span
               data-testid={`managed-badge-${props.row.id}`}
-              class="ml-2 inline-flex rounded-full bg-blue-900/30 px-2 py-0.5 text-xs text-blue-300"
+              class="ml-2 inline-flex rounded-full bg-status-active-bg px-2 py-0.5 text-xs text-status-active-text"
               title="Its schedule, target and concurrency come from the practice's options"
             >
               Managed by {label()}
@@ -167,7 +167,7 @@ function Row(props: {
           <button
             type="button"
             data-testid={`delete-button-${props.row.id}`}
-            class="rounded bg-surface-overlay px-2 py-1 text-xs text-red-400 hover:bg-surface-hover"
+            class="rounded bg-surface-overlay px-2 py-1 text-xs text-status-error-text hover:bg-surface-hover"
             disabled={props.pending}
             onClick={() => void props.vm.delete(props.row.id)}
           >
@@ -183,11 +183,11 @@ function StatusBadge(props: { status: 'Enabled' | 'Paused' | 'Disabled' }) {
   const tone = () => {
     switch (props.status) {
       case 'Enabled':
-        return 'bg-green-900/30 text-green-400';
+        return 'bg-status-success-bg text-status-success-text';
       case 'Paused':
-        return 'bg-yellow-900/30 text-yellow-400';
+        return 'bg-status-paused-bg text-status-paused-text';
       case 'Disabled':
-        return 'bg-gray-800 text-gray-400';
+        return 'bg-surface-hover text-secondary';
     }
   };
   return (

@@ -81,8 +81,8 @@ pub use surfaces::{
     SurfaceRow, TimerClass,
 };
 pub use usage::{
-    UsageBreakdown, UsageDialect, normalize_usage, normalize_usage_as_reported, response_usage,
-    usage_object,
+    CarriedCategories, UsageBreakdown, UsageDialect, normalize_usage, normalize_usage_as_reported,
+    response_usage, usage_object,
 };
 pub use warmth::{
     ActivityAnchor, AgentCacheReport, CacheWarmth, GapSample, ObservedRequest, ReachMargin,

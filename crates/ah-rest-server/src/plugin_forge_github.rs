@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The server's own `forge.provider@1.1` for GitHub, `core:github` (protocol
-//! 1.4 core providers; `specs/Forge-CI-Provider-Contracts.md` § "Refs,
+//! 1.5 core providers; `specs/Forge-CI-Provider-Contracts.md` § "Refs,
 //! comparisons and pull request checks (1.1)" and § "The core's GitHub
 //! provider"; the operator's decision (2) of 2026-11-22,
 //! milestones/2026-11-04-Promotion-Monitor.milestones.org PMON-M4).

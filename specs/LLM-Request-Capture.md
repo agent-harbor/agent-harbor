@@ -166,7 +166,17 @@ The production-grade path is transparent capture:
 1. The command-trace/interpose shim runs only inside the launched agent process
    tree.
 2. The shim redirects selected outbound `connect()` calls for provider socket
-   addresses to an Agent Harbor TLS MITM listener on loopback. A connect that
+   addresses to an Agent Harbor TLS MITM listener on loopback. The provider
+   addresses are of two kinds: those the launcher resolved for each routed
+   host before the agent started (literal `IP:port` rules,
+   `AH_CMDTRACE_CONNECT_REDIRECTS`), and every address, IPv4 or IPv6, that
+   the process's own `getaddrinfo(3)` returns for a routed host while it
+   runs (host rules, `AH_CMDTRACE_CONNECT_REDIRECT_HOSTS`; the shim records
+   the answers of the lookups it interposes and never resolves anything
+   itself). A provider whose DNS hands out different addresses at different
+   times is therefore redirected at whichever address the agent was given.
+   A client that resolves without `getaddrinfo(3)` (its own DNS stub, DNS
+   over HTTPS) is covered only by the literal rules. A connect that
    matches no redirect proceeds to its own destination, except under
    `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED=1`: then the shim refuses every TCP
    connect to a destination outside the host (not loopback, not the
@@ -286,6 +296,14 @@ close that gap:
   direct egress that bypasses the loopback listener, rather than redirecting one
   best-effort literal IP. A known-provider connection that cannot be routed through
   the MITM is refused, not allowed to leak.
+  _Status:_ the address-coverage part is in place for clients that resolve
+  through `getaddrinfo(3)`: the native shim's host rules redirect every
+  address a routed host resolves to in the agent's process, in both
+  families (step 2 above). The refusal is still opt-in
+  (`AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`, hermetic runs only), and a
+  client with its own resolver or DNS over HTTPS reaches provider addresses
+  no literal rule names, so the guarantee is not yet a production
+  default-deny.
 - **Per-agent capture self-tests.** At session start (and periodically) each agent
   runs a capture self-test that issues a **provider-shaped request to a synthetic,
   loopback-terminated sink** — a provider hostname the interpose resolves to the
@@ -1261,7 +1279,10 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   verbatim), whose `ca.json` does not describe `ca.pem`, or whose CA does not
   permit every public name. With the server verifier the directory also
   holds `device-token-answers.json`, the last good answers of decision Q117
-  ([§ Hub outages](#device-token-hub-outages)); no other file is needed.
+  ([§ Hub outages](#device-token-hub-outages)), and, while the hub does not
+  take the proxy's usage posts, `usage-backlog.json`, the usage records it
+  has not delivered yet ([LRC-AREQ1](#lrc-areq1), "Remote proxy"); no other
+  file is needed.
 - `serve-remote rotate-ca` replaces the key, certificate and metadata, each
   written to a temporary file at its final mode and renamed into place
   (`ca.json` last). With the OS store the new key is stored (and read back)
@@ -2476,16 +2497,22 @@ compaction delivers each record once, live.
   at `POST /api/v1/llm-proxy/usage` with its service token, which needs the
   `llm-usage:write` scope ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy)).
   The posting never delays a request: a bounded queue drops and counts what does
-  not fit. A post that gets no answer within the proxy's 10-second limit (or a
-  transient one: `408`, `429`, `5xx`) is posted again, the same batch, up to
-  five posts 1, 2, 4 and 8 s apart, and the hub takes a record whose request id
-  the session already holds as a re-post, without forwarding it again, so a
-  re-post neither loses nor duplicates a record whether or not the hub took
-  the first post. The hub answers within that limit while it is busy writing,
-  and both sides log a failed post with its cause
+  not fit. What the hub has not taken waits in the proxy's backlog, bounded by
+  size (32,768 items and 32 MiB, the oldest dropped first and logged), never by
+  time or by the number of posts: a post that gets no answer within the
+  proxy's 10-second limit (or a transient one: `408`, `429`, `5xx`) leaves its
+  records at the front of the backlog, posted again after a wait that doubles
+  from 1 s to at most 30 s, so a hub outage of any length loses only what the
+  backlog has no room for. While the hub does not take posts, the backlog is
+  kept in `usage-backlog.json` in `--state-dir`, so a proxy restart keeps it
+  too. The hub takes a record whose request id the session already holds as a
+  re-post, without forwarding it again, so a re-post neither loses nor
+  duplicates a record whether or not the hub took the first post. The hub
+  answers within that limit while it is busy writing, and both sides log a
+  failed post with its cause
   ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy),
-  `POST /api/v1/llm-proxy/usage`: "The hub answers in time", "Re-posts",
-  "Diagnostics"). Each item names the
+  `POST /api/v1/llm-proxy/usage`: "The hub answers in time", "The proxy's
+  backlog", "Kept across a restart", "Re-posts", "Diagnostics"). Each item names the
   digest of the device proxy token its capture session runs on, which the proxy
   authenticated; its owner is the user who issued that token (or, for a token
   issued without a user, the device).

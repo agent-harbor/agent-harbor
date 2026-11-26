@@ -135,7 +135,7 @@
     file, =AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE= or
     =experimental.plugins.forgeProviders.github.tokenFile=), one query per 8
     repositories, 502 halving, rate limits and credential failures told apart.
-  - Core providers as the additive protocol minor 1.4
+  - Core providers as the additive protocol minor 1.5 (built as 1.4, renumbered when the per-viewer status row content landed first as 1.4)
     (=specs/Plugin-Framework.md= PF-AREQ5, § Services and Composition "Core
     providers"): the host sends a consumer's call to =core:github= to the
     server as a =service/invoke= line tagged with the tenant, and the server

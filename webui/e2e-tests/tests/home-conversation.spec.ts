@@ -8,7 +8,7 @@
  * Conversation Page, WHOME-AREQ1..WHOME-AREQ4; FM18's "home page opens on new
  * conversation" in milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org).
  *
- * The page lives at `/home` until `HOME_IS_ROOT` makes it `/` (Q17). It runs
+ * The page is `/` (WHOME-AREQ1, Q17). It runs
  * against the harness's mock server, which has no Manager conversation or
  * initiative routes yet, so the page serves those from its fixture and says
  * so; the session list is the server's. This is the configuration the
@@ -17,7 +17,7 @@
 
 import { expect, test } from '@playwright/test';
 
-const HOME = '/home';
+const HOME = '/';
 
 test.describe('home: the conversation page', () => {
   test('opens on a new conversation with the left sidebar, the input and the changes sidebar', async ({
@@ -33,7 +33,8 @@ test.describe('home: the conversation page', () => {
     await expect(page.getByLabel('Model selection')).toHaveCount(0);
     await expect(page.getByTestId('home-send-to-chip')).toHaveCount(0);
     await expect(page.getByTestId('home-changes-sidebar')).toBeVisible();
-    await expect(page.getByTestId('home-mock-badge')).toContainText('conversations');
+    // Production shows no fixture data, so there is no fixture banner (HOME-27).
+    await expect(page.getByTestId('home-mock-badge')).toHaveCount(0);
   });
 
   test("a double click on the sidebar toggle maximizes the left sidebar; Escape and the toggle's click restore it, its double click hides it", async ({

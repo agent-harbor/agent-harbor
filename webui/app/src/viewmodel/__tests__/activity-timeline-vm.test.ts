@@ -32,7 +32,7 @@ import {
   findMatchingCards,
   findCardIndex,
   isScrollAtBottom,
-} from '../activity-timeline-vm';
+} from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 
 // =============================================================================
 // Test Fixtures

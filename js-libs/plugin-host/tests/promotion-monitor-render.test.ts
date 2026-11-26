@@ -476,12 +476,19 @@ describe('promotion-monitor web rendering', () => {
       /class="ahpm-(pill|banner) ahpm-tone-\w+"[^>]*><span class="ahpm-dot" aria-hidden="true"><\/span>[^<]/,
     );
 
-    // The token values, read from the WebUI's app.css (dark :root, light :root.light).
+    // The token values, read from the WebUI's app.css (dark :root, light
+    // :root.light). A rule may list further selectors after the one asked for
+    // (`:root,\n:where([data-theme]) {`, since the WebUI's themes share the
+    // base blocks), so the selector is matched at the start of the list.
     const css = readFileSync(
       fileURLToPath(new URL('../../../webui/app/src/app.css', import.meta.url)),
       'utf8',
     );
-    const block = (sel: string) => css.match(new RegExp(`\\n${sel} \\{([^}]*)\\}`))![1]!;
+    const block = (sel: string) => {
+      const m = css.match(new RegExp(`\\n${sel}(?:,[^{]*)? \\{([^}]*)\\}`));
+      expect(m, `the ${sel} rule in app.css`).not.toBeNull();
+      return m![1]!;
+    };
     const token = (b: string, name: string) => {
       const v = b.match(new RegExp(`--${name}: (#[0-9a-f]{6});`));
       expect(v, name).not.toBeNull();
@@ -565,9 +572,13 @@ describe('promotion-monitor web rendering', () => {
         }
       }
     }
-    // The pure light warning, for the record, fails: that is why the mix exists.
+    // The pure light warning, for the record, fails the 4.5:1 text contrast
+    // (3.2:1 on the card since the WebUI's 2026-11 light theme; under 3:1
+    // before): that is why the mix exists.
     const light = block(':root\\.light');
-    expect(contrast(token(light, 'status-warning'), token(light, 'surface-card'))).toBeLessThan(3);
+    expect(contrast(token(light, 'status-warning'), token(light, 'surface-card'))).toBeLessThan(
+      4.5,
+    );
   });
 
   it('loading, forge error, hub unreachable and empty states', () => {

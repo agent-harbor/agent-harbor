@@ -2065,6 +2065,11 @@ mod marketing_connector_tests {
         ("cms-social-publisher", "cms-social"),
     ];
 
+    /// `cms-social-publisher`'s one WordPress.com read (it also reads the
+    /// scheduled queue, as `status: future`), write-gated under operator
+    /// option 2.
+    const WORDPRESS_READ: &str = "wordpress.posts.list";
+
     fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
         let cache = tempfile::tempdir().unwrap();
         let catalog = BuiltinCatalog::discover(&AhLib::embedded())
@@ -2205,16 +2210,18 @@ mod marketing_connector_tests {
                 ],
                 &[],
             ),
+            // WordPress.com's read is write-gated (operator option 2): the
+            // session holds no WordPress.com credential.
             (
                 "cms-social-publisher",
                 &[
-                    "wordpress.posts.list",
                     "webflow.items.list",
                     "x.posts.list",
                     "linkedin.posts.list",
                     "cms.preview.render",
                 ],
                 &[
+                    "wordpress.posts.list",
                     "wordpress.posts.publish",
                     "webflow.items.publish",
                     "x.posts.create",
@@ -2288,6 +2295,9 @@ mod marketing_connector_tests {
     /// under the marketing outbox, and the gateway decision for each is a
     /// hold under exactly that rule; the forbidden destructive tools (bulk
     /// contact purges, record and post deletion) are refused by name.
+    /// WordPress.com's read is write-gated too (operator option 2), under
+    /// `publication.approve` with no amount, its proposals in the marketing
+    /// inbox.
     #[test]
     fn test_marketing_write_tools_route_to_publication_approve() {
         let (catalog, _cache) = catalog();
@@ -2305,9 +2315,15 @@ mod marketing_connector_tests {
                     "{name}: {} moves no money",
                     rule.tool
                 );
+                let expected_dir = if rule.tool == WORDPRESS_READ {
+                    "departments/marketing/inbox/wordpress/reads"
+                } else {
+                    "departments/marketing/outbox/"
+                };
                 assert!(
-                    rule.artifact_dir.starts_with("departments/marketing/outbox/"),
-                    "{name}: {}",
+                    rule.artifact_dir.starts_with(expected_dir),
+                    "{name}: {}: {}",
+                    rule.tool,
                     rule.artifact_dir
                 );
                 match evaluate_connector_tool(policy, &rule.tool) {
@@ -2345,6 +2361,113 @@ mod marketing_connector_tests {
                 .iter()
                 .any(|tool| tool == "hubspot.contacts.batch_archive")
         );
+    }
+
+    /// Operator option 2 on the WordPress.com question (2026-11-23;
+    /// `specs/Department-SaaS-Connectors.md` § "WordPress.com gives the
+    /// session no credential" and § Marketing and CRM connector handlers,
+    /// "WordPress.com: every call is an approved call"):
+    /// `cms-social-publisher` declares no WordPress.com session credential,
+    /// so a launch has nothing to materialize or broker for `wordpress-com`;
+    /// its only WordPress.com credential is the executor's
+    /// `wordpress-com-write-oauth` (scope `posts`, in
+    /// `WORDPRESS_COM_ACCESS_TOKEN`). Webflow, X and LinkedIn keep their
+    /// read-scoped session credentials. `wordpress.posts.list` (the posts and
+    /// the scheduled queue) is a `publication.approve` rule with no amount,
+    /// first in the write tier, its proposals under
+    /// `departments/marketing/inbox/wordpress/reads`, declared `idempotent`,
+    /// and the gateway's decision for it is "hold"; the other providers'
+    /// reads stay read-only. The `access_mode` option stays: the other
+    /// providers' reads are served in `read-only` mode too.
+    #[test]
+    fn test_cms_social_gives_the_session_no_wordpress_credential_and_holds_its_read() {
+        let (catalog, _cache) = catalog();
+        let manifest = manifest(&catalog, "cms-social-publisher");
+        let session: Vec<(&str, Option<&str>, &[String])> = manifest
+            .credentials
+            .iter()
+            .map(|c| (c.name.as_str(), c.service.as_deref(), c.scopes.as_slice()))
+            .collect();
+        assert_eq!(
+            session,
+            [
+                (
+                    "webflow-site-token",
+                    Some("webflow"),
+                    &["cms:read".to_string()][..]
+                ),
+                (
+                    "x-oauth",
+                    Some("x"),
+                    &["tweet.read".to_string(), "users.read".to_string()][..]
+                ),
+                (
+                    "linkedin-oauth",
+                    Some("linkedin"),
+                    &["r_organization_social".to_string()][..]
+                ),
+            ],
+            "the session gets no WordPress.com credential"
+        );
+        assert!(
+            manifest
+                .credentials
+                .iter()
+                .all(|c| c.service.as_deref() != Some("wordpress-com")
+                    && c.inject_as
+                        != crate::schema::InjectTarget::Env("WORDPRESS_COM_ACCESS_TOKEN".into())),
+            "{:?}",
+            manifest.credentials
+        );
+        let wordpress: Vec<_> = manifest
+            .executor_credentials
+            .iter()
+            .filter(|c| c.service.as_deref() == Some("wordpress-com"))
+            .collect();
+        assert_eq!(wordpress.len(), 1, "{wordpress:?}");
+        assert_eq!(wordpress[0].name, "wordpress-com-write-oauth");
+        assert_eq!(wordpress[0].scopes, ["posts"]);
+        assert_eq!(
+            wordpress[0].inject_as,
+            crate::schema::InjectTarget::Env("WORDPRESS_COM_ACCESS_TOKEN".into())
+        );
+
+        let policy = policy(&catalog, "cms-social-publisher");
+        assert!(
+            !policy.read_only_tools.iter().any(|tool| tool.starts_with("wordpress.")),
+            "{:?}",
+            policy.read_only_tools
+        );
+        let rule = &policy.write_gated_tools[0];
+        assert_eq!(rule.tool, WORDPRESS_READ, "the read rule comes first");
+        assert_eq!(rule.approval_category, "publication.approve");
+        assert_eq!(rule.amount_field, None);
+        assert_eq!(
+            rule.artifact_dir,
+            "departments/marketing/inbox/wordpress/reads"
+        );
+        assert!(rule.idempotent);
+        assert_eq!(
+            evaluate_connector_tool(policy, WORDPRESS_READ),
+            ConnectorToolDecision::WriteGated(rule)
+        );
+        for tool in ["webflow.items.list", "x.posts.list", "linkedin.posts.list"] {
+            assert_eq!(
+                evaluate_connector_tool(policy, tool),
+                ConnectorToolDecision::ReadOnly,
+                "{tool}"
+            );
+        }
+        // The publications keep their rules and are not declared idempotent.
+        let idempotent: Vec<&str> = policy
+            .write_gated_tools
+            .iter()
+            .filter(|rule| rule.idempotent)
+            .map(|rule| rule.tool.as_str())
+            .collect();
+        assert_eq!(idempotent, [WORDPRESS_READ]);
+        assert!(manifest.option("access_mode").is_some());
+        assert!(manifest.requires.credentials);
     }
 
     /// The staging-draft tools (a draft created on HubSpot, WordPress.com or
@@ -2543,7 +2666,9 @@ mod marketing_connector_tests {
         for (name, credential) in [
             ("hubspot-crm", "hubspot-oauth"),
             ("salesforce-crm", "sf-oauth"),
-            ("cms-social-publisher", "wordpress-com-oauth"),
+            // WordPress.com has no session credential (operator option 2):
+            // the first one is Webflow's.
+            ("cms-social-publisher", "webflow-site-token"),
         ] {
             assert_eq!(
                 refuse_cleartext_write_gated_credentials(

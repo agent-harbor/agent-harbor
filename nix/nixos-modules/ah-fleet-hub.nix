@@ -63,6 +63,22 @@
 # and the bootstrap token carries the root's SHA-256 SPKI fingerprint
 # (`bootstrap_v1_<secret>_fp_<sha256>`), which `ah login` verifies and pins.
 #
+# Runtime selection (`runtimeSelection.enable`, the OSS Hub appliance;
+# specs/One-Click-Cloud-Launchers.md § Runtime Selection of TLS Mode and
+# Database): instead of the build-time `tls.mode` and `database.backend`, one
+# oneshot (`ah-hub-selection.service`) reads the launcher document at boot and
+# every unit that depends on the choice requires it and is gated on a tmpfs
+# marker. nginx then runs in the load balancer's `runtime` mode, reading its
+# certificate from the TLS slot (`ah-hub-tls-slot.service`): the internal CA's
+# chain, the operator's own files or the ACME certificate, whichever was
+# selected (`ah-hub-acme.service` runs lego, HTTP-01, and repoints the slot). The operator's
+# certificate (`custom`) creates no CA and no ACME state, and the first-boot
+# token then carries no `_fp_` pin. The database is chosen the same way:
+# PostgreSQL's units (`ah-hub-postgres-dir.service`, `postgresql.service` and
+# its setup unit) exist in the one configuration and run only with the
+# selection's `db-postgresql` marker, the SQLite snapshot only with
+# `db-sqlite`, and `postgresql/` is created on the volume only for PostgreSQL.
+#
 # Removing an entry from `apiKeyFiles` restarts the hub without that key,
 # which revokes that client and the sessions it exchanged the key for. The
 # server reads its keys only at start; replacing a key file's content at an
@@ -104,7 +120,7 @@ let
   # § Directory Hierarchy). One table drives both the boot-time tmpfiles rules
   # and the per-start enforcement script, so they cannot disagree. `acme/` is
   # owned by the hub's account here; the TLS milestone hands it to the proxy.
-  layout = [
+  allLayout = [
     {
       dir = "config";
       mode = "0700";
@@ -151,6 +167,26 @@ let
     }
   ];
 
+  # With runtime selection the directory of a TLS mode exists only when that
+  # mode was selected (specs/One-Click-Cloud-Launchers.md § Runtime Selection,
+  # section 2: "`internal-ca` creates and renews `identity/tls-internal/`;
+  # `acme` populates `acme/`; `custom` creates neither"). So the boot-time rules
+  # and the per-start enforcement leave them out, and the unit that realises
+  # the mode creates its own (`tlsInternalDirectory`, `acmeDirectory`). A build-time configuration keeps the full table.
+  runtimeOwnedDirectories = [
+    "identity/tls-internal"
+    "acme"
+  ];
+  layout = lib.filter (entry: !(rt && lib.elem entry.dir runtimeOwnedDirectories)) allLayout;
+  tlsInternalDirectory = {
+    dir = "identity/tls-internal";
+    mode = "0700";
+  };
+  acmeDirectory = {
+    dir = "acme";
+    mode = "0700";
+  };
+
   layoutPath = entry: "${cfg.stateDir}/${entry.dir}";
 
   # PostgreSQL's data lives beside the hub's, owned by `postgres`
@@ -163,31 +199,42 @@ let
   # (specs/CLI/server.md, ENVIRONMENT (hub database)).
   pgCfg = config.services.agent-harbor.postgresql;
   postgresView = "/run/ah-postgresql";
+  # Gate of an optional PostgreSQL unit under runtime selection.
+  pgGate = {
+    unitConfig = gateConditions [ ] [ "db-postgresql" ];
+    requires = gateUnits;
+    after = gateUnits;
+  };
   hubPostgresUrl = "postgresql:///${pgCfg.database.name}?host=/run/postgresql&port=${toString pgCfg.database.port}&user=${pgCfg.database.user}";
 
   # Runs as root before the hub starts (`+` prefix): re-asserts the layout and
   # refuses a data volume that is not mounted. Idempotent, so a volume attached
   # after boot, a restored backup or a hand-made directory is brought back to
-  # the specified owners and modes.
-  layoutScript = pkgs.writeShellScript "ah-hub-enforce-layout" ''
-    set -euo pipefail
-    ${lib.optionalString (volume && cfg.dataVolume.requireSeparateMount) ''
-      # Ask PID 1's mount table, not this process's: the unit's sandbox
-      # (ProtectSystem=strict + ReadWritePaths=<stateDir>) bind-mounts
-      # <stateDir> onto itself inside the unit's own mount namespace, which
-      # `mountpoint` run here would then report as a mountpoint even when the
-      # volume never attached (observed in the ah-fleet-hub-volume-test VM test).
-      if ! ${pkgs.util-linux}/bin/findmnt --task 1 --noheadings --mountpoint ${lib.escapeShellArg cfg.stateDir} >/dev/null; then
-        echo "ah-fleet-hub: ${cfg.stateDir} is not a separate mountpoint; refusing to start"              "so the hub's state does not land on the replaceable root volume." >&2
-        exit 1
-      fi
-    ''}
-    install -d -m 0700 -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg cfg.stateDir}
-    ${lib.concatMapStringsSep "
+  # the specified owners and modes. `extra` names directories of the one
+  # choice a unit realises, which the shared layout leaves out under runtime
+  # selection (see `layout`).
+  layoutScriptWith =
+    extra:
+    pkgs.writeShellScript "ah-hub-enforce-layout" ''
+      set -euo pipefail
+      ${lib.optionalString (volume && cfg.dataVolume.requireSeparateMount) ''
+        # Ask PID 1's mount table, not this process's: the unit's sandbox
+        # (ProtectSystem=strict + ReadWritePaths=<stateDir>) bind-mounts
+        # <stateDir> onto itself inside the unit's own mount namespace, which
+        # `mountpoint` run here would then report as a mountpoint even when the
+        # volume never attached (observed in the ah-fleet-hub-volume-test VM test).
+        if ! ${pkgs.util-linux}/bin/findmnt --task 1 --noheadings --mountpoint ${lib.escapeShellArg cfg.stateDir} >/dev/null; then
+          echo "ah-fleet-hub: ${cfg.stateDir} is not a separate mountpoint; refusing to start"              "so the hub's state does not land on the replaceable root volume." >&2
+          exit 1
+        fi
+      ''}
+      install -d -m 0700 -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg cfg.stateDir}
+      ${lib.concatMapStringsSep "
 " (entry: ''
-      install -d -m ${entry.mode} -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg (layoutPath entry)}
-    '') layout}
-  '';
+        install -d -m ${entry.mode} -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg (layoutPath entry)}
+      '') (layout ++ extra)}
+    '';
+  layoutScript = layoutScriptWith [ ];
 
   # The first-boot unit (`ah server bootstrap-token --init`) and the hub unit
   # share these: where the state is, and where the plaintext token is staged.
@@ -199,7 +246,12 @@ let
   # Hourly online snapshot of the SQLite database: `VACUUM INTO` writes a
   # transactionally consistent copy while the hub keeps writing (WAL readers do
   # not block writers; https://www.sqlite.org/lang_vacuum.html#vacuuminto), and
-  # zstd compresses it. The newest `keep` snapshots survive.
+  # zstd compresses it. The newest `keep` snapshots survive. The copy is made by
+  # `ah server backup-database`, which loads the daemon key the way the hub
+  # does, so an encrypted `daemon.sqlite` is copied encrypted under the same
+  # key (`sqlite3` has no key and cannot read it;
+  # specs/Encrypted-Chat-History-Database.md, "Who loads the daemon key",
+  # item 11).
   sqliteBackupScript = pkgs.writeShellScript "ah-hub-sqlite-backup" ''
     set -euo pipefail
     umask 0077
@@ -209,7 +261,7 @@ let
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     work="$(mktemp -d "$dest/.snapshot.XXXXXX")"
     trap 'rm -rf "$work"' EXIT
-    ${pkgs.sqlite}/bin/sqlite3 -cmd '.timeout 30000' "$src" "VACUUM INTO '$work/daemon.sqlite'"
+    ${cfg.package}/bin/ah server backup-database --db-path "$src" --output "$work/daemon.sqlite"
     ${pkgs.zstd}/bin/zstd --quiet --force -o "$work/daemon.sqlite.zst" "$work/daemon.sqlite"
     mv "$work/daemon.sqlite.zst" "$dest/daemon-$stamp.sqlite.zst"
     # Prune: keep the newest ${toString cfg.database.sqlite.backup.keep}.
@@ -277,6 +329,8 @@ let
     if [ "$before" != "$after" ]; then
       ${config.systemd.package}/bin/systemctl try-restart nginx.service
     fi
+    note ok "the certificate for $domain is current"
+    finished=1
   '';
 
   # ---- Runtime selection (One-Click-Cloud-Launchers § Runtime Selection of
@@ -294,6 +348,14 @@ let
   # whatever the choice, and conditions are evaluated when the start job runs,
   # that is after the selection unit finished (https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Conditions%20and%20Asserts).
   rt = cfg.runtimeSelection.enable;
+  # Which databases' units the configuration carries. A build-time
+  # configuration has the one `database.backend` names. With runtime selection
+  # the launcher document chooses (spec section 2), so the image carries both
+  # and the option is ignored: each database's units are gated on their marker
+  # (`db-sqlite`, `db-postgresql`) and a database that was not selected runs
+  # nothing and creates no directory.
+  withSqlite = rt || cfg.database.backend == "sqlite";
+  withPostgres = rt || cfg.database.backend == "postgresql";
   selectionUnit = "ah-hub-selection.service";
   selectionRunDirName = "ah-hub";
   selectionDir = "/run/${selectionRunDirName}/selection";
@@ -330,27 +392,228 @@ let
     install -d -m 0700 -o ${cfg.user} -g ${cfg.group} ${lib.escapeShellArg "${cfg.stateDir}/config"}
   '';
 
-  # Stage 2 of the selector realises one choice, the one the build-time units
-  # already are: the internal CA and SQLite. A selection that succeeds for
-  # another choice (the selector knows all of them) must not start a hub that
-  # would serve it wrongly, so the unit fails closed here, after the selector
-  # and with the same message shape. Later stages remove each branch as they
-  # realise the mode.
+  # The selector knows every choice of the spec and the units realise all of
+  # them (the internal CA, the operator's certificate, ACME, SQLite and
+  # PostgreSQL). A selection that succeeds for a choice that is not realised
+  # must not start a hub that would serve it wrongly, so the unit still fails
+  # closed here, after the selector and with the same message shape, when the
+  # selector left no marker of a mode this image knows (a mode a newer
+  # selector added).
   selectionSupportScript = pkgs.writeShellScript "ah-hub-selection-support" ''
     set -u
     dir=${lib.escapeShellArg selectionDir}
     status=0
-    if [ ! -e "$dir/tls-internal-ca" ]; then
+    if [ ! -e "$dir/tls-internal-ca" ] && [ ! -e "$dir/tls-custom" ] && [ ! -e "$dir/tls-acme" ]; then
       chosen=$(cd "$dir" && ls -1 | ${pkgs.gnugrep}/bin/grep -m1 '^tls-' || true)
-      echo "Error: ah-hub-selection refused: AH_TLS_MODE: this image does not realise ''${chosen:-the selected TLS mode} yet (supported: internal-ca) (use AH_TLS_MODE=internal-ca or leave it to auto with no domain and no certificate)" >&2
+      echo "Error: ah-hub-selection refused: AH_TLS_MODE: this image does not realise ''${chosen:-the selected TLS mode} (supported: internal-ca, acme, custom) (use AH_TLS_MODE=internal-ca, acme or custom, or leave it to auto)" >&2
       status=1
     fi
-    if [ ! -e "$dir/db-sqlite" ]; then
-      chosen=$(cd "$dir" && ls -1 | ${pkgs.gnugrep}/bin/grep -m1 '^db-' || true)
-      echo "Error: ah-hub-selection refused: AH_DATABASE_BACKEND: this image does not realise ''${chosen:-the selected database} yet (supported: sqlite) (leave AH_DATABASE_BACKEND unset or set it to sqlite)" >&2
+    # Both databases are realised (stage 4a); the selector always leaves
+    # exactly one marker, so none means the selection did not do its job.
+    if [ ! -e "$dir/db-sqlite" ] && [ ! -e "$dir/db-postgresql" ]; then
+      echo "Error: ah-hub-selection refused: AH_DATABASE_BACKEND: the selection chose no database (supported: sqlite, postgresql)" >&2
       status=1
     fi
     exit $status
+  '';
+
+  # ---- The TLS slot (stage 3) ---------------------------------------------------
+  #
+  # nginx's runtime mode reads one fixed pair of paths whatever mode was
+  # selected. `ah-hub-tls-slot.service` makes them: `fullchain.pem` and
+  # `key.pem` are symbolic links to the files of the selected mode, so a file
+  # the operator replaces is read at the next nginx start (systemd loads
+  # nginx's credentials, as root, when the unit starts), and `redirect.conf`
+  # is the port-80 statement, which depends on the domain.
+  #
+  # In `acme` mode the link target is lego's certificate once one exists
+  # (`acme/certificates/<domain>.crt`, which holds the leaf and its issuer, so
+  # it is a full chain) and, until then, a placeholder certificate made for the
+  # purpose: self-signed, new key on every boot, named so that nobody mistakes
+  # it for an issued one. nginx can start on it, no client trusts it, and it is
+  # never the internal CA's (spec section 3, `acme` mode). The ACME unit
+  # runs this script again after an issuance or a renewal to repoint the link.
+  tlsSlotDir = "/run/${selectionRunDirName}/tls";
+  acmeDir = "${cfg.stateDir}/acme";
+  # The HTTP-01 webroot on tmpfs: the data volume's root is 0700 for the hub's
+  # account, which nginx cannot read, and a challenge file has no use after a
+  # reboot.
+  acmeWebroot = "/run/${selectionRunDirName}/acme-challenge";
+  tlsSlotUnit = "ah-hub-tls-slot.service";
+  tlsSlotScript = pkgs.writeShellScript "ah-hub-tls-slot" ''
+    set -euo pipefail
+    umask 0022
+    slot=${lib.escapeShellArg tlsSlotDir}
+    mode="''${AH_SELECTED_TLS_MODE:-}"
+
+    fail() {
+      echo "Error: ah-hub-tls-slot: $1" >&2
+      exit 1
+    }
+
+    # The domain lands in an nginx statement and in a file name (lego names its
+    # files after it); the selector restricted it to ASCII letters, digits, '.'
+    # and '-', checked again here.
+    domain="''${AH_SELECTED_DOMAIN:-}"
+    case "$domain" in
+      *[!A-Za-z0-9.-]*) fail "the domain '$domain' has characters outside letters, digits, '.' and '-'" ;;
+    esac
+    install -d -m 0755 "$slot"
+
+    case "$mode" in
+      internal-ca)
+        cert=${lib.escapeShellArg "${tlsDir}/server-chain.crt"}
+        key=${lib.escapeShellArg "${tlsDir}/server.key"}
+        ;;
+      custom)
+        cert="''${AH_SELECTED_CUSTOM_CERT_FILE:-}"
+        key="''${AH_SELECTED_CUSTOM_KEY_FILE:-}"
+        ;;
+      acme)
+        [ -n "$domain" ] || fail "acme mode without a domain (AH_PUBLIC_DOMAIN)"
+        install -d -m 0755 ${lib.escapeShellArg acmeWebroot}
+        cert=${lib.escapeShellArg acmeDir}/certificates/"$domain".crt
+        key=${lib.escapeShellArg acmeDir}/certificates/"$domain".key
+        if ! { [ -s "$cert" ] && [ -s "$key" ]; }; then
+          # Nothing issued yet: a placeholder, not any other mode's certificate.
+          # The key is the unit's own (root, 0600) and never leaves /run.
+          cert="$slot/acme-placeholder.crt"
+          key="$slot/acme-placeholder.key"
+          if ! { [ -s "$cert" ] && [ -s "$key" ]; }; then
+            (
+              umask 0077
+              ${pkgs.openssl}/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+                -nodes -days 30 -subj "/CN=Agent Harbor ACME placeholder (not issued by any CA)" \
+                -addext "subjectAltName=DNS:$domain" \
+                -keyout "$key.new" -out "$cert.new"
+            ) || fail "cannot make the placeholder certificate"
+            mv -T -- "$key.new" "$key"
+            mv -T -- "$cert.new" "$cert"
+            chmod 0644 "$cert"
+          fi
+        fi
+        ;;
+      *)
+        fail "no certificate source for the selected TLS mode '$mode' in this image"
+        ;;
+    esac
+    # The selector checked both (absolute, a certificate chain and the key of
+    # its first certificate) when it recorded the choice. A file that has gone
+    # since, a boot later, is the operator's to put back: say so and keep
+    # nginx from starting on a dangling link.
+    for file in "$cert" "$key"; do
+      case "$file" in
+        /*) ;;
+        *) fail "the certificate path '$file' is not absolute" ;;
+      esac
+      [ -s "$file" ] || fail "$file is missing or empty (the $mode certificate and key must exist before nginx starts)"
+    done
+
+    ln -sfn -- "$cert" "$slot/fullchain.pem.new"
+    mv -T -- "$slot/fullchain.pem.new" "$slot/fullchain.pem"
+    ln -sfn -- "$key" "$slot/key.pem.new"
+    mv -T -- "$slot/key.pem.new" "$slot/key.pem"
+
+    # Port 80 redirects to HTTPS with 308 (a POST keeps its method and body).
+    # With a domain the target is that name (the selector restricted it to
+    # ASCII letters, digits, '.' and '-', checked again because it lands in an
+    # nginx statement), otherwise the name the request used.
+    case "$domain" in
+      "") target='https://$host$request_uri' ;;
+      *) target="https://$domain"'$request_uri' ;;
+    esac
+    printf 'return 308 %s;\n' "$target" > "$slot/redirect.conf.new"
+    mv -T -- "$slot/redirect.conf.new" "$slot/redirect.conf"
+  '';
+
+  # ---- ACME (stage 5) -----------------------------------------------------------
+  #
+  # `lego` (https://go-acme.github.io/lego/), HTTP-01 only, run from our own
+  # unit because NixOS's `security.acme` is generated at evaluation time and the
+  # domain is known only at boot. The webroot is the one nginx's port-80 host
+  # serves (load balancer `runtime.acmeChallengeRoot`); lego keeps its account
+  # and certificates under `acme/` on the data volume (`certificates/<domain>.crt`
+  # and `.key`, the layout of spec section 2), so a retained volume keeps them.
+  # A failure fails the unit (the journal and `systemctl status` say why) and
+  # leaves the slot as it was: the placeholder before the first issuance, the
+  # current certificate during a renewal. There is no fallback to another mode.
+  acmeScript = pkgs.writeShellScript "ah-hub-acme" ''
+    set -euo pipefail
+    umask 0022
+    slot=${lib.escapeShellArg tlsSlotDir}
+    domain="''${AH_SELECTED_DOMAIN:-}"
+    email="''${AH_SELECTED_ACME_EMAIL:-}"
+    directory="''${AH_ACME_DIRECTORY_URL:?}"
+
+    # What `ah server status` prints as the ACME state: one line,
+    # `<ok|failed> <time> <message>`, on tmpfs (a reboot starts with "no run
+    # has finished yet"), world-readable because nothing in it is secret. It is
+    # replaced atomically so a reader never sees half a line.
+    status_file=/run/${selectionRunDirName}/acme-status
+    note() {
+      printf '%s %s %s\n' "$1" "$(${pkgs.coreutils}/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" > "$status_file.new"
+      ${pkgs.coreutils}/bin/mv -T -- "$status_file.new" "$status_file"
+    }
+    # A failure that `fail` did not name (a `set -e` exit) still leaves a state.
+    finished=0
+    trap 'rc=$?; if [ "$finished" = 0 ] && [ "$rc" != 0 ]; then note failed "the unit exited with status $rc (see the journal of ah-hub-acme.service)"; fi' EXIT
+
+    fail() {
+      echo "Error: ah-hub-acme: $1" >&2
+      note failed "$1"
+      finished=1
+      exit 1
+    }
+    [ -n "$domain" ] || fail "no domain selected (AH_PUBLIC_DOMAIN)"
+    [ -n "$email" ] || fail "no contact address selected (AH_ACME_EMAIL)"
+
+    crt=${lib.escapeShellArg acmeDir}/certificates/"$domain".crt
+    sum_of() { if [ -s "$1" ]; then ${pkgs.coreutils}/bin/sha256sum < "$1"; fi; }
+    before_link=$(${pkgs.coreutils}/bin/readlink "$slot/fullchain.pem" || true)
+    before_sum=$(sum_of "$crt")
+
+    # `--no-random-sleep`: the timer already spreads the runs. `--days`: renew
+    # only when the certificate is that close to its end.
+    args=(
+      --accept-tos --email "$email" --domains "$domain" --server "$directory"
+      --path ${lib.escapeShellArg acmeDir} --key-type ec256
+      --http --http.webroot ${lib.escapeShellArg acmeWebroot}
+    )
+    if [ -s "$crt" ]; then
+      echo "ah-hub-acme: checking the certificate for $domain at $directory (renew within ''${AH_ACME_RENEW_DAYS} days)"
+      ${cfg.acme.package}/bin/lego "''${args[@]}" renew --days "''${AH_ACME_RENEW_DAYS}" --no-random-sleep ||
+        fail "renewing the certificate for $domain at $directory failed; the current certificate stays in use and the timer retries"
+    else
+      echo "ah-hub-acme: ordering a certificate for $domain from $directory"
+      ${cfg.acme.package}/bin/lego "''${args[@]}" run ||
+        fail "issuing the certificate for $domain at $directory failed; port 443 serves the placeholder certificate and the timer retries"
+    fi
+
+    # Point the slot at the (new) certificate, and restart nginx onto it: its
+    # credentials are read when the unit starts, a reload would not see them
+    # (systemd.exec(5), Credentials). Restarted only when something changed.
+    ${tlsSlotScript}
+    after_link=$(${pkgs.coreutils}/bin/readlink "$slot/fullchain.pem" || true)
+    after_sum=$(sum_of "$crt")
+    if [ "$before_link" != "$after_link" ] || [ "$before_sum" != "$after_sum" ]; then
+      echo "ah-hub-acme: the certificate for $domain changed; restarting nginx onto it"
+      ${config.systemd.package}/bin/systemctl try-restart nginx.service
+    fi
+    note ok "the certificate for $domain is current"
+    finished=1
+  '';
+
+  # The first-boot token is pinned to the internal CA's root when that is the
+  # selected mode (the `_fp_` suffix) and carries no pin in the others (spec
+  # section 3: `custom` and `acme` tokens have none), so the argument depends
+  # on the marker the selector wrote, which only a script can read at boot.
+  firstBootScript = pkgs.writeShellScript "ah-hub-first-boot" ''
+    set -euo pipefail
+    args=()
+    if [ -e ${lib.escapeShellArg "${selectionDir}/tls-internal-ca"} ]; then
+      args+=(--tls-ca-cert-file ${lib.escapeShellArg "${tlsDir}/root-ca.crt"})
+    fi
+    exec ${cfg.package}/bin/ah server bootstrap-token --init "''${args[@]}"
   '';
 
   fleetPort =
@@ -539,20 +802,76 @@ in
     };
 
     runtimeSelection.enable = lib.mkEnableOption ''
-      the runtime selection of the TLS mode and the database (stage 2 of the
-      selector specified in specs/One-Click-Cloud-Launchers.md § Runtime
+      the runtime selection of the TLS mode and the database (stages 2 to 5
+      of the selector specified in specs/One-Click-Cloud-Launchers.md § Runtime
       Selection of TLS Mode and Database): `ah-hub-selection.service` reads
       `/etc/ah/hub-launcher.env` once per boot (or the record of an earlier
       choice on the data volume) and the units that depend on the choice
       require it and run only for the choice that was made. Off, the module
       is the build-time configuration its other options describe. This is
       the OSS Hub appliance's switch (nix/ah-oss-hub-appliance.nix); a hub
-      configured directly by an operator leaves it off. Stage 2 realises the
-      internal CA and SQLite only, so it requires `tls.enable` with the
-      internal CA, `database.backend = "sqlite"`, `dataVolume.enable` and
-      `bootstrap.enable`; a launcher document that selects another mode makes
-      the selection unit fail, and nothing listens
+      configured directly by an operator leaves it off. The units realise the
+      internal CA, the operator's certificate (`custom`), ACME (lego, HTTP-01:
+      `ah-hub-acme.service` and its timer, directory in `acme.directoryUrl`),
+      SQLite and PostgreSQL, so it requires `tls.enable`,
+      `dataVolume.enable` and `bootstrap.enable`, and none of `tls.mode`,
+      `tls.publicDomain`, `tls.acmeEmail` and `tls.custom` (the launcher
+      document chooses at boot; the load balancer then runs in its `runtime`
+      mode and reads the certificate from the TLS slot,
+      `ah-hub-tls-slot.service`). `database.backend` is ignored while it is
+      on, for the same reason: the units of both databases exist, each gated
+      on the selection's marker for its database (PostgreSQL's cluster, its
+      setup unit and `ah-hub-postgres-dir.service` on `db-postgresql`, the
+      SQLite snapshot on `db-sqlite`), and the hub takes
+      `AH_HUB_POSTGRES_URL` from the selector's `hub.env`. A launcher
+      document that selects a mode this image does not know makes the
+      selection unit fail, and nothing listens
     '';
+
+    acme = {
+      directoryUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "https://acme-v02.api.letsencrypt.org/directory";
+        example = "https://acme.test/dir";
+        description = ''
+          The ACME directory `ah-hub-acme.service` orders from when
+          `runtimeSelection` selects `acme`. It is deliberately a NixOS option
+          and not a launcher key (spec § Runtime Selection, section 1: the
+          document's keys are fixed): a production image keeps the default,
+          and a test points it at pebble.
+        '';
+      };
+
+      extraEnvironment = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        example = {
+          LEGO_CA_CERTIFICATES = "/etc/ssl/certs/test-ca.pem";
+        };
+        description = ''
+          Environment of `ah-hub-acme.service` besides the module's own, for
+          lego's variables (https://go-acme.github.io/lego/usage/cli/options/).
+        '';
+      };
+
+      renewDays = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 30;
+        description = ''
+          `lego renew --days`: the certificate is renewed when it has fewer
+          days left. The timer runs hourly, which is also how often a failed
+          order is retried (Let's Encrypt allows five failed validations per
+          hour for one name).
+        '';
+      };
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.lego;
+        defaultText = lib.literalExpression "pkgs.lego";
+        description = "The ACME client (lego).";
+      };
+    };
 
     bootstrap.enable = lib.mkOption {
       type = lib.types.bool;
@@ -611,7 +930,8 @@ in
         example = "ops@example.com";
         description = ''
           ACME contact address (`AH_ACME_EMAIL`). NixOS's ACME module refuses
-          to register without one, so `acme` mode requires it.
+          to register without one, and the appliance's lego unit keeps that
+          rule, so `acme` mode requires it.
         '';
       };
 
@@ -888,11 +1208,14 @@ in
           || (
             volume
             && tlsCfg.enable
-            && tlsMode == "internal-ca"
-            && cfg.database.backend == "sqlite"
+            && tlsCfg.mode == null
+            && tlsCfg.publicDomain == null
+            && tlsCfg.acmeEmail == null
+            && tlsCfg.custom.certificateFile == null
+            && tlsCfg.custom.keyFile == null
             && cfg.bootstrap.enable
           );
-        message = "services.agent-harbor.fleet-hub.runtimeSelection: stage 2 of the selector realises the internal CA and SQLite only, so it needs dataVolume.enable, tls.enable, bootstrap.enable, no tls.publicDomain or tls.custom (the internal CA) and database.backend = \"sqlite\"";
+        message = "services.agent-harbor.fleet-hub.runtimeSelection: the selector realises the internal CA, the operator's certificate, ACME, SQLite and PostgreSQL, so it needs dataVolume.enable, tls.enable, bootstrap.enable and none of tls.mode, tls.publicDomain, tls.acmeEmail and tls.custom (the launcher document chooses at boot; database.backend is ignored for the same reason)";
       }
       {
         assertion = lib.all validKeyName (lib.attrNames cfg.apiKeyFiles);
@@ -946,14 +1269,17 @@ in
     ]
     ++ lib.optionals volume (
       map (entry: "d ${layoutPath entry} ${entry.mode} ${cfg.user} ${cfg.group} -") layout
+      # Not with runtime selection: the rule runs before the mount and would
+      # land on the root file system, and `postgresql/` must not exist on the
+      # volume unless PostgreSQL was selected (`ah-hub-postgres-dir`).
       ++ lib.optional (
-        cfg.database.backend == "postgresql"
+        !rt && cfg.database.backend == "postgresql"
       ) "d ${postgresParent} 0700 postgres postgres -"
     );
 
     # PostgreSQL profile: the data tier on the volume, started after it is
     # mounted.
-    services.agent-harbor.postgresql = lib.mkIf (cfg.database.backend == "postgresql") {
+    services.agent-harbor.postgresql = lib.mkIf withPostgres {
       enable = true;
       # The appliance's PostgreSQL is reachable only over its local socket (the
       # hub and PgBouncer run beside it and ah-postgresql.nix does not enable
@@ -977,12 +1303,43 @@ in
       # specified.
       database.dataDir = lib.mkDefault "${postgresView}/${config.services.agent-harbor.postgresql.package.psqlSchema}";
     };
-    systemd.services.postgresql = lib.mkIf (cfg.database.backend == "postgresql") {
-      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
-      requires = [ "ah-hub-postgres-dir.service" ];
-      after = [ "ah-hub-postgres-dir.service" ];
+    #
+    # With runtime selection every PostgreSQL unit below exists in the one
+    # image and runs only when the selection chose PostgreSQL: it requires and
+    # follows the selection unit and carries a condition on `db-postgresql`
+    # (a condition-skipped unit counts as started for `Requires=`/`After=`,
+    # systemd.unit(5)), the way the SQLite snapshot units are gated on
+    # `db-sqlite`. The target the NixOS module declares for them is gated too.
+    systemd.services.postgresql = lib.mkIf withPostgres {
+      unitConfig = {
+        RequiresMountsFor = [ cfg.stateDir ];
+      }
+      // gateConditions [ ] [ "db-postgresql" ];
+      requires = [ "ah-hub-postgres-dir.service" ] ++ gateUnits;
+      after = [ "ah-hub-postgres-dir.service" ] ++ gateUnits;
       serviceConfig.BindPaths = [ "${postgresParent}:${postgresView}" ];
     };
+    # Creates the cluster's database and the hub's role once PostgreSQL runs.
+    systemd.services.postgresql-setup = lib.mkIf (withPostgres && rt) {
+      unitConfig = gateConditions [ ] [ "db-postgresql" ];
+      requires = gateUnits;
+      after = gateUnits;
+    };
+    systemd.targets.postgresql = lib.mkIf (withPostgres && rt) {
+      unitConfig = gateConditions [ ] [ "db-postgresql" ];
+      requires = gateUnits;
+      after = gateUnits;
+    };
+    # The optional PostgreSQL tier of ah-postgresql.nix (not enabled by the
+    # hub, but an operator's configuration may): gated like the cluster.
+    systemd.services.pgbouncer = lib.mkIf (rt && pgCfg.pgbouncer.enable) pgGate;
+    systemd.services.pgbackrest-stanza-create = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.services.pgbackrest-full = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.services.pgbackrest-diff = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.services.pgbackrest-incr = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.timers.pgbackrest-full = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.timers.pgbackrest-diff = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.timers.pgbackrest-incr = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
 
     # systemd-tmpfiles runs before the data volume is mounted (a volume that
     # attaches later, as a cloud block device does), so the directories its
@@ -991,9 +1348,18 @@ in
     # even set up its mount namespace when that directory is missing, so,
     # as the hub's own pre-start script does for the hub's hierarchy, the
     # directories are asserted here, after the mount and before PostgreSQL.
-    systemd.services.ah-hub-postgres-dir = lib.mkIf (cfg.database.backend == "postgresql") {
+    #
+    # With runtime selection this is also where `postgresql/` comes into being,
+    # and only when PostgreSQL was selected (the shared directory table does
+    # not carry it, so a SQLite hub leaves the volume without it).
+    systemd.services.ah-hub-postgres-dir = lib.mkIf withPostgres {
       description = "Agent Harbor hub: PostgreSQL data directory on the volume";
-      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      unitConfig = {
+        RequiresMountsFor = [ cfg.stateDir ];
+      }
+      // gateConditions [ ] [ "db-postgresql" ];
+      requires = gateUnits;
+      after = gateUnits;
       before = [ "postgresql.service" ];
       serviceConfig = {
         Type = "oneshot";
@@ -1026,9 +1392,10 @@ in
       # `--init` refuses a claimed hub (its token is spent), and the hub
       # requires this unit: without the condition every boot after the claim
       # would fail here and keep the hub from starting. A skipped unit
-      # satisfies `requires`. The marker: the token's `--tls-ca-cert-file` is
-      # the internal CA's, which is the only choice stage 2 realises.
-      // gateConditions [ "!${cfg.stateDir}/bootstrap/redeemed.marker" ] [ "tls-internal-ca" ];
+      # satisfies `requires`. No TLS marker: the token is minted in every mode,
+      # and `firstBootScript` adds the internal CA's pin only when that is the
+      # selected one.
+      // gateConditions [ "!${cfg.stateDir}/bootstrap/redeemed.marker" ] [ ];
       environment = bootstrapEnvironment;
       serviceConfig = {
         Type = "oneshot";
@@ -1038,18 +1405,22 @@ in
         # Root: refuse an unmounted volume and fix the hierarchy before the
         # unprivileged `--init` writes into it.
         ExecStartPre = "+${layoutScript}";
-        ExecStart = lib.escapeShellArgs (
-          [
-            "${cfg.package}/bin/ah"
-            "server"
-            "bootstrap-token"
-            "--init"
-          ]
-          ++ lib.optionals internalCa [
-            "--tls-ca-cert-file"
-            "${tlsDir}/root-ca.crt"
-          ]
-        );
+        ExecStart =
+          if rt then
+            firstBootScript
+          else
+            lib.escapeShellArgs (
+              [
+                "${cfg.package}/bin/ah"
+                "server"
+                "bootstrap-token"
+                "--init"
+              ]
+              ++ lib.optionals internalCa [
+                "--tls-ca-cert-file"
+                "${tlsDir}/root-ca.crt"
+              ]
+            );
         RuntimeDirectory = bootstrapRuntimeDirName;
         RuntimeDirectoryMode = "0700";
         # The plaintext must outlive this oneshot: the hub deletes it at
@@ -1078,8 +1449,16 @@ in
       ];
       tls = {
         enable = true;
-        mode = tlsMode;
+        # With runtime selection neither the mode nor the domain nor the
+        # certificate is known here: nginx reads the TLS slot.
+        mode = if rt then "runtime" else tlsMode;
         acmeEmail = tlsCfg.acmeEmail;
+        runtime = lib.mkIf rt {
+          slotDirectory = tlsSlotDir;
+          provisionUnit = tlsSlotUnit;
+          acmeChallengeRoot = acmeWebroot;
+          requiresMountsFor = [ cfg.stateDir ];
+        };
         custom = {
           inherit (tlsCfg.custom) certificateFile keyFile;
         };
@@ -1120,8 +1499,9 @@ in
         RemainAfterExit = true;
         User = cfg.user;
         Group = cfg.group;
-        # Root: refuse an unmounted volume and fix the hierarchy first.
-        ExecStartPre = "+${layoutScript}";
+        # Root: refuse an unmounted volume and fix the hierarchy first, with
+        # this mode's own directory when the shared layout leaves it out.
+        ExecStartPre = "+${layoutScriptWith (lib.optional rt tlsInternalDirectory)}";
         ExecStart = lib.escapeShellArgs tlsInternalArgs;
         EnvironmentFile = lib.optional (
           tlsCfg.internalCa.environmentFile != null
@@ -1170,46 +1550,51 @@ in
     };
 
     # Hourly zstd snapshots of the SQLite database.
-    systemd.services.ah-hub-sqlite-backup =
-      lib.mkIf (cfg.database.backend == "sqlite" && cfg.database.sqlite.backup.enable)
-        {
-          description = "Agent Harbor hub SQLite snapshot";
-          after = gateUnits;
-          requires = gateUnits;
-          unitConfig = {
-            RequiresMountsFor = [ cfg.stateDir ];
-          }
-          # Nothing to snapshot before the hub has created its database.
-          // gateConditions [ dbPath ] [ "db-sqlite" ];
-          serviceConfig = {
-            Type = "oneshot";
-            User = cfg.user;
-            Group = cfg.group;
-            ExecStart = sqliteBackupScript;
-            UMask = "0077";
-            NoNewPrivileges = true;
-            PrivateTmp = true;
-            ProtectSystem = "strict";
-            ProtectHome = true;
-            ReadWritePaths = [ backupsDir ];
-            ReadOnlyPaths = [ dbDir ];
-            SyslogIdentifier = "ah-hub-sqlite-backup";
-          };
-        };
-    systemd.timers.ah-hub-sqlite-backup =
-      lib.mkIf (cfg.database.backend == "sqlite" && cfg.database.sqlite.backup.enable)
-        {
-          description = "Hourly Agent Harbor hub SQLite snapshot";
-          wantedBy = [ "timers.target" ];
-          after = gateUnits;
-          requires = gateUnits;
-          unitConfig = gateConditions [ ] [ "db-sqlite" ];
-          timerConfig = {
-            OnCalendar = "hourly";
-            # A hub that was down at the top of the hour snapshots on boot.
-            Persistent = true;
-          };
-        };
+    systemd.services.ah-hub-sqlite-backup = lib.mkIf (withSqlite && cfg.database.sqlite.backup.enable) {
+      description = "Agent Harbor hub SQLite snapshot";
+      after = gateUnits;
+      requires = gateUnits;
+      unitConfig = {
+        RequiresMountsFor = [ cfg.stateDir ];
+      }
+      # Nothing to snapshot before the hub has created its database.
+      // gateConditions [ dbPath ] [ "db-sqlite" ];
+      # The hub's own environment for the parts the daemon key's loader reads:
+      # `AH_HOME` and `HOME` select the host configuration and the key's
+      # storage, and the key file sits beside the database, in `dbDir`, which
+      # the unit reads.
+      environment = {
+        AH_HOME = cfg.stateDir;
+        HOME = cfg.stateDir;
+      }
+      // lib.optionalAttrs volume { AH_DAEMON_DB_PATH = dbPath; };
+      serviceConfig = {
+        Type = "oneshot";
+        User = cfg.user;
+        Group = cfg.group;
+        ExecStart = sqliteBackupScript;
+        UMask = "0077";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [ backupsDir ];
+        ReadOnlyPaths = [ dbDir ];
+        SyslogIdentifier = "ah-hub-sqlite-backup";
+      };
+    };
+    systemd.timers.ah-hub-sqlite-backup = lib.mkIf (withSqlite && cfg.database.sqlite.backup.enable) {
+      description = "Hourly Agent Harbor hub SQLite snapshot";
+      wantedBy = [ "timers.target" ];
+      after = gateUnits;
+      requires = gateUnits;
+      unitConfig = gateConditions [ ] [ "db-sqlite" ];
+      timerConfig = {
+        OnCalendar = "hourly";
+        # A hub that was down at the top of the hour snapshots on boot.
+        Persistent = true;
+      };
+    };
 
     # The selection unit (see `rt` above). Root, because it reads root-only
     # operator files (stage 3's certificate and key) and hands the record to
@@ -1266,7 +1651,10 @@ in
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectSystem = "strict";
-        ProtectHome = true;
+        # Read-only, not hidden: the operator's certificate and key (stage 3)
+        # may be named under /root or /home, and the unit must read them to
+        # check them at selection.
+        ProtectHome = "read-only";
         ReadWritePaths = [
           # `-`: the directory is created by the unit's own root pre-step, and
           # systemd sets up the mount namespace of that step too (observed:
@@ -1277,12 +1665,110 @@ in
       };
     };
 
-    # nginx serves the build-time (internal CA) front end, so it is gated like
-    # the unit that makes its certificate.
+    # nginx serves every mode the image realises (the internal CA's chain, the
+    # operator's, later the ACME certificate), so it follows the selection
+    # without a marker of its own, and reads the slot the next unit fills.
     systemd.services.nginx = lib.mkIf (rt && tlsCfg.enable) {
       after = gateUnits;
       requires = gateUnits;
-      unitConfig = gateConditions [ ] [ "tls-internal-ca" ];
+    };
+
+    # The slot nginx reads its certificate from (see `tlsSlotScript`): runs
+    # for every mode, after the unit that makes the selected mode's files
+    # (skipped by its condition in the modes it does not belong to, which a
+    # `Requires=` and an `After=` accept) and before nginx.
+    systemd.services.ah-hub-tls-slot = lib.mkIf (rt && tlsCfg.enable) {
+      description = "Agent Harbor hub TLS slot (the certificate nginx serves, by selected mode)";
+      requires = gateUnits ++ [ "ah-hub-tls-internal.service" ];
+      after = gateUnits ++ [ "ah-hub-tls-internal.service" ];
+      before = [ "nginx.service" ];
+      unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        # Root: the operator's files may be readable by root only, and the
+        # internal CA's are the hub account's.
+        EnvironmentFile = "${selectionDir}/selection.env";
+        ExecStart = tlsSlotScript;
+        StandardOutput = "journal+console";
+        StandardError = "journal+console";
+        SyslogIdentifier = "ah-hub-tls-slot";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        # Read-only, not hidden: an operator's certificate may sit under /root
+        # or /home, as the selection unit reads it there.
+        ProtectHome = "read-only";
+        ReadWritePaths = [ "/run/${selectionRunDirName}" ];
+      };
+    };
+
+    # The ACME client (`acme` mode only). The units are part of the one image;
+    # the timer and the service carry the `tls-acme` marker as a condition, so
+    # in every other mode they are skipped, never active and never started
+    # (spec section 3, section 8). No `wantedBy` on the service: a oneshot
+    # that talks to a CA would hold `multi-user.target` back; the timer runs
+    # it 30 s after boot and then an hour after each run, which also retries
+    # a failed order.
+    systemd.services.ah-hub-acme = lib.mkIf (rt && tlsCfg.enable) {
+      description = "Agent Harbor hub ACME certificate issuance and renewal";
+      after = [
+        "network-online.target"
+        "nginx.service"
+        tlsSlotUnit
+      ]
+      ++ gateUnits;
+      # `wants`, not `requires`, nginx: the unit restarts nginx onto a new
+      # certificate, and a restart of a required unit would propagate to this
+      # unit and kill the script that asked for it.
+      wants = [
+        "network-online.target"
+        "nginx.service"
+      ];
+      requires = gateUnits ++ [ tlsSlotUnit ];
+      unitConfig = {
+        RequiresMountsFor = [ cfg.stateDir ];
+      }
+      // gateConditions [ ] [ "tls-acme" ];
+      environment = {
+        AH_ACME_DIRECTORY_URL = cfg.acme.directoryUrl;
+        AH_ACME_RENEW_DAYS = toString cfg.acme.renewDays;
+      }
+      // cfg.acme.extraEnvironment;
+      serviceConfig = {
+        Type = "oneshot";
+        # Root: lego binds nothing (the challenge is served by nginx) but the
+        # slot's credentials and the unit's `try-restart` need it, as the
+        # slot unit does. `acme/` is made first, with the hub account as owner.
+        ExecStartPre = "+${layoutScriptWith [ acmeDirectory ]}";
+        EnvironmentFile = "${selectionDir}/selection.env";
+        ExecStart = acmeScript;
+        TimeoutStartSec = "15min";
+        StandardOutput = "journal+console";
+        StandardError = "journal+console";
+        SyslogIdentifier = "ah-hub-acme";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [
+          "-${acmeDir}"
+          "/run/${selectionRunDirName}"
+        ];
+      };
+    };
+    systemd.timers.ah-hub-acme = lib.mkIf (rt && tlsCfg.enable) {
+      description = "Agent Harbor hub ACME certificate issuance and renewal";
+      wantedBy = [ "timers.target" ];
+      after = gateUnits;
+      requires = gateUnits;
+      unitConfig = gateConditions [ ] [ "tls-acme" ];
+      timerConfig = {
+        OnBootSec = "30s";
+        OnUnitInactiveSec = "1h";
+        RandomizedDelaySec = "1min";
+        Unit = "ah-hub-acme.service";
+      };
     };
 
     networking.firewall = lib.mkIf cfg.openFirewall {
@@ -1299,28 +1785,35 @@ in
       ]
       ++ gateUnits
       ++ lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service"
-      ++ lib.optional (cfg.database.backend == "postgresql") "postgresql.service";
+      ++ lib.optional withPostgres "postgresql.service"
+      # The role and the database exist only once the setup unit has run.
+      ++ lib.optional rt "postgresql-setup.service";
+      # A build-time PostgreSQL hub only wants PostgreSQL; a runtime-selected
+      # one requires it (below), so a PostgreSQL that failed stops it.
       wants = [
         "network-online.target"
       ]
-      ++ lib.optional (cfg.database.backend == "postgresql") "postgresql.service";
+      ++ lib.optional (withPostgres && !rt) "postgresql.service";
       # A hub that cannot create its bootstrap token would come up claimable by
-      # nobody; refuse to start instead.
-      requires = gateUnits ++ lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service";
+      # nobody; refuse to start instead. With runtime selection the hub also
+      # requires the PostgreSQL units: when the choice is SQLite they are
+      # skipped by their condition, which satisfies `Requires=`; when it is
+      # PostgreSQL the hub does not start without them.
+      requires =
+        gateUnits
+        ++ lib.optional cfg.bootstrap.enable "ah-hub-first-boot.service"
+        ++ lib.optionals rt [
+          "postgresql.service"
+          "postgresql-setup.service"
+        ];
       # Order after the data volume's mount and fail without it
       # (specs/One-Click-Cloud-Launchers.md): not a soft dependency, because a
       # hub that started on the root volume would create a second, empty
       # identity and database there.
-      unitConfig =
-        lib.optionalAttrs volume { RequiresMountsFor = [ cfg.stateDir ]; }
-        # The hub starts only for the choice stage 2 realises.
-        //
-          gateConditions
-            [ ]
-            [
-              "tls-internal-ca"
-              "db-sqlite"
-            ];
+      # The hub runs in every TLS mode and on either database, so it carries no
+      # marker condition (a condition list is a conjunction), and the selection
+      # unit's post-check guarantees that one database marker exists.
+      unitConfig = lib.optionalAttrs volume { RequiresMountsFor = [ cfg.stateDir ]; };
 
       # The server reads its API keys only at start (Self-Hosted-Fleet.md §3.3).
       # The start script names every key and LoadCredential= lists every key
@@ -1343,7 +1836,9 @@ in
         RUST_LOG = lib.mkDefault "info";
       }
       // lib.optionalAttrs volume { AH_DAEMON_DB_PATH = dbPath; }
-      // lib.optionalAttrs (cfg.database.backend == "postgresql") {
+      # With runtime selection the URL comes from the selector's `hub.env`
+      # (EnvironmentFile below), and only for the PostgreSQL choice.
+      // lib.optionalAttrs (!rt && cfg.database.backend == "postgresql") {
         AH_HUB_POSTGRES_URL = hubPostgresUrl;
       }
       // lib.optionalAttrs cfg.bootstrap.enable bootstrapEnvironment

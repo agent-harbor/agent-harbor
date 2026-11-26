@@ -8,7 +8,7 @@
  *
  * The real `activate` runs with the real forge reader (`forge-reader.mjs`)
  * over the host's recorded `core:github` (`src/core-services.ts`, protocol
- * 1.4), which answers from the 2026-11-04 capture, edited by the synthetic deltas of
+ * 1.5), which answers from the 2026-11-04 capture, edited by the synthetic deltas of
  * `fixtures/promotion-monitor/derived/inbox-deltas.json` (README.md says how
  * each was built), at the capture's clock. Its `upsertInbox` / `retractInbox`
  * calls are recorded and applied to the host's own `InboxModel` (`src/inbox.ts`),

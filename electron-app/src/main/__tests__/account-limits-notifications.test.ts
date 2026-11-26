@@ -164,7 +164,10 @@ function notifier(debounceMs?: number): {
 
 test.describe('account limits notifications: settings', () => {
   test('are off by default and pin nothing', () => {
-    expect(DEFAULT_GUI_CONFIG).toEqual({ accountLimitsNotifications: false, pinnedAccounts: [] });
+    expect(DEFAULT_GUI_CONFIG).toMatchObject({
+      accountLimitsNotifications: false,
+      pinnedAccounts: [],
+    });
   });
 
   test('off: a pinned account that becomes available is not notified', () => {

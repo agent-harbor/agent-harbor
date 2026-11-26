@@ -32,6 +32,14 @@ Alpine, and only the systemd step when the systemd units are what is
 installed. Every script that expands the nFPM configs must expand
 ${OPENRC_DIR}, or its package builds would fail on the unexpanded source.
 
+The OpenRC hot upgrade (idle re-exec, specs/Daemon-Hot-Upgrades.md "Under
+OpenRC: idle re-exec"): the service passes `--replace-via ${command}` and no
+--idle-exit-after, and offers `rc-service ah-fs-snapshots-daemon upgrade`,
+which sends SIGHUP through supervise-daemon only to a daemon started with
+--replace-via and otherwise names the restart. The postinstall runs that
+command after the payload is activated, and only when the service is
+started; the systemd branch never calls rc-service.
+
 With AH_OPENRC_CONTAINER_TEST=1 and docker reachable, the init script is
 also loaded by the real openrc-run in an alpine container this test creates
 and removes by its ID: `describe` and the dependency resolution must work,
@@ -43,7 +51,12 @@ tests/nfpm_oq_conflict_test.py; the property under test is which files each
 packager puts in the archive, not what the payloads do. The postinstall runs
 with its existing test seams (AH_PACKAGE_SOURCE_ROOT pointing at a missing
 directory, so activation is skipped, and the AH_NFPM_* service-file paths)
-because a real run would modify the host's /etc and /var/lib. The container
+because a real run would modify the host's /etc and /var/lib; the hot-upgrade
+cases add a fake rc-service and a fake `ah` that record their calls in one
+log, so the order of activation and upgrade is observable, and run upgrade()
+with stand-ins for openrc-run's ebegin/eend/ewarn and supervise-daemon,
+against real processes whose command lines do or do not carry --replace-via.
+The container
 case's stand-in daemon is a shell loop: the real daemon needs root ZFS/Btrfs
 access, and what is checked there is OpenRC's handling of the script.
 """
@@ -159,6 +172,117 @@ class OpenRcServicePackagingTest(unittest.TestCase):
         self.assertIsNotNone(depend, "the script defines depend()")
         self.assertIn("need localmount", depend.group(1))
 
+    def test_the_init_script_offers_the_idle_reexec_upgrade(self) -> None:
+        text = INIT_SCRIPT.read_text()
+        command_args = re.search(r'^command_args="([^"]*)"', text, re.M)
+        self.assertIsNotNone(command_args, "the script sets command_args")
+        self.assertIn("--replace-via ${command}", command_args.group(1))
+        self.assertNotIn("--idle-exit-after", command_args.group(1))
+        self.assertRegex(text, r'(?m)^extra_started_commands="upgrade"$')
+        upgrade = re.search(r"^upgrade\(\) \{\n(.*?)^\}", text, re.S | re.M)
+        self.assertIsNotNone(upgrade, "the script defines upgrade()")
+        self.assertIn('supervise-daemon "${RC_SVCNAME}" --signal HUP', upgrade.group(1))
+
+    def run_upgrade(self, daemon_argv: list[str] | None) -> tuple[int, str, list[str]]:
+        """Run the init script's upgrade() against a real process.
+
+        `daemon_argv` is the stand-in daemon's command line, whose PID goes in
+        the PID file the daemon writes beside its socket; None leaves no PID
+        file, as when the daemon is not running.
+        """
+        work = Path(tempfile.mkdtemp(dir=self.work, prefix="upgrade-"))
+        calls = work / "calls.log"
+        calls.write_text("")
+        daemon = None
+        if daemon_argv is not None:
+            daemon = subprocess.Popen(daemon_argv)
+            (work / "ah-fs-snapshots-daemon.pid").write_text(f"{daemon.pid}\n")
+        harness = f"""
+ebegin() {{ printf 'ebegin %s\\n' "$*"; }}
+eend() {{ printf 'eend %s\\n' "$1"; return "$1"; }}
+ewarn() {{ printf 'ewarn %s\\n' "$*"; }}
+eerror() {{ printf 'eerror %s\\n' "$*"; }}
+supervise-daemon() {{ printf 'supervise-daemon %s\\n' "$*" >> '{calls}'; }}
+RC_SVCNAME=ah-fs-snapshots-daemon
+. '{INIT_SCRIPT}'
+socket_dir='{work}'
+upgrade
+"""
+        try:
+            result = subprocess.run(["sh", "-c", harness], capture_output=True, text=True)
+        finally:
+            if daemon is not None:
+                daemon.kill()
+                daemon.wait()
+        return result.returncode, result.stdout + result.stderr, calls.read_text().splitlines()
+
+    def test_upgrade_signals_only_a_daemon_started_with_replace_via(self) -> None:
+        sleeper = [sys.executable, "-c", "import time; time.sleep(30)"]
+        status, out, calls = self.run_upgrade([*sleeper, "--socket-path", "/x",
+                                               "--replace-via", "/usr/bin/ah-fs-snapshots-daemon"])
+        self.assertEqual(status, 0, out)
+        self.assertEqual(calls, ["supervise-daemon ah-fs-snapshots-daemon --signal HUP"], out)
+
+        status, out, calls = self.run_upgrade([*sleeper, "--socket-path", "/x"])
+        self.assertEqual(calls, [], "a daemon without --replace-via got the signal")
+        self.assertIn("rc-service ah-fs-snapshots-daemon restart", out)
+
+        status, out, calls = self.run_upgrade(None)
+        self.assertEqual(calls, [], "signalled with no daemon running")
+
+    def run_hooked_postinstall(self, rc_status: int, systemd: bool = False) -> list[str]:
+        """Run the postinstall with activation reaching a fake `ah`, and a fake
+        rc-service, both recording into one log, so their order shows."""
+        work = Path(tempfile.mkdtemp(dir=self.work, prefix="hooked-"))
+        calls = work / "calls.log"
+        calls.write_text("")
+        fake_bin = work / "bin"
+        fake_bin.mkdir()
+        rc_service = fake_bin / "rc-service"
+        rc_service.write_text(
+            '#!/bin/sh\nprintf "rc-service %s\\n" "$*" >> "$CALLS"\n'
+            'case "$*" in *status*) exit "$RC_STATUS";; esac\nexit 0\n')
+        rc_service.chmod(0o755)
+        fake_ah = fake_bin / "ah"
+        fake_ah.write_text('#!/bin/sh\nprintf "ah %s\\n" "$1 $2" >> "$CALLS"\n')
+        fake_ah.chmod(0o755)
+        payload = work / "payload" / "9.9.9"
+        (payload / "bin").mkdir(parents=True)
+        openrc_service = work / "init.d" / "ah-fs-snapshots-daemon"
+        openrc_service.parent.mkdir()
+        shutil.copy(INIT_SCRIPT, openrc_service)
+        systemd_runtime = work / "run-systemd"
+        if systemd:
+            systemd_runtime.mkdir()
+        environment = {
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "CALLS": str(calls),
+            "RC_STATUS": str(rc_status),
+            "AH_NFPM_INSTALLED_VERSION_DIR": str(payload),
+            "AH_NFPM_AH_BIN": str(fake_ah),
+            "AH_ACTIVATION_STORE": str(work / "store"),
+            "AH_NFPM_SYSTEMD_RUNTIME_DIR": str(systemd_runtime),
+            "AH_NFPM_SYSTEMD_SERVICE_FILE": str(ROOT / "packaging/systemd/ah-fs-snapshots-daemon.service"),
+            "AH_NFPM_OPENRC_SERVICE_FILE": str(work / "absent" if systemd else openrc_service),
+        }
+        result = subprocess.run(["sh", str(POSTINSTALL)], env=environment, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return calls.read_text().splitlines()
+
+    def test_postinstall_requests_the_upgrade_after_activation_when_started(self) -> None:
+        self.assertEqual(self.run_hooked_postinstall(rc_status=0),
+                         ["ah daemon activate-installed-version",
+                          "rc-service -q ah-fs-snapshots-daemon status",
+                          "rc-service ah-fs-snapshots-daemon upgrade"])
+        # Stopped (3) or unknown to OpenRC (1): the next start runs the new binary.
+        for stopped in (1, 3):
+            self.assertEqual(self.run_hooked_postinstall(rc_status=stopped),
+                             ["ah daemon activate-installed-version",
+                              "rc-service -q ah-fs-snapshots-daemon status"], stopped)
+        calls = self.run_hooked_postinstall(rc_status=0, systemd=True)
+        self.assertEqual(calls, ["ah daemon activate-installed-version"],
+                         "the systemd branch called rc-service")
+
     def run_postinstall(self, **service_files: Path) -> str:
         environment = {
             "PATH": os.environ["PATH"],
@@ -231,17 +355,43 @@ class OpenRcServicePackagingTest(unittest.TestCase):
         self.assertEqual(preremove(self.work / "absent", "0.6.17-r1"), [], "no init script, no OpenRC call")
 
     def test_every_config_expander_expands_openrc_dir(self) -> None:
-        expanders = [ROOT / "scripts/build-lightweight-packages.sh",
-                     *sorted((ROOT / "tests/native-linux-package-upgrade").glob("*.sh"))]
-        checked = 0
-        for script in expanders:
+        # The configs are expanded in two ways. The release build's
+        # scripts/build-lightweight-packages.sh runs a sed list, which must name
+        # ${OPENRC_DIR} beside ${SYSTEMD_DIR}. The package-upgrade harnesses
+        # expand through tests/native-linux-package-upgrade/nfpm-package-set.py
+        # since BPP-M2p replaced their 24 sed copies with it (6ff98d45899): it
+        # takes its variables from tests/lib/nfpm_packages.py's stage() and its
+        # expand() refuses a name it was not given, so it is run here and its
+        # output read back.
+        sed_expanders = [ROOT / "scripts/build-lightweight-packages.sh",
+                         *sorted((ROOT / "tests/native-linux-package-upgrade").glob("*.sh"))]
+        sed_checked = []
+        for script in sed_expanders:
             text = script.read_text()
             if "s|\\${SYSTEMD_DIR}|" in text:
-                checked += 1
+                sed_checked.append(script.relative_to(ROOT).as_posix())
                 with self.subTest(script=str(script.relative_to(ROOT))):
                     self.assertTrue("s|\\${OPENRC_DIR}|" in text, "expands ${SYSTEMD_DIR} but not ${OPENRC_DIR}")
-        self.assertGreater(checked, 1, "vacuity guard: the expanders were found")
-        self.assertIn("OPENRC_DIR", self.variables, "tests/nfpm_oq_conflict_test.py stages OPENRC_DIR")
+        self.assertIn("scripts/build-lightweight-packages.sh", sed_checked,
+                      "vacuity guard: the release build's sed expander was found")
+
+        harness_dir = ROOT / "tests/native-linux-package-upgrade"
+        python_expanders = sorted(script for script in harness_dir.glob("*.py")
+                                  if re.search(r"^from nfpm_packages import .*\bexpand\b", script.read_text(), re.M))
+        self.assertEqual([script.name for script in python_expanders], ["nfpm-package-set.py"],
+                         "the harnesses' Python expanders (a new one must be exercised below)")
+        staging = self.work / "harness-staging"
+        for directory in ("bin", "lib"):
+            (staging / directory).mkdir(parents=True, exist_ok=True)
+        output = self.work / "harness-agent-harbor.yaml"
+        command = [sys.executable, str(python_expanders[0]), "expand", "agent-harbor",
+                   self.variables["VERSION"], "x86_64", str(staging), str(output)]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expanded = output.read_text()
+        self.assertNotIn("${", expanded, "nfpm-package-set.py left a placeholder unexpanded")
+        self.assertIn(f"src: {INIT_SCRIPT}", expanded, "the harness config installs the repository's init script")
+        self.assertIn("OPENRC_DIR", self.variables, "tests/lib/nfpm_packages.py stages OPENRC_DIR")
 
 
 @unittest.skipUnless(os.environ.get("AH_OPENRC_CONTAINER_TEST") == "1",
@@ -257,8 +407,15 @@ set -eu
 apk add --quiet --no-progress openrc
 addgroup -S agent-harbor
 install -m 0755 /src/ah-fs-snapshots-daemon /etc/init.d/ah-fs-snapshots-daemon
-# Stands in for the daemon's socket with a file at --socket-path's value.
-printf '#!/bin/sh\n: > "$2"\nexec sleep 300\n' > /usr/bin/ah-fs-snapshots-daemon
+# Stands in for the daemon: a file at --socket-path's value, its PID beside
+# it as the daemon writes it, and a log of each SIGHUP it receives.
+cat > /usr/bin/ah-fs-snapshots-daemon <<'STANDIN'
+#!/bin/sh
+: > "$2"
+echo $$ > /run/agentharborfsd/ah-fs-snapshots-daemon.pid
+trap 'echo hup >> /tmp/standin-hup' HUP
+while :; do sleep 1 & wait $!; done
+STANDIN
 chmod 0755 /usr/bin/ah-fs-snapshots-daemon
 # A container is not booted by OpenRC; this marker lets rc-service run.
 mkdir -p /run/openrc && touch /run/openrc/softlevel
@@ -271,6 +428,22 @@ rc-service ah-fs-snapshots-daemon status
 stat -c 'dir %a %U:%G' /run/agentharborfsd
 sleep 1
 test -e /run/agentharborfsd/ah-fs-snapshots-daemon
+# Idle re-exec: the service started the daemon with --replace-via, and
+# `upgrade` sends it SIGHUP through supervise-daemon.
+tr '\0' ' ' < /proc/"$(cat /run/agentharborfsd/ah-fs-snapshots-daemon.pid)"/cmdline | grep -q -- '--replace-via /usr/bin/ah-fs-snapshots-daemon'
+rc-service ah-fs-snapshots-daemon upgrade
+sleep 2
+test "$(grep -c hup /tmp/standin-hup)" = 1
+echo upgrade-signalled
+# A daemon without --replace-via (here: a PID file naming another process)
+# gets no signal, and `upgrade` names the restart.
+sleep 300 & other=$!
+echo "$other" > /run/agentharborfsd/ah-fs-snapshots-daemon.pid
+rc-service ah-fs-snapshots-daemon upgrade 2>&1 | grep -q 'rc-service ah-fs-snapshots-daemon restart'
+sleep 2
+test "$(grep -c hup /tmp/standin-hup)" = 1
+kill "$other"
+echo upgrade-without-flag-ok
 rc-service ah-fs-snapshots-daemon stop
 test ! -e /run/agentharborfsd/ah-fs-snapshots-daemon
 # What packaging/nfpm/scripts/preremove.sh runs on removal. It exits 1 for
@@ -289,6 +462,8 @@ echo openrc-container-ok
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("dir 750 root:agent-harbor", output)
+            self.assertIn("upgrade-signalled", output)
+            self.assertIn("upgrade-without-flag-ok", output)
             self.assertIn("openrc-container-ok", output)
         finally:
             subprocess.run(["docker", "rm", "-f", container], capture_output=True, check=False)

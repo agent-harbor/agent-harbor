@@ -1,0 +1,56 @@
+#+TITLE: ah-cli test daemons outlive their test run and pin deleted binaries
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-23
+  :observed_in: agent-harbor agents 8625b36304, with and without the EWS9 S2b change, nixos-ci-bare-002 (Linux, ZFS, load 40-130)
+  :area: crates/ah-cli tests that auto-start a daemon (=ah daemon serve --daemon-child=), crates/ah-cli/tests/daemon_single_writer.rs; daemon test-run binding (=specs/Auto-Daemonization.md= § Test-run binding)
+  :related: [[file:2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org][2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host]], [[file:2026-11-14-a-passthrough-scenario-test-leaks-claude-stdin-prompt-wrappers.org][2026-11-14-a-passthrough-scenario-test-leaks-claude-stdin-prompt-wrappers]]
+  :END:
+
+* Observed
+
+  Two runs of =just test-rust-package ah-cli= and their focused reruns, on the
+  same host and the same cargo target directory, left test daemons running
+  11 to 17 hours after the runs ended. The host's =/home= fell to 40 GB free
+  while other sessions built; 36 of these daemons were found and ended by hand
+  (SIGTERM ended 34 of them).
+
+  - Each was the target's debug =ah= binary
+    (=~/.cache/ah/cargo-target/<dir>/debug/ah=), started as
+    =ah --log-file <home>/... daemon serve --daemon-child [--acp-sock <home>/acp.sock]=,
+    with parent pid 1.
+  - Their homes are under the suite wrapper's per-run root
+    (=~/.aht-<hash>/run-<pid>/.tmp<random>/ah-home/daemon.log= and
+    =~/.aht-<hash>/run-<pid>/.tmp<random>/ah.log=), one run root per package run,
+    and, for =daemon_single_writer.rs=, =/tmp/dsw-<random>/h/daemon.log=.
+  - The binary they run had since been deleted (the target's =debug/deps= was
+    removed to free disk), so =/proc/<pid>/exe= reads =(deleted)= and each
+    daemon keeps the deleted file's blocks allocated until it exits.
+  - No build or test of that target was running when they were found.
+
+  The same runs also left 19 =ah-command-relay --exec sh -- sh -c prompt_file …
+  ah-claude-stdin-prompt … claude --print= processes, the leak
+  =2026-11-14-a-passthrough-scenario-test-leaks-claude-stdin-prompt-wrappers= records.
+
+* Expected
+
+  =specs/Auto-Daemonization.md= § Test-run binding: a daemon an =ah= command
+  auto-starts under the test harness ends when its test-run owner is gone and
+  when its test home is removed. The resolution of
+  =2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host= added that
+  binding; these daemons outlived both their run and, for most of them, their
+  home directory.
+
+* Next
+
+  - Find which tests start these daemons. The =ah-home/daemon.log= and
+    =ah.log= layouts and =/tmp/dsw-*= name the harness families; a run with
+    =scripts/check-test-daemons.sh= after each binary would name the tests.
+  - Establish why the binding did not end them: a daemon started with
+    =--daemon-child= by a test that sets its own =HOME= may carry none of the
+    suite identity variables (=AH_TEST_SUITE_*=), as the 2026-11-05 issue saw
+    for the recorder suite.
+  - Until fixed: after each package run on a shared host, list the target's
+    processes (=pgrep -af <target>/debug/=) and end those with parent pid 1.

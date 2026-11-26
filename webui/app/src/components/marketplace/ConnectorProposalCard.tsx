@@ -30,17 +30,17 @@ import {
 } from '~/viewmodel/connector-proposal-card-vm';
 
 const STATUS_CLASS: Record<ProposalCard['status'], string> = {
-  pending: 'bg-amber-400/15 text-amber-400',
-  approved: 'bg-emerald-400/15 text-emerald-400',
-  rejected: 'bg-red-400/15 text-red-400',
+  pending: 'bg-status-waiting-bg text-status-waiting-text',
+  approved: 'bg-status-success-bg text-status-success-text',
+  rejected: 'bg-status-error-bg text-status-error-text',
 };
 
 const TONE_CLASS: Record<ExecutionTone, string> = {
   idle: 'text-secondary',
-  running: 'text-cyan-300',
-  done: 'text-emerald-400',
-  failed: 'text-red-400',
-  unknown: 'text-amber-400',
+  running: 'text-brand',
+  done: 'text-status-success-text',
+  failed: 'text-status-error-text',
+  unknown: 'text-status-waiting-text',
 };
 
 function formatUsd(amount: number): string {
@@ -69,7 +69,9 @@ function SpendEnvelopeView(props: { envelope: SpendEnvelopeSummary }) {
               fallback={<li class="text-muted">No role in the route carries an envelope.</li>}
             >
               {row => (
-                <li class={row.covers ? 'text-emerald-400' : 'text-amber-400'}>{row.label}</li>
+                <li class={row.covers ? 'text-status-success-text' : 'text-status-waiting-text'}>
+                  {row.label}
+                </li>
               )}
             </For>
           </ul>
@@ -125,7 +127,7 @@ function DecisionActions(props: {
         <div class="flex flex-wrap gap-2">
           <button
             type="button"
-            class="rounded bg-emerald-500/20 px-3 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/30 focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:opacity-50"
+            class="btn btn-primary btn-sm"
             disabled={busy()}
             onClick={() => {
               setRefusal(undefined);
@@ -136,7 +138,7 @@ function DecisionActions(props: {
           </button>
           <button
             type="button"
-            class="rounded bg-red-500/15 px-3 py-1 text-xs font-medium text-red-300 hover:bg-red-500/25 focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:opacity-50"
+            class="btn btn-danger btn-sm"
             disabled={busy()}
             onClick={() => {
               setRefusal(undefined);
@@ -150,7 +152,7 @@ function DecisionActions(props: {
 
       <Show when={step() === 'confirm-approve'}>
         <form
-          class="space-y-1.5 rounded border border-emerald-400/30 p-2"
+          class="space-y-1.5 rounded border border-status-success/30 p-2"
           data-testid="proposal-approve-confirm"
           onSubmit={event => {
             event.preventDefault();
@@ -162,7 +164,7 @@ function DecisionActions(props: {
             Note (optional)
             <input
               type="text"
-              class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+              class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
               value={note()}
               onInput={event => setNote(event.currentTarget.value)}
               disabled={busy()}
@@ -171,14 +173,15 @@ function DecisionActions(props: {
           <div class="flex gap-2">
             <button
               type="submit"
-              class="rounded bg-emerald-500/30 px-3 py-1 text-xs font-medium text-emerald-200 disabled:opacity-50"
+              class="btn btn-primary btn-sm"
               disabled={busy()}
+              aria-busy={busy() ? 'true' : undefined}
             >
               {busy() ? 'Approving…' : 'Confirm Approve & Execute'}
             </button>
             <button
               type="button"
-              class="rounded px-3 py-1 text-xs text-secondary disabled:opacity-50"
+              class="btn btn-secondary btn-sm"
               disabled={busy()}
               onClick={cancel}
             >
@@ -190,7 +193,7 @@ function DecisionActions(props: {
 
       <Show when={step() === 'reject-feedback'}>
         <form
-          class="space-y-1.5 rounded border border-red-400/30 p-2"
+          class="space-y-1.5 rounded border border-status-error/30 p-2"
           data-testid="proposal-reject-form"
           onSubmit={event => {
             event.preventDefault();
@@ -200,7 +203,7 @@ function DecisionActions(props: {
           <label class="block text-[11px] text-secondary">
             Feedback for the agent (required)
             <textarea
-              class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-cyan-400"
+              class="mt-0.5 w-full rounded border border-bdr-subtle bg-surface-page px-2 py-1 text-xs text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
               rows={3}
               value={feedback()}
               onInput={event => setFeedback(event.currentTarget.value)}
@@ -210,14 +213,14 @@ function DecisionActions(props: {
           <div class="flex gap-2">
             <button
               type="submit"
-              class="rounded bg-red-500/30 px-3 py-1 text-xs font-medium text-red-200 disabled:opacity-50"
+              class="btn btn-danger btn-sm"
               disabled={busy() || feedbackError(feedback()) !== undefined}
             >
               {busy() ? 'Rejecting…' : 'Reject'}
             </button>
             <button
               type="button"
-              class="rounded px-3 py-1 text-xs text-secondary disabled:opacity-50"
+              class="btn btn-secondary btn-sm"
               disabled={busy()}
               onClick={cancel}
             >
@@ -229,7 +232,11 @@ function DecisionActions(props: {
 
       <Show when={refusal()}>
         {message => (
-          <p role="alert" class="text-xs text-red-400" data-testid="proposal-decision-error">
+          <p
+            role="alert"
+            class="text-xs text-status-error-text"
+            data-testid="proposal-decision-error"
+          >
             {message()}
           </p>
         )}
@@ -267,7 +274,7 @@ export function ConnectorProposalCardView(props: {
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           <span
-            class="rounded-full bg-cyan-400/15 px-2 py-0.5 font-mono text-xs text-cyan-300"
+            class="chip chip-brand"
             data-testid="proposal-authority"
             title="The authority an approver must hold"
           >
@@ -319,7 +326,7 @@ export function ConnectorProposalCardView(props: {
           <tbody data-testid="proposal-arguments">
             <For each={card().arguments}>
               {row => (
-                <tr class={row.isAmount ? 'bg-amber-400/10' : ''}>
+                <tr class={row.isAmount ? 'bg-status-waiting-bg' : ''}>
                   <th scope="row" class="w-2/5 truncate py-0.5 pr-2 font-normal text-secondary">
                     {row.path}
                   </th>
@@ -330,7 +337,7 @@ export function ConnectorProposalCardView(props: {
           </tbody>
         </table>
         <Show when={card().hiddenArgumentCount > 0}>
-          <p class="mt-1 text-[11px] text-amber-400">
+          <p class="mt-1 text-[11px] text-status-waiting-text">
             {card().hiddenArgumentCount} more parameter(s) not shown; the artifact holds the full
             call.
           </p>
@@ -369,7 +376,7 @@ export function ConnectorProposalCardView(props: {
                   <span class="text-muted"> · covers the amount: {level.covering.join(', ')}</span>
                 </Show>
                 <Show when={level.notified}>
-                  <span class="ml-1 rounded bg-cyan-400/15 px-1 text-[10px] text-cyan-300">
+                  <span class="ml-1 rounded bg-brand-primary/15 px-1 text-[10px] text-brand">
                     notified
                   </span>
                 </Show>
@@ -379,7 +386,7 @@ export function ConnectorProposalCardView(props: {
         </ol>
         <Show when={card().escalations.length > 0}>
           <ul
-            class="mt-1 space-y-0.5 text-[11px] text-amber-400"
+            class="mt-1 space-y-0.5 text-[11px] text-status-waiting-text"
             data-testid="proposal-escalations"
           >
             <For each={card().escalations}>
@@ -430,7 +437,7 @@ export function ConnectorProposalCardView(props: {
             </span>
           </Show>
           <Show when={card().execution.reason}>
-            {reason => <span class="text-amber-400"> · {reason()}</span>}
+            {reason => <span class="text-status-waiting-text"> · {reason()}</span>}
           </Show>
         </p>
         <Show when={card().execution.receipt}>

@@ -24,7 +24,14 @@
  * - https://developer.mozilla.org/en-US/docs/Web/CSS/@media/prefers-reduced-motion
  */
 
-import { createSignal, createEffect, onCleanup, type Accessor, type Setter } from 'solid-js';
+import {
+  createSignal,
+  createEffect,
+  onCleanup,
+  untrack,
+  type Accessor,
+  type Setter,
+} from 'solid-js';
 
 // =============================================================================
 // Types
@@ -254,10 +261,13 @@ export function useFocusManagement(config: FocusManagementConfig): UseFocusManag
   const [focusedIndex, setFocusedIndex] = createSignal(initialIndex);
 
   // Notify on focus change
+  // Only a change of the index notifies: what the callback reads (the list's
+  // items, the DOM) must not re-run it, or every list update would scroll back
+  // to the focused item.
   createEffect(() => {
     const index = focusedIndex();
     if (enabled && onFocusChange) {
-      onFocusChange(index);
+      untrack(() => onFocusChange(index));
     }
   });
 

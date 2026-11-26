@@ -47,8 +47,8 @@ available attention bandwidth using two live runtime signals injected by Agent H
      product direction choices (with a 1-click recommended draft).
    - **Large Fleet (`20–100+` concurrent sessions)**:
      The developer is operating at fleet scale and cannot micromanage individual branches.
-     Default to **high autonomy**: resolve questions, steer around blockers, rewind branches
-     whose premises were invalidated (`ah session rewind`), and drive milestones through
+     Default to **high autonomy**: resolve questions, steer around blockers, halt or redirect branches
+     whose premises were invalidated (`ah session stop`, `ah session prompt`), and drive milestones through
      verification and review, escalating to the developer's `needs you` inbox **only** when:
      1. A decision directly contradicts an existing `AREQ` (`Authoritative-Requirements.md` or
         `:origin: developer` spec requirement),

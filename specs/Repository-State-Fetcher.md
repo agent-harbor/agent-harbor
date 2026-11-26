@@ -1,25 +1,27 @@
 ---
 title: Repository State Fetcher
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-24
 ---
 
 # Repository State Fetcher
 
 <!-- cspell:words textconv autofetch unpushed refmap refspec refspec's injective symref taskpolicy partialclonefilter PRIO -->
 
-> **Status:** ◐ In progress. RSF-M1 stages 1 to 3 (the fetcher crate,
+> **Status:** ◐ In progress. RSF-M1 stages 1 to 4 (the fetcher crate,
 > daemon-owned mirrors, rounds and the model store; the repository set, the
 > scheduler with its server dependency task and the finalization nudge,
 > interests, retained commits and the consumer API; the Reprobuild
-> clone-cache mode) are implemented; reading the configuration keys and the
-> surfaces are not yet. The design is approved
+> clone-cache mode; the configuration keys and `ah workspace repos`) are
+> implemented, stage 4's tests written but not yet run; RSF-M2 is not. The
+> design is approved
 > 2026-11-19 by operator (relayed by fm-mgr), together with the pluggable
 > mirror location (§ "Where it fetches") and the decisions on the badge merge
 > target, session-less merge observations, the daemon's SSH agent and
 > background fetching by default, each recorded where it applies. RSF-AREQ1
 > and RSF-AREQ2 restate the operator's direction of 2026-11-19; RSF-AREQ3 to
-> RSF-AREQ8 stay `[status:proposed]` (see § "Open Questions").
+> RSF-AREQ8 were confirmed 2026-11-24 by operator (relayed by fm-mgr), under
+> the design approval of 2026-11-19.
 >
 > **Milestones:** [2026-11-19-Repository-State-Fetcher](../milestones/2026-11-19-Repository-State-Fetcher.milestones.org);
 > the badge consumer is [Public-Telemetry-Badges M6](../milestones/2026-10-22-Public-Telemetry-Badges.milestones.org).
@@ -46,8 +48,8 @@ replaces it ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)).
 | ----------------------------------------------------------- | ------ | --------------------------------- |
 | Fetcher crate, daemon-owned mirrors, model store, scheduler | ✓      | RSF-M1 (stages 1, 2)              |
 | Reprobuild clone-cache mirror location                      | ✓      | RSF-M1 (stage 3)                  |
-| `[repository-fetcher]` configuration                        | ☐      | RSF-M1                            |
-| `ah workspace repos` remote state                           | ☐      | RSF-M1                            |
+| `[repository-fetcher]` configuration                        | ✓      | RSF-M1 (stage 4)                  |
+| `ah workspace repos` remote state                           | ✓      | RSF-M1 (stage 4)                  |
 | Workspace feed commit producer as a consumer                | ☐      | RSF-M2                            |
 | Multi-tenant (`NetworkOnly`) mode on the fetcher            | ☐      | RSF-M2                            |
 | Badge periodic merge detector as a consumer                 | ☐      | Badges M6                         |
@@ -81,7 +83,7 @@ model and run no `git fetch` or `git ls-remote` of their own
 that contain the same remote cause one fetch
 (`one_mirror_per_remote_across_workspaces_and_url_forms`).
 
-### RSF-AREQ3: The fetcher uses the git access the user already has, and never asks for more `[status:proposed]`
+### RSF-AREQ3: The fetcher uses the git access the user already has, and never asks for more
 
 On a user's machine it fetches with the user's own git configuration,
 credential helpers and SSH agent, and never prompts: no terminal prompt, no
@@ -95,7 +97,7 @@ deputy. _Observed by:_ a remote that requires a credential the environment
 lacks yields `auth_required` with no process waiting on input
 (`fetcher_never_prompts_and_reports_auth_required`).
 
-### RSF-AREQ4: The fetcher never changes the user's checkouts `[status:proposed]`
+### RSF-AREQ4: The fetcher never changes the user's checkouts
 
 No ref, index, configuration, object store, hook or lock of a user's checkout
 is written, and no maintenance (`gc`, `maintenance`) runs in it, because of the
@@ -105,7 +107,7 @@ their repository's auto-gc at unexpected times. _Observed by:_ a checkout's
 `.git` is byte-identical before and after fetch rounds that observed remote
 changes (`fetcher_never_writes_the_users_checkout`).
 
-### RSF-AREQ5: Repository state stays on the machine that fetched it `[status:proposed]`
+### RSF-AREQ5: Repository state stays on the machine that fetched it
 
 The model (URLs, branch names, tips) is local data of the daemon or server
 that produced it. Only what a consumer's own spec already allows to leave
@@ -115,7 +117,7 @@ as the code. _Observed by:_ the fetcher makes no request other than Git's own
 to the repositories' remotes (`periodic_detection_sends_only_blinded_fields`
 for the one consumer that sends anything).
 
-### RSF-AREQ6: One unreachable or slow repository never delays the others `[status:proposed]`
+### RSF-AREQ6: One unreachable or slow repository never delays the others
 
 Each repository fails, times out and backs off on its own; going offline
 pauses fetching without losing the last known state, which stays readable and
@@ -126,11 +128,11 @@ forges, VPN-only hosts and dead remotes. _Observed by:_
 
 ## Non-goals
 
-- **RSF-AREQ7 `[status:proposed]`:** the fetcher does not keep the user's
+- **RSF-AREQ7:** the fetcher does not keep the user's
   checkouts up to date. Fetching into, pulling or fast-forwarding a checkout
   stays the user's (or their IDE's) action; consumers compare a checkout with
   the model read-only.
-- **RSF-AREQ8 `[status:proposed]`:** the fetcher does not query forge APIs
+- **RSF-AREQ8:** the fetcher does not query forge APIs
   (pull-request lists, review state, CI). It models what Git itself can see.
   Forge state stays with the forge integrations (badges' webhooks,
   [Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) §2 item 3).
@@ -388,7 +390,36 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    configuration, which makes every later refresh of the pool blob-less
    (measured on git 2.54.0, as `Shared-Clone-Pool-Integrity.md` §3.7 measured
    for a leaf). Retained commits are pinned at
-   `<N>/keep/<consumer>/<commit>`.
+   `<N>/keep/<consumer>/<commit>`. **A blob-less pool is fetched blob-less**
+   (amendment 35; the direction approved 2026-11-24 by operator, relayed by
+   fm-mgr; this wording pending operator review): when the pool is
+   blob-less, the fetch above carries
+   `-c remote.origin.partialclonefilter=blob:none` before `fetch`, the
+   filter a lazy read declares (rule 7), and still no `--filter`. Declared
+   for the process, the filter is `origin`'s default filter for that fetch
+   alone: Git requests `filter blob:none` and records nothing (measured on
+   git 2.54.0; `--filter=blob:none` is not needed beside it, and alone it
+   writes the key). Without it, the server answers a blob-less pool with a
+   thin pack whose deltas may be based on blobs the pool lacks (an upstream
+   change to an existing file), and with `GIT_NO_LAZY_FETCH=1` (rule 5) the
+   fetch fails with "unresolved deltas left after unpacking". The fetch adds
+   only objects and the fetcher's refs; nothing else in the pool changes, its
+   configuration included. A full pool keeps the fetch above unchanged. A
+   pool is **blob-less** when its configuration file sets
+   `remote.origin.partialclonefilter`, or when `objects/pack` holds a
+   `*.promisor` file (Git writes one beside every pack received from a
+   promisor remote under a filter; it stays after the key is removed, and
+   Reprobuild reads the same file for the same question). The check reads
+   the pool's `config` with `git config --file … --get` and lists
+   `objects/pack`, and writes nothing; a pool it cannot read is fetched as a
+   full one. `extensions.partialClone` and `remote.origin.promisor` are no
+   signal: Reprobuild gives every pool both (§3.1), full or not, and rule 3
+   requires the first. Reprobuild creates every pool full; a pool turns
+   blob-less when Git's first lazy fetch in it records
+   `remote.origin.partialclonefilter=blob:none` (reprobuild-pm
+   `issues/2026-11-12-refilled-pool-objects-go-into-promisor-packs-…`,
+   finding B), which is how the blob-less pools observed on the fleet are
+   configured.
 3. **Only an existing, matching pool is used.** The fetcher never creates or
    clones a pool. For a remote with a canonical form, the candidate path is
    `<root>/<slug>`, where `<slug>` is Reprobuild's name for each of the
@@ -450,7 +481,12 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    leaving them for Reprobuild's next refresh. A round's fetch and a keep's
    copy run with `GIT_NO_LAZY_FETCH=1`: a lazy fetch would record a filter
    (rule 7), and a checkout that borrows from the pool would wait for the
-   lock the keep holds.
+   lock the keep holds. A round's fetch therefore needs no lazy fetch in a
+   blob-less pool: it is blob-less there (rule 2, amendment 35, pending
+   operator review). A keep's copy from a checkout is not a fetch of the
+   promisor remote and cannot be filtered without leaving the commit's own
+   blobs behind; in a blob-less pool it can still meet a delta against a
+   blob the pool lacks ([`issues/2026-11-24-a-keeps-copy-…`](../issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org)).
 6. **Probe and fetch go to the pool's `origin`.** In a pool the probe is
    `git -C <pool> ls-remote --symref origin HEAD 'refs/heads/*'` and the fetch
    uses `origin`, the pool's promisor remote, so the pool's own settings for
@@ -465,7 +501,10 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    filter in the pool's configuration when none is set (measured on git
    2.54.0; Reprobuild's §3.1 pool configuration sets none); declared for the
    invocation, it leaves Git nothing to record, so the read adds objects and
-   changes no ref and no configuration. These are objects Reprobuild's own
+   changes no ref and no configuration. A round's fetch of a blob-less pool
+   declares the same option (rule 2, amendment 35). A lazy fetch asks for the
+   missing objects by id and sends no "have" lines, so its pack has no delta
+   against an object the pool lacks. These are objects Reprobuild's own
    refill would add for a reader of the same commits. Such a read is bounded
    as every process under the lock is (rule 5; amended in RSF-M1 stage 3,
    pending operator review).
@@ -691,11 +730,51 @@ fetching is **on by default**, every **5 minutes** for active remotes and
 **hourly** for dormant ones. On the daemon this fetches the user's private
 repositories in the background with their own credentials; each round is an
 authenticated access the forge logs (§ "Privacy"). The server keeps the feed's
-current one minute. Until RSF-M1 stage 4 reads the keys (amended in RSF-M1
-stage 2, pending operator review), the server runs the fetcher with a typed
-configuration holding the daemon's defaults (`FetcherConfig::daemon`; the
-server's are `FetcherConfig::server`, which stage 4 selects); the workspace
-feed's own sweep keeps its one minute until RSF-M2.
+current one minute. The workspace feed's own sweep keeps its one minute until
+RSF-M2.
+
+As implemented (amended in RSF-M1 stage 4, pending operator review):
+
+- **Defaults by process.** A key the section does not set keeps the built-in
+  default of the process that reads it: the daemon's (`FetcherConfig::daemon`:
+  5 minutes, blob-less mirrors) on a device daemon (`ah daemon serve` and the
+  auto-daemonization target, the processes that run the account limits
+  scheduler), a server's (`FetcherConfig::server`: one minute, full mirrors)
+  on `ah-rest-server` and `ah server start`.
+- **Where the daemon reads it.** The daemon reads the section only from the
+  system file, the account's managed file and the user's own file. A value
+  in any other layer (a repository's `.agents/config.toml`, a workspace file
+  even at its enrolled revision, a database layer, the environment, the
+  command line) is ignored and logged with its scope, because the daemon is a
+  machine-wide background job whose configuration would otherwise depend on
+  the directory it happened to be started from. Every key is also a
+  `TrustedScopesOnly` security-critical key, so `ah config --explain-security`
+  reports a repository's (or an un-enrolled workspace file's) value as
+  ignored. This scope filter is to be replaced by the daemon-wide (`host`)
+  key scope, declared once for every reader and for `--explain-security`
+  ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys),
+  proposed; direction approved 2026-11-24 by operator, relayed by fm-mgr).
+- **Ranges.** Durations are strings in the configuration duration syntax
+  (`45s`, `30m`, `2h`, `7d`, a bare number of seconds) and must be positive (a
+  zero interval would fetch at every pass, a zero timeout kill every round, a
+  zero retention delete a mirror as soon as its remote left the set);
+  `max-concurrent` and `max-per-host` are at least 1; every `exclude` entry is
+  a non-empty glob that compiles; `reprobuild-clones-root` is an absolute
+  path, so its meaning does not depend on the daemon's working directory.
+- **A refused value.** The REST server refuses to start, naming the key. The
+  daemon, which serves much more than the fetcher, keeps running with the
+  fetcher off and logs the key: running the fetcher on defaults the user
+  overrode could fetch what they excluded. `ah workspace repos` then shows the
+  model as not being refreshed. As amended in the RSF-M1 stage 4 review
+  (pending operator review): a system, managed or user file that does not
+  load at all (a TOML or schema error anywhere in it, or an unreadable file)
+  is refused the same way, since the loader drops the whole file, its
+  `exclude` with it; and the daemon reads the host configuration (no
+  workspace or repository detected from its working directory), so a pin in
+  a workspace or database layer cannot mask the user's own value.
+- **Rule 9's refusal** (§ "Reprobuild clone-cache mode") is checked when a
+  server's TOML file is loaded and again at boot, so it also covers a
+  configuration that reached the server otherwise (`ah server start`).
 
 ## The published model
 
@@ -817,7 +896,17 @@ when its receiver lags. This keeps the fetcher free of per-consumer cursors.
 
 Surfaces: `ah workspace repos` ([Workspaces.md](Workspaces.md#ah-workspace-repos))
 gains each repository's remote state (default branch and tip, `confirmed_at`,
-state and error); `--format json` carries the same fields.
+state and error); `--format json` carries the same fields. As implemented
+(amended in RSF-M1 stage 4, pending operator review): each remote of the
+report has a `fetcher` object with `state`, `error`, `default_branch`,
+`default_tip`, `confirmed_at`, `last_attempt_at`, `next_due_at`, `tier` and
+`refreshing` (false when the configuration has background fetching off or
+refused), `null` when the fetcher has no model of the remote; the command reads
+the daemon's database read-only and identifies each checkout remote as a round
+does (the canonical form of the URL Git fetches, § "Terms"), so a remote the
+fetcher models through another checkout is shown too, preferring the
+organization whose checkout mapping names this checkout; and every remote URL
+it prints, the existing `url` field included, has its user info removed.
 
 ## Consumers
 
@@ -857,17 +946,64 @@ single-tenant server, the same binary):
    interest in its remote and `keep`s `H` (from the session's checkout when the
    remote lacks it, e.g. a branch pushed only to a fork, or since deleted), so
    the check still works after the head branch is deleted on merge. Both are
-   released when the request is observed merged or ages out.
+   released when the request is observed merged or ages out. As implemented
+   (amended in badge M6, pending operator review): the checkout `H` is copied
+   from is a checkout this machine maps to the remote
+   (`repository_checkout_remotes`), the first that gives it, since the fold
+   does not say which session's checkout saw the head; the interest's
+   time-to-live is the time left until the request is 90 days old (at least
+   an hour); the interest and keep keys are a digest of the candidate's
+   owner, fingerprint, forge and number, so the fetcher's tables hold neither
+   in the clear; and both are also released when the request leaves the
+   candidates otherwise (a session merged or observed it, its session was
+   deleted). Each full pass also releases every interest and keep of the
+   `badges` consumer that no watched candidate holds, so those of a request
+   that left the candidates while the consumer was not running (it
+   remembers what it registered in its process alone) are released after a
+   restart. A candidate whose latest head changes has its keep moved to the
+   new head.
 4. **Trigger**: a `RemoteChanged` whose branch changes include the deciding
    branch of one of its candidates, plus a reconciliation pass at start and
-   when a candidate is added.
+   when a candidate is added. As implemented (amended in badge M6, pending
+   operator review): a `RemoteChanged` of a remote with a candidate starts a
+   judgment of that remote's candidates, and a full pass (the candidates
+   folded again, so a request a session just opened is added) runs at start,
+   every minute, and when the receiver lagged; a candidate is judged again
+   only when its deciding commit `D`, read from the model, differs from the
+   one it was last judged against, which is the same as its deciding branch
+   having moved; also when its latest head or recorded base changed, and
+   when its last judgment could not be made (its head was in neither the
+   mirror nor the checkout, or a check failed, a `merge-base` that found no
+   common history excepted), which is never taken as "not merged". The
+   consumer keeps that memory in the process alone: after a restart every
+   candidate is judged once more.
 5. **Judge** each candidate of that remote against the new `D`. Blinded patch
    ids of the deciding branch's commits are cached per `(remote, commit)` so
-   each commit is diffed once over the life of the mirror.
+   each commit is diffed once over the life of the mirror. As implemented
+   (amended in badge M6, pending operator review): over the life of the
+   daemon process, a remote's cache cleared past 200,000 commits; the checks
+   read the mirror with a checkout mapped to the remote as the transient
+   alternate whenever one exists (not only when `H` is missing), so the
+   blobs a blob-less mirror lacks are read from the checkout first; and the
+   patch id reads (the only ones that need blobs) allow the reader's lazy
+   fetch of missing objects (`MirrorReader::fetching_missing_objects`, under
+   the mirror's lock), every other read never reaching the network. A
+   commit's patch is read with `git log` given `--no-walk=unsorted`, `-p`,
+   `-r`, `-M`, `--root`, `--src-prefix=a/`, `--dst-prefix=b/`,
+   `--no-relative`, `--diff-algorithm=myers`, `--unified=3`,
+   `--inter-hunk-context=0` and `--ignore-submodules=all` (a reader
+   pipes no input to `diff-tree --stdin`), which gives the patch id
+   `diff-tree -p -r -M --root` gives whatever the user's diff settings (the
+   porcelain `log` reads `diff.algorithm`, `diff.context` and
+   `diff.interHunkContext`, which the plumbing ignores, so each is named at
+   its default).
 6. **Emit** a merge observation for each request judged merged, with the
    fields `SessionPullRequestMergeObserved` carries except the session:
    `repo_fingerprint`, `forge_kind`, `pr_number`, `head_sha`, `evidence` and
-   `timestamp` (when the round that showed the merge confirmed it).
+   `timestamp` (when the round that showed the merge confirmed it). As
+   implemented (amended in badge M6, pending operator review): `timestamp` is
+   the remote's `confirmed_at` when the judgment ran; a remote no round has
+   confirmed decides nothing.
 
 **Where a session-less observation is recorded** (approved 2026-11-19 by
 operator, relayed by fm-mgr: option (a)): it is not a session event. The daemon
@@ -904,6 +1040,10 @@ pickers in the TUI and WebUI, and "your checkout is behind" indicators read
 the model instead of running `ls-remote`. Each moves when its own milestone
 touches it.
 
+☐ Planned: [VCS activity metrics](VCS-Activity-Metrics.md) (proposed, VAM-M1)
+count every author's commits and lines from the mirrors' branches, as a
+consumer started beside the badge detector.
+
 ## Privacy
 
 `Serves: RSF-AREQ5`
@@ -923,11 +1063,6 @@ touches it.
 
 ## Open Questions
 
-> **Decision Needed:** RSF-AREQ3 to RSF-AREQ8 were proposed with the design.
-> The operator approved the design on 2026-11-19; whether that approval
-> confirms these six as authoritative requirements is not recorded, so they
-> stay `[status:proposed]` until the operator says so.
->
 > **To verify — Reprobuild's pool lock as an interface.** Rule 5 relies on
 > Reprobuild's per-entry cross-process lock. `reprobuild-pm`
 > `spec/Workspace-And-Develop-Mode.md` requires the lock ("serialized per cache
@@ -944,18 +1079,26 @@ touches it.
 
 ## Implementation
 
-◐ In progress (RSF-M1 stages 1 to 3 of 4). Crate `crates/ah-repository-fetcher` (the
+◐ In progress (RSF-M1 stages 1 to 4; RSF-M2 not started). Crate `crates/ah-repository-fetcher` (the
 git runner, URL policies, egress vetting and pinning moved from
 `ah-rest-server/src/workspace_feed.rs`, with `HostResolver` and the outbound
 allow-list passed in; the mirror-location abstraction with the daemon-owned
-and Reprobuild-pool (`reprobuild.rs`, stage 3) implementations; `set.rs`,
+and Reprobuild-pool (`reprobuild.rs`, stage 3; `pool_is_blob_less` and the blob-less pool's fetch, amendment 35) implementations; `set.rs`,
 `scheduler.rs`, `reader.rs`, `keeps.rs` and `config.rs` of stage 2; the
-typed `mirror-location` choice in `FetcherConfig`, which stage 4 fills from
-the keys), the store in `ah-local-db`
+typed `mirror-location` choice in `FetcherConfig`), the store in `ah-local-db`
 (`repository_fetcher.rs`), wiring in `ah-rest-server`
 (`repository_fetcher.rs`: the set's sources and the start; `server.rs`
 dependency task `REPOSITORY_FETCHER`; the finalization nudge in
-`session_git::record_session`). The canonicalization lives in the
+`session_git::record_session`; stage 4's
+`apply_repository_fetcher_settings` and the multi-tenant refusal
+`check_repository_fetcher_deployment`, used by the TOML loader in
+`config.rs` and at boot in `server.rs`). The configuration (stage 4): the
+section type, its validation and the daemon's reader in
+`ah-config-types/src/repository_fetcher.rs`, the fourteen `TrustedScopesOnly`
+keys in `policy_floor.rs`, the schema in `config-core` (`schema.rs`,
+`build.rs`, `specs/config.schema.expected.json`), and the daemon's use in
+`ah-cli/src/repository_fetcher_config.rs` and `daemon/runtime.rs`; the
+surface in `ah-cli/src/workspace_cmd.rs` (`run_repos`). The canonicalization lives in the
 std-only crate `ah-git-remote-identity` (re-exported by
 `ah-badge-attribution`), and the outbound address policy moved from
 `ah-rest-server` to the std-only crate `ah-outbound-address` (re-exported as
@@ -980,3 +1123,4 @@ configured as Reprobuild's spec describes, and need no Reprobuild install.
 - [Local-Mode.md](Local-Mode.md) — the daemon's subsystems.
 - [Auto-Daemonization.md](Auto-Daemonization.md) — the daemon's environment and idle shutdown.
 - [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md) — the multi-tenant mode's credential and network rules.
+- [VCS-Activity-Metrics.md](VCS-Activity-Metrics.md) — a planned consumer: per-author commit and line metrics.

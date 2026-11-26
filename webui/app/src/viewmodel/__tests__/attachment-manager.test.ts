@@ -15,7 +15,10 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { AttachmentManagerVM, type AttachmentManagerConfig } from '../attachment-manager-vm';
+import {
+  AttachmentManagerVM,
+  type AttachmentManagerConfig,
+} from '@agent-harbor/webui-shared/viewmodel/attachment-manager-vm';
 
 /**
  * Helper to create a test configuration

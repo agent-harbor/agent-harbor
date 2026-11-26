@@ -217,7 +217,7 @@
     },
     "ContributionOpenParams": {
       "type": "object",
-      "description": "Core -> Host: open a contribution into a host-allocated box.",
+      "description": "Core -> Host: open a contribution into a host-allocated box. Protocol 1.4: a session viewer that shows a status row widget (a session-viewer.status-bar slot) opens it with its viewer id, the viewed session's id (session) and the view (view), when it starts showing the widget and again whenever either changes; the host delivers it to the plugin's tenant-tier worker as a contribution event of type open.",
       "required": ["contributionId", "surface", "box"],
       "properties": {
         "contributionId": { "type": "string" },
@@ -226,7 +226,9 @@
         "box": { "$ref": "#/$defs/Size" },
         "scope": { "type": "string" },
         "timeRange": { "type": "string" },
-        "theme": { "type": "string" }
+        "theme": { "type": "string" },
+        "session": { "type": "string" },
+        "view": { "type": "string", "enum": ["native-live", "post-record", "activity"] }
       },
       "additionalProperties": true
     },
@@ -267,10 +269,11 @@
     },
     "ContributionCloseParams": {
       "type": "object",
-      "description": "Core -> Host: the contribution box was removed.",
+      "description": "Core -> Host: the contribution box was removed. Protocol 1.4: with viewer, that session viewer stopped showing the status row widget; the plugin no longer addresses content to it.",
       "required": ["contributionId"],
       "properties": {
-        "contributionId": { "type": "string" }
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" }
       },
       "additionalProperties": true
     },
@@ -586,7 +589,7 @@
     },
     "ServiceInvokeParams": {
       "type": "object",
-      "description": "Broker -> provider: a host-brokered cross-plugin service call. The interface is the negotiated name@major.minor. Since 1.4 it also travels Host -> Core, tagged with the consumer tenant, when the provider is a core provider. additionalProperties is true so a newer-minor peer's unknown fields are preserved, not rejected.",
+      "description": "Broker -> provider: a host-brokered cross-plugin service call. The interface is the negotiated name@major.minor. Since 1.5 it also travels Host -> Core, tagged with the consumer tenant, when the provider is a core provider. additionalProperties is true so a newer-minor peer's unknown fields are preserved, not rejected.",
       "required": ["requestId", "interface", "method", "args"],
       "properties": {
         "requestId": { "type": "string" },
@@ -595,11 +598,11 @@
         "args": {},
         "plugin": {
           "type": "string",
-          "description": "Protocol 1.4: the calling consumer plugin, set when the host sends the call to the core (the provider is a core provider)."
+          "description": "Protocol 1.5: the calling consumer plugin, set when the host sends the call to the core (the provider is a core provider)."
         },
         "provider": {
           "type": "string",
-          "description": "Protocol 1.4: the provider called, set when the host sends the call to the core (a core provider id such as core:github)."
+          "description": "Protocol 1.5: the provider called, set when the host sends the call to the core (a core provider id such as core:github)."
         }
       },
       "additionalProperties": true
@@ -614,11 +617,11 @@
         "error": { "type": "string" },
         "plugin": {
           "type": "string",
-          "description": "Protocol 1.4: the calling plugin, echoed by the core."
+          "description": "Protocol 1.5: the calling plugin, echoed by the core."
         },
         "code": {
           "type": "string",
-          "description": "Protocol 1.4: why the call failed, beside error (not-granted, shared-tier, no-provider, invalid, unsupported, not-found, rate-limited, unauthorized, unavailable, failed). Not enumerated: a later minor may add codes, which a reader treats as failed."
+          "description": "Protocol 1.5: why the call failed, beside error (not-granted, shared-tier, no-provider, invalid, unsupported, not-found, rate-limited, unauthorized, unavailable, failed). Not enumerated: a later minor may add codes, which a reader treats as failed."
         }
       },
       "additionalProperties": true

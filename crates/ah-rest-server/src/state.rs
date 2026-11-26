@@ -2239,6 +2239,11 @@ impl MarketplaceCatalogState {
     }
 }
 
+/// The installed sandbox-job manager, if any ([`AppState::sandbox_jobs`]).
+pub type SandboxJobsSlot = crate::deferred_capability::Deferred<
+    Option<std::sync::Arc<crate::sandbox_jobs::SandboxJobManager>>,
+>;
+
 /// Shared server state
 #[derive(Clone)]
 pub struct AppState {
@@ -3263,8 +3268,10 @@ pub struct AppState {
     /// has not installed a manager (the endpoints then answer
     /// `501 substrate-unavailable`); the per-user daemon installs one with
     /// the `local-sandbox` substrate. See
-    /// `specs/REST-Service/Direct-Sandbox-Launch.md`.
-    pub sandbox_jobs: Option<std::sync::Arc<crate::sandbox_jobs::SandboxJobManager>>,
+    /// `specs/REST-Service/Direct-Sandbox-Launch.md`. Pending while an image
+    /// started by an in-place hand-over opens it in the background
+    /// ([`crate::deferred_capability`]); a request that needs it waits for it.
+    pub sandbox_jobs: SandboxJobsSlot,
 
     /// The provider fan-out behind `POST /api/v1/ask`.
     ///
@@ -3372,6 +3379,12 @@ pub struct AppState {
     /// (reads NO headers); a test that needs a specific authority injects a
     /// [`crate::grantee_resolver::StubGranteeResolver`].
     pub grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver>,
+
+    /// The closed registry of capabilities the capability policy resolves
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ7): the step
+    /// capabilities of APR-AREQ4, and the connector capabilities Department
+    /// SaaS Connectors registers.
+    pub capability_registry: Arc<ah_rest_api_contract::CapabilityRegistry>,
 
     /// The reverse streams of the local daemons connected to this server, and
     /// the attach and diff requests sent down them

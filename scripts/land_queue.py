@@ -205,6 +205,9 @@ class Registration:
     state: str = "active"
     registered_at: str = ""
     registered_by: str = ""
+    #: The handle of the session's manager (§5.1), optional: it is sent a copy
+    #: of any notice the session certainly did not get.
+    manager: str = ""
     last_landed_snapshot: str | None = None
     last_landed_merge: str | None = None
     last_landed_at: str | None = None
@@ -270,6 +273,7 @@ class Bounce:
     session: str = ""
     log: str | None = None
     at: str = ""
+    manager: str = ""
 
     def to_toml(self) -> str:
         return dump_toml({"schema": "agent-harbor.landing.bounce.v1", **dataclasses.asdict(self)})
@@ -404,12 +408,13 @@ class Store:
 # ==============================================================================
 
 
-def register(store: Store, branch: str, session: str, by: str, now: float | None = None) -> Registration:
+def register(store: Store, branch: str, session: str, by: str, now: float | None = None,
+             manager: str = "") -> Registration:
     """Registers ``branch`` (or re-activates it), keeping the queue's ``last_landed`` fields."""
 
     existing = store.registration(branch)
     reg = existing or Registration(repo=store.repo, branch=branch, session=session)
-    reg.session, reg.state = session, "active"
+    reg.session, reg.state, reg.manager = session, "active", manager
     reg.registered_at = _iso(now if now is not None else _now())
     reg.registered_by = by
     store.put_registration(reg, f"landing: register {store.repo} {branch}")
@@ -422,6 +427,74 @@ def close(store: Store, branch: str) -> None:
         raise LandQueueError(f"{branch} is not registered")
     reg.state = "closed"
     store.put_registration(reg, f"landing: close {store.repo} {branch}")
+
+
+def unknown_handle(ah: Sequence[str], hub: str, handle: str, timeout: float = 60) -> bool | None:
+    """Whether the hub certainly does not know ``handle`` (§1): True, False, or None when it cannot say.
+
+    Asks ``ah session show --server <hub> <handle>``, the lookup the hub's
+    prompt route resolves a handle with. Only its 404 means unknown; any
+    other failure (the hub down, a timeout, no ``ah``) leaves it unverified.
+    """
+
+    try:
+        done = subprocess.run([*ah, "session", "show", "--server", hub, handle],
+                              capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode == 0:
+        return False
+    return True if "(HTTP 404)" in (done.stdout + done.stderr) else None
+
+
+def local_tmux_window(tmux: Sequence[str], window: str, timeout: float = 10) -> bool:
+    """Whether a tmux window named exactly ``window`` exists on this host, in any session."""
+
+    try:
+        listed = subprocess.run([*tmux, "list-windows", "-a", "-F", "#W"], capture_output=True, text=True,
+                                timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return listed.returncode == 0 and window in listed.stdout.splitlines()
+
+
+def _verify_handles(ah: Sequence[str], hub: str | None, handles: dict[str, str], host: str = "",
+                    tmux: Sequence[str] = ("tmux",)) -> str | None:
+    """Checks a registration's handles with the hub: a refusal to print, or None.
+
+    Refuses when no hub is named: the check would silently not run
+    (2026-11-25: hook-installer registered with no ``--hub``, and every
+    notice 404'd). Warns on stderr and lets the registration through when
+    the hub cannot answer, so a registration never depends on the hub being
+    up. A handle
+    the hub answers 404 for is refused, since its notices would go nowhere,
+    except one that names a tmux window on this host (``host``): most fleet
+    sessions run in tmux with no hub session behind them (2026-11-24), and
+    the queue's ``--remote-notify`` route reaches such a window by its
+    handle. That one registers with a warning saying so.
+    """
+
+    if not hub:
+        return ("no --hub (or $AH_LANDING_HUB) names the fleet hub, so the handles cannot be checked. "
+                "Pass --hub <the hub's ah server-catalog name> (the fleet's is macbook-2012), "
+                "or --unverified to register without the check.")
+    for what, handle in handles.items():
+        if not handle:
+            continue
+        unknown = unknown_handle(ah, hub, handle.split()[0])
+        if unknown is None:
+            print(f"land-queue: {what} {handle} not verified: the hub {hub} did not answer", file=sys.stderr)
+        elif unknown:
+            qualifier, _, window = handle.split()[0].partition(":")
+            if host and window and _same_host(qualifier, host) and local_tmux_window(tmux, window):
+                print(f"land-queue: the hub {hub} knows no session {handle.split()[0]} (the {what}); it is a tmux "
+                      f"window on this host, so the queue's notices reach it only through its --remote-notify "
+                      f"route (fleet-campaign send), not the hub", file=sys.stderr)
+                continue
+            return (f"the hub {hub} knows no session {handle.split()[0]} (the {what}), so the queue's notices could "
+                    f"not reach it. Give the handle `ah session show --server {hub} <handle>` finds, "
+                    f"or pass --unverified to register a session that does not exist yet.")
+    return None
 
 
 def _default_app_key() -> Path | None:
@@ -561,15 +634,66 @@ def _same_bounce(path: Path, bounce: "Bounce") -> bool:
     return recorded.get("reason") == bounce.reason and recorded.get("tried_against") == bounce.tried_against
 
 
-def find_store(start: Path) -> Path | None:
-    """The workspace record store above ``start``: ``.repro/records``, else ``.repro/manifests``."""
+#: Names the record store for a checkout with none above it, or ``none`` to
+#: declare that it has none (its pushes are then gated as unregistered).
+STORE_ENV = "AH_LANDING_STORE"
 
+
+def _store_above(start: Path) -> Path | None:
     for directory in (start, *start.parents):
         for name in ("records", "manifests"):
             candidate = directory / ".repro" / name
             if (candidate / ".git").exists():
                 return candidate
     return None
+
+
+def find_store(start: Path, env: dict[str, str] | None = None) -> Path | None:
+    """The workspace record store for a checkout at ``start``, or None.
+
+    ``$AH_LANDING_STORE`` names it when set (``none``: there is none). Otherwise
+    it is the ``.repro/records`` (else ``.repro/manifests``) checkout above
+    ``start``, or above the main checkout when ``start`` is a linked worktree
+    (``git worktree add`` outside the workspace has no store above it, but its
+    main checkout does).
+    """
+
+    named = (os.environ if env is None else env).get(STORE_ENV, "").strip()
+    if named:
+        path = Path(named).expanduser()
+        return path if named != "none" and (path / ".git").exists() else None
+    found = _store_above(start)
+    if found is not None:
+        return found
+    common = git(start, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False, timeout=10)
+    if common.returncode != 0 or not common.stdout.strip():
+        return None
+    return _store_above(Path(common.stdout.strip()).parent)
+
+
+def missing_store(start: Path, env: dict[str, str] | None = None) -> str | None:
+    """Why the push hooks cannot tell whether a branch at ``start`` is registered, or None.
+
+    Without a store, rule 0 of the clippy gate cannot see a registration (so it
+    lints the whole workspace, ~30 min) and the R1 check cannot run, both in
+    silence; the gate refuses the push instead and says how to name the store.
+    """
+
+    env = os.environ if env is None else env
+    named = env.get(STORE_ENV, "").strip()
+    if named == "none" or find_store(start, env) is not None:
+        return None
+    if named:
+        return f"{STORE_ENV}={named} is not a checkout of the record store (it has no .git)."
+    return (
+        f"No record store (.repro/records) is above {start} or its main checkout, so this push cannot\n"
+        "tell whether the branch is registered with the landing queue. Unregistered, the gate would\n"
+        "lint the whole workspace (~30 min) for a push the queue gates anyway. Either:\n"
+        f"  {STORE_ENV}=<the workspace's .repro/records> git push ...   (register through that store)\n"
+        f"  {STORE_ENV}=none git push ...   (this branch is not registered: lint the whole workspace)\n"
+        "or clone the store here: git clone -b latest "
+        "https://github.com/agent-harbor/agent-harbor-manifests.git .repro/records"
+    )
 
 
 def pre_push_check(env: dict[str, str], cwd: Path, repo: str = REPO) -> str | None:
@@ -777,9 +901,14 @@ class Config:
     #: ask ``ah daemon status`` for the daemon's REST address; it never lets
     #: ``ah`` start a daemon inside the service (§5.1).
     daemon_socket: Path | None = field(default_factory=lambda: _default_daemon_socket())
-    #: argv template for the tmux fallback of a session on this host only:
-    #: {host} {window} {session} {message}. Never used for another host.
+    #: argv template for the tmux fallback of a session on this host:
+    #: {host} {window} {session} {message}.
     notify: list[str] | None = None
+    #: argv template (the same fields) for a session on another host when the
+    #: hub did not deliver its notice (§5.1): ``fleet-campaign send`` reaches
+    #: the handle's ``<host>:<window>`` over SSH, without the hub. None only
+    #: counts the hub's failure.
+    remote_notify: list[str] | None = None
     #: How long one ``ah`` (or fallback) invocation may take before it counts as failed.
     notify_timeout: float = 60
     #: The handle of the session told when the queue cannot land for a reason
@@ -794,6 +923,9 @@ class Config:
     suspect_after: int = 2
     #: How long a suspected gate pauses landing before the next attempt.
     suspect_pause_seconds: float = 10 * 60
+    #: How many times a push the remote rejected after every hook passed is
+    #: pushed again at once before it counts as the queue's own error (§3.5).
+    push_rejection_retries: int = 1
     clock: Callable[[], float] = _now
     #: The hold (§3.9): while a gate runs, a ref on the remote that makes the
     #: pre-push hook fail direct pushes to the target fast instead of racing.
@@ -828,6 +960,8 @@ class Candidate:
     #: When it joined the queue: first seen, or when its branch interval ran
     #: out (§3.8), whichever is later. Arrival order and lag are read from it.
     first_seen: float
+    #: The registration's manager handle, copied a notice the session missed.
+    manager: str = ""
 
     def short(self) -> str:
         return f"{self.branch}@{self.sha[:12]}"
@@ -860,8 +994,12 @@ class Queue:
             "landing_gate_runs_total": 0,
             "landing_landed_total": 0,
             "landing_lost_races_total": 0,
+            "landing_push_rejections_total": 0,
+            "landing_notify_manager_copies_total": 0,
             "landing_lease_reclaims_total": 0,
             "landing_notify_failures_total": 0,
+            "landing_notify_remote_fallbacks_total": 0,
+            "landing_deferred_total": 0,
             "landing_queue_errors_total": 0,
             "landing_interval_raises_total": 0,
             "landing_interval_relaxes_total": 0,
@@ -1081,7 +1219,7 @@ class Queue:
             if is_ancestor(self.c.checkout, sha, base):
                 self.state["handled"][reg.branch] = sha  # already in agents: nothing to land
                 continue
-            cand = Candidate(reg.branch, sha, reg.session, first_seen)
+            cand = Candidate(reg.branch, sha, reg.session, first_seen, reg.manager)
             problem = self.eligibility(reg, sha, base)
             if problem is not None:
                 reason, detail = problem
@@ -1216,6 +1354,15 @@ class Queue:
                 conflicts = self._out("diff", "--name-only", "--diff-filter=U").splitlines()
                 self._git("merge", "--abort", check=False)
                 self._git("reset", "-q", "--hard", before)
+                if before != base and self._merges_cleanly(base, cand.sha):
+                    # It conflicts only with a candidate merged before it in
+                    # this batch. A bounce would name a conflict its driver
+                    # cannot reproduce by merging the target (§3.2), so it
+                    # waits: the next batch tries it on the tip that results.
+                    self.metrics["landing_deferred_total"] += 1
+                    self.log(f"{cand.short()} conflicts only with a candidate before it in this batch "
+                             f"({', '.join(conflicts) or 'no paths'}); it waits for the next batch")
+                    continue
                 detail = "Conflicting paths:\n" + "\n".join(f"  {p}" for p in conflicts) if conflicts else result.stderr.strip()
                 bounces.append(self._bounce(cand, CONFLICT, detail, base))
                 continue
@@ -1230,6 +1377,17 @@ class Queue:
             merged.append(Merged(cand, self._out("rev-parse", "HEAD")))
         return merged, bounces
 
+    def _merges_cleanly(self, base: str, sha: str) -> bool:
+        """Whether ``sha`` merges onto ``base`` with no conflict, without touching the checkout.
+
+        ``git merge-tree --write-tree`` (git 2.38+) exits 0 for a clean
+        merge and 1 for a conflicted one
+        (https://git-scm.com/docs/git-merge-tree). Anything else, an error
+        included, counts as not clean, so the candidate bounces as before.
+        """
+
+        return self._git("merge-tree", "--write-tree", "--quiet", base, sha, check=False).returncode == 0
+
     # -- gate (§3.3) and land (§3.4) -------------------------------------------
 
     def gate_push(self, base: str, tip: str) -> GateResult:
@@ -1239,30 +1397,44 @@ class Queue:
         ``base``. A refusal while the target moved is a lost race, not a red.
         """
 
-        self.metrics["landing_gate_runs_total"] += 1
-        log = self.c.log_dir / f"{_dt.datetime.now(_dt.timezone.utc):%Y%m%dT%H%M%SZ}-{tip[:12]}.log"
         started = time.monotonic()
         env = self.push_env()
         # The hook lets the holder's own push through its hold (§3.9).
         env = {**(env if env is not None else os.environ), "AH_LANDING_HOLD_INSTANCE": self.hold_instance}
-        self.take_hold(base)
-        try:
-            process, timed_out = self._run_gate(tip, log, env, started)
-        finally:
-            self.release_hold()
-        self.last_gate_seconds = time.monotonic() - started
-        output = log.read_text(encoding="utf-8", errors="replace")
-        if process.returncode == 0 and not timed_out:
-            return GateResult("landed", output, log)
-        now = self._remote_target()
-        if now == tip:
-            return GateResult("landed", output, log)
-        if now != base:
-            self.metrics["landing_lost_races_total"] += 1
-            return GateResult("lost", output, log)
-        if not timed_out and own_refusal(output) is not None:
-            return GateResult("error", output, log)
-        return GateResult("timeout" if timed_out else "red", output, log)
+        # A push the remote itself rejected after every hook passed, while the
+        # target stayed put, is pushed once more at once: GitHub answers a
+        # transient failure with "[remote rejected] (failed)" (§3.5). The same
+        # tip is pushed, so nothing is merged again; its hooks run again, and
+        # the clippy gate reuses its pass for the same tree.
+        for attempt in range(1 + self.c.push_rejection_retries):
+            self.metrics["landing_gate_runs_total"] += 1
+            suffix = f"-retry{attempt}" if attempt else ""
+            log = self.c.log_dir / f"{_dt.datetime.now(_dt.timezone.utc):%Y%m%dT%H%M%SZ}-{tip[:12]}{suffix}.log"
+            self.take_hold(base)
+            try:
+                process, timed_out = self._run_gate(tip, log, env, started)
+            finally:
+                self.release_hold()
+            self.last_gate_seconds = time.monotonic() - started
+            output = log.read_text(encoding="utf-8", errors="replace")
+            if process.returncode == 0 and not timed_out:
+                return GateResult("landed", output, log)
+            now = self._remote_target()
+            if now == tip:
+                return GateResult("landed", output, log)
+            if now != base:
+                self.metrics["landing_lost_races_total"] += 1
+                return GateResult("lost", output, log)
+            if timed_out:
+                return GateResult("timeout", output, log)
+            refusal = own_refusal(output)
+            if refusal is None:
+                return GateResult("red", output, log)
+            if refusal[0] != [REMOTE_REJECTED]:
+                return GateResult("error", output, log)
+            self.metrics["landing_push_rejections_total"] += 1
+            self.log(f"the remote rejected the push of {tip[:12]} after every hook passed: {refusal[1].splitlines()[0]}")
+        return GateResult("error", output, log)
 
     def _run_gate(self, tip: str, log: Path, env: dict[str, str], started: float) -> tuple[subprocess.Popen[str], bool]:
         """Runs the gate's push to completion or timeout, renewing the lease and the hold."""
@@ -1485,7 +1657,7 @@ class Queue:
         self._lock_merges([m.merge for m in merged if m.merge != tip], tip)
         for m in fresh:
             self._send(m.candidate.session, landing_message(m, tip, gate), f"landing of {m.candidate.short()}",
-                       "landed", m.candidate.sha)
+                       "landed", m.candidate.sha, manager=m.candidate.manager)
 
     def workspace_root(self) -> Path:
         """The reprobuild workspace that holds the queue's checkout and record store.
@@ -1541,6 +1713,7 @@ class Queue:
             session=cand.session,
             log=str(log) if log else None,
             at=_iso(self.c.clock()),
+            manager=cand.manager,
         )
 
     def publish_bounces(self, bounces: Sequence[Bounce]) -> None:
@@ -1572,64 +1745,118 @@ class Queue:
             key = f'landing_bounces_total{{reason="{b.reason}"}}'
             self.metrics[key] = self.metrics.get(key, 0) + 1
             self.log(f"bounced {b.branch}@{b.snapshot[:12]}: {b.reason}")
-            self._send(b.session, b.message(), f"bounce of {b.branch}@{b.snapshot[:12]}", "bounced", b.snapshot)
+            self._send(b.session, b.message(), f"bounce of {b.branch}@{b.snapshot[:12]}", "bounced", b.snapshot,
+                       manager=b.manager)
         for b in bounces:
             if b not in fresh:
                 self.log(f"{b.branch}@{b.snapshot[:12]} was already bounced ({b.reason}); not sent again")
         self._save_state()
 
-    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str) -> bool:
+    def _send(self, session: str, message: str, what: str, kind: str, snapshot: str, manager: str = "") -> bool:
         """Sends ``message`` to the session a registration names, by its handle (§5.1).
 
         The registration's ``session`` starts with the session's handle,
         ``<host>:<window>@<manager>``. A session on another host is reached
         through the fleet hub (``ah session prompt --server <hub>``), one on
         this host through the host's running daemon, falling back to its tmux
-        window only when no daemon can take it. Nothing goes over SSH. The
+        window only when no daemon can take it. When the hub does not deliver
+        a notice to another host, it goes to the handle's window through
+        ``remote_notify`` (``fleet-campaign send``, over SSH). The
         delivery id is :func:`notice_operation_id`, so the same notice sent
         twice is one delivery at the hub. A failure of any kind is counted
         and logged and never raised: the outcome the notice reports stands.
+
+        When the session certainly did not get it (no route reached it, the
+        hub or daemon does not know it) and the registration names a
+        ``manager``, the manager is sent a copy that says whose it is. A
+        failure that may hide a delivery (a conflict, a timeout) is not
+        copied, so no one is told twice.
         """
 
-        if not session or (self.c.ah is None and self.c.notify is None):
+        if not session or (self.c.ah is None and self.c.notify is None and self.c.remote_notify is None):
             return False
         address = session.split()[0]
+        operation_id = notice_operation_id(kind, snapshot, message)
+        outcome = self._attempt(address, message, operation_id, what)
+        if outcome == "unreachable" and manager and manager.split()[0] != address:
+            copy = (f"Landing-queue notice for {address}, which could not be reached; you are its manager.\n\n"
+                    + message)
+            if self._attempt(manager.split()[0], copy, notice_operation_id(kind + ".manager", snapshot, copy),
+                             f"{what} (copy to the manager)") == "ok":
+                self.metrics["landing_notify_manager_copies_total"] += 1
+        return outcome == "ok"
+
+    def _attempt(self, address: str, message: str, operation_id: str, what: str) -> str:
+        """One notice to one handle, counted and logged on failure: "ok", "unreachable" or "failed"."""
+
         failures: list[str] = []
         try:
-            ok = self._deliver(address, message, notice_operation_id(kind, snapshot, message), failures)
+            outcome = self._deliver(address, message, operation_id, failures)
         except Exception as error:  # noqa: BLE001 - a notice never stops the queue (§5)
             failures.append(f"{type(error).__name__}: {error}")
-            ok = False
-        if not ok:
+            outcome = "failed"
+        if outcome != "ok":
             self.metrics["landing_notify_failures_total"] += 1
             self.log(f"could not notify {address} of the {what}: " + "; ".join(failures or ["no route"]))
-        return ok
+        return outcome
 
-    def _deliver(self, address: str, message: str, operation_id: str, failures: list[str]) -> bool:
+    def _deliver(self, address: str, message: str, operation_id: str, failures: list[str]) -> str:
+        """Delivers one notice: "ok", "unreachable" (certainly not delivered) or "failed" (may hide one)."""
+
         host, _, window = address.partition(":")
         local = _same_host(host, self.c.host)
         if not local:
             if self.c.ah is None:
-                return False
-            if not self.c.hub:
+                failures.append("no ah is configured to reach the hub")
+                outcome = "failed"
+            elif self.c.hub:
+                outcome = self._prompt([], ["--server", self.c.hub], address, message, operation_id, failures)
+            else:
                 failures.append("no --hub is configured for a session on another host")
-                return False
-            return self._prompt([], ["--server", self.c.hub], address, message, operation_id, failures) == "ok"
+                outcome = "failed"
+            return outcome if outcome == "ok" else self._remote_fallback(host, window, address, message,
+                                                                        operation_id, outcome, failures)
         outcome = "unreachable"
         if self.c.ah is not None:
             base = self._daemon_base_url(failures)
             if base:
                 outcome = self._prompt(["--api-base-url", base], [], address, message, operation_id, failures)
         if outcome == "ok":
-            return True
+            return "ok"
         # tmux only when the daemon certainly did not take it: no daemon, one
         # that does not answer or does not know the session, or one with no
         # transport to it. A conflict, an uncertain delivery or a timeout may
         # hide a delivery, and typing it again would send it twice (§5.1).
         if outcome != "unreachable" or not self.c.notify or not window:
-            return False
+            return outcome
         argv = [part.format(host=host, window=window, session=address, message=message) for part in self.c.notify]
-        return self._run_notifier(argv, failures)[0]
+        return "ok" if self._run_notifier(argv, failures)[0] else "failed"
+
+    def _remote_fallback(self, host: str, window: str, address: str, message: str, operation_id: str,
+                         outcome: str, failures: list[str]) -> str:
+        """Sends a notice the hub did not deliver straight to the session's window, without the hub (§5.1).
+
+        Any failure of the hub's counts, a conflict or a timeout too: the
+        hub's 503 ``origin_no_answer`` and its 409 for a delivery "waiting
+        behind an earlier ordered input" leave the session uninformed for
+        hours, and a notice seen twice costs less than one never seen. The
+        text says so, with the delivery id, so a copy the hub delivers later
+        is known for the same notice. When this route fails too, the hub's
+        ``outcome`` stands: it is what decides whether the manager gets a
+        copy (:meth:`_send`).
+        """
+
+        if not self.c.remote_notify or not window:
+            return outcome
+        said = failures[-1] if failures else "no route"
+        text = (f"{message}\n\n(Sent by fleet-campaign because the hub did not deliver it: {said[:300]}. "
+                f"Delivery id {operation_id}; if the hub delivers it later, it is this notice again.)")
+        argv = [part.format(host=host, window=window, session=address, message=text) for part in self.c.remote_notify]
+        if not self._run_notifier(argv, failures)[0]:
+            return outcome
+        self.metrics["landing_notify_remote_fallbacks_total"] += 1
+        self.log(f"the hub did not deliver a notice to {address} ({said[:300]}); sent it to {host}:{window} instead")
+        return "ok"
 
     def _prompt(self, before: list[str], after: list[str], address: str, message: str, operation_id: str,
                 failures: list[str]) -> str:
@@ -2096,6 +2323,16 @@ _HOOKS_PROVENANCE = re.compile(r"^repro hooks: \S+ above was produced by ")
 _HOOK_CONTRACT = re.compile(r"^repro hooks:\s+hook contract:", re.MULTILINE)
 
 
+#: The code of a push the remote refused after the pre-push hooks passed.
+REMOTE_REJECTED = "remote_rejected"
+#: git's line for a ref the remote refused, in ``--porcelain`` form
+#: (``!<TAB><src>:<dst><TAB>[remote rejected] (<reason>)``) or the human one
+#: (`` ! [remote rejected] <src> -> <dst> (<reason>)``); see git-push(1), OUTPUT.
+_REMOTE_REJECTED_LINE = re.compile(r"^\s*!\s.*\[remote rejected\].*$", re.MULTILINE)
+#: What the remote said (``remote: …``): a refusal's reason, when it gives one.
+_REMOTE_SAID = re.compile(r"^remote: (?!.*\bvulnerabilit)(\S.*)$", re.MULTILINE)
+
+
 def own_refusal(output: str) -> tuple[list[str], str] | None:
     """The queue's own refusal in a gate log: ``(codes, lines)``, or None (§3.5).
 
@@ -2109,6 +2346,12 @@ def own_refusal(output: str) -> tuple[list[str], str] | None:
 
     if _HOOK_FAILED.search(output):
         return None
+    rejected = _REMOTE_REJECTED_LINE.findall(output)
+    if rejected:
+        # git asks the remote to update a ref only after the pre-push hook
+        # passed, so the gate passed; the remote refused the queue's update.
+        said = [f"remote: {line}" for line in _REMOTE_SAID.findall(output)][-10:]
+        return [REMOTE_REJECTED], "\n".join([line.strip() for line in rejected] + said)
     dispatcher = [line for line in _HOOKS_LINE.findall(output) if not _HOOKS_PROVENANCE.match(line)]
     if dispatcher and not _REPRO_OK.search(output):
         # The managed dispatcher refused before or around the check: it could
@@ -2301,7 +2544,23 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--repo", default=REPO)
         p.add_argument("--branch", required=name != "status")
         if name == "register":
-            p.add_argument("--session", required=True, help="the session's handle, <host>:<window>@<manager>, which notices are addressed to (§5.1)")
+            p.add_argument("--session", required=True, help=(
+                "the handle notices are addressed to (§5.1): its first word is sent verbatim as "
+                "`ah session prompt --server <hub> <handle>`. The hub resolves a session's full Name as "
+                "`ah session show --server <hub> <handle>` prints it (for a fleet session <host>:<window>, "
+                "e.g. nixos-ci-bare-002:ux-ledger@agent-upgrades) or its session id; not a bare "
+                "<window>@<manager>. A tmux session with no hub session behind it keeps its <host>:<window> "
+                "handle, which only the queue's --remote-notify route reaches. Checked with the hub "
+                "unless --unverified"))
+            p.add_argument("--manager", default="", help="the manager session's handle, sent a copy of any notice the session certainly did not get (§5.1)")
+            p.add_argument("--hub", default=os.environ.get("AH_LANDING_HUB") or None,
+                           help="the `ah` server-catalog name of the fleet hub the handles are checked with "
+                                "(required unless --unverified; the fleet's is macbook-2012)")
+            p.add_argument("--ah", default="ah", help="the ah executable (split on spaces)")
+            p.add_argument("--unverified", action="store_true", help="register without checking the handles with the hub")
+            p.add_argument("--host", default=socket.gethostname(),
+                           help="this host's name as handles qualify it, for a handle naming a tmux window here")
+            p.add_argument("--tmux", default="tmux", help="the tmux executable (split on spaces)")
     run = sub.add_parser("run")
     run.add_argument("--checkout", type=Path, required=True)
     run.add_argument("--store", type=Path)
@@ -2324,6 +2583,11 @@ def main(argv: list[str] | None = None) -> int:
                      help="this host's name as session handles qualify it (default: the hostname)")
     run.add_argument("--notify", default="fleet-campaign send {host} {window} {message}",
                      help="argv template of the tmux fallback for a session on this host ('' disables)")
+    # Off unless the unit asks for it: the operator's decision 7 (2026-11-17)
+    # gives the queue no SSH key, and this route needs one to every host.
+    run.add_argument("--remote-notify", default="",
+                     help="argv template for a session on another host whose notice the hub did not deliver, "
+                          "e.g. 'fleet-campaign send {host} {window} {message}' (over SSH; default: none)")
     run.add_argument("--alert-session", default=os.environ.get("AH_LANDING_ALERT") or None,
                      help="the handle of the session told of a queue error (its own push refused, §3.5)")
     run.add_argument("--no-lock-records", action="store_true")
@@ -2344,9 +2608,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         store = Store(args.store or _default_store(), args.repo)
         if args.command == "register":
+            if not args.unverified:
+                refusal = _verify_handles(args.ah.split(), args.hub, {"session": args.session, "manager": args.manager},
+                                          host=args.host, tmux=args.tmux.split())
+                if refusal:
+                    print(f"land-queue: not registered: {refusal}", file=sys.stderr)
+                    return 1
             by = os.environ.get("USER", "") + "@" + socket.gethostname()
-            reg = register(store, args.branch, args.session, by)
-            print(f"registered {reg.repo} {reg.branch} -> {reg.session}")
+            reg = register(store, args.branch, args.session, by, manager=args.manager)
+            print(f"registered {reg.repo} {reg.branch} -> {reg.session}" + (f" (manager {reg.manager})" if reg.manager else ""))
         elif args.command == "close":
             close(store, args.branch)
             print(f"closed {args.repo} {args.branch}")
@@ -2381,6 +2651,7 @@ def main(argv: list[str] | None = None) -> int:
                 hub=args.hub,
                 host=args.host,
                 notify=args.notify.split() if args.notify else None,
+                remote_notify=args.remote_notify.split() if args.remote_notify else None,
                 alert=args.alert_session,
                 lock_command=None if args.no_lock_records else ["repro", "workspace", "lock"],
                 use_lease=not args.no_lease,

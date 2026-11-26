@@ -28,7 +28,7 @@ import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
   type TaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
+} from '../../stand-ins/task-details';
 import {
   createTaskDetailsPageVM,
   terminalTranscriptText,
@@ -36,7 +36,7 @@ import {
 } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 import type { TaskDetailsServices } from '../task-details/services';
-import { recordedTaskDetailsFixture } from '../../stories/pages/recorded-task-details';
+import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { CODEX_ALL_EVENTS } from '../../stories/fixtures/recorded';
 
 beforeEach(() => {
@@ -89,7 +89,7 @@ function renderPage(
 vi.setConfig({ testTimeout: 30_000 });
 
 describe('the task details top bar', () => {
-  it('leads the crumbs with the workspace switcher, then the milestone ring, the priority and the title', async () => {
+  it('leads the crumbs with the workspace switcher, then the title, the milestone ring and the priority', async () => {
     renderPage();
     const header = await screen.findByTestId('task-details-header');
     const crumbs = within(header).getByTestId('task-details-header-crumbs');
@@ -103,8 +103,10 @@ describe('the task details top bar', () => {
     const trigger = within(switcher).getByTestId('workspace-switcher-trigger');
     expect(trigger.textContent).toContain('agent-harbor');
     fireEvent.click(trigger);
-    const list = within(switcher).getByRole('listbox', { name: 'Select workspace' });
-    expect(within(list).getAllByRole('option')).toHaveLength(3);
+    // A dialog holding a list of workspace rows (each a button beside its index counters).
+    const list = within(switcher).getByRole('dialog', { name: 'Select workspace' });
+    const rows = within(list).getByRole('list', { name: 'Workspaces' });
+    expect(within(rows).getAllByRole('listitem')).toHaveLength(3);
     fireEvent.click(within(list).getByText('Open Source'));
     expect(trigger.textContent).toContain('Open Source');
     // The services' template picker offers Create Workspace.
@@ -121,20 +123,27 @@ describe('the task details top bar', () => {
 
     // The pie in front of the task name (no progress bar) opens the milestones and sessions.
     const progress = await within(header).findByTestId('breadcrumb-progress');
-    expect(progress.getAttribute('aria-label')).toMatch(/^2 of 5 milestones/);
+    // The ring counts deliverables (9 of 17 checked), its tooltip and name
+    // give both ratios (the operator, 2026-11-24; TOP-12).
+    expect(progress.getAttribute('aria-label')).toBe(
+      '9 of 17 deliverables · 2 of 5 milestones. Open the milestones and sessions',
+    );
+    expect(progress.getAttribute('title')).toMatch(
+      /^9 of 17 deliverables · 2 of 5 milestones · now M2: Refresh tokens with rotation/,
+    );
     expect(
-      within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction'),
-    ).toBe('0.4');
+      Number(within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction')),
+    ).toBeCloseTo(9 / 17);
     expect(progress.textContent).not.toContain('2/5');
     const crumbName = within(header)
       .getByTestId('session-breadcrumbs')
       .querySelector('[data-testid^="breadcrumb-dropdown-"]')!;
-    // Ring › priority › title.
+    // Title › ring › priority (operator, 2026-11-24; TOP-63).
     const light = within(header).getByTestId('priority-light');
-    expect(progress.compareDocumentPosition(light) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(
-      light.compareDocumentPosition(crumbName) & Node.DOCUMENT_POSITION_FOLLOWING,
+      crumbName.compareDocumentPosition(progress) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+    expect(progress.compareDocumentPosition(light) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // The title's ▾ lists the task's sessions.
     expect(crumbName.getAttribute('title')).toBe('Sessions of this task');
     expect(crumbName.getAttribute('aria-label')).toMatch(/: sessions of this task$/);
@@ -142,6 +151,34 @@ describe('the task details top bar', () => {
     fireEvent.click(progress);
     const viewer = await screen.findByTestId('task-progress-viewer');
     expect(viewer.textContent).toContain('Refresh tokens with rotation');
+  });
+
+  it("shows the workspace's counts in its crumb, and the title before the ring and the priority (TOP-60, TOP-63)", async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    const crumbs = within(header).getByTestId('task-details-header-crumbs');
+    const switcher = within(crumbs).getByTestId('workspace-switcher');
+    // The current workspace's live issues and outstanding AREQs, links to the browse pages.
+    const counters = within(switcher).getByTestId('workspace-crumb-counters');
+    const issues = await within(counters).findByRole('link', { name: /live issues$/ });
+    expect(issues.getAttribute('href')).toBe('/workspaces/ws-agent-harbor/issues');
+    expect(
+      within(counters)
+        .getByRole('link', { name: /outstanding AREQs$/ })
+        .getAttribute('href'),
+    ).toBe('/workspaces/ws-agent-harbor/areqs');
+    expect(screen.queryByTestId('workspace-switcher-popup')).toBeNull();
+    // Title › ring › priority, all after the workspace crumb.
+    const title = within(crumbs).getByTestId('session-breadcrumbs');
+    const progress = await within(header).findByTestId('breadcrumb-progress');
+    const light = within(header).getByTestId('priority-light');
+    const after = (a: Node, b: Node) =>
+      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(after(switcher, title)).toBe(true);
+    expect(after(title, progress)).toBe(true);
+    expect(after(progress, light)).toBe(true);
+    // The live agents and the icons still follow.
+    expect(after(light, within(header).getByTestId('breadcrumb-actions-divider'))).toBe(true);
   });
 
   it("opens the pie's popup under the pie, with the branch and a copy button, not the title", async () => {
@@ -153,17 +190,26 @@ describe('the task details top bar', () => {
     const progress = await within(header).findByTestId('breadcrumb-progress');
     fireEvent.click(progress);
     const viewer = await screen.findByTestId('task-progress-viewer');
-    // A popup in the pie's box, no full-screen backdrop.
+    // The shared anchored popup: portalled, fixed under the pie by the
+    // popup-position helper, no full-screen backdrop.
     expect(viewer.hasAttribute('data-anchored')).toBe(true);
-    expect(viewer.className).toContain('absolute');
+    expect(viewer.className.split(/\s+/)).toContain('fixed');
     expect(viewer.className).not.toContain('inset-0');
-    expect(progress.parentElement!.contains(viewer)).toBe(true);
+    expect(viewer.style.top).not.toBe('');
+    expect(viewer.style.left).not.toBe('');
+    expect(viewer.parentElement).not.toBe(progress.parentElement);
+    expect(header.contains(viewer)).toBe(false);
     expect(progress.getAttribute('aria-expanded')).toBe('true');
     // The top row: the switch and the branch, not the task's title.
     expect(within(viewer).getByTestId('task-progress-branch-name').textContent).toBe(
       'feature/oauth2',
     );
     expect(viewer.textContent).not.toContain('Implement OAuth2');
+    // Its overall progress is the ring's, with both ratios.
+    expect(within(viewer).getByTestId('progress-percent').textContent).toBe('53%');
+    expect(within(viewer).getByTestId('progress-ratios').textContent).toBe(
+      '9 of 17 deliverables · 2 of 5 milestones',
+    );
     const copy = within(viewer).getByTestId('task-progress-branch-copy');
     fireEvent.click(copy);
     await waitFor(() => expect(copy.getAttribute('data-state')).toBe('copied'));
@@ -237,7 +283,7 @@ describe('the task details top bar', () => {
     ).toBeTruthy();
   });
 
-  it('ends the crumbs with share and IDE; the priority leads the title; the search stays on the right', async () => {
+  it('ends the crumbs with share and IDE; the priority follows the title and the ring; the search stays on the right', async () => {
     renderPage();
     const header = await screen.findByTestId('task-details-header');
     const controls = within(header).getByTestId('task-details-header-controls');
@@ -262,10 +308,11 @@ describe('the task details top bar', () => {
       ).toBeTruthy();
     }
     for (const control of order) expect(control.className).toContain('h-6');
-    // The priority trigger is styled as the other crumb icons: same box, hover and ring.
+    // The priority trigger is styled as the other crumb icons (the bar's icon
+    // button): same box, hover, ring and pressed fill.
     for (const cls of [
-      'rounded',
-      'text-muted',
+      'rounded-md',
+      'text-secondary',
       'hover:bg-surface-hover',
       'focus-visible:ring-brand/60',
     ]) {
@@ -313,8 +360,8 @@ describe('the task details top bar', () => {
   });
 });
 
-describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-11-19)', () => {
-  it("heads the agent's rows with its name and the operator's with You, flush, every other row tinted", async () => {
+describe('the activity feed (activity-feed-gui.md)', () => {
+  it("marks the agent's turns with its model by name, the full id in the tooltip", async () => {
     const fixture = defaultTaskDetailsFixture();
     renderPage({ ...fixture, centerView: 'activity' });
     // The sender is the recorded session's model, by its name ("GPT 5.1 Codex").
@@ -322,34 +369,15 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
     const sender = modelDisplayName(sessionModel);
     expect(sender).not.toBe('');
     const feed = await screen.findByTestId('activity-timeline-scroll-container');
-    await waitFor(() =>
-      expect(within(feed).getAllByTestId('activity-card').length).toBeGreaterThan(3),
-    );
-    // No gaps between the rows: a transcript, not separate cards.
-    expect(feed.className).not.toMatch(/space-y-/);
-    // The feed's rows (the starting point leads them, outside the rows).
-    const cards = [
-      ...feed.querySelectorAll<HTMLElement>('[data-card-id] [data-testid="activity-card"]'),
-    ].filter(card => !card.parentElement?.closest('[data-testid="activity-card"]'));
-    const senders = cards.map(
-      card => card.querySelector('[data-testid="card-sender"]')?.textContent,
-    );
-    expect(senders).toContain(sender);
-    // The fallback type label (EDITED · …) is gone from the agent's rows.
-    for (const card of cards) {
-      if (['thought', 'ran', 'edited', 'read'].includes(card.getAttribute('data-card-type')!)) {
-        const head = card.querySelector('[data-testid="card-sender"]');
-        expect(head?.textContent).toBe(sender);
-        // The full id is the tooltip.
-        expect(head?.getAttribute('title')).toBe(sessionModel);
-      }
-    }
-    // Alternating tint (as in c09a6c019): by the card's index in the
-    // timeline, which also counts the rows drawn without an activity card, so
-    // over a recorded run both kinds of row show.
-    const tinted = cards.map(card => card.className.includes('bg-surface-hover/20'));
-    expect(tinted).toContain(true);
-    expect(tinted).toContain(false);
+    await waitFor(() => expect(feed.querySelectorAll('[data-feed-row]').length).toBeGreaterThan(3));
+    const marks = [
+      ...feed.querySelectorAll<HTMLElement>(
+        '[data-author="agent"] [data-testid="activity-model-mark"]',
+      ),
+    ];
+    expect(marks.map(mark => mark.getAttribute('aria-label'))).toContain(sender);
+    const mark = marks.find(m => m.getAttribute('aria-label') === sender)!;
+    expect(mark.getAttribute('title')).toContain(sessionModel);
   });
 
   it("shows a pipeline's per-stage colours and the bytes on each pipe from the stand-in's stages", async () => {
@@ -384,9 +412,12 @@ describe('the April chat-style activity feed (specs/WebUI-PRD.md, restored 2026-
       expect(found).toBeTruthy();
       return found!;
     });
-    // The byte labels on the pipes: 1.2K out of cat, 186 out of grep.
-    expect(pipeline.querySelector('[title="1240 bytes"]')).toBeTruthy();
-    expect(pipeline.querySelector('[title="186 bytes"]')).toBeTruthy();
+    // The byte counters on the pipes (inlay hints): 1,240 bytes out of cat,
+    // 186 out of grep; the tooltip leads with the exact count.
+    const pipeTitle = (i: number) =>
+      pipeline.querySelector(`[data-pipe-bytes="${i}"]`)?.getAttribute('title') ?? '';
+    expect(pipeTitle(0)).toMatch(/^1,240 bytes\b/);
+    expect(pipeTitle(1)).toMatch(/^186 bytes\b/);
   });
 });
 
@@ -400,7 +431,7 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
         within(tabs)
           .getAllByRole('tab')
           .map(tab => tab.textContent?.trim()),
-      ).toEqual(['GUI', 'TUI', 'RAW LLM']),
+      ).toEqual(['GUI', 'TUI', 'LLM']),
     );
     const center = within(row).getByTestId('instructions-center');
     // The TUI session viewer's order: model · spend · context · halts
@@ -438,11 +469,11 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     expect(context.textContent).toBe('');
     // Squeezed, the changes recorded go first (below 960 px of card), then
     // the halts (740 px), the spending rate (600 px) and the whole group
-    // (540 px): container queries, each where the group's next item no longer
-    // fits beside the view switch and the composer's buttons (measured with
-    // the default story's figures).
+    // (440 px, CARD-10: shown at 1280 with both sidebars, the model name
+    // truncating): container queries, each where the group's next item no
+    // longer fits beside the view switch and the composer's buttons.
     expect(center.className).toContain('hidden');
-    expect(center.className).toContain('@min-[540px]:flex');
+    expect(center.className).toContain('@min-[440px]:flex');
     expect(within(group).getByTestId('status-chip-rate').className.split(/\s+/)).toEqual(
       expect.arrayContaining(['hidden', '@min-[600px]:inline-flex']),
     );
@@ -510,7 +541,7 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     }
   });
 
-  it('opens the spend popup from the spend, with the spend per model and the sub-agents', async () => {
+  it('opens the spend popup from the spend, with the spend per model from the usage stream', async () => {
     const base = defaultTaskDetailsFixture();
     renderPage({ ...base, models: { multiModelSpend: true } });
     const card = await screen.findByTestId('instructions-card');
@@ -519,13 +550,19 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
     );
     fireEvent.click(within(card).getByTestId('status-chip-cost'));
     const popup = await screen.findByTestId('cost-popup');
+    // One row per model of the recorded session's usage summary (the
+    // status row's stream, session-models.ts spendByModelFromSummary), each
+    // with its API-equivalent total.
     const rows = await within(popup).findAllByTestId('spend-by-model-row');
     expect(rows.map(row => row.textContent)).toEqual([
-      expect.stringContaining('GPT 5.1 Codex'),
       expect.stringContaining('Haiku 4.5'),
-      expect.stringContaining('Sonnet 4.6'),
+      expect.stringContaining('Opus 5.5'),
+      expect.stringContaining('Sonnet 5.5'),
     ]);
-    expect(rows[1]!.textContent).toContain('Explore: token storage');
+    for (const row of rows) expect(row.textContent).toMatch(/\$\d+\.\d{2}$/);
+    // The summary does not split a model's cost between the main session and
+    // the sub-agents, so no per-agent parts are made up.
+    expect(popup.textContent).not.toContain('↳');
     // One per-model table: the summary's own "By model" section is not drawn too.
     expect(within(popup).getAllByText(/^By model/)).toHaveLength(1);
     // The choice of agents left the spend popup for the model dialog.
@@ -1029,7 +1066,44 @@ describe('the Terminal view download', () => {
   });
 });
 
-describe('the RAW LLM view (TDP-AREQ24)', () => {
+describe('the GUI style control on the GUI choice (activity-feed-gui.md FST-B-25)', () => {
+  it('sits in the view switch beside GUI, cycles with Alt+V and leaves GUI switching views', async () => {
+    renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'terminal'));
+    const tabs = await screen.findByTestId('center-view-tabs');
+    const glyph = within(tabs).getByTestId('activity-verbosity');
+    // No separate control after the switch.
+    expect(screen.queryByTestId('activity-verbosity-select')).toBeNull();
+    expect(screen.getAllByTestId('activity-verbosity')).toHaveLength(1);
+    expect(glyph.textContent).toBe('C');
+    // The box opens the menu without switching views.
+    fireEvent.click(glyph);
+    expect(screen.getByTestId('center-view-tab-terminal').getAttribute('aria-selected')).toBe(
+      'true',
+    );
+    // Choosing a style from the TUI switches to GUI.
+    fireEvent.click(
+      screen
+        .getByTestId('gui-style-menu')
+        .querySelector<HTMLElement>('[data-gui-style-item="detailed"]')!,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId('center-view-tab-activity').getAttribute('aria-selected')).toBe(
+        'true',
+      ),
+    );
+    expect(glyph.getAttribute('data-level')).toBe('2');
+    expect(glyph.textContent).toBe('D');
+    fireEvent.keyDown(document.body, { key: 'v', code: 'KeyV', altKey: true });
+    await waitFor(() => expect(glyph.getAttribute('data-level')).toBe('3'));
+    expect(glyph.textContent).toBe('F');
+    // GUI itself switches views and opens no menu.
+    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    fireEvent.click(screen.getByTestId('center-view-tab-activity'));
+    expect(screen.queryByTestId('gui-style-menu')).toBeNull();
+  });
+});
+
+describe('the LLM view (TDP-AREQ24)', () => {
   it('shows the session traffic in the centre column and collapses the card', async () => {
     renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity'));
     const tab = await screen.findByTestId('center-view-tab-raw-llm');
@@ -1049,5 +1123,48 @@ describe('the RAW LLM view (TDP-AREQ24)', () => {
     fireEvent.click(screen.getByTestId('center-view-tab-activity'));
     await waitFor(() => expect(center.hasAttribute('inert')).toBe(true));
     expect(screen.getByTestId('instructions-card-host').hasAttribute('data-collapsed')).toBe(false);
+  });
+  it('selects a clicked row and steps with the detail header arrows (S2, S4)', async () => {
+    // The selection lives in the page URL (`?x=`, LTV-AREQ7): a router that
+    // keeps its query, as the live one does (the stand-in's drops writes).
+    const [params, setParams] = createSignal<Record<string, string | undefined>>({});
+    renderPage(recordedTaskDetailsFixture(CODEX_ALL_EVENTS, 'activity'), services => {
+      services.router = {
+        ...services.router,
+        searchParams: () => params(),
+        setSearchParams: next => setParams(current => ({ ...current, ...next })),
+      };
+    });
+    const tab = await screen.findByTestId('center-view-tab-raw-llm');
+    await waitFor(() => expect(tab.getAttribute('role')).toBe('tab'));
+    fireEvent.click(tab);
+    const center = await screen.findByTestId('center-view-raw-llm');
+    await waitFor(() =>
+      expect(within(center).queryAllByTestId('llm-traffic-row').length).toBeGreaterThan(2),
+    );
+    const selected = () =>
+      within(center)
+        .getAllByTestId('llm-traffic-row')
+        .find(row => row.getAttribute('aria-selected') === 'true')
+        ?.getAttribute('data-exchange-id');
+    const rows = within(center).getAllByTestId('llm-traffic-row');
+    // The newest is selected; a click on the first row's model cell selects
+    // it (the page keeps the selection in its URL).
+    const second = rows[0]!.getAttribute('data-exchange-id');
+    expect(selected()).not.toBe(second);
+    fireEvent.click(within(rows[0]!).getByTestId('llm-traffic-row-model'));
+    await waitFor(() => expect(selected()).toBe(second));
+    const header = await within(center).findByTestId('detail-header');
+    await waitFor(() =>
+      expect(header.textContent).toContain(`#${rows[0]!.textContent?.match(/^\d+/)?.[0]}`),
+    );
+    // The first exchange of its thread: ◀ disabled, ▶ steps on.
+    const next = within(center).getByTestId('detail-next');
+    expect(within(center).getByTestId('detail-previous').hasAttribute('disabled')).toBe(true);
+    expect(next.hasAttribute('disabled')).toBe(false);
+    fireEvent.click(next);
+    await waitFor(() => expect(selected()).not.toBe(second));
+    fireEvent.click(within(center).getByTestId('detail-previous'));
+    await waitFor(() => expect(selected()).toBe(second));
   });
 });

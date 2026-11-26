@@ -257,6 +257,7 @@ same store:
 | -------------------------------- | -------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `gui.accountLimitsNotifications` | boolean  | false   | Notify when a pinned account becomes available again or one of its windows crosses 90 % ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § Electron app). A value of another type reads as false |
 | `gui.pinnedAccounts`             | string[] | `[]`    | The pinned accounts, by dashboard account id (`<agent>:<name>`)                                                                                                                                             |
+| `gui.windowFrame`                | string   | `auto`  | The main window's frame: `auto`, `overlay` or `native` (§ Window Management). Read when the window is created; another value reads as `auto`                                                                |
 
 A change made through the app takes effect at once; an edit of the settings file while the app
 runs is read at its next start.
@@ -266,13 +267,82 @@ entirely by `ah webui` which writes the chosen port to the PID file.
 
 ### Window Management
 
-- **Single Window Mode**: Embeds WebUI in a single Electron window with native window controls
+- **Single Window Mode**: Embeds WebUI in a single Electron window; the WebUI draws the whole window and the OS window controls are drawn over its top bar (below)
 - **Multiple Window Mode**: Opens separate windows for different tasks/sessions
 - Window state persistence and restoration
 
+**Window controls over the WebUI.** "Can we implement similar handling in
+Electron for the OS Windows chrome on all operating systems (in other words,
+we draw the entire window, but we leave room for the window control buttons
+and we let the desktop system to draw them?)" (the operator, 2026-11-24). On
+every OS the main window has no title bar: the WebUI is drawn up to the
+window's top edge, the window controls are drawn over its top bar by the
+Window Controls Overlay (`titleBarOverlay`), and the WebUI leaves room for
+them where the overlay says they are
+(`electron-app/src/main/window-controls.ts`):
+
+| OS      | Window options                                                                                    | Controls (drawn by)                                                                       | Reported free titlebar area (CSS px, window width W) |
+| ------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| macOS   | `titleBarStyle: 'hiddenInset'`, `trafficLightPosition: { x: 16, y: 25 }`, `titleBarOverlay: true` | the traffic lights, top-left, centred on y = 32 (macOS)                                   | `{ x: 86, y: 0, width: W - 86, height: 64 }`         |
+| Windows | `titleBarStyle: 'hidden'`, `titleBarOverlay: { color, symbolColor, height: 54 }`                  | minimize / maximize / close, top-right, 54 px tall (Windows-style, drawn by Electron)     | `{ x: 0, y: 0, width: W - ~138, height: 54 }`        |
+| Linux   | as Windows                                                                                        | minimize / maximize / close, top-right, 3 x 32 px, 54 px tall (Electron, not the desktop) | `{ x: 0, y: 0, width: W - 96, height: 54 }`          |
+
+The WebUI **must** keep the controls' room free and provide the window's drag
+area, from the overlay's geometry and with one code path on every OS
+(`webui/app/src/lib/window-controls.ts`): at client start, and at every
+`geometrychange` of `navigator.windowControlsOverlay`, it turns the free
+titlebar area (`getTitlebarAreaRect()`) into the room the controls take at
+each edge and marks the root element `data-window-controls="start|end|both"`
+with `--window-controls-inset-start`, `--window-controls-inset-end`,
+`--window-controls-center-y` and `--window-titlebar-height`. Under that mark
+every top bar keeps its controls clear of both insets, is draggable
+(`-webkit-app-region: drag`) and keeps every control in it (buttons, links,
+inputs, menus, the activity strip, popups) `no-drag`; a page frame without a
+top bar draws a blank drag band as tall as the overlay. With no visible
+overlay (a browser, the native frame) nothing is marked. In full screen
+every OS hides the controls: the main process reports full screen
+(`window:full-screen`) and the WebUI drops the mark (the overlay's own
+`geometrychange` follows, late on Linux). The overlay's colours on Windows
+and Linux are the theme's top-bar colours: the WebUI reports
+`--surface-chrome` and `--text-secondary` as `#rrggbb`
+(`window:title-bar-colors`, at start and on every theme change) and the main
+process repaints the overlay (`win.setTitleBarOverlay`); before the first
+report it is the loading page's colour. When the window loses focus Electron
+dims the symbols itself (the bar's colour does not change). Sizes are CSS px,
+so high-DPI scaling needs nothing of its own
+([WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md) WUI-SH-9).
+
+**The frame setting and the Linux fallback.** `gui.windowFrame` (`auto`, the
+default; `overlay`; `native`) picks the frame when the window is created (a
+change applies at the next start). `native` keeps the OS title bar and
+controls on any OS, with nothing drawn over the WebUI. `auto` is the overlay,
+except on a Linux tiling window manager or compositor (detected from
+`XDG_CURRENT_DESKTOP` / `XDG_SESSION_DESKTOP` / `DESKTOP_SESSION` naming
+Hyprland, sway, i3, niri, river, bspwm, awesome, dwm, qtile, xmonad and
+similar, or from `HYPRLAND_INSTANCE_SIGNATURE`, `SWAYSOCK`, `I3SOCK`,
+`NIRI_SOCKET`): there minimize and maximize have no use and the compositor
+draws no controls (Hyprland) or its own title bar (sway), so the window keeps
+the native frame and gets no controls of ours. What Electron 41.10 does on
+Linux (read from its source, `shell/browser/ui/views/opaque_frame_view.cc`,
+and run under Xvfb (X11) and a headless sway (Wayland), 2026-11-24): with
+`titleBarOverlay` Electron draws the three buttons itself, in Chromium's
+style, always at the right (its button order is fixed; the desktop's
+`gtk-decoration-layout` / button-layout setting is not read), on X11 and on
+Wayland alike, and hides them in full screen; a compositor with server-side
+decorations (sway) still draws its own title bar above the window. The
+WebUI's safe area takes controls at either edge from the overlay, so a
+future Electron that follows the desktop's layout needs no WebUI change
+(Storybook's `linux-left` variant checks it). With `titleBarStyle: 'hidden'`
+there is no menu bar on Windows and Linux. Not verified on real hardware:
+Windows (button sizes, snap layouts on hover over maximize), macOS (the
+reported rect is read from Electron's `native_window_mac.mm`), GNOME and KDE
+on Wayland and X11, fractional scaling, and the app menu's accelerators
+without the menu bar.
+
 ### App Navigation
 
-The window's home screen is the WebUI's tasks view (`/`). Its top bar is the
+The window's home screen is the WebUI's new-conversation page (`/`,
+[WebUI-PRD.md → WHOME-AREQ1](WebUI-PRD.md#whome-areq1-the-app-opens-on-the-new-conversation-page-the-dashboard-is-a-page-of-its-own)). Its top bar is the
 app's main navigation and **must** reach every portal page (`/portal/*`) the
 connected deployment offers: a page appears exactly when the portal's side
 navigation would show it for that deployment's mode and capabilities
@@ -598,7 +668,8 @@ appeared on the WebUI's page colour (`--surface-page`, `#05070d`) while the
 WebUI fetched its first data. The measured phases are recorded in the plan.
 
 **Design.** The main window is created with `backgroundColor` set to the
-WebUI's page colour and immediately loads the loading page
+WebUI's page colour (in its default theme on a dark OS, Graphite: `#181818`,
+[Themes.md THM-5a](Design-System/Themes.md#thm-5-choosing-a-theme)) and immediately loads the loading page
 (`electron-app/src/main/loading-page.ts`): a `data:` URL, so nothing is
 packaged for it, with no script and a CSP that allows none. It draws the
 mark (the 13-dot geometry the tray icon uses, in the logo gradient), the app
@@ -932,19 +1003,20 @@ entry and the tests all read this one record:
     "ranForMs": 412,
     "detectedAt": "2026-11-02T21:14:03.120+02:00",
     "consecutiveFailures": 2,
-    "appVersion": "0.6.16 (1a2b3c4d)",
+    "appVersion": "0.6.16 (1a2b3c4d5e6f)",
     "lastOutput": ["…"],
     "logPath": "/Users/me/Library/Application Support/agent-harbor-gui/logs/ah-background.log"
   },
   "lastHealthyAt": "2026-11-01T09:02:11.004+02:00",
-  "notified": ["0.6.16 (1a2b3c4d)|exited"]
+  "notified": ["0.6.16 (1a2b3c4d5e6f)|exited"]
 }
 ```
 
 `problem` is `null` while there is none. `lastHealthyAt` is `null` until the
 GUI first sees a healthy start. `spawnError` is `{ code, message }`
-for an `error` event. `appVersion` is `longVersionString`
-(`electron-app/src/main/build-info.ts`). Timestamps are ISO 8601 with the local
+for an `error` event. `appVersion` is `<version> (<revision>)`
+(`electron-app/src/main/app-version.ts`; [Packaging.md § Version and revision
+stamp](Packaging.md#version-and-revision-stamp)). Timestamps are ISO 8601 with the local
 offset. The rules for the file:
 
 - It is written with `fs/promises` and is never on the startup path. It is

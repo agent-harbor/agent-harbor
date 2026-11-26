@@ -1,0 +1,80 @@
+#+TITLE: A keep's copy into a blob-less mirror fails on a delta against a blob the mirror lacks
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor rsf-d1-blobless (RSF-M1 amendment 35 work); git 2.54.0
+  :area: =crates/ah-repository-fetcher/src/keeps.rs= (=pin=, =repin=); =specs/Repository-State-Fetcher.md= § "Reprobuild clone-cache mode", rules 5 and 7; § "Reading and subscribing" (keep)
+  :END:
+
+* Observed
+
+  =keep= copies a commit the mirror lacks from a checkout. It runs
+  =git fetch … -- <checkout> +<ref>:<N>/staging/…= in the mirror, with
+  =GIT_NO_LAZY_FETCH=1=. Re-pinning copies from the remote's other mirror the
+  same way. The source's =upload-pack= sends a thin pack. When the commit
+  changes an existing file, the pack's delta may be based on the old blob.
+  The source has that blob, but a blob-less mirror does not, so the copy
+  fails:
+
+  #+begin_example
+  fatal: unresolved deltas left after unpacking
+  fatal: unpack-objects failed
+  #+end_example
+
+  Reproduced by hand on git 2.54.0. The upstream was a bare repository with
+  a 20,000-line file. The mirror was cloned with =--filter=blob:none= and
+  given =remote.origin.promisor=true= and =extensions.partialclone=origin=,
+  once keeping =remote.origin.partialclonefilter=blob:none= (as the fleet's
+  blob-less pools have it, and as every daemon-owned mirror with the default
+  =MirrorFilter::BlobNone= has it) and once with that key removed. A full
+  checkout committed a one-line change to the file, and the keep's exact
+  fetch ran from that checkout. Both mirrors failed. The commit object
+  itself was left loose in the mirror (=unpack-objects= writes as it goes),
+  so =cat-file -e <commit>^{commit}= succeeds after the failed copy. A later
+  =keep= of the same commit then takes the "mirror holds it" branch and pins
+  it, although its tree may be incomplete.
+
+  With lazy fetch allowed (=GIT_NO_LAZY_FETCH=0=), the copy succeeds:
+  =index-pack= fetches the base from =origin=. In the mirror without the
+  filter key, though, that lazy fetch records
+  =remote.origin.partialclonefilter=blob:none=, which rule 7 forbids for a
+  pool, unless the filter is declared with =-c= as rule 7's lazy read
+  declares it.
+
+  This affects daemon-owned blob-less mirrors (the default) as well as
+  pools. The existing keep tests commit new files only, so no delta has a
+  missing base.
+
+* Expected
+
+  A keep of a checkout's commit succeeds in a blob-less mirror (§ "Reading
+  and subscribing", keep: "copies it from a checkout that has it"), and in
+  a pool writes nothing but objects and the fetcher's refs (rules 1, 2 and
+  7).
+
+  Amendment 35's fix for the round does not carry over. The copy's source
+  is not the promisor remote, and filtering it would leave behind the
+  commit's own new blobs, which the upstream may not have. Candidates, each
+  a spec decision:
+
+  - let the copy lazily fetch missing delta bases from =origin= under the
+    lock already held, with =-c remote.origin.partialclonefilter=blob:none=
+    declared, as a lazy read does. =GIT_NO_LAZY_FETCH= must then stay set
+    for the source side, because a source that borrows from the pool would
+    otherwise lazily fetch through it and wait on the lock the keep holds.
+    =upload-pack= sets it to =1= internally unless it is explicitly =0=
+    (<https://git-scm.com/docs/git-upload-pack#_environment>), so the copy
+    may unset it but must not set it to =0=. The lazy fetch also needs the round's transport
+    settings (SSH command, credentials);
+  - copy with a non-thin pack (=git fetch= has no =--no-thin=; =fetch-pack=
+    without =--thin= does), then set the staging ref with =update-ref=;
+  - and in any case, treat a commit that a failed copy left loose as absent:
+    check the copied closure, not only the commit object.
+
+* Related
+
+  - =issues/2026-11-22-a-pool-rounds-fetch-fails-on-a-delta-against-a-blob-a-blob-less-pool-lacks.org=
+    (the round's half, resolved by amendment 35).
+  - RSF-M1, milestones/2026-11-19-Repository-State-Fetcher.milestones.org.

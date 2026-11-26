@@ -56,9 +56,13 @@ export const CHANGES_FILTER_SPEC: FilterLanguageSpec = {
   },
 };
 
-/** What an item offers the filter: its values per key, and its text for free words. */
-export interface FilterableItem {
-  attrs: Partial<Record<ChangesFilterKey, readonly (string | null | undefined)[]>>;
+/**
+ * What an item offers the filter: its values per key, and its text for free
+ * words. Generic over the keys, so another listing (the workspace index's)
+ * matches with these same functions over its own keys.
+ */
+export interface FilterableItem<K extends string = ChangesFilterKey> {
+  attrs: Partial<Record<K, readonly (string | null | undefined)[]>>;
   text: readonly (string | null | undefined)[];
 }
 
@@ -69,7 +73,12 @@ export interface ChangesQuery {
 }
 
 export function parseChangesQuery(text: string): ChangesQuery {
-  const parsed = parseFilterQuery(text, CHANGES_FILTER_SPEC);
+  return parseListQuery(text, CHANGES_FILTER_SPEC);
+}
+
+/** A query in any listing's filter language (`spec`): its clauses and free words. */
+export function parseListQuery(text: string, spec: FilterLanguageSpec): ChangesQuery {
+  const parsed = parseFilterQuery(text, spec);
   return {
     clauses: parsed.clauses,
     words: parsed.freeText.toLowerCase().split(/\s+/).filter(Boolean),
@@ -83,8 +92,11 @@ const lower = (values: readonly (string | null | undefined)[]) =>
   values.filter((v): v is string => !!v).map(v => v.toLowerCase());
 
 /** Whether one clause admits the item (a key it does not carry admits it). */
-export function clauseAdmits(clause: FilterClause, item: FilterableItem): boolean {
-  const attr = item.attrs[clause.key as ChangesFilterKey];
+export function clauseAdmits<K extends string>(
+  clause: FilterClause,
+  item: FilterableItem<K>,
+): boolean {
+  const attr = item.attrs[clause.key as K];
   if (attr === undefined) return true;
   const have = lower(attr);
   const hit = clause.values.some(v => have.some(a => a.includes(v.toLowerCase())));
@@ -92,25 +104,39 @@ export function clauseAdmits(clause: FilterClause, item: FilterableItem): boolea
 }
 
 /** Whether the free words all appear in the item's text. */
-export function wordsMatch(words: readonly string[], item: FilterableItem): boolean {
+export function wordsMatch<K extends string>(
+  words: readonly string[],
+  item: FilterableItem<K>,
+): boolean {
   if (words.length === 0) return true;
-  const hay = lower([...item.text, ...Object.values(item.attrs).flat()]).join('\n');
+  const attrs = Object.values(item.attrs) as Array<readonly (string | null | undefined)[]>;
+  const hay = lower([...item.text, ...attrs.flat()]).join('\n');
   return words.every(w => hay.includes(w));
 }
 
 /** Whether the whole query admits the item. */
-export function queryAdmits(query: ChangesQuery, item: FilterableItem): boolean {
+export function queryAdmits<K extends string>(
+  query: ChangesQuery,
+  item: FilterableItem<K>,
+): boolean {
   return query.clauses.every(c => clauseAdmits(c, item)) && wordsMatch(query.words, item);
 }
 
 /** The values the completion offers per key, with how many items carry each. */
-export type ChangesFilterValues = Partial<Record<ChangesFilterKey, Candidate[]>>;
+export type ChangesFilterValues<K extends string = ChangesFilterKey> = Partial<
+  Record<K, Candidate[]>
+>;
 
 /** Counts the values of `items` per key, most frequent first. */
-export function changesFilterValues(items: readonly FilterableItem[]): ChangesFilterValues {
+export function changesFilterValues<K extends string = ChangesFilterKey>(
+  items: readonly FilterableItem<K>[],
+): ChangesFilterValues<K> {
   const counts = new Map<string, Map<string, number>>();
   for (const item of items) {
-    for (const [key, values] of Object.entries(item.attrs)) {
+    const entries = Object.entries(item.attrs) as Array<
+      [string, readonly (string | null | undefined)[] | undefined]
+    >;
+    for (const [key, values] of entries) {
       const byValue = counts.get(key) ?? new Map<string, number>();
       for (const value of new Set((values ?? []).filter((v): v is string => !!v))) {
         byValue.set(value, (byValue.get(value) ?? 0) + 1);
@@ -118,9 +144,9 @@ export function changesFilterValues(items: readonly FilterableItem[]): ChangesFi
       counts.set(key, byValue);
     }
   }
-  const out: ChangesFilterValues = {};
+  const out: ChangesFilterValues<K> = {};
   for (const [key, byValue] of counts) {
-    out[key as ChangesFilterKey] = [...byValue]
+    out[key as K] = [...byValue]
       .map(([value, count]) => ({ value, count }))
       .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
   }
@@ -129,15 +155,22 @@ export function changesFilterValues(items: readonly FilterableItem[]): ChangesFi
 
 /** The filter box's language: the shared completion over the changes' keys and values. */
 export function changesCompletionLanguage(values: ChangesFilterValues): FilterCompletionLanguage {
+  return listCompletionLanguage(CHANGES_FILTER_SPEC, values);
+}
+
+/** Any listing's filter box language: the shared completion over `spec`'s keys and `values`. */
+export function listCompletionLanguage<K extends string>(
+  spec: FilterLanguageSpec,
+  values: ChangesFilterValues<K>,
+): FilterCompletionLanguage {
   return {
-    keys: CHANGES_FILTER_KEYS,
-    describe: key => CHANGES_FILTER_SPEC.describe?.[key],
-    sigils: CHANGES_FILTER_SPEC.sigils,
-    parse: text => parseFilterQuery(text, CHANGES_FILTER_SPEC),
+    keys: spec.keys,
+    describe: key => spec.describe?.[key],
+    sigils: spec.sigils,
+    parse: text => parseFilterQuery(text, spec),
     negatable: () => true,
-    candidates: key => values[key as ChangesFilterKey] ?? [],
+    candidates: key => values[key as K] ?? [],
     fixedOrder: () => false,
-    canonical: text =>
-      canonicalFilterQuery(text, parseFilterQuery(text, CHANGES_FILTER_SPEC).terms),
+    canonical: text => canonicalFilterQuery(text, parseFilterQuery(text, spec).terms),
   };
 }

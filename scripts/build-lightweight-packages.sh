@@ -4,9 +4,10 @@
 #
 # Build lightweight Linux packages using nfpm from portable Nix binaries.
 #
-# This script produces smaller deb/rpm/archlinux/apk packages (~15-20MB) compared to
-# the Nix bundler packages (~77MB) by using portable binaries that rely on the system
-# dynamic linker instead of bundling the entire Nix store closure.
+# This script produces the deb/rpm/archlinux/apk packages from portable binaries
+# that rely on the system dynamic linker instead of bundling the entire Nix store
+# closure. agent-harbor carries the Electron app as well: about 243 MB as a .deb
+# (specs/Packaging.md § 2. Native Packages via nfpm gives the sizes).
 #
 # M17: Lightweight deb/rpm/archlinux/apk Packaging
 # ------------------------------------------------
@@ -338,6 +339,32 @@ build_package() {
     # Fallback (e.g. electron not built): point at the release root so nfpm emits
     # a clear missing-source error rather than silently expanding to an empty var.
     ELECTRON_DIR="${PROJECT_ROOT}/electron-app/release"
+  else
+    # nfpm packages a `tree` with the modes the source has, and the unpacked app
+    # arrives from the build with directories at 0711 and files such as
+    # resources/app.asar at 0600, which only root can read. electron-builder's
+    # own .deb went through fpm, which normalised them; the nFPM package did not,
+    # so an ordinary user could not open app.asar and the app exited with status 1
+    # (release dry run 45219458527, "Verify Linux packages in containers",
+    # FILE_ERROR_ACCESS_DENIED). a+rX gives everyone read, and execute where the
+    # file is already executable or is a directory, and removes nothing.
+    chmod -R a+rX "${ELECTRON_DIR}"
+    if [[ "${package}" == agent-harbor ]]; then
+      # The app's copies of the CLI become relative links to this package's
+      # bin/ payloads (BPP-M2p size follow-up; scripts/stage-nfpm-electron-tree.sh).
+      # The names are the config's own ${BINDIR} sources, so a payload added
+      # there is linked without a second list. The staged copy is a
+      # copy-on-write clone where the filesystem has one; electron-builder's
+      # tree itself is left as built, since the AppImage and the
+      # electron-linux-x64-app manifest are made from it.
+      local staged_electron="${staging_dir}/electron/${_electron_unpacked}"
+      if [[ ! -d "${staged_electron}" ]]; then
+        local -a own_payloads
+        mapfile -t own_payloads < <(sed -n 's|^  - src: \${BINDIR}/\(.*\)$|\1|p' "${config_file}")
+        "${SCRIPT_DIR}/stage-nfpm-electron-tree.sh" "${ELECTRON_DIR}" "${staged_electron}" "${own_payloads[@]}"
+      fi
+      ELECTRON_DIR="${staged_electron}"
+    fi
   fi
   local DESKTOP_DIR="${PROJECT_ROOT}/packaging/nfpm/desktop"
 

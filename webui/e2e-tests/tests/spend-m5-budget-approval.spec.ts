@@ -109,7 +109,7 @@ function usage(fields: Partial<Record<string, number>>) {
   };
 }
 
-async function open(page: Page, context: TestContext, path = '/') {
+async function open(page: Page, context: TestContext, path = '/dashboard') {
   await page.goto(`${path}?${new URLSearchParams(context.getQueryParams())}`, {
     waitUntil: 'domcontentloaded',
   });

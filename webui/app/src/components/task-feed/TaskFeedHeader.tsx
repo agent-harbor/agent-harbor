@@ -4,19 +4,17 @@
  */
 
 import { createSignal, createMemo, For, onMount, Show } from 'solid-js';
+import {
+  STATUS_DOT_CLASS,
+  statusTone,
+} from '@agent-harbor/webui-shared/components/common/status-tone';
 
 import { useSession } from '../../contexts/SessionContext';
 import { FilterSelect } from '../layout/FilterSelect';
 import { type SessionsResponse } from '../../lib/server-data';
 
-/** The status filter's dot: the story's colours, one per state. */
-const STATUS_DOT: Record<string, string> = {
-  running: 'bg-orange-400',
-  completed: 'bg-green-400',
-  failed: 'bg-red-400',
-  paused: 'bg-yellow-400',
-};
-const statusDot = (value: string): string => STATUS_DOT[value] ?? 'bg-gray-400';
+/** The status filter's dot: the shared status tone of the state filtered on. */
+const statusDot = (value: string): string => STATUS_DOT_CLASS[statusTone(value)];
 
 /** A repository's one-letter mark in its filter pill, from the last path segment of its URL. */
 const repoMark = (url: string): string => {
@@ -91,8 +89,10 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
   };
 
   return (
+    // 16 px under the launcher (a section gap): its bottom edge and the filter
+    // selects' top edges were 4 px apart (Design-System.md, "Borders").
     <div
-      class="mb-2 mt-1 flex items-center gap-1 text-[10px]"
+      class="mt-4 mb-2 flex flex-wrap items-center gap-2"
       role="group"
       aria-label="Task filters"
       data-testid="task-feed-filters"
@@ -102,8 +102,9 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
         ariaLabel="Filter sessions by repository"
         value={currentRepoFilter()}
         onChange={setRepoFilter}
+        active={currentRepoFilter() !== ''}
         indicator={
-          <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
+          <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/15 text-[11px] leading-none font-bold text-brand">
             {currentRepoFilter() ? repoMark(currentRepoFilter()) : '✱'}
           </span>
         }
@@ -120,7 +121,8 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
         ariaLabel="Filter sessions by status"
         value={statusFilter()}
         onChange={setStatusFilter}
-        indicator={<span class={`h-1.5 w-1.5 rounded-full ${statusDot(statusFilter())}`} />}
+        active={statusFilter() !== ''}
+        indicator={<span class={`h-2 w-2 rounded-full ${statusDot(statusFilter())}`} />}
       >
         <For each={statusOptions}>
           {option => <option value={option.value}>{option.label}</option>}
@@ -132,6 +134,7 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
         ariaLabel="Order the sessions"
         value={sortOrder()}
         onChange={value => setSortOrder(value === 'inbox' ? 'inbox' : 'newest')}
+        active={sortOrder() !== 'newest'}
       >
         <option value="newest">Newest</option>
         <option value="inbox">Inbox order</option>

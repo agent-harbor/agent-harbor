@@ -1,0 +1,40 @@
+#+TITLE: The parked safety-prompt test expects the old refusal wording
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor @ 33e9b62eabc (=session-archive=, at =origin/agents= 0070ff94ee2f; the SDS3 change under test touches no safety-prompt code)
+  :area: crates/ah-notification-routing/tests/agent_session_safety_prompt.rs; crates/ah-notification-routing/src/agent_session_safety_prompt.rs (=GateRefusal::NotWriteConfined=)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-notification-routing= on gpu-server-002,
+  2026-11-24: 318 of 319 tests pass and one fails:
+
+  #+begin_example
+  FAIL ah-notification-routing::agent_session_safety_prompt test_a_parked_safety_prompt_lands_as_one_substrate_line
+  panicked at crates/ah-notification-routing/tests/agent_session_safety_prompt.rs:100:5:
+  a safety prompt in session ses_child is parked awaiting input: Agent Harbor did not answer the rm
+  removal confirmation because the session's writes are not known to be confined to its own
+  branch/overlay filesystem, and its commands are not known to stay under the veto ...
+  #+end_example
+
+* Expected
+
+  The test asserts that the summary contains "the session does not run in a
+  sandbox". Commit =4f9c4656689= (2026-11-21, "accept a safety prompt on a
+  measured propagation verdict") changed the text of
+  =GateRefusal::NotWriteConfined= to "the session's writes are not known to
+  be confined to its own branch/overlay filesystem, …" but left this
+  assertion on the old wording. The summary still states the refusal and
+  the tool, which is what the test means to check; the assertion should
+  match the current refusal text (or the refusal's own =Display=) rather
+  than a copy of an earlier one.
+
+* Notes
+
+  Found while verifying SDS3's self-loading daemon key on =session-archive=;
+  that change modifies =store.rs= and =agent_session_presence.rs= of the same
+  crate, not the safety-prompt text.

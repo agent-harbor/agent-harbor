@@ -203,4 +203,6 @@ marks as immediate is delivered at once, together with every other unread event.
 - [Workspace Repositories → Tracked branches](Workspace-Repositories.md#project-materializer-protocol)
 - [Hosted Tenant Isolation](Hosted-Tenant-Isolation.md)
 - [Repository State Fetcher](Repository-State-Fetcher.md)
+- [Workspace Index](Workspace-Index.md): the current state of the same `issues/`
+  files and spec cards, where this feed records their changes
 - [Enabled Practices → EP17](../milestones/2026-10-06-Enabled-Practices.milestones.org)

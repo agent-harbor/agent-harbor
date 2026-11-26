@@ -276,6 +276,10 @@ one name and gets the read key in a session and the write key in the
 executor. A sandbox escape past the gateway therefore holds only read scopes.
 `ah credentials add --service stripe --credential stripe-write-key` seals it
 like any other credential, and `ah workspace init --with` hints it too. The
+credential status of decision R reports it with `role` `executor`, so the
+WebUI card shows when it is missing (the operator's ruling of 2026-11-23 on
+M4's QuickBooks credential-card question; this sentence agent-proposed,
+pending human approval). The
 rules are in [Manifest Validation Rules](#manifest-validation-rules).
 
 Every built-in connector with write-gated tools declares one (M4/M5; the
@@ -299,13 +303,34 @@ credential (§ Finance connector handlers, "QuickBooks: every call is an
 approved call"). No session broker binds anything for QuickBooks, so no
 request a session sends, through the gateway or around it, carries a
 QuickBooks grant. The sentence above about a sandbox escape holding only
-read scopes holds for QuickBooks because it holds nothing. For the other
+read scopes holds for QuickBooks because it holds nothing, and for
+WordPress.com for the same reason (next paragraph). For the other
 connectors that declare an executor credential it holds only as far as
-their declared session scopes are read-only, and it does not hold for
-WordPress.com, whose one scope `posts` also writes (§ Marketing and CRM
-connector handlers): that session credential stays write-capable, and no
-operator decision covers it yet (the QuickBooks decision does not extend to
-it; M5, Outstanding Tasks).
+their declared session scopes are read-only. _(The WordPress.com clause of
+the last two sentences: M5, operator option 2, approved 2026-11-23 by
+operator (relayed by fm-mgr); this wording pending, M5 Spec Changes.)_
+
+**WordPress.com gives the session no credential** (operator decision on the
+M5 WordPress.com question, option 2, approved 2026-11-23 by operator
+(relayed by fm-mgr); this text pending, M5 Spec Changes). WordPress.com's
+OAuth scope `posts` is "Read and manage posts"
+(<https://developer.wordpress.com/docs/oauth2/>), and no WordPress.com scope
+reads posts without also managing them, so no WordPress.com credential a
+session could hold would be read-only. `cms-social-publisher` therefore
+declares no WordPress.com `[[credentials]]` entry: `wordpress-com-write-oauth`
+(service `wordpress-com`, scope `posts`) is its only WordPress.com
+credential, and only the executor of an approved call binds it. Its one
+WordPress.com read, `wordpress.posts.list`, which also reads the scheduled
+queue (`status: future`), is in `write_gated_tools`, so every WordPress.com
+call a session makes is held as a proposal and runs, once approved, in the
+executor's sandbox with that credential (§ Marketing and CRM connector
+handlers, "WordPress.com: every call is an approved call"). No session
+broker binds anything for `wordpress-com`, so no request a session sends,
+through the gateway or around it, carries a WordPress.com grant. The
+connector's other providers are unchanged: Webflow (`webflow-site-token`,
+`cms:read`), X (`x-oauth`, `tweet.read` and `users.read`) and LinkedIn
+(`linkedin-oauth`, `r_organization_social`) keep their read-scoped session
+credentials, and their reads stay in `read_only_tools`.
 
 ### The connector server (`ah-mcp-connector`)
 
@@ -470,11 +495,12 @@ manifests are the reference for the lists. What every finance handler does:
   consent boundary: the gateway holds every write a session sends. It
   protects only as far as the session's own credential is narrower than the
   executor's: a process that set the variable itself reaches the provider
-  with the session's `[[credentials]]`. QuickBooks' session has none;
-  WordPress.com's is write-capable (§ The executor's write credential), so
-  there the marker adds nothing beyond the gateway; for the other
-  connectors it protects as far as their declared session scopes are
-  read-only. The mode still
+  with the session's `[[credentials]]`. QuickBooks' session has none, and
+  neither has WordPress.com's (§ The executor's write credential; this
+  clause M5, operator option 2, approved 2026-11-23 by operator (relayed by
+  fm-mgr), wording pending), so a process there that set the variable
+  reaches those providers with no grant at all; for the other connectors it
+  protects as far as their declared session scopes are read-only. The mode still
   applies: a connector whose resolved `--mode` is `read-only` lists no write
   tool, so its approved
   call is an unknown tool (`-32602`), which the executor records as
@@ -568,7 +594,10 @@ manifests are the reference for the lists. What every finance handler does:
 > Salesforce connector reaching Salesforce (the per-tenant host template, §
 > Manifest Validation Rules); ✓ the stdio executor (M7e, decision I); ✓ the
 > server running an approved write through its write functions (§ Finance
-> connector handlers, "Approved execution"); ☐ webhook and polling triggers (decisions L, N); ✓ the
+> connector handlers, "Approved execution"); ✓ no session credential for
+> WordPress.com, whose every call, its reads included, runs only as an
+> approved call (operator option 2, approved 2026-11-23 by operator (relayed
+> by fm-mgr); this item pending, M5 Spec Changes); ☐ webhook and polling triggers (decisions L, N); ✓ the
 > `marketing-suite` preset and the `marketing-operations` practice (decision
 > K); ☐ staging drafts on a provider
 > (decision P: they are in no tier and not offered until it is decided).
@@ -586,17 +615,62 @@ and the server writing no file, with these differences and additions:
   approved execution (§ Finance connector handlers, "Approved execution").
   The `salesforce` handler, which has no client yet, sends nothing even then.
   `google-analytics-search-console` forbids `"*"`, has no write tier and its
-  manifest fixes `--mode read-only`.
+  manifest fixes `--mode read-only`. `cms-social` serves its WordPress.com
+  read as a write tool ("WordPress.com: every call is an approved call"
+  below; this sentence pending, M5 Spec Changes): `read-only` mode does not
+  list it, `write-gated` mode lists it after the read tier and runs it only
+  as an approved execution.
 - **Credentials and hosts.** Each credential is read from its `inject_as`
   variable (`HUBSPOT_ACCESS_TOKEN`, `SALESFORCE_ACCESS_TOKEN`,
   `GOOGLE_ANALYTICS_ACCESS_TOKEN`, and for `cms-social` one per provider:
-  `WORDPRESS_COM_ACCESS_TOKEN`, `WEBFLOW_API_TOKEN`, `X_ACCESS_TOKEN`,
-  `LINKEDIN_ACCESS_TOKEN`) and sent only as a bearer header value to its own
+  `WEBFLOW_API_TOKEN`, `X_ACCESS_TOKEN`, `LINKEDIN_ACCESS_TOKEN`, and
+  `WORDPRESS_COM_ACCESS_TOKEN`, which, WordPress.com having no
+  `[[credentials]]` entry, is the variable its `[[executor_credentials]]`
+  entry names, set only in the executor's sandbox; that clause pending, M5
+  Spec Changes) and sent only as a bearer header value to its own
   compile-time base: `api.hubapi.com`; `analyticsdata.googleapis.com` and
   `searchconsole.googleapis.com` (one token for both); and
   `public-api.wordpress.com`, `api.webflow.com`, `api.x.com` and
   `api.linkedin.com`, one credential each, independent of the others. A
   missing credential is a tool error naming the variable, with nothing sent.
+- **WordPress.com: every call is an approved call** _(operator option 2,
+  approved 2026-11-23 by operator (relayed by fm-mgr); this text pending,
+  M5 Spec Changes)_. Because no WordPress.com credential can be read-only
+  (§ The executor's write credential, "WordPress.com gives the session no
+  credential"), `cms-social-publisher` lists `wordpress.posts.list` in
+  `write_gated_tools`, first, with `approval_category =
+"publication.approve"` (the category its publications use: the marketing
+  department's approvers, who decide what is published, also decide what of
+  the site is read; a read publishes nothing, so it names no
+  `amount_field`), `artifact_dir =
+"departments/marketing/inbox/wordpress/reads"` (the shape of QuickBooks'
+  `departments/finance/inbox/quickbooks/reads`: under the department's inbox
+  because nothing goes out, a fixed directory because a rule's
+  `artifact_dir` is not an option) and `idempotent = true` (a `GET` sent
+  again changes nothing at WordPress.com, so the executor may re-send one
+  whose answer was lost). That one rule covers both WordPress.com reads the
+  catalog names: the existing posts, and the scheduled queue, which is the
+  same tool with `status: future`. The Connector Tool Gateway holds it as it
+  holds a write, and the handler runs it only as an approved execution,
+  under the three conditions of a write function (§ Finance connector
+  handlers, "Approved execution"; no idempotency key is sent, as for every
+  marketing provider); any other call of it is the not-executed tool error
+  and sends nothing. The approved read runs in the executor's sandbox with
+  `wordpress-com-write-oauth`, and its records reach the session through the
+  proposal's execution receipt (§ Approval Proposals, "What the session
+  receives"). Every WordPress.com read is therefore a decision of a person
+  in the `publication.approve` chain, made one call at a time. The rule is
+  the same in either mode, because a manifest's tiers do not depend on an
+  option: in `read-only` mode the handler does not list the tool, so the
+  gateway does not advertise it, and an approved call of it is an unknown
+  tool (`-32602`) that the executor records as `execution_failed`, exactly
+  as for a write in that mode; WordPress.com is then unavailable, while the
+  Webflow, X and LinkedIn reads and the local preview are served
+  unattended in both modes with their own session credentials. No validator
+  rule is added for this: as for QuickBooks (§ Manifest Validation Rules,
+  the `[[executor_credentials]]` item), that the connector declares no
+  WordPress.com session credential is the package's own property, held by
+  its tests.
 - **Providers served.** `cms-social` serves only providers whose API host is
   the same for every customer: WordPress.com, Webflow, X and LinkedIn. Ghost
   and self-hosted WordPress (a host per site) wait for the per-tenant host
@@ -698,8 +772,9 @@ and the server writing no file, with these differences and additions:
   `crm.objects.deals.write`, `crm.objects.contacts.write` and
   `automation.sequences.enrollments.write`, Webflow `cms:write`, X
   `tweet.write`, LinkedIn `w_organization_social`, and WordPress.com `posts`,
-  whose one scope also covers reading, so the WordPress.com session
-  credential cannot be narrowed to reads).
+  whose one scope also covers reading, so the session holds no
+  WordPress.com credential at all: "WordPress.com: every call is an
+  approved call" above; this clause pending, M5 Spec Changes).
 
 ### Legal and knowledge connector handlers
 
@@ -1453,7 +1528,12 @@ classification in `[connector_policy]`:
    read-only (operator option 4, approved 2026-11-21 by operator, relayed by
    fm-mgr; this sentence approved 2026-11-23 by operator (relayed by fm-mgr);
    § Finance connector handlers,
-   "QuickBooks: every call is an approved call").
+   "QuickBooks: every call is an approved call"), and `cms-social-publisher`
+   lists its WordPress.com read `wordpress.posts.list` there, because no
+   WordPress.com credential can be read-only either (M5, operator option 2,
+   approved 2026-11-23 by operator (relayed by fm-mgr); this clause pending,
+   M5 Spec Changes; § Marketing and CRM connector handlers, "WordPress.com:
+   every call is an approved call").
 2. **`write_gated_tools` (Intercepted → Approval Proposal):**
    Tools that mutate external state or send outward communications are
    **structurally blocked from direct execution** through the connector's MCP
@@ -1995,7 +2075,9 @@ receipt is absent.
 
 **What the session receives** _(M4, for QuickBooks' approved reads, operator
 option 4 approved 2026-11-21 by operator, relayed by fm-mgr; this text
-approved 2026-11-23 by operator (relayed by fm-mgr))_. The receipt's `response` is the connector server's whole
+approved 2026-11-23 by operator (relayed by fm-mgr); it serves WordPress.com's
+approved reads the same way, M5, operator option 2, approved 2026-11-23 by
+operator (relayed by fm-mgr), this note pending)_. The receipt's `response` is the connector server's whole
 JSON-RPC answer to the call, so an executed tool's `result` (its
 `structuredContent` and text content) is in it, and the session reaches it
 through the two surfaces that already carry a receipt, with no new one: the
@@ -2043,275 +2125,534 @@ task operations). _(Amended in M3: decision A.)_
 
 ## Capabilities and Grant Bundles for Connector Tool Calls
 
-> **Status:** ☐ Proposed, approval pending. Written 2026-11-16 at the operator's
-> direction of 2026-11-15 for decisions P and O (relayed by fm-mgr): "a granular
-> capability model plus role-like grants that bundle several capabilities, with
-> separate capabilities for creating drafts and for publishing public content
-> (P), and capabilities replacing the single `approval_category` per tool (O)".
+> **Status:** ☐ Proposed, approval pending. Revised 2026-11-24 against
+> [Interactive-Login-Requests.md APR-AREQ7 to APR-AREQ11](Interactive-Login-Requests.md#apr-areq7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved)
+> (approved 2026-11-24 by operator, relayed by fm-mgr), which replace the
+> 2026-11-16 text written for decisions P and O. The operator's directive of
+> 2026-11-23 governs both: "We need to model everything as granular
+> privileges/capabilities and the user operator (the workspace admin) can
+> configure the system in any possible way, from everything requiring
+> approval, to everything running fully unattended. This applies to any SaaS
+> connector, not just QuickBooks."
+>
+> APR-AREQ7 to APR-AREQ11 own the generic layer: effects, contexts, keys,
+> precedence, presets, the organization cap, limits, settlement, the cancel
+> window, who changes the policy, its audit trail, the policy routes and the
+> Settings page. This section restates none of it. It defines what those
+> requirements leave to this document:
+>
+> - the connector entries of the registry, with their classes, bundles and
+>   limit fields;
+> - the `tier` attribute, its values and the tier of every connector
+>   operation;
+> - the invariant the presets rely on to nest;
+> - the trigger operations;
+> - what each effect does to a connector call;
+> - where a read run inside the session is recorded;
+> - the connector columns and badges.
+>
 > Nothing here is implemented. Until a human approves it,
 > [Manifest Validation Rules](#manifest-validation-rules) and
-> [Approval Proposals](#approval-proposals) stand as written, and the tools that
-> wait on P and O stay in no tier. The vocabulary it adds to other specs is
-> marked as proposed there: [Organizational Context → Capabilities and grant
-> bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed),
-> [Interactive Login Requests APR-AREQ4](Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved),
-> [Extensions → Capability-bearing parts and grants](Extensions.md#capability-bearing-parts-and-grants),
-> [REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls)
-> and [CLI: Proposals](CLI/proposals.md).
+> [Approval Proposals](#approval-proposals) stand as written. No connector
+> operation has a capability, and the tools that wait on P and O stay in no
+> tier. The vocabulary this section adds to other specs is marked as proposed
+> there:
+>
+> - [Organizational Context → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed);
+> - the 2026-11-16 paragraph of [APR-AREQ4](Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved);
+> - [Extensions → Capability-bearing parts and grants](Extensions.md#capability-bearing-parts-and-grants);
+> - [REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls);
+> - [CLI: Proposals](CLI/proposals.md).
 
 ### Why one category per tool is not enough
 
 A `write_gated_tools` rule names one `approval_category`, and the category is
-the only thing that says who decides the call. Three categories cannot tell
-apart calls that differ in risk:
+the only thing that says who decides the call. It cannot tell apart calls that
+differ in risk:
 
-- **Drafts and publication (decision P).** A WordPress draft that nobody outside
-  the organization sees and a live post on the public site would both be
-  `publication.approve`. Whoever may approve the draft may also approve the
-  post, and no session can create drafts without asking someone.
+- **Drafts and publication (decision P).** A WordPress draft that nobody
+  outside the organization sees and a live post on the public site would both
+  be `publication.approve`.
 - **The same tool on different targets (decision O).** A suggestion on a
   marketing document and a suggestion on a contract in a legal folder are one
-  Google Docs tool. With one category per tool, either every suggestion goes to
-  legal or a contract suggestion goes to the marketing approver.
+  Google Docs tool.
 - **A send and its draft.** A DocuSign draft envelope and the envelope sent for
-  signature share the catalog column "`legal.approve` / `publication.approve`"
-  without saying which applies.
+  signature share the catalog column "`legal.approve` / `publication.approve`".
 
-### Concepts, and the existing substrates they reuse
+It also says nothing about whether the call needs a person at all, which is
+what the directive makes the admin's choice, for reads as much as for writes.
 
-This proposal adds no new approval substrate. It names the existing pieces and
-lets connector calls use them:
+### Concepts, and the substrates they reuse
 
-| Concept                      | What it is                                                                                                                        | Existing substrate                                                                                                                                                                                                                                                                          |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Capability**               | A named kind of step outside Agent Harbor, such as `cms.draft.create` or `contracts.send`. Each connector call needs exactly one. | The session-capability vocabulary of [APR-AREQ4](Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved) (`ah_rest_api_contract::Capability`: `pay`, `sign`, `message_new`, …), extended with connector capabilities |
-| **Grant bundle**             | A named set of capabilities that a role grants as one entry, so that a role is granted a group of capabilities in one line.       | The three approval request categories of [Organizational Context](Organizational-Context.md#request-categories) become the built-in bundles. Each capability already maps to one of them (`Capability::category`), and an organization can define more bundles in `[[org.bundles]]`         |
-| **Role grant**               | A role's authority: an entry of `[[org.roles]].grants` that names a request category, a bundle, a single capability or `"*"`.     | `[[org.roles]].grants`, resolved through the [identity-resolution chain](Organizational-Context.md#identity-resolution-chain)                                                                                                                                                               |
-| **Session capability grant** | What a session may do without asking a person, with limits, an expiry and a cancel window.                                        | APR-AREQ4 grants and the org and workspace capability policies (`/api/v1/capability-grants`, `/api/v1/capability-policy`)                                                                                                                                                                   |
-| **Proposal**                 | A held connector call, decided by a person or covered by a session capability grant, and run once by the server.                  | The proposal store of [Approval Proposals](#approval-proposals), unchanged as the record of what runs                                                                                                                                                                                       |
+| Concept                      | What it is for connectors                                                                                                                | Defined in                                                                                  |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| **Operation**                | One `tools/call` of one connector tool, or the one server-side step of a trigger adapter (a poll's read, a webhook's dispatch)           | APR-AREQ7 (the term); this section (the connector operations)                               |
+| **Capability**               | The registered name of an operation's effect (`ledger.read`, `cms.publish.public`). Each operation has exactly one                       | APR-AREQ7 (the registry); this section (the connector entries)                              |
+| **Tier**                     | The operation's attribute that says where it runs: `read_only` or `write_gated`                                                          | APR-AREQ7 (the attribute); this section (the values)                                        |
+| **Effect**                   | `unattended`, `approval` or `denied`, per context (`session`, `trigger`), from the workspace policy, its preset and the organization cap | APR-AREQ7 to APR-AREQ9                                                                      |
+| **Grant bundle**             | A named set of capabilities a role grants in one line. The three request categories are the built-in bundles; an organization adds more  | [Organizational Context](Organizational-Context.md#capabilities-and-grant-bundles-proposed) |
+| **Session capability grant** | What one session may do without a person beyond its workspace's effect, with limits, an expiry and a cancel window                       | APR-AREQ4, APR-AREQ9 item 4                                                                 |
+| **Proposal**                 | A held connector call, settled by a person, a grant or the policy, and run once by the server                                            | [Approval Proposals](#approval-proposals), unchanged as the record of what runs             |
 
-Two other things in the specs are called capabilities. Neither is this one, and
-neither changes:
+Two other things in the specs are called capabilities, and neither changes. The
+**capability envelope of an Extension part**
+([Extensions](Extensions.md#capability-bearing-parts-and-grants)) is what an
+installed part may reach (a named secret, an egress host). The **`capabilities`
+field of an execution profile**
+([Execution Profiles](Execution-Profiles.md#capability-vocabulary)) is the
+integration-bridge operations a run may use. Neither grants a connector
+capability.
 
-- The **capability envelope of an Extension part**
-  ([Extensions](Extensions.md#capability-bearing-parts-and-grants)) is what an
-  installed part may reach: a named secret, an egress host, a tool-call
-  argument field. A connector's credential and its `allowed_egress_hosts` belong
-  there. A connector capability is about a call's effect and who decides it.
-- The **`capabilities` field of an execution profile**
-  ([Execution Profiles](Execution-Profiles.md#capability-vocabulary)) is the
-  integration-bridge operations a run may use at all (`issues.comment`,
-  `messages.send`). It grants no connector capability, and a connector
-  capability is not one of its names.
+**Relation to approval requests.** An approval request (APR-AREQ1 to
+APR-AREQ3) parks the session until a person decides a step that the agent or
+the person then performs. A proposal does not park the session, and the server
+performs the call. They stay two stores, because they record different
+executions. They share one registry, one policy, one check of who holds a
+capability and one set of session grants. This answers the open issue
+`issues/2026-11-13-connector-proposals-and-approval-requests-are-two-approval-substrates-for-the-same-categories.org`
+with its option 1 (separate stores, each spec stating its scope) together with
+a shared authority model.
 
-**Relation to approval requests.** An approval request (APR-AREQ1 to APR-AREQ3)
-parks the session until a person decides a step that the agent or the person
-then performs. A proposal does not park the session, and the server performs
-the call. The two stay separate stores, because they record different
-executions. They share one capability vocabulary, one check of who holds a
-capability, and one set of session capability grants. A session granted
-`cms.draft.create` therefore holds it through the same grant record,
-policy ceiling, audit trail and revocation as a session granted `pay`. This is
-how the proposal answers the open issue
-`issues/2026-11-13-connector-proposals-and-approval-requests-are-two-approval-substrates-for-the-same-categories.org`:
-its option 1 (separate stores, each spec stating its scope) together with a
-shared authority model. A single inbox kind, its option 2, is not part of this
-proposal.
+### The tier attribute
 
-### The capability registry
+APR-AREQ7 lets an operation carry a **tier**, and leaves the values to this
+document. They are the two tool tiers that can run:
 
-Agent Harbor owns the registry and keeps it closed, as it keeps the APR-AREQ4
-list and the execution-profile vocabulary closed. A manifest may name only a
-registered capability, so an installed Extension cannot invent a name or move
-one into a weaker bundle. Each entry declares:
+| Tier          | The operations                                                                             | Where the call runs, and with which credential                                                                                                           |
+| ------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read_only`   | a `read_only_tools` entry; a webhook dispatch                                              | under `unattended`, in the session's own connector server with the session's `[[credentials]]`; otherwise through the executor (§ What each effect does) |
+| `write_gated` | a `write_gated_tools` rule, including the reads of a connector whose reads are write-gated | always held as a proposal and run by the approved-call executor with the connector's `[[executor_credentials]]`, never by the session's server           |
 
-- **`name`.** Two to four dot-separated segments of lowercase ASCII letters,
-  digits and `_`. The first segment is the family (`cms`, `contracts`). A name
-  never equals a request category, and no segment is `approve`, so a `grants`
-  entry is never ambiguous.
-- **`bundle`.** The approval request category whose holders hold the capability:
-  `spend.approve`, `publication.approve` or `legal.approve`. This is the
-  `Capability::category` of APR-AREQ4, unchanged for its seven step
-  capabilities.
-- **`class`.** One of:
-  - `draft`: creates or changes an unpublished object on the external system
-    that nobody outside the organization sees and that commits nothing, such as
-    a CMS draft, an unsent email or an unsent envelope. Publishing, sending or
-    approving that object is a different capability.
-  - `record`: changes the organization's own system of record, visible to its
-    members but not to third parties, such as a CRM note, a deal stage or an
-    internal wiki page.
-  - `outward`: makes content visible to the public or to a third party, such as
-    a post, an email or a reply in a shared document.
-  - `spend`: moves or commits money, or changes the books, such as a refund, a
-    posted journal entry or an issued invoice.
-  - `binding`: commits the organization to a third party, such as a contract
-    sent for signature.
-- **`refines`** (optional). The capability this one is a stricter variant of.
-  For example `docs.suggest.legal` refines `docs.suggest`. Only a refinement can
-  be selected by an argument condition (below).
+- **A poll** takes the tier of the tool it names. The QuickBooks poll is
+  `write_gated`, and a Mercury/Brex poll is `read_only`.
+- **A webhook dispatch** is `read_only` (APR-AREQ8), because the dispatch
+  sends nothing to the provider.
+- **A forbidden or unclassified tool** has no tier and no capability. It is
+  refused before any policy is consulted (APR-AREQ9 item 1). No admin setting
+  overrides it, because no handler implements it, so an `unattended` effect
+  would only turn a clear refusal into an `execution_failed`. Making such a
+  tool configurable is a connector change (a write function, an executor
+  scope, a registered capability, a reviewed tier entry), not a policy change.
 
-The class decides whether a session may hold the capability (the rule below).
-The bundle decides who holds it by default, and so whose escalation chain
-applies. Agent Harbor's `Capability` enum gains the connector entries with
-their dotted wire names, and `ah-extensions` validates manifests against it.
+The tier decides the **route**, and the effect decides the **consent**. The
+approved rule that write-gated tools are "structurally blocked from direct
+execution" ([Read-Only Default](#read-only-default-vs-write-gated-tool-policies),
+item 2) stays a hard rule: a write-gated call never runs in the session,
+whatever its effect.
 
-**Initial connector capabilities.** Every write tool of the built-in
-connectors, including the ones that wait on P and O, gets the capability below.
-For the tools that already have a tier, the bundle is the category their rule
-names today, so their routing does not change.
+**The invariant the presets rely on** (APR-AREQ8). Every `read_only` operation
+has a capability of class `read` or `local`, and every trigger operation has a
+capability of class `read`. `ah-extensions` refuses a manifest that breaks it
+(§ The manifest rule), and a registry test checks it over every built-in
+manifest. With it, `standard`'s unattended set (read-tier reads, local tools,
+webhook dispatches, polls of read-tier tools) is inside `unattended-reads`'.
 
-| Capability                  | Bundle                | Class     | Refines        | Tools                                                                                                                                            |
-| --------------------------- | --------------------- | --------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `payments.refund`           | `spend.approve`       | `spend`   |                | `stripe.refunds.create`                                                                                                                          |
-| `billing.credit_note.issue` | `spend.approve`       | `spend`   |                | `stripe.credit_notes.create`                                                                                                                     |
-| `billing.draft.create`      | `spend.approve`       | `draft`   |                | `xero.bills.create_draft`, `xero.credit_notes.create_draft`                                                                                      |
-| `billing.invoice.create`    | `spend.approve`       | `spend`   |                | `quickbooks.invoices.create`                                                                                                                     |
-| `ledger.journal_entry.post` | `spend.approve`       | `spend`   |                | `quickbooks.journal_entries.create`                                                                                                              |
-| `ledger.categorize`         | `spend.approve`       | `spend`   |                | `quickbooks.bills.categorize`                                                                                                                    |
-| `disputes.evidence.submit`  | `spend.approve`       | `outward` |                | `stripe.disputes.submit_evidence`                                                                                                                |
-| `cms.draft.create`          | `publication.approve` | `draft`   |                | `wordpress.posts.create_draft`, `webflow.items.create_draft` (decision P)                                                                        |
-| `cms.publish.public`        | `publication.approve` | `outward` |                | `wordpress.posts.publish`, `webflow.items.publish`                                                                                               |
-| `social.post.public`        | `publication.approve` | `outward` |                | `x.posts.create`, `linkedin.posts.create`                                                                                                        |
-| `email.draft.create`        | `publication.approve` | `draft`   |                | `hubspot.marketing_emails.create_draft` (decision P)                                                                                             |
-| `email.sequence.enroll`     | `publication.approve` | `outward` |                | `hubspot.sequences.enroll`                                                                                                                       |
-| `crm.record.update`         | `publication.approve` | `record`  |                | `hubspot.deals.update_stage`, `hubspot.notes.create`, `hubspot.tasks.create`, `salesforce.opportunities.update_stage`, `salesforce.notes.create` |
-| `docs.suggest`              | `publication.approve` | `outward` |                | `gdocs.suggestions.create`, `gdocs.comments.reply` (decision O)                                                                                  |
-| `docs.suggest.legal`        | `legal.approve`       | `outward` | `docs.suggest` | the same two tools, on a document in a legal folder (decision O)                                                                                 |
-| `contracts.draft`           | `legal.approve`       | `draft`   |                | `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft` (decision O)                                                        |
-| `contracts.send`            | `legal.approve`       | `binding` |                | `pandadoc.documents.send`, `docusign.envelopes.send` (decision O)                                                                                |
-| `knowledge.write`           | `publication.approve` | `record`  |                | `notion.pages.update`, `notion.databases.create_row` (decision O)                                                                                |
+### The connector entries of the registry
 
-The capability names the effect, not the provider, so `cms.publish.public`
-covers WordPress.com and Webflow alike, and a role granted it may publish on
-either. The tests in `ah-extensions` that use their own stand-in tool names
-(`cms.publish_post`, `esign.envelopes.send`) name `cms.publish.public` and
-`contracts.send`.
+Agent Harbor's registry (APR-AREQ7) gains the entries below. Each keeps the
+naming rule of 2026-11-16: two to four dot-separated segments of lowercase
+ASCII letters, digits and `_`, never equal to a request category, with no
+segment `approve`. The first segment is the **family**. The default cancel
+window is APR-AREQ9's: `0` seconds for `read` and `local`, `600` otherwise.
+
+**Limit fields** (APR-AREQ9 item 5). Each connector entry lists which fields of
+`CapabilityLimits` can apply to it:
+
+- **The amount fields** (`maxPerStepMinor`, `periodCap`, `currency`) apply to a
+  capability only when every rule that names it has an `amount_field`. That
+  field is a JSON number in USD ([Approval Proposals](#approval-proposals)),
+  so the server gives the policy the step's amount as `currency = "USD"`, in
+  cents. An entry whose limits are in another currency does not cover the step,
+  which then goes to a person (APR-AREQ9: not converted).
+- **`counterparties`, `sites` and `templates`** apply to no connector
+  capability, because no rule identifies a counterparty, a site or a template
+  the server could check.
+- **A capability of class `read` or `local`** takes no limit fields
+  (APR-AREQ9).
+
+A policy entry that names a field its capability cannot take is refused (`400`)
+by the generic layer.
+
+**Bundles.** A read capability's bundle is the approval category of its
+connector's department, so a held read is decided by the people who decide
+that family's writes:
+
+- finance families: `spend.approve`, as QuickBooks reads route today;
+- marketing families: `publication.approve`, as WordPress.com reads route
+  today;
+- legal families: `legal.approve`;
+- the ops knowledge base: `publication.approve` (open question 2).
+
+**Read and local capabilities (new).** These cover every `read_only_tools`
+entry of the eleven built-in manifests and the seven reads in
+`write_gated_tools`: 64 operations (62 reads and 2 local calls) under 11 read
+and 2 local capabilities.
+
+| Capability       | Bundle                | Class   | Connector                         | Tier          | Tools                                                                                                                                                                                                                                                                       |
+| ---------------- | --------------------- | ------- | --------------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `payments.read`  | `spend.approve`       | `read`  | `stripe-finance`                  | `read_only`   | `stripe.balance.get`, `stripe.balance_transactions.list`, `stripe.customers.get`, `stripe.invoices.list`, `stripe.invoices.get`, `stripe.subscriptions.list`, `stripe.disputes.list`, `stripe.events.list`, `stripe.payouts.list`, `stripe.radar.early_fraud_warnings.list` |
+| `ledger.read`    | `spend.approve`       | `read`  | `quickbooks-accounting`           | `write_gated` | `quickbooks.accounts.list`, `quickbooks.bills.list`, `quickbooks.reports.balance_sheet`, `quickbooks.reports.profit_and_loss`, `quickbooks.reports.general_ledger`, `quickbooks.reports.trial_balance`                                                                      |
+| `ledger.read`    | `spend.approve`       | `read`  | `xero-accounting`                 | `read_only`   | `xero.connections.list`, `xero.bank_transactions.list`, `xero.invoices.list`, `xero.currencies.list`, `xero.tracking_categories.list`, `xero.reports.aged_payables`, `xero.reports.aged_receivables`, `xero.reports.profit_and_loss`, `xero.reports.balance_sheet`          |
+| `treasury.read`  | `spend.approve`       | `read`  | `mercury-brex-treasury`           | `read_only`   | `mercury.accounts.list`, `mercury.accounts.get`, `mercury.transactions.list`, `brex.cash_accounts.list`, `brex.cash_transactions.list`, `brex.card_accounts.list`, `brex.card_transactions.list`                                                                            |
+| `crm.read`       | `publication.approve` | `read`  | `hubspot-crm`                     | `read_only`   | `hubspot.contacts.list`, `hubspot.companies.list`, `hubspot.deals.list`, `hubspot.pipelines.list`, `hubspot.deals.search`, `hubspot.pipelines.summary`                                                                                                                      |
+| `crm.read`       | `publication.approve` | `read`  | `salesforce-crm`                  | `read_only`   | `salesforce.soql.query`, `salesforce.pipeline.hygiene`                                                                                                                                                                                                                      |
+| `email.read`     | `publication.approve` | `read`  | `hubspot-crm`                     | `read_only`   | `hubspot.marketing_emails.list`                                                                                                                                                                                                                                             |
+| `analytics.read` | `publication.approve` | `read`  | `google-analytics-search-console` | `read_only`   | `ga4.reports.run`, `ga4.reports.landing_pages`, `gsc.sites.list`, `gsc.search_analytics.query`, `gsc.url_inspection.inspect`, `gsc.ctr_anomalies.detect`                                                                                                                    |
+| `cms.read`       | `publication.approve` | `read`  | `cms-social-publisher`            | `read_only`   | `webflow.items.list`                                                                                                                                                                                                                                                        |
+| `cms.read`       | `publication.approve` | `read`  | `cms-social-publisher`            | `write_gated` | `wordpress.posts.list` (the posts and the scheduled queue)                                                                                                                                                                                                                  |
+| `social.read`    | `publication.approve` | `read`  | `cms-social-publisher`            | `read_only`   | `x.posts.list`, `linkedin.posts.list`                                                                                                                                                                                                                                       |
+| `cms.preview`    | `publication.approve` | `local` | `cms-social-publisher`            | `read_only`   | `cms.preview.render`                                                                                                                                                                                                                                                        |
+| `docs.read`      | `legal.approve`       | `read`  | `google-workspace-docs`           | `read_only`   | `gdrive.files.list`, `gdocs.documents.markdown`, `gdocs.comments.list`, `gsheets.values.get`                                                                                                                                                                                |
+| `knowledge.read` | `publication.approve` | `read`  | `notion-knowledge`                | `read_only`   | `notion.search`, `notion.pages.get`, `notion.pages.markdown`, `notion.databases.query`                                                                                                                                                                                      |
+| `contracts.read` | `legal.approve`       | `read`  | `docusign-pandadoc-legal`         | `read_only`   | `pandadoc.documents.list`, `pandadoc.documents.details`, `docusign.envelopes.list`                                                                                                                                                                                          |
+| `contracts.diff` | `legal.approve`       | `local` | `docusign-pandadoc-legal`         | `read_only`   | `legal.clauses.diff`                                                                                                                                                                                                                                                        |
+
+`ledger.read` and `cms.read` each span both tiers. This is the case APR-AREQ7
+names for the tier attribute: under `standard`, the Xero and Webflow reads run
+alone and the QuickBooks and WordPress.com reads are held.
+
+**Why a read capability is per data family.** One capability covers the data a
+family of systems holds, whichever provider holds it. Three alternatives were
+weighed:
+
+- **Per tool** would give 64 capabilities and would leak anyway:
+  `stripe.events.list` returns every Stripe object type, so denying an
+  "invoices" capability while allowing events would not keep invoices out.
+- **Per connector** would make the name a provider, against "the capability
+  names the effect, not the provider".
+- **One `read` capability for everything** could not set the ledger apart from
+  web analytics, which is the operator's QuickBooks case.
+
+The family matches the write families, so `family:ledger` covers
+`ledger.read` and `ledger.journal_entry.post`. Where one family spans providers
+with different credential safety (QuickBooks and Xero), the `tier:` key tells
+them apart. APR-AREQ9 names no provider in limits, so a per-provider key is not
+offered.
+
+**Write capabilities** (the 2026-11-16 table, with the tier and limit fields).
+Every write is `write_gated`, and none may be in `read_only_tools`.
+`idempotent` stays a property of the rule, not of the capability.
+
+| Capability                  | Bundle                | Class     | Refines        | Limit fields | Tools                                                                                                                                            |
+| --------------------------- | --------------------- | --------- | -------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `payments.refund`           | `spend.approve`       | `spend`   |                | amount       | `stripe.refunds.create`                                                                                                                          |
+| `billing.credit_note.issue` | `spend.approve`       | `spend`   |                | amount       | `stripe.credit_notes.create`                                                                                                                     |
+| `billing.draft.create`      | `spend.approve`       | `draft`   |                | amount       | `xero.bills.create_draft`, `xero.credit_notes.create_draft`                                                                                      |
+| `billing.invoice.create`    | `spend.approve`       | `spend`   |                | none         | `quickbooks.invoices.create` (open question 9)                                                                                                   |
+| `ledger.journal_entry.post` | `spend.approve`       | `spend`   |                | amount       | `quickbooks.journal_entries.create`                                                                                                              |
+| `ledger.categorize`         | `spend.approve`       | `spend`   |                | none         | `quickbooks.bills.categorize` (open question 9)                                                                                                  |
+| `disputes.evidence.submit`  | `spend.approve`       | `outward` |                | none         | `stripe.disputes.submit_evidence`                                                                                                                |
+| `cms.draft.create`          | `publication.approve` | `draft`   |                | none         | `wordpress.posts.create_draft`, `webflow.items.create_draft` (decision P)                                                                        |
+| `cms.publish.public`        | `publication.approve` | `outward` |                | none         | `wordpress.posts.publish`, `webflow.items.publish`                                                                                               |
+| `social.post.public`        | `publication.approve` | `outward` |                | none         | `x.posts.create`, `linkedin.posts.create`                                                                                                        |
+| `email.draft.create`        | `publication.approve` | `draft`   |                | none         | `hubspot.marketing_emails.create_draft` (decision P)                                                                                             |
+| `email.sequence.enroll`     | `publication.approve` | `outward` |                | none         | `hubspot.sequences.enroll`                                                                                                                       |
+| `crm.record.update`         | `publication.approve` | `record`  |                | none         | `hubspot.deals.update_stage`, `hubspot.notes.create`, `hubspot.tasks.create`, `salesforce.opportunities.update_stage`, `salesforce.notes.create` |
+| `docs.suggest`              | `publication.approve` | `outward` |                | none         | `gdocs.suggestions.create`, `gdocs.comments.reply` (decision O)                                                                                  |
+| `docs.suggest.legal`        | `legal.approve`       | `outward` | `docs.suggest` | none         | the same two tools, on a document in a legal folder (decision O)                                                                                 |
+| `contracts.draft`           | `legal.approve`       | `draft`   |                | none         | `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft` (decision O)                                                        |
+| `contracts.send`            | `legal.approve`       | `binding` |                | none         | `pandadoc.documents.send`, `docusign.envelopes.send` (decision O)                                                                                |
+| `knowledge.write`           | `publication.approve` | `record`  |                | none         | `notion.pages.update`, `notion.databases.create_row` (decision O)                                                                                |
+
+"amount" means the amount fields above. APR-AREQ9 makes a `spend` capability
+`unattended` only with a per-step cap and a period cap. So `billing.invoice.create`
+and `ledger.categorize`, which have no amount, cannot be made unattended at all
+as written (open question 9). The tests in `ah-extensions` that use stand-in
+tool names (`cms.publish_post`, `esign.envelopes.send`) name
+`cms.publish.public` and `contracts.send`.
+
+**Trigger operations.** No connector declares a `[[trigger_adapters]]` entry
+yet. Every one waits on GW8 of Graph-Workflows-and-Triggers (decisions L and
+N). Each adapter gets the read capability of the data it admits:
+
+| Connector                         | Adapter                                                | Kind     | Capability       | Tier          | The operation, and what is missing                                                                                                            |
+| --------------------------------- | ------------------------------------------------------ | -------- | ---------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stripe-finance`                  | `Stripe-Signature` webhook                             | dispatch | `payments.read`  | `read_only`   | dispatching `default_workflow` for an accepted event                                                                                          |
+| `quickbooks-accounting`           | Intuit HMAC webhook                                    | dispatch | `ledger.read`    | `read_only`   | dispatch; its verifier credential has nowhere to be declared (§ Inconsistencies, item 4)                                                      |
+| `quickbooks-accounting`           | `0 6 * * *` uncategorized-transaction poll             | poll     | `ledger.read`    | `write_gated` | one call of a QuickBooks read through the executor; no QuickBooks read selects uncategorized transactions or takes a cursor (open question 8) |
+| `xero-accounting`                 | `x-xero-signature` webhook                             | dispatch | `ledger.read`    | `read_only`   | dispatch                                                                                                                                      |
+| `mercury-brex-treasury`           | `0 5 * * *` statement export; large-debit alert        | poll     | `treasury.read`  | `read_only`   | `mercury.transactions.list` or `brex.cash_transactions.list`, one adapter per bank                                                            |
+| `hubspot-crm`                     | `X-HubSpot-Signature-v3` webhook                       | dispatch | `crm.read`       | `read_only`   | dispatch                                                                                                                                      |
+| `salesforce-crm`                  | CDC on `OpportunityChangeEvent`                        | poll     | `crm.read`       | `read_only`   | no tool reads change events                                                                                                                   |
+| `google-analytics-search-console` | `0 7 * * *` CTR anomaly poll                           | poll     | `analytics.read` | `read_only`   | `gsc.ctr_anomalies.detect`                                                                                                                    |
+| `cms-social-publisher`            | post-publish engagement poll (`+2h`, `+24h`, `+7d`)    | poll     | `social.read`    | `read_only`   | `x.posts.list`, `linkedin.posts.list`; the offsets are from a publication, which a recurrence does not express (§ Inconsistencies, item 6)    |
+| `google-workspace-docs`           | Drive changes on intake folders                        | either   | `docs.read`      | `read_only`   | no tool reads Drive changes                                                                                                                   |
+| `notion-knowledge`                | `last_edited_time` cursor poll into `departments/ops/` | poll     | `knowledge.read` | `read_only`   | `notion.databases.query`                                                                                                                      |
+| `docusign-pandadoc-legal`         | `X-DocuSign-Signature-1` and PandaDoc HMAC webhooks    | dispatch | `contracts.read` | `read_only`   | dispatch                                                                                                                                      |
+
+A webhook's capability is its data family's read capability, because what the
+dispatch admits into Agent Harbor is that family's data. Verifying the
+signature is not an operation: a delivery whose signature fails is never
+accepted, whatever the policy.
 
 ### The manifest rule
 
-A `write_gated_tools` rule names a capability in place of `approval_category`:
-
 ```toml
+[connector_policy]
+department = "finance"
+read_only_tools = [
+  { tool = "xero.reports.profit_and_loss", capability = "ledger.read" },
+]
 write_gated_tools = [
-  { tool = "wordpress.posts.create_draft", capability = "cms.draft.create", artifact_dir = "departments/marketing/outbox/drafts" },
-  { tool = "wordpress.posts.publish", capability = "cms.publish.public", artifact_dir = "departments/marketing/outbox/posts" },
-  { tool = "stripe.refunds.create", capability = "payments.refund", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" },
+  { tool = "xero.bills.create_draft", capability = "billing.draft.create", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/bills" },
   { tool = "gdocs.suggestions.create", capability = "docs.suggest", artifact_dir = "departments/legal/outbox/suggestions", escalate = [
     { field = "$.folder_id", in_option = "legal_folder_ids", capability = "docs.suggest.legal" },
   ] },
 ]
 ```
 
-The rule is `{ tool, capability, amount_field?, artifact_dir, escalate? }`:
+```toml
+# quickbooks-accounting: no session credential, so its reads are write-gated
+write_gated_tools = [
+  { tool = "quickbooks.reports.general_ledger", capability = "ledger.read", artifact_dir = "departments/finance/inbox/quickbooks/reads", idempotent = true },
+]
+```
 
-| Field          | Rule                                                                                                                                                                                 |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `capability`   | Required. A registered capability. Replaces `approval_category`, and a rule that still names `approval_category` is refused, with an error that names the capability to use instead. |
-| `amount_field` | Unchanged: optional, a restricted field path, a JSON number in USD. The spend envelope applies whatever the capability's class.                                                      |
-| `escalate`     | Optional. An ordered list of argument conditions, each `{ field, in_option, capability }` (below).                                                                                   |
+| Entry                          | Rule                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read_only_tools` entry        | `{ tool, capability, artifact_dir? }`. `capability` is required and of class `read` or `local`. A bare string is refused with an error naming the table form. `artifact_dir` is where a held read's proposal goes; absent, `departments/<department>/inbox/<extension name>/reads`.                                          |
+| `write_gated_tools` rule       | `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`. `capability` replaces `approval_category`, and a rule naming `approval_category` is refused with an error naming the capability to use. A capability of class `read` needs `idempotent = true` and no `amount_field`. A `local` one is refused. |
+| `amount_field`                 | Unchanged: a restricted field path to a JSON number in USD. It is allowed only on a rule whose capability lists the amount fields, and every rule of such a capability must have one.                                                                                                                                        |
+| `escalate`                     | Optional, ordered `{ field, in_option, capability }` (below).                                                                                                                                                                                                                                                                |
+| `forbidden_tools`              | Unchanged, and takes no capability.                                                                                                                                                                                                                                                                                          |
+| `[[trigger_adapters]]`         | Gains `capability`, required and of class `read`. A polling adapter's `tool` must be a tool of the connector whose rule names the same capability: a `read_only_tools` entry, or a `write_gated_tools` rule with `idempotent = true`.                                                                                        |
+| any write in `read_only_tools` | Refused: a capability of a class other than `read` and `local` never runs in the session.                                                                                                                                                                                                                                    |
 
-A call needs exactly one capability. A rule that needs two capabilities at once
-(conjunction) was considered and left out: one capability gives one bundle, one
-escalation chain and one envelope check, and a step that needs two kinds of
-authority is better split into two tools.
+The polling rule amends decision N, which required a `read_only_tools` tool and
+so blocks the QuickBooks poll today. A poll's arguments are fixed in the
+adapter. Their values may name `${options.<key>}` from a scope the agent cannot
+write, so `realm_id` comes from an option and never from a workspace file.
+Nothing the agent writes reaches them.
+
+`approval_category` and bare-string read entries are removed rather than
+aliased: the only manifests that use them are the built-in ones, which move in
+the same change, and no third-party connector exists.
 
 **Argument-conditioned selection (decision O).** An `escalate` entry selects a
 stricter capability when the call targets an object the operator listed:
 
-- `field` is a restricted field path, with the same grammar as `amount_field`.
-- `in_option` names a `json` option the connector declares whose `schema` is an
-  array of strings (`legal_folder_ids`). Its value is read only from a scope the
+- `field` is a restricted field path, with the grammar of `amount_field`.
+- `in_option` names a `json` option of the connector whose `schema` is an array
+  of strings (`legal_folder_ids`). Its value is read only from a scope the
   agent cannot write: the user or organization scope, or the team scope of a
-  hosted deployment. A workspace or repository file is never read, the same
-  rule as the tenant host template in
-  [Manifest Validation Rules](#manifest-validation-rules). A workspace file
-  cannot remove a folder from the legal list.
+  hosted deployment.
 - `capability` must refine the rule's `capability`, directly or through a chain
   of `refines`, so a condition can only make a call stricter.
 
-The server evaluates the entries in order, and the first entry that matches
-selects its capability. If none matches, the rule's `capability` applies. An
-entry matches when any of these holds:
+The server evaluates the entries in order, and the first that matches selects
+its capability; if none matches, the rule's applies. An entry matches when the
+field's value is a string in the option's list, or an array of strings any of
+which is in it. It also matches when the field is missing, `null` or neither,
+and when the option has no trusted value or one that is not an array of
+strings. An argument the server cannot read, or a list it cannot trust,
+therefore selects the stricter capability: an operator who has not configured
+`legal_folder_ids` gets every Google Docs suggestion under `docs.suggest.legal`
+(decision O's option (c)).
 
-- the field's value is a string that equals an element of the option's list;
-- the value is an array of strings, any one of which is in the list;
-- the field is missing, `null`, or neither a string nor an array of strings;
-- the option has no value from a trusted scope, or a value that is not an array
-  of strings.
-
-The last two cases are deliberate. An argument the server cannot read, or a list
-it cannot trust, selects the stricter capability, so an operator who has not
-configured `legal_folder_ids` gets every Google Docs suggestion routed to
-`legal.approve`, the outcome of decision O's option (c).
-
-**The agent cannot pick the weaker capability.** Three properties make the
-selection something the agent can neither choose nor dodge:
+The agent can neither choose nor dodge the selection:
 
 1. **The server selects.** The gateway sends `POST /api/v1/proposals` with the
-   tool and the arguments only, as it does today. A `capability` the request
-   carries is ignored, like a workspace path. The server reads the rule from
-   its own Extension store and the option values from its trusted
-   configuration. The selection is the pure function
-   `ah_extensions::capability::select_capability(rule, arguments, options)`,
-   and the gateway does not evaluate it: no second evaluation can disagree with
+   tool and the arguments only. A `capability` in the request is ignored. The
+   selection is the pure function
+   `ah_extensions::capability::select_capability(rule, arguments, options)`.
+   The gateway does not evaluate it, so no second evaluation can disagree with
    the server's.
-2. **The field names the target.** A condition may only test an argument that
-   identifies the object the call changes, and the connector must act on that
-   object and nothing else. Where the deciding fact belongs to the provider
-   (which folder a Google document is in), the tool takes the fact as an
-   argument and the connector checks it before it sends anything. The Google
-   Docs suggestion and reply tools take `folder_id` beside `document_id`, and
-   the connector refuses the call (`-32602`, nothing sent) unless the
-   document's parent in Drive is exactly `folder_id`. A Drive file has one
-   parent ([Drive single-parent model](https://developers.google.com/drive/api/guides/ref-single-parent)).
-   An agent that names a non-legal folder for a contract gets a refusal when
-   the call would run, not a weaker approver's effect.
-3. **The decision re-selects.** At decision time the server runs the selection
-   again with the current option values. If the result is a different
-   capability, because a folder was added to the legal list after the call was
-   held, the proposal is re-routed to the new capability's chain (recorded as
-   an escalation with reason `capability_reselected`). A decider who does not
-   hold the new capability gets `403`.
+2. **The field names the target.** A condition tests only an argument that
+   identifies the object the call changes, and the connector acts on that
+   object and nothing else. The Google Docs suggestion and reply tools take
+   `folder_id` beside `document_id`. The connector refuses the call (`-32602`,
+   nothing sent) unless the document's parent in Drive is exactly `folder_id`
+   ([Drive single-parent model](https://developers.google.com/drive/api/guides/ref-single-parent)).
+3. **The server re-selects** before a decision, and again before a settled call
+   runs (APR-AREQ10). A different result re-routes the proposal to the new
+   capability's chain, recorded as an escalation with reason
+   `capability_reselected`. A decider who does not hold the new capability
+   gets `403`.
 
-### Which calls run without a person (decision P)
+### What each effect does to a connector call
 
-Every write-gated call is held as a proposal, as today. Who settles it depends
-on the selected capability's class:
+Every connector call is resolved as the operation
+`(capability, tier)` in the `session` context, or in the `trigger` context for
+a trigger operation, with `resolve_effect` of APR-AREQ7. The server's
+resolution decides every call it holds; the gateway's copy decides only reads
+that run inside the session (APR-AREQ11).
 
-1. **A `draft` capability can be held by the session.** When the requesting
-   session holds an APR-AREQ4 grant of the capability that covers the call
-   (in force, within the org cap and the workspace ceiling, and within its
-   limits), the server settles the proposal by the grant and no person decides.
-   The decision records `subject = "grant:<grant id>"`, the use is added to the
-   grant's audit trail, and the call runs through the same executor and effect
-   log as an approved one. As for any APR-AREQ4 grant, the step is announced in
-   the inbox and waits the grant's cancel window first, and a person can cancel
-   it there, which rejects the proposal with the note "cancelled in the cancel
-   window". With a window of `0` it runs at once. A grant's per-step and
-   per-period caps apply to a rule with an `amount_field` (USD, so
-   `currency = "USD"` and minor units are cents). Nothing is granted by default:
-   without a grant a draft is decided by a person like any other proposal.
-2. **Every other class always needs a person.** A capability of class `record`,
-   `outward`, `spend` or `binding` cannot be granted to a session for a
-   connector call. An org or workspace policy that lists one in its ceiling,
-   defaults or profiles is refused (`400`), and so is a grant request. Public
-   publishing, posts, emails, sends, contracts, refunds and ledger postings
-   therefore always wait for a person holding the capability, as the
-   Goals and the risk in the [Summary](#summary)
-   require ("any mutating or outward-facing tool call is intercepted"). This is
-   stricter than APR-AREQ4 is for an agent's own steps, where `pay`, `sign` and
-   `message_new` can be granted. Those steps are filled from the vault (APR-AREQ5)
-   or done by the person on a prepared surface (APR-AREQ3), while a connector
-   call is the server's own write with the operator's credential. Whether that
-   difference should stay is open question 1.
+**A `read_only` call** (a read or local tool of a connector with a session
+credential):
 
-For P this means: a staging draft is write-gated, with its own capability that
-is separate from the publishing one. It runs without a person only in a session
-the operator granted `cms.draft.create` or `email.draft.create`, and it is
-audited and cancellable even then. Publishing the draft needs
-`cms.publish.public`, which only a person can exercise. The local preview
-(`cms.preview.render`) stays a read tool that sends nothing.
+- `unattended`: the gateway forwards it to the session's connector server, as
+  today, and records it in the call log (below).
+- `approval`: the gateway does not forward it. It holds the call through
+  `POST /api/v1/proposals`, which then accepts a read-tier tool. Today that
+  route answers `422` for any tool that is not write-gated. The executor runs
+  the call once it is settled, binding the connector's session `[[credentials]]`
+  for a read-tier tool (open question 4). The result returns through the
+  receipt surfaces group 8 approved: the artifact's `## Execution receipt`, cut
+  at 16 KiB, and `GET /api/v1/proposals/{id}`.
+- `denied`: the tool is removed from `tools/list`, and a call gets an MCP tool
+  error naming the capability and the key.
+
+**A `write_gated` call** (every write, and the QuickBooks and WordPress.com
+reads). The server holds it as a proposal, as today. It re-reads the rule from
+its own Extension store, selects the capability and resolves the effect:
+
+- `unattended`, within the entry's limits: the server settles the proposal in
+  the same transaction that holds it (`decision.kind = policy`, the APR-AREQ9
+  record). When the cancel window ends, it re-selects the capability and
+  re-resolves the effect (APR-AREQ10), then runs the call through the
+  approved-call executor exactly as an approved proposal runs:
+  - a fresh sandbox;
+  - a broker binding only `[[executor_credentials]]`;
+  - `AH_CONNECTOR_APPROVED_CALL` set to the proposal id.
+
+  The session never holds the credential, so operator options 4 (QuickBooks)
+  and 2 (WordPress.com) lose nothing.
+
+- `approval`: held for a person, or settled by a session grant that covers it
+  (APR-AREQ9 item 4), as today.
+- `denied`: refused with `403` `capability-denied`, and no proposal is held.
+  The gateway already refuses it from its copy; this is the server's own
+  check.
+
+**The answer to the gateway.** A client whose `AH-Api-Revision` lists the server
+capability `proposals.policy-settlement` gets one of:
+
+- `proposal_queued`, as today, for a call that waits for a person;
+- `proposal_executed` with the tool's result, for a call settled with a window
+  of `0` that ran within the claim's lease. The gateway returns the result to
+  the agent as the tool's own MCP result, with the proposal id in `_meta`. So
+  the agent gets the QuickBooks records, or a new draft's id, in the same call;
+- `proposal_executing`, when the lease passed first; the result then arrives
+  through the receipt surfaces;
+- `proposal_scheduled` with `runs_at` and `settled_by`, for a non-zero window.
+
+An older client gets `proposal_queued`, and the call is settled all the same.
+
+**How the gateway learns the effects.**
+
+- At start, it reads its session's effective policy
+  (`GET /api/v1/sessions/{id}/capability-policy`, APR-AREQ11), per capability
+  and tier of its connectors' tools, with a revision.
+- It reads it again when any server answer carries a newer revision
+  (APR-AREQ11), and at most 30 seconds after its last read.
+- A gateway launched without a session id has no copy. It is refused for a
+  connector with a read-tier tool whose effect is not `unattended`, as it is
+  refused today for a connector with write-gated tools.
+
+**Credential withholding.** The gateway and the connector server run in the
+agent's sandbox under the agent's uid
+(`issues/2026-11-21-the-connector-broker-proxy-secret-does-not-separate-the-agent-from-its-own-connector-servers.org`).
+A process that bypasses the MCP route can read the server's broker secret and
+send its own request through the session's broker, which attaches the session
+credential. Against such a process, `approval` and `denied` on a read-tier read
+bind nothing. The binding enforcement is the credential's absence, which is why
+QuickBooks and WordPress.com hold none. So:
+
+- **When no read-tier tool of a connector is `unattended`** in the launching
+  session's effective policy, the launch binds none of the connector's
+  `[[credentials]]` into the session's broker, and every read takes the
+  executor route. The connector then behaves like QuickBooks.
+- **When at least one is `unattended`**, the credential is bound. The REST and
+  WebUI views mark the other read-tier tools' `approval` or `denied` with
+  `enforcement: "gateway"` rather than `"credential"`.
+
+A connector whose session credential can write limits what `denied` means for
+its writes, too:
+
+- `salesforce-crm`'s `sf-oauth` holds `api`
+  (`issues/2026-11-21-salesforce-crm-is-write-gated-with-a-write-capable-session-credential-and-no-executor-credential.org`);
+- HubSpot's `content` scope is not checked yet.
+
+Withholding per credential rather than per connector needs a map of tools to
+credentials that the manifest does not have (open question 5).
+
+**Where a read run inside the session is recorded** (APR-AREQ9: "Department-SaaS-Connectors.md
+says where"). The gateway appends one record per forwarded call to its **call
+log**. A record holds:
+
+- the session, the extension, the tool, the capability and the tier;
+- the context (`session`), the effect (`unattended`) and the policy revision of
+  the copy that decided;
+- the time and the call's outcome (`ok`, `tool_error`, `transport_error`).
+
+It holds no argument, result or credential. The log is a JSON Lines file in the
+session's state directory, outside the workspace the agent writes. It is also
+emitted at the `ah_audit` log target. The server collects it with the session's
+other records when the session ends (open question 7). A read therefore needs
+no extra call to the server.
+
+### Triggers: the QuickBooks poll and the others
+
+Triggers run with no session. GW8 owns the schedule, the durable cursor and the
+intake; this section says only how the policy decides an adapter's one
+operation, in the `trigger` context.
+
+**A poll.**
+
+- **Under `unattended`.** At each occurrence the server resolves the poll's
+  operation (for QuickBooks: `ledger.read`, `write_gated`) and finds
+  `unattended`. It records a proposal with:
+  - `origin = { kind: "trigger", binding, adapter, occurrence }` and no
+    session;
+  - the adapter's fixed arguments and cursor;
+  - settled by the policy, with the `read` default window of `0`.
+
+  The executor runs the call with the connector's executor credential (for
+  QuickBooks, `qbo-write-oauth`), as it runs an approved QuickBooks read
+  today. The adapter reads the receipt's result and emits its events into
+  GW8's intake, with the receipt as an immutable artifact reference. It
+  advances the cursor once the events are accepted. The proposal artifact goes
+  under the rule's `artifact_dir` in the workspace the binding is enrolled in,
+  when it has one. A server-scope binding keeps only the record.
+
+- **Under `approval`.** Each occurrence creates the same proposal, pending and
+  routed to the capability's chain. The cursor waits until the call runs. At
+  most one occurrence of an adapter is pending at a time: a later occurrence
+  while one waits is a misfire under the Scheduled Tasks misfire policy
+  (coalesced and recorded), so a person away for a week finds one proposal.
+  Rejecting it records the occurrence as skipped.
+- **Under `denied`.** The adapter is `policy-blocked`, as an Extension part is
+  `grant-blocked`. It stays installed and visible with the key that blocks it,
+  runs nothing, and records each occurrence as skipped with that reason.
+
+A poll of a read-tier tool (Mercury/Brex, the CTR detector, Notion) also runs
+through the executor, because no session exists to serve it. The executor binds
+the connector's session `[[credentials]]` for a read-tier tool (open question
+4).
+
+**A webhook.** Acceptance (signature check, persistence, acknowledgement)
+always happens, because GW8 must acknowledge what it retains. The policy decides
+the dispatch:
+
+- `unattended` dispatches the adapter's workflow (decision L);
+- `approval` holds the dispatch as a proposal with
+  `operation = { kind: "trigger_dispatch", binding, event_id }` and no tool,
+  routed to the capability's chain; its execution is GW8's launch intent;
+- `denied` records the event as accepted and not dispatched.
+
+**A session a trigger starts** makes its own calls in the `session` context,
+under its workspace's policy and its grants, which its execution profile can
+narrow with a capability profile (APR-AREQ4).
+
+### The `standard` preset, and today's behaviour
+
+`standard` (APR-AREQ8) is `tier:read_only = unattended` and
+`tier:write_gated = approval`. With the tiers above, every connector operation
+does under it what it does today:
+
+| Operation                                                                   | Today                                                 | Under `standard`                                                                                   |
+| --------------------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| a `read_only_tools` tool                                                    | runs without a person (Read-Only Default, item 1)     | `unattended`, forwarded                                                                            |
+| a `write_gated_tools` tool, the QuickBooks and WordPress.com reads included | held for a person (item 2; options 4 and 2)           | `approval`, held                                                                                   |
+| a forbidden or unclassified tool                                            | refused (item 3)                                      | refused, with no lookup                                                                            |
+| a webhook dispatch                                                          | decision L: dispatched (not built)                    | `unattended`, dispatched                                                                           |
+| a poll of a read-tier tool                                                  | decision N: run (not built)                           | `unattended`, run through the executor                                                             |
+| the QuickBooks poll                                                         | not declarable (decision N requires a read-tier tool) | `approval`: one held proposal per occurrence, until an admin sets `ledger.read`'s `trigger` effect |
+
+The last row is the only new behaviour, and it applies only once GW8 exists. An
+admin who wants the QuickBooks poll to run alone sets
+`"ledger.read" = { trigger = "unattended" }`. That entry sets the `trigger`
+context only, so the session's QuickBooks reads stay held.
 
 ### Who may decide
 
@@ -2320,150 +2661,302 @@ context at decision time:
 
 - a role they hold grants C itself, a bundle that contains C (an org bundle, or
   C's built-in bundle, the category of the same name), or `"*"`; or
-- they are in C's escalation chain (below), as today a person in the category's
-  chain may decide.
+- they are in C's escalation chain.
 
-Approving a proposal with an amount still also needs the person's own spend
-envelope to cover it. The [local owner](#approval-proposals) (with the approver
-credential), a solo workspace, and the WebUI credentials of decision Q keep
-their present meaning: they hold every capability.
+Approving a proposal with an amount still needs the person's own spend envelope
+to cover it (APR-AREQ9 item 6). The [local owner](#approval-proposals) (with the
+approver credential), a solo workspace, and the WebUI credentials of decision Q
+keep their present meaning: they hold every capability.
 
 **Escalation chains.** `[org.escalation]` may be keyed by a capability as well
 as by a category. C's chain is the first of: the entry keyed by C, the entry
-keyed by C's bundle category, then `default`. An org bundle cannot be a key,
-because one capability can be in several org bundles. Today's configurations
-key only categories, so their proposals route exactly as before.
+keyed by C's bundle category, then `default` (APR-AREQ9 item 7). An org bundle
+cannot be a key, because one capability can be in several. Today's
+configurations key only categories, so their proposals route as before.
 
-**Spend envelopes.** An envelope stays per role (`[org.spend]`), and it applies
-to every proposal whose rule has an `amount_field`, whatever its capability. No
-per-capability envelope is added. Decision R settled on "the role spend
-envelope" for the WebUI, and an envelope per capability would add a second
-dimension that no stated need asks for (open question 5).
+**Spend envelopes.** An envelope stays per role (`[org.spend]`) and applies to
+every proposal a person approves whose rule has an `amount_field`. No
+per-capability envelope is added (open question 3).
 
 **Compatibility.** A role whose `grants` list `publication.approve` holds every
 capability whose bundle is `publication.approve`, so every existing org
-configuration keeps exactly the authority it has today. The request-category
-vocabulary does not change: the operator's decision that it gained only
-`legal.approve` stands. The three approval categories stay request categories
-and are also the names of the built-in bundles. The bundles are defined by the
-registry, never by a manifest or an org.
+configuration keeps exactly the authority it has. The request-category
+vocabulary does not change.
 
-### Schema, records and surfaces
+### Connector records and surfaces
 
-- **Manifest** ([Manifest Validation Rules](#manifest-validation-rules)): the
-  rule shape above replaces `{ tool, approval_category, amount_field?,
-artifact_dir }`. `approval_category` is removed rather than aliased. A
-  category cannot be mapped to one capability, and the only manifests that use
-  it are the built-in connectors, which move in the same change. No connector
-  is on `dev` yet, and no third-party connector exists.
-- **Org configuration** ([Organizational Context](Organizational-Context.md#capabilities-and-grant-bundles-proposed)):
-  `[[org.bundles]]` (`id`, `description`, `capabilities`), capability names and
-  bundle ids allowed in `[[org.roles]].grants`, and capability keys in
-  `[org.escalation]`.
-- **Proposal record and REST `Proposal`:** gains `capability` (the selected
-  one) and `capability_selection` (`{ "rule": "<the rule's capability>",
-"matched": { "field": "$.folder_id", "option": "legal_folder_ids" } }`, or
-  `matched: null`). `approval_category` stays, and is the bundle of
-  `capability`, so existing clients keep reading the authority they show.
-  `routing.chain_key` names the escalation key that applied. `decision.subject`
-  may be `grant:<id>`. A record stored before the change has no `capability`,
-  and is decided by its category as it is today.
-- **`POST /api/v1/proposals`:** answers `proposal_queued` as today, or, when a
-  session grant settles the proposal, `proposal_granted` with `grant_id` and
-  `runs_at`. With a cancel window of `0` the answer waits for the effect's
-  outcome, for at most the claim's lease, and carries the tool's result. The
-  agent then gets, for example, the new draft's id in the same call.
-- **`GET /api/v1/proposals`:** gains a `?capability=` filter.
-- **`GET /api/v1/capabilities`** (new, read-only): the registry, with each
-  entry's `name`, `bundle`, `class`, `refines` and whether a session can hold
-  it. This is what the WebUI shows as the authority badge.
-- **Capability grants:** `POST /api/v1/capability-grants` and the policy `PUT`
-  accept connector capabilities of class `draft` and refuse the others (`400`).
-  Granting needs a person holding the capability, which generalizes "holding
-  the capability's category".
-- **CLI:** `ah proposals list` shows the capability in place of the category,
-  and `--capability <NAME>` filters by it. `ah proposals show` prints the
-  capability, its bundle and why it was selected.
-- **The artifact** gains the rows "Capability" and "Selected by" (the condition
-  that matched, or "rule default").
-- **WebUI:** the authority badge of
-  [WebUI Surface](#webui-surface) item 2 shows the capability, with its bundle
-  as the subtitle.
+The generic routes, CLI and Settings page are APR-AREQ11's. The connector side
+adds:
 
-### What M5 and M6 implement once this is approved
+- **Manifest** (§ The manifest rule), in `crates/ah-extensions/src/schema.rs`.
+  The registry's connector entries and `select_capability` go in
+  `crates/ah-extensions/src/capability.rs`. `evaluate_connector_tool` keeps
+  returning the tier, which becomes the operation's `tier`.
+- **Proposal record and REST `Proposal`:**
+  - `capability`, and `capability_selection` (`{ "rule": "<the rule's
+capability>", "matched": { "field": "$.folder_id", "option":
+"legal_folder_ids" } }`, or `matched: null`);
+  - `tier`, `context`, `origin` (`{ kind: "session", session_id }` or
+    `{ kind: "trigger", binding, adapter, occurrence }`) and `operation`
+    (`tool_call` or `trigger_dispatch`);
+  - `decision.kind` and `decision.policy` (APR-AREQ9), `runs_at` and
+    `cancelled`;
+  - `routing.chain_key` names the escalation key that applied, and
+    `routing.outcome` gains `policy_settled`.
 
-The capability registry, the rule schema, `select_capability`, the decision
-rule, the escalation and bundle resolution in `ah-org-context`, the REST and
-CLI changes above, and the migration of the existing rules to the capabilities
-in the table are one piece of work. M5 does them, because P needs them first.
-Then:
+  `session_id` becomes optional, absent only on a trigger-origin proposal, a
+  kind an older client has not seen. `approval_category` stays, and is the
+  bundle of `capability`, so existing clients keep showing the authority. A
+  record stored before the change has no `capability`, and is decided by its
+  category as it is today.
 
-- **M5 (decision P):** `wordpress.posts.create_draft` and
-  `webflow.items.create_draft` (`cms.draft.create`) and
-  `hubspot.marketing_emails.create_draft` (`email.draft.create`) enter the
-  write tier. Their handlers list them in write-gated mode and gain send
-  functions. Proposals settled by a session grant run through the approved-call
-  executor, so a granted draft runs only once M7e can execute one. Until then
-  it is held and settled, and its execution waits like an approved proposal's.
-  The first Verification entry of M5 becomes: a draft is held, settled by a
-  session's `cms.draft.create` grant after its cancel window, or decided by a
-  holder of `cms.draft.create`. A person whose roles grant only a drafting
-  bundle cannot approve `wordpress.posts.publish`. A session grant of
-  `cms.publish.public` is refused.
-- **M6 (decision O):** the eight tools enter the write tier with the
-  capabilities in the table. `gdocs.suggestions.create` and
-  `gdocs.comments.reply` (`docs.suggest`, escalated to `docs.suggest.legal` on
-  `$.folder_id` in `legal_folder_ids`) take `folder_id`, and the connector
-  checks the document's parent. The PandaDoc and DocuSign drafts take
-  `contracts.draft`, their sends `contracts.send`, and the two Notion writes
-  `knowledge.write`. The three legal connectors gain a write-gated mode, and a
-  credentialed write-gated connector launches only where its credential is
-  brokered (decision C as M7d left it). `gdocs.suggestions.create` still has no request to send (the
-  separate item in M6's Outstanding Tasks), whatever its capability.
+- **`POST /api/v1/proposals`:** accepts a read-tier tool whose effect is
+  `approval`, and answers as § What each effect does says, under the server
+  capability `proposals.policy-settlement` (HCC-AREQ2).
+- **`GET /api/v1/proposals`:** gains `?capability=`, `?context=` and
+  `?settled_by=`.
+- **`GET /api/v1/capabilities`** (APR-AREQ11): a connector entry also lists its
+  `tools` (`{ extension, tool, tier }`) and `adapters`. With `?workspace=` its
+  effective effect is given per tier, with `enforcement` (`credential` or
+  `gateway`) for read-tier tools.
+- **CLI:** `ah proposals list` and `show` show the capability, the context and
+  who settled (`person`, `grant:<id>`, `policy:<id>@<revision>`). `list` gains
+  `--capability`, `--context` and `--settled-by`.
+- **The artifact** gains the rows "Capability", "Selected by", "Context",
+  "Origin" and "Settled by". `## Decision` states a policy settlement as
+  APR-AREQ9 words it. The first-line marker stays `ah-proposal v1`, because
+  every addition is a row.
+- **WebUI.** The capability policy table (APR-AREQ11) gives a connector
+  capability one row per tier where its tiers' effects differ, and shows the
+  `enforced at the gateway only` badge where credential withholding does not
+  apply. Connector cards ([WebUI Surface](#webui-surface)) show each tool's
+  capability and effect, and a `policy-blocked` adapter with the key that
+  blocks it. The authority badge of item 2 shows the capability, with its
+  bundle as the subtitle.
+
+### Earlier rules: what stays and what becomes preset content
+
+| Earlier rule (where)                                                                                                               | Under this section                                                                                                       |
+| ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Only a `draft` connector capability can be granted to a session, and every other class always needs a person (2026-11-16)          | Removed, as APR-AREQ9 item 4 says. The organization cap and the workspace ceiling decide                                 |
+| `read_only_tools` "run without human interruption" (Read-Only Default, item 1)                                                     | The content of `standard`'s `tier:read_only = unattended`; the tier itself fixes only the route                          |
+| `write_gated_tools` are "structurally blocked from direct execution" (item 2)                                                      | **Stays a hard rule**                                                                                                    |
+| Item 2's "Intercepted → Approval Proposal", decided by a person                                                                    | Every write-gated call is still held as a proposal; the policy decides who settles it                                    |
+| `forbidden_tools` refused "regardless of role grants" (item 3), and unclassified tools fail closed                                 | **Stay hard rules**, with no admin override                                                                              |
+| "Every QuickBooks read is therefore a decision of a person in the `spend.approve` chain" (§ Finance connector handlers)            | The content of `standard`'s `tier:write_gated = approval`. QuickBooks' lack of a session credential (option 4) **stays** |
+| WordPress.com reads held for `publication.approve` (option 2)                                                                      | Likewise. The lack of a session credential **stays**                                                                     |
+| Decision N: a polling adapter's `tool` "must be one of the connector's `read_only_tools`"                                          | Amended: a tool whose capability is of class `read` (a write-gated one must be `idempotent`)                             |
+| Decision P: publishing "needs `cms.publish.public`, which only a person can exercise"                                              | Preset content (every preset but `unattended-all`). Separate draft and publish capabilities **stay**                     |
+| The stdio executor binds "the connector's `[[executor_credentials]]` … never its session `[[credentials]]`" (§ Approval Proposals) | Amended for read-tier calls only (open question 4)                                                                       |
+
+The Manager Agent's `--auto-answer` rules are unrelated and unchanged: the
+Manager never decides a proposal, and a policy-settled proposal is settled by
+the server.
+
+### Approved sentences this section would change
+
+This section, once approved, edits these approved sentences of this document:
+
+- **[Read-Only Default](#read-only-default-vs-write-gated-tool-policies) items 1
+  and 2.** "run without human interruption" becomes "run without a person under
+  the `standard` preset". Item 2's bullet "It evaluates
+  `OrgContext::escalation_chain(approval_category)`" names the capability's
+  chain.
+- **[Manifest Validation Rules](#manifest-validation-rules).** The rule shape
+  names `capability`, and `read_only_tools` entries become tables.
+- **[Approval Proposals](#approval-proposals).**
+  - "Its credentials": the executor binds the session `[[credentials]]` for a
+    read-tier call.
+  - `POST /api/v1/proposals` accepts a read-tier tool under `approval`, and
+    gains the answers of § What each effect does.
+- **[Finance connector handlers](#finance-connector-handlers) and
+  [Marketing and CRM connector handlers](#marketing-and-crm-connector-handlers).**
+  "Every QuickBooks read is therefore a decision of a person" and its
+  WordPress.com counterpart are qualified with "under the `standard` preset".
+- **Decision N's polling rule** in the M4 Implementation Details.
+
+### What M4, M5 and M6 implement once this is approved
+
+The generic layer is AQ11 of Agent-Driven Acquisition Gaps: the registry type,
+`resolve_effect`, the policy record, presets, cap, limits, settlement and its
+record, the cancel window and re-resolution, the routes, the CLI and the
+Settings page. The connector work depends on it, and starts test-first on its
+pure parts.
+
+**Shared, built first in M5.**
+
+- The connector entries of the registry and the `tier` attribute.
+- The manifest rules and the migration of all eleven built-in manifests.
+- `select_capability`, and the invariant check.
+- Policy settlement of `write_gated` calls in the proposal store, through
+  AQ11's settlement.
+- The answers of `POST /api/v1/proposals`.
+- The gateway's copy of the effective policy, its read holding and `denied`
+  filtering, and its call log.
+- Held read-tier reads in the executor with the session credential.
+- Credential withholding.
+- The proposal CLI and artifact rows.
+- Escalation and bundle resolution in `ah-org-context`.
+
+Verification includes:
+
+- under `standard`, every existing gateway and proposal test passes unchanged;
+- under `approve-all`, a Xero read is held and its approved receipt carries the
+  records;
+- under `unattended-reads`, a QuickBooks read returns its records inline, with
+  `decision.kind = policy` and no QuickBooks credential in the session;
+- under `denied`, a tool is hidden from `tools/list` and refused;
+- a tightening during a cancel window returns the proposal to a person and
+  sends nothing;
+- a connector with no unattended read-tier tool launches with no session
+  credential.
+
+**M4 (finance).** The read capabilities of Stripe (`payments.read`), QuickBooks
+and Xero (`ledger.read`) and Mercury/Brex (`treasury.read`) in their manifests.
+The QuickBooks poll, once GW8 exists and open question 8 is answered: a
+`polling` adapter naming a write-gated, idempotent QuickBooks read under
+`ledger.read`'s `trigger` effect. Its test checks that under `unattended` it
+runs with no session and no person through the executor and advances the
+cursor, and under `approval` it holds one proposal per occurrence and coalesces
+misfires. The Mercury/Brex polls, and the Stripe, Intuit and Xero webhooks, also
+wait on GW8.
+
+**M5 (marketing, decision P).**
+
+- The three draft tools enter the write tier (`cms.draft.create`,
+  `email.draft.create`). They are `approval` under `standard` and `unattended`
+  from `unattended-drafts` on.
+- The WordPress.com read (`cms.read`, already on the executor route under
+  option 2) is settled by the policy and answered inline when its effect is
+  `unattended`, with the session still holding no WordPress.com credential.
+- The read capabilities of HubSpot (`crm.read`, `email.read`), Salesforce
+  (`crm.read`), GA4/GSC (`analytics.read`), Webflow (`cms.read`), X and LinkedIn
+  (`social.read`), and the local `cms.preview`.
+- The CTR and engagement polls and the HubSpot webhook, once GW8 exists.
+
+M5's first Verification entry becomes: a draft is held under `standard`,
+settled by the policy under `unattended-drafts` after its cancel window, and
+decided by a holder of `cms.draft.create` otherwise. A person whose roles grant
+only a drafting bundle cannot approve `wordpress.posts.publish`.
+
+**M6 (legal and knowledge, decision O, and the WebUI).**
+
+- The eight O tools enter the write tier with the capabilities above.
+  `gdocs.suggestions.create` and `gdocs.comments.reply` (`docs.suggest`,
+  escalated to `docs.suggest.legal` on `$.folder_id` in `legal_folder_ids`) take
+  `folder_id`, and the connector checks the document's parent.
+- The three legal connectors gain a write-gated mode. A credentialed
+  write-gated connector launches only where its credential is brokered
+  (decision C as M7d left it). `gdocs.suggestions.create` still has no request
+  to send (M6's Outstanding Tasks), whatever its capability.
+- The reads `docs.read`, `knowledge.read` and `contracts.read`, and the local
+  `contracts.diff`.
+- The Notion poll, the Drive intake trigger (it needs a change read tool) and
+  the DocuSign and PandaDoc webhooks, once GW8 exists.
+- The connector columns and badges of the WebUI.
 
 ### Open questions for the operator
 
-1. **Session-grantable outward connector calls.** Should a session be able to
-   hold an `outward` or `record` connector capability, with a mandatory
-   non-zero cancel window, as APR-AREQ4 allows `message_new` and `pay` for an
-   agent's own steps? A scheduled social cadence would want
-   `social.post.public`, and CRM hygiene would want `crm.record.update`.
-   Recommended: not now. Only `draft` is grantable until a need is stated, and
-   widening it is a later spec change.
-2. **Bundles of `docs.suggest` and `knowledge.write`.** Both are proposed as
-   `publication.approve`, the non-legal choice of the catalog's column. An
-   internal wiki update is not strictly outward-facing. Recommended:
-   `publication.approve`, since an organization that disagrees grants the
-   capability to its ops role directly, which the model now allows.
-3. **Nested legal folders.** The Google Docs condition matches a document's
-   direct parent, so every legal folder, nested ones included, must be listed in
-   `legal_folder_ids`. The alternative is for the connector to walk the
-   ancestors against the list, which needs the list in the connector (a wider
-   command line, or a field in the executor's call). Recommended: the direct
-   parent for M6.
-4. **Grants to people.** Capabilities and bundles are granted to roles only,
-   and a person gets them through a role (a role for one person is cheap, and
-   the audit names the role). Should `[[org.people]]` also take `grants`?
-   Recommended: no.
-5. **Per-capability envelopes.** Should a role's envelope be narrowed per
-   capability (for example $200 for refunds and $5,000 for journal entries)?
-   Recommended: no until asked for. The role envelope of decision R applies.
-6. **The spelling of the seven APR-AREQ4 step capabilities.** They keep their
-   snake_case names (`solve_captcha`, `message_new`) beside the dotted
-   connector names. Should they be respelled in the dotted grammar
-   (`captcha.solve`, `messages.send.new`) before the Acquisition Gaps work
-   reaches `dev`? Recommended: yes, as a separate change of that plan.
-7. **Capabilities from Extensions.** Should a third-party connector be able to
-   register capabilities, with Agent Harbor owning only the namespace and the
-   bundles? This is the open question of
-   [Execution Profiles](Execution-Profiles.md#open-questions) for its own
-   vocabulary. Recommended: keep the registry closed, so a third-party connector
-   names existing capabilities.
-8. **Xero drafts.** `xero.bills.create_draft` and
-   `xero.credit_notes.create_draft` are classed `draft` (a DRAFT bill commits
-   nothing until it is approved in Xero), so a session could be granted
-   `billing.draft.create`. Confirm, or class them `spend` so that every finance
-   write keeps needing a person.
+None is chosen. The operator's answers of 2026-11-24 settled the default
+preset, the contexts, the cancel windows, held proposals after a loosening,
+the per-workspace record, the gateway's freshness, the read-only CLI, which
+loosening changes need the APR-AREQ6 confirmation, provider-scoped limits, and
+webhooks under `approve-all` (APR-AREQ8 holds their dispatch).
+
+1. **Read granularity.** Options: (a) per data family (11 read capabilities);
+   (b) per connector; (c) per tool. Recommended: (a), for the leak argument
+   above.
+2. **Bundles of `docs.read`, `docs.suggest`, `knowledge.read` and
+   `knowledge.write`.** Proposed: `docs.read` under `legal.approve`, the other
+   three under `publication.approve`. Options: as proposed; all four under
+   `publication.approve`; all four under `legal.approve`. Recommended: as
+   proposed, since an organization that disagrees grants the capability to the
+   role it wants. A `docs.read.legal` refinement on `legal_folder_ids` is not
+   proposed for M6.
+3. **Per-capability envelopes for people.** Options: keep the role envelope of
+   decision R; add per-capability envelopes. Recommended: the role envelope.
+   Unattended calls are bounded by their entry's limits instead.
+4. **The credential of a held or polled read-tier read.** Options: (a) the
+   executor binds the session `[[credentials]]` for a read-tier call and the
+   executor credentials for a write-gated one, amending "never its session
+   `[[credentials]]`"; (b) each connector declares an executor credential with
+   read scopes too. Recommended: (a), which needs no new sealed credential.
+5. **What binds the read policy with a session credential.** Options: (a) the
+   gateway only, labelled `enforcement: "gateway"`; (b) (a) plus withholding
+   the session credential when no read-tier tool of the connector is
+   unattended; (c) withholding per credential, which needs a manifest map of
+   tools to credentials. Recommended: (b).
+6. **Nested legal folders.** The `escalate` condition matches a document's
+   direct parent. Options: the direct parent for M6; an ancestor walk, which
+   needs the list in the connector. Recommended: the direct parent.
+7. **How the server collects the gateway's call log.** Options: (a) when the
+   session ends, with its other records; (b) (a) plus a batched upload at most
+   once a minute while it runs; (c) one record per read sent to the server.
+   APR-AREQ9 rules out (c). Recommended: (b), so a long session's reads are
+   visible before it ends.
+8. **The QuickBooks poll's tool.** No QuickBooks read selects uncategorized
+   transactions or takes a cursor. Options: (a) add a read that takes a cursor, for
+   example `quickbooks.purchases.list` with `updated_since` and an account
+   filter, as a write-gated idempotent `ledger.read`; (b) poll
+   `quickbooks.bills.list` and let the workflow filter, accepting full
+   re-reads; (c) webhook only. Recommended: (a), with its Spec Changes entry in
+   M4.
+9. **The two `spend` capabilities without an amount.** APR-AREQ9 lets a `spend`
+   capability be `unattended` only with a per-step and a period cap, and
+   refuses an amount limit on a capability with no amount. So
+   `billing.invoice.create` (`quickbooks.invoices.create`, whose lines carry
+   `amount_usd` but no total) and `ledger.categorize`
+   (`quickbooks.bills.categorize`, which moves no money) can never be
+   unattended. Options:
+   - (a) give `quickbooks.invoices.create` a `total_usd` that the connector
+     checks against its lines, and its rule `amount_field = "$.total_usd"`;
+     class `ledger.categorize` as `record`, since moving a bill to another account changes
+     only the organization's books;
+   - (b) keep both as they are: neither can be unattended;
+   - (c) class both as `record`.
+
+   Recommended: (a).
+
+10. **Xero drafts.** `xero.bills.create_draft` and
+    `xero.credit_notes.create_draft` are `draft`, so they are `unattended` from
+    `unattended-drafts` on. Options: `draft`; `spend`, which makes them
+    unattended only under `unattended-all` or an exact entry, with caps.
+    Recommended: `draft`, since a DRAFT bill commits nothing until it is
+    approved in Xero.
+11. **The read capability names.** `ledger.read` (QuickBooks and Xero) and
+    `cms.read` (WordPress.com and Webflow), like the other read names, are
+    proposed here. Confirm them, or ask for others.
+12. **Grants to people.** Capabilities and bundles are granted to roles only.
+    Should `[[org.people]]` also take `grants`? Recommended: no.
+
+### Inconsistencies found in the existing specs and manifests
+
+1. **The 2026-11-16 rule shape dropped `idempotent`**, which
+   [Manifest Validation Rules](#manifest-validation-rules) and the QuickBooks
+   and WordPress.com rules use. Restored above.
+2. **A stale M7e dependency** in the 2026-11-16 text ("a granted draft runs
+   only once M7e can execute one"). M7e is completed. Removed above.
+3. **`POST /api/v1/proposals` answers `422` for anything that is not a
+   write-gated tool** ([REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls)),
+   which must change for held read-tier reads.
+4. **The Intuit webhook has nowhere to declare its verifier.** Decision L's
+   adapter `credential` names a `[[credentials]]` entry.
+   `quickbooks-accounting` declares none (option 4), and a `[[credentials]]`
+   entry is the session's, which decision L says the verifier must never be.
+5. **The catalog names reads no tool provides**: QuickBooks "uncategorized
+   bank feed items", Xero "bank rule match proposals" and "tax summary
+   reports". There is also no read that takes a cursor for the QuickBooks, Salesforce
+   CDC and Drive triggers.
+6. **The engagement poll's `+2h`, `+24h`, `+7d`** are offsets from a
+   publication, which decision N's recurrence does not express.
+7. **The example manifest** (§ Extension Manifest Schema) declares a Stripe
+   `[[trigger_adapters]]` entry and a shorter read list. The packaged
+   `stripe-finance` declares no adapter and ten reads.
+8. **Two session credentials can write:** `sf-oauth` (`api`), filed, and
+   HubSpot's `content`, not yet checked.
+9. **The catalog's legal column** still reads "`legal.approve` /
+   `publication.approve`" for every write. That is expected until O is
+   approved, and the M6 change replaces it.
 
 ## Catalog of Built-In Department SaaS Connectors
 
@@ -2493,6 +2986,18 @@ answer when the polling adapters are built.
 | `salesforce-crm`                  | Salesforce Sales Cloud              | `oauth_subscription` (Connected App PKCE) | Bounded SOQL read queries (`Account`, `Opportunity`, `Contact`, `Task`), pipeline hygiene audits, renewal risk summaries         | Opportunity stage/next-step update proposals, call-prep briefing notes attached to records                  | Salesforce Platform Event / CDC polling adapter on `OpportunityChangeEvent`                                 |
 | `google-analytics-search-console` | Google Analytics 4 & Search Console | `oauth_subscription` (Google OAuth2)      | GA4 acquisition/conversion funnels, landing-page bounce rates, Search Console keyword impressions, CTR regressions, crawl errors | **None** (pure telemetry & SEO/GEO intelligence connector feeding `specs/Marketing/` and `llms.txt` audits) | Scheduled `0 7 * * *` CTR/traffic anomaly detector triggering `marketing-ops-cycle`                         |
 | `cms-social-publisher`            | Ghost, WordPress, Webflow, X, LI    | `api_key` / `oauth_subscription`          | Existing posts, sitemap inventory, scheduled queue status, post engagement analytics, broken-link verification                   | Staging draft upload (unrestricted preview) + live publication to production CMS or social channels         | Post-publish engagement poll (`+2h`, `+24h`, `+7d`) feeding outcomes back into the Marketing knowledge base |
+
+`cms-social-publisher`'s WordPress.com read capabilities (existing posts and
+the scheduled queue) are not immediate either: the session holds no
+WordPress.com credential, so each is held for `publication.approve` and runs
+only as an approved call (M5, operator option 2, approved 2026-11-23 by
+operator (relayed by fm-mgr); this note pending, M5 Spec Changes; § Marketing
+and CRM connector handlers, "WordPress.com: every call is an approved
+call"). Its Webflow, X and LinkedIn reads stay immediate. Its post-publish
+engagement poll (decision N, not declared yet) can name only those: the
+engagement counts are X's and LinkedIn's (`x.posts.list`,
+`linkedin.posts.list`), and a poll of WordPress.com posts would have no
+read-only tool to name, as for QuickBooks.
 
 ### 3. Legal, Ops & Knowledge Connectors (`--with legal-suite`)
 
@@ -2679,8 +3184,18 @@ wording agent-proposed, pending human approval):
 
 - Each connector card asks `GET /api/v1/extensions/{name}/credential-status`
   ([REST: Extensions](REST-Service/API.md#extensions)) and computes its badge
-  from the answer, first rule that applies:
-  1. the Extension declares no credentials: no badge (nothing to set up);
+  from the answer, first rule that applies. The answer lists the session
+  credentials (`[[credentials]]`) and the executor credentials
+  (`[[executor_credentials]]`), each with its `role`, and every rule below
+  applies to a credential of either role: a missing executor credential
+  makes the card _Needs Setup_, because every approved write-gated call of
+  the connector would then fail at execution (the operator's ruling on M4's
+  QuickBooks credential-card question, option 1, approved 2026-11-23 by
+  operator (relayed by fm-mgr); this wording agent-proposed, pending human
+  approval). An entry without `role`, from a server that predates it, is a
+  session credential.
+  1. the Extension declares no credentials of either role: no badge
+     (nothing to set up);
   2. the vault is `locked` or `unreadable`, or the request fails: no badge,
      and the card says the credential status is unavailable and why;
   3. a declared credential is `missing` or `ambiguous` (several vault
@@ -2699,9 +3214,12 @@ wording agent-proposed, pending human approval):
 
   A server that answers `404` (multi-tenant, or one with no device vault) is
   shown as not reporting credential status, with no badge. The card lists
-  each declared credential with its state, its OAuth expiry and its
+  each declared credential with its role, its state, its OAuth expiry and its
   intersected hosts; nothing on it is a secret, because the endpoint returns
-  none.
+  none. A server that predates `role` lists no executor credential; a card
+  whose catalog entry declares executor credentials that such an answer
+  omits says that this server does not report their status, and with no
+  session credential it is not "nothing to set up".
 
 - "The role spend envelope" (formerly "the remaining role spend envelope"):
   [Organizational-Context.md](Organizational-Context.md) keeps the envelope a
@@ -2783,16 +3301,18 @@ guides the operator to the CLI and seals nothing:
   it only for services with a sign-in profile is an open operator question,
   recorded in the issue on connector hints and `--client-id`). The page has
   no field for a secret.
-- Each session credential's state is the credential status the badge reads
-  (decision R, above). That status reports session credentials only, so an
-  executor credential's state is shown as not reported by the server
-  (whether it should report them is an open operator question, recorded in
-  the issue on the credential status and executor credentials). A
-  connector that declares only executor credentials (QuickBooks, under the
-  operator's option 4) therefore still has its steps; "nothing to set up"
-  is said only when the manifest declares no credential of either role, and
-  its card says that it has executor credentials to seal instead of "No
-  credentials needed".
+- Each credential's state, of either role, is the credential status the
+  badge reads (decision R, above), matched by its name and `role`; the
+  summary counts the ready credentials of each role (the operator's ruling
+  of 2026-11-23 on M4's QuickBooks credential-card question, option 1; this
+  wording agent-proposed, pending human approval). A connector that
+  declares only executor credentials (QuickBooks, under the operator's
+  option 4) therefore has its steps with their states, and its card shows
+  _Needs Setup_ while `qbo-write-oauth` is not sealed; "nothing to set up"
+  is said only when the manifest declares no credential of either role.
+  Only against a server that predates `role`, whose answer lists no
+  executor credential, is an executor credential's state shown as not
+  reported by that server.
 - **Re-check** reloads the credential status, and the card's badge with it.
   The server reuses one vault read for up to 15 seconds, so a credential
   sealed just before may show on a later re-check.
@@ -2834,7 +3354,7 @@ and M6, and the department presets; the triggers are later):
 - The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the one-way mirror), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/)
 - The finance and marketing presets and their practices (decision K): [`ah-lib/extensions/finance-suite/`](../ah-lib/extensions/finance-suite/), [`marketing-suite/`](../ah-lib/extensions/marketing-suite/), [`accounting-operations/`](../ah-lib/extensions/accounting-operations/) and [`marketing-operations/`](../ah-lib/extensions/marketing-operations/); each practice's skill is a copy of its `ah-lib/skills/` file with the links re-rooted
 - The Department Connector catalog (M6): [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (served by `list_extensions` in `workspace_templates.rs`), its wire types in [`crates/ah-rest-api-contract/src/connector_catalog.rs`](../crates/ah-rest-api-contract/src/connector_catalog.rs); the WebUI tab in [`webui/app/src/components/marketplace/DepartmentConnectors.tsx`](../webui/app/src/components/marketplace/DepartmentConnectors.tsx) and `ConnectorProposalCard.tsx`, over the view-models `department-connectors-vm.ts` and `connector-proposal-card-vm.ts` in `webui/app/src/viewmodel/`
-- The credential status (M6, decision R): [`crates/ah-rest-server/src/handlers/connector_credentials.rs`](../crates/ah-rest-server/src/handlers/connector_credentials.rs) (the projection and the handler), the secret-free vault read and its cache in [`crates/ah-rest-server/src/service_credential_status.rs`](../crates/ah-rest-server/src/service_credential_status.rs), the release rule it shares with the broker binding in [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs) (`credential_release_hosts`); the badges in `connector-credential-health-vm.ts` and the role spend envelope in `connector-proposal-card-vm.ts` (`spendEnvelope`)
+- The credential status (M6, decision R): [`crates/ah-rest-server/src/handlers/connector_credentials.rs`](../crates/ah-rest-server/src/handlers/connector_credentials.rs) (the projection of the session and the executor credentials, each with its `role`, in `credential_status`, and the handler), the secret-free vault read and its cache in [`crates/ah-rest-server/src/service_credential_status.rs`](../crates/ah-rest-server/src/service_credential_status.rs), the release rule it shares with the broker binding in [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs) (`credential_release_hosts`); the badges in `connector-credential-health-vm.ts` and the role spend envelope in `connector-proposal-card-vm.ts` (`spendEnvelope`)
 - The Configure Credentials wizard (M6, decision H; no in-browser sealing): the shared command in [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs) (`Credential::add_command`, also the `ah workspace init --with` hint's), the catalog's declared credentials in [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (`declared_credentials`) and their wire type `ConnectorDeclaredCredentialNode`; the wizard in [`webui/app/src/components/portal/ConfigureCredentialsWizard.tsx`](../webui/app/src/components/portal/ConfigureCredentialsWizard.tsx) over `webui/app/src/viewmodel/configure-credentials-vm.ts`, opened from each card of `DepartmentConnectors.tsx`
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 - Where a connector's server is found (decision S): `resolve_connector_server` in [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs), called by the gateway (`load_connector`, `connector_server_program` in `gateway.rs`) with the origin `LayeredExtensionStore::resolve` reports ([`crates/ah-extensions/src/builtin.rs`](../crates/ah-extensions/src/builtin.rs)). Shipping it beside `ah`: the `ah` derivations and `ah-mcp-connector-portable` in [`nix/packages.nix`](../nix/packages.nix), [`nix/macos-app.nix`](../nix/macos-app.nix), the stagers and packagers under [`scripts/`](../scripts/), the nfpm and Homebrew manifests under [`packaging/`](../packaging/) and [`electron-app/electron-builder.yml`](../electron-app/electron-builder.yml); the production-build check in [`scripts/verify-package-completeness.sh`](../scripts/verify-package-completeness.sh)
@@ -2849,7 +3369,7 @@ and M6, and the department presets; the triggers are later):
 - [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `test_write_gated_connector_with_brokered_credential_is_launched`, `a_brokered_credential_that_cannot_be_bound_is_refused_at_launch`, `handed_off_connectors_are_brokered_by_the_launch`, `test_write_gated_connector_with_cleartext_credential_is_refused_at_launch`, and [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch`, `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch` (M7d, decision C lifted): placeholders in the env, file and keychain targets and the broker's proxy and CA on the connector's server; a credential missing from the vault, an empty host intersection and a broker that cannot start each refuse the launch naming the connector and credential; a launch without a broker, and a REST role set, still refuse the cleartext credential
 - [`connector_proposals.rs`](../crates/ah-rest-server/tests/connector_proposals.rs) `approving_a_proposal_for_a_stdio_connector_runs_the_call_once`, `a_stdio_connector_that_dies_after_the_call_is_ambiguous_and_never_resent`, `an_approval_with_no_action_and_no_stdio_server_is_refused_unclaimed` (M7e): with no integration action registered, an approval starts the store's command (never the workspace's copy) through the server's `ah extensions connector-call` with a plan carrying the session's sandbox profile, sends one `tools/call` keyed by the proposal id, and refuses a replay; a concurrent double approval runs once; a server that reads the call and exits is `ambiguous` and never started again, unless the tool is declared `idempotent` (three sends); one that never answers `initialize` is `dispatch_failed` and retried by approving again; an `http`-only connector is refused unclaimed
 - [`connector_approved_call.rs`](../crates/ah-cli/tests/connector_approved_call.rs) `the_stdio_executor_starts_only_the_store_declared_command_with_brokered_credentials`, `an_approved_write_uses_the_executor_write_credential`, and [`connector_broker_launch.rs`](../crates/ah-cli/tests/connector_broker_launch.rs) `the_session_never_sees_the_executor_write_credential` (M7e): the real `ah` runs the approved call's server in a new sandbox (the approver credential hidden, the host's processes invisible, a private home) with only the executor credential's placeholder and the call's broker, and the loopback mock SaaS receives the write key; the session's broker substitutes the read key and refuses the executor credential's placeholder; a real brokered session launch carries the executor credential nowhere
-- [`connector_builtin_approved_call.rs`](../crates/ah-cli/tests/connector_builtin_approved_call.rs) (M4/M5): approving a call held for the built-in `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `hubspot-crm` or `cms-social-publisher` runs it through the real executor and the production `ah-mcp-connector` beside `ah`: the loopback mock SaaS receives the write once with the executor credential, Stripe's refund and Xero's draft bill with the proposal id as their `Idempotency-Key` and QuickBooks' journal entry with it as `requestid`; `approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records` (M4, operator option 4): an approved QuickBooks read reaches Intuit once, as one `GET` with the executor's `qbo-write-oauth`, and its normalised records are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` in the session's workspace, with no token in either; [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs) `the_packaged_quickbooks_policy_holds_every_read_and_sends_nothing`: through the production gateway with the packaged policy, a session's QuickBooks reads are held as pending `spend.approve` proposals with nothing sent to Intuit; `the_builtin_quickbooks_connector_launches_with_no_credential` in [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs): a launch with the built-in `quickbooks-accounting` binds, materializes and injects no QuickBooks credential and starts no broker; `a_session_side_quickbooks_read_is_not_executed` and `the_executors_keyed_quickbooks_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `the_gateway_never_passes_the_approved_call_variable_to_the_server`: a gateway whose own environment carries `AH_CONNECTOR_APPROVED_CALL` starts the connector's server without it; [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs): the binary runs a write only in a process started with `AH_CONNECTOR_APPROVED_CALL`, for the one call carrying that key in `params._meta`, so a session-side call carrying the key is refused and sends nothing; `each_finance_handler_runs_a_write_only_as_an_approved_execution` and `each_marketing_handler_runs_a_write_only_as_an_approved_execution` in [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs) and [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs)
+- [`connector_builtin_approved_call.rs`](../crates/ah-cli/tests/connector_builtin_approved_call.rs) (M4/M5): approving a call held for the built-in `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `hubspot-crm` or `cms-social-publisher` runs it through the real executor and the production `ah-mcp-connector` beside `ah`: the loopback mock SaaS receives the write once with the executor credential, Stripe's refund and Xero's draft bill with the proposal id as their `Idempotency-Key` and QuickBooks' journal entry with it as `requestid`; `approving_a_held_quickbooks_read_runs_it_once_and_returns_the_records` (M4, operator option 4): an approved QuickBooks read reaches Intuit once, as one `GET` with the executor's `qbo-write-oauth`, and its normalised records are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` in the session's workspace, with no token in either; [`finance_gateway_policy.rs`](../crates/ah-mcp-connector/tests/finance_gateway_policy.rs) `the_packaged_quickbooks_policy_holds_every_read_and_sends_nothing`: through the production gateway with the packaged policy, a session's QuickBooks reads are held as pending `spend.approve` proposals with nothing sent to Intuit; `the_builtin_quickbooks_connector_launches_with_no_credential` in [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs): a launch with the built-in `quickbooks-accounting` binds, materializes and injects no QuickBooks credential and starts no broker; `a_session_side_quickbooks_read_is_not_executed` and `the_executors_keyed_quickbooks_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); `approving_a_held_wordpress_queue_read_runs_it_once_and_returns_the_posts` (M5, operator option 2; pending with its Spec Changes entry): an approved `wordpress.posts.list` of the scheduled queue reaches WordPress.com once, as one `GET` with the executor's `wordpress-com-write-oauth` and no other executor token, and its normalised posts are in the REST `Proposal`'s receipt and the artifact's `## Execution receipt` under `departments/marketing/inbox/wordpress/reads/`, with no token in either; `the_builtin_cms_social_connector_launches_with_no_wordpress_credential` in [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs): a launch with the built-in `cms-social-publisher` binds only the Webflow, X and LinkedIn session credentials and materializes no WordPress.com variable, placeholder or credential name; `a_session_side_wordpress_read_is_not_executed` and `the_executors_keyed_wordpress_read_runs_once` in [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs); [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `the_gateway_never_passes_the_approved_call_variable_to_the_server`: a gateway whose own environment carries `AH_CONNECTOR_APPROVED_CALL` starts the connector's server without it; [`approved_execution.rs`](../crates/ah-mcp-connector/tests/approved_execution.rs): the binary runs a write only in a process started with `AH_CONNECTOR_APPROVED_CALL`, for the one call carrying that key in `params._meta`, so a session-side call carrying the key is refused and sends nothing; `each_finance_handler_runs_a_write_only_as_an_approved_execution` and `each_marketing_handler_runs_a_write_only_as_an_approved_execution` in [`finance_write_functions.rs`](../crates/ah-mcp-connector/tests/finance_write_functions.rs) and [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs)
 - [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_proposals_approve_executes_against_a_stdio_connector` (M7e): the gateway holds a refund and `ah proposals approve` runs it once against the stdio connector the server starts in a fresh sandbox, with the receipt appended to the artifact
 - [`connector_egress_broker.rs`](../crates/llm-api-proxy/tests/connector_egress_broker.rs) `the_broker_admits_only_a_client_holding_the_session_proxy_secret` (M7d): without the session's proxy secret every `CONNECT`, to an allowed host or not, is answered `407` and nothing is dialled
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
@@ -2878,12 +3398,12 @@ and M6, and the department presets; the triggers are later):
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `finance_connector_tests`: the four packages validate, the treasury connector has no write tier, write tools route to `spend.approve` with their amount fields, shield patterns resolve, `--with` expands each, and a launch path that cannot broker refuses each credentialed write-gated one (decision C; M7d brokers the local and REST launches); `test_accounting_operations_practice_wraps_the_skill` and `test_with_finance_suite_expands_to_the_practice_and_four_connectors`: the practice is an opt-in `practice` whose one skill is `Accounting-Operations.md`, and `--with finance-suite` selects exactly the preset, the four connectors and the practice, whose launch decision C refuses where nothing brokers it
 - [`marketing_connectors.rs`](../crates/ah-mcp-connector/tests/marketing_connectors.rs): each marketing and CRM connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode, reaches each read endpoint with its own bearer credential and normalises the answer (pipeline summary, CTR regressions, local preview sending nothing); the Salesforce connector sends nothing; a write tool is never executed, a staging-draft tool is listed in no mode and never run (decision P), and a missing credential sends nothing
 - [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs): each write function sends exactly the approved request and returns its idempotency key, refusals send nothing, and the bounded Salesforce reads run in process
-- [`marketing_gateway_policy.rs`](../crates/ah-mcp-connector/tests/marketing_gateway_policy.rs): the production gateway proxy with the packaged `cms-social-publisher` policy in front of the binary passes a read, refuses a deletion and an unclassified staging draft, and holds a publication as a `publication.approve` proposal on a real server
+- [`marketing_gateway_policy.rs`](../crates/ah-mcp-connector/tests/marketing_gateway_policy.rs): the production gateway proxy with the packaged `cms-social-publisher` policy in front of the binary passes an X read, refuses a deletion and an unclassified staging draft, and holds a publication and a WordPress.com scheduled-queue read (operator option 2; this clause pending) as `publication.approve` proposals on a real server, with nothing sent to WordPress.com
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `marketing_connector_tests`: the four packages validate, the analytics connector is read-only at the floor, write tools route to `publication.approve`, staging drafts are in no tier, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each, and a launch path that cannot broker refuses each credentialed write-gated one (decision C; M7d brokers the local and REST launches); `test_marketing_operations_practice_wraps_the_skill` and `test_with_marketing_suite_expands_to_the_practice_and_its_connectors`: the same for `Marketing-Operations.md` and `--with marketing-suite` (three connectors and the practice)
 - [`legal_connectors.rs`](../crates/ah-mcp-connector/tests/legal_connectors.rs): each legal and knowledge connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode; Google Docs come back as Markdown with suggestions and comment threads, Notion pages as a Markdown mirror, PandaDoc documents as contract records; the clause diff and DocuSign send nothing; the decision-O tools are listed in no mode and never run; a missing credential sends nothing
 - [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client lists and runs no write tool
 - [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, all three connectors are read-only with a fixed mode and no catch-all, the decision-O tools are unclassified, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each and the preset, and decision C lets each launch
 - [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy, access mode and declared session and executor credentials (each with the `ah credentials add` command the `ah workspace init --with` hint prints; QuickBooks with only its executor sign-in), the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
-- [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`
-- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control; each card's Configure Credentials wizard lists the session and the executor-only credentials with their commands and states, copies a command, and re-checks the status, refreshing the badge
+- [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`; `test_credential_status_reports_executor_credentials_with_their_role` (the operator's ruling of 2026-11-23 on M4's QuickBooks credential-card question): read through `ah-rest-client`, `stripe-finance` with its session key sealed and its write key not sealed lists `stripe-restricted-key` (`session`, `sealed`) and then `stripe-write-key` (`executor`, `missing`), which makes the card _Needs Setup_, and `quickbooks-accounting` lists only `qbo-write-oauth` (`executor`, `missing`), not an empty list; `test_credential_status_reports_a_sealed_executor_credential`: `stripe-write-key` sealed under `stripe` as `ah credentials add` seals it is `sealed`, `executor`, with the hosts the approved-call executor's broker releases it to, and its secret appears in no body; `test_credential_status_locked_vault_leaves_both_roles_unknown`: a vault the daemon cannot unlock leaves the session and the executor credentials `unknown`, each with its role. The contract test `credential_status_wire_shape_round_trips` pins `role` on the wire and reads an entry without it as `session`
+- [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control; each card's Configure Credentials wizard lists the session and the executor-only credentials with their commands and their reported states, copies a command, and re-checks the status, refreshing the badge; a missing executor credential makes the card _Needs Setup_, QuickBooks included, whose only credential is the executor's; with [`connector-credential-health-vm.test.ts`](../webui/app/src/viewmodel/__tests__/connector-credential-health-vm.test.ts) and [`configure-credentials-vm.test.ts`](../webui/app/src/viewmodel/__tests__/configure-credentials-vm.test.ts), which also read an entry without `role` (an older server) as a session credential

@@ -33,7 +33,8 @@ Electron 44. PKG-AREQ8 records the operator's decision of 2026-11-21 that a
 fleet Mac's deploy installs and activates the full end-user app and checks it.
 PKG-AREQ9 records the operator's decisions of 2026-11-22 on where the
 fleet-pin signing CI lives, signing the standalone `ah` with the app, and the
-Electron 44 version; it amends PKG-AREQ5 and PKG-AREQ7. PKG-AREQ10 records the
+Electron 44 version, and the decision of 2026-11-24 that a `fleet-sign/<sha>`
+tag also starts the signing workflow; it amends PKG-AREQ5 and PKG-AREQ7. PKG-AREQ10 records the
 operator's decisions of 2026-11-20 and 2026-11-21 that Agent Harbor is one
 package, carrying the CLI core and the Electron app, on every platform.
 
@@ -164,7 +165,7 @@ taken once the fleet's app is Developer ID signed, so that the signature
 `UNNotification` needs is present
 ([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)).
 Amended 2026-11-22 by the operator
-([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)):
+([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)):
 the target is the Agent Harbor nixpkgs fork's current Electron 44 release,
 44.11.3 on 2026-11-22, not 44.10.2.
 ☐ Not yet moved.
@@ -194,10 +195,11 @@ from the pin on a fleet Mac when the cache is warmed by hand, and is ad-hoc
 signed ([§ Nix-Built macOS App](#nix-built-macos-app)).
 
 Amended by the operator's decisions of 2026-11-22
-([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)):
-the CI job of item 1 is a dispatched workflow in this repository that also
-signs and notarizes the standalone `ah`, and publishes both to R2 by
-revision; the pin records the revision and the hashes (item 3); and
+([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)):
+the CI job of item 1 is a workflow in this repository, dispatched or started
+by a `fleet-sign/<sha>` tag (PKG-AREQ9 item 2, 2026-11-24), that also
+signs and notarizes the standalone `ah`, and publishes both to the fleet
+store by revision; the pin records the revision and the hashes (item 3); and
 item 4's Electron version is the fork's current 44.x, not 44.10.2. The text
 below is the decision of 2026-11-21, with each amended point marked.
 
@@ -242,10 +244,13 @@ It requires, in this order:
    recorded with the pin, so a host installs exactly the bundle CI signed
    for that revision, and refuses one whose hash or signature does not
    verify. The same rules as now apply otherwise (a running copy is left
-   alone until the next switch). The operator's installed `/Applications`
+   alone until the next switch). _Amended 2026-11-24 by PKG-AREQ8 item 13:_
+   a running copy is not deleted or overwritten, but the new bundle is
+   renamed into its place, `ah-background` is restarted with SIGTERM and an
+   idle GUI is quit by an AppleEvent. The operator's installed `/Applications`
    copy on a development Mac is not replaced by tests of this work.
    _Amended 2026-11-22:_ the hash recorded with the pin is that of the
-   signed app's zip in R2, and the pin records it beside the revision and
+   signed app's zip in the fleet store, and the pin records it beside the revision and
    the standalone `ah`'s zip hash (PKG-AREQ9, items 6 and 7).
 4. **Then Electron 44.** Once the signed fleet build is in place, the app
    moves from Electron 41.10.7
@@ -287,7 +292,9 @@ in Notification Center.
 
 Decided 2026-11-21 by Zahary Karadjov (relayed by agent-upgrades); items 5
 to 12 added 2026-11-23 by Zahary Karadjov (relayed by voice-mgr); item 2's
-FSKit enablement corrected 2026-11-23 by Zahary Karadjov (P8-2). ☐ Not
+FSKit enablement corrected 2026-11-23 by Zahary Karadjov (P8-2); item 13
+added 2026-11-24 by Zahary Karadjov (relayed by agent-upgrades, dotfiles#8
+re-review). ☐ Not
 implemented; planned as BPP-M4 in
 [the Background Process Packaging plan](../milestones/2026-11-02-Background-Process-Packaging.milestones.org).
 
@@ -358,7 +365,16 @@ he changed them. They settle what the four points above left open.
    script under `Contents/Resources/cli/`. The dotfiles'
    `installAgentHarborApp`, and later the nix-darwin module, call them and
    do not restate them, so the end user's first launch and the fleet deploy
-   share one implementation.
+   share one implementation. The check is `ah system check-macos-install`
+   (BPP-M4 (c), `crates/ah-macos-install-check`): it exits 1 when a
+   component failed and 0 otherwise, also with warnings or pending consents,
+   and writes its components as JSON
+   (`agent-harbor.check-macos-install.v1`, each component as
+   `{status, component, message}`, as in `deploy-check.json`) to
+   `~/.local/state/agent-harbor/check-macos-install.json`, and to stdout
+   with `--json`, for the deploy to merge into `deploy-check.json`.
+   <!-- M4-A2 (the command name, its exit codes and its JSON report):
+   Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 6. **What "loud" means (A2).** A failed check exits non-zero and prints the
    failing component on one line that starts with
    `agent-harbor: DEPLOY CHECK FAILED:`. `home-switch` finishes the rest of
@@ -367,9 +383,13 @@ he changed them. They settle what the four points above left open.
    `~/.local/state/agent-harbor/deploy-check.json`, where fleet monitoring
    can read it.
 7. **A missing consent is reported, not failed (A3).** A step that waits for
-   a one-time consent in System Settings (the FSKit extension under Login
-   Items & Extensions, the administrator prompt for the privileged daemon)
-   is reported as `pending consent`, with where to grant it. It is not a
+   a one-time consent in System Settings (the administrator prompt for the
+   privileged daemon) is reported as `pending consent`, with where to grant
+   it. The FSKit extension is not such a step: item 2 enables it with
+   `ah system enable-extensions`, which needs no consent in System Settings,
+   so an extension that is not enabled after that step fails the check
+   under item 6. <!-- Made consistent with item 2 as corrected by P8-2,
+   approved by Zahary Karadjov, 2026-11-23. --> It is not a
    failure, so an unattended deploy does not fail every time, and it stays
    in the output until the consent is granted.
 8. **The emergency lane's keys (A4).** The Apple Development certificate
@@ -377,19 +397,32 @@ he changed them. They settle what the four points above left open.
    `agent-harbor/infra`, in a rotation group of their own beside
    `apple-release-signing`. They are decrypted only into a temporary
    directory, for `rcodesign sign --pem-source`, and are never imported into
-   a Keychain. ☐ Open: whether the lane is a manual `workflow_dispatch` CI
-   job that skips notarization (the keys then reach it as Actions secrets
-   rendered from those age files) or a command a person runs on a Mac (then
-   PKG-AREQ7 item 2, "no developer machine holds them", needs an exception
-   for development keys). The approval did not choose between them.
+   a Keychain. The lane is a manual `workflow_dispatch` CI job that skips
+   notarization, and the keys reach it as Actions secrets rendered from
+   those age files. It is not a command run on a Mac, so PKG-AREQ7 item 2,
+   "no developer machine holds them", stands unchanged for development keys
+   too. Confirmed by Zahary Karadjov on 2026-11-23 (relayed by voice-mgr,
+   `bpp-answers-2026-11-23.md` Part 3): he approved A4 as presented to him,
+   "the emergency lane's Apple Development keys are age files in
+   agent-harbor/infra, never in a Keychain, used via a manual
+   workflow_dispatch job".
 9. **The bundled AI agents are components (A5).** "Every component the DMG
    ships" includes the agents the DMG bundles in `Contents/Resources/cli/`:
-   `codex`, `codex-code-mode-host`, `codex-acp` and `claude-code-acp`. The
+   `codex`, `codex-code-mode-host`, `codex-acp` and `claude-code-acp` with
+   the `claude-code-acp-runtime/` it runs (K1 (a), "Bundled AI agents"). The
    fleet bundle stages them as `just build-ai-agents-darwin` does for the
-   DMG. The ad-hoc Nix app keeps leaving them out for Nix hosts, which
+   DMG, signs the bundled Claude Code with its own entitlements and runs
+   `scripts/check-macos-claude-code-acp.sh` on the signed app. This is A5's option (a), not its option (b), an exception that the
+   fleet gets them from `ah-agents`; confirmed by Zahary Karadjov on
+   2026-11-23 (relayed by voice-mgr, `bpp-answers-2026-11-23.md` Part 3):
+   "the fleet bundle includes the bundled AI agents, as the DMG does". The
+   ad-hoc Nix app keeps leaving them out for Nix hosts, which
    install them from `ah-agents`
    ([§ Nix-Built macOS App](#nix-built-macos-app)); the fleet installs the
    signed bundle, not that app.
+   <!-- K1-A3 (the fleet bundle includes the claude-code-acp runtime, signs
+   the bundled Claude Code with its own entitlements and runs the
+   claude-code-acp check): Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 10. **The fleet build is stored on high-mem-server's S3 store (A6, as
     changed).** Operator, 2026-11-23, verbatim: "I think we have an S3-like
     service on HMS. It can store the fleet builds." The CI-signed bundle and
@@ -400,9 +433,12 @@ he changed them. They settle what the four points above left open.
     - The endpoint answers only from the NetBird overlay and the fleet LAN,
       and every request needs a SigV4 key; anonymous reads are refused. The
       signing workflow's runner and the fleet Macs reach it over NetBird.
-    - Its only bucket, `ci-artifacts`, expires objects after one day, so the
-      fleet builds need a bucket of their own with no expiry, added to that
-      module's `buckets` list in `metacraft-labs/infra`.
+    - Its only bucket, `ci-artifacts`, expires objects after one day, and
+      its keys serve every repository's CI. The fleet builds go to a bucket
+      of their own, `agent-harbor-fleet`, added to that module's `buckets`
+      list in `metacraft-labs/infra` with `lifecycleExpiryDays = 7`.
+      Operator, 2026-11-23, verbatim: "I think the fleet builds should
+      expire. …"
     - Keys are minted on the host with
       `mcl-garage-issue-key <name> <read|write|owner> <bucket>`, each scoped
       to one bucket: a write key for the signing workflow, a read key for
@@ -415,16 +451,19 @@ he changed them. They settle what the four points above left open.
       read key as an agenix secret on each fleet Mac. The store's own
       `configure-github-repo.sh` sets a key directly in GitHub and is not
       used for these.
-    - The dotfiles fetch the bundle with `fetchurl`, pinned to the SHA-256
-      recorded with the pin, so a mismatch fails the fetch. ☐ To specify
-      with the deploy path: how the fetch presents the read key without
-      writing it into the Nix store or a derivation.
+    - The deploy fetches the bundle in its activation step, not in the
+      home-manager build, and only when the fixed-output store path for the
+      pinned SHA-256 is absent. It reads the read key from its agenix
+      secret, refuses a file whose SHA-256 differs from the pin, and adds
+      the file with `nix-store --add-fixed sha256`, keeping it as a
+      garbage-collection root. A bundle the store no longer holds fails the
+      check under item 6 and names the re-sign command. The installed app is
+      left as it is.
 
-    ☐ Pending the operator's decision: PKG-AREQ9 item 7 publishes the same
-    files to R2, under `fleet/macos/<revision>/` in `downloads-agent-harbor`.
-    The two locations conflict. Which store holds the fleet build (the HMS
-    store only, R2 only, or both) is not decided, and neither is implemented
-    until it is.
+    Decided 2026-11-23 by Zahary Karadjov: the HMS store only, with expiry.
+    PKG-AREQ9 item 7 is amended to match. The lifetime (seven days) and this
+    item's text were approved 2026-11-23 by Zahary Karadjov (relayed by
+    voice-mgr, `bpp-fleet-storage-expiry-question.md`, L and T2).
 
 11. **The hand-held Developer ID copy is removed (A7).** m3's hand-made
     build of 2026-08-27 was signed with the Developer ID, so that identity
@@ -446,13 +485,71 @@ he changed them. They settle what the four points above left open.
     - fleet monitoring alerts: the check writes the expiry as a metric to
       the node-exporter textfile directory of the fleet Mac
       (`/private/var/lib/prometheus-node-exporter/textfile`, where
-      `metacraft-labs/infra`'s Darwin collectors write theirs), and an alert
+      `metacraft-labs/infra`'s Darwin collectors write theirs) as the gauge
+      `agent_harbor_provisioning_profile_expiry_timestamp_seconds{app,profile,path}`
+      (Unix time) in `agent_harbor_provisioning_profiles.prom`, and an alert
       rule in `metacraft-labs/infra` `services/monitoring/rules/`, with its
       rule test under `services/monitoring/rule-tests/`, warns from 30 days
       before the expiry.
 
     Once a profile has expired, the workflow refuses to sign with it and the
     check fails under item 6.
+
+    <!-- M4-A2 (the metric's name,
+    agent_harbor_provisioning_profile_expiry_timestamp_seconds, and its
+    textfile): Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+
+13. **A deploy restarts the running app gracefully (operator decision
+    2026-11-24, relayed by agent-upgrades, dotfiles#8 re-review).** The
+    operator chose a graceful restart over a deploy that fails until someone
+    quits the app by hand. A SIGTERM restart of `ah-background` and an
+    AppleEvent quit of a GUI with no live sessions are not force-quits in the
+    sense of [§ Packaged Component Upgrade Stance](#packaged-component-upgrade-stance);
+    a SIGKILL, or a quit of a GUI with live sessions, still is. The deploy:
+    - unpacks and verifies the new bundle into a staging directory outside
+      `/Applications`, on the same volume. While the GUI runs with live
+      sessions, the bundle stays staged and is not swapped in: the deploy
+      reports `pending restart` with the exact step, which is not a failure,
+      leaves `ah-background` and the standalone `ah` at the running
+      version, and the next activation tries again. Electron starts the
+      GUI's helpers from the bundle path it was launched from, so renaming
+      the bundle under a running GUI can break its next window or renderer
+      (operator decision 2026-11-24 (graceful restart), refined by
+      agent-upgrades' third review of dotfiles#8: renaming the bundle under
+      a GUI with live sessions breaks Electron helpers launched later from
+      the launch-time path; this narrowing approved 2026-11-24 by Zahary
+      Karadjov, relayed by voice-mgr);
+    - when the GUI is idle, or not running, quits it first (below), waits
+      for it to exit and only then renames the verified bundle into
+      `/Applications`, with the old bundle renamed aside
+      (`.Agent Harbor.app.old`) in the same volume, which does not disturb
+      the processes still running from it. The old bundle is deleted only
+      once no process has a file of it open, never under running Electron
+      helpers;
+    - restarts `ah-background` with SIGTERM through launchd
+      (`gui/<uid>/com.agent-harbor.background`) and checks that the new
+      process runs the new bundle's build. It never sends SIGKILL, so it
+      waits for the SIGTERM to take effect and then starts the job
+      (`launchctl kill SIGTERM`, then `launchctl kickstart`), rather than
+      using `launchctl kickstart -k`, whose stop launchd may escalate to
+      SIGKILL after the job's exit timeout (launchd.plist(5) `ExitTimeOut`);
+      an instance that does not exit is left running and fails the deploy
+      under item 6. The app in `/Applications` is then already the new
+      version while the standalone `ah` stays at the previous one, until an
+      activation restarts `ah-background`;
+    - quits the GUI only by an AppleEvent quit by its bundle ID
+      (`com.agentharbor.AgentHarbor`), and only when it has no live
+      sessions: the per-user daemon is not running, or it lists none that is
+      queued, provisioning, running, pausing, resuming or stopping. A GUI
+      with live sessions, whose sessions cannot be listed, or that does not
+      quit, is left running and the new bundle stays staged, as above;
+    - moves the standalone `ah`'s `current` link only after `ah-background`
+      has restarted from the new bundle, so the CLI does not move ahead of
+      the app.
+
+    The product follow-up, in which `ah-background` notices that its
+    bundle's revision changed and relaunches itself when idle, is BPP-M4
+    deliverable (j).
 
 _Why:_ the operator requires each new deployment to be fully functional. The
 app the fleet's `home-switch` installed on 2026-11-21 is the ad-hoc-signed
@@ -463,21 +560,41 @@ build installed by hand.
 _Observed by:_ the end-to-end check of item 4, run after each deploy on each
 fleet Mac.
 
-### PKG-AREQ9: A dispatched workflow in this repository signs a pinned revision's app and standalone `ah` and publishes them to R2 `[status:approved]`
+### PKG-AREQ9: A dispatched workflow in this repository signs a pinned revision's app and standalone `ah` and publishes them to the fleet store `[status:approved]`
 
-☐ Approved, not implemented. No such workflow exists yet. Decided 2026-11-22
-by the operator (relayed by the campaign manager). It amends
+☐ Approved; implemented, not yet run. BPP-M4 (a) of
+[the Background Process Packaging plan](../milestones/2026-11-02-Background-Process-Packaging.milestones.org)
+built the workflow, its step helpers
+([`scripts/fleet_sign_macos.py`](../scripts/fleet_sign_macos.py),
+[`scripts/fleet-store.sh`](../scripts/fleet-store.sh)) and their contract
+([`tests/macos_fleet_signing_contract_test.py`](../tests/macos_fleet_signing_contract_test.py));
+no run has been started, and the fleet store's write key of item 3 does
+not exist yet. Decided 2026-11-22
+by the operator (relayed by the campaign manager). Its fleet store (items 3,
+7 and 8) was approved 2026-11-23 by Zahary Karadjov (relayed by voice-mgr,
+`bpp-fleet-storage-expiry-question.md`, T1), verbatim: "L: 7 days in the
+dedicated `agent-harbor-fleet` bucket. H: as planned. T1 (the PKG-AREQ9 text)
+and T2 (PKG-AREQ8 item 10) as drafted." It amends
 [PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved)
 (where its CI job lives, what it signs, which Electron 44) and
 [PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)
-(the next Electron version).
+(the next Electron version). Item 2's tag trigger and its `fleet-sign/<sha>`
+namespace were decided 2026-11-24 by Zahary Karadjov (relayed by
+agent-upgrades, `bpp-m4-dispatch-blocker-question.md`), verbatim: "D1 (b),
+D2 (b)". D1 (b): a pushed tag `fleet-sign/<sha>` also starts the workflow,
+because GitHub dispatches only a workflow whose file is on the default branch
+(`stable`), which this one reaches only by two promotions, while a tag push
+runs the workflow file of the tagged commit. D2 (b): the workflow's
+`upload-actions-artifact` input stays, off by default, until the fleet
+store's keys are minted, and is then removed.
 
 The operator's decisions of 2026-11-22, as relayed:
 
 - **Where signing CI lives.** Fleet-pin signing CI lives in
   `agent-harbor/agent-harbor`. A new workflow there signs and notarizes any
   pinned revision with the repository's existing secrets; nothing is copied
-  elsewhere. It publishes the signed zip to R2 under a per-revision key, and
+  elsewhere. It publishes the signed zip to R2 (the fleet store since
+  2026-11-23, item 7) under a per-revision key, and
   the pin repository records only the revision and that zip's hash. "Specify
   the key layout in Packaging.md with the workflow."
 - **The standalone `ah`.** The same CI step also signs and notarizes the
@@ -496,17 +613,56 @@ It requires:
    that the release workflow's `build-macos` job already uses, under the same
    names. No secret is copied to another repository (the pin repository, the
    infra repository, the dotfiles), to a GitHub environment, or to a host,
-   as PKG-AREQ7 item 2 requires.
-2. **Trigger.** `workflow_dispatch` only, with one required input,
-   `revision`: the full 40-hex commit SHA of this repository to sign. A
-   branch name, tag or abbreviated SHA is refused, because the R2 key and the
-   pin both name the exact commit. The workflow file and its steps come from
-   the ref the run is dispatched on, and everything that goes into the bundle
-   comes from `revision`: the Nix build, the entitlements files and the
-   provisioning-profile layout. Any revision of this repository may be signed,
-   so signing does not wait for a release. Runs for one revision are
-   serialized (a `concurrency` group keyed on `revision`). The runner is the
-   label set `build-macos` uses (`[self-hosted, nix-darwin, aarch64-darwin]`).
+   as PKG-AREQ7 item 2 requires. It also reads the fleet store's write key
+   (item 3), which is not a signing secret.
+2. **Trigger.** _Amended 2026-11-24 (D1 (b), Zahary Karadjov):_ a run is
+   started by a `workflow_dispatch` or by pushing a `fleet-sign/<sha>` tag,
+   and by nothing else (no branch push, no other tag). Both name the
+   revision to sign, its full 40-hex commit SHA, and both obey the same
+   revision rules:
+   - _Dispatch._ The one required input, `revision`, is the SHA. GitHub
+     accepts a dispatch only while the workflow file is on the default
+     branch (`stable`). The workflow file and its steps come from the ref
+     the run is dispatched on.
+   - _Tag._ Pushing the tag `refs/tags/fleet-sign/<sha>` starts a run.
+     The tag's commit is the revision signed, and `<sha>` must equal it,
+     spelled in full as 40 lowercase hex digits. A tag whose name is not its
+     own commit's SHA (a short SHA, another commit, a suffix) is refused.
+     GitHub reads a tag-triggered workflow from the tagged commit, so the
+     workflow file and its steps come from the revision itself, and nothing
+     has to be on `stable`.
+   - _Revision rules._ The first step refuses a branch name, tag or
+     abbreviated SHA, because the fleet store key and the pin both name the
+     exact commit; only a SHA that passed this check reaches the job's
+     environment. The job then refuses, before it reads the fleet store or
+     prepares any credential, a revision that is not on `agents`: it fetches
+     `agents` from this repository and requires the revision to be its tip
+     or an ancestor (`git merge-base --is-ancestor`). Both refusals fail the
+     run with an error naming the rule. Any commit of `agents` may be
+     signed, so signing does not wait for a release.
+   - _Who may start a run._ Pushing a tag and dispatching a workflow both
+     need write access to this repository, so the same people may do
+     either. GitHub enforces it with the repository's permissions, which
+     `agent-harbor/infra`'s GitHub governance (`terraform/github/agent-harbor-governance-prod`)
+     manages. No ruleset restricts the `fleet-sign/` namespace further: on
+     2026-11-24 the repository has no tag ruleset, and a ruleset could not
+     tell an agent from the operator because both push as the same user. A
+     malformed or moved tag signs nothing, because of the refusals above.
+     A tag stays after its run. To sign a revision again once the fleet
+     store has expired its set (item 7), the tag is deleted and pushed
+     again, or the run is dispatched.
+
+   Everything that goes into the bundle comes from the revision: the Nix
+   build, the entitlements files and the provisioning-profile layout. Runs
+   for one revision are serialized, also a dispatch with a tag (a
+   `concurrency` group keyed on `fleet-sign/<revision>` for both). The
+   runner is the label set `build-macos` uses
+   (`[self-hosted, nix-darwin, aarch64-darwin]`). The dispatch input
+   `upload-actions-artifact` (off by default) also keeps a run's zips and
+   `SHA256SUMS` as a seven-day Actions artifact. It exists only until the
+   fleet store's keys are minted and is then removed (D2 (b), 2026-11-24). A
+   tag run has no inputs and never keeps one.
+
 3. **Secrets, by name and use.** Each is imported into a file or temporary
    keychain under `$RUNNER_TEMP` and removed at the end of the job, also on
    failure, as `build-macos`'s "Clean Up Credentials" step does:
@@ -528,10 +684,11 @@ It requires:
    - `NOTARY_API_KEY`, `NOTARY_API_KEY_ID`, `NOTARY_API_ISSUER_ID`: the App
      Store Connect API key used to submit both zips to Apple's notary
      service.
-   - `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `CLOUDFLARE_ACCOUNT_ID`: the
-     R2 credentials and account with which the publish job's "Upload macOS
-     artifacts to Cloudflare R2" step writes through
-     `scripts/upload-macos-cloudflare.sh` (rclone).
+   - `FLEET_S3_ACCESS_KEY_ID`, `FLEET_S3_SECRET_ACCESS_KEY`: a write key
+     scoped to the `agent-harbor-fleet` bucket (PKG-AREQ8 item 10), minted with
+     `mcl-garage-issue-key agent-harbor-fleet-sign write agent-harbor-fleet`
+     and rendered into this repository's Actions secrets from age files in
+     `agent-harbor/infra`.
 4. **Build.** At `revision`, the job builds
    `packages.aarch64-darwin.agent-harbor-macos-app-release` with Nix, with
    the FSKit extension built on the runner and passed through its
@@ -546,7 +703,11 @@ It requires:
      and `lib/`. The `bin/ah` wrapper is rewritten, as `just sign-macos-cli`
      rewrites it, to `exec` the copy's `bin/.ah-wrapped`. Its default
      `AH_SANDBOX_TOOLS_DIR` is changed from the store path to the signed app's
-     `Contents/Resources/sandbox-tools`, which is of the same revision. The
+     `Contents/Resources/sandbox-tools`, which is of the same revision, and
+     its interpreter from the store's bash to `/bin/bash`, so that the
+     wrapper names no store path either. A wrapper of any other shape is
+     refused. <!-- M4-A3 (the wrapper's interpreter `/bin/bash`):
+     Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). --> The
      non-system dylibs go into `lib/` through
      [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh),
      as for the app's `Contents/Resources/cli/`. No load command may name
@@ -589,14 +750,14 @@ It requires:
    equals `revision`; every Mach-O file carries `APPLE_TEAM_ID`; and the
    record's `cdhash=` equals the `CDHash=` of the signed `bin/.ah-wrapped`.
 
-7. **R2 key layout.** The job writes to the bucket the macOS release uses
-   (`downloads-agent-harbor`, the default of
-   `scripts/upload-macos-cloudflare.sh`) under its own prefix:
+7. **Fleet store key layout.** The job writes to the
+   `agent-harbor-fleet` bucket of high-mem-server's Garage store at
+   `https://s3.metacraft-labs.com/` (PKG-AREQ8 item 10):
 
    ```text
-   fleet/macos/<revision>/AgentHarbor-<rev12>-arm64.zip
-   fleet/macos/<revision>/ah-<rev12>-arm64.zip
-   fleet/macos/<revision>/SHA256SUMS
+   macos/<revision>/AgentHarbor-<rev12>-arm64.zip
+   macos/<revision>/ah-<rev12>-arm64.zip
+   macos/<revision>/SHA256SUMS
    ```
 
    `<revision>` is the full 40-hex SHA. `<rev12>` is its first 12 hex
@@ -610,24 +771,15 @@ It requires:
      with the short revision in place of the version, so a downloaded zip
      still names its revision. `arm64` is the only macOS architecture
      (PKG-AREQ4).
-   - A separate `fleet/` prefix keeps these builds out of `macos/`, which
-     `install.sh`, the nixpkgs package and the channel probe
-     ([§ Channel probe](#channel-probe)) read. It also has no `latest`
-     alias. A fleet Mac installs only what its pin names, and an unreleased
-     revision is never offered as a release.
-   - The keys are immutable. The job uploads the two zips first and
-     `SHA256SUMS` last, so `SHA256SUMS` marks a complete set. A second run
-     for a revision that already has `SHA256SUMS` signs nothing. It
-     re-verifies the published zips against `SHA256SUMS`, reports their
-     hashes and succeeds. Signing the revision again would produce
-     different bytes (new timestamps and notarization tickets), and the hash
-     already in a pin would then no longer match.
-
-   ☐ Open (this specification's question, not decided by the operator): the
-   bucket is served publicly at `downloads.agent-harbor.com`, so whoever
-   knows a revision could download an unreleased build. The other option is
-   a bucket with no public domain, which fleet Macs read with a read-only R2
-   token. That token is a read credential, not a signing secret.
+   - Objects expire seven days after upload (the bucket's lifecycle; fleet
+     builds expire, operator 2026-11-23). The job uploads the two zips first
+     and `SHA256SUMS` last. A run for a revision whose three objects are all
+     present signs nothing: it re-verifies the zips against `SHA256SUMS`,
+     reports their hashes and succeeds. A run for a revision whose set is
+     absent or incomplete signs again and publishes new zips and a new
+     `SHA256SUMS`. Signing again produces different bytes (new timestamps and
+     notarization tickets), so its summary says that the hashes changed and
+     that the pin must be re-recorded.
 
 8. **Pin record and fleet install.** The pin repository records the
    revision and the SHA-256 of each published zip, and nothing else. The URLs
@@ -643,7 +795,9 @@ It requires:
    The run's summary prints these three values, so whoever moves the pin
    copies them from the run. A fleet Mac's deploy (today
    `installAgentHarborApp` of `home-switch`, later the infra pin design's
-   nix-darwin module) downloads both zips. It refuses either one whose
+   nix-darwin module) downloads both zips from the fleet store with the read
+   key of PKG-AREQ8 item 10; a zip the store no longer holds fails the deploy
+   check (PKG-AREQ8 item 6) and names the re-sign command. It refuses either one whose
    SHA-256 differs from the pin, and checks the signatures of item 6. It
    then installs the app at `/Applications/Agent Harbor.app` (PKG-AREQ7
    item 3, PKG-AREQ8) and the standalone `ah` beside it at
@@ -683,8 +837,8 @@ name exactly one signed build. Signing the standalone `ah` in the same step
 gives it the team identity that the daemon's unchanged rule and the
 Keychain's team partition require, so the fleet needs neither a per-Mac
 signing step nor an exception in the daemon.
-_Observed by:_ a dispatched run for a pinned revision that leaves the three
-keys of item 7 in R2 and prints the hashes; a second run for that revision
+_Observed by:_ a run (tagged or dispatched) for a pinned revision that leaves the three
+keys of item 7 in the fleet store and prints the hashes; a second run for that revision
 that signs nothing and prints the same hashes; on a fleet Mac after the pin
 deploy, the checks of PKG-AREQ7 and PKG-AREQ8 item 4, `codesign -dvvv` on
 `/Library/Application Support/Agent Harbor/fleet-cli/current/bin/.ah-wrapped` naming
@@ -693,8 +847,8 @@ against the app's bundled daemon.
 
 This decision overrides, for the fleet pin, the alternative that
 [Remote-LLM-Proxy-Trust.md § Signing the fleet's `ah`](Remote-LLM-Proxy-Trust.md#signing-the-fleets-ah-follow-up-of-operator-decision-1)
-rejected, "A CI job publishing a Developer ID-signed `ah`". ☐ That section
-is not yet updated to say so.
+rejected, "A CI job publishing a Developer ID-signed `ah`"; that section
+says so.
 
 ### PKG-AREQ10: Agent Harbor is one package, and a name and version identify one file `[status:approved]`
 
@@ -798,21 +952,36 @@ anonymously, exits non-zero when any public channel is not current, and its defa
 `<version>` is the highest `vX.Y.Z` tag of the product repository (read with the
 caller's git access, never from a channel, so a lagging channel cannot redefine
 "latest"). Status is `OK`, `LAGS` (another version, or the expected one is
-missing), `UNREADABLE` (not readable anonymously: a 404 counts), `MACOS`
+missing), `UNREADABLE` (not readable anonymously: a 404 counts), `RETIRED` (the
+channel still serves a package
+[PKG-AREQ10](#pkg-areq10-agent-harbor-is-one-package-and-a-name-and-version-identify-one-file-statusapproved)
+retired: a repository that carries `agent-harbor-cli`, or the tap's CLI-only
+formula; it is not current), `MACOS`
 ([PKG-AREQ4](#pkg-areq4-macos-releases-are-apple-silicon-only-and-every-channel-says-so-statusproposed)
 is violated) or `INFO` (informational, used only by the row of the GitHub release
 repository while it is not readable anonymously; `INFO` never affects the exit
-status and is not counted as a channel). Where the table is silent the probe decides
-as follows:
+status and is not counted as a channel). A row with several findings reports the
+worst, in the order `UNREADABLE`, `LAGS`, `RETIRED`, `MACOS`, `OK`, and names each
+in its detail. Where the table is silent the probe decides as follows:
 
 - A package repository (channels 4 to 7) counts each package at its highest
   version, because that is what a package manager installs, and reports `LAGS`
   when any package, not only `agent-harbor`, is not at the expected version, and
-  `RETIRED` while it still carries `agent-harbor-cli` (PKG-AREQ10).
+  `RETIRED` while it still carries `agent-harbor-cli` (PKG-AREQ10). The version it
+  reports is `agent-harbor`'s; `agent-harbor-cli` is reported whatever its version
+  and takes no part in the version comparison.
 - A `latest` alias on `downloads.agent-harbor.com` is current when its `etag`
   (else its `content-length`) equals that of the versioned file.
 - The Homebrew tap is reported as two lines: the latest release and the cask. A
-  formula `agent-harbor` in the tap is reported as `RETIRED` (PKG-AREQ10). The install script is current when its default macOS DMG alias is current.
+  formula `agent-harbor` in the tap is reported as a third line, `RETIRED`
+  (PKG-AREQ10); once `Formula/agent-harbor.rb` answers 404 there is no line for it,
+  and a formula that cannot be read for another reason is `UNREADABLE`. The install
+  script is current when its default macOS DMG alias is current.
+
+<!-- M2P-A1 (BPP-M2p: the `RETIRED` status, its rank between `LAGS` and
+`MACOS` and that it is not current; the formula line only while the formula
+exists; a repository's version is `agent-harbor`'s): Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+
 - The website is read through its download links: the `latest` aliases on
   `downloads.agent-harbor.com` (each is checked as channel 3 checks its alias,
   against the versioned file) and any GitHub `releases/latest` link (followed to
@@ -1094,17 +1263,23 @@ pin from `Cargo.lock` and installs the `oq` binary of `org-query-cli`. `ah`
 names the bundled file in `AH_OQ_BIN` for the processes it starts, so `ah`
 itself never depends on an `oq` on `PATH`.
 
-The two Nix builds (`oq` and the musl `oq-musl` behind `oq-portable`) are
-ordinary workspace Rust packages under the shared Cargo registry policy, with
-no exemption (operator decision 2026-11-19): each runs
-`cargo build --package org-query-cli --bin oq` on the workspace source (less
-the WebUI bundle, which `oq` does not embed) with the workspace `Cargo.lock`, through the same lock policy and crates.io routing
-as every other Rust package, and `tests/cargo_registry_contract.py`
-inventories both. Cargo builds a package's binary only when the package is in
-the workspace's dependency graph, so the workspace member `ah-bundled-oq`
-exists to depend on `org-query-cli` and keep it in `Cargo.lock`, at the
-revision of `org-query`; `nix/packages.nix` refuses a lock whose two entries
-come from different sources.
+The two Nix builds (`oq` and the musl `oq-musl` behind `oq-portable`) build
+`oq` from its pinned upstream revision (operator decision OQ1, 2026-11-23):
+each fetches `github.com/agent-harbor/oq` at the revision `Cargo.lock` pins
+for `org-query`, with the source hash `nix/packages.nix` checks against that
+pin, and runs `cargo build --package org-query-cli --bin oq` on it with oq's
+own `Cargo.lock`, the same lock the cargo-built payloads use
+(`cargo install --locked`). The workspace source changes on every commit, so
+building `oq` from it rebuilt `oq` for every commit in every dev shell and
+release job; from the pinned revision the build is reused until the pin
+moves. Both builds stay under the shared Cargo registry policy: the workspace
+Rust builder, crates.io archives from the static CDN, and the same lock policy
+module, applied to `nix/oq-Cargo.lock`, a checked-in copy of oq's lock at the
+pinned revision (so evaluation needs no import-from-derivation). The build
+refuses a copy that differs from the fetched source's lock, and
+`tests/cargo_registry_contract.py` inventories both builds and refuses a git
+dependency in that lock. A pin move is the `Cargo.lock` change, the source
+revision and hash in `nix/packages.nix`, and a new copy of oq's lock.
 
 The Nix packages and the native Linux packages also put `oq` on `PATH`
 (operator decision 2026-11-17). In the Nix packages it is the package's
@@ -1553,6 +1728,7 @@ daemon handoff claim.
 | Direct agent launchers (`ah codex`, `ah claude`)                                                  | Same binary as `ah`                                                                  | Short parent CLI plus child runner/agent process                        | Recording-enabled launches re-enter through `ah agent record`; old launch parents may exit, while runner and agent payloads remain pinned until the session moves at a safe checkpoint or a recovery ([Live-Upgrades.md § Which Binaries a Restart Uses](Live-Upgrades.md#which-binaries-a-restart-uses)). Non-recording launches are not adoption targets.                                                                                                                                                                                                                                                                                                        |
 | `llm-api-proxy`                                                                                   | Nix, native Linux, Homebrew, Electron, Windows, portable                             | Daemon/session sidecar or test harness                                  | Treat as runner-capable. Session-scoped proxy processes (the relay in the agent's tree) restart with their agent at a version transition or recovery and run the new runner's version; otherwise they remain on their started version. New sessions use current. Shared daemon-owned proxy instances must drain and reconnect clients. The payload also ships the scenario files the version probe of an untested agent release replays ([Live-Upgrades.md § Versions no declaration covers](Live-Upgrades.md#versions-no-declaration-covers)).                                                                                                                    |
 | `ah-mcp-connector`                                                                                | Nix, native Linux, Homebrew, Electron, Windows, portable                             | Child of a session's Connector Tool Gateway                             | Session-scoped, started per connector by the gateway from beside the `ah` that runs it (decision S, [Department-SaaS-Connectors.md § The connector server](Department-SaaS-Connectors.md#the-connector-server-ah-mcp-connector)). A running server stays on its started version until its session's agent restarts it with its gateway; new gateways start the server beside the current activated `ah`. Holds no state across restarts and is never shared between sessions.                                                                                                                                                                                      |
+| `oq`                                                                                              | Nix, native Linux, Electron, Windows, portable                                       | Short-lived child of `ah` and of the TypeScript plan readers it starts  | Stateless one-shot CLI with no hot-upgrade participation of its own. It is part of the payload of the `ah` it ships beside: `ah` names that file in `AH_OQ_BIN` for the processes it starts, so a daemon or runner still on an older version keeps starting its own version's `oq` until it restarts, and new invocations through the `/usr/bin/oq` or `bin/oq` stable launcher use the activated current version. Cleanup keeps it as long as it keeps the `ah` payload beside it.                                                                                                                                                                                |
 | `ah-lib` runtime assets                                                                           | All full packages and Electron bundles                                               | Agents, loop driver, review/workflow code                               | Versioned data payload. Each runner records the `ah-lib` directory it started with. New sessions use current. Cleanup refuses directories still referenced by runner manifests.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Bundled AI tools: `codex`, `codex-acp`, `codex-code-mode-host`                                    | nFPM `agent-harbor-ai-tools`, Nix, selected bundles, portable                        | Third-party agent subprocesses                                          | Existing child processes are never restarted _by the package upgrade itself_. Under the `eager` agent policy, or `ah upgrade <agent>`, a session moves to the current tool payload at a safe checkpoint ([Live-Upgrades.md](Live-Upgrades.md#agent-upgrades)); the previous payload stays pinned until the session no longer uses it. New sessions use the activated current tool payload. `codex-code-mode-host` is not started by Agent Harbor: `codex` spawns it from the directory of its own executable ([macOS App Bundle Structure](#macos-app-bundle-structure), "Bundled AI agents"), so it belongs to the `codex` payload beside it and follows `codex`. |
 | `claude-code-acp` and npm payload                                                                 | nFPM `agent-harbor-ai-tools`, Nix, selected bundles, portable                        | Third-party ACP subprocess and Node.js module tree                      | Same as bundled AI tools. The whole adapter tree is a versioned payload because lazy module loads can occur after upgrade. External Node.js itself is an OS dependency.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
@@ -1561,17 +1737,19 @@ daemon handoff claim.
 | `agentharborfs-winfsp-host.exe`                                                                   | Windows Electron installer                                                           | Windows AgentHarborFS mount host                                        | Same as FUSE. WinFsp itself is an external prerequisite; the host executable lives in activation store and is never overwritten while a mount is live.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `ah_sandbox_interpose_shim.dll`                                                                   | Windows Electron installer                                                           | Injected DLL mapped into sandboxed child processes                      | Activation-store only. The installer must never overwrite the mapped DLL. Cleanup is allowed only after no live process maps that version directory.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | macOS/Linux interpose shims and sandbox tools                                                     | Electron macOS bundle, Nix, native Linux/nFPM, portable                              | Sandboxed child processes                                               | Versioned helper payload. Existing sandboxed children keep mapped dylibs/so files. New sessions use current. Cleanup checks runner manifests and process image mappings when available.                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `ah-fs-snapshots-daemon`                                                                          | Native Linux, Homebrew, Electron macOS, Nix, portable                                | Privileged service                                                      | Not part of per-user daemon hot handoff. Package upgrade must not stop it. Replaced by idle exit: under socket activation it exits after an idle period with no live work, and the next connection starts the current binary ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#privileged-snapshot-daemon-replacement)). Final uninstall stops it.                                                                                                                                                                                                                                                                                                                  |
+| `ah-fs-snapshots-daemon`                                                                          | Native Linux, Homebrew, Electron macOS, Nix, portable                                | Privileged service                                                      | Not part of per-user daemon hot handoff. Package upgrade must not stop it. Replaced by idle exit: under socket activation it exits after an idle period with no live work, and the next connection starts the current binary. Under OpenRC, which has no socket activation, it is replaced by idle re-exec: after the package's upgrade hook requests it, the daemon executes the current binary in its own process at its first moment with no live work, keeping its socket ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#privileged-snapshot-daemon-replacement)). Final uninstall stops it.                                                                 |
 | `agentharborfs-daemon`                                                                            | Nix, native Linux, portable                                                          | In-VM AgentHarborFS control-plane service                               | In-VM control-plane daemon (SC31) serving active AgentHarborFS mounts over a Unix socket. Not part of per-user daemon hot handoff: package upgrade must not stop it or unmount live mounts. New sessions use current; a separate privileged rolling restart or final uninstall handles service replacement.                                                                                                                                                                                                                                                                                                                                                        |
 | systemd and launchd service metadata                                                              | Native Linux, Homebrew/macOS install flow, Electron macOS resources                  | Service manager                                                         | Metadata may be installed and reloaded during upgrade. Running services are not stopped on package upgrade; changed `ExecStart` takes effect on explicit restart or socket activation.                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | macOS FSKit extension                                                                             | Electron macOS bundle                                                                | macOS system extension service                                          | Not hot-swapped under active mounts. Upgrade is staged, then activated only after OS approval and mount drain; old extension payload remains until inactive.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| Electron app resources and GUI shell                                                              | Electron packages, native Linux/nFPM, Homebrew cask                                  | Desktop UI process                                                      | GUI may be relaunched independently. Running GUI processes are not force-quit to protect active sessions. CLI/runtime payloads are activated outside the app bundle.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Background Process (`ah-background`)                                                              | Electron (macOS LoginItems bundle, Linux and Windows `resources/cli`), Nix, portable | Per-user desktop process: tray, global shortcuts, launcher, voice entry | Same stance as the GUI shell: relaunched independently, never force-quit by a package upgrade. It holds no session state and is not part of the daemon handoff or runner adoption. The running instance keeps the binary it started from until it exits (tray quit, logout); a copy of the new version started beside it exits at once on the single-instance lock ([Agent-Harbor-GUI.md § Background Process Problems](Agent-Harbor-GUI.md#background-process-problems) B4, B5), so the new version runs from the next start by the login registration or the app.                                                                                                |
+| Electron app resources and GUI shell                                                              | Electron packages, native Linux/nFPM, Homebrew cask                                  | Desktop UI process                                                      | GUI may be relaunched independently. Running GUI processes are not force-quit to protect active sessions. An AppleEvent quit of a GUI with no live sessions is not a force-quit; a fleet deploy leaves a GUI with live sessions running and reports `pending restart` (PKG-AREQ8 item 13, operator decision 2026-11-24). CLI/runtime payloads are activated outside the app bundle.                                                                                                                                                                                                                                                                                |
+| Background Process (`ah-background`)                                                              | Electron (macOS LoginItems bundle, Linux and Windows `resources/cli`), Nix, portable | Per-user desktop process: tray, global shortcuts, launcher, voice entry | Same stance as the GUI shell: relaunched independently, never force-quit by a package upgrade. A SIGTERM restart via launchd is not a force-quit (PKG-AREQ8 item 13, 2026-11-24). It holds no session state and is not part of the daemon handoff or runner adoption. The running instance keeps the binary it started from until it exits (tray quit, logout); a copy of the new version started beside it exits at once on the single-instance lock ([Agent-Harbor-GUI.md § Background Process Problems](Agent-Harbor-GUI.md#background-process-problems) B4, B5), so the new version runs from the next start by the login registration or the app.             |
 | Windows voice models and local voice runtime                                                      | Windows Electron installer                                                           | `ah voice` and voice-enabled sessions                                   | Versioned data/runtime payload under activation store. Existing voice sessions keep the model/runtime directory they opened. New sessions use current. Cleanup refuses live references.                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Desktop automation tools (`sway`, Appium, OCR)                                                    | Nix closure, native Linux (nFPM), portable bundle, or native package dependencies    | OS packages or child processes                                          | External dependencies are not hot-upgraded by Agent Harbor. AH package hooks must not kill existing desktop sessions; new sessions may observe the OS package manager's current version.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Browser/Playwright/Electron automation payloads                                                   | Nix closure, Electron bundle, native dependencies                                    | Browser automation child processes                                      | Session-owned browser processes keep their started binaries and profile directories. New sessions use current. Package-level replacement must not delete active profiles or payloads.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | ONNX Runtime dylib closure                                                                        | Electron macOS bundle, portable                                                      | `ah` semantic index and local voice/VAD runtime                         | Versioned runtime library payload. Existing processes keep the dylibs loaded from their started bundle or extracted root. New invocations use the currently activated payload; cleanup refuses roots still referenced by live processes.                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Shell completions, desktop entries, URL handlers                                                  | Native Linux, Homebrew, Electron installers                                          | Stateless shell/desktop integration                                     | Safe to replace during upgrade. These files do not carry session state and are not part of runner adoption.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| polkit action policy (`org.agentharbor.approval.policy`)                                          | Native Linux (nFPM `agent-harbor`)                                                   | polkitd, read at each authorization check                               | Stateless system policy data. Safe to replace during upgrade: polkitd reads the new file at the next authorization check, so a running daemon or runner is authorized under the installed policy from then on. It carries no session state, is not part of runner adoption or the daemon handoff, and final removal deletes it.                                                                                                                                                                                                                                                                                                                                    |
+| Electron app AppArmor profile (`/etc/apparmor.d/agent-harbor`)                                    | Native Linux (nFPM)                                                                  | Host security policy, outside the payload                               | Copied by postinstall from the versioned payload and replaced on each upgrade. Its attachment covers every `versions/*` and `pkg/*` app, so older runners stay covered. Removed only on final removal.                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Stable launchers and current pointers                                                             | All non-Nix side-by-side installs                                                    | Short wrapper process                                                   | Must be tiny, backward-compatible, and replaceable. They select the current version for new invocations only and never rewrite live payloads.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Portable tarball                                                                                  | Portable release artifacts                                                           | User-managed extracted path                                             | Hot upgrade requires user-managed side-by-side extraction/current pointer roots. Overwriting an extracted live directory voids the guarantee.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Electron Linux AppImage                                                                           | Electron Linux release artifact                                                      | The desktop app's processes, run from the image's mount                 | Not an installed-version activation channel (see [Canonical Locations](#canonical-locations)); no hot upgrade is claimed. A new version is a new file ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) A9).                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
@@ -1584,6 +1762,10 @@ daemon handoff claim.
 The integration tests for hot upgrades must keep this table executable: any
 new packaged component needs either an activation-store/pinning assertion or an
 explicit statement that it is outside the uninterrupted-upgrade guarantee.
+
+<!-- The Electron app AppArmor profile row (BPP-M2p S1): approved as proposed
+by Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md;
+bpp-m2p-s1-apparmor-stance-question.md). -->
 
 ---
 
@@ -1771,20 +1953,20 @@ stack is a soft dependency: it is installed by default where the format has
 recommendations (APT, DNF), and `--no-install-recommends` (or
 `install_weak_deps=False`) leaves it out on a host that runs no desktop sessions.
 
-| Dependency                                                                                            | Type                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| ----------------------------------------------------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `fuse3`                                                                                               | Hard (through `agent-harbor-fs`) | FUSE filesystem support                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `tmux`                                                                                                | Hard                             | Terminal multiplexer, required for `ah` session management                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| Electron runtime libraries                                                                            | Hard (not in the `.apk`)         | The libraries the bundled Electron executable links: GTK 3, ATK and AT-SPI, NSS and NSPR, CUPS, ALSA, D-Bus, DRM and GBM, Pango and Cairo, libX11, libxcb, libXcomposite, libXdamage, libXext, libXfixes, libXrandr, libxkbcommon, expat and udev. They are needed even with no display, because they are link-time dependencies. Declared under each format's names: Debian names with the `t64` alternative (`libgtk-3-0t64 \| libgtk-3-0`), RPM soname capabilities (`libgtk-3.so.0()(64bit)`), Arch names (`gtk3`, `nss`, `alsa-lib`, …). Electron itself is bundled and is not a dependency |
-| `appium`                                                                                              | Bundled                          | Desktop and mobile automation server for computer-use. Nix bundles the pinned npm payload; the native packages stage it as versioned package data                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `sway`                                                                                                | Soft (hard on Arch)              | Headless Wayland compositor. It hosts the browser automation host on a host without a display, and the desktop automation sessions. Without it, browser automation needs a desktop session, and desktop automation is unavailable                                                                                                                                                                                                                                                                                                                                                                |
-| `wtype`, `at-spi2-core`, `dbus` (`dbus-tools` on RPM)                                                 | Soft (hard on Arch)              | Input and accessibility bus for managed desktop sessions                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `grim`, `wf-recorder`, `ffmpeg` (`ffmpeg-free` on RPM), `tesseract-ocr` (`tesseract` on RPM and Arch) | Soft (hard on Arch)              | Screenshots, recording, capture and OCR for desktop sessions (`ah desktop record*`, desktop inspection)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `nodejs`                                                                                              | Soft (hard on Arch)              | claude-code-acp and MCP servers. The bundled Electron app does not use it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `chromium`                                                                                            | Soft (hard on Arch)              | A real system Chromium, which `--browser chromium` and interactive login surfaces drive. Otherwise the bundled Electron app is the browser. On Ubuntu 24.04 the name resolves to the snap transitional package, which pulls in `snapd`                                                                                                                                                                                                                                                                                                                                                           |
-| `xdg-utils`, `libsecret`, `libnotify`, `libappindicator`                                              | Soft                             | Desktop integration of the GUI (open-URL, keyring, notifications, tray)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `zellij`, `screen`                                                                                    | Soft                             | Alternative multiplexers, used when available                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| GUI test tools                                                                                        | Soft                             | Xvfb, mesa, wl-screenrec, for test recording                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Dependency                                                                                            | Type                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------------------------------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `fuse3`                                                                                               | Hard (through `agent-harbor-fs`) | FUSE filesystem support                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `tmux`                                                                                                | Hard                             | Terminal multiplexer, required for `ah` session management                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Electron runtime libraries                                                                            | Hard (not in the `.apk`)         | The libraries the bundled Electron executable links: GTK 3, ATK and AT-SPI, NSS and NSPR, CUPS, ALSA, D-Bus, DRM and GBM, Pango and Cairo, libX11, libxcb, libXcomposite, libXdamage, libXext, libXfixes, libXrandr, libxkbcommon, expat and udev. They are needed even with no display, because they are link-time dependencies. Declared under each format's names: Debian names with the `t64` alternative (`libgtk-3-0t64 \| libgtk-3-0`), RPM soname capabilities (`libgtk-3.so.0()(64bit)`), Arch names (`gtk3`, `nss`, `alsa-lib`, …). Electron itself is bundled and is not a dependency                                                       |
+| `appium`                                                                                              | Bundled                          | Desktop and mobile automation server for computer-use. Nix bundles the pinned npm payload; the native packages stage it as versioned package data                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `sway`                                                                                                | Soft (hard on Arch)              | Headless Wayland compositor. It hosts the browser automation host on a host without a display, and the desktop automation sessions. Without it, browser automation needs a desktop session, and desktop automation is unavailable                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `wtype`, `at-spi2-core`, `dbus` (`dbus-tools` on RPM)                                                 | Soft (hard on Arch)              | Input and accessibility bus for managed desktop sessions                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `grim`, `wf-recorder`, `ffmpeg` (`ffmpeg-free` on RPM), `tesseract-ocr` (`tesseract` on RPM and Arch) | Soft (hard on Arch)              | Screenshots, recording, capture and OCR for desktop sessions (`ah desktop record*`, desktop inspection)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `nodejs`                                                                                              | Soft (hard on Arch)              | claude-code-acp and MCP servers. The bundled Electron app does not use it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `chromium`                                                                                            | Soft (hard on Arch)              | A real system Chromium, which `--browser chromium` and interactive login surfaces drive. Otherwise the bundled Electron app is the browser. Not recommended on Ubuntu (operator decision H3 (a), Zahary Karadjov, 2026-11-25): Ubuntu 24.04's `chromium` is only the unversioned Provides of the snap transitional `chromium-browser`, which pulls in `snapd`. The one `.deb` therefore recommends `chromium (>= 1)`, which only Debian's real package satisfies ([Debian Policy § 7.5](https://www.debian.org/doc/debian-policy/ch-relationships.html#virtual-packages-provides)); on Ubuntu, `--browser chromium` needs a Chromium the user installs |
+| `xdg-utils`, `libsecret`, `libnotify`, `libappindicator`                                              | Soft                             | Desktop integration of the GUI (open-URL, keyring, notifications, tray)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `zellij`, `screen`                                                                                    | Soft                             | Alternative multiplexers, used when available                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| GUI test tools                                                                                        | Soft                             | Xvfb, mesa, wl-screenrec, for test recording                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 On Arch, nFPM writes no `optdepends`, so the rows marked "hard on Arch" are hard
 there, and the other soft dependencies are not declared. The `.apk` declares neither
@@ -1877,6 +2059,8 @@ with bundled libs) or musl static binaries. These declare system dependencies li
 - Con: portable variants require glibc 2.39+ (Ubuntu 24.04+); musl static works everywhere
 - Size (v0.6.17, `.deb`): `agent-harbor` 359 MB, 1.14 GB installed;
   `agent-harbor-ai-tools` 221 MB, 0.81 GB installed; `agent-harbor-fs` 4.9 MB, 16 MB
+  installed. With the BPP-M2p size follow-ups below (one copy of the CLI, a stripped `ah`,
+  locales pruned to en-US), `agent-harbor` built from v0.6.17's payloads is 243 MB, 0.75 GB
   installed.
 - Config files: `packaging/nfpm/agent-harbor.yaml`, `agent-harbor-fs.yaml`, `agent-harbor-ai-tools.yaml`
 - Release check: before anything uploads them, the Linux packages job runs
@@ -1888,12 +2072,37 @@ with bundled libs) or musl static binaries. These declare system dependencies li
   - `agent-harbor` lacks `/usr/bin/ah`, `/usr/bin/oq` or the Electron app
     (`opt/agent-harbor/electron/agent-harbor-gui` under `/usr/lib/agent-harbor/pkg/<version>/`),
     or any `/usr/bin` entry lacks its payload under `/usr/lib/agent-harbor/pkg/<version>/bin/`;
+  - the Electron app in `agent-harbor` has no `resources/cli/ah`, or carries one of the
+    package's own `bin/` payloads in `resources/cli/` as anything but a relative link that
+    resolves to that payload (see "One copy of the CLI" below);
   - two packages install the same path, or a package other than `agent-harbor`,
     `agent-harbor-fs` and `agent-harbor-ai-tools` is present;
   - an Arch package or `.apk` has an install hook but no identical upgrade hook. pacman runs only
     `post_upgrade()` on an upgrade and apk only `.post-upgrade`, so the new version would never be
     activated ([Package Script Rules](#package-script-rules));
-  - the packaged `ah --version` does not report `channel release`.
+  - the packaged `ah --version` does not report `channel release`;
+  - the packaged `ah` still has a symbol table (`.symtab` and its string table) or debug sections
+    (`--stripped-ah`).
+- One copy of the CLI (BPP-M2p size follow-up, approved with the milestone): the Electron app
+  that electron-builder builds carries the CLI in `resources/cli/` (`ah`,
+  `ah-fs-snapshots-daemon`, `llm-api-proxy`, `oq`, `ah-mcp-connector`), and `agent-harbor`
+  carries the same binaries, from the same Nix derivations, in its payload's `bin/`. In
+  `agent-harbor` each of the app's copies of a `bin/` payload is a relative link to
+  `../../../../../bin/<name>` (`scripts/stage-nfpm-electron-tree.sh`, run by
+  `scripts/build-lightweight-packages.sh` on a copy of the tree). The link holds in the
+  package-source directory and in every activated copy, which activation makes with `cp -a`.
+  The AppImage, DMG and MSI keep their own copy: they have no payload `bin/` beside the app. The
+  release's check that the packages carry the Electron x64 app it built
+  (`scripts/electron-linux-app-artifact.py verify-unified`) reads a link that leaves the app as
+  the package file it resolves to, so it passes only when the payload's binaries have the bytes
+  the app was built with. `ah` started by the app runs as `<payload>/bin/ah`, the same file as
+  the `ah` on `PATH`.
+- Stripped `ah` (BPP-M2p size follow-up): the `ah-portable` and `ah-portable-release` outputs
+  strip the symbol table (`strip --strip-all`), so every package that ships them (the nFPM
+  packages, the Electron app's `resources/cli/`, the portable tarball) carries the stripped
+  binary. The release profile writes no DWARF, so the symbol table is all a strip removes;
+  panic backtraces show addresses only. No separate debug-symbol artifact is published: the
+  unstripped binary of a release is rebuilt from its commit as `ah-musl-release`.
 
 #### 3. Portable Tarballs
 
@@ -2046,12 +2255,17 @@ the daemon gives the socket mode `0660` and its directory's owner and group.
 Operators allow datasets in `/etc/conf.d/ah-fs-snapshots-daemon`
 (`AH_FS_SNAPSHOTS_DAEMON_OPTS`). Package upgrades do not stop or restart the
 service; package removal stops it and removes it from every runlevel. Because
-nothing restarts the daemon on its next connection, `--idle-exit-after` is not
-passed. Until the OpenRC-side hot upgrade planned under IS-M6 is implemented,
-after an upgrade the running daemon keeps the old version until the operator runs
-`rc-service ah-fs-snapshots-daemon restart`; that upgrade is to match
-[Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#privileged-snapshot-daemon-replacement)
-as closely as OpenRC allows, and is not yet implemented.
+nothing would start a daemon on the next connection, `--idle-exit-after` is not
+passed. The service passes `--replace-via /usr/bin/ah-fs-snapshots-daemon`
+instead, and offers `rc-service ah-fs-snapshots-daemon upgrade`. The package's
+upgrade hook runs that command after activating the new payload, when the
+service is started. The daemon then replaces its own image with the activated
+version at its first moment without live work, keeping its process and its
+socket
+([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md#under-openrc-idle-re-exec)).
+
+<!-- IS-M6 S2, approved by Zahary Karadjov on 2026-11-23 (bpp-answers-2026-11-23.md
+Part 2). -->
 
 ---
 
@@ -2137,7 +2351,11 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
         codex                        # AI coding agent (upstream's executable, not the Nix wrapper; see below)
         codex-code-mode-host         # Code Mode host codex spawns from beside itself
         codex-acp                    # AI coding agent (ACP variant)
-        claude-code-acp              # AI coding agent (ACP variant)
+        claude-code-acp              # /bin/sh launcher: the app's executable runs the adapter as Node.js (see below)
+        claude-code-acp-runtime/
+          launch.mjs                 # Bootstrap: removes ELECTRON_RUN_AS_NODE, imports the adapter
+          package/                   # The claude-agent-acp npm tree (dist/, node_modules/)
+          claude                     # The pinned Claude Code (claude-code-default) the adapter runs
         activate-system-extension    # FSKit extension activator utility
       sandbox-tools/                 # Non-SIP GNU tools (see Sandbox Tools Rationale)
         bin/
@@ -2162,10 +2380,86 @@ user's `PATH`, as upstream's standalone binary does. The staging script
 refuses a `codex` or `codex-code-mode-host` that contains any `/nix/store`
 string, and a `codex-acp` that is a Nix wrapper; `codex-acp`'s remaining store
 references are dylib load commands, which `scripts/fix-macos-nix-refs.sh`
-rewrites or refuses. `claude-code-acp` is still a Nix shell wrapper around a
-Node.js program and does not run without Nix (open issue
-`issues/2026-11-20-the-macos-app-bundles-a-claude-code-acp-shell-wrapper-that-needs-nix.org`);
-the staging script warns about it.
+rewrites or refuses.
+
+`claude-code-acp` (the `claude-agent-acp` adapter) is a Node.js program, and
+in the Nix output it is two shell wrappers around the store's Node.js, the
+store's JS tree and the store's `claude`. The app ships no Node.js of its own
+but Electron's, so the bundle runs the adapter with the app's own executable
+as Node.js (operator decision K1 (a), Zahary Karadjov, 2026-11-23; the
+alternatives were a single-file executable or not bundling it). The staging
+script writes:
+
+- `cli/claude-code-acp`, a `/bin/sh` launcher. It derives every path from its
+  own location (following symlinks), finds the app's executable as
+  `Contents/MacOS/<CFBundleExecutable>` and execs it on
+  `claude-code-acp-runtime/launch.mjs` with
+  [`ELECTRON_RUN_AS_NODE=1`](https://www.electronjs.org/docs/latest/api/environment-variables#electron_run_as_node).
+  It sets `CLAUDE_CODE_EXECUTABLE` to the bundled `claude`, overriding the
+  caller's as the Nix wrapper's `--set` does, and `DISABLE_AUTOUPDATER=1` and
+  `DISABLE_INSTALLATION_CHECKS=1`, as the Nix package of the pinned Claude
+  Code does. Outside an app bundle it exits 127 and says so.
+- `cli/claude-code-acp-runtime/launch.mjs`, which deletes
+  `ELECTRON_RUN_AS_NODE` from the environment and imports the adapter.
+  Electron reads the variable only at start-up; without the deletion,
+  everything the adapter starts (Claude Code, and the commands Claude Code
+  runs) would inherit it, and an Electron application started from such a
+  command would run as Node.js instead of opening.
+- `cli/claude-code-acp-runtime/package/`, the adapter's npm package copied
+  from the Nix output, without `node_modules/.bin` and without the Claude
+  Agent SDK's per-platform native Claude Code (an optional dependency, about
+  200 MB, which the adapter uses only when `CLAUDE_CODE_EXECUTABLE` is
+  unset). Store shebangs (`patchShebangs`) are restored to
+  `#!/usr/bin/env <interpreter>`; any other `/nix/store/<hash>-` path in the
+  tree or the launcher fails the staging.
+- `cli/claude-code-acp-runtime/claude`, the executable the Nix wrapper's
+  `CLAUDE_CODE_EXECUTABLE` names (its `.claude-wrapped`, upstream's release
+  binary). The bundle therefore runs the same pinned `claude-code-default` as
+  every other packaged adapter (the `claude-agent-acp-pinned-claude-code`
+  check). It is signed with its own entitlements
+  ([Entitlements](#entitlements)).
+
+The main executable runs as Node.js under the hardened runtime with the host
+app's entitlements: V8 needs only `allow-jit` and
+`allow-unsigned-executable-memory`, which the host app already has, and the
+adapter loads no native module. The adapter's `_meta.terminal-auth` login
+methods name `process.execPath`, which is the app's executable; started
+without `ELECTRON_RUN_AS_NODE` it opens the app instead. Agent Harbor does not
+run those methods (it selects a credential headlessly), so this matters only
+to another ACP client pointed at the bundled launcher.
+
+<!-- K1-A1 (this "Bundled AI agents" text for claude-code-acp and the
+claude-code-acp-runtime/ entries of the layout tree above: the pinned
+claude-code-default instead of the SDK's own Claude Code, the launcher's
+variables, the ELECTRON_RUN_AS_NODE bootstrap and the terminal-auth limit):
+Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+
+**Open conflict, awaiting an operator decision (2026-11-24):** the DMG's app
+cannot run the launcher. electron-builder's `afterPack` flips the hardened
+Electron fuses on every platform (`electron-app/build-resources/fuses.config.cjs`),
+and they disable `RunAsNode`, as
+[Sensitive-Store-Key-Custody.md § Tier 1, "Client hardening"](Sensitive-Store-Key-Custody.md)
+requires. With that fuse disabled Electron ignores `ELECTRON_RUN_AS_NODE`, so the
+launcher starts the GUI app instead of Node.js. Release dry runs 45320467851 and
+45414257822 show this: the process was killed (SIGKILL) after 5 s with no output.
+K1 (a) and the Client hardening requirement cannot both hold. See
+`issues/2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org`.
+
+`scripts/check-macos-claude-code-acp.sh` checks a signed app under `env -i`.
+First it reads the app's Electron fuse wire, and it fails at once, naming the
+fuse, when `RunAsNode` is disabled. Then
+`claude-code-acp --version` prints the bundled adapter's version,
+`claude-code-acp --cli --help` reaches Claude Code through the adapter, and the
+bundled `claude --version` reports `claude-code-default`. Each command is
+bounded at 300 s, at least twice the slowest first launch of a freshly signed
+executable measured on the release runners (46 s). Each report gives the
+elapsed time, the signal that ended the command, if any, and the processes it
+started. The release job runs it after "Sign App Bundle", and the fleet signing job in its verification.
+`tests/macos_claude_code_acp_contract.py` (`just
+test-macos-claude-code-acp-contract`, in CI) holds the staging, the launcher,
+the signing arguments and the check to this text; `just
+test-macos-claude-code-acp-staging` also stages the host's real adapter and
+runs it through the launcher.
 
 **Background Process bundle:** The GUI starts the Tier-1 Background Process from
 `Contents/Library/LoginItems/Agent Harbor Background Process.app`
@@ -2273,7 +2567,7 @@ The DMG uses a drag-to-Applications layout (not `.pkg` installer). Rationale:
 > Not yet built on a Mac in CI; see [Verification](#verification-of-the-nix-built-app).
 > ☐ The fleet's copy is not yet Developer ID signed and notarized in CI
 > ([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved),
-> [PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved),
+> [PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved),
 > "Signing" below); fleet Macs install the ad-hoc-signed store output.
 
 **Problem.** A fleet host that pins this repository's flake by revision gets
@@ -2319,7 +2613,7 @@ The alternatives were rejected for these reasons:
   release (44.11.3 on 2026-11-22; the decision of 2026-11-21 named 44.10.2,
   amended 2026-11-22), after the fleet's app is signed
   ([PKG-AREQ7](#pkg-areq7-the-fleets-pinned-macos-app-is-developer-id-signed-and-notarized-in-ci-then-moves-to-electron-44-statusapproved),
-  [PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)).
+  [PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)).
 - **electron-builder inside the sandbox.** It downloads Electron and its
   helper binaries at build time, and it signs through Apple's `codesign` and
   Keychain. Neither works in a sandboxed build.
@@ -2417,7 +2711,11 @@ order as [Signing Order](#signing-order):
    `rcodesign sign --for-notarization` (hardened runtime and secure timestamp)
    and the full `entitlements.mac.plist`, with `entitlements.mac.inherit.plist`
    scoped to the four helper apps.
-4. Submit and staple: `rcodesign notary-submit --staple`.
+4. Submit and staple, as the release workflow does:
+   `xcrun notarytool submit --wait` with the App Store Connect key, a check
+   that the submission's status is `Accepted`, and `xcrun stapler staple`.
+   <!-- M4-A3 (notarytool with the Accepted check and stapler, as the
+   release does, instead of rcodesign notary-submit): Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 
 These are the steps the release workflow performs on the electron-builder
 output. Running them on the Nix output gives a notarized app that is
@@ -2432,13 +2730,15 @@ only as CI secrets and are never placed on a host. Step 3 also writes the
 same-build CLI record ([below](#same-build-cli)) before it seals the bundle's
 resources. The signed, stapled bundle is published with its hash, and fleet
 Macs install that bundle, not the ad-hoc store output (see Installation). The
-ad-hoc store output stays what `nix build` gives a developer. ☐ Not
-implemented: no CI job signs the fleet's app yet. The job, where it publishes
+ad-hoc store output stays what `nix build` gives a developer. ☐ Implemented,
+not yet run: the workflow below exists, and no run has signed a fleet app
+yet. The job, where it publishes
 the signed bundle and what the pin records were specified on 2026-11-22
-([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)): a dispatched workflow in this repository,
-`.github/workflows/fleet-pin-sign-macos.yml`, signs the app and the
+([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)): a workflow in this repository, dispatched or started by a
+`fleet-sign/<sha>` tag, `.github/workflows/fleet-pin-sign-macos.yml`, signs the app and the
 standalone `ah` of a revision and publishes them as zips under
-`fleet/macos/<revision>/` in R2, and the pin records the revision and the
+`macos/<revision>/` in the fleet store's `agent-harbor-fleet` bucket, and
+the pin records the revision and the
 zips' SHA-256 hashes.
 
 The standalone `ah` package (`packages.aarch64-darwin.ah`) has its own
@@ -2451,7 +2751,7 @@ For fleet Macs the operator's decision of 2026-11-22 replaces it: the CI step
 that signs the fleet's app also signs and notarizes the release channel's
 standalone `ah` with the Developer ID, and fleet Macs install that copy at
 `/Library/Application Support/Agent Harbor/fleet-cli/<revision>/`
-([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved), ☐ not implemented). `just sign-macos-cli`
+([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved), ☐ not implemented). `just sign-macos-cli`
 stays the way to sign it on a developer Mac.
 
 **Installation.** The app is installed by copying it to `/Applications`. A
@@ -2466,7 +2766,7 @@ sudo ditto "/tmp/agent-harbor-app/Applications/Agent Harbor.app" "/Applications/
 
 Fleet Macs install the CI-signed bundle of the pinned revision the same way,
 by `ditto` into `/Applications`, after checking the hash the pin records for
-its zip and unpacking it ([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved), items 7 and 8); the
+its zip and unpacking it ([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved), items 7 and 8); the
 commands above and the snippet below show the ad-hoc store output, which is
 what a host without the signed bundle installs ☐ (the fleet's installers
 still copy the store output until PKG-AREQ7 is implemented).
@@ -2603,7 +2903,7 @@ is signed with the same identity in the same CI step (it then needs no record)
 or the daemon's rule is changed to honour the record next to a team. The
 decision of 2026-11-21 names the app only.
 _Settled 2026-11-22_ by the operator
-([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved), items 5, 8 and 10): the same CI step signs
+([PKG-AREQ9](#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved), items 5, 8 and 10): the same CI step signs
 and notarizes the standalone `ah` with the team identity, and the daemon's
 rule is not changed. The step signs that `ah` first and then writes the
 record, naming `/Library/Application Support/Agent Harbor/fleet-cli/<revision>/bin/.ah-wrapped`
@@ -2740,6 +3040,21 @@ ah-fs-snapshots-daemon start
    /Library/Application Support/Agent Harbor/privileged/versions/<version>/
    ```
    The directory is root-owned and not removed by app-bundle replacement.
+   The daemon is copied from the bundle's `cli/ah-fs-snapshots-daemon`, the
+   one binary both macOS bundles ship (each bundle is one architecture, so
+   there is no arch-suffixed copy), to `bin/ah-fs-snapshots-daemon`, with the
+   bundle's loader-relative dylib closure `cli/lib`, when there is one, as
+   `bin/lib`. `install` never writes inside the app bundle: the bundle is
+   signed, and a changed file in it makes `codesign --verify --deep --strict`
+   reject it (PKG-AREQ7 item 3, PKG-AREQ8). <!-- Amended 2026-11-23 with the
+   fix of issues/2026-11-23-the-privileged-daemons-macos-installer-needs-an-arch-suffixed-binary-no-bundle-ships-and-rewrites-the-signed-bundle.org:
+   the installer replaced the bundle's daemon with a symlink to an
+   arch-suffixed file no bundle ships. M4-A1 (this § LaunchDaemon
+   Installation as amended by BPP-M4 (c), 4bfae60bc24: the copy without an
+   arch suffix with cli/lib, no write inside the signed bundle, bootout of a
+   loaded daemon before the bootstrap, a failed start fails the install,
+   older staged versions removed, the corrected security note):
+   Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 3. Atomically update the privileged `current` pointer.
 4. Copy plist from app bundle to system location. The plist `ProgramArguments`
    point at the privileged stable launcher or current pointer, not directly at
@@ -2759,8 +3074,15 @@ ah-fs-snapshots-daemon start
    ```bash
    launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist
    ```
-   Falls back to legacy `launchctl load` on older macOS versions.
-7. Wait for daemon socket to appear (verify successful start)
+   Falls back to legacy `launchctl load` on older macOS versions. A daemon
+   that is already loaded is booted out first
+   (`launchctl bootout system/com.agentharbor.daemon`, waiting until launchd
+   has dropped it), so a reinstall runs the newly staged version and plist;
+   `bootstrap` of a loaded service only answers "already loaded".
+7. Wait until launchd runs the daemon and its socket exists (verify
+   successful start); a daemon that does not run within 30 seconds fails
+   the install. Then remove the other versions under
+   `privileged/versions/`, which nothing runs any more.
 8. Exit with code 0 on success, non-zero on failure with descriptive stderr
 
 **2. Electron App Detection and Installation**
@@ -2881,7 +3203,8 @@ sudo rm /Library/LaunchDaemons/com.agentharbor.daemon.plist
 
 - Installation only works when app is in `/Applications/` (prevent malicious copies)
 - Daemon binary verifies its own path before installing
-- LaunchDaemon plist has hardcoded path to app bundle (can't be hijacked)
+- LaunchDaemon plist has a hardcoded path to the root-owned staged copy
+  (`privileged/current/bin/ah-fs-snapshots-daemon`), which a user cannot replace
 - osascript shows standard macOS authentication dialog (user sees what's being run)
 
 **Daemon safety:**
@@ -3096,6 +3419,15 @@ The script is an implementation of this specification—when this spec changes, 
 | macOS on Apple Silicon                                                                                                                   | [macOS (DMG/App Bundle)](#macos-dmgapp-bundle)                                                                           |
 | Windows 10 22H2 or later, Windows 11, Windows Server 2022 or later, on x64, or on arm64 once arm64 is released                           | [Windows Install Script](#windows-install-script): the signed MSI from channel 3                                         |
 | Linux on another architecture, an unsupported distribution, an Intel Mac, an older Windows or Windows on arm64 (until arm64 is released) | Stops before any change and prints the routes that exist ([Native Installation Flow](#native-installation-flow), step 1) |
+
+The POSIX script run on Windows, under Git Bash, MSYS2 or Cygwin (`uname -s`
+`MINGW*`, `MSYS*` or `CYGWIN*`), installs nothing: before any change, and
+before it looks for bash, it stops with exit status 1 and prints
+`On Windows, run in PowerShell: irm https://install.agent-harbor.com/windows | iex`.
+
+<!-- IS-M11, the draft's Hosting item 6 (bpp-is-m11-powershell-installer-spec-draft.md
+§3), with Cygwin added. Amendment AM2 (exit status 1 and the PowerShell line),
+approved by Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md). -->
 
 **Options:**
 
@@ -3566,6 +3898,17 @@ the same whatever the response's decoding.
      script, and a valid, timestamped Authenticode signature whose subject `O=`
      is WinFsp's publisher (`NAVIMATICS LLC`), pinned in the script too. A
      download that fails either check stops with exit status 1, as in step 6.
+     So does a download that cannot be fetched at all (GitHub unreachable, or
+     an HTTP error, after the retries of step 3): nothing has been installed
+     yet, and an Agent Harbor without its driver is not the installation the
+     user asked for. The message names the URL and the reason, and
+     <https://winfsp.dev/> for a manual install.
+     <!-- R3 (a), Approved by Zahary Karadjov, 2026-11-23
+     (bpp-is-m11-review-question.md): exit 1, over the draft's warn and
+     continue. Declining, and a failed or declined elevated install, still
+     warn and continue (below). The message's wording (it names the URL, the
+     reason and https://winfsp.dev/) is amendment AM3, approved by
+     Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md). -->
    - It runs `msiexec /i <winfsp.msi> /qn /norestart /l*v <log>` through
      `Start-Process -Verb RunAs -Wait`, which is the one UAC prompt. If the
      prompt is declined or the install fails, the script warns and continues.
@@ -3582,6 +3925,8 @@ the same whatever the response's decoding.
    runs as `SYSTEM` and reads the package from there. Before
    that, check for 2 GB free on that drive and on the drive of
    `%LOCALAPPDATA%`. Then:
+   <!-- R5, Approved by Zahary Karadjov, 2026-11-23: SYSTEM and Administrators
+   in the ACL (an owner-only ACL would likely make msiexec fail with 2203). -->
    - **SHA-256.** `Get-FileHash -Algorithm SHA256` must equal the line from
      step 3. A mismatch stops with exit status 1: "The download does not match
      its published checksum. Nothing was installed." The file is deleted.
@@ -3675,6 +4020,8 @@ Production (`release.yml` `generate-install-script`) carries it only once
 is set; until then it bundles `--without-windows`, because `/windows` would
 only answer with the script's own refusal.
 
+<!-- R4, Approved by Zahary Karadjov, 2026-11-23: this Hosting paragraph. -->
+
 **Exit status:** `0` installed, upgraded, already current, or left as it was
 on request (including `-DryRun`); `1` failed, unsupported, or refused
 verification; `2` an unknown argument or an invalid `-Version`.
@@ -3710,6 +4057,7 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
 - An installed command fails verification
 - Cannot create /Applications directory (macOS)
 - Windows: a download whose SHA-256 differs from `SHA256SUMS`, or whose Authenticode signature is not valid, timestamped and Agent Harbor's
+- Windows: the WinFsp download cannot be fetched, or fails its SHA-256 or signature check (exit status 1 before anything is installed)
 - Windows: Constrained Language Mode, `SYSTEM`, a per-machine or newer installation, `msiexec` failing
 
 **Non-critical errors** (warn and continue):
@@ -3717,7 +4065,7 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
 - Daemon installation fails → User can install manually later
 - tmux installation fails → User can install manually
 - GUI launch fails → Print manual launch instructions
-- Windows: WinFsp declined or its installation fails → warned, with the URL, in the completion message
+- Windows: WinFsp declined, its UAC prompt declined, or its `msiexec` fails → warned, with the URL, in the completion message
 
 **Idempotency:**
 
@@ -3733,8 +4081,11 @@ This prevents redundant daemon installation and FSKit activation prompts for ins
   into `sh` as users run it, installs from unsigned test repositories built from the run's packages, in
   the production layout, on Ubuntu, Debian, Fedora, Rocky Linux, Arch and Alpine. `ah --version`,
   `oq --version` and `ah --help` then work.
-- `nix-ci.yml` `test-distro` (`tests/install-script-distro-test/`): a branch's bundle against the
+- `install-script-distro-test.yml` (`tests/install-script-distro-test/`): a branch's bundle against the
   production repositories, on each listed distribution, with the expected outcome per distribution.
+  It installs the full `agent-harbor` with its desktop dependencies, so it runs nightly (on `dev`)
+  and in every release dry run (release.yml calls it), and not on every pull request (operator
+  decision H2 (a), Zahary Karadjov, 2026-11-25).
 - Unit tests of the bundle, with fake package managers (`just test-install-script-posix-entry`,
   `-one-dispatcher`, `-distro-detection`, `-repo-lines`, `-prerequisites`, `-rerun`, `-dry-run`,
   `-verify`, `-nix-route`): the POSIX entry under dash, busybox `sh` and bash, the route and the exact
@@ -3993,9 +4344,13 @@ switches on with the secrets: the first step of each Windows release job
   or the job fails.
 - A release tag with only some of them fails at once, instead of skipping
   signing.
+  <!-- R1, Approved by Zahary Karadjov, 2026-11-23. -->
 - A release tag with none builds unsigned installers, with a warning, and does
   not publish them on channel 3. This is the state until the certificate
   exists.
+  <!-- R2, Approved by Zahary Karadjov, 2026-11-23: warn and publish nothing,
+  instead of W10's "fails when the endpoint is unset", per the operator's
+  "have everything else prepared". -->
 - Dry runs and other dispatches sign exactly when `AZURE_CODE_SIGNING_ENDPOINT`
   is set, as before.
 
@@ -4028,6 +4383,19 @@ Both installers install the one Agent Harbor package: the Electron app with the 
 core in `resources\cli\` (`ah.exe`, `oq.exe`, `ah-background.exe`, …). There is no
 CLI-only Windows installer (PKG-AREQ10).
 
+The MSI appends that `resources\cli\` directory to the user's `Path`
+(`HKCU\Environment`), so `ah` runs in a new terminal, and its uninstall removes
+the entry. The `msiProjectCreated` hook `build-resources/msiWinFsp.cjs` adds it
+to the generated WiX project as a component of the product feature, with an
+`<Environment>` element (`System="no"`, `Part="last"`, `Permanent="no"`) and an
+`HKCU` key path. The NSIS installer does not change `Path`.
+
+<!-- WQ8, Approved by Zahary Karadjov, 2026-11-21: "the MSI doesn't put ah on
+PATH. Fix that in the MSI"; until it is on PATH, the install script's
+completion message prints the full path. The text above, which writes WQ8
+down (the MSI adds resources\cli to the user Path; NSIS does not), is
+amendment AM4, approved by Zahary Karadjov on 2026-11-25 (bpp-answers-2026-11-25.md). -->
+
 Auto-updates use electron-builder's GitHub provider (configured in the
 top-level `publish:` block). The same release asset stream serves macOS,
 Linux AppImage, and Windows NSIS/MSI. Auto-update completion must activate the
@@ -4040,7 +4408,7 @@ force-close active runner processes.
 | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `electron-app/electron-builder.yml` (`win:`/`nsis:`/`msi:`)                     | Windows packaging config — NSIS + MSI targets, extraResources                                                                             |
 | `electron-app/build-resources/installer.nsh`                                    | NSIS include script — WinFsp prerequisite check                                                                                           |
-| `electron-app/build-resources/msiWinFsp.cjs`                                    | MSI `msiProjectCreated` hook — injects the WinFsp check into the WiX project                                                              |
+| `electron-app/build-resources/msiWinFsp.cjs`                                    | MSI `msiProjectCreated` hook — injects the WinFsp check and the user `Path` entry into the WiX project                                    |
 | `electron-app/build-resources/customSign.cjs`                                   | Production code-signing hook (Azure Artifact Signing)                                                                                     |
 | `scripts/sign-windows-local.sh`                                                 | Local build + sign + verify pipeline                                                                                                      |
 | `crates/ah-sandbox-windows-e2e-tests/tests/windows_packaging_contract_tests.rs` | Locked-in spec contract — installer payload, NSIS/MSI prerequisite checks, voice assets, sign hook, publish                               |
@@ -4144,6 +4512,24 @@ The host app entitlements include Electron-specific exceptions for the V8 JavaSc
 | Entitlement                             | Purpose                                                                         |
 | --------------------------------------- | ------------------------------------------------------------------------------- |
 | `com.apple.security.device.audio-input` | Hold-to-talk records in process; the hardened runtime denies the mic without it |
+
+**Bundled Claude Code** (`electron-app/build-resources/entitlements.mac.claude-code.plist`,
+scoped to `Contents/Resources/cli/claude-code-acp-runtime/claude`; see "Bundled
+AI agents" under [macOS App Bundle Structure](#macos-app-bundle-structure)).
+Signing the app replaces Anthropic's signature on that executable, so it gets
+the set Anthropic signs it with (read from the darwin-arm64 Claude Code
+2.1.322's code signature):
+
+| Entitlement                                              | Purpose                                                   |
+| -------------------------------------------------------- | --------------------------------------------------------- |
+| `com.apple.security.cs.allow-jit`                        | JavaScriptCore's JIT (Claude Code is a Bun executable)    |
+| `com.apple.security.cs.allow-unsigned-executable-memory` | JavaScriptCore's executable memory                        |
+| `com.apple.security.cs.disable-library-validation`       | Loading native modules that our team did not sign         |
+| `com.apple.security.device.audio-input`                  | Claude Code's voice input; the hardened runtime denies it |
+| `com.apple.security.automation.apple-events`             | Claude Code's AppleScript automation                      |
+
+<!-- K1-A2 (the "Bundled Claude Code" entitlements file and table):
+Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
 
 The `system-extension.install` entitlement is **restricted** — it requires explicit
 approval from Apple before it can be included in a Developer ID provisioning profile.
@@ -4310,6 +4696,49 @@ a package cannot ship without them, whichever recipe produced it.
 A Nix output that a release recipe copies stays rooted until the copy has finished
 (`scripts/lib/nix-gc-roots.sh`). Any Nix command on the host can start an automatic
 garbage collection, and an output with no root does not survive one.
+
+### Version and revision stamp
+
+<!-- BPP-M2w (c2), option (c). Text approved by Zahary Karadjov on 2026-11-25
+(bpp-answers-2026-11-25.md; bpp-m2w-c2-version-stamp-question.md). Amended
+with the implementation, 2026-11-25, and reported to the operator: in
+"Checked", a dry run's expected version is the version the job built at
+(`0.0.0-dev` only for the macOS app; the Linux and Windows apps build at
+`electron-app/package.json`'s version), where the approved text said
+`0.0.0-dev` for every dry run; and in "Revision", the electron-builder stamp
+is set by the `beforePack` hook rather than on each recipe's command line,
+because electron-builder's argument parser turns an all-digit revision into
+a number. -->
+
+Every Electron release target reports the release version and the source revision it
+was built from: the macOS app (electron-builder and Nix-built), Windows x64 and arm64,
+and Linux x64 and arm64. The Background Process status, its problem reports, the
+Health window and the About text all show the same value, `<version> (<revision>)`.
+
+- **Version.** The main process reads it with `app.getVersion()`, which is the
+  `version` of the packaged app's `package.json`. That is `electron-app/package.json`,
+  which the release bump sets and which must equal the Cargo workspace version. A
+  release dry run from a branch builds the macOS app at `0.0.0-dev`, and says so.
+  The macOS recipe passes that version to electron-builder as `extraMetadata`, so
+  it too edits no tracked file.
+- **Revision.** The 12-character commit the build was made from. It is written into
+  the packaged app's `package.json` as `agentHarbor.revision` when the app is packaged:
+  by electron-builder's `extraMetadata` in every electron-builder recipe, and by
+  `nix/macos-app.nix`, from the same revision it stamps into Info.plist as
+  `AgentHarborSourceRevision`. A development run that has no packaged value reports
+  `unknown`. The electron-builder stamp is set by the `beforePack` hook
+  (`electron-app/build-resources/source-revision.cjs`), which every recipe passes
+  through. It takes `AH_SOURCE_REVISION` when that is set, and otherwise git's `HEAD`,
+  and refuses to package when it gets no commit. The Nix-built app carries the stamp
+  only when it is built from a clean commit.
+- **No build edits a tracked file to stamp it.** Release-channel outputs refuse a dirty
+  tree, so a stamp written into the source tree could only come after the last of them.
+  The main-process bundle carries no version or revision, so it stays cacheable.
+- **Checked.** The release jobs read the stamp back from the packaged app
+  (`scripts/check-electron-app-stamp.py`): the version must equal the tag, or in a dry
+  run the version the job built at (`0.0.0-dev` for the macOS app,
+  `electron-app/package.json`'s for the others), and the revision must be the job's
+  commit. A mismatch or `unknown` fails the job.
 
 ### The AppImage runtime and the electron-builder toolset
 
@@ -4490,7 +4919,8 @@ the post-build check stay, so the runtime keeps a known source.
 | `scripts/build-dmg.sh`                                        | DMG creation with drag-to-Applications layout                                |
 | `scripts/notarize-local.sh`                                   | Local notarization pipeline (rcodesign)                                      |
 | `scripts/verify-macos-signing.sh`                             | Signing and notarization verification                                        |
-| `.github/workflows/nix-ci.yml`                                | Install-script previews (per branch) and the distribution test               |
+| `.github/workflows/nix-ci.yml`                                | Install-script previews (per branch)                                         |
+| `.github/workflows/install-script-distro-test.yml`            | The install script's distribution test, nightly and on dry runs              |
 | `scripts/nix-pkg-build.sh`                                    | Unified Nix build/eval/stats/metadata/comment helper used by CI              |
 | `scripts/bundle-install-script.sh`                            | Bundles `install/` behind a POSIX `sh` entry, with build provenance          |
 | `.github/workflows/release.yml`                               | CI release pipeline (all platforms)                                          |

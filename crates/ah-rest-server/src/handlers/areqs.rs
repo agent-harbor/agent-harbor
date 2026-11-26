@@ -6,15 +6,20 @@
 //! § Approving, rewording and rejecting).
 //!
 //! The ledger is the server's [`crate::areq_ledger::AreqLedgerService`].
-//! Reword, approve and reject write the proposal's record and recompute, so
-//! the response already shows the new stage. They need the operator's
-//! authority (an organization `owner` or `operator`): the Manager may not
-//! approve (`FM-AREQ41`; "approval is the operator's").
+//! Edit, approve and reject edit the card in its spec file
+//! (`ah_areq_ledger::writes`): each prepares one commit on a branch
+//! `areq/<kind>-<id>`, which the ledger reads, so the response already shows
+//! the new stage, with `approval.landing` `pending` until `ah agent areq
+//! land` pushes it. The server never pushes and never commits to a
+//! mainline. These need the operator's authority (an organization `owner`
+//! or `operator`): the Manager may not approve (`FM-AREQ41`; "approval is
+//! the operator's").
 
 use std::sync::Arc;
 
 use ah_areq_ledger::AreqFilter;
-use ah_areq_ledger::ops;
+use ah_areq_ledger::card::Person;
+use ah_areq_ledger::writes::{self, Decision};
 use ah_rest_api_contract::areq_ledger::{
     AreqEntry, AreqListResponse, AreqRejectRequest, AreqRewordRequest, AreqStage,
 };
@@ -25,7 +30,6 @@ use axum::{Extension, Json};
 use chrono::Utc;
 use serde::de::DeserializeOwned;
 
-use crate::areq_ledger::record_key;
 use crate::error::{ServerError, ServerResult};
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
@@ -54,6 +58,8 @@ pub fn parse_filter(raw: Option<&str>) -> ServerResult<AreqFilter> {
             "repo" => filter.repo = Some(value.into_owned()),
             "conversation" => filter.conversation = Some(value.into_owned()),
             "undelivered" => filter.undelivered = flag("undelivered", &value)?,
+            "approvedByPolicy" => filter.approved_by_policy = flag("approvedByPolicy", &value)?,
+            "branch" => filter.branch = Some(value.into_owned()),
             "stuck" => filter.stuck = flag("stuck", &value)?,
             "global" => filter.global = flag("global", &value)?,
             "q" => filter.query = Some(value.into_owned()).filter(|q| !q.trim().is_empty()),
@@ -137,13 +143,44 @@ fn optional_body<T: DeserializeOwned + Default>(body: &Bytes) -> ServerResult<T>
         .map_err(|e| ServerError::BadRequest(format!("invalid JSON body: {e}")))
 }
 
-/// The entry `key` names after a write, from the recomputed ledger. An
-/// approved proposal keeps its key until its spec edit lands.
+/// The entry `key` names after a write, from the recomputed ledger.
 fn after_write(ledger: &Arc<AreqListResponse>, key: &str) -> ServerResult<Json<AreqEntry>> {
     Ok(Json(find(ledger, key)?))
 }
 
-/// `PATCH /api/v1/areqs/{key}`: reword a proposed AREQ.
+/// The operator, as an approval names them: the authenticated user, else
+/// (a local single-user daemon, which authenticates no user) the host's
+/// user. A workspace with one user and no `[org]` section records the
+/// person alone (`FM-AREQ50`).
+fn operator_person(principal: &AuthenticatedTenantPrincipal) -> Person {
+    let person = principal
+        .user_id
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| std::env::var("USER").ok().filter(|u| !u.trim().is_empty()))
+        .unwrap_or_else(|| "operator".to_string());
+    Person { person, role: None }
+}
+
+/// Prepare `decision` on `key` and answer with the recomputed entry.
+async fn decide(
+    state: &AppState,
+    key: String,
+    decision: Decision,
+    by: String,
+) -> ServerResult<Json<AreqEntry>> {
+    let card = key.clone();
+    let (prepared, ledger) = state
+        .config
+        .areq_ledger
+        .write(move |_, input| writes::decide(input, &card, decision, &by, Utc::now()))
+        .await?;
+    tracing::info!(key = %key, branch = %prepared.branch, target = %prepared.target, "AREQ write prepared");
+    after_write(&ledger, &key)
+}
+
+/// `PATCH /api/v1/areqs/{key}`: edit a proposed or agent-added AREQ's
+/// title or text inline.
 pub async fn reword_areq(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthenticatedTenantPrincipal>,
@@ -152,18 +189,17 @@ pub async fn reword_areq(
     Json(body): Json<AreqRewordRequest>,
 ) -> ServerResult<Json<AreqEntry>> {
     require_operator(&principal, &headers)?;
-    let record = record_key(&key).map_err(crate::areq_ledger::op_error)?;
-    let (_, ledger) = state
-        .config
-        .areq_ledger
-        .write(move |root, _| {
-            ops::reword(root, &record, body.title.as_deref(), body.text.as_deref())
-        })
-        .await?;
-    after_write(&ledger, &key)
+    let by = operator_person(&principal).person;
+    let decision = Decision::Edit {
+        title: body.title,
+        text: body.text,
+    };
+    decide(&state, key, decision, by).await
 }
 
-/// `POST /api/v1/areqs/{key}/approve`, optionally as reworded.
+/// `POST /api/v1/areqs/{key}/approve`, optionally as edited: the card's
+/// marker flips in place to `[status:approved] [origin:developer]
+/// [approved-by:<person>]`.
 pub async fn approve_areq(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthenticatedTenantPrincipal>,
@@ -173,31 +209,14 @@ pub async fn approve_areq(
 ) -> ServerResult<Json<AreqEntry>> {
     require_operator(&principal, &headers)?;
     let reword: AreqRewordRequest = optional_body(&body)?;
-    let record = record_key(&key).map_err(crate::areq_ledger::op_error)?;
-    let (_, ledger) = state
-        .config
-        .areq_ledger
-        .write(move |root, input| {
-            let approved = ops::approve(
-                root,
-                input,
-                &record,
-                reword.title.as_deref(),
-                reword.text.as_deref(),
-                Utc::now(),
-            )?;
-            // Prepare the spec edit on its branch now (a local commit, no
-            // push); `ah agent areq land` hands it to the landing queue or a
-            // pull request. A failure is shown on the AREQ, and the approval
-            // stands.
-            if let Err(error) = ah_areq_ledger::landing::prepare(root, input, &approved.key) {
-                tracing::warn!(key = %approved.key.ledger_key(), %error, "could not prepare the approved AREQ's spec edit");
-                ah_areq_ledger::landing::note_failure(root, &approved.key, &error.to_string())?;
-            }
-            Ok(approved)
-        })
-        .await?;
-    after_write(&ledger, &key)
+    let person = operator_person(&principal);
+    let by = person.person.clone();
+    let decision = Decision::Approve {
+        by: person,
+        title: reword.title,
+        text: reword.text,
+    };
+    decide(&state, key, decision, by).await
 }
 
 /// `POST /api/v1/areqs/{key}/reject`
@@ -210,41 +229,43 @@ pub async fn reject_areq(
 ) -> ServerResult<Json<AreqEntry>> {
     require_operator(&principal, &headers)?;
     let request: AreqRejectRequest = optional_body(&body)?;
-    let record = record_key(&key).map_err(crate::areq_ledger::op_error)?;
-    let (_, ledger) = state
-        .config
-        .areq_ledger
-        .write(move |root, _| ops::reject(root, &record, request.reason.as_deref(), Utc::now()))
-        .await?;
-    after_write(&ledger, &key)
+    let by = operator_person(&principal).person;
+    decide(
+        &state,
+        key,
+        Decision::Reject {
+            reason: request.reason,
+        },
+        by,
+    )
+    .await
 }
 
 #[derive(Debug, serde::Deserialize)]
-pub struct InitiativesQuery {
-    /// `active` (the default: initiatives with a running or planned
-    /// campaign) or `all`.
+pub struct ActiveBranchesQuery {
+    /// `active` (the default: branches with a running or planned campaign
+    /// or a live session) or `all`.
     pub state: Option<String>,
 }
 
-/// `GET /api/v1/initiatives`: initiatives with per-campaign progress
-/// (`specs/WebUI-PRD.md` `WHOME-AREQ2` item 2).
-pub async fn list_initiatives(
+/// `GET /api/v1/active-branches`, and its deprecated alias
+/// `GET /api/v1/initiatives` (`specs/REST-Service/API.md` § Active
+/// branches): each active branch with per-campaign progress.
+pub async fn list_active_branches(
     State(state): State<AppState>,
-    axum::extract::Query(query): axum::extract::Query<InitiativesQuery>,
-) -> ServerResult<Json<ah_rest_api_contract::areq_ledger::InitiativeListResponse>> {
-    use ah_rest_api_contract::areq_ledger::CampaignState;
-    let mut response = state.config.areq_ledger.initiatives().await?;
-    match query.state.as_deref() {
-        None | Some("") | Some("active") => {
-            response.items.retain(|i| i.state != CampaignState::Completed);
-        }
-        Some("all") => {}
+    axum::extract::Query(query): axum::extract::Query<ActiveBranchesQuery>,
+) -> ServerResult<Json<ah_rest_api_contract::areq_ledger::ActiveBranchListResponse>> {
+    use ah_areq_ledger::active_branches::BranchStates;
+    let states = match query.state.as_deref() {
+        None | Some("") | Some("active") => BranchStates::Active,
+        Some("all") => BranchStates::All,
         Some(other) => {
             return Err(ServerError::BadRequest(format!(
                 "`state` is active or all, not `{other}`"
             )));
         }
-    }
+    };
+    let response = state.config.areq_ledger.active_branches(states).await?;
     Ok(Json(response))
 }
 
@@ -255,9 +276,11 @@ mod tests {
     #[test]
     fn filters_parse_repeated_and_comma_separated_stages() {
         let filter = parse_filter(Some(
-            "stage=proposed&stage=approved,planned&undelivered=true&repo=a&q=ledger",
+            "stage=proposed&stage=approved,planned&undelivered=true&repo=a&q=ledger&approvedByPolicy=true&branch=manager-ux",
         ))
         .unwrap();
+        assert!(filter.approved_by_policy);
+        assert_eq!(filter.branch.as_deref(), Some("manager-ux"));
         assert_eq!(
             filter.stages,
             vec![AreqStage::Proposed, AreqStage::Approved, AreqStage::Planned]

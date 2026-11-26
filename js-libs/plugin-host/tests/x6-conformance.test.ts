@@ -27,8 +27,10 @@ describe('X6 conformance harness', () => {
     // Minor 1: `slot/upsert` and the manifest's slot `location`.
     // Minor 2: the optional `span` placement hint and plugin options.
     // Minor 3: the `sessions.read` capability's `sessions/query` / `sessions/result`.
-    // Minor 4: core providers (`service/invoke` to the core's `forge.provider`).
-    expect(CONTRACT_MINOR).toBe(4);
+    // Minor 4: per-viewer status row content (`session` and `view` on
+    // `contribution/open`, `viewer` on `contribution/close`).
+    // Minor 5: core providers (`service/invoke` to the core's `forge.provider`).
+    expect(CONTRACT_MINOR).toBe(5);
     expect(FROZEN_EXTENSION_POINTS).toEqual(['panel', 'inbox-item', 'activity-feed', 'slot']);
     expect(FROZEN_SERVICE_INTERFACES).toEqual([
       ['forge.provider', 1],

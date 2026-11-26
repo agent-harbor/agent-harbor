@@ -724,6 +724,25 @@ indexed`); its status stays `ok`. A daemon that does not answer leaves it
 `unknown`, a daemon that is not running `not-applicable`, both without a
 finding.
 
+**Browser automation host (`automation-host`, added 2026-11-23, milestone
+BPP-M2p).** `ah` starts without the Electron app, so this check lists what a
+command that needs the automation host would fail on
+([Packaging.md § Package Hierarchy](../Packaging.md#package-hierarchy), last
+paragraph: "`ah health` lists the same"). It resolves the app exactly as those
+commands do, then runs the dynamic loader's listing (`ldd`, else the glibc
+loader's `--list`) on it, and checks for a display; it starts nothing else. Each
+problem is a `warning` finding with remedy text and no fix action (the remedy is
+a package install), and the check's status is `warning` while any is present:
+`automation-host.app-missing` (no app: it is part of the `agent-harbor` package
+on Linux, the DMG or cask on macOS, the MSI on Windows),
+`automation-host.library-missing` (Linux; the summary names each library the
+loader cannot find) and `automation-host.sway-missing` (Linux; neither
+`WAYLAND_DISPLAY` nor `DISPLAY` is set and neither `sway` nor the `weston`
+fallback is on `PATH`). A command that needs the host fails with the same text.
+
+<!-- M2P-A2 (the `automation-host` check and its three issue ids):
+Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+
 **Daemon resource pressure (`daemon.fd-pressure`, `daemon.udp-sockets`,
 `daemon.host-udp-pressure`).** The `daemon` check also reports whether the
 daemon is leaking descriptors, so a fleet check-in sees a leak days before it
@@ -814,7 +833,7 @@ the daemon, not the CLI, performs desktop input and capture, and the user grants
 
 - **The grant state is the daemon's.** The `desktop` check sends
   `DesktopGrants` to the daemon and reports the daemon's snapshot
-  (`accessibility`, `screen-recording`, `holder`, `eligible`). The CLI process
+  (`accessibility`, `screen-recording`, `holder`). The CLI process
   never calls `AXIsProcessTrustedWithOptions` or `CGPreflightScreenCaptureAccess`
   for this purpose, so the answer is the same from any terminal, from tmux and
   from a script.
