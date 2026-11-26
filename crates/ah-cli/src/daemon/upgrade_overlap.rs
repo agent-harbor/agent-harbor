@@ -176,6 +176,11 @@ pub(crate) fn spawn_activation_successor(
         cmd.env("AH_RUNTIME_VERSION", store_name).env("AH_RUNNER_VERSION", store_name);
     }
 
+    // The predecessor's `task_manager_sock`, the field every build writes and
+    // reads: for an `AH_HOME` daemon the transition path
+    // `$AH_HOME/task-manager.sock`. A successor that knows
+    // `$AH_HOME/run/` serves that path and binds `run/` too; an older one
+    // serves the path alone (`specs/Auto-Daemonization.md` AD-AREQ10).
     if let Some(task_manager_sock) = successor.existing.task_manager_sock.as_ref() {
         cmd.arg("--task-manager-sock").arg(task_manager_sock);
     } else {

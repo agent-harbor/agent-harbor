@@ -1,0 +1,194 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+"""VUC-D1.4: the cascaded talker (cascade.py): STT -> a chat model -> TTS,
+behind the conductor's talker interface, so the conductor runs it exactly as
+it runs the speech-to-speech talker.
+
+Doubles, and why each is justified: the three services are local aiohttp
+stubs that speak the same OpenAI-style HTTP the real ones do
+(POST /v1/audio/transcriptions, /v1/chat/completions with server-sent
+events, /v1/audio/speech returning raw PCM). The real ones run on the GPU
+servers, which no automated test may use; what is under test is the talker's
+event stream, its pipelining, cancel, and what it sends, all of which the
+stubs record. Nothing is played.
+"""
+
+import asyncio
+import json
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from cascade import CascadedTalker
+
+PCM_PER_CHAR = 480  # bytes of 24 kHz PCM16 the TTS stub returns per character (10 ms)
+
+
+class Stubs:
+    def __init__(self, heard="What failed?", reply="It was the test step. Let me check the rest.",
+                 tts_delay=0.0, chat_delay=0.0):
+        self.heard, self.reply = heard, reply
+        self.tts_delay, self.chat_delay = tts_delay, chat_delay
+        self.stt_bodies, self.chat_bodies, self.tts_texts = [], [], []
+
+    async def stt(self, request):
+        data = await request.post()
+        self.stt_bodies.append({k: (v if isinstance(v, str) else "<file>") for k, v in data.items()})
+        return web.json_response({"text": self.heard})
+
+    async def chat(self, request):
+        body = await request.json()
+        self.chat_bodies.append(body)
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        for word in self.reply.split(" "):
+            await asyncio.sleep(self.chat_delay)
+            chunk = {"choices": [{"delta": {"content": word + " "}}]}
+            await resp.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        await resp.write(b"data: [DONE]\n\n")
+        return resp
+
+    async def tts(self, request):
+        body = await request.json()
+        self.tts_texts.append(body["input"])
+        assert body["response_format"] == "pcm"
+        resp = web.StreamResponse(headers={"Content-Type": "audio/pcm"})
+        await resp.prepare(request)
+        pcm = b"\x01\x00" * (PCM_PER_CHAR // 2) * len(body["input"])
+        for i in range(0, len(pcm), 4801):  # odd-sized chunks: the talker keeps samples whole
+            await asyncio.sleep(self.tts_delay)
+            await resp.write(pcm[i:i + 4801])
+        return resp
+
+    async def __aenter__(self):
+        app = web.Application()
+        app.router.add_post("/v1/audio/transcriptions", self.stt)
+        app.router.add_post("/v1/chat/completions", self.chat)
+        app.router.add_post("/v1/audio/speech", self.tts)
+        self.server = TestServer(app)
+        await self.server.start_server()
+        base = str(self.server.make_url("")).rstrip("/")
+        self.talker = CascadedTalker(stt_url=base, llm_url=f"{base}/v1", tts_url=f"{base}/v1",
+                                     instructions="You are Harbor.")
+        await self.talker.connect()
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.talker.close()
+        await self.server.close()
+
+
+async def collect(talker, until="response_done", timeout=10):
+    seen = []
+    async with asyncio.timeout(timeout):
+        async for ev in talker.events():
+            seen.append(ev)
+            if ev.kind == until:
+                return seen
+    raise AssertionError(f"no {until}")
+
+
+async def test_vuc_d1_cascade_turn_events_match_the_realtime_talker():
+    async with Stubs() as s:
+        t = s.talker
+        await t.begin_user_audio()
+        await t.append(b"\0\0" * 16000)  # 1 s of 16 kHz
+        await t.commit_and_respond()
+        seen = await collect(t)
+        kinds = [e.kind for e in seen if e.kind != "ready"]  # "ready": connected, as RealtimeTalker reports it
+        assert kinds[0] == "committed" and "response_started" in kinds and kinds[-1] == "response_done"
+        assert seen[-1].status == "completed"
+        rid = next(e.response_id for e in seen if e.kind == "response_started")
+        audio = [e for e in seen if e.kind == "audio"]
+        assert audio and all(e.response_id == rid and len(e.audio) % 2 == 0 for e in audio)
+        text = "".join(e.text for e in seen if e.kind == "transcript")
+        assert text.split() == s.reply.split()
+        # Sentence by sentence: the first sentence's audio does not wait for the whole reply.
+        assert s.tts_texts == ["It was the test step.", "Let me check the rest."]
+        assert sum(len(e.audio) for e in audio) == PCM_PER_CHAR * sum(len(x) for x in s.tts_texts)
+        # The chat model got the instructions and the user's transcribed words, thinking off.
+        body = s.chat_bodies[0]
+        assert body["stream"] is True
+        assert body["messages"][0] == {"role": "system", "content": "You are Harbor."}
+        assert body["messages"][-1] == {"role": "user", "content": "What failed?"}
+        assert body["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+async def test_vuc_d1_cascade_system_items_reach_the_model_as_notes():
+    async with Stubs() as s:
+        t = s.talker
+        await t.inject_text("[call brief] Fixture summary.", role="system", respond=False)
+        await t.inject_text("[call opens] Speak first.", role="system", respond=True)
+        await collect(t)
+        messages = s.chat_bodies[0]["messages"]
+        # Only one system message, first: later system items become notes in user turns,
+        # as the speech-to-speech talker prefills them ("(System note: ...)").
+        assert [m["role"] for m in messages].count("system") == 1
+        assert messages[1:] == [
+            {"role": "user", "content": "(System note: [call brief] Fixture summary.)\n"
+                                        "(System note: [call opens] Speak first.)"}]
+        await t.inject_text("[from the agent] The test step timed out.", role="system", respond=True)
+        await collect(t)
+        last = s.chat_bodies[1]["messages"]
+        assert last[-2]["role"] == "assistant" and last[-2]["content"] == s.reply
+        assert last[-1] == {"role": "user", "content": "(System note: [from the agent] The test step timed out.)"}
+
+
+async def test_vuc_d1_cascade_cancel_stops_audio_at_once():
+    async with Stubs(tts_delay=0.05) as s:
+        t = s.talker
+        await t.inject_text("hello", role="user", respond=True)
+        seen = []
+        async with asyncio.timeout(10):
+            async for ev in t.events():
+                seen.append(ev)
+                if ev.kind == "audio":
+                    await t.cancel()
+                if ev.kind == "response_done":
+                    break
+        assert seen[-1].status == "cancelled"
+        after = seen[[e.kind for e in seen].index("audio") + 1:]
+        audio_after_cancel = [e for e in after if e.kind == "audio"]
+        assert len(audio_after_cancel) == 0
+        # What the model said so far stays in the conversation.
+        await t.inject_text("again", role="user", respond=True)
+        await collect(t)
+        assert s.chat_bodies[1]["messages"][-2]["role"] == "assistant"
+
+
+async def test_vuc_d1_cascade_refuses_a_second_response_like_realtime():
+    async with Stubs(chat_delay=0.05) as s:
+        t = s.talker
+        await t.inject_text("hello", role="user", respond=True)
+        await t.respond()
+        seen = await collect(t)
+        errors = [e for e in seen if e.kind == "error"]
+        assert errors and "active response" in errors[0].text
+        assert sum(e.kind == "response_started" for e in seen) == 1
+
+
+async def test_vuc_d1_cascade_empty_turn_gets_no_model_call():
+    async with Stubs(heard="") as s:
+        t = s.talker
+        await t.begin_user_audio()
+        await t.commit_and_respond()
+        seen = await collect(t)
+        assert seen[-1].kind == "response_done" and seen[-1].status == "completed"
+        assert s.chat_bodies == [] and not any(e.kind == "audio" for e in seen)
+
+
+@pytest.mark.parametrize("text, sentences", [
+    ("One. Two? Three!", ["One.", "Two?", "Three!"]),
+    ("Version 0.9 is out. Next.", ["Version 0.9 is out.", "Next."]),
+    ("No end", ["No end"]),
+])
+def test_vuc_d1_cascade_sentences(text, sentences):
+    from cascade import SentenceSplitter
+
+    split = SentenceSplitter()
+    out = []
+    for ch in text:
+        out += split.push(ch)
+    out += split.flush()
+    assert out == sentences

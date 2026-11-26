@@ -592,6 +592,7 @@ async fn scenario(
             priority: None,
             sub_session_supervisor: None,
             allowed_tools: None,
+            sandbox_ro_paths: Vec::new(),
         },
     )
     .expect("the contract launches");

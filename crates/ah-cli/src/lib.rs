@@ -90,6 +90,7 @@ pub mod grants;
 pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
+pub mod hook_fast_path;
 pub mod host_section_config;
 pub mod implement;
 pub mod inbox_cmd;

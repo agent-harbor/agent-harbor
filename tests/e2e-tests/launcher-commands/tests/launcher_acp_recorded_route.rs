@@ -269,6 +269,93 @@ fn test_a_recorded_acp_launch_beside_a_daemon_on_a_custom_socket_completes() {
     );
 }
 
+/// How long a sandboxed recorded ACP launch that reaches its daemon may take;
+/// well under the Harbor ACP wrapper's 120 s connect budget, which a launch
+/// whose wrapper cannot reach the socket it is handed waits out.
+#[cfg(target_os = "linux")] // Only the Linux sandbox cell uses it.
+const SANDBOXED_DIRECT_ROUTE_BUDGET: Duration = Duration::from_secs(90);
+
+/// A **sandboxed** recorded ACP launch beside a running `AH_HOME` daemon
+/// (`AH_HOME` set, no `AH_SOCKET_DIR`) completes, and the model the agent
+/// reported reaches the session over the direct route.
+///
+/// The fixture's `AH_HOME` is under the host `/tmp`, which the sandbox hides,
+/// and holds the agent's managed home (`$AH_HOME/agents/acp`), which the
+/// launch binds read-write.
+///
+/// The recorder is handed a socket of its own (as a local `ah task create`'s
+/// short-lived `tm-<pid>-<n>.sock` is), so the launch hands the Harbor ACP
+/// wrapper the daemon's own socket ("Direct to the daemon's own socket",
+/// `specs/ACP.md`). The Linux local sandbox carries only the directories of
+/// the sockets the workload is handed, and refuses to carry `$AH_HOME`, which
+/// holds the agents' writable managed homes. With the daemon's socket at
+/// `$AH_HOME/task-manager.sock` the wrapper could not reach it: it waited its
+/// whole 120 s connect budget and the launch exited 1 (issue
+/// `2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed`).
+/// With the socket in `$AH_HOME/run/task-manager/`
+/// (`specs/Auto-Daemonization.md` AD-AREQ10) the sandbox carries that leaf
+/// read-only. Fails on the old layout at
+/// the exit-status assertion: on Linux (nixos-ci-bare-001, 2026-11-25) the
+/// unfixed `ah` took 124.7 s and failed, the fixed one 5.0 s. The harness
+/// unsets `AH_BIN`, so the cell runs the target directory's `ah`.
+///
+/// @tag ah-cli
+/// @tag acp
+/// @tag sandbox
+/// @tag e2e
+/// @spec specs/Auto-Daemonization.md#sockets-and-ports
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_sandboxed_recorded_acp_launch_reaches_an_ah_home_daemons_own_socket() {
+    // `AH_HOME` under the host `/tmp`, which the sandbox replaces with a
+    // private one: the daemon's socket is then visible to the wrapper only
+    // through what the sandbox carries, as for an `AH_HOME` below `/tmp` or
+    // the runtime directory. Under the test run's own temporary directory (in
+    // the user's home, which the sandbox shows) the socket would be reachable
+    // without any carry, and the cell passed on the old layout too. The rest
+    // of the fixture (the scenario the agent reads) stays visible.
+    let fixture = Fixture::new_with_ah_home_in("ah-home-sandboxed", Some(Path::new("/tmp")))
+        .without_socket_dir();
+    let daemon_socket = fixture.start_daemon_on_default_sockets();
+    fixture.log_text("daemon socket", &daemon_socket.display().to_string());
+    let recorder_dir = fixture.root.path().join("rec");
+    std::fs::create_dir_all(&recorder_dir).expect("the recorder's socket directory");
+    let recorder_socket = recorder_dir.join("tm-recorder.sock");
+    let session_id = fixture.fresh_session_id();
+
+    let (recorded, took) = fixture.record_acp_launch(&session_id, &recorder_socket, &["--sandbox"]);
+    fixture.log_output("agent record", &recorded);
+    fixture.log_text("agent record took", &format!("{took:?}"));
+    assert!(
+        recorded.status.success(),
+        "the sandboxed wrapper reaches the daemon's own socket {} (took {took:?}); log: {}",
+        daemon_socket.display(),
+        fixture.log_reference()
+    );
+    assert!(
+        took < SANDBOXED_DIRECT_ROUTE_BUDGET,
+        "the launch took {took:?}, as long as a wrapper that cannot reach its socket waits; \
+         log: {}",
+        fixture.log_reference()
+    );
+    let session = fixture.wait_for_session_to_settle(&session_id);
+    assert_eq!(
+        session["status"],
+        "completed",
+        "{session}; log: {}",
+        fixture.log_reference()
+    );
+    let session = fixture.wait_for_session_model(&session_id, SCENARIO_MODEL);
+    assert_eq!(
+        session["agent"]["model"],
+        SCENARIO_MODEL,
+        "the sandboxed wrapper's model_selected reached the daemon over the direct route: \
+         {session}; log: {}",
+        fixture.log_reference()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -283,11 +370,32 @@ struct Fixture {
     daemon_db: PathBuf,
     tmux_socket: String,
     log: PathBuf,
+    /// Whether the fixture names its socket directory (`AH_SOCKET_DIR`);
+    /// without one the daemon is an `AH_HOME` daemon, whose task-manager
+    /// sockets are below `AH_HOME` ([`Self::without_socket_dir`]).
+    socket_dir_env: bool,
+    /// The directory `AH_HOME` lives in when it is not below `root`
+    /// ([`Self::new_with_ah_home_in`]); removed with the fixture.
+    _ah_home_root: Option<tempfile::TempDir>,
 }
 
 impl Fixture {
     fn new(name: &str) -> Self {
+        Self::new_with_ah_home_in(name, None)
+    }
+
+    /// [`Self::new`] with `AH_HOME` (and the daemon database in it) in a
+    /// directory of its own under `ah_home_base` instead of below the
+    /// fixture's root. Everything else (the repository, the scenario the
+    /// agent reads) stays under the temporary directory.
+    fn new_with_ah_home_in(name: &str, ah_home_base: Option<&Path>) -> Self {
         let root = tempfile::Builder::new().prefix("ah-acp-route-").tempdir().expect("tempdir");
+        let ah_home_root = ah_home_base.map(|base| {
+            tempfile::Builder::new()
+                .prefix("ah-acp-route-home-")
+                .tempdir_in(base)
+                .expect("AH_HOME parent")
+        });
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).expect("create the repo");
         git(&repo, &["init", "-q", "-b", "main"]);
@@ -298,15 +406,25 @@ impl Fixture {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "base"]);
 
-        let ah_home = root.path().join("ah-home");
+        let ah_home = ah_home_root
+            .as_ref()
+            .map_or_else(|| root.path(), tempfile::TempDir::path)
+            .join("ah-home");
         let socket_dir = root.path().join("s");
         for dir in [&ah_home, &socket_dir, &root.path().join("home")] {
             std::fs::create_dir_all(dir).expect("create a fixture directory");
         }
         let unique = unique_suffix();
         let log = std::env::temp_dir().join(format!("launcher-acp-route-{name}-{unique}.log"));
-        std::fs::write(&log, format!("fixture root: {}\n", root.path().display()))
-            .expect("create the test log");
+        std::fs::write(
+            &log,
+            format!(
+                "fixture root: {}\nAH_HOME: {}\n",
+                root.path().display(),
+                ah_home.display()
+            ),
+        )
+        .expect("create the test log");
         Self {
             daemon_db: ah_home.join("daemon.sqlite"),
             root,
@@ -315,7 +433,115 @@ impl Fixture {
             socket_dir,
             tmux_socket: format!("ah-acp-route-{unique}"),
             log,
+            socket_dir_env: true,
+            _ah_home_root: ah_home_root,
         }
+    }
+
+    /// This fixture without `AH_SOCKET_DIR`: its daemon is an `AH_HOME`
+    /// daemon, serving `$AH_HOME/run/task-manager/task-manager.sock` and the transition
+    /// path `$AH_HOME/task-manager.sock` (`specs/Auto-Daemonization.md`
+    /// AD-AREQ10).
+    #[cfg(target_os = "linux")] // Only the Linux sandbox cell uses it.
+    fn without_socket_dir(mut self) -> Self {
+        self.socket_dir_env = false;
+        self
+    }
+
+    /// Start this fixture's daemon on its default sockets, spawned as a
+    /// recorder spawns a cold daemon apart from the task-manager socket,
+    /// which it leaves to the daemon's default. Returns the task-manager
+    /// socket a current client prefers once it is published: `run/` for an
+    /// `AH_HOME` daemon, or the one socket a daemon without it names.
+    #[cfg(target_os = "linux")] // Only the Linux sandbox cell uses it.
+    fn start_daemon_on_default_sockets(&self) -> PathBuf {
+        let mut daemon = self.command();
+        daemon
+            .args(["--log-file"])
+            .arg(self.root.path().join("default-daemon.log"))
+            .args(["daemon", "serve", "--daemon-child", "--pid-file"])
+            .arg(self.ah_home.join("server.pid"))
+            .arg("--control-sock")
+            .arg(self.ah_home.join("control.sock"))
+            .args(["--rest-port", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = daemon.spawn().expect("spawn the fixture daemon");
+        let deadline = Instant::now() + SETTLE_BUDGET;
+        loop {
+            let published = std::fs::read_to_string(self.ah_home.join("server.pid"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|pid| {
+                    pid["task_manager_run_sock"]
+                        .as_str()
+                        .or_else(|| pid["task_manager_sock"].as_str())
+                        .map(PathBuf::from)
+                });
+            if let Some(socket) = published.filter(|socket| socket.exists()) {
+                self.log_text("default daemon", &format!("serving {}", socket.display()));
+                std::thread::spawn(move || child.wait());
+                return socket;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!(
+                    "the fixture daemon exited before publishing its socket: {status}; log: {}",
+                    self.log_reference()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fixture daemon did not publish its socket in time; log: {}",
+                self.log_reference()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// `ah agent record --task-manager-socket <recorder_socket> -- ah agent
+    /// start --agent acp <start_args>` for `session_id`, and how long it took.
+    #[cfg(target_os = "linux")] // Only the Linux sandbox cell uses it.
+    fn record_acp_launch(
+        &self,
+        session_id: &str,
+        recorder_socket: &Path,
+        start_args: &[&str],
+    ) -> (Output, Duration) {
+        let agent_command = format!(
+            "{} --scenario {}",
+            shell_quote(&mock_agent().to_string_lossy()),
+            shell_quote(&self.scenario().to_string_lossy())
+        );
+        let ah = resolve_ah_bin();
+        let ah = ah.to_string_lossy();
+        let recorder_socket = recorder_socket.to_string_lossy();
+        let mut argv = vec![
+            "agent",
+            "record",
+            "--session-id",
+            session_id,
+            "--headless",
+            "--task-manager-socket",
+            &recorder_socket,
+            "--",
+            &ah,
+            "agent",
+            "start",
+            "--agent",
+            "acp",
+            "--acp-agent-cmd",
+            &agent_command,
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+            "--prompt",
+            PROMPT,
+        ];
+        argv.extend_from_slice(start_args);
+        let started = Instant::now();
+        let recorded = self.ah(&argv);
+        (recorded, started.elapsed())
     }
 
     /// Point the daemon at a database below a regular file, which no
@@ -441,9 +667,13 @@ impl Fixture {
             .env("AH_DAEMON_DB_PATH", &self.daemon_db)
             .env("AH_DAEMON_PID_FILE", self.ah_home.join("server.pid"))
             .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("control.sock"))
-            .env("AH_SOCKET_DIR", &self.socket_dir)
             .env("AH_DETACHED_RUNS_DIR", self.root.path().join("detached"))
             .env("TMUX_TEST_SOCKET", &self.tmux_socket);
+        if self.socket_dir_env {
+            invocation.env("AH_SOCKET_DIR", &self.socket_dir);
+        } else {
+            invocation.env_remove("AH_SOCKET_DIR");
+        }
         // Coordinates an enclosing agent shell or test runner may export would
         // point this launch at a session, daemon or route it did not create.
         for inherited in [

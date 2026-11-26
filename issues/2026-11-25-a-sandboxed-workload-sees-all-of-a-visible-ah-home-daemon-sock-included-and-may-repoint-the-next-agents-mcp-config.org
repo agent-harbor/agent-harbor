@@ -8,7 +8,7 @@
   :area: =crates/sandbox-core/src/process/mod.rs= (=hide_agent_harbor_state=: "the roots themselves are never hidden (they hold the daemon socket under =AH_HOME=)"); =crates/ah-domain-types/src/agent_harbor_state.rs= (the sensitive set names entries, not roots); =crates/ah-server/src/rpc/server.rs= (=refuse_steering= leaves =SetMcpConfigPath=, =LaunchTask= and =SaveDraftTask= open)
   :spec: =specs/Sensitive-Data-Sources.md= (SDS1: "The set names entries inside Agent Harbor's directories, not the directories, so the daemon socket under =$AH_HOME= stays reachable"); =specs/Sandboxing/Local-Sandboxing-on-Linux.md= §5.4.1 ("Host session IPC is hidden"); =specs/Auto-Daemonization.md= § Sockets and ports
   :owner: none found (see "Owner search"); recorded by session-migration
-  :related: [[file:2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org][2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session]]; [[file:2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed.org][2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed]]
+  :related: [[file:2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org][2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session]]; =2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed= (resolved by AD-AREQ10 and removed)
   :END:
 
 * Observed

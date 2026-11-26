@@ -158,17 +158,18 @@ pub async fn create_conversation(
             TurnAuthor::Manager
         }
     };
-    let conversation = state.config.manager_conversations.create(
-        &tenant_of(tenant),
-        request,
-        author,
-        Utc::now(),
-    )?;
+    let tenant = tenant_of(tenant);
+    let conversation =
+        state
+            .config
+            .manager_conversations
+            .create(&tenant, request, author, Utc::now())?;
     // The operator's first message is answered by a Manager fork (FM-AREQ47);
     // a conversation the Manager started waits for the operator.
     if author == TurnAuthor::Operator {
         crate::manager_conversation_reply::spawn_reply(
             state.clone(),
+            tenant,
             conversation.summary.id.clone(),
         );
     }
@@ -328,7 +329,7 @@ pub async fn post_turn(
     // An operator's turn is answered by a Manager fork, in the background:
     // the reply arrives as a later `manager` turn (FM-AREQ47).
     if author == TurnAuthor::Operator {
-        crate::manager_conversation_reply::spawn_reply(state.clone(), id.clone());
+        crate::manager_conversation_reply::spawn_reply(state.clone(), tenant, id.clone());
     }
     Ok((StatusCode::CREATED, Json(turn)))
 }

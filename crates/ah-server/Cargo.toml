@@ -28,6 +28,7 @@ test-daemon-primary-switch = []
 # a client may replace and which build a daemon is spawned from.
 ah-activation-store = { workspace = true }
 ah-agent-activity = { workspace = true }
+ah-agents = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }

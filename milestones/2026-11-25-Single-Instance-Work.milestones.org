@@ -79,7 +79,7 @@
    MemoryMax=24G -p MemorySwapMax=0= with =CARGO_BUILD_JOBS=8=. Each
    executor runs the bench (=bench/idle-sessions/=) before and after its
    change and puts the two tables in its commit message.
-   - =ra-daemon-writer= (RA-M1a): adopt =Database::bump_acknowledged_seq_grouped=
+   - =ra-daemon-writer= (RA-M1a): adopt =Database::bump_acknowledged_seq_grouped(session_id, events_ahr_path, seq)= (it creates the row too)
      and =spawn_wal_checkpointer= from HHP-M5 (=wal_autocheckpoint= becomes
      4000 for every connection; without the checkpointer the WAL grows to
      about 16 MB). Keep each session's high-water mark in memory. Replace
@@ -107,6 +107,41 @@
    - =ra-proxy-quiet= (RA-M5, then RA-M6): the proxy's shutdown polls, its
      runtime, the traffic report's connection; then the =sysinfo= call sites
      and the stall diagnosis walk.
+
+** Worktree prerequisites
+
+   Found by ra-cli-start (RA-M2), 2026-11-25. A new =git worktree add= of
+   agent-harbor outside the main checkout (=~/ah/fixes/<name>=, for example)
+   lacks two things, and each fails late:
+   - *The submodules.* =platform= and =agent-harbor-public= are not checked
+     out, and every =cargo= command fails reading the workspace (=failed to
+     read platform/crates/ah-auth/Cargo.toml=). Check them out at the commits
+     the branch pins:
+     =git -c protocol.file.allow=always submodule update --init --reference ~/ah/agent-harbor/<s> <s>=
+     for each of the two. If you borrow objects with =--reference=, then
+     =git -C <s> repack -a -d= and delete =objects/info/alternates= in the
+     submodule's git directory, so a prune of the main checkout cannot break
+     yours.
+   - *A sibling =reprobuild-llm-agent-packages=.* =repro.nim= imports it by
+     relative path, so the =repro= pre-push gate needs it *beside the
+     worktree* (=~/ah/fixes/reprobuild-llm-agent-packages=), at the revision
+     the branch's base pins. A symlink to the workspace's own checkout is not
+     enough when that checkout is at another revision: the gate then fails
+     with =provisioning contribution interface mismatch for package
+     "claude-code"=. The base's pin is in its lock record,
+     =~/ah/.repro/records/locks/agent-harbor/agent-harbor/<base-sha>.toml=.
+     Make a detached worktree there:
+     =git -C ~/ah/reprobuild-llm-agent-packages worktree add --detach ~/ah/fixes/reprobuild-llm-agent-packages <revision>=.
+     On nixos-ci-bare-003 one already exists at =73db50af= (the pin of
+     =agents= at 92faa74486).
+
+   Also: on nixos-ci-bare-003 the =repro= 0.2.34 pre-push gate refuses
+   lock publication ("immutable record-store push refused: destination
+   already contains conflicting published record
+   locks/agent-harbor/ah-vm-image-templates/b3a0cafc….toml"), because
+   another ref of agent-harbor-manifests holds a different record. It is a
+   reprobuild defect, reported to repro-issues by agent-upgrades. Do not edit
+   the record store: push from nixos-ci-bare-002 or -004.
 
 * Milestones
 
@@ -136,7 +171,7 @@
    :END:
 
 *** Deliverables
-    - [X] The recorder sink uses =bump_acknowledged_seq_grouped=. =ensure_row= runs on a session's first sight only, and the high-water mark is kept in memory (=ah-server/src/recorder.rs:257-262=). Done: =ah-server/src/recordings_index_writer.rs=; the grouped upsert creates a missing row, so there is no =ensure_row= call left on the append path.
+    - [X] The recorder sink replaces =ensure_row= + =bump_acknowledged_seq= per append (=ah-server/src/recorder.rs:257-262=) with one call, =Database::bump_acknowledged_seq_grouped(session_id, events_ahr_path, seq)=. That call creates a missing =recordings_index= row in the same grouped statement (=INSERT … ON CONFLICT(session_id) DO UPDATE … WHERE acknowledged_seq < excluded.acknowledged_seq=), so a session's first append pays no transaction of its own; a missing row is never finalized. The mark is kept in memory; when it is needed before a write, it is read on =Database::read_pool()=. Done: =ah-server/src/recordings_index_writer.rs=.
     - [X] The daemon starts =spawn_wal_checkpointer=, and keeps =synchronous=FULL=. The daemon gets the 5 s checkpointer through =DefaultServerDependencies::build=, the same path as the hub. The test pins the pragmas.
     - [X] There is no =tokio::spawn= per event (=recorder.rs:1776=). Each session has one writer with a bounded queue. When the queue is full, the recorder's link is slowed (backpressure); no event is dropped. As agreed with the verifier (2026-11-25): the marks coalesce, the queue is one pending mark per session, and the link needs no backpressure.
     - [X] Checkpoint heartbeats (=checkpoint_publisher.rs:26=) update in-memory liveness. A checkpoint is persisted only when its content changes, and at shutdown, so =holds_since= survives a daemon restart (the upgrade decision reads it). Done: =ah-rest-server/src/checkpoint_liveness.rs=. The last repetition is also recorded at a recorder disconnect. The report is current only in the daemon holding the link (=specs/Live-Upgrades.md= § Safe checkpoint, amended).
@@ -164,12 +199,14 @@
 *** Deliverables
     - [ ] The wrapper registers and updates its session through the daemon's socket. Its own pool (=run_sessions.rs:363=, up to 10 connections, plus =state.db=) is opened only when the daemon cannot be reached, with 1 connection, and is closed when idle.
     - [ ] The proxy's account-limit observations go to the daemon (=llm-api-proxy/src/account_limits.rs:141-190=). The daemon de-duplicates them per account and window.
+    - [ ] The proxy's other writes go to the daemon too: the session account ledger (=SessionAccountLedger::open=, =llm-api-proxy/src/rate_limit_wait.rs:258=, a full writable pool today). The proxy runs no migrations: =NotificationStore::open_at_url= (=notification_injection/mod.rs:477=) migrates idempotently from the proxy today. (The audit missed both; ra-db-routing found them, 2026-11-25.)
+    - [ ] What the proxy still reads (the cached windows behind =exhausted_window=, =DaemonDatabaseSink::latest_windows=; =MonitorPresence::open_read_only=, =monitor_bootstrap.rs:569=) is read through one read-only connection (=SQLITE_OPEN_READONLY=, a pool of 1), not the sink's writable pool. No daemon read route for the windows is planned in this milestone; RA-M7 removes these reads.
     - [ ] With no foreign writer left, =account_limit_changes.rs= is notified by the daemon's own writes, and its 1 s =data_version= poll is removed.
     - [ ] The monitor's presence (=agent_session_presence.rs:64=) is sent to the daemon, which keeps it in memory and persists it on change.
 
 *** Verification
     - test_name: a_session_holds_no_daemon_db_connection_while_the_daemon_runs
-      description: With the daemon up, an `ah claude` session (stand-in agent) has no file descriptor on daemon.sqlite or its WAL, checked through /proc/<pid>/fd for each of its four processes.
+      description: With the daemon up, an `ah claude` session (stand-in agent) has no file descriptor on daemon.sqlite or its WAL in the outer wrapper, the inner wrapper or the supervisor, and its proxy has none opened for writing (the access mode in /proc/<pid>/fdinfo is O_RDONLY). RA-M7 extends this to no descriptor in the proxy.
       status: pending
     - test_name: a_session_registers_when_the_daemon_is_down
       description: With no daemon, a session registers through the fallback pool, and the daemon adopts it on start.
@@ -180,23 +217,24 @@
 
 ** RA-M2: A short-lived =ah= costs only what it does
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =agent status-line=, =agent fs snapshot --activity= / =--subagent= and =agent turn-boundary= are dispatched before the tokio runtime, the config load and the lease sweep. They need only stdin, the environment and the recorder socket (=status_line.rs:47-75=). They keep their "always exit 0, never block" guarantee and their Windows quoting.
-    - [ ] =reap_orphaned_processes= runs in the daemon (on start and on its own interval), not at the start of every =ah= process. Without a daemon it runs at most once per interval, recorded in a stamp file.
-    - [ ] Commands that do not need many workers run on a small runtime.
+    - [X] =agent status-line=, =agent fs snapshot --activity= / =--subagent= and =agent turn-boundary= are dispatched before the tokio runtime, the config load and the lease sweep. They need only stdin, the environment and the recorder socket (=status_line.rs:47-75=). They keep their "always exit 0, never block" guarantee and their Windows quoting.
+    - [X] =reap_orphaned_processes= runs in the daemon (on start and on its own interval), not at the start of every =ah= process. Without a daemon it runs at most once per interval, recorded in a stamp file.
+    - [X] The fast-path commands run on a current-thread runtime. The general case (a per-command runtime size) moved to RA-M8.
+    - [X] Landed on =agents= as 418a618649dc (the change d9d8d0d5, ra-cli-start). =AH_HOOK_FAST_PATH=0= turns the fast path off. The daemon sweeps on start and every 30 s and stamps =<run>/leases/.last-sweep=. A short-lived =ah= sweeps only when the stamp is older than 60 s, under a non-blocking lock. Measured on nixos-ci-bare-003, 100 =status-line= runs with 30 leases (debug build): 180.0 → 67.8 ms wall median, 171 → 63 ms CPU per run. The installed 0.6.17 release build takes 66.4 ms wall and 69.4 ms CPU before the change; the release build after it is measured in RA-M9.
 
 *** Verification
     - test_name: status_line_reads_no_config_and_no_lease
-      description: With 200 lease files present and an unreadable config file, `ah agent status-line` answers from the recorder socket, and strace-free counters (a test hook) show no lease read and no config load.
-      status: pending
+      description: With 200 lease files present and an invalid config file, `ah agent status-line` answers from the recorder socket. It neither warns about the configuration layer (configuration_layer_invalid) nor touches the sweep stamp, so it loaded no config and read no lease.
+      status: passed
     - test_name: lease_sweep_runs_once_per_interval
       description: 50 `ah` invocations within one interval with no daemon run the sweep once.
-      status: pending
+      status: passed
     - bench: wall time and CPU of 100 `ah agent status-line` runs, before and after.
 
 ** RA-M3: Wrappers read the hub's account limits and usage through the daemon
@@ -297,6 +335,7 @@
     - [ ] Presence is the open connection, so the 5 s heartbeat is removed.
     - [ ] The recorder's injection peek (=notification_inject.rs:115=) waits on the same push.
     - [ ] Delivery stays at most once (=record_delivery=).
+    - [ ] The proxy's notification injection writes its reader cursor through the daemon instead of =NotificationStore= on =daemon.sqlite=. The proxy's last read-only connection goes: cached limit windows and monitor presence come from the daemon (the windows on the daemon's account-limits stream, the one RA-M3 gives the wrappers). Then the proxy holds no descriptor on =daemon.sqlite=.
 
 *** Verification
     - test_name: a_queued_notification_reaches_an_idle_monitor_without_a_poll
@@ -312,6 +351,7 @@
 
 *** Deliverables
     - [ ] A recording builds no in-memory database and no repository, workflow or agent catalogue it does not read (=tui.rs:3025-3105=). The viewer-on-demand path still gets the real ones.
+    - [ ] Every =ah= process other than the daemon sizes its tokio runtime by command, not one worker per CPU (=ah-hub-metrics/src/runtime.rs:40-49=). Short-lived commands get a small runtime by default, and a command that needs more says so. This is the general case RA-M2 left. It also shrinks the thread count that every per-thread =/proc= scan pays for (R10).
     - [ ] =claude --version= is probed once per launch. The result is cached host-wide, keyed by the binary's path, inode and modification time, and the daemon serves it when it runs.
 
 *** Verification
