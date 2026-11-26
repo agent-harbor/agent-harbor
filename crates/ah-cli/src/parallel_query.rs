@@ -60,6 +60,9 @@ pub(crate) struct QueryConfig {
     /// agent on whatever credentials it finds for itself, which is what a
     /// developer running `ah ask` on their own machine wants.
     pub agent_llm_endpoint: Option<AgentLlmEndpoint>,
+    /// Where the submission, delivery and outcome lines of each chat-service
+    /// query go: the log, and stderr too for `ah ask -v`.
+    pub delivery_log: crate::ask_upload::DeliveryLog,
 }
 
 /// An LLM endpoint a local agent CLI is pinned to.
@@ -198,6 +201,7 @@ async fn query_single(
                     config.incognito,
                     config.non_interactive,
                     &config.uploads,
+                    &config.delivery_log,
                     &display_session,
                 )
                 .unwrap_or_else(|e| ProviderResult {

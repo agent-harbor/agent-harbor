@@ -2132,6 +2132,7 @@ impl SpecRefineArgs {
             // credentials are the credentials. A deployment that pins
             // agents at its LLM proxy does so through the ask endpoint.
             agent_llm_endpoint: None,
+            delivery_log: Default::default(),
         };
 
         // `--review-only`: dispatch reviewers and emit a typed-org findings
@@ -2971,6 +2972,7 @@ impl SpecRefineArgs {
             // credentials are the credentials. A deployment that pins
             // agents at its LLM proxy does so through the ask endpoint.
             agent_llm_endpoint: None,
+            delivery_log: Default::default(),
         };
 
         let mut notes = Vec::new();
@@ -9329,6 +9331,7 @@ write-off transition.\n";
             incognito: false,
             non_interactive: true,
             agent_llm_endpoint: None,
+            delivery_log: Default::default(),
         }
     }
 

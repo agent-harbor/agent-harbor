@@ -24,7 +24,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, trace, warn};
 
 enum VerifyDisplaySession<'a> {
     Borrowed(&'a crate::display_session::DisplaySession),
@@ -1292,6 +1292,8 @@ pub(crate) struct ElectronRpcClient {
     /// put into the composer just before sending it. Kept so a caller can
     /// read it after the call failed.
     last_delivery: Option<crate::ask_upload::DeliveryRecord>,
+    /// Where the delivery lines go (the log, and stderr at `ah ask -v`).
+    pub(crate) delivery_log: crate::ask_upload::DeliveryLog,
 }
 
 fn spawn_electron_stdout_reader(stdout: ChildStdout) -> Receiver<Result<String, String>> {
@@ -2549,6 +2551,7 @@ impl ElectronRpcClient {
             stdout_rx,
             host_enforces_site_modes: false,
             last_delivery: None,
+            delivery_log: Default::default(),
         })
     }
 
@@ -2879,11 +2882,9 @@ impl ElectronRpcClient {
                             .map(serde_json::from_value::<crate::ask_upload::DeliveryRecord>)
                         {
                             Some(Ok(record)) => {
-                                for line in
-                                    crate::ask_upload::delivery_log_lines(&provider, &record)
-                                {
-                                    info!("{line}");
-                                }
+                                self.delivery_log.lines(crate::ask_upload::delivery_log_lines(
+                                    &provider, &record,
+                                ));
                                 self.last_delivery = Some(record);
                             }
                             other => warn!(
@@ -3634,6 +3635,7 @@ pub(crate) fn query_chat_service(
     incognito: bool,
     non_interactive: bool,
     uploads: &[crate::ask_upload::UploadFile],
+    delivery_log: &crate::ask_upload::DeliveryLog,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<ProviderResult> {
     let start = std::time::Instant::now();
@@ -3649,6 +3651,7 @@ pub(crate) fn query_chat_service(
         browser_engine,
         incognito,
         uploads,
+        delivery_log,
         display_session,
     );
 
@@ -3679,6 +3682,7 @@ pub(crate) fn query_chat_service(
                 browser_engine,
                 false,
                 uploads,
+                delivery_log,
                 display_session,
             );
         }
@@ -3772,6 +3776,7 @@ pub(crate) fn query_chat_service(
                     browser_engine,
                     incognito,
                     uploads,
+                    delivery_log,
                     display_session,
                 ) {
                     Ok(response) => Ok(ProviderResult {
@@ -3843,6 +3848,7 @@ fn query_chat_service_once(
     browser_engine: &crate::browser_engine::BrowserEngine,
     incognito: bool,
     uploads: &[crate::ask_upload::UploadFile],
+    delivery_log: &crate::ask_upload::DeliveryLog,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<SubmitResearchBriefResponse> {
     // Resolve the engine directive up-front so a misconfigured `--browser`
@@ -3853,6 +3859,7 @@ fn query_chat_service_once(
         .map_err(|e| anyhow!("The browser automation host cannot start: {}", e))?;
 
     let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, display_session)?;
+    client.delivery_log = delivery_log.clone();
     let ready_timeout = Duration::from_secs(
         std::env::var("AH_ELECTRON_READY_TIMEOUT_SECS")
             .ok()
@@ -3885,23 +3892,20 @@ fn query_chat_service_once(
         }),
     };
 
-    for line in crate::ask_upload::submission_log_lines(
+    delivery_log.lines(crate::ask_upload::submission_log_lines(
         &service.to_provider_string(),
         &params.research_brief,
         uploads,
-    ) {
-        info!("{line}");
-    }
+    ));
 
     let timeout = Duration::from_secs(timeout_secs);
     let result = client.call_submit_research_brief(params, stream, timeout);
     if result.is_err() && client.last_delivery.is_none() {
-        info!(
-            service = %service.to_provider_string(),
+        delivery_log.line(&format!(
             "ask [{}] delivered: nothing reported before the failure (the message was not sent, \
              or the host predates delivery records)",
             service.to_provider_string()
-        );
+        ));
     }
 
     if let Err(e) = client.shutdown() {

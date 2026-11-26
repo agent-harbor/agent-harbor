@@ -1022,8 +1022,15 @@ size and digest check and each attachment showing in the composer). On success
 `--upload`). A reviewer's answer can then be tied to exactly what it was given.
 
 ☐ **`-v` records the delivery of every submission, whatever its outcome.**
-With `-v`, `ah ask` logs to stderr, per service, before it contacts the
-service: the prompt it sends (`ask [gemini] submitting: prompt <chars> chars,
+With `-v`, `ah ask` records each submission in lines it writes to stderr, as
+plain text without colour escapes, and also to its log file. The two copies come from one definition, so
+a harness that captures each run's stderr has the record without reading the
+log. The log file is shared by every `ah` run (by default
+`$HOME/.local/share/agent-harbor/agent-harbor.log`; `AH_LOG_FILE` or
+`--log-file` moves it), and its lines carry ANSI colour escapes unless
+`NO_COLOR=1` is set, so the stderr copy is the one to read. Without `-v` no
+line reaches stderr. Per service, before it contacts the service, it records
+the prompt it sends (`ask [gemini] submitting: prompt <chars> chars,
 sha256 <hex>`) and one line per `--upload` file (`… submitting: upload <name>
 (<bytes> bytes, sha256 <hex>)`). Just before the adapter sends the message, the
 automation host reports what it put into the composer (the

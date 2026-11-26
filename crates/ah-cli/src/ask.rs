@@ -503,6 +503,7 @@ impl AskArgs {
             // are the credentials. A deployment that pins agents at its LLM
             // proxy does so through the ask endpoint, not here.
             agent_llm_endpoint: None,
+            delivery_log: crate::ask_upload::DeliveryLog::for_run(self.verbose),
         };
 
         let results = parallel_query::query_parallel(&question, &providers, &query_config).await;

@@ -299,6 +299,8 @@ impl AskService for CliAskService {
             // explicitly asked for managed login acquisition.
             non_interactive: !request.allow_login,
             agent_llm_endpoint: self.agent_llm_endpoint.clone(),
+            // A daemon has no terminal: the record goes to its log only.
+            delivery_log: Default::default(),
         };
 
         let results = parallel_query::query_parallel(&request.prompt, &providers, &query_config)

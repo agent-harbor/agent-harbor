@@ -22,8 +22,9 @@
 //!   reviewer was given.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use ah_config_types::ask::UploadLimits;
 use anyhow::{Context, Result, bail};
@@ -111,6 +112,64 @@ pub(crate) fn text_digest(text: &str) -> TextDigest {
     TextDigest {
         chars: text.chars().count() as u64,
         sha256: hex::encode(Sha256::digest(text.as_bytes())),
+    }
+}
+
+/// Where `ah ask` writes its delivery record: the submission, delivery and
+/// outcome lines.
+///
+/// Every line goes to the log (`info!`, so the log file carries it at `-v`),
+/// and, when `ah ask -v` ran, also to stderr as plain text. One definition
+/// serves both, so the two can never disagree, and a harness that captures a
+/// run's stderr has the record without reading the shared log file.
+#[derive(Clone, Default)]
+pub(crate) struct DeliveryLog {
+    /// The copy of each line for the terminal; `None` when `-v` was not given.
+    terminal: Option<Arc<Mutex<dyn Write + Send>>>,
+}
+
+impl std::fmt::Debug for DeliveryLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeliveryLog")
+            .field("terminal", &self.terminal.is_some())
+            .finish()
+    }
+}
+
+impl DeliveryLog {
+    /// The log of an `ah ask` run: lines also go to stderr when `verbose`.
+    pub(crate) fn for_run(verbose: bool) -> Self {
+        if verbose {
+            Self::copying_to(std::io::stderr())
+        } else {
+            Self::default()
+        }
+    }
+
+    /// A log that copies every line to `writer` (stderr for `-v`; a buffer in
+    /// tests).
+    pub(crate) fn copying_to(writer: impl Write + Send + 'static) -> Self {
+        DeliveryLog {
+            terminal: Some(Arc::new(Mutex::new(writer))),
+        }
+    }
+
+    /// Record one line. A failed terminal write is ignored: the record
+    /// cannot be allowed to fail the run it describes, and the log has it.
+    pub(crate) fn line(&self, line: &str) {
+        tracing::info!("{line}");
+        if let Some(terminal) = &self.terminal {
+            if let Ok(mut terminal) = terminal.lock() {
+                let _ = writeln!(terminal, "{line}");
+            }
+        }
+    }
+
+    /// Record each of `lines`, in order.
+    pub(crate) fn lines(&self, lines: impl IntoIterator<Item = String>) {
+        for line in lines {
+            self.line(&line);
+        }
     }
 }
 
@@ -486,6 +545,60 @@ pub(crate) fn attached_lines(service: &str, files: &[UploadFile]) -> Vec<String>
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A cloneable in-memory writer: what a test reads back as "stderr" or
+    /// as the log file.
+    #[derive(Clone, Default)]
+    pub(crate) struct SharedBuffer(pub(crate) Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("buffer lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SharedBuffer {
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8(self.0.lock().expect("buffer lock").clone()).expect("utf-8")
+        }
+    }
+
+    /// At `-v` each line reaches stderr exactly once, as plain text, and the
+    /// log as well; without `-v` only the log has it.
+    #[test]
+    fn a_delivery_line_goes_to_the_log_and_at_verbose_to_stderr() {
+        let log = SharedBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .finish();
+        let terminal = SharedBuffer::default();
+        tracing::subscriber::with_default(subscriber, || {
+            DeliveryLog::copying_to(terminal.clone())
+                .line("ask [gemini] delivered: whole prompt typed; nothing pasted");
+            DeliveryLog::for_run(false).line("ask [chatgpt] outcome: answered after 1 s");
+        });
+        assert_eq!(
+            terminal.text(),
+            "ask [gemini] delivered: whole prompt typed; nothing pasted\n"
+        );
+        let log = log.text();
+        assert!(
+            log.contains("ask [gemini] delivered: whole prompt typed"),
+            "{log}"
+        );
+        assert!(
+            log.contains("ask [chatgpt] outcome: answered after 1 s"),
+            "{log}"
+        );
+    }
 
     /// A stored (uncompressed) zip archive of `entries`, written to the
     /// layout of APPNOTE.TXT §§ 4.3.7, 4.3.12 and 4.3.16. CRCs are left zero:
