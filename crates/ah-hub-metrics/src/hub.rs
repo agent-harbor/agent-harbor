@@ -49,6 +49,8 @@ pub struct HubMetrics {
     pub db_admission_shed_total: Family<Counter>,
     pub db_commit_duration_seconds: Family<Histogram>,
     pub db_checkpoint_duration_seconds: Family<Histogram>,
+    // Recording appends (HHP-M5).
+    pub append_step_duration_seconds: Family<Histogram>,
     // The runtime.
     pub runtime_watchdog_lateness_seconds: Family<Histogram>,
     pub runtime_stalls_total: Family<Counter>,
@@ -139,6 +141,12 @@ impl HubMetrics {
                 "Time to commit a write transaction.",
                 &["pool"],
                 || Histogram::new(DB_WRITE_BOUNDS),
+            ),
+            append_step_duration_seconds: Family::new(
+                "ah_hub_append_step_duration_seconds",
+                "Time of one step of a recording append (POST /recording/append), by step.",
+                &["step"],
+                || Histogram::new(HTTP_DURATION_BOUNDS),
             ),
             db_checkpoint_duration_seconds: Family::new(
                 "ah_hub_db_checkpoint_duration_seconds",
@@ -252,6 +260,7 @@ impl HubMetrics {
             &self.db_admission_shed_total,
             &self.db_commit_duration_seconds,
             &self.db_checkpoint_duration_seconds,
+            &self.append_step_duration_seconds,
             &self.runtime_watchdog_lateness_seconds,
             &self.runtime_stalls_total,
             &self.runtime_workers,

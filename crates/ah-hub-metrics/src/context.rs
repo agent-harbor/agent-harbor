@@ -128,6 +128,14 @@ pub fn record_db_commit(pool: &str, elapsed: Duration) {
     hub().db_commit_duration_seconds.with(&[pool]).observe_duration(elapsed);
 }
 
+/// Record one run of a recording append's `step` (`parse`, `write`,
+/// `hwm_commit`, ...: the hub's append timing) as
+/// `ah_hub_append_step_duration_seconds{step}`, so a release run's step tails
+/// are visible, not only a test's means (HHP-M5).
+pub fn record_append_step(step: &'static str, elapsed: Duration) {
+    hub().append_step_duration_seconds.with(&[step]).observe_duration(elapsed);
+}
+
 /// Record one WAL checkpoint on `pool` in `mode` (`passive`, `full`,
 /// `restart`, `truncate`) as `ah_hub_db_checkpoint_duration_seconds{pool,mode}`;
 /// one over [`SLOW_JOB`] is also logged.
@@ -363,7 +371,12 @@ mod tests {
             CheckpointMode::Passive,
             Duration::from_millis(40),
         );
+        record_append_step("test_step", Duration::from_millis(2));
         let rendered = hub().render();
+        assert!(
+            rendered.contains("ah_hub_append_step_duration_seconds_count{step=\"test_step\"} 1"),
+            "{rendered}"
+        );
         assert!(
             rendered.contains("ah_hub_db_commit_duration_seconds_count{pool=\"test_commit\"} 1"),
             "{rendered}"

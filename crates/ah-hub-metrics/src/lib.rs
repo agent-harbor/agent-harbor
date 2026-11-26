@@ -22,8 +22,9 @@ pub mod runtime;
 pub mod watchdog;
 
 pub use context::{
-    CheckpointMode, Instrumented, PERF_TARGET, TaskContext, record_db_checkpoint, record_db_commit,
-    record_job, record_pool_acquire, record_pool_acquire_timeout, time_job,
+    CheckpointMode, Instrumented, PERF_TARGET, TaskContext, record_append_step,
+    record_db_checkpoint, record_db_commit, record_job, record_pool_acquire,
+    record_pool_acquire_timeout, time_job,
 };
 pub use hub::{HubMetrics, Job, Outcome, hub, status_class};
 

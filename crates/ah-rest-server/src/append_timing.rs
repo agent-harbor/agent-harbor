@@ -10,7 +10,11 @@
 //! time and the number of times each step ran since the process started (or
 //! since [`reset`]). Two relaxed atomic adds per step, no lock and no
 //! allocation, so it stays on in production; the harness and the tests read
-//! it to attribute the append's latency to its steps.
+//! it to attribute the append's latency to its steps. Each run is also
+//! observed into the hub's `ah_hub_append_step_duration_seconds{step}`
+//! histogram (a read-locked series lookup, a key built per call, and the
+//! histogram's atomics), so a release run's per-step tails reach `/metrics`:
+//! the means alone could not say which step makes an append's p99.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -130,8 +134,10 @@ impl Probe {
     }
 }
 
-/// Add one run of `step` that took `elapsed`.
+/// Add one run of `step` that took `elapsed`, to the totals and to the
+/// hub's per-step histogram.
 pub fn record(step: AppendStep, elapsed: Duration) {
+    ah_hub_metrics::record_append_step(step.as_str(), elapsed);
     let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
     NANOS[step.index()].fetch_add(nanos, Ordering::Relaxed);
     COUNTS[step.index()].fetch_add(1, Ordering::Relaxed);
