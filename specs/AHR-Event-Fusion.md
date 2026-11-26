@@ -942,8 +942,12 @@ Design:
   nudge through the daemon. The first nudge after a quiet second is sent at
   once.
 - **Scope.** The watchers of one append-only file take the wake: Claude Code,
-  Codex, Gemini, Qwen, Grok and Copilot. Shared SQLite stores (OpenCode,
-  Goose, ZCode) and the other watchers still poll. That is a separate step.
+  Codex, Gemini, Qwen, Grok and Copilot. So do the watchers of the shared
+  SQLite stores a recording follows, OpenCode's and Goose's: a store is written
+  through its write-ahead log, so a change of `<store>-wal` (or `-shm`) is
+  routed to the watcher of `<store>`, which then runs its session's queries
+  once instead of every 50 ms. The other watchers still poll; none of them
+  follows a recording (Cursor's store watcher serves `ah session file`).
 - **Measured.** `DiscoveryStats::tail_wakeups` counts the waits nudged
   watchers ended and `forwarder_wakeups` the forwarders' ticks. The tests hold
   an idle followed session to at most two of each and fewer than 20 read
