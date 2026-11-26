@@ -3037,9 +3037,12 @@ fn acp_client_watchdog_triggered(runtime_log: &str) -> bool {
 }
 
 /// Recognize the exact ACP runtime warning emitted after the remote command
-/// listener has disappeared. A generic connection failure is insufficient:
-/// the retry is reserved for the session-scoped command-exec Unix socket and
-/// the Linux `ECONNREFUSED` diagnostic observed under full-suite pressure.
+/// listener has disappeared, which Goose reports in its ACP runtime log rather
+/// than in the recording. A generic connection failure is insufficient: the
+/// early failure is reserved for the session-scoped command-exec Unix socket
+/// and the Linux `ECONNREFUSED` diagnostic once observed under full-suite
+/// pressure. It is the same ControlMaster exit as Claude's (see
+/// `claude_remote_command_exec_refused`) and is no longer retried.
 fn remote_command_exec_socket_refused(runtime_log: &str) -> bool {
     runtime_log.contains("Failed to connect to remote command-exec socket ")
         && runtime_log.contains(": Connection refused (os error 111)")
@@ -3321,34 +3324,14 @@ fn agent_specific_ca_variables_come_from_production_not_the_test() {
     }
 }
 
+// One retry of an isolated cell, for the transients left: Claude's or
+// Goose's ACP client exhausting the test watchdog before a turn begins under
+// full-suite load (`AcpClientWatchdogExpired`), and Grok's native SIGSEGV
+// (`retryable_native_sigsegv`).
+// Claude and Goose once had a third attempt for a second transient, a fresh
+// turn finding the forwarded command-exec listener gone; that no longer occurs
+// (see `claude_remote_command_exec_refused`), so neither retries it.
 const EXTERNAL_AGENT_CELL_MAX_ATTEMPTS: usize = 2;
-// Goose has exhibited two full-suite transients: its ACP client can exhaust
-// the test watchdog before a turn begins, and a later fresh turn can lose the
-// forwarded command-exec listener. A third isolated attempt lets each exact
-// failure consume one retry without relaxing any marker evidence. Claude had
-// the same two; its refused listener no longer occurs (see
-// `claude_remote_command_exec_refused`), which leaves it the watchdog retry
-// and the default budget.
-const SATURATED_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS: usize = 3;
-
-fn external_agent_cell_max_attempts(agent: AgentType) -> usize {
-    if agent == AgentType::Goose {
-        SATURATED_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
-    } else {
-        EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
-    }
-}
-
-#[derive(Debug)]
-struct GooseRemoteCommandExecRefused;
-
-impl std::fmt::Display for GooseRemoteCommandExecRefused {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Goose's ACP runtime could not reach the remote command-exec socket")
-    }
-}
-
-impl std::error::Error for GooseRemoteCommandExecRefused {}
 
 #[derive(Debug)]
 struct AcpClientWatchdogExpired {
@@ -3368,11 +3351,10 @@ impl std::fmt::Display for AcpClientWatchdogExpired {
 impl std::error::Error for AcpClientWatchdogExpired {}
 
 fn retryable_external_agent_evidence_error(agent: AgentType, error: &anyhow::Error) -> bool {
-    (agent == AgentType::Goose && error.downcast_ref::<GooseRemoteCommandExecRefused>().is_some())
-        || (matches!(agent, AgentType::ClaudeCode | AgentType::Goose)
-            && error
-                .downcast_ref::<AcpClientWatchdogExpired>()
-                .is_some_and(|expired| expired.agent == agent))
+    matches!(agent, AgentType::ClaudeCode | AgentType::Goose)
+        && error
+            .downcast_ref::<AcpClientWatchdogExpired>()
+            .is_some_and(|expired| expired.agent == agent)
 }
 
 fn retryable_native_sigsegv(
@@ -3388,16 +3370,12 @@ fn retryable_native_sigsegv(
 #[test]
 #[serial_test::parallel(env)]
 fn external_agent_retries_are_narrowly_scoped() {
-    let goose_refused_socket = anyhow::Error::new(GooseRemoteCommandExecRefused);
-    assert!(retryable_external_agent_evidence_error(
-        AgentType::Goose,
-        &goose_refused_socket
-    ));
+    // A refused command-exec listener is a plain failure for both agents that
+    // once retried it, not a retryable one.
     assert!(!retryable_external_agent_evidence_error(
-        AgentType::ClaudeCode,
-        &goose_refused_socket
+        AgentType::Goose,
+        &anyhow::anyhow!("Goose's forwarded remote command-exec socket refused the command")
     ));
-    // Claude's refused listener is a plain failure, not a retryable one.
     assert!(!retryable_external_agent_evidence_error(
         AgentType::ClaudeCode,
         &anyhow::anyhow!("Claude's forwarded remote command-exec socket refused the command")
@@ -3478,16 +3456,8 @@ fn external_agent_retries_are_narrowly_scoped() {
         None,
         &anyhow::anyhow!("Process exited with non-zero status: Some(1)")
     ));
+    // Every agent, Goose included, gets the same two attempts.
     assert_eq!(EXTERNAL_AGENT_CELL_MAX_ATTEMPTS, 2);
-    assert_eq!(
-        external_agent_cell_max_attempts(AgentType::Goose),
-        SATURATED_EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
-    );
-    assert_eq!(
-        external_agent_cell_max_attempts(AgentType::ClaudeCode),
-        EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
-    );
-    assert_eq!(external_agent_cell_max_attempts(AgentType::Grok), 2);
 }
 
 const REMOTE_MARKER_PROBE_ATTEMPTS: usize = 600;
@@ -3673,12 +3643,11 @@ async fn remote_marker_probe_timeout_has_full_suite_headroom() {
 /// Run ONE real-agent cell: scripted proxy + in-place `RemoteSession` over local
 /// sshd + the agent through `ah agent record`, then probe the real remote disk.
 async fn run_real_agent_cell(agent: AgentType, bin: PathBuf) -> anyhow::Result<RealAgentOutcome> {
-    let max_attempts = external_agent_cell_max_attempts(agent);
-    for attempt in 1..=max_attempts {
+    for attempt in 1..=EXTERNAL_AGENT_CELL_MAX_ATTEMPTS {
         match run_real_agent_cell_inner(agent, bin.clone(), true, None).await {
             Ok(outcome) => return Ok(outcome),
             Err(error)
-                if attempt < max_attempts
+                if attempt < EXTERNAL_AGENT_CELL_MAX_ATTEMPTS
                     && retryable_external_agent_evidence_error(agent, &error) =>
             {
                 continue;
@@ -3980,23 +3949,14 @@ async fn run_real_agent_cell_inner(
         return Err(AcpClientWatchdogExpired { agent }.into());
     }
 
-    // Goose reports this transport loss in the ACP runtime log rather than in
-    // the AHR tool result. The exact socket + errno evidence makes the current
-    // marker poll impossible, so let the bounded outer retry rebuild the proxy,
-    // SSH daemon, remote session, nonce, and workdir.
-    if agent == AgentType::Goose && runtime_command_exec_refused {
-        drop(proxy);
-        close_remote_test_session(&mut session, &probe, &workdir).await?;
-        return Err(GooseRemoteCommandExecRefused.into());
-    }
-
-    // The recording proves Claude's Bash command found the forwarded
-    // command-exec listener gone, so the marker cannot land: fail now with
-    // that evidence rather than after the 90-second marker poll. Not retried:
-    // the session's ControlMaster, which holds the listener, now outlives the
-    // session (see `claude_remote_command_exec_refused`), so a recurrence is
-    // a regression to investigate.
-    if command_exec_refused {
+    // The recording proves Claude's Bash command, or Goose's ACP runtime log
+    // proves its `terminal/create`, found the forwarded command-exec listener
+    // gone, so the marker cannot land: fail now with that evidence rather than
+    // after the 90-second marker poll. Not retried: the session's
+    // ControlMaster, which holds the listener, now outlives the session (see
+    // `claude_remote_command_exec_refused`), so a recurrence is a regression to
+    // investigate.
+    if command_exec_refused || (agent == AgentType::Goose && runtime_command_exec_refused) {
         drop(proxy);
         close_remote_test_session(&mut session, &probe, &workdir).await?;
         anyhow::bail!(
