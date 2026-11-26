@@ -5397,6 +5397,15 @@ impl DefaultServerDependencies {
             background_abort_handles.push(projection_recovery.abort_handle());
         }
 
+        // HHP-M4 F5: topics of ended sessions are evicted a while after they
+        // end (`ActiveSessionConfig::linger_after_end`). A serving hub only:
+        // read-only dependencies start no tasks (their callers drop the
+        // handles), and a short-lived reader's topics end with it.
+        if let Some(topics) = session_store.active_sessions().filter(|_| start_executor) {
+            let eviction = topics.spawn_eviction(crate::active_session::EVICTION_INTERVAL);
+            background_abort_handles.push(eviction.abort_handle());
+        }
+
         let session_store_trait: Arc<dyn SessionStore> = session_store.clone();
 
         // For now, use the baked-in default catalog; once remote discovery is wired,
@@ -5867,6 +5876,13 @@ impl DefaultServerDependencies {
             builder.build()
         };
         cache_warmth.watch_store(&session_store_trait);
+        // HHP-M4 F7: one router hands each warmth update to its session's
+        // topic, so a follower wakes for its own session's updates only.
+        // A serving hub only, as the eviction above.
+        if let Some(topics) = session_store_trait.active_sessions().filter(|_| start_executor) {
+            let router = topics.spawn_warmth_router(cache_warmth.subscribe());
+            background_abort_handles.push(router.abort_handle());
+        }
         // What each session waits on, for the inbox (Inbox Prioritization M4).
         let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
         // A single-user server's inbox reads each session's persisted wait

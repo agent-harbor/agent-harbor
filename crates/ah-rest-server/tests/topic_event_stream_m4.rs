@@ -263,3 +263,41 @@ async fn an_upload_to_a_recorded_session_hands_a_topic_follower_over_to_the_live
     assert_eq!(frame_with(&mut reconnected, "hpb:4").await.event, "session");
     harness.shutdown();
 }
+
+/// HHP-M4 2c: a topic evicted (F5) and entered again (here by the next
+/// event, as after a session comes back) serves its followers contiguous
+/// ids: what the new ring does not hold comes from history at the same
+/// numbers, then live events follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_evicted_topic_entered_again_serves_contiguous_ids() {
+    let harness = RestHarness::start(Arc::new(TestTaskController::new())).await;
+    let session_id = harness.create_session().await;
+    for n in 2..=3 {
+        push(&harness, &session_id, line(n)).await;
+    }
+    let mut first = subscribe(&harness.rest_url, &session_id, None, "").await;
+    assert_eq!(session_ids(&mut first, 3).await, strings(1..=3));
+    drop(first);
+
+    // Evicted, as the sweep does a while after a session ends.
+    let topics = harness.session_store.active_sessions().expect("the store keeps topics");
+    assert!(
+        topics.remove(&session_id).is_some(),
+        "the topic was evicted"
+    );
+    // The next event enters the topic again, numbered from the store.
+    push(&harness, &session_id, line(4)).await;
+
+    let mut from_1 = subscribe(&harness.rest_url, &session_id, Some("1"), "").await;
+    assert_eq!(
+        session_ids(&mut from_1, 3).await,
+        strings(2..=4),
+        "history, then the new ring"
+    );
+    let mut from_3 = subscribe(&harness.rest_url, &session_id, Some("3"), "").await;
+    assert_eq!(session_ids(&mut from_3, 1).await, strings([4]));
+    push(&harness, &session_id, line(5)).await;
+    assert_eq!(session_ids(&mut from_1, 1).await, strings([5]), "then live");
+    assert_eq!(session_ids(&mut from_3, 1).await, strings([5]));
+    harness.shutdown();
+}
