@@ -2424,8 +2424,8 @@
 
 *** Spec Changes
     - spec: specs/Credentials-Management.md
-      sections: Five-hour admission (Availability and the concurrency cap; Every binding path; When no account passes; What the gate does not touch); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31); Accounts known to be at a limit (rule 2); Durable Persistence and Lifecycle Preservation (item 2 and its implementation note)
-      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). S2b: the local launcher's every strategy (default, round-robin, highest-limit: their order, single-account shortcut and every-account-at-its-limit choice) and its account resolution (the single-active-account shortcut, a task's account hint and the configured default account, preferences like the proxy's hints per rule 2 of Accounts known to be at a limit) are bounded too; the person's pick at the interactive prompt stays outside the bound like --account (an assumption pending approval). S2c: a local continuation's re-binding is bounded too: a session that is not Live (at the launcher, a row not running) keeps its persisted account only below its bound when the gate does not refuse it, else chooses through the admission-aware scored selection over the accounts its persisted policy permits (persisted account included, so with no account with room the gate's override or the logged cap_override applies); the resume rule of Durable Persistence item 2 names the bound and the refusal as reasons to rotate; assumptions pending approval: the continuation selects as an interactive launch, and only a running row is live at the launcher (a crash-restored, interrupted row is a new binding). Status: implemented at every binding path except two local paths that hand an implicit choice to the child launch as --account (the ah review codebase fan-out, the Manager's manifest-only triage launch), which the issue records as open.
+      sections: Five-hour admission (Availability and the concurrency cap; Every binding path; Several slots; When no account passes; What the gate does not touch); Known Gaps (Multi-slot wiring in ah review codebase); Weekly-window admission; Authoritative invariants (MAS-INV5, MAS-INV31); Accounts known to be at a limit (rule 2); Durable Persistence and Lifecycle Preservation (item 2 and its implementation note)
+      summary: S1: an account whose 5-hour limit is not present and that reports no window of 24 h or less (absent, or unknown with no rolling_5h row but a weekly reading) is decided by the weekly gate, at the configured cap while it decides and the smaller of it and 2 while it is Unavailable, never left to the configured cap untested; the weekly rule's reading details (percent-only row as capacity 100, a 1e-9 tolerance toward admission, a passed reset read as a fresh window). S2: the concurrency bound holds at every path that binds a new session (hints that start a new session, the proxy's load fallback, the local launcher's implicit choices) and no such path binds an account the gate refused; a hint that would is not honoured and the launch spills to the scored selection; with every account at its bound an interactive launch takes cap_override with a warning and any other waits with cause concurrency_cap; a weekly override is reported as weekly_override; the affinity of an AH session still live on its account stays outside the bound (MAS-INV5). S2b: the local launcher's every strategy (default, round-robin, highest-limit: their order, single-account shortcut and every-account-at-its-limit choice) and its account resolution (the single-active-account shortcut, a task's account hint and the configured default account, preferences like the proxy's hints per rule 2 of Accounts known to be at a limit) are bounded too; the person's pick at the interactive prompt stays outside the bound like --account (an assumption pending approval). S2c: a local continuation's re-binding is bounded too: a session that is not Live (at the launcher, a row not running) keeps its persisted account only below its bound when the gate does not refuse it, else chooses through the admission-aware scored selection over the accounts its persisted policy permits (persisted account included, so with no account with room the gate's override or the logged cap_override applies); the resume rule of Durable Persistence item 2 names the bound and the refusal as reasons to rotate; assumptions pending approval: the continuation selects as an interactive launch, and only a running row is live at the launcher (a crash-restored, interrupted row is a new binding). S3: the two local paths that hand an implicit choice to a child launch as --account are bounded too: the ah review codebase fan-out places one slot per reviewer through the admission-aware selection (live sessions counted, each reviewer counting the ones before it, the 5-hour and weekly gates, the configured cap), and the Manager's manifest-only triage launch chooses through it among the accounts [manager_agent.llm-policy] permits; assumption pending approval: both select as an interactive launch. Status: implemented at every binding path; the issue is closed.
       commits: 696ad7fb410, a4ea62df8e
       approval: pending
     - spec: specs/Remote-LLM-Proxy-Account-Selection.md
@@ -2435,7 +2435,7 @@
       approval: pending
     - spec: specs/Account-Selection-Test-Strategy.md
       sections: Mutation list (MUT-115 to MUT-118, MUT-120); test catalog (SEL-T-125, SEL-T-126, SEL-T-133, SEL-T-135, SEL-T-136)
-      summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap. S2b: SEL-T-136 and MUT-120 cover the local launcher's other strategies and its account resolution steps. S2c: SEL-T-136 and MUT-120 cover a local continuation's persisted account and its fallback.
+      summary: S1: SEL-T-126 and SEL-T-135 and MUT-115 to MUT-118 test the weekly gate deciding unknown and absent accounts with no window of 24 h or less instead of the interim configured cap. S2: SEL-T-136 and MUT-120 test the concurrency bound and the refusal at each binding path; SEL-T-125 and SEL-T-133 no longer expect a fallback above the cap. S2b: SEL-T-136 and MUT-120 cover the local launcher's other strategies and its account resolution steps. S2c: SEL-T-136 and MUT-120 cover a local continuation's persisted account and its fallback. S3: SEL-T-136 and MUT-120 cover the ah review codebase fan-out and the Manager's manifest-only triage account.
       commits: 696ad7fb410, a4ea62df8e
       approval: pending
 
@@ -2613,6 +2613,52 @@
       § Five-hour admission, "Every binding path", Status paragraph, names them. Logs:
       nixos-ci-bare-003 =~/ews9d-s2c/review/logs/=, copied to nixos-ci-bare-001
       =~/ews9c-s2c/review/logs/=.
+    - 2026-11-25, S3 (the fail-safe cap at the two local paths that choose an account for a child
+      launch): implemented; verified by targeted runs on nixos-ci-bare-001 and nixos-ci-bare-002. The
+      =ah review codebase= fan-out (=review::invocation::fan_out_accounts_via_policy=) plans through the new
+      =credential_selection::select_credentials_for_slots=: the admission-aware library with one slot per
+      reviewer (=select_assignments_admitted_with_repo_policy=, each placed slot joining the live set), the
+      live sessions of the daemon registry and other devices' load, the 5-hour and weekly gates and the
+      configured cap and overdue boost (no longer =PolicyWeights::default()= with no live sessions); a slot
+      the library no longer places is one more interactive launch with the slots before it counted
+      (=select_credential_with_admission=), so it passes a bound only by the logged =cap_override=. The plan
+      is made once while the review loop starts reviewers in waves (=runBounded=), so a planned account now
+      reaches its reviewer as the new launcher flag =--account-hint= (envelope slot =accountHint=, contract
+      and =public-repo/api/openapi.json= updated), which the reviewer's launcher re-checks at its own bind as
+      a task hint (Priority 2); the operator's =--account= still reaches every reviewer as named. The
+      Manager's manifest-only triage (=repo_llm_policy::resolve_manager_launch=, =triage_account=) chooses
+      among the launch-usable accounts =[manager_agent.llm-policy]= permits through
+      =select_credential_with_admission= (interactive) and still hands it as =--account=: that launch starts at
+      once, and a launch left to select in the triage root could leave the manager policy. Tests (SEL-T-136):
+      =the_review_fan_out_keeps_the_cap_and_the_gate=, =the_review_fan_out_goes_past_the_bound_only_by_the_logged_cap_override=,
+      =fan_out_overrides_the_cap_for_slots_beyond_capacity= (was =fan_out_caps_assignment_when_slots_exceed_capacity=)
+      in =review/invocation.rs=; =a_later_wave_reviewer_rechecks_its_planned_account_at_its_bind= in
+      =agent/account_resolution.rs=; =the_manager_triage_account_keeps_the_cap_and_the_gate= (at the bound,
+      a 5-hour refusal, a weekly refusal, a control with room) and
+      =the_manager_triage_goes_past_the_bound_only_by_the_logged_cap_override= in =agent/repo_llm_policy.rs=.
+      Red on the base's behaviour (the paths restored to the base's choice behind the new signatures, and
+      the planned account handed as =--account=): every new test fails for its reason (the fan-out places
+      reviewers on the account at its bound and on both refused accounts and leaves the excess unassigned
+      with no override; the triage keeps its first permitted account in all three cases; the later-wave
+      reviewer's line carries =--account=), the controls pass. MUT-120 at the fan-out (its live counts
+      dropped; its readings dropped) and at the triage (the same two) each turned only its own path's tests
+      red. Green: the touched modules 272/272 and =just test-rust-package ah-rest-api-contract= 433/433
+      (nixos-ci-bare-002); =cargo clippy -p ah-cli --all-targets -- -D warnings= and =prek= clean. Review
+      (2026-11-26, on the change rebased onto =origin/agents= =ca835f5c3d=, nixos-ci-bare-002): the full
+      =just test-rust-package ah-cli= ran 7358 tests, 193 failed and 2 timed out (rc=100). One of them is
+      the change's own: =review_codebase_concurrency::e2e_review_codebase_default_strategy_auto= still
+      expected the planned account as =--account=; it now expects =--account-hint= and no named =--account=.
+      The comparison of the failing names against the clean base is NOT finished and follows separately
+      (the names: =~/ews9-s3/review2/logs/fail-wtm.txt= on nixos-ci-bare-002). Passed on the merged tree:
+      the touched modules 105/105 (rc=0), MUT-120 =tri-gate= turned only
+      =the_manager_triage_account_keeps_the_cap_and_the_gate= red (104/105, rc=100) and was restored,
+      =just test-rust-package ah-rest-api-contract= 434/434 (rc=0),
+      =cargo clippy --locked -p ah-cli -p ah-rest-api-contract --all-targets -- -D warnings= (rc=0), and
+      =prek run --files= over the changed files (rc=0, nixos-ci-bare-001). Assumption pending approval:
+      both paths select as an interactive launch. The issue
+      =issues/2026-11-17-the-fail-safe-cap-of-25-is-not-enforced-on-the-proxys-own-binding-paths.org= is
+      closed by deleting it. The fan-out now reads the rotation state like a launch does, so an unreadable
+      =rotation-state.toml= fails the review instead of falling back to a fresh state.
 
 ** EWS10: The WebUI shows whether the expiry ordering decided a binding (Option A: two optional wire fields)
    :PROPERTIES:
