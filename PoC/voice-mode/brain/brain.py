@@ -15,6 +15,9 @@ already loaded. The session is exposed as:
                               events with "stream": true; an "amends" request
                               supersedes one in flight; see Brain.submit())
 - POST /v1/brain/cancel      (stop a /v1/brain/events request; Brain.cancel())
+- POST /v1/brain/verdict     (a prepared call's final verdict as Markdown text,
+                              written by the call server into the call record;
+                              the brain writes nothing; Brain.verdict())
 - GET  /v1/brain/trace       (each request's events, ACP trace and latency
                               breakdown; Brain.trace(), telemetry.py; and
                               the warm-up turn's outcome, "warmup")
@@ -93,8 +96,50 @@ CALL_BRIEF = (
     "When the user decides one of the brief's questions, the talker reads the decision back and asks for an "
     "OK. Only after the user has confirmed that read-back (OK, yes, correct), add one line to your reply: "
     "DECISION: followed by the confirmed decision in one sentence. Never write DECISION: before the user's "
-    "OK, and never for a decision the user did not make."
+    "OK, and never for a decision the user did not make.\n\n"
+    # The verdict of the staged call's window 2 (2026-11-26): the operator
+    # found PR numbers and the like meaningless on a voice channel.
+    "Your notes are heard, not read: phrase each NOTE in plain words, saying what a finding means for the "
+    "decision and why it matters, not the identifiers behind it. Leave out pull request and issue numbers, "
+    "commit hashes and revisions, file names and paths, task, milestone and question ids, configuration keys "
+    "and host names, unless the user asked for that identifier; then give it exactly."
 )
+
+# The call's final verdict (the operator's addendum of 2026-11-26: "The
+# thinking agent should be asked to write down the final verdict of the
+# conversation to a file"). The brain answers it as text and writes nothing:
+# the call server keeps it as verdict.md in the call record
+# (../conductor/call_record.py), so the brain stays read-only everywhere.
+VERDICT_PROMPT = (
+    "The call has ended. Write the conversation's final verdict, from everything you know about this call, "
+    "for the user to confirm before anything is acted on. Reply with the verdict only, as Markdown, with "
+    "these sections in this order:\n\n"
+    "# Verdict\n"
+    "## Question\nthe question the call was about, in plain words.\n"
+    "## Decision\nthe decision the user reached, in plain words, then the exact option of the brief it "
+    "corresponds to (its label and text); or \"No decision\" and why.\n"
+    "## Reasoning\nthe reasons the user gave, in their words where you can.\n"
+    "## Conditions and follow-ups\nany condition the user put on it, and what must happen next and by whom.\n"
+    "## Still open\nwhat the call left undecided or unknown.\n"
+    "## Confidence\nhow sure you are that you understood the user (high, medium or low), with the turns "
+    "that support it, by turn number.\n\n"
+    "Use only what was said on the call and what the brief and the workspace hold; never invent a decision. "
+    "Do not write any files and do not run any tools for this: your reply is the verdict.\n\n"
+    "The call's transcript (from speech recognition, which can contain mistakes):\n{transcript}\n\n"
+    "Decisions the user confirmed after a read-back:\n{decisions}"
+)
+
+
+def verdict_prompt(transcript, decisions):
+    """VERDICT_PROMPT with the call's transcript ([{"role", "turn", "text"}]) and confirmed decisions."""
+    lines = []
+    for e in transcript:
+        who = "User" if e.get("role") == "user" else "Agent"
+        text = str(e.get("text") or "").replace('"', "'")
+        lines.append(f'{who} (turn {e.get("turn")}): "{text}"')
+    said = [f"- turn {d.get('turn')}: {d.get('text')}" for d in decisions if d.get("text")]
+    return VERDICT_PROMPT.format(transcript="\n".join(lines) or "(nothing was said)",
+                                 decisions="\n".join(said) or "(none)")
 
 # Tool kinds the agent may use without asking (ACP ToolKind values).
 SAFE_KINDS = {"read", "search", "fetch", "think"}
@@ -841,6 +886,31 @@ class Brain:
                 self.agent.cancel_turn(req.turn)
             return {"id": rid, "state": "cancelled", "cancelled": True}
 
+    def verdict(self, body):
+        """POST /v1/brain/verdict: the call's final verdict (VERDICT_PROMPT) as text.
+
+        body: {"transcript": [{"role", "turn", "text"}], "decisions": [{"turn", "text"}], "name"?}.
+        Asked in the same session, after any running update (the lock), so
+        the agent answers with all it learned on the call; a session never
+        primed (no update reached it) gets the thinker instructions and the
+        brief first, as _prompt gives them. Returns {"status": "completed" |
+        "failed", "verdict", "elapsed", "error"?}. Nothing is written."""
+        started = time.time()
+        prompt = verdict_prompt(list(body.get("transcript") or []), list(body.get("decisions") or []))
+        try:
+            with self.lock:
+                if not self.thinker_primed:
+                    if self.brief:
+                        prompt = CALL_BRIEF.format(brief=self.brief.strip()) + "\n\n" + prompt
+                    prompt = THINKER_INSTRUCTIONS.format(name=body.get("name", "Harbor")) + "\n\n" + prompt
+                    self.thinker_primed = True
+                turn = self.agent.open_turn(prompt)
+                text = "".join(turn.text_chunks()).strip()
+        except Exception as e:  # noqa: BLE001 - reported to the caller, which records it
+            log(f"verdict failed: {e}")
+            return {"status": "failed", "verdict": "", "error": str(e), "elapsed": round(time.time() - started, 3)}
+        return {"status": "completed", "verdict": text, "elapsed": round(time.time() - started, 3)}
+
     def _prompt(self, req, name):
         lines = describe(req.events, req.stopped)
         if self.facts and any(e.get("type") == "conversation_start" for e in req.events):
@@ -1001,6 +1071,11 @@ def make_handler(brain):
             if self.path.rstrip("/").endswith("/brain/cancel"):
                 result = brain.cancel(str(body.get("id", "")))
                 log(f"cancel {result}")
+                self._json(200, result)
+                return
+            if self.path.rstrip("/").endswith("/brain/verdict"):
+                result = brain.verdict(body)
+                log(f"verdict {result['status']} in {result['elapsed']}s")
                 self._json(200, result)
                 return
             text = last_user_text(body.get("messages", []))

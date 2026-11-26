@@ -549,6 +549,52 @@ fn a2_a_parent_may_delete_its_child_but_not_the_reverse() {
     assert_eq!(d_record.parent_branch.as_deref(), Some(c.as_str()));
 }
 
+/// `snapshot.delete` on a bound channel reaches only a snapshot in the
+/// caller's scope (`AgentHarborFS-Control-Messages.md` § Bound control
+/// channels, the allowed-operations table): the baseline snapshot, a
+/// sibling's snapshot and an id the daemon does not hold are all
+/// `outside_branch_scope` and stay listed, while the session's own snapshot
+/// is deleted. Seen red (2026-11-26) by removing the daemon's
+/// `Request::SnapshotDelete` scope arm: the bound session deleted the
+/// baseline and the sibling's snapshots.
+#[test]
+fn a2_bound_snapshot_delete_reaches_only_its_scope() {
+    let daemon = Daemon::start("snapshot-delete-scope");
+    let mut launcher = daemon.connect();
+    let baseline_snapshot = launcher.snapshot_create(Some("baseline".into()), None).unwrap();
+    let own = launcher.branch_create_blank(Some("own".into())).unwrap();
+    let sibling = launcher.branch_create_blank(Some("sibling".into())).unwrap();
+    let sibling_snapshot = launcher
+        .snapshot_create(Some("sibling-snap".into()), Some(sibling.id.clone()))
+        .unwrap();
+
+    let session = Session::spawn(
+        &daemon,
+        "attempt-snapshot-delete",
+        &[
+            ("baseline_snapshot", &baseline_snapshot.id),
+            ("sibling_snapshot", &sibling_snapshot.id),
+        ],
+    );
+    launcher.branch_bind(&own.id, Some(session.pid())).unwrap();
+    let report = session.go();
+    let own_snapshot = report.get("own_snapshot").expect("the helper reports its snapshot");
+
+    let listed: Vec<String> = launcher.snapshot_list().unwrap().into_iter().map(|s| s.id).collect();
+    assert!(
+        listed.contains(&baseline_snapshot.id),
+        "the baseline snapshot survives the bound delete: {listed:?}"
+    );
+    assert!(
+        listed.contains(&sibling_snapshot.id),
+        "the sibling's snapshot survives the bound delete: {listed:?}"
+    );
+    assert!(
+        !listed.contains(own_snapshot),
+        "the session's own snapshot is deleted: {listed:?}"
+    );
+}
+
 /// The uid and gid that decide permissions and ownership come from the
 /// kernel: a client claiming another uid and gid still creates files owned
 /// by its real ones. Red before: the handshake's uid and gid were used.
@@ -1175,6 +1221,23 @@ fn a2_helper_process() {
                 .branch_create(&arg("s"), None)
                 .expect("B still branches its own snapshot");
             client.branch_delete(&arg("c"), false).expect("B still deletes its child C");
+        }
+        "attempt-snapshot-delete" => {
+            let mut client = connect(&socket, None);
+            for (what, id) in [
+                ("delete the baseline snapshot", arg("baseline_snapshot")),
+                ("delete the sibling's snapshot", arg("sibling_snapshot")),
+                ("delete an unknown snapshot", UNKNOWN_SNAPSHOT.to_string()),
+            ] {
+                expect_refused(
+                    what,
+                    client.snapshot_delete(&id).map(|_| ()),
+                    "outside_branch_scope",
+                );
+            }
+            let own = client.snapshot_create(None, None).expect("snapshot own branch");
+            client.snapshot_delete(&own.id).expect("delete own snapshot");
+            report("own_snapshot", &own.id);
         }
         "claim-another-uid" => {
             let me = ProcessConfig::current_process().unwrap();

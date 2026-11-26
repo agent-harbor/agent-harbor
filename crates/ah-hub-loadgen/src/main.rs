@@ -119,7 +119,11 @@ pub struct Args {
     /// Account-limits event streams the wrappers hold (`/account-limits/events`),
     /// each reconnecting every 5-15 min; a reconnect replays the history
     /// (R4: 70 held from 37 wrappers on one host).
-    #[arg(long, default_value_t = 70)]
+    ///
+    /// Default 0: ah-redundancy-audit's R4 was corrected on 2026-11-25, and the
+    /// stream a wrapper holds is its session's event stream
+    /// (`?kinds=llm_usage`), not this one.
+    #[arg(long, default_value_t = 0)]
     pub wrapper_streams: usize,
 
     /// Measured run length after warm-up, seconds.
