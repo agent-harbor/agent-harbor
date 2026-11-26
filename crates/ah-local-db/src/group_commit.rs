@@ -19,6 +19,16 @@
 //! bump at once, and the busier the hub, the larger the group. A waiter is
 //! answered only after the commit that holds its bump, so an acknowledged
 //! mark is never lost by a crash.
+//!
+//! The same transaction carries another writer's statements
+//! ([`GroupWork`]): the recording-summary fold writer hands its batches here
+//! instead of committing them itself. A fold batch then costs no fsync of its
+//! own and never holds SQLite's write lock between two group commits. Before,
+//! in a daemon's upload shape, it made ~1.8 fsyncs per append (a fold commit
+//! beside nearly every group commit), and the group commits waited ~3.9 ms
+//! each for the fold writer's lock (HHP-M5, xps-nixos). A batch runs after
+//! the group's bumps, its outcome told once the transaction committed or
+//! failed; a work item queued alone is committed alone, at once.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -45,6 +55,48 @@ pub(crate) const MAIN_POOL: &str = "main";
 
 /// The most bumps one transaction takes; more wait for the next commit.
 const MAX_GROUP: usize = 512;
+
+/// The most work items ([`GroupWork`]) one transaction takes.
+const MAX_WORK: usize = 16;
+
+/// Statements of another writer, run inside a group commit's transaction
+/// after its bumps ([`crate::Database::run_in_group_commit`]). The item runs
+/// them on the transaction's connection and returns what to call with the
+/// transaction's outcome: `Ok` once it committed, `Err` (the error's text)
+/// if it failed, so nothing it wrote is reported before it is durable. An
+/// item contains its own statements' failures (its savepoints), since a
+/// failure that aborted the transaction would fail the group's bumps too.
+pub type GroupWork = Box<
+    dyn for<'c> FnOnce(
+            &'c mut sqlx::AnyConnection,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = GroupWorkDone> + Send + 'c>,
+        > + Send,
+>;
+
+/// What a [`GroupWork`] item is told when its transaction ended.
+pub type GroupWorkDone = Box<dyn FnOnce(Result<(), String>) + Send>;
+
+/// Box `work` as a [`GroupWork`]. A closure's signature is inferred from
+/// this bound, which names the lifetime its future borrows the connection
+/// for (a plain `Box::new` cannot infer it).
+pub fn group_work<F>(work: F) -> GroupWork
+where
+    F: for<'c> FnOnce(
+            &'c mut sqlx::AnyConnection,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = GroupWorkDone> + Send + 'c>,
+        > + Send
+        + 'static,
+{
+    Box::new(work)
+}
+
+/// What the committer is handed.
+enum Request {
+    Bump(Bump),
+    Work(GroupWork),
+}
 
 /// The statement of one bump: create the session's row if it has none, and
 /// raise its mark, never lower it, so the order in which a group's bumps (or
@@ -75,7 +127,7 @@ struct Bump {
 /// The group committer of one database's high-water marks. Its task holds a
 /// clone of the pool and ends when the last handle is dropped.
 pub(crate) struct HwmCommitter {
-    requests: mpsc::UnboundedSender<Bump>,
+    requests: mpsc::UnboundedSender<Request>,
     commits: Arc<AtomicU64>,
     times: Arc<CommitTimes>,
 }
@@ -88,6 +140,10 @@ pub(crate) struct HwmCommitter {
 pub(crate) struct CommitTimes {
     /// The bumps committed (each a waiting append's high-water mark).
     bumps: AtomicU64,
+    /// The work items run in the transactions, and the time their
+    /// statements took ([`GroupWork`]).
+    works: AtomicU64,
+    work: AtomicU64,
     acquire: AtomicU64,
     statements: AtomicU64,
     commit: AtomicU64,
@@ -99,6 +155,10 @@ pub struct CommitBreakdown {
     pub commits: u64,
     /// The bumps those commits carried: `bumps / commits` is the mean group.
     pub bumps: u64,
+    /// The work items they carried ([`GroupWork`]: the fold writer's
+    /// batches), and the time those items' statements took.
+    pub works: u64,
+    pub work: std::time::Duration,
     pub acquire: std::time::Duration,
     pub statements: std::time::Duration,
     pub commit: std::time::Duration,
@@ -147,15 +207,25 @@ impl HwmCommitter {
     ) -> Option<crate::Result<()>> {
         let (done, answer) = oneshot::channel();
         self.requests
-            .send(Bump {
+            .send(Request::Bump(Bump {
                 session_id: session_id.to_string(),
                 events_ahr_path: events_ahr_path.to_string(),
                 seq,
                 done,
-            })
+            }))
             .ok()?;
         let answer = answer.await.ok()?;
         Some(answer.map_err(crate::Error::generic))
+    }
+
+    /// Run `work` in the next group commit's transaction. Gives `work` back
+    /// when the committer's task is gone (its runtime ended), so the caller
+    /// commits it itself.
+    pub(crate) fn run_work(&self, work: GroupWork) -> Result<(), GroupWork> {
+        self.requests.send(Request::Work(work)).map_err(|error| match error.0 {
+            Request::Work(work) => work,
+            Request::Bump(_) => unreachable!("a work request was sent"),
+        })
     }
 
     /// The transactions this committer has committed (the group-commit
@@ -171,6 +241,8 @@ impl HwmCommitter {
         CommitBreakdown {
             commits: self.commits(),
             bumps: self.times.bumps.load(Ordering::Relaxed),
+            works: self.times.works.load(Ordering::Relaxed),
+            work: read(&self.times.work),
             acquire: read(&self.times.acquire),
             statements: read(&self.times.statements),
             commit: read(&self.times.commit),
@@ -180,16 +252,23 @@ impl HwmCommitter {
 
 async fn run(
     pool: AnyPool,
-    mut receiver: mpsc::UnboundedReceiver<Bump>,
+    mut receiver: mpsc::UnboundedReceiver<Request>,
     commits: Arc<AtomicU64>,
     times: Arc<CommitTimes>,
 ) {
     while let Some(first) = receiver.recv().await {
         // Everything that queued while the previous commit ran joins this one.
-        let mut group = vec![first];
-        while group.len() < MAX_GROUP {
+        let mut group = Vec::new();
+        let mut works = Vec::new();
+        let take =
+            |request: Request, group: &mut Vec<Bump>, works: &mut Vec<GroupWork>| match request {
+                Request::Bump(bump) => group.push(bump),
+                Request::Work(work) => works.push(work),
+            };
+        take(first, &mut group, &mut works);
+        while group.len() < MAX_GROUP && works.len() < MAX_WORK {
             match receiver.try_recv() {
-                Ok(bump) => group.push(bump),
+                Ok(request) => take(request, &mut group, &mut works),
                 Err(_) => break,
             }
         }
@@ -201,9 +280,13 @@ async fn run(
             entry.1 = entry.1.max(bump.seq);
         }
         let started = std::time::Instant::now();
-        let result = commit(&pool, &highest, &times).await.map_err(|error| error.to_string());
+        let mut finished = Vec::with_capacity(works.len());
+        let result = commit(&pool, &highest, works, &mut finished, &times)
+            .await
+            .map_err(|error| error.to_string());
         commits.fetch_add(1, Ordering::Relaxed);
         times.bumps.fetch_add(group.len() as u64, Ordering::Relaxed);
+        times.works.fetch_add(finished.len() as u64, Ordering::Relaxed);
         tracing::trace!(
             target: crate::PERF_TARGET,
             event = DB_COMMIT_EVENT,
@@ -218,12 +301,19 @@ async fn run(
             // A waiter that gave up (its request was cancelled) is fine.
             let _ = bump.done.send(result.clone());
         }
+        // A work item the transaction never reached (a bump's statement
+        // failed first) is dropped unrun; its caller sees its answer dropped.
+        for done in finished {
+            done(result.clone());
+        }
     }
 }
 
 async fn commit(
     pool: &AnyPool,
     highest: &HashMap<&str, (&str, i64)>,
+    works: Vec<GroupWork>,
+    finished: &mut Vec<GroupWorkDone>,
     times: &CommitTimes,
 ) -> crate::Result<()> {
     let sql = portable(pool, BUMP_SQL).await?;
@@ -240,6 +330,11 @@ async fn commit(
             .await?;
     }
     add_nanos(&times.statements, started);
+    let started = std::time::Instant::now();
+    for work in works {
+        finished.push(work(&mut transaction).await);
+    }
+    add_nanos(&times.work, started);
     let started = std::time::Instant::now();
     transaction.commit().await?;
     add_nanos(&times.commit, started);
@@ -311,6 +406,62 @@ mod tests {
             // The bumps of session k are k+1, k+11, ..., k+91.
             assert_eq!(row.acknowledged_seq, session + 91, "s{session}");
         }
+    }
+
+    /// A [`super::GroupWork`] item queued with a bump runs in the bump's
+    /// transaction: one commit for both, the item's write durable with it,
+    /// and the item told `Ok` only once that commit is done (HHP-M5: the fold
+    /// writer's batches share the appends' fsync). A work item queued alone
+    /// commits alone, at once.
+    #[tokio::test]
+    async fn work_queued_with_a_bump_shares_its_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open_file_db(dir.path()).await;
+        let store = RecordingsIndexStore::new(db.pool());
+        store.ensure_row("appending", "events.ahr").await.expect("row");
+        store.ensure_row("folded", "events.ahr").await.expect("row");
+        let work = |seq: i64, told: tokio::sync::oneshot::Sender<Result<(), String>>| {
+            super::group_work(move |conn| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "UPDATE recordings_index SET acknowledged_seq = ? WHERE session_id = 'folded'",
+                    )
+                    .bind(seq)
+                    .execute(&mut *conn)
+                    .await
+                    .expect("the work's statement");
+                    let done: super::GroupWorkDone = Box::new(move |outcome| {
+                        let _ = told.send(outcome);
+                    });
+                    done
+                })
+            })
+        };
+
+        // On this one-thread runtime the committer runs only once this test
+        // waits: the work item and the bump are both queued by then.
+        let (told, outcome) = tokio::sync::oneshot::channel();
+        assert!(db.run_in_group_commit(work(5, told)).is_ok());
+        db.bump_acknowledged_seq_grouped("appending", "events.ahr", 9)
+            .await
+            .expect("bump");
+        assert_eq!(outcome.await.expect("told"), Ok(()));
+        assert_eq!(db.hwm_group_commits(), 1, "one transaction for both");
+        let totals = db.hwm_commit_breakdown();
+        assert_eq!((totals.bumps, totals.works), (1, 1));
+        for (session, seq) in [("appending", 9), ("folded", 5)] {
+            let row = store.get(session).await.expect("get").expect("row");
+            assert_eq!(row.acknowledged_seq, seq, "{session}");
+        }
+
+        let (told, outcome) = tokio::sync::oneshot::channel();
+        assert!(db.run_in_group_commit(work(6, told)).is_ok());
+        assert_eq!(outcome.await.expect("told"), Ok(()));
+        assert_eq!(db.hwm_group_commits(), 2, "a lone work item commits alone");
+        assert_eq!(
+            store.get("folded").await.expect("get").expect("row").acknowledged_seq,
+            6
+        );
     }
 
     /// A lone bump is committed at once, not held for a group.

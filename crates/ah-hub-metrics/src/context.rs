@@ -165,27 +165,52 @@ pub fn record_fold_commit(rows: usize, transaction: Duration, held: Duration) {
     hold.observe_duration(held);
 }
 
-/// Set the high-water-mark group committer's totals since start: `commits`
-/// carrying `bumps`, and the seconds spent acquiring, in statements (the
-/// write lock) and committing (HHP-M5). Called by a scrape-time collector.
-pub fn set_group_commit_totals(
-    commits: u64,
-    bumps: u64,
-    acquire: Duration,
-    statements: Duration,
-    commit: Duration,
-) {
+/// The high-water-mark group committer's totals since start
+/// ([`set_group_commit_totals`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GroupCommitTotals {
+    pub commits: u64,
+    pub bumps: u64,
+    /// The fold-writer batches the commits carried.
+    pub fold_batches: u64,
+    pub acquire: Duration,
+    /// The bumps' statements: waiting for and holding SQLite's write lock.
+    pub statements: Duration,
+    /// The fold batches' statements.
+    pub fold: Duration,
+    pub commit: Duration,
+}
+
+/// Set the high-water-mark group committer's totals since start: commits,
+/// the bumps and fold batches they carried, and the seconds spent acquiring,
+/// in the bumps' statements (the write lock), in the fold batches'
+/// statements, and committing (HHP-M5). Called by a scrape-time collector.
+pub fn set_group_commit_totals(totals: GroupCommitTotals) {
+    let GroupCommitTotals {
+        commits,
+        bumps,
+        fold_batches,
+        acquire,
+        statements,
+        fold,
+        commit,
+    } = totals;
     let metrics = hub();
     // Counters: raised to the committer's totals, which only grow.
     for (counter, total) in [
         (metrics.group_commits_total.with(&[]), commits),
         (metrics.group_commit_bumps_total.with(&[]), bumps),
+        (
+            metrics.group_commit_fold_batches_total.with(&[]),
+            fold_batches,
+        ),
     ] {
         counter.add(total.saturating_sub(counter.get()));
     }
     for (phase, seconds) in [
         ("acquire", acquire),
         ("statements", statements),
+        ("fold", fold),
         ("commit", commit),
     ] {
         metrics
@@ -439,19 +464,23 @@ mod tests {
         record_append_step("test_step", Duration::from_millis(2));
         record_fold_commit(3, Duration::from_millis(4), Duration::from_millis(5));
         register_collector("test_group_commit", || {
-            set_group_commit_totals(
-                7,
-                21,
-                Duration::from_millis(1),
-                Duration::from_millis(2),
-                Duration::from_millis(3),
-            );
+            set_group_commit_totals(GroupCommitTotals {
+                commits: 7,
+                bumps: 21,
+                fold_batches: 5,
+                acquire: Duration::from_millis(1),
+                statements: Duration::from_millis(2),
+                fold: Duration::from_millis(4),
+                commit: Duration::from_millis(3),
+            });
         });
         let rendered = hub().render();
         for expected in [
             "ah_hub_fold_commit_rows_count 1",
             "ah_hub_group_commits_total 7",
             "ah_hub_group_commit_bumps_total 21",
+            "ah_hub_group_commit_fold_batches_total 5",
+            "ah_hub_group_commit_seconds_total{phase=\"fold\"} 0.004",
             "ah_hub_group_commit_seconds_total{phase=\"commit\"} 0.003",
             "# TYPE ah_hub_group_commit_seconds_total counter",
         ] {

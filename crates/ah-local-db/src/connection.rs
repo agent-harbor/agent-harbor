@@ -2682,6 +2682,21 @@ impl Database {
         }
     }
 
+    /// Run `work`'s statements in the next high-water-mark group commit's
+    /// transaction, after its bumps, and tell `work` the transaction's
+    /// outcome once it committed or failed (HHP-M5: a recording-summary fold
+    /// batch then shares the appends' fsync). Must be called within a Tokio
+    /// runtime; the committer starts on the first call. Gives `work` back when
+    /// the committer's task is gone, so the caller commits it itself.
+    pub fn run_in_group_commit(
+        &self,
+        work: crate::group_commit::GroupWork,
+    ) -> Result<(), crate::group_commit::GroupWork> {
+        self.hwm_committer
+            .get_or_init(|| crate::group_commit::HwmCommitter::spawn(self.pool.clone()))
+            .run_work(work)
+    }
+
     /// The transactions the high-water-mark group committer has committed:
     /// 0 before its first use.
     pub fn hwm_group_commits(&self) -> u64 {
