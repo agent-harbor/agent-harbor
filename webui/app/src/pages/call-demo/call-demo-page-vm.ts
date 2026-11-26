@@ -9,13 +9,16 @@
 
 import { createSignal } from 'solid-js';
 import type {
+  CallDemoArm,
   CallDemoBrainActivity,
   CallDemoClient,
   CallDemoEvent,
+  CallDemoItem,
   CallDemoKind,
   CallDemoPhase,
   CallDemoRing,
   CallDemoTalker,
+  CallDemoWarming,
 } from '~/lib/voice/call-demo-client';
 import type { CallPanelEntry, CallPanelTiming } from '~/components/call/CallPanel';
 
@@ -35,20 +38,40 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
   const [endedReason, setEndedReason] = createSignal<string | undefined>(undefined);
   // The pages connected to the call server, this one included: every one rings.
   const [pagesOpen, setPagesOpen] = createSignal(1);
+  const [warming, setWarming] = createSignal<CallDemoWarming | null>(null);
   const [errors, setErrors] = createSignal<string[]>([]);
   const [talkerInCall, setTalkerInCall] = createSignal<CallDemoTalker>('minicpm');
   const [kind, setKind] = createSignal<CallDemoKind>('urgent');
   const [talker, setTalker] = createSignal<CallDemoTalker>('minicpm');
   const [delay, setDelay] = createSignal(0);
+  // An inbox call (a server started with --brief-dirs): how many briefs it goes
+  // through, the arm chosen for the next call, and the item being discussed.
+  const [itemsAvailable, setItemsAvailable] = createSignal(0);
+  const [arm, setArm] = createSignal<CallDemoArm>('reset');
+  const [item, setItem] = createSignal<CallDemoItem | null>(null);
 
   const onEvent = (event: CallDemoEvent) => {
     switch (event.type) {
       case 'hello':
         if (event.pages) setPagesOpen(event.pages);
+        setItemsAvailable(event.items ?? 0);
         break;
+      case 'item': {
+        const { type: _type, brief: itemBrief, ...current } = event;
+        setItem(current);
+        if (itemBrief) setBrief(itemBrief);
+        // A reset item counts its turns from 1 again: its assistant's rows start afresh.
+        setBrain([]);
+        break;
+      }
       case 'pages':
         setPagesOpen(event.count);
         break;
+      case 'warming': {
+        const { type: _type, ...state } = event;
+        setWarming(state);
+        break;
+      }
       case 'phase':
         setPhase(event.phase);
         break;
@@ -59,6 +82,7 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
         setTalkerInCall(event.talker);
         setEntries([]);
         setBrain([]);
+        setItem(null);
         setTimings([]);
         setDecisions([]);
         setEndedReason(undefined);
@@ -125,6 +149,7 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
     endedReason,
     errors,
     pagesOpen,
+    warming,
     talkerInCall,
     kind,
     setKind,
@@ -132,7 +157,17 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
     setTalker,
     delay,
     setDelay,
-    stage: () => client.stage({ kind: kind(), delaySeconds: delay(), talker: talker() }),
+    itemsAvailable,
+    arm,
+    setArm,
+    item,
+    stage: () =>
+      client.stage({
+        kind: kind(),
+        delaySeconds: delay(),
+        talker: talker(),
+        ...(itemsAvailable() > 0 ? { arm: arm() } : {}),
+      }),
     answer: () => client.answer(),
     decline: () => client.decline(),
     later: () => client.later(),

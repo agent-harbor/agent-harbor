@@ -447,6 +447,7 @@ fn descriptor_of(wire: &LaunchWire) -> LaunchRunDescriptor<'_> {
         agent: wire.agent,
         workers: &wire.workers,
         priority: wire.priority,
+        origin_front_end: wire.origin_front_end.clone(),
         description: wire.description.as_deref(),
         name: wire.name.as_ref(),
         manager: wire.manager.as_ref(),

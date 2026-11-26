@@ -6056,13 +6056,19 @@ mod tests {
         };
         config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
-        // Dependency construction spawns three: the executor, the
-        // durable-delivery recovery and the wait-state backfill
+        // Dependency construction spawns seven: the executor, the
+        // durable-delivery recovery, the wait-state backfill
         // (`crate::wait_state::start_backfill`, which a single-user server
-        // over an in-memory database starts as well).
+        // over an in-memory database starts as well), the roster's journal
+        // writer and row checks (HHP-M3), and the session topics' eviction
+        // and warmth router (HHP-M4 F5, F7).
         assert_eq!(
             server.dependency_tasks.names(),
             expected_dependency_task_names(&[
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,
                 task_names::DEPENDENCY_CONSTRUCTION,

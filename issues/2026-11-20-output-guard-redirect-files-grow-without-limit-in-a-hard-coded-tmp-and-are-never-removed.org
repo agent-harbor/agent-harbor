@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved (2026-11-26): logs are capped, removed at normal exit and swept after their writer dies; the hard-coded /tmp and the output_dir and retention keys remain M23, see Resolution
   :recorded: 2026-11-20
   :observed_in: agent-harbor @ 5b9246cdf89 (origin/agents); arch Linux host, long-running =ah claude= sessions
   :area: =crates/ah-output-guard/src/guard.rs= (=generate_temp_path=, =process_redirecting=);
@@ -37,6 +37,14 @@
   1.6 days old). The largest single file was 4,312,088,270 bytes; several
   others written within minutes of each other were 0.7-0.9 GB each, and the
   set regrew from 433 MB to 8.7 GB within about 40 minutes.
+
+* Recurrence (2026-11-26)
+
+  Reported by the fleet operator. On home-pc, main-manager deleted 288
+  =output-guard-<pid>-<ms>.log= files whose writer processes were gone,
+  9 GiB in all. On 2026-11-20 the same cleanup had removed 212 such logs,
+  92 GB. Logs of live writers grow to 9.3 GB each. On a host whose =/home=
+  and =/tmp= share a pool, this is the same failure as disk exhaustion.
 
 * Cause
 
@@ -96,3 +104,34 @@
   wrote them, and removing them while it runs can delete output its agent was
   told to read. The owner of each session can delete its own
   =/tmp/output-guard-<its pid>-*.log= files.
+
+* Resolution
+
+  Fixed in =crates/ah-output-guard= (spec § "Output Guard" → "Redirect log
+  retention", which states the rules):
+
+  - Each log is capped at =max_redirect_file_bytes= (64 MiB by default). It is
+    written in two halves: the full half moves to =<log>.1=, discarding the
+    one before it, and the new half starts with a marker line. The log keeps
+    the latest output. =FileRedirect::create_capped=.
+  - A generated log is registered with an =atexit= handler, which removes it
+    and its =.1= when the writer returns from =main= or calls =exit=.
+    =retention::remove_at_exit=.
+  - Every time a guard starts a generated log, it sweeps the directory. For
+    each writer pid that no longer exists, it keeps the newest log, for
+    diagnosis, until that log is a day old, and removes the others at once.
+    Logs of live writers, including other users', and of the sweeping process
+    itself are never touched. =retention::sweep_dead_writer_logs=.
+
+  A writer that aborts or is killed runs no exit handler. Its last log
+  therefore stays within the cap, and the sweep removes it a day later.
+  Tests: =retention.rs= (the sweep's rules), =redirect.rs= (the cap, every
+  chunk size around the halves), and =guard.rs= =retention_tests=. The last
+  of these runs the guard in a child process that exits normally (its log is
+  gone) or is killed (its log stays, then is swept once a day old).
+
+  Not changed: logs still go to =/tmp= unless the embedder sets
+  =redirect_dir=. The configurable =output_dir=, =retention_hours= and
+  =max_total_size= remain M23. A dead writer whose pid has been reused
+  looks live, so its logs wait until that process ends. Windows gets only
+  the cap: it has neither =kill(pid, 0)= nor the exit hook.

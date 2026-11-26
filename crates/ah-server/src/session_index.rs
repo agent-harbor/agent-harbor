@@ -44,6 +44,11 @@ pub struct RemoteSessionEntry {
     /// sessions it does not know yet. Kept when a later change leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
+    /// The front-end the session was started from (FES-AREQ10), from the
+    /// feed's frames and the session list alike; `unknown` from a server
+    /// that predates it.
+    #[serde(default)]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
 }
 
 impl RemoteSessionEntry {
@@ -59,6 +64,7 @@ impl RemoteSessionEntry {
             updated_at: event.updated_at,
             ended_at: event.ended_at,
             executor: event.executor.clone(),
+            origin_front_end: event.origin_front_end.clone(),
         }
     }
 
@@ -78,6 +84,7 @@ impl RemoteSessionEntry {
             updated_at: Some(session.updated_at),
             ended_at: session.ended_at,
             executor: None,
+            origin_front_end: session.origin_front_end.clone(),
         }
     }
 }
@@ -365,6 +372,7 @@ mod tests {
             updated_at: None,
             ended_at: None,
             executor: None,
+            origin_front_end: Default::default(),
             at: Utc::now(),
         }
     }
@@ -380,6 +388,7 @@ mod tests {
             updated_at: None,
             ended_at: None,
             executor: None,
+            origin_front_end: Default::default(),
         }
     }
 

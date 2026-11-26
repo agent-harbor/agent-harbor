@@ -270,8 +270,14 @@ impl Pending {
 
 struct Slot {
     generation: u64,
-    tx: mpsc::UnboundedSender<DaemonChannelRequest>,
+    tx: mpsc::Sender<DaemonChannelRequest>,
 }
+
+/// The most requests a reverse stream queues for its daemon (HHP-M4 D1).
+/// A daemon that stops reading its stream fills it; the hub then drops that
+/// stream (its SSE body ends and the daemon reconnects) instead of buffering
+/// without bound, and the request is answered as unreachable.
+pub const DAEMON_CHANNEL_QUEUE: usize = 256;
 
 #[derive(Default)]
 struct Inner {
@@ -304,7 +310,7 @@ impl std::fmt::Debug for DaemonChannels {
 /// The live half of a reverse stream: the requests to send, and the guard
 /// that removes the stream from the registry when the SSE response is dropped.
 pub struct OpenedChannel {
-    pub requests: mpsc::UnboundedReceiver<DaemonChannelRequest>,
+    pub requests: mpsc::Receiver<DaemonChannelRequest>,
     pub guard: ChannelGuard,
 }
 
@@ -404,8 +410,29 @@ impl DaemonChannels {
     }
 
     fn send_to(&self, origin: &OriginKey, request: DaemonChannelRequest) -> bool {
-        let inner = self.lock();
-        inner.streams.get(origin).is_some_and(|slot| slot.tx.send(request).is_ok())
+        let mut inner = self.lock();
+        let Some(slot) = inner.streams.get(origin) else {
+            return false;
+        };
+        match slot.tx.try_send(request) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // The daemon is not reading its stream: drop it, which ends
+                // its SSE body; the daemon reconnects and is sent afresh.
+                let generation = slot.generation;
+                inner.streams.remove(origin);
+                warn!(
+                    component = "daemon-channel",
+                    event = "daemon_channel_full",
+                    origin_device_id = %origin.1,
+                    generation,
+                    queue = DAEMON_CHANNEL_QUEUE,
+                    "a daemon's reverse stream stopped reading; dropped it"
+                );
+                false
+            }
+        }
     }
 
     /// The generation of `device_id`'s live reverse stream, if it has one: a
@@ -424,7 +451,7 @@ impl DaemonChannels {
 
     /// Open the reverse stream of `device_id`, replacing an older one.
     pub fn open(self: &std::sync::Arc<Self>, org_id: &str, device_id: &str) -> OpenedChannel {
-        let (tx, requests) = mpsc::unbounded_channel();
+        let (tx, requests) = mpsc::channel(DAEMON_CHANNEL_QUEUE);
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let origin = (org_id.to_string(), device_id.to_string());
         // The replaced stream's sender drops here, which ends its SSE body.
@@ -843,6 +870,63 @@ mod tests {
             rows: 24,
             connection_epoch: None,
         }
+    }
+
+    /// HHP-M4 D1: a daemon that does not read its reverse stream fills a
+    /// bounded queue; the next request is refused and the stream dropped,
+    /// instead of the hub buffering without bound.
+    #[tokio::test]
+    async fn a_daemon_that_stops_reading_is_dropped_at_the_queue_bound() {
+        let channels = Arc::new(DaemonChannels::default());
+        let opened = channels.open("org", "dev");
+        let origin = ("org".to_string(), "dev".to_string());
+        let request = |n: usize| DaemonChannelRequest::Diff {
+            id: format!("r{n}"),
+            session_id: "s".into(),
+        };
+        for n in 0..DAEMON_CHANNEL_QUEUE {
+            assert!(
+                channels.send_to(&origin, request(n)),
+                "request {n} is queued"
+            );
+        }
+        assert!(
+            !channels.send_to(&origin, request(DAEMON_CHANNEL_QUEUE)),
+            "the full queue refuses"
+        );
+        assert!(
+            !channels.is_connected("org", "dev"),
+            "the stalled stream is dropped"
+        );
+        drop(opened);
+    }
+
+    /// HHP-M4 2c (D1): a daemon that reads, but slower than requests
+    /// arrive, cannot grow its queue past the bound: it is dropped there.
+    #[tokio::test]
+    async fn a_slow_daemon_cannot_grow_its_queue_beyond_the_bound() {
+        let channels = Arc::new(DaemonChannels::default());
+        let mut opened = channels.open("org", "dev");
+        let origin = ("org".to_string(), "dev".to_string());
+        let request = |n: usize| DaemonChannelRequest::Diff {
+            id: format!("r{n}"),
+            session_id: "s".into(),
+        };
+        let mut sent = 0;
+        while channels.send_to(&origin, request(sent)) {
+            sent += 1;
+            assert!(opened.requests.len() <= DAEMON_CHANNEL_QUEUE);
+            // One read for every two requests.
+            if sent % 2 == 0 {
+                assert!(opened.requests.recv().await.is_some());
+            }
+            assert!(sent < 4 * DAEMON_CHANNEL_QUEUE, "the queue never fills");
+        }
+        assert_eq!(opened.requests.len(), DAEMON_CHANNEL_QUEUE);
+        assert!(
+            !channels.is_connected("org", "dev"),
+            "the slow stream is dropped"
+        );
     }
 
     #[test]

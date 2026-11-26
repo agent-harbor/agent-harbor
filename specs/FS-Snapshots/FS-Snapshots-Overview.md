@@ -123,8 +123,8 @@ Decided by Zahary Karadjov on 2026-11-20.
 
 Every consumer that prepares an isolated copy-on-write workspace uses this
 matrix through the one selection in § "Provider Selection (Auto)". That
-covers agent workspaces, starting points, and session views
-([Workspace Repositories](../Workspace-Repositories.md#full-workspace-starting-points-and-session-views)).
+covers agent workspaces, starting points, and session subsets
+([Workspace Repositories](../Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets)).
 An experimental cell is never picked by `auto` unless this section says so.
 Interpose is used only when named
 (`--fs-snapshots agentharborfs-interpose`), or on macOS as the transport

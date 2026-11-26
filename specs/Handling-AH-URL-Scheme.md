@@ -429,6 +429,38 @@ ITERM_SESSION_ID), titleBeacon, primary }`. The daemon keeps it in memory
   `crates/ah-server/src/rpc/server.rs:575-640`); a sandboxed process cannot
   register a window for the handler to raise.
 
+### Intent delivery to session viewers `(proposed)`
+
+☐ Proposed design (2026-11-25), not a requirement; it is M9e of
+`milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org`. The intents
+layer ([Intents.md](Intents.md)) decides a session popup or an account switch;
+this is how a decided one reaches the session viewer that shows the session.
+
+- **Registry.** Each session viewer (the live recorder's view, `ah session
+view`, `ah session attach`, the `.ahr` replay viewer) registers with the
+  user's daemon as a dashboard does ([The primary dashboard](#the-primary-dashboard-proposed)):
+  `{ id, pid, processStartTime, uid, session, startedAt, tty, multiplexer,
+terminalHints, titleBeacon }`. The daemon chooses the `id`, takes `pid` and
+  `uid` from the connection's peer credentials and reads `processStartTime`
+  itself; the registration is bound to its connection and renewed every 3 s,
+  and it names the session the viewer shows now (a viewer that switches
+  session updates it). Nothing is persisted.
+- **Delivery.** The layer hands a decided intent for a session to the
+  daemon, which delivers it on the registration connection of the live
+  viewers of that session, the most recently focused first, and answers
+  `delivered` or `no-viewer`. The viewer opens the named popup (`cost`,
+  `context`, `account`, `version`), or for an account switch its account
+  popup with Switch Account's confirmation and `to` preselected, and brings
+  its window forward as a dashboard's is ([Finding and focusing the hosting window](#finding-and-focusing-the-hosting-window-proposed)).
+- **No viewer.** With `no-viewer` the app opens the session's task page with
+  the matching panel of the WebUI parity design (WPAR-AREQ1 to WPAR-AREQ4),
+  through a new task-page parameter that names the panel
+  (`/tasks/<id>?panel=cost|context|account|version`).
+- **Confirmations from `os`.** A popup or account switch that asks
+  ([Intents.md § Deciding](Intents.md#deciding)) shows its confirmation in
+  the viewer that will run it or, with none, in the app; nothing is
+  delivered before the confirmation is answered.
+
 ### Finding and focusing the hosting window `(proposed)`
 
 Delivery comes first and never depends on focus: the daemon sends the dashboard
