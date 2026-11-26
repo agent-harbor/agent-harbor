@@ -57,6 +57,10 @@ class CompareTests(unittest.TestCase):
     def test_thin_paths_are_not_gated(self) -> None:
         self.assertEqual(self.verdict(report(inbox=(90.0, 10)), {"inbox": {"p99_ms": 10.0}}), "thin")
 
+    def test_errors_of_a_thin_path_are_not_gated(self) -> None:
+        # 20 requests that all hit the client timeout: too few to gate.
+        self.assertEqual(self.verdict(report(sidebar=(60000.0, 20, 20)), {}), "thin")
+
     def test_errors_fail(self) -> None:
         self.assertEqual(self.verdict(report(inbox=(1.0, 500, 50)), {"inbox": {"p99_ms": 1.0}}), "ERRORS")
 
@@ -136,6 +140,12 @@ class MainTests(unittest.TestCase):
             self.assertEqual(self.run_gate(d, report(inbox=(30.0, 500)), "--update"), 0)
             stored = json.loads((d / "baselines" / "ci-1.json").read_text())
             self.assertEqual(stored["paths"]["inbox"]["p99_ms"], 30.0)
+
+    def test_a_first_run_with_errors_only_on_thin_paths_is_stored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.assertEqual(self.run_gate(d, report(inbox=(10.0, 500), sidebar=(60000.0, 20, 20))), 0)
+            self.assertTrue((d / "baselines" / "ci-1.json").exists())
 
     def test_a_first_run_with_errors_is_not_stored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
