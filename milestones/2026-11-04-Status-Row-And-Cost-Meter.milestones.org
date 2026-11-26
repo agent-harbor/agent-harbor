@@ -29,9 +29,9 @@
 
    | Host              | Queue, in order                                                   | Why                                                                                                                                                             |
    |-------------------+-------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-   | nixos-ci-bare-003 | M1, M2, M3, M5, M14, M9, M10, M15a, M15, M2c, M2d, M15b, M2e, M9b, M9c, M9d | the status row, ledger, template and popup work, in dependency order; M2c, M2d and M15b are landed, M2e is reviewed and lands, M9b is landed, M9c is in progress, and M9d follows |
+   | nixos-ci-bare-003 | M1, M2, M3, M5, M14, M9, M10, M15a, M15, M2c, M2d, M15b, M2e, M9b, M9c      | the status row, ledger, template and popup work, in dependency order; M2c, M2d and M15b are landed, M2e is reviewed and lands, M9b and M9c are landed                             |
    | nixos-ci-bare-001 | M4, M11, M6, M7                                                   | breakdown, side-call catalogue, plan cost and runway; alongside M5                                                                                              |
-   | nixos-ci-bare-002 | M9e                                                               | intent delivery to session viewers, by status-bar-q2 after M9c (manager, 2026-11-25)                                                                            |
+   | nixos-ci-bare-002 | M9d, M9e                                                          | M9d by status-bar-m9b (manager, 2026-11-26; locked steps on arch); M9e by status-bar-q2 after M9c (manager, 2026-11-25)                                         |
    | m1                | M8                                                                | the macOS terminal check, once m1's main workspace can cut a campaign again                                                                                     |
    | home-pc           | M12-spec, M13, M12d, M12a, M12e, M12b, M12c                       | WebUI parity and the shared picker, run by a third driver (operator, 2026-11-12); M12e (per-user preferences storage) after M12a, by the operator on 2026-11-14 |
    Moved 2026-11-14: M4, M11, M6 and M7 are on nixos-ci-bare-001, as the manager assigned them. They were queued on nixos-ci-bare-004 and moved after two OOM kills on that host.
@@ -74,6 +74,8 @@
    2026-11-25 (operator): an Extension's intent grant is the effective grant in its installed Extension's =extensions.<name>.grants= record (approved at install, re-approved when an update widens it under EX18, revocable per grant), not its manifest's =capabilities.intents=. Each server-hosted plugin is linked to its installed Extension; until a plugin is linked, its intents are refused =not-granted=, with no fallback to the manifest. Recorded in Intents.md § Capabilities ("Whose grant", "Revocation"). Joining the server's two install paths is too big for M9c and is its own milestone, M9d; M9c's core answer refuses every intent of an unlinked plugin.
 
    2026-11-25 (manager): delivering a decided session popup or account switch to the session viewer that shows the session needs a path that does not exist, so it is split out as M9e (intent delivery to session viewers: a viewer registry in the user's daemon like the primary-dashboard registry, and the app's task page at a panel when no viewer shows the session), owned by status-bar-q2 on nixos-ci-bare-002 after M9c. The parts of M9c's deliverables 2 and 5 that need delivery move there; M9c closes when its parts D, E and F land. The input-command form stays =unavailable= until input commands exist.
+
+   2026-11-26 (manager): M9c is landed (=404a80ea99a4=). M9d moves from nixos-ci-bare-003, still busy with M6b, to status-bar-m9b on nixos-ci-bare-002, which built M9c; its locked commits and pushes run on arch while nixos-ci-bare-002's heavy-build queue is long. The operator's decision of 2026-11-25 governs it: each hosted plugin is tied to its installed Extension's =extensions.<name>.grants= record, grants are approved at install and again when an update widens them (the EX18 update policies), each grant can be revoked on its own, and a plugin's intents stay refused until the link exists for it.
 
    2026-11-17: M15 is reviewed and landed. The operator decided the same day that the =.ahr= replay viewer has the leader and that the attach viewer gets the version popup (LRK-AREQ9, SVSB-AREQ12); M15b, which builds both, runs next on nixos-ci-bare-003.
 
@@ -944,9 +946,9 @@
 
 ** M9d: Server-hosted plugins linked to their installed Extensions and intent grants (INT-AREQ3, INT-AREQ5)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M9c
-   :executor: nixos-ci-bare-003
+   :executor: nixos-ci-bare-002 (status-bar-m9b@ah-status-row; locked steps on arch)
    :END:
 
    The operator's decision of 2026-11-25: the grant the core checks for a plugin's intent is the effective grant of its installed Extension (Intents.md § Capabilities, "Whose grant"). The server's plugin host runs plugins staged from marketplace extras (=crates/ah-rest-server/src/plugin_install.rs=, X8c), and nothing ties them to an installed Extension's =extensions.<name>.grants= record; this milestone joins the two install paths.
