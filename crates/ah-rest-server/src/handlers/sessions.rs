@@ -23273,6 +23273,16 @@ mod tests {
                 .await
                 .expect("the recording's index row");
         }
+        // The index store opens in the background; a search answers "still
+        // opening" after a short grace (`session_index::OPEN_GRACE`), which a
+        // fresh store's schema can exceed in a debug build on a loaded host.
+        // This test is about deletion, not the open, so it waits for it.
+        crate::session_index::index_store_when_ready(
+            &hub.state,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect("the session index opens");
         let search = |hub: &ChannelHub| {
             let tenant = hub.tenant.clone();
             let state = hub.state.clone();

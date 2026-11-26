@@ -300,7 +300,16 @@ pub type IndexStore = Arc<dyn SessionIndexStore>;
 /// How long a caller waits for an open that is already running before it
 /// answers "not ready". It absorbs the open of a normal start (key
 /// derivation and schema), not a migration: no request waits for that.
-const OPEN_GRACE: Duration = Duration::from_millis(300);
+///
+/// Measured in a release build on gpu-server-002 (2026-11-26): restarting
+/// over a host-size store (2.4 GB, 2,451 sessions) opens the chat store and
+/// `history.sqlite` in 21-34 ms, but the first open of a fresh store, which
+/// creates the segment and FTS5 tables, takes 0.2-0.45 s, and longer in a
+/// debug build or on a loaded host. A bound of 2 s covers that first start
+/// and still answers "not ready" well before a client times out; a store
+/// that is migrating or rebuilding its segments (minutes on a large store)
+/// stays "not ready" for its whole run.
+const OPEN_GRACE: Duration = Duration::from_secs(2);
 
 /// An open that failed, as kept for the callers that follow it.
 #[derive(Debug, Clone)]

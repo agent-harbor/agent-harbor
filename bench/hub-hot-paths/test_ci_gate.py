@@ -17,12 +17,21 @@ import ci_gate  # noqa: E402
 
 
 def report(**paths: tuple[float, ...]) -> dict:
-    """Paths as (p99_ms, count[, errors[, incomplete]])."""
+    """Paths as (p99_ms, count[, errors[, incomplete[, timed_out]]])."""
     rows = []
     for name, values in paths.items():
         p99, count, *rest = values
-        errors, incomplete = (list(rest) + [0, 0])[:2]
-        rows.append({"name": name, "p99_ms": p99, "count": count, "errors": errors, "incomplete": incomplete})
+        errors, incomplete, timed_out = (list(rest) + [0, 0, 0])[:3]
+        rows.append(
+            {
+                "name": name,
+                "p99_ms": p99,
+                "count": count,
+                "errors": errors,
+                "incomplete": incomplete,
+                "timed_out": timed_out,
+            }
+        )
     return {"workload": {"scale": 0.05}, "paths": rows}
 
 
@@ -94,6 +103,21 @@ class CompareTests(unittest.TestCase):
         (v,) = ci_gate.compare(summary, {"inbox": {"p99_ms": 1.0, "incomplete_per_run": 1.5}})
         self.assertEqual(v.status, "ok")
 
+    def test_timed_out_requests_are_not_errors_and_fail_only_on_a_rise(self) -> None:
+        base = {"sidebar": {"p99_ms": 60000.0, "incomplete_per_run": 0.0, "timed_out_per_run": 78.0}}
+        self.assertEqual(self.verdict(report(sidebar=(60000.0, 100, 0, 0, 78)), base), "ok")
+        self.assertEqual(self.verdict(report(sidebar=(60000.0, 100, 0, 0, 85)), base), "ok", "within 10 %")
+        self.assertEqual(self.verdict(report(sidebar=(60000.0, 100, 0, 0, 86)), base), "TIMED_OUT")
+        self.assertEqual(self.verdict(report(sidebar=(60000.0, 100, 0, 0, 40)), base), "improved")
+        old = {"sidebar": {"p99_ms": 60000.0, "incomplete_per_run": 0.0}}
+        self.assertEqual(
+            self.verdict(report(sidebar=(60000.0, 100, 0, 0, 2)), old), "TIMED_OUT", "an old baseline had none"
+        )
+
+    def test_timed_out_requests_are_compared_per_run(self) -> None:
+        summary = ci_gate.summarize([report(x=(1.0, 500, 0, 0, 3)), report(x=(1.0, 500, 0, 0, 5))])
+        self.assertEqual(summary["x"].timed_out_per_run, 4.0)
+
     def test_a_new_path_with_incomplete_requests_passes(self) -> None:
         self.assertEqual(self.verdict(report(fanout=(1.0, 500, 0, 2)), {}), "new")
 
@@ -147,6 +171,14 @@ class MainTests(unittest.TestCase):
             self.assertEqual(self.run_gate(d, report(inbox=(10.0, 500), sidebar=(60000.0, 20, 20))), 0)
             self.assertTrue((d / "baselines" / "ci-1.json").exists())
 
+    def test_a_first_run_with_timed_out_requests_is_stored_with_them(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.assertEqual(self.run_gate(d, report(sidebar=(60000.0, 100, 0, 0, 78))), 0)
+            stored = json.loads((d / "baselines" / "ci-1.json").read_text())
+            self.assertEqual(stored["paths"]["sidebar"]["timed_out_per_run"], 78.0)
+            self.assertEqual(self.run_gate(d, report(sidebar=(60000.0, 100, 0, 0, 95))), 1, "more timed out")
+
     def test_a_first_run_with_errors_is_not_stored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
@@ -174,6 +206,37 @@ class MainTests(unittest.TestCase):
             self.assertEqual(stored["paths"]["inbox"]["incomplete_per_run"], 0.0)
 
 
+class WorkloadTests(unittest.TestCase):
+    def run_gate(self, directory: Path, rep: dict, *extra: str) -> int:
+        path = directory / f"report-{len(list(directory.glob('report-*')))}.json"
+        path.write_text(json.dumps(rep))
+        return ci_gate.main(
+            ["--baseline-dir", str(directory / "b"), "--host", "h", "--mode", "enforce", *extra, str(path)]
+        )
+
+    def shaped(self, shape: str, p99: float) -> dict:
+        rep = report(inbox=(p99, 500))
+        rep["workload"] = {"scale": 0.05, "upload_shape": shape}
+        return rep
+
+    def test_a_run_of_another_workload_is_not_gated_nor_stored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.assertEqual(self.run_gate(d, self.shaped("in-vm", 10.0)), 0)
+            # A daemon-shaped run at 3x the in-vm p99 is not a regression of it.
+            self.assertEqual(self.run_gate(d, self.shaped("daemon", 30.0)), 0)
+            stored = json.loads((d / "b" / "h.json").read_text())
+            self.assertEqual(stored["workload"]["upload_shape"], "in-vm", "not stored without --update")
+            self.assertEqual(self.run_gate(d, self.shaped("daemon", 30.0), "--update"), 0)
+            self.assertEqual(self.run_gate(d, self.shaped("daemon", 90.0)), 1, "gated again on the new baseline")
+
+    def test_workload_changes_name_each_key(self) -> None:
+        changes = ci_gate.workload_changes({"workload": {"scale": 0.05}}, {"scale": 0.05, "upload_shape": "daemon"})
+        self.assertEqual(changes, ["upload_shape: - -> daemon"])
+        self.assertEqual(ci_gate.workload_changes(None, {"scale": 0.05}), [])
+        self.assertEqual(ci_gate.workload_changes({"workload": {"scale": 0.05}}, {"scale": 0.05}), [])
+
+
 class ReportOnlyTests(unittest.TestCase):
     def gate(self, directory: Path, rep: dict, *extra: str) -> int:
         path = directory / f"report-{len(list(directory.glob('report-*')))}.json"
@@ -198,7 +261,7 @@ class ReportOnlyTests(unittest.TestCase):
             self.gate(d, report(inbox=(30.0, 500)), "--summary", str(summary))
             text = summary.read_text()
             self.assertIn("report mode", text)
-            self.assertIn("| inbox | 10.00 ms | 30.00 ms | 3.00 | 0 | REGRESSED |", text)
+            self.assertIn("| inbox | 10.00 ms | 30.00 ms | 3.00 | 0 | 0 | REGRESSED |", text)
 
     def test_the_table_shows_the_baselines_incomplete_count(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,7 +269,7 @@ class ReportOnlyTests(unittest.TestCase):
             summary = d / "summary.md"
             self.gate(d, report(inbox=(10.0, 500, 0, 4)))
             self.gate(d, report(inbox=(10.0, 500, 0, 1)), "--summary", str(summary))
-            self.assertIn("| inbox | 10.00 ms | 10.00 ms | 1.00 | 1 (was 4) | improved |", summary.read_text())
+            self.assertIn("| inbox | 10.00 ms | 10.00 ms | 1.00 | 1 (was 4) | 0 | improved |", summary.read_text())
 
 
 if __name__ == "__main__":
