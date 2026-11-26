@@ -223,6 +223,15 @@ touches the part named here.
   the work both resources could add, and when that is under the minimum it
   carries no figure, so it never repeats a waste line. The capped scenario
   now lists both away entries instead of "Nothing is going to waste".
+- 2026-11-26: the remedies never start a hunt on their own (the operator:
+  "I think it's the manager agent job to set up the workspace properly with
+  triggers for issue hunting campaigns"). `backlog.hunt` reads "Keep the
+  fleet busy by asking the manager to set up issue hunting" and, like the
+  away-hours remedy, is `runs_inline`: accepting it opens a Manager
+  conversation and goes to `/c/<id>`
+  ([Backlog-Remedies.md → Hunt](Backlog-Remedies.md#6-hunt)). The fixtures
+  carry the new line. The `fleet.backlog_low` alert that prompts the same
+  conversation is not shown in the summary.
 
 ## Summary
 

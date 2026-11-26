@@ -59,7 +59,11 @@ link at a time:
    ([Acquiring-Compute.md](Acquiring-Compute.md)).
 3. **Backlog** to keep both busy: plan approved specs, take in and triage
    issues, hunt for defects. The work must need little steering, or the
-   deficit moves straight to the operator.
+   deficit moves straight to the operator. Agent Harbor never starts a hunt
+   on its own: you set up the triggers with the operator
+   ([Issue-Hunting-Triggers.md](Issue-Hunting-Triggers.md)), and the
+   `fleet.backlog_low` alert wakes you when ready work runs low after a
+   period of plenty.
 
 Size each step so it stops where the next resource would bind. Capacity
 bought past that point idles on arrival.

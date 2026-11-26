@@ -583,8 +583,8 @@ const REMEDIES: Record<'onTarget' | 'above' | 'below', RemedySummary[]> = {
       kind: 'backlog',
       action: 'backlog.hunt',
       pool: 'any',
-      summary: 'Keep the fleet busy by starting a spec-review hunt in agent-harbor',
-      runs_inline: false,
+      summary: 'Keep the fleet busy by asking the manager to set up issue hunting',
+      runs_inline: true,
       href: '/',
     },
     {

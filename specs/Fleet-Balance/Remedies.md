@@ -283,7 +283,7 @@ when all of these hold:
 - it is free, or it costs money under a **remedy policy** (below);
 - it is reversible or self-limiting, such as a rental that auto-stops when idle;
 - the principal that runs it holds the grants it needs, such as `task.create`
-  for a hunting campaign started by the fleet manager
+  for a planning session started by the fleet manager
   ([Organizational-Context.md → Request categories](../Organizational-Context.md#request-categories)).
 
 ## Spend authority

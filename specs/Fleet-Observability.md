@@ -749,6 +749,14 @@ unchanged.
 | `ah_fleet_away_spare`                        | gauge 0/1 | —             | —                                                                               | 1 while the `fleet.away_spare` condition holds.                                              |
 | `ah_fleet_away_spare_sessions`               | gauge     | sessions      | `resource`                                                                      | Spare sustainable sessions now, while the operator is away; absent while present.            |
 
+**Low backlog** (hub; ☐ proposed 2026-11-26,
+[Backlog-Remedies.md](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)):
+
+| Metric                   | Type      | Unit  | Labels | HELP                                                                                       |
+| ------------------------ | --------- | ----- | ------ | ------------------------------------------------------------------------------------------ |
+| `ah_fleet_backlog_cover` | gauge     | ratio | `pool` | Ready work (the backlog supply) over the sessions compute and inference could run.         |
+| `ah_fleet_backlog_low`   | gauge 0/1 | —     | —      | 1 while the `fleet.backlog_low` condition holds (ready work low after a period of plenty). |
+
 **Label values.** `kind` (operator item kinds, the inbox's and the
 balance's): `question`, `turn_end`, `permission`, `login`, `approval`,
 `feedback`, `budget`, `spec_review`, `plan_review`, `initiative`,

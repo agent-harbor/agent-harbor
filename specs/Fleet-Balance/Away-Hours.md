@@ -230,8 +230,9 @@ The evidence sums the samples over the **span** `fleet.balance.away.span`
 | `perishable_session_hours` | Quota session-hours that reset unused during away windows (`quota_expired`) |
 
 `worked` is split by the origin of the session's task: `trigger_binding`,
-`scheduled_task`, `manager`, `remedy` (a hunting campaign or a dreaming
-session a remedy started) and `operator` (work the operator started before
+`scheduled_task`, `manager`, `remedy` (a dreaming session a remedy
+started; _amended 2026-11-26_: no remedy starts a hunting campaign, which
+counts under the trigger that started it) and `operator` (work the operator started before
 leaving). It is how the operator sees which policy uses the capacity.
 
 ### Raised and cleared

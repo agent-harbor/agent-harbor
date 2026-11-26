@@ -273,11 +273,14 @@ same whether it works or not. The exception is the away hours (_amended
 when their unused share raises the `away-capacity-unused` evidence, are reported
 as waste beside the perishable surplus, in the snapshot's `away_waste`
 ([Away-Hours.md → Going to waste](Away-Hours.md#going-to-waste)). They do
-not raise any remedy's urgency the way perishable surplus does. Perishable surplus raises the urgency of whichever
-remedy would use it. Quota that resets within the next 24 hours, next to a
-backlog deficit, is what makes the fleet manager start a hunting campaign
-without waiting for the operator
-([Backlog-Remedies.md → Who acts](Backlog-Remedies.md#who-acts)).
+not raise any remedy's urgency the way perishable surplus does.
+
+Perishable surplus raises the urgency of whichever remedy would use it.
+(_Amended 2026-11-26:_ it no longer makes the fleet manager start a
+hunting campaign without waiting for the operator; hunting starts from the
+triggers the manager sets up with the operator,
+[Backlog-Remedies.md → Hunt](Backlog-Remedies.md#6-hunt), and quota about
+to reset is one reason the guide gives for such a trigger.)
 
 ## Executor ownership
 

@@ -1,7 +1,7 @@
 ---
 title: Manager Agent
 status: Draft
-last_updated: 2026-11-25
+last_updated: 2026-11-26
 ---
 
 <!-- cspell:ignore jornal makese overriden principes reivewed shoudl -->
@@ -1316,7 +1316,17 @@ responsibilities, in priority order:
    [`ah-lib/guides/Away-Hours-Work.md`](../ah-lib/guides/Away-Hours-Work.md),
    keeps the policy in `.ah/manager/away-hours.md`, acts on the
    `fleet.away_spare` condition and reports to the operator when they return
-   ([Away-Hours.md](Fleet-Balance/Away-Hours.md)).
+   ([Away-Hours.md](Fleet-Balance/Away-Hours.md)). _Proposed 2026-11-26:_
+   setting up issue hunting is its job, not the remedies': it agrees with
+   the operator on the triggers that start
+   [issue-hunting campaigns](Fleet-Balance/Issue-Hunting-Campaigns.md)
+   (trigger bindings and scheduled tasks in the workspace), following
+   [`ah-lib/guides/Issue-Hunting-Triggers.md`](../ah-lib/guides/Issue-Hunting-Triggers.md),
+   and keeps them in `.ah/manager/issue-hunting.md`. The `backlog.hunt`
+   remedy asks it to, and the
+   [`fleet.backlog_low`](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)
+   alert wakes it to start that conversation when ready work runs low
+   after a period of plenty.
 6. **Reorganizing management.** It may assign a campaign manager to several sibling
    plans, merge or split campaigns between managers, retire a manager whose campaign
    ended, and start **ad-hoc oracles**: persistent agents that build expertise in

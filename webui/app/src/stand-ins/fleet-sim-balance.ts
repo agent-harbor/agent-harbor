@@ -541,8 +541,11 @@ export function simRemedies(
           'rem_hunt',
           'backlog',
           'backlog.hunt',
-          'Keep the fleet busy by starting a spec-review hunt in agent-harbor',
+          // A request to the fleet manager (Backlog-Remedies.md § Hunt, amended
+          // 2026-11-26): it opens a Manager conversation, like the away hours'.
+          'Keep the fleet busy by asking the manager to set up issue hunting',
           '/',
+          true,
         ),
       );
     }
