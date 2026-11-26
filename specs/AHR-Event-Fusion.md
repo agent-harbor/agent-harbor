@@ -770,16 +770,26 @@ Design (serves the requirements above):
   candidates whose verdict can change with nothing under a root changing (a
   session the map does not name yet, an ambiguous set) after 1 s, 2 s, 4 s
   and so on up to the safety rescan, again from 1 s after any change that
-  starts a pass; and passes at 150 ms for 5 s after a change of a file the
-  pass then proved for now only (its first record still being written), of
-  a directory (one created under a root may gain files before its own watch
-  is added), or after lost changes. Another's session keeps none of these
+  starts a pass; and one more full walk 1 s after the watch began to cover
+  something new (`DISCOVERY_CONFIRM_WALK_DELAY`), for what was written while
+  the new coverage took effect where that is not synchronous (the daemon's
+  hub learns a widened subscription from a frame). Until 2026-11-26 passes
+  also ran at 150 ms for 5 s after a change of a file proved for now only,
+  of a directory, or after lost changes. They are gone: the file's further
+  writes and the directory's new files are changes the watch reports, a
+  directory's own watch is added before the pass reads it, and lost changes
+  start a full walk. Another's session keeps none of these
   going; an unmapped one this recording may not take keeps only the decaying
   recheck, since its verdict can change with nothing under a root changing
   (the grace of a lease that names no agent, another recording ending). A **safety rescan** runs every 2 minutes as the backstop for
   a change the platform did not report, and forgets every settled
-  rejection. A discovery that waits for changes checks every 150 ms whether
-  its recording stops, which reads a flag and scans nothing. No two passes
+  rejection. A discovery learns that its recording stops from the
+  recording's stop notice (`NativeSessionWatchPlan::with_stop_notice`,
+  notified with the stop flag by `ah agent record` and the passthrough
+  recorder), that a forwarder failed the source closed from a notice of its
+  own, and that the recorder's receiver is gone from the channel; it wakes
+  for none of them on a clock. Only a recording that gives no stop notice
+  has its flag looked at every 150 ms while discovery waits. No two passes
   start less than 150 ms apart, so a burst of changes is one pass.
 - **The index of native files.** A pass does not walk the roots to learn
   which session files they hold. Discovery keeps the files its last full
