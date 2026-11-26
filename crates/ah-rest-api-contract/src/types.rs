@@ -6902,6 +6902,55 @@ pub struct SessionAntiHaltingResumeConfirmedEvent {
     pub timestamp: u64,
 }
 
+/// **Publication** of the session's prevented-halts count
+/// (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the number
+/// `ah_analytics::SessionPreventedHalts` has folded out of the session's
+/// qualifying objective events so far, as the daemon (or the process hosting
+/// the session) computed it.
+///
+/// This is **not** a source event and not a counted one. The counted events
+/// are the five objective records of the Counted-Events table
+/// (`ProxyCredentialRotated`, `ProxyRateLimitAbsorbed`, `DispatcherRestarted`,
+/// `AntiHaltingResumeConfirmed`, `SessionResumed{deliverer=Manager}`); this
+/// carries the *derived level* over them, so a display layer can show the
+/// number without owning a second copy of the selection and dedup rule.
+///
+/// It is a `SessionEvent` variant rather than a separate SSE event type (the
+/// [`SessionCacheWarmthEvent`] shape) because it must reach **both** surfaces
+/// live, and the TUI's session channel is typed as this enum
+/// (`ah_core::RestApiClient::stream_session_events`): a separate frame type
+/// would be invisible to it. Like the warmth estimate it is derived server
+/// state: it is published into a session's stream, never appended to the
+/// durable timeline and never recorded, so it carries no SSE id and a reader
+/// that does not know the variant drops it.
+///
+/// Being a level and not an increment, it is idempotent: a stream that
+/// republishes it (a reconnect, a second subscriber) is consistent, and the
+/// display layer simply holds the last one it was given.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPreventedHaltsEvent {
+    /// Deduplicated prevented-halt episodes attributed to the session so far.
+    pub count: u64,
+    /// Unix timestamp of the event whose fold produced this count.
+    pub timestamp: u64,
+}
+
+/// The SSE event type of the frames that carry a session's timeline events,
+/// including the derived [`SessionPreventedHaltsEvent`] publication.
+pub const SESSION_SSE_EVENT: &str = "session";
+
 /// Session-leadership-migration event: the session's authoritative ("leader")
 /// execution was handed off from one executor to another (typically a different
 /// OS) via `ah agent command switch-os`.
@@ -8127,6 +8176,12 @@ pub enum SessionEvent {
     /// that does not know it drops it and decides the request's merge by the
     /// default branch.
     SessionPullRequestBaseBranch(SessionPullRequestBaseBranchEvent),
+    /// The session host's **publication** of the session's prevented-halts
+    /// count (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): derived state the
+    /// display layers hold and render, never a source event and never stored.
+    /// Appended last so every earlier SSZ union index is unchanged; a reader
+    /// that does not know it drops it and shows no count.
+    PreventedHalts(SessionPreventedHaltsEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -8348,6 +8403,7 @@ impl SessionEvent {
             SessionEvent::SessionGitCommitMessageDigest(event) => event.timestamp,
             SessionEvent::SessionPullRequestMergeObserved(event) => event.timestamp,
             SessionEvent::SessionPullRequestBaseBranch(event) => event.timestamp,
+            SessionEvent::PreventedHalts(event) => event.timestamp,
         }
     }
 
@@ -9152,6 +9208,13 @@ impl SessionEvent {
             cumulative_wait_ms,
             timestamp,
         })
+    }
+
+    /// The publication of a session's prevented-halts count
+    /// ([`SessionPreventedHaltsEvent`]). Built only by the session's host, out
+    /// of `ah_analytics::SessionPreventedHalts`; never by a display layer.
+    pub fn prevented_halts(count: u64, timestamp: u64) -> Self {
+        Self::PreventedHalts(SessionPreventedHaltsEvent { count, timestamp })
     }
 
     /// Create a `DispatcherRestarted` objective event (the loop driver respawned

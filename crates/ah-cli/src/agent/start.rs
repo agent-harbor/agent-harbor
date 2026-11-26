@@ -21111,7 +21111,10 @@ fn task_event_to_session_event(
                 ah_rest_api_contract::SessionAgentSessionReportEvent::from(report),
             ))
         } // Resolved in the viewing process; it has no wire form.
-        CoreSessionEvent::CostLineage { .. } => None,
+        CoreSessionEvent::CostLineage { .. }
+        // The published prevented-halts level (PHM-AREQ1) travels the other
+        // way: a host publishes it TO a view, which never re-emits it.
+        | CoreSessionEvent::PreventedHalts { .. } => None,
     }
 }
 

@@ -866,7 +866,8 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
         // agent's event stream carries no counterpart.
         SessionEvent::LlmUsage { .. }
         | SessionEvent::AgentSessionReport { .. }
-        | SessionEvent::CostLineage { .. } => Vec::new(),
+        | SessionEvent::CostLineage { .. }
+        | SessionEvent::PreventedHalts { .. } => Vec::new(),
     }
 }
 
