@@ -3070,7 +3070,7 @@ impl RecorderProcesses {
     }
 
     /// The sessions whose recorders run.
-    fn session_ids(&self) -> HashSet<String> {
+    pub(crate) fn session_ids(&self) -> HashSet<String> {
         self.recorders
             .iter()
             .filter_map(|(_, cmdline)| agent_record_session_id_arg(cmdline))
