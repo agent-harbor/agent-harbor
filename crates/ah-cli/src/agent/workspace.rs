@@ -246,20 +246,13 @@ impl WorkspaceRunOwnedArgs {
 impl WorkspaceHeartbeatArgs {
     pub async fn run(self) -> anyhow::Result<()> {
         use ah_local_db::ResourceIntentState;
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-        let pid = Pid::from_u32(self.owner_pid);
-        let mut system = System::new();
         let interval = std::time::Duration::from_secs(self.interval_secs.max(1));
         loop {
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&[pid]),
-                true,
-                ProcessRefreshKind::everything(),
-            );
-            let owner_alive = system
-                .process(pid)
-                .is_some_and(|process| process.start_time() == self.owner_start_time);
+            // One process's entry, not the host's table, every tick
+            // (`ah_proc_contain::identity`, RA-M6).
+            let owner_alive =
+                ah_proc_contain::identity::is_same_process(self.owner_pid, self.owner_start_time);
             if !owner_alive {
                 if let (Some(cleanup_token), Some(exec_path)) =
                     (self.cleanup_token.clone(), self.exec_path.clone())
@@ -563,18 +556,7 @@ pub(crate) async fn spawn_workspace_owner_heartbeat(
     owner_pid: u32,
     cleanup: Option<(&str, &Path)>,
 ) -> anyhow::Result<u32> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let pid = Pid::from_u32(owner_pid);
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    let start_time = system
-        .process(pid)
-        .map(|process| process.start_time())
+    let start_time = ah_proc_contain::identity::start_time(owner_pid)
         .ok_or_else(|| anyhow::anyhow!("workspace owner exited before heartbeat handoff"))?;
     let executable = std::env::current_exe().context("cannot locate ah heartbeat executable")?;
     let mut args: Vec<std::ffi::OsString> = [
