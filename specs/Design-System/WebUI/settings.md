@@ -656,24 +656,24 @@ plus the representative stories named in the other three briefs.
 Missing stories (the capture-tooling agent adds them; stand-in data, no
 production hard-coding):
 
-- `pages-settings--keyboard-shortcuts`, `pages-settings--active-agents`,
-  `pages-settings--extras` (with installed and clamped badges),
-  `pages-settings--extras-error`;
-- `pages-settings--telemetry` with variants `--telemetry-loading`,
-  `--telemetry-forbidden`, `--telemetry-dropped-items`,
-  `--telemetry-test-running`, `--telemetry-test-failed` (a stand-in
-  `client` prop already exists on `TelemetryHealthSettings`);
-- `pages-settings--public-badge` with `--public-badge-disabled`,
-  `--public-badge-dirty`, `--public-badge-saved`,
-  `--public-badge-save-error`, `--public-badge-copy-failed` (stand-in
-  `client`/`clipboard` props exist);
-- every `Pages/Settings` story rendered inside the real `Navbar` shell
-  instead of the inline stand-in (SET-1);
-- `components-portal-channelsettings--add-menu-open` ("needs a popup-open
-  story": play clicks "Add channel") and `--test-failed`;
-- the `popups` group entries for `components-layout-executorsummary--multi-os-open`
-  and `--all-unavailable-open` (the stories exist: their play clicks the
-  trigger);
+- (Done 2026-11-26, over the stand-in settings services'
+  options, `stand-ins/settings.ts`: `pages-settings--keyboard-shortcuts`,
+  `--active-agents`, `--extras` (installed, and one clamped out of the
+  default set), `--extras-error`; `--telemetry` (every process reporting),
+  `--telemetry-loading`, `--telemetry-forbidden`, `--telemetry-dropped-items`,
+  `--telemetry-test-running`, `--telemetry-test-failed`; `--public-badge`,
+  `--public-badge-disabled`, `--public-badge-dirty`, `--public-badge-saved`,
+  `--public-badge-save-error`, `--public-badge-copy-failed`. The Telemetry
+  and Public Badge tabs' clients and the snippet's clipboard are page
+  services (`SettingsServices.telemetryHealth`, `telemetryBadge`,
+  `clipboard`), so the stories need no prop of their own. Every
+  `Pages/Settings` story renders in the shell's frame, `AppPageFrame`. The
+  `popups` group lists `components-layout-executorsummary--multi-os-open`
+  and `--all-unavailable-open`.)
+- `components-portal-channelsettings--add-menu-open` and `--test-failed`:
+  deferred. `ChannelSettings` is rendered by no route today; its stories
+  are hand-written props (on the WTA-AREQ10 rule-6 allowlist), and a state
+  is added once a page renders it over stand-in services;
 - `components-forms--gallery`: one story showing input, select, number,
   switch, checkbox, segmented control and the four button kinds in rest,
   hover (forced), focus-visible (forced), error, disabled and busy, for the

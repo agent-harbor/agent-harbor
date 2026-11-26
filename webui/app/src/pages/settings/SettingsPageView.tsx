@@ -279,10 +279,15 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
             <CapabilityPolicySettings />
           </Show>
           <Show when={activeTab() === 'telemetry'}>
-            <TelemetryHealthSettings />
+            <TelemetryHealthSettings client={props.vm.services.telemetryHealth} />
           </Show>
           <Show when={activeTab() === 'badge'}>
-            <TelemetryBadgeSettings />
+            <TelemetryBadgeSettings
+              client={props.vm.services.telemetryBadge}
+              {...(props.vm.services.clipboard !== undefined
+                ? { clipboard: props.vm.services.clipboard }
+                : {})}
+            />
           </Show>
         </div>
       </div>
