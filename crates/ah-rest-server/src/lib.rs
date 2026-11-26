@@ -149,6 +149,9 @@ pub mod operation_registry;
 /// The outbound address policy, moved to `ah-outbound-address` so the
 /// repository state fetcher shares it; re-exported under its old path.
 pub use ah_outbound_address as outbound_address;
+/// RA-M1a (Auto-Daemonization R1): when each session's runner last repeated
+/// its unchanged safe-checkpoint report, held in memory instead of recorded.
+pub mod checkpoint_liveness;
 pub mod output_schema;
 pub mod payment_methods;
 pub mod perf;
