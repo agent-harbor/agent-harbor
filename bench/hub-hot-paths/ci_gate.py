@@ -134,10 +134,11 @@ def compare(
         base_incomplete = float(base.get("incomplete_per_run", 0.0)) if base else None
         ratio = path.p99_ms / base_ms if base_ms else None
         incomplete = path.incomplete_per_run
-        if path.error_rate > max_error_rate:
-            status = "ERRORS"
-        elif path.samples < min_samples:
+        # A thin path is not gated at all, not even on its errors.
+        if path.samples < min_samples:
             status = "thin"
+        elif path.error_rate > max_error_rate:
+            status = "ERRORS"
         elif base_ms is None or base_incomplete is None:
             status = "new"
         elif incomplete_rose(incomplete, base_incomplete):
