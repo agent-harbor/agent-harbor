@@ -36,9 +36,9 @@ has lost its context can resume from the repository alone.
 
 ## Sessions launched on other hosts
 
-| Window                           | Host | Workspace                                                     | Job                                                                                                                  | Launched             |
-| -------------------------------- | ---- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| `arch:fix-ah-bundle@spec-review` | arch | `~/ah/spec-review-fixes` (cut with `repro branch --unstable`) | land the two `ah bundle` issue records on `agents`, then fix both (tests first, adversarial review, one commit each) | 2026-11-26 01:40 EET |
+| Window                                                                                                                        | Host              | Workspace                                                     | Job                                                                                                                  | Launched                               |
+| ----------------------------------------------------------------------------------------------------------------------------- | ----------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| `nixos-ci-bare-002:fix-ah-bundle@spec-review` (replaces the arch window, killed twice by the kernel OOM killer on 2026-11-26) | nixos-ci-bare-002 | `~/ah/spec-review-fixes` (cut with `repro branch --unstable`) | land the two `ah bundle` issue records on `agents`, then fix both (tests first, adversarial review, one commit each) | arch 2026-11-26 01:40 EET; moved 03:15 |
 
 Brief: `scratchpad/arch/fix-ah-bundle.prompt.md` (not in the repository; the
 brief is reproduced by the plan's M2 notes and the issue records). Expected final lines:

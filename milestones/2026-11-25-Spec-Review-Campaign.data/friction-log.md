@@ -251,3 +251,12 @@ Entry format:
 - Category: spec-gap (no primer budget), tool-gap (no per-cluster primer cap in `ah bundle`)
 - Project-agnostic? yes: a primer is a cost paid on every review; its size should be a stated fraction of the bundle
 - Follow-up: M6 candidate: a primer size cap (for example a share of `max-tokens`) and a shorter "primer card" per repository; the master table should report one review size, with and without primer
+
+## 2026-11-26 Two SIGTERMs to a fix session were the kernel's memory-cgroup OOM killer
+
+- Where: `arch` (62 GB RAM, 28 other agent sessions): `journalctl` shows "Memory cgroup out of memory: Killed process ... (rustc) anon-rss:8089584kB" at 02:20:55 and "app.slice: The kernel OOM killer killed some processes in this unit" at 02:39:58; `free -g` showed 9 GB available. The `ai --ah-lite` wrapper reported only "Process exited with non-zero status: 143" and `claude --resume <id>`; nothing named the OOM
+- What happened: the fix session (cargo build and test) was killed twice, an hour apart; the manager resumed it once and lost about 1 hour 15 minutes in all. The second window of the same host, with a different workspace and a lighter workload, survived. The cause was found by reading the journal, after ruling out the manager's own kills
+- Expected: a supervisor that sees exit 143 under ah-lite says whether the kernel OOM killer was the sender; the manager's launch step checks available memory, not only CPU headroom (`fleet-campaign load` showed arch as having the most CPU spare and said nothing of memory)
+- Category: tool-gap (`fleet-campaign load`/`launch` ignore memory), environment (heavy builds on a memory-short host)
+- Project-agnostic? yes: place builds by memory headroom as well as cores, and bound each build's parallelism
+- Follow-up: the fix session moved to `nixos-ci-bare-002` (125 GB, 38 GB available) with `CARGO_BUILD_JOBS=8` and a memory note in its brief; the monitor checks `journalctl` for OOM when a window dies
