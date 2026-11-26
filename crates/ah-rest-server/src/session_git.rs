@@ -1645,12 +1645,17 @@ impl Inspection {
             .collect()
     }
 
-    /// Pin every captured endpoint with a private ref: one `update-ref
-    /// --stdin` per repository, the repositories [`in_parallel`]. Stops with
-    /// [`Abandoned`] once [`Self::abandon`] is set: the repositories left
-    /// unpinned then read as unavailable, never as an empty diff.
+    /// Pin every captured endpoint with a private ref
+    /// ([`ah_local_db::session_git_state::endpoint_ref`]): one `update-ref
+    /// --stdin` per repository, the repositories [`in_parallel`]. The refs
+    /// are named per repository, so linked worktrees of one repository, which
+    /// share a ref store, never pin the same ref.
+    ///
+    /// A repository that cannot be pinned is logged and skipped: it reads
+    /// later as unavailable, never as an empty diff, and the others are still
+    /// pinned (EXIT2: one ref lock must not fail the whole end). Stops with
+    /// [`Abandoned`] once [`Self::abandon`] is set.
     fn pin(&self) -> Result<()> {
-        let key = ah_local_db::session_git_state::ref_key(&self.workspace, &self.session_id);
         let pinned = in_parallel(self.repositories.len(), |index| -> Result<bool> {
             let repository = &self.repositories[index];
             if repository.capture_error.is_some() {
@@ -1668,40 +1673,56 @@ impl Inspection {
             ] {
                 if let Some(oid) = oid {
                     updates.push_str(&format!(
-                        "update refs/ah/session-git/{key}/{endpoint} {oid}\n"
+                        "update {} {oid}\n",
+                        ah_local_db::session_git_state::endpoint_ref(
+                            &self.workspace,
+                            &self.session_id,
+                            &repository.path,
+                            endpoint
+                        )
                     ));
                 }
             }
             git_with_input(&repo, &["update-ref", "--stdin"], updates.as_bytes())?;
             Ok(true)
         });
-        let mut failure = None;
+        let mut abandoned = false;
         let mut done = 0;
-        for result in pinned {
+        let mut failed = 0;
+        for (repository, result) in self.repositories.iter().zip(pinned) {
             match result {
                 Ok(pinned) => done += usize::from(pinned),
+                Err(error) if is_abandoned(&error) => abandoned = true,
                 Err(error) => {
-                    // An abandoned pin says so; any other failure wins over it.
-                    if failure.as_ref().is_none_or(is_abandoned) {
-                        failure = Some(error);
-                    }
-                }
-            }
-        }
-        match failure {
-            None => Ok(()),
-            Some(error) => {
-                if is_abandoned(&error) {
+                    failed += 1;
                     tracing::warn!(
                         session_id = %self.session_id,
-                        pinned = done,
-                        repositories = self.repositories.len(),
-                        "stopped pinning the session's Git objects at the session's end bound"
+                        path = %repository.path.display(),
+                        error = %format!("{error:#}"),
+                        "could not pin a repository's Git objects; it reads as unavailable"
                     );
                 }
-                Err(error)
             }
         }
+        if failed > 0 {
+            tracing::warn!(
+                session_id = %self.session_id,
+                pinned = done,
+                failed,
+                repositories = self.repositories.len(),
+                "pinned the session's Git objects except in the repositories that failed"
+            );
+        }
+        if abandoned {
+            tracing::warn!(
+                session_id = %self.session_id,
+                pinned = done,
+                repositories = self.repositories.len(),
+                "stopped pinning the session's Git objects at the session's end bound"
+            );
+            return Err(Abandoned.into());
+        }
+        Ok(())
     }
 
     fn verify_refs(&self) -> Result<()> {
@@ -1724,20 +1745,24 @@ impl Inspection {
                     ("end", repository.end.as_ref()),
                 ] {
                     if let Some(oid) = oid {
-                        let actual = text(
-                            &repo,
-                            &[
-                                "rev-parse",
-                                "--verify",
-                                &format!(
-                                    "refs/ah/session-git/{}/{endpoint}",
-                                    ah_local_db::session_git_state::ref_key(
-                                        &self.workspace,
-                                        &self.session_id
-                                    )
-                                ),
-                            ],
-                        )?;
+                        // A session recorded before refs were named per
+                        // repository has its refs under the shared name.
+                        let actual = [
+                            ah_local_db::session_git_state::endpoint_ref(
+                                &self.workspace,
+                                &self.session_id,
+                                &repository.path,
+                                endpoint,
+                            ),
+                            ah_local_db::session_git_state::legacy_endpoint_ref(
+                                &self.workspace,
+                                &self.session_id,
+                                endpoint,
+                            ),
+                        ]
+                        .iter()
+                        .find_map(|name| text(&repo, &["rev-parse", "--verify", name]).ok())
+                        .context("inspection ref missing")?;
                         ensure!(actual.trim() == oid, "inspection ref target changed");
                     }
                 }
@@ -4594,10 +4619,12 @@ mod tests {
             &f,
             CaptureHold::AttributeEach(std::time::Duration::from_secs(60)),
         );
-        let _bound = EndBound::set(1000);
+        // Long enough to capture three small repositories on a loaded host;
+        // the attribution is held far longer, so it always runs out.
+        let _bound = EndBound::set(5000);
         let started = std::time::Instant::now();
         let recorded = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(30),
             record_end_by(
                 &f.store,
                 f.directory.path(),
@@ -4611,7 +4638,9 @@ mod tests {
         let recorded = recorded.expect("an end whose attribution ran out was not recorded");
         assert!(recorded.attribution_abandoned);
         assert!(recorded.events.is_empty());
-        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        // The bound, the grace (5 s) and some slack: far short of the 60 s
+        // the attribution would take.
+        assert!(took < std::time::Duration::from_secs(15), "{took:?}");
         let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
         assert!(inspection.finalized);
         inspection.verify_refs().expect("the recorded end was not pinned");
@@ -4671,6 +4700,131 @@ mod tests {
                 "edited/tracked-1",
                 "unlinked/link"
             ]
+        );
+    }
+
+    /// A linked worktree of `repo` at `path`, on a new branch whose `file`
+    /// differs from `repo`'s.
+    fn linked_worktree(repo: &Path, path: &Path, branch: &str) {
+        let added = command(repo)
+            .env_remove("GIT_WORK_TREE")
+            .args(["worktree", "add", "-q", "-b", branch])
+            .arg(path)
+            .reliable_output()
+            .unwrap();
+        assert!(added.status.success(), "{added:?}");
+        fs::write(path.join("file"), format!("{branch} baseline\n")).unwrap();
+        git(path, &["commit", "-qam", branch]).unwrap();
+    }
+
+    /// EXIT2, pin 25.1 trial: two linked worktrees of one repository in the
+    /// workspace (sibling workspaces hold many) share one ref store. Each
+    /// worktree's endpoints are pinned under its own refs: pinned at once
+    /// they used to fail on each other's ref lock ("cannot lock ref
+    /// .../start"), and pinned one after the other the second replaced the
+    /// first's targets.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn session_git_linked_worktrees_of_one_repository_are_each_pinned() {
+        let f = Fixture::new().await;
+        let main = f.repo("main");
+        let root = f.directory.path();
+        for linked in ["linked-a", "linked-b"] {
+            linked_worktree(&main, &root.join(linked), linked);
+        }
+        f.start().await;
+        for name in ["main", "linked-a", "linked-b"] {
+            fs::write(root.join(name).join("file"), format!("{name} work\n")).unwrap();
+        }
+        f.finish().await;
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert_eq!(
+            inspection.repositories.len(),
+            3,
+            "{:?}",
+            inspection.repositories
+        );
+        inspection
+            .verify_refs()
+            .expect("every worktree's endpoints are pinned under its own refs");
+        let diff = f.diff(true).await;
+        let mut paths = diff.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>();
+        paths.sort_unstable();
+        assert_eq!(paths, ["linked-a/file", "linked-b/file", "main/file"]);
+    }
+
+    /// EXIT2: a repository whose refs cannot be pinned (here a stale lock
+    /// left on one of its refs) does not fail the session's end: the end is
+    /// recorded, the other repositories are pinned, and that repository
+    /// reads as unavailable rather than as an empty diff.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn session_git_end_records_the_others_when_one_repository_cannot_be_pinned() {
+        let f = Fixture::new().await;
+        let root = f.directory.path();
+        f.repo("locked");
+        f.repo("open");
+        f.start().await;
+        for name in ["locked", "open"] {
+            fs::write(root.join(name).join("file"), format!("{name} work\n")).unwrap();
+        }
+        let workspace = dunce::canonicalize(root).unwrap();
+        let lock = |name: &str, endpoint: &str| {
+            let reference = ah_local_db::session_git_state::endpoint_ref(
+                &workspace,
+                &f.session,
+                Path::new(name),
+                endpoint,
+            );
+            workspace.join(name).join(".git").join(format!("{reference}.lock"))
+        };
+        let stale = lock("locked", "start");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, "").unwrap();
+        record_end(&f.store, root, &f.session)
+            .await
+            .expect("one repository's ref lock failed the whole end");
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert!(inspection.finalized);
+        let end = |name: &str| {
+            inspection
+                .repositories
+                .iter()
+                .find(|repository| repository.path == Path::new(name))
+                .and_then(|repository| repository.end.clone())
+                .unwrap()
+        };
+        let pinned = |name: &str| {
+            let reference = ah_local_db::session_git_state::endpoint_ref(
+                &workspace,
+                &f.session,
+                Path::new(name),
+                "end",
+            );
+            text(
+                &workspace.join(name),
+                &["rev-parse", "--verify", &reference],
+            )
+            .ok()
+            .map(|oid| oid.trim().to_owned())
+        };
+        assert_eq!(
+            pinned("open"),
+            Some(end("open")),
+            "the other repository was not pinned"
+        );
+        assert_eq!(pinned("locked"), None);
+        let Err(refused) = inspection.diff(root, true) else {
+            panic!("a diff with an unpinned repository succeeded")
+        };
+        assert!(
+            matches!(
+                refused.downcast_ref::<IncompleteInspection>(),
+                Some(IncompleteInspection::Unavailable(_))
+            ),
+            "{refused:#}"
         );
     }
 
@@ -4765,9 +4919,11 @@ mod tests {
         let saved = load(&f.store, &f.session).await.unwrap().unwrap();
         let repository = &saved.repositories[0];
         let end = repository.end.as_ref().unwrap();
-        let retained = format!(
-            "refs/ah/session-git/{}/end",
-            ah_local_db::session_git_state::ref_key(&saved.workspace, &f.session)
+        let retained = ah_local_db::session_git_state::endpoint_ref(
+            &saved.workspace,
+            &f.session,
+            &repository.path,
+            "end",
         );
         git(&repo, &["update-ref", &retained, &repository.start]).unwrap();
         assert!(

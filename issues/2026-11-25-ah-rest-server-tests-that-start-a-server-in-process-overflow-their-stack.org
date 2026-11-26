@@ -1,0 +1,38 @@
+#+TITLE: ah-rest-server tests that start a server in-process abort with "has overflowed its stack" (48 in one manager run, also email_agent_threads and an ah-cli test)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ manager-act 525f25648 (includes agents f28dd67d6c), gpu-server-002
+  :area: `crates/ah-rest-server/tests/**` (RestHarness / in-process Server), test thread stack size
+  :END:
+
+* Observed
+
+  Running the manager-related ah-rest-server tests (`just test-rust-package-focused ah-rest-server ...`, 234
+  tests) aborts 48 of them with SIGABRT and `thread '<test>' has overflowed its stack`: all of
+  `evaluation_scheduler_rest` (e2e_the_manager_spawns_through_its_agents_mechanism, e2e_scheduler_*),
+  `manager_thinking`, `tenant_isolation` (test_manager_*), `sdk_task_graph`, `sdk_budget`, `voice`,
+  `inbox_order_rest`, plus `email_agent_threads::email_conversation_dispatch_launches_task_through_admission`
+  and `ah-cli::inbound_retrieval::test_a_manager_correction_pointer_resolves_through_the_cli`.
+  The failures are aborts, not assertion failures.
+
+* Not caused by the Manager work in progress
+
+  The three tests sampled (email_conversation_dispatch_launches_task_through_admission,
+  e2e_the_manager_spawns_through_its_agents_mechanism,
+  test_manager_channels_are_isolated_by_authenticated_tenant) abort identically on the committed tree
+  525f25648 with the uncommitted FM22 step (c) changes stashed. The failing set was not compared with a
+  pristine origin/agents checkout.
+
+* Suspicion
+
+  A large future or a deep call chain in the in-process server start or the harness exceeds the 2 MiB
+  default test-thread stack in a debug build. The FM22 fixtures avoid it by running their scenario on a
+  64 MiB-stack thread (`run_large` in `crates/ah-rest-server/tests/common/manager_hub.rs`).
+
+* Next
+
+  Find which frame overflows (RUST_MIN_STACK=8388608 to confirm it goes away), then either box the large
+  future in the server start path or give the harness its own big-stack runtime.

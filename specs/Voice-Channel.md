@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-25
 ---
 
 # Voice Channel
@@ -403,10 +403,13 @@ The prompt must contain:
 - A decision contract: when the user decides one of the brief's questions, or
   anything that changes work, the live responder asks for the read-back and
   records the decision only after the user's OK.
-- For an urgent call, the first reply states why now in one sentence, from the
-  brief's **Why now**, and offers to decline ("If this can wait, say later").
+- The live responder speaks first when the call opens. For an urgent call, the
+  first reply states why now in one sentence, from the brief's **Why now**, and
+  offers to decline ("If this can wait, say later"). For an accepted call
+  request, it states the brief's Situation in one sentence and asks the first of
+  its Questions.
 
-_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call brief, the decision contract and the urgent-call reply: approved 2026-11-21 by Zahary Karadjov._
+_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call brief, the decision contract and the urgent-call reply: approved 2026-11-21 by Zahary Karadjov. The responder speaking first, and the accepted call request's first reply: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, VUC-D1 G1)._
 
 Prompt assembly is testable output, not hidden glue. The implementation must
 provide deterministic prompt snapshots for fixture call contexts and must verify

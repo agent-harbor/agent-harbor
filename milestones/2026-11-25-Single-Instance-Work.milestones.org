@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: RA-M0 lands with this file. agent-upgrades launches the executors in the table below: RA-M1 once hub-perf-ingest's group committer (HHP-M5) is on =agents= (it sends the SHA), and the others at once. The audit's lead (ah-redundancy-audit) re-runs the idle-session bench after each milestone lands.
-  :last_updated: 2026-11-25
+  :last_updated: 2026-11-26
   :current_milestone: RA-M0
   :executive_summary: A host runs tens to 100+ interactive sessions, and each one is four Agent Harbor processes. Several kinds of work that are the same for all of them are done by each of them. The worst is the daemon's own database. Every session writes to it directly, and every event becomes several durable commits. At 37 sessions the daemon spends 1.2 cores, most of it waiting on locks. Other repeated work: polls of the hub, short-lived processes paying a full start per hook, per-session timers that fire while idle, a per-launch workspace hash, and process-table reads hidden in a library call. The plan makes the daemon the only writer first, with batching under synchronous=FULL. Then the shared work moves to the daemon, and the per-session work becomes event-driven.
   :END:
@@ -57,7 +57,7 @@
    | RA-M3     | Hub traffic through the daemon          | =ra-hub-relay@agent-upgrades=               | after RA-M1a                                 | M2, M4, M5, M6               | =high-mem-server:hub-perf-lead@agent-upgrades= (HHP-M3/M4: the hub's cursor and usage filter) |
    | RA-M4     | The idle session wakes on events        | =ra-idle-floor@agent-upgrades=              | at once                                      | everything                   | =ingest-watch@ah-idle-cpu= (R3 is theirs; the same files, =record.rs=) |
    | RA-M5     | A quiet proxy                           | =ra-proxy-quiet@agent-upgrades=             | at once                                      | everything                   | the credential-broker owners (TPWI)                                   |
-   | RA-M6     | No hidden process-table walks           | =ra-proxy-quiet= (continues after RA-M5)    | after RA-M5                                  | everything                   | —                                                                     |
+   | RA-M6     | No hidden process-table walks           | =ra-cli-start= (reassigned 2026-11-26)      | after RA-M5                                  | everything                   | —                                                                     |
    | RA-M7     | The monitor and injection are pushed to | =ra-db-routing= (continues after RA-M1b)    | after RA-M1a and RA-M1b                      | M2–M6                        | notification-routing owners                                           |
    | RA-M8     | Launch without unused work              | =ra-cli-start= (continues after RA-M2)      | after RA-M2                                  | everything                   | —                                                                     |
    | RA-M9     | Verified at 1, 10 and 50 sessions       | lead                                        | after each milestone, and at the end         | —                            | agent-upgrades (the pin to deploy)                                    |
@@ -79,7 +79,7 @@
    MemoryMax=24G -p MemorySwapMax=0= with =CARGO_BUILD_JOBS=8=. Each
    executor runs the bench (=bench/idle-sessions/=) before and after its
    change and puts the two tables in its commit message.
-   - =ra-daemon-writer= (RA-M1a): adopt =Database::bump_acknowledged_seq_grouped=
+   - =ra-daemon-writer= (RA-M1a): adopt =Database::bump_acknowledged_seq_grouped(session_id, events_ahr_path, seq)= (it creates the row too)
      and =spawn_wal_checkpointer= from HHP-M5 (=wal_autocheckpoint= becomes
      4000 for every connection; without the checkpointer the WAL grows to
      about 16 MB). Keep each session's high-water mark in memory. Replace
@@ -107,6 +107,41 @@
    - =ra-proxy-quiet= (RA-M5, then RA-M6): the proxy's shutdown polls, its
      runtime, the traffic report's connection; then the =sysinfo= call sites
      and the stall diagnosis walk.
+
+** Worktree prerequisites
+
+   Found by ra-cli-start (RA-M2), 2026-11-25. A new =git worktree add= of
+   agent-harbor outside the main checkout (=~/ah/fixes/<name>=, for example)
+   lacks two things, and each fails late:
+   - *The submodules.* =platform= and =agent-harbor-public= are not checked
+     out, and every =cargo= command fails reading the workspace (=failed to
+     read platform/crates/ah-auth/Cargo.toml=). Check them out at the commits
+     the branch pins:
+     =git -c protocol.file.allow=always submodule update --init --reference ~/ah/agent-harbor/<s> <s>=
+     for each of the two. If you borrow objects with =--reference=, then
+     =git -C <s> repack -a -d= and delete =objects/info/alternates= in the
+     submodule's git directory, so a prune of the main checkout cannot break
+     yours.
+   - *A sibling =reprobuild-llm-agent-packages=.* =repro.nim= imports it by
+     relative path, so the =repro= pre-push gate needs it *beside the
+     worktree* (=~/ah/fixes/reprobuild-llm-agent-packages=), at the revision
+     the branch's base pins. A symlink to the workspace's own checkout is not
+     enough when that checkout is at another revision: the gate then fails
+     with =provisioning contribution interface mismatch for package
+     "claude-code"=. The base's pin is in its lock record,
+     =~/ah/.repro/records/locks/agent-harbor/agent-harbor/<base-sha>.toml=.
+     Make a detached worktree there:
+     =git -C ~/ah/reprobuild-llm-agent-packages worktree add --detach ~/ah/fixes/reprobuild-llm-agent-packages <revision>=.
+     On nixos-ci-bare-003 one already exists at =73db50af= (the pin of
+     =agents= at 92faa74486).
+
+   Also: on nixos-ci-bare-003 the =repro= 0.2.34 pre-push gate refuses
+   lock publication ("immutable record-store push refused: destination
+   already contains conflicting published record
+   locks/agent-harbor/ah-vm-image-templates/b3a0cafc….toml"), because
+   another ref of agent-harbor-manifests holds a different record. It is a
+   reprobuild defect, reported to repro-issues by agent-upgrades. Do not edit
+   the record store: push from nixos-ci-bare-002 or -004.
 
 * Milestones
 
@@ -136,7 +171,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The recorder sink uses =bump_acknowledged_seq_grouped=. =ensure_row= runs on a session's first sight only, and the high-water mark is kept in memory (=ah-server/src/recorder.rs:257-262=).
+    - [ ] The recorder sink replaces =ensure_row= + =bump_acknowledged_seq= per append (=ah-server/src/recorder.rs:257-262=) with one call, =Database::bump_acknowledged_seq_grouped(session_id, events_ahr_path, seq)=. That call creates a missing =recordings_index= row in the same grouped statement (=INSERT … ON CONFLICT(session_id) DO UPDATE … WHERE acknowledged_seq < excluded.acknowledged_seq=), so a session's first append pays no transaction of its own; a missing row is never finalized. The mark is kept in memory; when it is needed before a write, it is read on =Database::read_pool()=.
     - [ ] The daemon starts =spawn_wal_checkpointer=, and keeps =synchronous=FULL=.
     - [ ] There is no =tokio::spawn= per event (=recorder.rs:1776=). Each session has one writer with a bounded queue. When the queue is full, the recorder's link is slowed (backpressure); no event is dropped.
     - [ ] Checkpoint heartbeats (=checkpoint_publisher.rs:26=) update in-memory liveness. A checkpoint is persisted only when its content changes, and at shutdown, so =holds_since= survives a daemon restart (the upgrade decision reads it).
@@ -164,12 +199,14 @@
 *** Deliverables
     - [ ] The wrapper registers and updates its session through the daemon's socket. Its own pool (=run_sessions.rs:363=, up to 10 connections, plus =state.db=) is opened only when the daemon cannot be reached, with 1 connection, and is closed when idle.
     - [ ] The proxy's account-limit observations go to the daemon (=llm-api-proxy/src/account_limits.rs:141-190=). The daemon de-duplicates them per account and window.
+    - [ ] The proxy's other writes go to the daemon too: the session account ledger (=SessionAccountLedger::open=, =llm-api-proxy/src/rate_limit_wait.rs:258=, a full writable pool today). The proxy runs no migrations: =NotificationStore::open_at_url= (=notification_injection/mod.rs:477=) migrates idempotently from the proxy today. (The audit missed both; ra-db-routing found them, 2026-11-25.)
+    - [ ] What the proxy still reads (the cached windows behind =exhausted_window=, =DaemonDatabaseSink::latest_windows=; =MonitorPresence::open_read_only=, =monitor_bootstrap.rs:569=) is read through one read-only connection (=SQLITE_OPEN_READONLY=, a pool of 1), not the sink's writable pool. No daemon read route for the windows is planned in this milestone; RA-M7 removes these reads.
     - [ ] With no foreign writer left, =account_limit_changes.rs= is notified by the daemon's own writes, and its 1 s =data_version= poll is removed.
     - [ ] The monitor's presence (=agent_session_presence.rs:64=) is sent to the daemon, which keeps it in memory and persists it on change.
 
 *** Verification
     - test_name: a_session_holds_no_daemon_db_connection_while_the_daemon_runs
-      description: With the daemon up, an `ah claude` session (stand-in agent) has no file descriptor on daemon.sqlite or its WAL, checked through /proc/<pid>/fd for each of its four processes.
+      description: With the daemon up, an `ah claude` session (stand-in agent) has no file descriptor on daemon.sqlite or its WAL in the outer wrapper, the inner wrapper or the supervisor, and its proxy has none opened for writing (the access mode in /proc/<pid>/fdinfo is O_RDONLY). RA-M7 extends this to no descriptor in the proxy.
       status: pending
     - test_name: a_session_registers_when_the_daemon_is_down
       description: With no daemon, a session registers through the fallback pool, and the daemon adopts it on start.
@@ -180,23 +217,24 @@
 
 ** RA-M2: A short-lived =ah= costs only what it does
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =agent status-line=, =agent fs snapshot --activity= / =--subagent= and =agent turn-boundary= are dispatched before the tokio runtime, the config load and the lease sweep. They need only stdin, the environment and the recorder socket (=status_line.rs:47-75=). They keep their "always exit 0, never block" guarantee and their Windows quoting.
-    - [ ] =reap_orphaned_processes= runs in the daemon (on start and on its own interval), not at the start of every =ah= process. Without a daemon it runs at most once per interval, recorded in a stamp file.
-    - [ ] Commands that do not need many workers run on a small runtime.
+    - [X] =agent status-line=, =agent fs snapshot --activity= / =--subagent= and =agent turn-boundary= are dispatched before the tokio runtime, the config load and the lease sweep. They need only stdin, the environment and the recorder socket (=status_line.rs:47-75=). They keep their "always exit 0, never block" guarantee and their Windows quoting.
+    - [X] =reap_orphaned_processes= runs in the daemon (on start and on its own interval), not at the start of every =ah= process. Without a daemon it runs at most once per interval, recorded in a stamp file.
+    - [X] The fast-path commands run on a current-thread runtime. The general case (a per-command runtime size) moved to RA-M8.
+    - [X] Landed on =agents= as 418a618649dc (the change d9d8d0d5, ra-cli-start). =AH_HOOK_FAST_PATH=0= turns the fast path off. The daemon sweeps on start and every 30 s and stamps =<run>/leases/.last-sweep=. A short-lived =ah= sweeps only when the stamp is older than 60 s, under a non-blocking lock. Measured on nixos-ci-bare-003, 100 =status-line= runs with 30 leases (debug build): 180.0 → 67.8 ms wall median, 171 → 63 ms CPU per run. The installed 0.6.17 release build takes 66.4 ms wall and 69.4 ms CPU before the change; the release build after it is measured in RA-M9.
 
 *** Verification
     - test_name: status_line_reads_no_config_and_no_lease
-      description: With 200 lease files present and an unreadable config file, `ah agent status-line` answers from the recorder socket, and strace-free counters (a test hook) show no lease read and no config load.
-      status: pending
+      description: With 200 lease files present and an invalid config file, `ah agent status-line` answers from the recorder socket. It neither warns about the configuration layer (configuration_layer_invalid) nor touches the sweep stamp, so it loaded no config and read no lease.
+      status: passed
     - test_name: lease_sweep_runs_once_per_interval
       description: 50 `ah` invocations within one interval with no daemon run the sweep once.
-      status: pending
+      status: passed
     - bench: wall time and CPU of 100 `ah agent status-line` runs, before and after.
 
 ** RA-M3: Wrappers read the hub's account limits and usage through the daemon
@@ -252,22 +290,25 @@
 
 ** RA-M5: The proxy is quiet when nothing passes through it
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] The notification socket's accept loop and each client's writer wait on a cancellation token in their =select!= (=notification_socket.rs:1176=, =:1218=, =:1326=), with no shutdown-flag sleep. The same change applies to the command-trace allowlist accept loop (=ah-command-trace-server/src/lib.rs:233=).
-    - [ ] =raw-tls-mitm-launch= runs on two runtime workers, not one per CPU (=main.rs:1615=). The streaming throughput is measured before and after.
+    - [X] The notification socket's accept loop and each client's writer wait on a cancellation token in their =select!= (=notification_socket.rs:1176=, =:1218=, =:1326=), with no shutdown-flag sleep. The same change applies to the command-trace allowlist accept loop (=ah-command-trace-server/src/lib.rs:233=).
+    - [X] =raw-tls-mitm-launch= runs on two runtime workers, not one per CPU (=main.rs:1615=). The streaming throughput is measured before and after.
+    - [X] =AH_LLM_API_PROXY_WORKER_THREADS= overrides the count, the fallback on a host where two prove too few ([[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], developer overrides).
+
+    Landed as =dc4d2d7e0fb3= (=ra-proxy-quiet@53a0f6a225=, 2026-11-26). Measured on nixos-ci-bare-003 (32 CPUs), a launch with a connected recorder and no traffic: 45 wakeups/s on 34 threads before, 0.00 on 4 after, in socket and sink mode; the proxy still exits about 0.12 s after its child. Streaming, release build, 50 MB SSE per stream through the launch's connect redirect, median of 3: 1 stream 105 MB/s with two workers against 128 with 32; 4 streams 321 against 414; 8 streams 282 against 555. A session's LLM traffic is a few KB/s, so two workers leave orders of magnitude of headroom. Left for later: R7's traffic report on a kept-alive connection, which was not in this milestone.
 
 *** Verification
     - test_name: an_idle_proxy_has_no_timer_wakeups
       description: A raw-tls-mitm-launch proxy with a connected recorder and no traffic, for 30 s, wakes under 1 time a second (per-thread counters).
-      status: pending
+      status: passed
     - test_name: the_proxy_shuts_down_promptly_without_its_poll
       description: The child exits; the proxy exits within its current deadline with the capture flushed.
-      status: pending
+      status: passed
 
 ** RA-M6: No hidden process-table walks
    :PROPERTIES:
@@ -297,6 +338,7 @@
     - [ ] Presence is the open connection, so the 5 s heartbeat is removed.
     - [ ] The recorder's injection peek (=notification_inject.rs:115=) waits on the same push.
     - [ ] Delivery stays at most once (=record_delivery=).
+    - [ ] The proxy's notification injection writes its reader cursor through the daemon instead of =NotificationStore= on =daemon.sqlite=. The proxy's last read-only connection goes: cached limit windows and monitor presence come from the daemon (the windows on the daemon's account-limits stream, the one RA-M3 gives the wrappers). Then the proxy holds no descriptor on =daemon.sqlite=.
 
 *** Verification
     - test_name: a_queued_notification_reaches_an_idle_monitor_without_a_poll
@@ -305,19 +347,38 @@
 
 ** RA-M8: A launch does no work its session does not use
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] A recording builds no in-memory database and no repository, workflow or agent catalogue it does not read (=tui.rs:3025-3105=). The viewer-on-demand path still gets the real ones.
-    - [ ] =claude --version= is probed once per launch. The result is cached host-wide, keyed by the binary's path, inode and modification time, and the daemon serves it when it runs.
+    - [X] A recording builds no in-memory database and no repository, workflow or agent catalogue it does not read (=tui.rs:3025-3105=). The viewer-on-demand path still gets the real ones.
+      Landed in d6bb93ff4aa8 (14fd5b7fb5): the repository, branch and agent catalogues of a headless recording are
+      empty stand-ins (=UnconsultedCatalog=), so no database is built. The workspace files, workflows and terms
+      stay real: the recorder's own viewer reads them for autocompletion.
+    - [X] Every =ah= process other than the daemon sizes its tokio runtime by command, not one worker per CPU (=ah-hub-metrics/src/runtime.rs:40-49=). Short-lived commands get a small runtime by default, and a command that needs more says so. This is the general case RA-M2 left. It also shrinks the thread count that every per-thread =/proc= scan pays for (R10).
+      Landed in d6bb93ff4aa8: =ah_cli::RuntimeSize=. The daemon keeps one worker per CPU; session commands get 4;
+      every other command 2 by default. =TOKIO_WORKER_THREADS= overrides the size, as the fallback.
+    - [X] =claude --version= is probed once per launch. The result is cached host-wide, keyed by the binary's path, inode and modification time, and the daemon serves it when it runs.
+      Landed in d6bb93ff4aa8: =ah-agents/src/version_probe_cache.rs=, in process and in the user's cache directory,
+      keyed on the canonical path, device, inode, modification time and size; failures not kept; 24 h maximum age;
+      only a digest of the key is stored. =AH_VERSION_PROBE_CACHE=0= turns it off.
+      Accepted deviation (a): the cache is a host-wide file, not served by the daemon. It gives one probe per binary
+        per host without making a launch depend on the daemon.
+      Accepted deviation (b): the daemon's own agent catalog (=ah-core/src/agent_binary.rs=) probes once per daemon
+        start, outside the cache. That is one per host, not per session, so it is outside R8.
 
 *** Verification
     - test_name: a_recording_launch_runs_no_migrations
       description: An `ah claude` launch with a stand-in agent logs no applied migration and runs the stand-in's --version at most once.
-      status: pending
+      status: passed
+      note: =crates/ah-cli/tests/recording_launch_work.rs=, the real =ah claude --non-interactive= around a stand-in
+        with the daemon up: no applied migration logged, one probe cold, none warm, more than one with the cache off.
+    - bench: nixos-ci-bare-003 (32 CPUs), this change as a debug build against the 0.6.17 release.
+      result: migrations per launch 98 -> 0; =--version= probes per launch 4-5 -> 1 cold / 0 warm; headless
+        =ah agent record= 1.40-1.74 s -> 1.00-1.09 s; workers in a short-lived =ah= 32 -> 2. The release build is
+        measured in RA-M9.
 
 ** RA-M9: Verified at 1, 10 and 50 sessions
    :PROPERTIES:

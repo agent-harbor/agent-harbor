@@ -1,0 +1,2328 @@
+{
+ "schema": "voice-poc.vuc-i2.v1",
+ "threshold": {
+  "field_accuracy_min": 0.85,
+  "invented_max": 0,
+  "latency_p90_max_s": 10.0
+ },
+ "corpus_sha256": "c9c4cc071471bd5e9a98bfc39263663d222c057476e3b51a79e67750f74ae981",
+ "prereg_commit": "dd4b55d1fd6d83c361db888e89fba6fed7f93ea4",
+ "meta": {
+  "host": "m4",
+  "started": 1795640891.451,
+  "commit": {
+   "sha": "d837ecba2719e4d9fd60105c18599bb868f51f10",
+   "dirty": false
+  },
+  "prereg_commit": "dd4b55d1fd6d83c361db888e89fba6fed7f93ea4",
+  "backend": "the structuring prompt (structuring.py) on gpu-server-001's llama.cpp; no local-manager DialogueBackend exists as runnable code",
+  "llm": {
+   "base": "http://gpu-server-001.home.arpa:8080",
+   "model": "local-default",
+   "settings": {
+    "temperature": 0,
+    "top_p": 1,
+    "seed": 1234,
+    "stream": false,
+    "chat_template_kwargs": {
+     "enable_thinking": false
+    }
+   },
+   "props": {
+    "model_path": "/var/lib/llm-models/qwen3.6-35b-a3b-q4_k_m.gguf",
+    "build_info": "b8983-80afa33",
+    "total_slots": 8
+   }
+  },
+  "prompt_sha256": "8329ab7e43782c1bd50e8293732f337ff648d084df4f91381277b3ea26593d14",
+  "load_before": {
+   "host": {
+    "host": "m4",
+    "at": 1795640891.821,
+    "loadavg": [
+     96.41,
+     71.07,
+     51.59
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 50,
+    "swap_used_mb": 9869.1
+   },
+   "gpu-server-001.home.arpa": {
+    "host": "gpu-server-001.home.arpa",
+    "loadavg": [
+     78.96,
+     105.96,
+     124.33
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23065,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 22003,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1795640899.677
+   }
+  },
+  "finished": 1795640944.428,
+  "load_after": {
+   "host": {
+    "host": "m4",
+    "at": 1795640944.428,
+    "loadavg": [
+     99.82,
+     75.97,
+     54.61
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 59,
+    "swap_used_mb": 9869.1
+   },
+   "gpu-server-001.home.arpa": {
+    "host": "gpu-server-001.home.arpa",
+    "loadavg": [
+     82.16,
+     103.08,
+     122.41
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23065,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 22003,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1795640949.919
+   }
+  }
+ },
+ "rows": [
+  {
+   "id": "i2d001",
+   "kind": "project",
+   "text": "Create a project for the mobile companion app in the platform repo. It needs push notifications for tasks waiting for input, a session list with search, and voice memos that upload to the hub. It has to work offline for at least a day and must not store any credentials on the phone. Use Claude Code with Opus for the planning. One risk: Apple's review can take weeks, so plan for that.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "push",
+        "notif"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "session list"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "memo"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "offline"
+       ]
+      ],
+      "alt": [
+       "requirements"
+      ]
+     },
+     {
+      "match": [
+       [
+        "credential"
+       ]
+      ]
+     }
+    ],
+    "repository": "platform",
+    "branch": null,
+    "agents": [
+     "claude-code"
+    ],
+    "models": [
+     "opus"
+    ],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "review"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"push notifications for tasks waiting for input\",\n    \"a session list with search\",\n    \"voice memos that upload to the hub\"\n  ],\n  \"constraints\": [\n    \"work offline for at least a day\",\n    \"must not store any credentials on the phone\"\n  ],\n  \"repository\": \"platform\",\n  \"branch\": null,\n  \"agents\": [\n    \"claude-code\"\n  ],\n  \"models\": [\n    \"opus\"\n  ],\n  \"risk_notes\": [\n    \"Apple's review can take weeks, so plan for that\"\n  ]\n}",
+   "secs": 2.427,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 484,
+    "prompt_ms": 453.44,
+    "prompt_per_token_ms": 0.9368595041322314,
+    "prompt_per_second": 1067.395906845448,
+    "predicted_n": 147,
+    "predicted_ms": 1635.579,
+    "predicted_per_token_ms": 11.12638775510204,
+    "predicted_per_second": 89.87642908107772
+   },
+   "fields": {
+    "requirements": [
+     "push notifications for tasks waiting for input",
+     "a session list with search",
+     "voice memos that upload to the hub"
+    ],
+    "constraints": [
+     "work offline for at least a day",
+     "must not store any credentials on the phone"
+    ],
+    "repository": "platform",
+    "branch": null,
+    "agents": [
+     "claude-code"
+    ],
+    "models": [
+     "opus"
+    ],
+    "risk_notes": [
+     "Apple's review can take weeks, so plan for that"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 94.55
+  },
+  {
+   "id": "i2d002",
+   "kind": "project",
+   "text": "New project: migrate our CI from GitHub hosted runners to the self hosted fleet, in the infra repo on the live branch. Phase one moves the Linux jobs, phase two the macOS jobs, phase three Windows. We can't have more than an hour of CI downtime per phase, and the budget for new hardware is zero, we reuse what we have. Have Codex do the workflow edits. The risk is that macOS runners are scarce and jobs will queue.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "linux"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "macos",
+        "mac os"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "windows"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "downtime",
+        "hour"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "hardware",
+        "budget",
+        "reuse"
+       ]
+      ]
+     }
+    ],
+    "repository": "infra",
+    "branch": "live",
+    "agents": [
+     "codex"
+    ],
+    "models": [],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "scarce",
+        "queue"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"migrate our CI from GitHub hosted runners to the self hosted fleet\",\n    \"Phase one moves the Linux jobs\",\n    \"phase two the macOS jobs\",\n    \"phase three Windows\"\n  ],\n  \"constraints\": [\n    \"can't have more than an hour of CI downtime per phase\",\n    \"budget for new hardware is zero\",\n    \"reuse what we have\"\n  ],\n  \"repository\": \"infra\",\n  \"branch\": \"live\",\n  \"agents\": [\n    \"codex\"\n  ],\n  \"models\": [],\n  \"risk_notes\": [\n    \"macOS runners are scarce and jobs will queue\"\n  ]\n}",
+   "secs": 2.005,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 492,
+    "prompt_ms": 247.612,
+    "prompt_per_token_ms": 0.5032764227642277,
+    "prompt_per_second": 1986.9796294202222,
+    "predicted_n": 159,
+    "predicted_ms": 1619.652,
+    "predicted_per_token_ms": 10.186490566037737,
+    "predicted_per_second": 98.16923635447614
+   },
+   "fields": {
+    "requirements": [
+     "migrate our CI from GitHub hosted runners to the self hosted fleet",
+     "Phase one moves the Linux jobs",
+     "phase two the macOS jobs",
+     "phase three Windows"
+    ],
+    "constraints": [
+     "can't have more than an hour of CI downtime per phase",
+     "budget for new hardware is zero",
+     "reuse what we have"
+    ],
+    "repository": "infra",
+    "branch": "live",
+    "agents": [
+     "codex"
+    ],
+    "models": [],
+    "risk_notes": [
+     "macOS runners are scarce and jobs will queue"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 94.55
+  },
+  {
+   "id": "i2d003",
+   "kind": "project",
+   "text": "Start a project called offline mode for the CLI in agent-harbor. It should cover syncing tasks when the network returns, conflict resolution when two machines edit the same task, and a local cache of session logs. Branch it off agents. Keep it compatible with the current config file format. I'd like gemini-cli and opencode to compare approaches. Risk: conflict resolution may lose user edits if we get it wrong.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "sync"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "conflict"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "cache"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "compatib",
+        "config"
+       ]
+      ]
+     }
+    ],
+    "repository": "agent-harbor",
+    "branch": "agents",
+    "agents": [
+     "gemini-cli",
+     "opencode"
+    ],
+    "models": [],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "lose",
+        "loss",
+        "lost"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"offline mode for the CLI\",\n    \"syncing tasks when the network returns\",\n    \"conflict resolution when two machines edit the same task\",\n    \"local cache of session logs\"\n  ],\n  \"constraints\": [\n    \"Keep it compatible with the current config file format\"\n  ],\n  \"repository\": \"agent-harbor\",\n  \"branch\": \"agents\",\n  \"agents\": [\n    \"gemini-cli\",\n    \"opencode\"\n  ],\n  \"models\": [],\n  \"risk_notes\": [\n    \"conflict resolution may lose user edits if we get it wrong\"\n  ]\n}",
+   "secs": 1.987,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 485,
+    "prompt_ms": 279.2,
+    "prompt_per_token_ms": 0.5756701030927834,
+    "prompt_per_second": 1737.1060171919771,
+    "predicted_n": 151,
+    "predicted_ms": 1642.523,
+    "predicted_per_token_ms": 10.877635761589403,
+    "predicted_per_second": 91.93174159509488
+   },
+   "fields": {
+    "requirements": [
+     "offline mode for the CLI",
+     "syncing tasks when the network returns",
+     "conflict resolution when two machines edit the same task",
+     "local cache of session logs"
+    ],
+    "constraints": [
+     "Keep it compatible with the current config file format"
+    ],
+    "repository": "agent-harbor",
+    "branch": "agents",
+    "agents": [
+     "gemini-cli",
+     "opencode"
+    ],
+    "models": [],
+    "risk_notes": [
+     "conflict resolution may lose user edits if we get it wrong"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 95.14
+  },
+  {
+   "id": "i2d004",
+   "kind": "project",
+   "text": "I want a project for the billing system rewrite in platform. Three workstreams: invoicing, usage metering, and the customer portal. It has to stay PCI compliant and the old billing must keep running until the switch over. Use Sonnet for the routine work and Opus for the design reviews. The main risk is double charging customers during the migration.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "invoic"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "meter"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "portal"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "pci"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "old billing",
+        "keep running",
+        "until the switch",
+        "parallel"
+       ]
+      ]
+     }
+    ],
+    "repository": "platform",
+    "branch": null,
+    "agents": [],
+    "models": [
+     "sonnet",
+     "opus"
+    ],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "double"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"billing system rewrite in platform\",\n    \"invoicing workstream\",\n    \"usage metering workstream\",\n    \"customer portal workstream\"\n  ],\n  \"constraints\": [\n    \"stay PCI compliant\",\n    \"old billing must keep running until the switch over\"\n  ],\n  \"repository\": \"platform\",\n  \"branch\": null,\n  \"agents\": [],\n  \"models\": [\n    \"sonnet\",\n    \"opus\"\n  ],\n  \"risk_notes\": [\n    \"double charging customers during the migration\"\n  ]\n}",
+   "secs": 1.756,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 472,
+    "prompt_ms": 247.8,
+    "prompt_per_token_ms": 0.525,
+    "prompt_per_second": 1904.7619047619046,
+    "predicted_n": 138,
+    "predicted_ms": 1416.818,
+    "predicted_per_token_ms": 10.266797101449276,
+    "predicted_per_second": 97.40135994884311
+   },
+   "fields": {
+    "requirements": [
+     "billing system rewrite in platform",
+     "invoicing workstream",
+     "usage metering workstream",
+     "customer portal workstream"
+    ],
+    "constraints": [
+     "stay PCI compliant",
+     "old billing must keep running until the switch over"
+    ],
+    "repository": "platform",
+    "branch": null,
+    "agents": [],
+    "models": [
+     "sonnet",
+     "opus"
+    ],
+    "risk_notes": [
+     "double charging customers during the migration"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 95.14
+  },
+  {
+   "id": "i2d005",
+   "kind": "project",
+   "text": "Project for the voice channel on Telegram. Milestones for calls, voice memos, read-backs, and urgent calls. It goes in agent-harbor on the dev branch. No audio may leave our servers except to Telegram itself. Let Claude Code and Codex split the milestones. A risk to note: Telegram's bot API limits voice message size.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "call"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "memo"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "read back",
+        "readback"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "urgent"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "audio",
+        "server"
+       ]
+      ]
+     }
+    ],
+    "repository": "agent-harbor",
+    "branch": "dev",
+    "agents": [
+     "claude-code",
+     "codex"
+    ],
+    "models": [],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "size",
+        "limit"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"Project for the voice channel on Telegram\",\n    \"Milestones for calls\",\n    \"Milestones for voice memos\",\n    \"Milestones for read-backs\",\n    \"Milestones for urgent calls\"\n  ],\n  \"constraints\": [\n    \"No audio may leave our servers except to Telegram itself\"\n  ],\n  \"repository\": \"agent-harbor\",\n  \"branch\": \"dev\",\n  \"agents\": [\n    \"claude-code\",\n    \"codex\"\n  ],\n  \"models\": [],\n  \"risk_notes\": [\n    \"Telegram's bot API limits voice message size\"\n  ]\n}",
+   "secs": 2.012,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 472,
+    "prompt_ms": 243.417,
+    "prompt_per_token_ms": 0.5157139830508475,
+    "prompt_per_second": 1939.0593097441838,
+    "predicted_n": 157,
+    "predicted_ms": 1685.019,
+    "predicted_per_token_ms": 10.732605095541402,
+    "predicted_per_second": 93.1740235570044
+   },
+   "fields": {
+    "requirements": [
+     "Project for the voice channel on Telegram",
+     "Milestones for calls",
+     "Milestones for voice memos",
+     "Milestones for read-backs",
+     "Milestones for urgent calls"
+    ],
+    "constraints": [
+     "No audio may leave our servers except to Telegram itself"
+    ],
+    "repository": "agent-harbor",
+    "branch": "dev",
+    "agents": [
+     "claude-code",
+     "codex"
+    ],
+    "models": [],
+    "risk_notes": [
+     "Telegram's bot API limits voice message size"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 95.14
+  },
+  {
+   "id": "i2d006",
+   "kind": "project",
+   "text": "Create a project for hardening the sandbox. Seccomp profiles for every agent, network egress policies, and an audit of every sandbox escape we know of. It lives in agent-harbor. Nothing may break the existing agent integrations, and the overhead must stay under five percent. Use the qwen3-coder model where you can, to keep costs down. Risk: strict seccomp profiles may break agents that spawn unusual system calls.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "seccomp"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "egress",
+        "network"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "audit",
+        "escape"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "integration"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "overhead",
+        "percent"
+       ]
+      ]
+     }
+    ],
+    "repository": "agent-harbor",
+    "branch": null,
+    "agents": [],
+    "models": [
+     "qwen3-coder"
+    ],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "system call",
+        "syscall",
+        "unusual"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"Seccomp profiles for every agent\",\n    \"Network egress policies\",\n    \"Audit of every sandbox escape we know of\"\n  ],\n  \"constraints\": [\n    \"Nothing may break the existing agent integrations\",\n    \"The overhead must stay under five percent\"\n  ],\n  \"repository\": \"agent-harbor\",\n  \"branch\": null,\n  \"agents\": [],\n  \"models\": [\n    \"qwen3-coder\"\n  ],\n  \"risk_notes\": [\n    \"strict seccomp profiles may break agents that spawn unusual system calls\"\n  ]\n}",
+   "secs": 1.771,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 492,
+    "prompt_ms": 247.388,
+    "prompt_per_token_ms": 0.5028211382113821,
+    "prompt_per_second": 1988.7787604895955,
+    "predicted_n": 145,
+    "predicted_ms": 1445.499,
+    "predicted_per_token_ms": 9.968958620689655,
+    "predicted_per_second": 100.31138036069206
+   },
+   "fields": {
+    "requirements": [
+     "Seccomp profiles for every agent",
+     "Network egress policies",
+     "Audit of every sandbox escape we know of"
+    ],
+    "constraints": [
+     "Nothing may break the existing agent integrations",
+     "The overhead must stay under five percent"
+    ],
+    "repository": "agent-harbor",
+    "branch": null,
+    "agents": [],
+    "models": [
+     "qwen3-coder"
+    ],
+    "risk_notes": [
+     "strict seccomp profiles may break agents that spawn unusual system calls"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 96.33
+  },
+  {
+   "id": "i2d007",
+   "kind": "project",
+   "text": "New project, the self hosted model gateway, in the infra repo. It needs request routing between models, per team quotas, and a weekly cost report. Do it in phases, routing first. It must run on our own hardware only, no cloud. Goose can take the first phase. Risk: if the gateway goes down every agent stops.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "rout"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "quota"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "cost",
+        "report"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "phase"
+       ]
+      ],
+      "alt": [
+       "requirements"
+      ]
+     },
+     {
+      "match": [
+       [
+        "hardware",
+        "cloud"
+       ]
+      ]
+     }
+    ],
+    "repository": "infra",
+    "branch": null,
+    "agents": [
+     "goose"
+    ],
+    "models": [],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "down",
+        "outage",
+        "stop"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"self hosted model gateway\",\n    \"request routing between models\",\n    \"per team quotas\",\n    \"weekly cost report\"\n  ],\n  \"constraints\": [\n    \"Do it in phases, routing first\",\n    \"It must run on our own hardware only, no cloud\"\n  ],\n  \"repository\": \"infra\",\n  \"branch\": null,\n  \"agents\": [\n    \"goose\"\n  ],\n  \"models\": [],\n  \"risk_notes\": [\n    \"if the gateway goes down every agent stops\"\n  ]\n}",
+   "secs": 1.654,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 469,
+    "prompt_ms": 231.748,
+    "prompt_per_token_ms": 0.4941321961620469,
+    "prompt_per_second": 2023.7499352745224,
+    "predicted_n": 136,
+    "predicted_ms": 1366.074,
+    "predicted_per_token_ms": 10.044661764705882,
+    "predicted_per_second": 99.55536815721548
+   },
+   "fields": {
+    "requirements": [
+     "self hosted model gateway",
+     "request routing between models",
+     "per team quotas",
+     "weekly cost report"
+    ],
+    "constraints": [
+     "Do it in phases, routing first",
+     "It must run on our own hardware only, no cloud"
+    ],
+    "repository": "infra",
+    "branch": null,
+    "agents": [
+     "goose"
+    ],
+    "models": [],
+    "risk_notes": [
+     "if the gateway goes down every agent stops"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 96.33
+  },
+  {
+   "id": "i2d008",
+   "kind": "spec",
+   "text": "Write a spec for the hub's reconnect protocol in agent-harbor. It should define the message formats, the backoff timeouts and how a client resumes a stream it missed. It must stay backward compatible with the version one clients, and the spec has to follow our spec writing guidelines. Draft it on a branch called hub-reconnect-spec. Risk: resuming could replay events twice.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "message"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "backoff",
+        "timeout"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "resum",
+        "missed"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "compatib",
+        "version one",
+        "v1"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "guideline",
+        "spec writing"
+       ]
+      ]
+     }
+    ],
+    "repository": "agent-harbor",
+    "branch": "hub-reconnect-spec",
+    "agents": [],
+    "models": [],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "twice",
+        "duplicate",
+        "replay"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"Write a spec for the hub's reconnect protocol in agent-harbor\",\n    \"Define the message formats\",\n    \"Define the backoff timeouts\",\n    \"Define how a client resumes a stream it missed\"\n  ],\n  \"constraints\": [\n    \"Must stay backward compatible with the version one clients\",\n    \"The spec has to follow our spec writing guidelines\"\n  ],\n  \"repository\": \"agent-harbor\",\n  \"branch\": \"hub-reconnect-spec\",\n  \"agents\": [],\n  \"models\": [],\n  \"risk_notes\": [\n    \"resuming could replay events twice\"\n  ]\n}",
+   "secs": 2.574,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 478,
+    "prompt_ms": 312.669,
+    "prompt_per_token_ms": 0.6541192468619247,
+    "prompt_per_second": 1528.7732394321151,
+    "predicted_n": 150,
+    "predicted_ms": 2205.917,
+    "predicted_per_token_ms": 14.706113333333333,
+    "predicted_per_second": 67.99893196344196
+   },
+   "fields": {
+    "requirements": [
+     "Write a spec for the hub's reconnect protocol in agent-harbor",
+     "Define the message formats",
+     "Define the backoff timeouts",
+     "Define how a client resumes a stream it missed"
+    ],
+    "constraints": [
+     "Must stay backward compatible with the version one clients",
+     "The spec has to follow our spec writing guidelines"
+    ],
+    "repository": "agent-harbor",
+    "branch": "hub-reconnect-spec",
+    "agents": [],
+    "models": [],
+    "risk_notes": [
+     "resuming could replay events twice"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 96.31
+  },
+  {
+   "id": "i2d009",
+   "kind": "spec",
+   "text": "Draft a specification for the session export file. Cover the file format, versioning, and what is redacted. Exported files must never contain secrets or tokens. This is for platform, on dev. Use Opus to write it. Risk: older exports might not import after a version bump.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "format"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "version"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "redact"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "secret",
+        "token"
+       ]
+      ]
+     }
+    ],
+    "repository": "platform",
+    "branch": "dev",
+    "agents": [],
+    "models": [
+     "opus"
+    ],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "import"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"Draft a specification for the session export file\",\n    \"Cover the file format\",\n    \"Cover versioning\",\n    \"Cover what is redacted\",\n    \"Exported files must never contain secrets or tokens\"\n  ],\n  \"constraints\": [\n    \"Exported files must never contain secrets or tokens\"\n  ],\n  \"repository\": \"platform\",\n  \"branch\": \"dev\",\n  \"agents\": [],\n  \"models\": [\n    \"opus\"\n  ],\n  \"risk_notes\": [\n    \"older exports might not import after a version bump\"\n  ]\n}",
+   "secs": 1.74,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 460,
+    "prompt_ms": 243.458,
+    "prompt_per_token_ms": 0.5292565217391304,
+    "prompt_per_second": 1889.442942930608,
+    "predicted_n": 143,
+    "predicted_ms": 1429.927,
+    "predicted_per_token_ms": 9.999489510489509,
+    "predicted_per_second": 100.00510515571774
+   },
+   "fields": {
+    "requirements": [
+     "Draft a specification for the session export file",
+     "Cover the file format",
+     "Cover versioning",
+     "Cover what is redacted",
+     "Exported files must never contain secrets or tokens"
+    ],
+    "constraints": [
+     "Exported files must never contain secrets or tokens"
+    ],
+    "repository": "platform",
+    "branch": "dev",
+    "agents": [],
+    "models": [
+     "opus"
+    ],
+    "risk_notes": [
+     "older exports might not import after a version bump"
+    ]
+   },
+   "field_right": {
+    "requirements": false,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 96.31
+  },
+  {
+   "id": "i2d010",
+   "kind": "spec",
+   "text": "I need a spec on rate limiting across the REST API, per user and per token, with clear error responses when a limit is hit. Limits must be configurable without a restart. Put it in platform. Gemini-cli should draft it with gemini-2.5-pro. A risk is that shared office IPs could throttle a whole team.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "user"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "token"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "error"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "restart",
+        "configur"
+       ]
+      ]
+     }
+    ],
+    "repository": "platform",
+    "branch": null,
+    "agents": [
+     "gemini-cli"
+    ],
+    "models": [
+     "gemini-2.5-pro"
+    ],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "ip",
+        "office",
+        "team"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"spec on rate limiting across the REST API, per user and per token\",\n    \"clear error responses when a limit is hit\",\n    \"Limits must be configurable without a restart\"\n  ],\n  \"constraints\": [],\n  \"repository\": \"platform\",\n  \"branch\": null,\n  \"agents\": [\n    \"gemini-cli\"\n  ],\n  \"models\": [\n    \"gemini-2.5-pro\"\n  ],\n  \"risk_notes\": [\n    \"shared office IPs could throttle a whole team\"\n  ]\n}",
+   "secs": 1.8,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 468,
+    "prompt_ms": 337.484,
+    "prompt_per_token_ms": 0.7211196581196581,
+    "prompt_per_second": 1386.7324080549004,
+    "predicted_n": 133,
+    "predicted_ms": 1380.623,
+    "predicted_per_token_ms": 10.380624060150376,
+    "predicted_per_second": 96.33332198579917
+   },
+   "fields": {
+    "requirements": [
+     "spec on rate limiting across the REST API, per user and per token",
+     "clear error responses when a limit is hit",
+     "Limits must be configurable without a restart"
+    ],
+    "constraints": [],
+    "repository": "platform",
+    "branch": null,
+    "agents": [
+     "gemini-cli"
+    ],
+    "models": [
+     "gemini-2.5-pro"
+    ],
+    "risk_notes": [
+     "shared office IPs could throttle a whole team"
+    ]
+   },
+   "field_right": {
+    "requirements": false,
+    "constraints": false,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 96.31
+  },
+  {
+   "id": "i2d011",
+   "kind": "spec",
+   "text": "Spec draft for the audit log. Which events are logged, the record schema, and how long records are kept. Records must be append only and stored in the same region as the customer. Use agent-harbor's agents branch. Have Claude Code write it. Risk: logging every event could slow down the hub.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "event"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "schema"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "kept",
+        "retention",
+        "how long",
+        "keep"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "append"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "region"
+       ]
+      ]
+     }
+    ],
+    "repository": "agent-harbor",
+    "branch": "agents",
+    "agents": [
+     "claude-code"
+    ],
+    "models": [],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "slow",
+        "performance",
+        "latenc"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"Spec draft for the audit log\",\n    \"Define which events are logged\",\n    \"Define the record schema\",\n    \"Define how long records are kept\",\n    \"Records must be append only\",\n    \"Records must be stored in the same region as the customer\"\n  ],\n  \"constraints\": [\n    \"Records must be append only\",\n    \"Records must be stored in the same region as the customer\"\n  ],\n  \"repository\": \"agent-harbor\",\n  \"branch\": \"agents\",\n  \"agents\": [\n    \"claude-code\"\n  ],\n  \"models\": [],\n  \"risk_notes\": [\n    \"logging every event could slow down the hub\"\n  ]\n}",
+   "secs": 1.931,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 464,
+    "prompt_ms": 227.293,
+    "prompt_per_token_ms": 0.4898556034482759,
+    "prompt_per_second": 2041.4179055228271,
+    "predicted_n": 170,
+    "predicted_ms": 1655.452,
+    "predicted_per_token_ms": 9.73795294117647,
+    "predicted_per_second": 102.6909871140933
+   },
+   "fields": {
+    "requirements": [
+     "Spec draft for the audit log",
+     "Define which events are logged",
+     "Define the record schema",
+     "Define how long records are kept",
+     "Records must be append only",
+     "Records must be stored in the same region as the customer"
+    ],
+    "constraints": [
+     "Records must be append only",
+     "Records must be stored in the same region as the customer"
+    ],
+    "repository": "agent-harbor",
+    "branch": "agents",
+    "agents": [
+     "claude-code"
+    ],
+    "models": [],
+    "risk_notes": [
+     "logging every event could slow down the hub"
+    ]
+   },
+   "field_right": {
+    "requirements": false,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 97.72
+  },
+  {
+   "id": "i2d012",
+   "kind": "spec",
+   "text": "Write the spec for session sharing links: how links are created, when they expire, and how they are revoked. A link must never grant write access. Expiry defaults to seven days. It's for platform. Risk: links forwarded by email could leak to outsiders.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "creat"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "expir"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "revok",
+        "revoc"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "write"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "seven",
+        "7"
+       ]
+      ],
+      "alt": [
+       "requirements"
+      ]
+     }
+    ],
+    "repository": "platform",
+    "branch": null,
+    "agents": [],
+    "models": [],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "leak",
+        "forward",
+        "outsider"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"Write the spec for session sharing links\",\n    \"Define how links are created\",\n    \"Define when they expire\",\n    \"Define how they are revoked\"\n  ],\n  \"constraints\": [\n    \"A link must never grant write access\",\n    \"Expiry defaults to seven days\"\n  ],\n  \"repository\": \"platform\",\n  \"branch\": null,\n  \"agents\": [],\n  \"models\": [],\n  \"risk_notes\": [\n    \"links forwarded by email could leak to outsiders\"\n  ]\n}",
+   "secs": 1.781,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 454,
+    "prompt_ms": 328.778,
+    "prompt_per_token_ms": 0.7241806167400882,
+    "prompt_per_second": 1380.8709828516505,
+    "predicted_n": 129,
+    "predicted_ms": 1363.407,
+    "predicted_per_token_ms": 10.569046511627906,
+    "predicted_per_second": 94.61591439680154
+   },
+   "fields": {
+    "requirements": [
+     "Write the spec for session sharing links",
+     "Define how links are created",
+     "Define when they expire",
+     "Define how they are revoked"
+    ],
+    "constraints": [
+     "A link must never grant write access",
+     "Expiry defaults to seven days"
+    ],
+    "repository": "platform",
+    "branch": null,
+    "agents": [],
+    "models": [],
+    "risk_notes": [
+     "links forwarded by email could leak to outsiders"
+    ]
+   },
+   "field_right": {
+    "requirements": false,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 97.72
+  },
+  {
+   "id": "i2d013",
+   "kind": "spec",
+   "text": "Draft a design spec for how tasks are scheduled across runners in reprobuild. It should cover priorities, fairness between teams, and what happens when a runner dies mid task. Windows has only two runner slots, so the design must work with that. Use Codex with gpt-5-codex. Risk: a starved low priority queue.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "priorit"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "fair"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "dies",
+        "die",
+        "fail",
+        "crash",
+        "mid task"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "windows",
+        "slot"
+       ]
+      ]
+     }
+    ],
+    "repository": "reprobuild",
+    "branch": null,
+    "agents": [
+     "codex"
+    ],
+    "models": [
+     "gpt-5-codex"
+    ],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "starv"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"Draft a design spec for how tasks are scheduled across runners in reprobuild\",\n    \"Cover priorities\",\n    \"Cover fairness between teams\",\n    \"Cover what happens when a runner dies mid task\",\n    \"The design must work with Windows having only two runner slots\"\n  ],\n  \"constraints\": [\n    \"Windows has only two runner slots, so the design must work with that\"\n  ],\n  \"repository\": \"reprobuild\",\n  \"branch\": null,\n  \"agents\": [\n    \"codex\"\n  ],\n  \"models\": [\n    \"gpt-5-codex\"\n  ],\n  \"risk_notes\": [\n    \"a starved low priority queue\"\n  ]\n}",
+   "secs": 2.087,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 470,
+    "prompt_ms": 236.3,
+    "prompt_per_token_ms": 0.5027659574468085,
+    "prompt_per_second": 1988.9970376639862,
+    "predicted_n": 172,
+    "predicted_ms": 1730.693,
+    "predicted_per_token_ms": 10.062168604651163,
+    "predicted_per_second": 99.38215500958286
+   },
+   "fields": {
+    "requirements": [
+     "Draft a design spec for how tasks are scheduled across runners in reprobuild",
+     "Cover priorities",
+     "Cover fairness between teams",
+     "Cover what happens when a runner dies mid task",
+     "The design must work with Windows having only two runner slots"
+    ],
+    "constraints": [
+     "Windows has only two runner slots, so the design must work with that"
+    ],
+    "repository": "reprobuild",
+    "branch": null,
+    "agents": [
+     "codex"
+    ],
+    "models": [
+     "gpt-5-codex"
+    ],
+    "risk_notes": [
+     "a starved low priority queue"
+    ]
+   },
+   "field_right": {
+    "requirements": false,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 97.72
+  },
+  {
+   "id": "i2d014",
+   "kind": "spec",
+   "text": "Write a PRD for task templates in the WebUI. Users can save a task as a template, share templates with their team, and fill in variables when they launch one. Templates must not store repository credentials. This belongs in agent-harbor on the dev branch, and I want both sonnet and opus drafts to compare. No risks come to mind.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "save"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "share"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "variable"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "credential"
+       ]
+      ]
+     }
+    ],
+    "repository": "agent-harbor",
+    "branch": "dev",
+    "agents": [],
+    "models": [
+     "sonnet",
+     "opus"
+    ],
+    "risk_notes": []
+   },
+   "raw": "{\n  \"requirements\": [\n    \"Write a PRD for task templates in the WebUI\",\n    \"Users can save a task as a template\",\n    \"Share templates with their team\",\n    \"Fill in variables when they launch one\"\n  ],\n  \"constraints\": [\n    \"Templates must not store repository credentials\"\n  ],\n  \"repository\": \"agent-harbor\",\n  \"branch\": \"dev\",\n  \"agents\": [],\n  \"models\": [\n    \"sonnet\",\n    \"opus\"\n  ],\n  \"risk_notes\": []\n}",
+   "secs": 2.393,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 474,
+    "prompt_ms": 415.735,
+    "prompt_per_token_ms": 0.87707805907173,
+    "prompt_per_second": 1140.1493740002645,
+    "predicted_n": 131,
+    "predicted_ms": 1852.836,
+    "predicted_per_token_ms": 14.143786259541985,
+    "predicted_per_second": 70.70242590277823
+   },
+   "fields": {
+    "requirements": [
+     "Write a PRD for task templates in the WebUI",
+     "Users can save a task as a template",
+     "Share templates with their team",
+     "Fill in variables when they launch one"
+    ],
+    "constraints": [
+     "Templates must not store repository credentials"
+    ],
+    "repository": "agent-harbor",
+    "branch": "dev",
+    "agents": [],
+    "models": [
+     "sonnet",
+     "opus"
+    ],
+    "risk_notes": []
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 95.98
+  },
+  {
+   "id": "i2d015",
+   "kind": "task",
+   "text": "Create a task in agent-harbor to add rate limiting to the ACP bridge. Use a token bucket per session, make the bucket size configurable, and return a clear error when the limit is hit. Don't add any new dependencies. Do it on the agents branch with Claude Code using Sonnet. Be careful, the bridge is on the hot path, so the check must be cheap.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "bucket"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "configur"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "error"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "dependenc"
+       ]
+      ]
+     }
+    ],
+    "repository": "agent-harbor",
+    "branch": "agents",
+    "agents": [
+     "claude-code"
+    ],
+    "models": [
+     "sonnet"
+    ],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "hot path",
+        "cheap",
+        "overhead",
+        "perform"
+       ]
+      ],
+      "alt": [
+       "constraints"
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"add rate limiting to the ACP bridge\",\n    \"Use a token bucket per session\",\n    \"make the bucket size configurable\",\n    \"return a clear error when the limit is hit\"\n  ],\n  \"constraints\": [\n    \"Don't add any new dependencies\",\n    \"the check must be cheap\"\n  ],\n  \"repository\": \"agent-harbor\",\n  \"branch\": \"agents\",\n  \"agents\": [\n    \"claude-code\"\n  ],\n  \"models\": [\n    \"sonnet\"\n  ],\n  \"risk_notes\": [\n    \"the bridge is on the hot path\"\n  ]\n}",
+   "secs": 3.603,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 480,
+    "prompt_ms": 1885.357,
+    "prompt_per_token_ms": 3.9278270833333333,
+    "prompt_per_second": 254.59369233519172,
+    "predicted_n": 156,
+    "predicted_ms": 1651.213,
+    "predicted_per_token_ms": 10.584698717948717,
+    "predicted_per_second": 94.47600037063663
+   },
+   "fields": {
+    "requirements": [
+     "add rate limiting to the ACP bridge",
+     "Use a token bucket per session",
+     "make the bucket size configurable",
+     "return a clear error when the limit is hit"
+    ],
+    "constraints": [
+     "Don't add any new dependencies",
+     "the check must be cheap"
+    ],
+    "repository": "agent-harbor",
+    "branch": "agents",
+    "agents": [
+     "claude-code"
+    ],
+    "models": [
+     "sonnet"
+    ],
+    "risk_notes": [
+     "the bridge is on the hot path"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 93.26
+  },
+  {
+   "id": "i2d016",
+   "kind": "task",
+   "text": "Task for platform: the voice memo upload fails for files over ten megabytes. Switch the upload to chunks of one megabyte, resume an interrupted upload, and show progress in the app. Keep the existing upload endpoint working for old app versions. Have opencode do it with qwen3-coder. Risk: half uploaded chunks may fill the disk if nobody cleans them up.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "chunk"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "resum",
+        "interrupt"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "progress"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "endpoint",
+        "old app",
+        "older"
+       ]
+      ]
+     }
+    ],
+    "repository": "platform",
+    "branch": null,
+    "agents": [
+     "opencode"
+    ],
+    "models": [
+     "qwen3-coder"
+    ],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "disk",
+        "clean"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"Switch the upload to chunks of one megabyte\",\n    \"Resume an interrupted upload\",\n    \"Show progress in the app\"\n  ],\n  \"constraints\": [\n    \"Keep the existing upload endpoint working for old app versions\"\n  ],\n  \"repository\": \"platform\",\n  \"branch\": null,\n  \"agents\": [\n    \"opencode\"\n  ],\n  \"models\": [\n    \"qwen3-coder\"\n  ],\n  \"risk_notes\": [\n    \"half uploaded chunks may fill the disk if nobody cleans them up\"\n  ]\n}",
+   "secs": 1.782,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 476,
+    "prompt_ms": 232.233,
+    "prompt_per_token_ms": 0.48788445378151263,
+    "prompt_per_second": 2049.6656375278276,
+    "predicted_n": 140,
+    "predicted_ms": 1482.541,
+    "predicted_per_token_ms": 10.589578571428572,
+    "predicted_per_second": 94.43246426237116
+   },
+   "fields": {
+    "requirements": [
+     "Switch the upload to chunks of one megabyte",
+     "Resume an interrupted upload",
+     "Show progress in the app"
+    ],
+    "constraints": [
+     "Keep the existing upload endpoint working for old app versions"
+    ],
+    "repository": "platform",
+    "branch": null,
+    "agents": [
+     "opencode"
+    ],
+    "models": [
+     "qwen3-coder"
+    ],
+    "risk_notes": [
+     "half uploaded chunks may fill the disk if nobody cleans them up"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 93.26
+  },
+  {
+   "id": "i2d017",
+   "kind": "task",
+   "text": "In infra, on live, clean up the deprecated flags in the Terraform modules, update the module docs, and run a plan to show nothing changes. The change must not recreate any existing resource. Goose is fine for this. The risk is that a renamed flag silently changes a default.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "deprecat",
+        "flag"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "doc"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "plan"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "recreat"
+       ]
+      ]
+     }
+    ],
+    "repository": "infra",
+    "branch": "live",
+    "agents": [
+     "goose"
+    ],
+    "models": [],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "default",
+        "renam"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"clean up the deprecated flags in the Terraform modules\",\n    \"update the module docs\",\n    \"run a plan to show nothing changes\"\n  ],\n  \"constraints\": [\n    \"The change must not recreate any existing resource\"\n  ],\n  \"repository\": \"infra\",\n  \"branch\": \"live\",\n  \"agents\": [\n    \"goose\"\n  ],\n  \"models\": [],\n  \"risk_notes\": [\n    \"a renamed flag silently changes a default\"\n  ]\n}",
+   "secs": 1.75,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 458,
+    "prompt_ms": 300.609,
+    "prompt_per_token_ms": 0.6563515283842795,
+    "prompt_per_second": 1523.5738118286545,
+    "predicted_n": 125,
+    "predicted_ms": 1374.02,
+    "predicted_per_token_ms": 10.99216,
+    "predicted_per_second": 90.97393051047293
+   },
+   "fields": {
+    "requirements": [
+     "clean up the deprecated flags in the Terraform modules",
+     "update the module docs",
+     "run a plan to show nothing changes"
+    ],
+    "constraints": [
+     "The change must not recreate any existing resource"
+    ],
+    "repository": "infra",
+    "branch": "live",
+    "agents": [
+     "goose"
+    ],
+    "models": [],
+    "risk_notes": [
+     "a renamed flag silently changes a default"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 93.26
+  },
+  {
+   "id": "i2d018",
+   "kind": "task",
+   "text": "A long one for reprobuild: make the lock command print which repos changed, add a dry run flag, and write tests for both. Output must stay machine readable when the json flag is given. Use Codex. Watch out, the hooks parse this output, so changing it may break the pre-push gate.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "changed",
+        "print"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "dry"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "test"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "json",
+        "machine"
+       ]
+      ]
+     }
+    ],
+    "repository": "reprobuild",
+    "branch": null,
+    "agents": [
+     "codex"
+    ],
+    "models": [],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "hook",
+        "pre push",
+        "gate"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"make the lock command print which repos changed\",\n    \"add a dry run flag\",\n    \"write tests for both\"\n  ],\n  \"constraints\": [\n    \"Output must stay machine readable when the json flag is given\"\n  ],\n  \"repository\": \"reprobuild\",\n  \"branch\": null,\n  \"agents\": [\n    \"codex\"\n  ],\n  \"models\": [],\n  \"risk_notes\": [\n    \"the hooks parse this output, so changing it may break the pre-push gate\"\n  ]\n}",
+   "secs": 1.983,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 463,
+    "prompt_ms": 250.772,
+    "prompt_per_token_ms": 0.5416241900647948,
+    "prompt_per_second": 1846.2986298310816,
+    "predicted_n": 133,
+    "predicted_ms": 1633.795,
+    "predicted_per_token_ms": 12.284172932330828,
+    "predicted_per_second": 81.40556189730046
+   },
+   "fields": {
+    "requirements": [
+     "make the lock command print which repos changed",
+     "add a dry run flag",
+     "write tests for both"
+    ],
+    "constraints": [
+     "Output must stay machine readable when the json flag is given"
+    ],
+    "repository": "reprobuild",
+    "branch": null,
+    "agents": [
+     "codex"
+    ],
+    "models": [],
+    "risk_notes": [
+     "the hooks parse this output, so changing it may break the pre-push gate"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 101.81
+  },
+  {
+   "id": "i2d019",
+   "kind": "task",
+   "text": "Profile the slow startup of the CLI on Windows in agent-harbor. Find the three biggest costs, fix what is safe to fix, and report startup time before and after. Measure on a cold start, not a warm one. Gemini-cli with gemini-2.5-pro please, on a new branch called windows-startup. Risk: antivirus scanning can make the numbers noisy.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "biggest",
+        "three",
+        "cost"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "fix"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "report",
+        "before",
+        "after"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "cold"
+       ]
+      ],
+      "alt": [
+       "requirements"
+      ]
+     }
+    ],
+    "repository": "agent-harbor",
+    "branch": "windows-startup",
+    "agents": [
+     "gemini-cli"
+    ],
+    "models": [
+     "gemini-2.5-pro"
+    ],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "antivirus",
+        "noisy",
+        "noise"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"Profile the slow startup of the CLI on Windows in agent-harbor\",\n    \"Find the three biggest costs\",\n    \"Fix what is safe to fix\",\n    \"Report startup time before and after\",\n    \"Measure on a cold start, not a warm one\"\n  ],\n  \"constraints\": [\n    \"Measure on a cold start, not a warm one\"\n  ],\n  \"repository\": \"agent-harbor\",\n  \"branch\": \"windows-startup\",\n  \"agents\": [\n    \"gemini-cli\"\n  ],\n  \"models\": [\n    \"gemini-2.5-pro\"\n  ],\n  \"risk_notes\": [\n    \"antivirus scanning can make the numbers noisy\"\n  ]\n}",
+   "secs": 2.182,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 478,
+    "prompt_ms": 259.765,
+    "prompt_per_token_ms": 0.5434414225941422,
+    "prompt_per_second": 1840.1247281196468,
+    "predicted_n": 176,
+    "predicted_ms": 1750.43,
+    "predicted_per_token_ms": 9.945625,
+    "predicted_per_second": 100.54672280525355
+   },
+   "fields": {
+    "requirements": [
+     "Profile the slow startup of the CLI on Windows in agent-harbor",
+     "Find the three biggest costs",
+     "Fix what is safe to fix",
+     "Report startup time before and after",
+     "Measure on a cold start, not a warm one"
+    ],
+    "constraints": [
+     "Measure on a cold start, not a warm one"
+    ],
+    "repository": "agent-harbor",
+    "branch": "windows-startup",
+    "agents": [
+     "gemini-cli"
+    ],
+    "models": [
+     "gemini-2.5-pro"
+    ],
+    "risk_notes": [
+     "antivirus scanning can make the numbers noisy"
+    ]
+   },
+   "field_right": {
+    "requirements": true,
+    "constraints": true,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 101.81
+  },
+  {
+   "id": "i2d020",
+   "kind": "task",
+   "text": "Write a migration that copies the old settings file into the new format, keeps a backup of the original, and logs every key it could not map. It must be idempotent, running it twice changes nothing. It's for agent-harbor. No preference on agent or model. Risk: users with hand edited settings may lose comments.",
+   "key": {
+    "requirements": [
+     {
+      "match": [
+       [
+        "migrat",
+        "copy",
+        "copies",
+        "convert"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "backup"
+       ]
+      ]
+     },
+     {
+      "match": [
+       [
+        "log",
+        "unmapped",
+        "could not map"
+       ]
+      ]
+     }
+    ],
+    "constraints": [
+     {
+      "match": [
+       [
+        "idempot",
+        "twice"
+       ]
+      ]
+     }
+    ],
+    "repository": "agent-harbor",
+    "branch": null,
+    "agents": [],
+    "models": [],
+    "risk_notes": [
+     {
+      "match": [
+       [
+        "comment"
+       ]
+      ]
+     }
+    ]
+   },
+   "raw": "{\n  \"requirements\": [\n    \"Write a migration that copies the old settings file into the new format\",\n    \"Keep a backup of the original\",\n    \"Log every key it could not map\",\n    \"It must be idempotent, running it twice changes nothing\"\n  ],\n  \"constraints\": [],\n  \"repository\": \"agent-harbor\",\n  \"branch\": null,\n  \"agents\": [],\n  \"models\": [],\n  \"risk_notes\": [\n    \"users with hand edited settings may lose comments\"\n  ]\n}",
+   "secs": 1.856,
+   "finish_error": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 469,
+    "prompt_ms": 248.392,
+    "prompt_per_token_ms": 0.5296204690831556,
+    "prompt_per_second": 1888.1445457180587,
+    "predicted_n": 125,
+    "predicted_ms": 1527.44,
+    "predicted_per_token_ms": 12.219520000000001,
+    "predicted_per_second": 81.83627507463467
+   },
+   "fields": {
+    "requirements": [
+     "Write a migration that copies the old settings file into the new format",
+     "Keep a backup of the original",
+     "Log every key it could not map",
+     "It must be idempotent, running it twice changes nothing"
+    ],
+    "constraints": [],
+    "repository": "agent-harbor",
+    "branch": null,
+    "agents": [],
+    "models": [],
+    "risk_notes": [
+     "users with hand edited settings may lose comments"
+    ]
+   },
+   "field_right": {
+    "requirements": false,
+    "constraints": false,
+    "risk_notes": true,
+    "repository": true,
+    "branch": true,
+    "agents": true,
+    "models": true
+   },
+   "invented": [],
+   "error": null,
+   "host_load1": 99.82
+  }
+ ],
+ "summary": {
+  "dictations": 20,
+  "key_fields": 140,
+  "right": 132,
+  "field_accuracy": 0.9429,
+  "by_field": {
+   "requirements": 14,
+   "constraints": 18,
+   "repository": 20,
+   "branch": 20,
+   "agents": 20,
+   "models": 20,
+   "risk_notes": 20
+  },
+  "by_kind": {
+   "project": {
+    "fields": 49,
+    "right": 49
+   },
+   "spec": {
+    "fields": 49,
+    "right": 43
+   },
+   "task": {
+    "fields": 42,
+    "right": 40
+   }
+  },
+  "invented": 0,
+  "failed_calls": 0,
+  "latency_s": {
+   "n": 20,
+   "median": 1.957,
+   "p10": 1.749,
+   "p90": 2.4417
+  },
+  "meets_threshold": true
+ }
+}

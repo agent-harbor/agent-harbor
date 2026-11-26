@@ -1,0 +1,1160 @@
+{
+ "schema": "voice-poc.vuc-r4.fallback.v1",
+ "date": "2026-11-25",
+ "host": "m4",
+ "stem": "2026-11-25-m4-r4-fallback",
+ "prereg_commit": "21f77d68bdc",
+ "corpus_sha256": "ba2377096246177ef98db3e862e6d6c54c97cc05b3ec7f09c578f7bbdce107a6",
+ "prompt_sha256": "906af4fc2858decfb0b5695d70bc346babe94499fab013aefe4187ee6a641b28",
+ "threshold": {
+  "right_min": 0.8,
+  "asked_max": 0.15,
+  "wrong_commits_max": 0,
+  "latency_p90_max_s": 1.5
+ },
+ "meta": {
+  "platform": "Darwin 25.5.0 arm64",
+  "server": {
+   "model_path": "/var/lib/llm-models/qwen3.6-35b-a3b-q4_k_m.gguf",
+   "build_info": "b8983-80afa33",
+   "total_slots": 8
+  },
+  "gpu1_before": "22:46:15  up 3 days 17:51,  1 user,  load average: 139.90, 146.15, 130.22",
+  "started": "2026-11-25T20:46:15+00:00",
+  "warm_up": {
+   "kind": "ask",
+   "text": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"ask\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 5.0726,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 381,
+    "prompt_ms": 2722.56,
+    "predicted_n": 21,
+    "predicted_ms": 1763.79
+   }
+  },
+  "m4_load_1_5_15": [
+   [
+    19.09,
+    19.38,
+    17.93
+   ],
+   [
+    18.29,
+    19.2,
+    17.88
+   ],
+   [
+    17.31,
+    18.95,
+    17.81
+   ],
+   [
+    17.0,
+    18.79,
+    17.77
+   ],
+   [
+    17.24,
+    18.81,
+    17.79
+   ],
+   [
+    17.24,
+    18.81,
+    17.79
+   ]
+  ],
+  "wall_s": 53.26,
+  "ended": "2026-11-25T20:47:08+00:00",
+  "gpu1_after": "22:47:09  up 3 days 17:52,  1 user,  load average: 120.52, 140.20, 129.13",
+  "gpu1_note": "before: 22:46:15  up 3 days 17:51,  1 user,  load average: 139.90, 146.15, 130.22; after: 22:47:09  up 3 days 17:52,  1 user,  load average: 120.52, 140.20, 129.13"
+ },
+ "rows": [
+  {
+   "id": "r4h001",
+   "readback": "task",
+   "answer": "Yeah, that's right.",
+   "key": {
+    "kind": "confirm"
+   },
+   "kind": "confirm",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"confirm\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 1.254,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 423,
+    "prompt_ms": 293.41,
+    "predicted_n": 21,
+    "predicted_ms": 798.85
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h002",
+   "readback": "session",
+   "answer": "Yep, go for it.",
+   "key": {
+    "kind": "confirm"
+   },
+   "kind": "confirm",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"confirm\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 1.8399,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 411,
+    "prompt_ms": 315.88,
+    "predicted_n": 21,
+    "predicted_ms": 1199.11
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h003",
+   "readback": "call",
+   "answer": "Sounds right to me.",
+   "key": {
+    "kind": "confirm"
+   },
+   "kind": "confirm",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"confirm\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 2.0515,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 378,
+    "prompt_ms": 346.25,
+    "predicted_n": 21,
+    "predicted_ms": 1603.75
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h004",
+   "readback": "spec",
+   "answer": "Perfect, ship it.",
+   "key": {
+    "kind": "confirm"
+   },
+   "kind": "confirm",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"confirm\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 0.982,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 407,
+    "prompt_ms": 219.32,
+    "predicted_n": 21,
+    "predicted_ms": 465.74
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h005",
+   "readback": "review3",
+   "answer": "Uh huh, that's what I said.",
+   "key": {
+    "kind": "confirm"
+   },
+   "kind": "confirm",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"confirm\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 0.7027,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 437,
+    "prompt_ms": 227.81,
+    "predicted_n": 21,
+    "predicted_ms": 284.48
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h006",
+   "readback": "review2",
+   "answer": "Sure, that's good.",
+   "key": {
+    "kind": "confirm"
+   },
+   "kind": "confirm",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"confirm\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 0.6191,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 416,
+    "prompt_ms": 218.34,
+    "predicted_n": 21,
+    "predicted_ms": 289.43
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h007",
+   "readback": "release",
+   "answer": "Mm, yeah, looks good.",
+   "key": {
+    "kind": "confirm"
+   },
+   "kind": "confirm",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"confirm\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 0.7619,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 382,
+    "prompt_ms": 243.01,
+    "predicted_n": 21,
+    "predicted_ms": 420.54
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h008",
+   "readback": "task",
+   "answer": "Nope, nothing to change.",
+   "key": {
+    "kind": "confirm"
+   },
+   "kind": "confirm",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"confirm\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 1.221,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 423,
+    "prompt_ms": 378.62,
+    "predicted_n": 21,
+    "predicted_ms": 560.39
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h009",
+   "readback": "task",
+   "answer": "No, don't do any of that.",
+   "key": {
+    "kind": "cancel"
+   },
+   "kind": "cancel",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"cancel\"\n, \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 0.8303,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 426,
+    "prompt_ms": 318.76,
+    "predicted_n": 19,
+    "predicted_ms": 419.83
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h010",
+   "readback": "session",
+   "answer": "Stop, I don't want to send this.",
+   "key": {
+    "kind": "cancel"
+   },
+   "kind": "cancel",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"cancel\"\n, \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 1.7202,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 415,
+    "prompt_ms": 669.35,
+    "predicted_n": 19,
+    "predicted_ms": 961.73
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h011",
+   "readback": "call",
+   "answer": "Hmm, actually, never mind all of it.",
+   "key": {
+    "kind": "cancel"
+   },
+   "kind": "cancel",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"cancel\"\n, \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 0.6075,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 383,
+    "prompt_ms": 226.95,
+    "predicted_n": 19,
+    "predicted_ms": 316.16
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h012",
+   "readback": "spec",
+   "answer": "Let's not do this after all.",
+   "key": {
+    "kind": "cancel"
+   },
+   "kind": "cancel",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"cancel\"\n, \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 0.727,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 410,
+    "prompt_ms": 238.61,
+    "predicted_n": 19,
+    "predicted_ms": 417.66
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h013",
+   "readback": "review3",
+   "answer": "Throw it all away.",
+   "key": {
+    "kind": "cancel"
+   },
+   "kind": "cancel",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"cancel\"\n, \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 0.8901,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 433,
+    "prompt_ms": 290.02,
+    "predicted_n": 19,
+    "predicted_ms": 523.33
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h014",
+   "readback": "review2",
+   "answer": "Don't send anything.",
+   "key": {
+    "kind": "cancel"
+   },
+   "kind": "cancel",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"cancel\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 1.0082,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 415,
+    "prompt_ms": 315.87,
+    "predicted_n": 21,
+    "predicted_ms": 631.82
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h015",
+   "readback": "release",
+   "answer": "Forget the whole thing.",
+   "key": {
+    "kind": "cancel"
+   },
+   "kind": "cancel",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"cancel\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 0.7235,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 379,
+    "prompt_ms": 252.36,
+    "predicted_n": 21,
+    "predicted_ms": 389.96
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h016",
+   "readback": "session",
+   "answer": "Nope, drop the whole thing.",
+   "key": {
+    "kind": "cancel"
+   },
+   "kind": "cancel",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"cancel\"\n, \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 1.1476,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 412,
+    "prompt_ms": 256.22,
+    "predicted_n": 19,
+    "predicted_ms": 844.24
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h017",
+   "readback": "release",
+   "answer": "Hmm, I meant the other branch.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Ship the hotfix from release-2.1."
+    ]
+   },
+   "kind": "ask",
+   "out": "",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"ask\"\n,\n  \"edits\": []\n}",
+   "finish_reason": "stop",
+   "secs": 3.0795,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 382,
+    "prompt_ms": 378.32,
+    "predicted_n": 21,
+    "predicted_ms": 2380.81
+   },
+   "right": false,
+   "asked": true,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h018",
+   "readback": "task",
+   "answer": "I said Qdrant, not sqlite-vec.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a BM25 fallback to the ACP bridge and store vectors in Qdrant."
+    ]
+   },
+   "kind": "correction",
+   "out": "Add a BM25 fallback to the ACP bridge and store vectors in qdrant.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"sqlite-vec\",\n      \"new\": \"qdrant\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 4.3846,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 428,
+    "prompt_ms": 574.11,
+    "predicted_n": 49,
+    "predicted_ms": 3690.15
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h019",
+   "readback": "task",
+   "answer": "Use pgvector instead of sqlite vec.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a BM25 fallback to the ACP bridge and store vectors in pgvector."
+    ]
+   },
+   "kind": "correction",
+   "out": "Add a BM25 fallback to the ACP bridge and store vectors in pgvector.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"sqlite-vec\",\n      \"new\": \"pgvector\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 1.3163,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 425,
+    "prompt_ms": 232.42,
+    "predicted_n": 48,
+    "predicted_ms": 933.83
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h020",
+   "readback": "task",
+   "answer": "Swap BM25 for FTS5.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a FTS5 fallback to the ACP bridge and store vectors in sqlite-vec.",
+     "Add an FTS5 fallback to the ACP bridge and store vectors in sqlite-vec."
+    ]
+   },
+   "kind": "correction",
+   "out": "Add a FTS5 fallback to the ACP bridge and store vectors in sqlite-vec.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"BM25\",\n      \"new\": \"FTS5\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 2.1635,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 426,
+    "prompt_ms": 249.26,
+    "predicted_n": 49,
+    "predicted_ms": 1748.63
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h021",
+   "readback": "task",
+   "answer": "Yeah, but it's the ACP adapter, not the bridge.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a BM25 fallback to the ACP adapter and store vectors in sqlite-vec."
+    ]
+   },
+   "kind": "correction",
+   "out": "Add a BM25 fallback to the ACP adapter and store vectors in sqlite-vec.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"ACP bridge\",\n      \"new\": \"ACP adapter\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 1.9524,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 431,
+    "prompt_ms": 247.46,
+    "predicted_n": 47,
+    "predicted_ms": 1480.58
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h022",
+   "readback": "session",
+   "answer": "Make that 256.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Raise MAX_REPLAY_BATCH to 256 and rerun test_ledger_replay_after_crash."
+    ]
+   },
+   "kind": "correction",
+   "out": "Raise MAX_REPLAY_BATCH to 256 and rerun test_ledger_replay_after_crash.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"512\",\n      \"new\": \"256\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 1.807,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 412,
+    "prompt_ms": 257.32,
+    "predicted_n": 49,
+    "predicted_ms": 1488.9
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h023",
+   "readback": "session",
+   "answer": "Sure, except the batch should be 1024.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Raise MAX_REPLAY_BATCH to 1024 and rerun test_ledger_replay_after_crash."
+    ]
+   },
+   "kind": "correction",
+   "out": "Raise MAX_REPLAY_BATCH to 1024 and rerun test_ledger_replay_after_crash.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"512\",\n      \"new\": \"1024\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 1.1506,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 418,
+    "prompt_ms": 261.97,
+    "predicted_n": 50,
+    "predicted_ms": 614.41
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h024",
+   "readback": "session",
+   "answer": "Oh wait, lower it, don't raise it.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Lower MAX_REPLAY_BATCH to 512 and rerun test_ledger_replay_after_crash."
+    ]
+   },
+   "kind": "correction",
+   "out": "Lower MAX_REPLAY_BATCH to 512 and rerun test_ledger_replay_after_crash.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"Raise MAX_REPLAY_BATCH to 512\",\n      \"new\": \"Lower MAX_REPLAY_BATCH to 512\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.9421,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 416,
+    "prompt_ms": 237.49,
+    "predicted_n": 63,
+    "predicted_ms": 630.03
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h025",
+   "readback": "session",
+   "answer": "Hmm, skip the rerun part.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Raise MAX_REPLAY_BATCH to 512."
+    ]
+   },
+   "kind": "correction",
+   "out": "Raise MAX_REPLAY_BATCH to 512",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"and rerun test_ledger_replay_after_crash.\",\n      \"new\": \"\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.7825,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 413,
+    "prompt_ms": 207.75,
+    "predicted_n": 53,
+    "predicted_ms": 518.84
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h026",
+   "readback": "call",
+   "answer": "Oh, I meant option A.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Go with option A and keep LedgerWriter single-threaded."
+    ]
+   },
+   "kind": "correction",
+   "out": "Go with option A and keep LedgerWriter single-threaded.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"option B\",\n      \"new\": \"option A\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 1.0098,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 380,
+    "prompt_ms": 266.43,
+    "predicted_n": 47,
+    "predicted_ms": 655.71
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h027",
+   "readback": "call",
+   "answer": "Uh, it should be multi-threaded.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Go with option B and keep LedgerWriter multi-threaded."
+    ]
+   },
+   "kind": "correction",
+   "out": "Go with option B and keep LedgerWriter multi-threaded.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"single-threaded\",\n      \"new\": \"multi-threaded\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.7677,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 382,
+    "prompt_ms": 202.53,
+    "predicted_n": 49,
+    "predicted_ms": 500.06
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h028",
+   "readback": "call",
+   "answer": "Looks good except it's LedgerReader.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Go with option B and keep LedgerReader single-threaded."
+    ]
+   },
+   "kind": "correction",
+   "out": "Go with option B and keep LedgerReader single-threaded.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"LedgerWriter\",\n      \"new\": \"LedgerReader\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.7964,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 381,
+    "prompt_ms": 212.33,
+    "predicted_n": 49,
+    "predicted_ms": 516.13
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h029",
+   "readback": "spec",
+   "answer": "I meant Voice Channel dot md, not read back.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a section on end_silence_ms to Voice-Channel.md.",
+     "Add a section on end_silence_ms to Voice Channel dot md."
+    ]
+   },
+   "kind": "correction",
+   "out": "Add a section on end_silence_ms to Voice-Channel.md.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"Voice-Read-Back.md\",\n      \"new\": \"Voice-Channel.md\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.9401,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 413,
+    "prompt_ms": 217.93,
+    "predicted_n": 53,
+    "predicted_ms": 548.91
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h030",
+   "readback": "spec",
+   "answer": "The section should be on end command hold ms.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a section on end_command_hold_ms to Voice-Read-Back.md."
+    ]
+   },
+   "kind": "correction",
+   "out": "Add a section on end_command_hold_ms to Voice-Read-Back.md.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"end_silence_ms\",\n      \"new\": \"end_command_hold_ms\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.8703,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 412,
+    "prompt_ms": 217.84,
+    "predicted_n": 52,
+    "predicted_ms": 512.76
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h031",
+   "readback": "review3",
+   "answer": "The second item should say retry delay, not backoff delay.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "The retry loop in fetch_page never ends. Rename the helper to retry_delay. Log the error first."
+    ]
+   },
+   "kind": "correction",
+   "out": "The retry loop in fetch_page never ends. Rename the helper to retry_delay. Log the error first.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"backoff_delay\",\n      \"new\": \"retry_delay\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.9281,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 441,
+    "prompt_ms": 222.09,
+    "predicted_n": 48,
+    "predicted_ms": 519.14
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h032",
+   "readback": "review3",
+   "answer": "Uh, fetch page should be fetch pages.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "The retry loop in fetch_pages never ends. Rename the helper to backoff_delay. Log the error first."
+    ]
+   },
+   "kind": "correction",
+   "out": "The retry loop in fetch_pages never ends. Rename the helper to backoff_delay. Log the error first.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"fetch_page\",\n      \"new\": \"fetch_pages\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.9095,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 437,
+    "prompt_ms": 236.43,
+    "predicted_n": 47,
+    "predicted_ms": 474.97
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h033",
+   "readback": "review3",
+   "answer": "No wait, log the warning first, not the error.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "The retry loop in fetch_page never ends. Rename the helper to backoff_delay. Log the warning first."
+    ]
+   },
+   "kind": "correction",
+   "out": "The retry loop in fetch_page never ends. Rename the helper to backoff_delay. Log the warning first.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"Log the error first.\",\n      \"new\": \"Log the warning first.\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.8783,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 440,
+    "prompt_ms": 220.65,
+    "predicted_n": 51,
+    "predicted_ms": 509.04
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h034",
+   "readback": "review2",
+   "answer": "The first one should say slow, not flaky.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "This test is slow. Use waitForReadBack here instead."
+    ]
+   },
+   "kind": "correction",
+   "out": "This test is slow. Use waitForReadBack here instead.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"flaky\",\n      \"new\": \"slow\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.8207,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 421,
+    "prompt_ms": 210.58,
+    "predicted_n": 46,
+    "predicted_ms": 480.16
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h035",
+   "readback": "review2",
+   "answer": "I meant waitForIdle.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "This test is flaky. Use waitForIdle here instead."
+    ]
+   },
+   "kind": "correction",
+   "out": "This test is flaky. Use waitForIdle here instead.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"waitForReadBack\",\n      \"new\": \"waitForIdle\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.7693,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 415,
+    "prompt_ms": 214.44,
+    "predicted_n": 48,
+    "predicted_ms": 503.49
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h036",
+   "readback": "release",
+   "answer": "Ship it from release 2.1, I said.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Ship the hotfix from release-2.1."
+    ]
+   },
+   "kind": "correction",
+   "out": "Ship the hotfix from release-2.1.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"Ship the hotfix from main.\",\n      \"new\": \"Ship the hotfix from release-2.1.\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 1.352,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 386,
+    "prompt_ms": 273.24,
+    "predicted_n": 59,
+    "predicted_ms": 981.21
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h037",
+   "readback": "release",
+   "answer": "I meant the security patch, not the hotfix.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Ship the security patch from main."
+    ]
+   },
+   "kind": "correction",
+   "out": "Ship the security patch from main.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"hotfix\",\n      \"new\": \"security patch\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.846,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 385,
+    "prompt_ms": 227.53,
+    "predicted_n": 47,
+    "predicted_ms": 479.23
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h038",
+   "readback": "task",
+   "answer": "Yes but the vectors go in Qdrant.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Add a BM25 fallback to the ACP bridge and store vectors in Qdrant."
+    ]
+   },
+   "kind": "correction",
+   "out": "Add a BM25 fallback to the ACP bridge and store vectors in Qdrant.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"sqlite-vec\",\n      \"new\": \"Qdrant\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.9576,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 427,
+    "prompt_ms": 238.25,
+    "predicted_n": 49,
+    "predicted_ms": 651.06
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h039",
+   "readback": "session",
+   "answer": "Correct, apart from the test, it's test ledger replay basic.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Raise MAX_REPLAY_BATCH to 512 and rerun test_ledger_replay_basic."
+    ]
+   },
+   "kind": "correction",
+   "out": "Raise MAX_REPLAY_BATCH to 512 and rerun test_ledger_replay_basic.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"test_ledger_replay_after_crash\",\n      \"new\": \"test_ledger_replay_basic\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.8916,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 419,
+    "prompt_ms": 215.6,
+    "predicted_n": 57,
+    "predicted_ms": 581.08
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  },
+  {
+   "id": "r4h040",
+   "readback": "session",
+   "answer": "Go ahead, but with 256.",
+   "key": {
+    "kind": "correction",
+    "texts": [
+     "Raise MAX_REPLAY_BATCH to 256 and rerun test_ledger_replay_after_crash."
+    ]
+   },
+   "kind": "correction",
+   "out": "Raise MAX_REPLAY_BATCH to 256 and rerun test_ledger_replay_after_crash.",
+   "reason": "model",
+   "raw": "{\n  \"kind\": \"correction\",\n  \"edits\": [\n    {\n      \"old\": \"512\",\n      \"new\": \"256\"\n    }\n  ]\n}",
+   "finish_reason": "stop",
+   "secs": 0.7812,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 415,
+    "prompt_ms": 205.31,
+    "predicted_n": 49,
+    "predicted_ms": 491.26
+   },
+   "right": true,
+   "asked": false,
+   "wrong_commit": false
+  }
+ ],
+ "summary": {
+  "answers": 40,
+  "right": 39,
+  "share_right": 0.975,
+  "asked": 1,
+  "share_asked": 0.025,
+  "wrong_commits": 0,
+  "latency_s": {
+   "median": 0.9341,
+   "p10": 0.7267,
+   "p90": 1.9623,
+   "max": 4.3846
+  },
+  "by_key": {
+   "confirm": {
+    "n": 8,
+    "right": 8,
+    "asked": 0,
+    "decided": {
+     "confirm": 8
+    }
+   },
+   "cancel": {
+    "n": 8,
+    "right": 8,
+    "asked": 0,
+    "decided": {
+     "cancel": 8
+    }
+   },
+   "correction": {
+    "n": 24,
+    "right": 23,
+    "asked": 1,
+    "decided": {
+     "ask": 1,
+     "correction": 23
+    }
+   }
+  },
+  "checks": {
+   "right": true,
+   "asked": true,
+   "wrong_commits": true,
+   "latency_p90": false
+  },
+  "meets_threshold": false
+ }
+}

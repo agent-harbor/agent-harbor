@@ -1,0 +1,378 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+"""VUC-D1.2: the conductor's call mode, for the staged agent-call demo.
+
+What a call adds to a conversation (call_mode.py): nothing reaches the talker
+before the user answers; the brief's summary is a conversation item before
+the talker's first response; the talker speaks first (an urgent call with
+"why now" and the offer to decline); the call ends with an explicit reason
+(Voice-Channel.md, Persistent Voice Call Contract, step 6); and the page's
+audio leaves at real-time pace in 20 ms frames.
+
+Doubles, and why each is justified (as in test_conductor.py):
+- fake_talker.py (through test_realtime.Server) stands in for the GPU talker:
+  it speaks the same Realtime protocol over a real WebSocket and records
+  every item it receives (`Session.items`), which is what these tests
+  assert on. No GPU or network.
+- ScriptedDetector (test_conductor.py) replaces Silero VAD + Smart Turn, so
+  a turn starts and ends at exact frames; the detector is not under test.
+- FakeSTT returns scripted transcripts; transcription quality is not under
+  test, only what the call does with the words.
+No microphone is opened and nothing is played: audio is silence frames in
+and PCM bytes out.
+"""
+
+import asyncio
+import io
+import time
+
+import pytest
+
+import call_mode
+from audio_io import FRAME_BYTES, OUT_RATE
+from call_mode import CallConductor, WsOutput, call_talker_instructions, opening_text, wants_to_end
+from talker_prompts import talker_instructions
+from conductor import parse_args
+from talkers import RealtimeTalker
+from test_conductor import FakeSTT, ScriptedDetector, until
+from test_realtime import Server
+from timeline import Timeline
+
+SUMMARY = "This call is about a fixture situation. The user must decide: A or B."
+SILENCE = bytes(FRAME_BYTES)
+
+
+async def make_call(server, kind="urgent", script=None, stt_texts=(), **kw):
+    talker = RealtimeTalker(server.url, instructions="x")
+    await talker.connect()
+    events = []
+    args = parse_args(["--input-wav", "x.wav", "--note-grace", "0.3"])
+    c = CallConductor(args, talker, FakeSTT(list(stt_texts)), None, Timeline(out=io.StringIO()),
+                      ScriptedDetector(script or {}), kind=kind, summary=SUMMARY, emit=events.append, **kw)
+    out = WsOutput(c.player, lambda pcm: None)
+    out.start()
+    tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker())]
+    return c, talker, events, out, tasks
+
+
+async def stop(c, talker, out, tasks):
+    out.stop()
+    for t in tasks:
+        t.cancel()
+    await c.close()
+    await talker.close()
+
+
+async def test_vuc_d1_no_audio_reaches_the_talker_before_answer():
+    async with Server("subset") as server:
+        server.args.speed = 20.0
+        c, talker, events, out, tasks = await make_call(server, script={0: "start", 20: "end"})
+        for _ in range(40):
+            await c.on_frame(SILENCE)
+        await asyncio.sleep(0.2)
+        session = server.sessions[0]
+        assert session.items == [] and not session.audio
+        assert c.refused_frames == 40
+        assert c.turn_no == 0
+        await stop(c, talker, out, tasks)
+
+
+@pytest.mark.parametrize("kind", ["urgent", "call_request"])
+async def test_vuc_d1_brief_item_precedes_the_first_response(kind):
+    async with Server("subset") as server:
+        server.args.speed = 20.0
+        c, talker, events, out, tasks = await make_call(server, kind=kind)
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        items = server.sessions[0].items
+        assert items[0] == ("text", "system", f"[call brief] {SUMMARY}")
+        assert items[1] == ("text", "system", opening_text(kind))
+        opening = next(iter(c.responses.values()))
+        assert opening["kind"] == "opening" and opening["turn"] == 0
+        assert any(e == {"type": "state", "state": "connected"} for e in events)
+        assert any(e["type"] == "transcript" and e["role"] == "assistant" for e in events)
+        await stop(c, talker, out, tasks)
+
+
+def test_vuc_d1_openings_follow_the_prompt_contract():
+    urgent, request = opening_text("urgent"), opening_text("call_request")
+    # Live Responder Prompt Contract: an urgent call's first reply states why
+    # now, from the brief's Why now, and offers to decline ("say later").
+    assert "Why now" in urgent and "If this can wait, say later" in urgent
+    # An accepted call request: the situation and the first question (G1).
+    assert "Why now" not in request and "say later" not in request
+    assert "Situation" in request and "first" in request
+    with pytest.raises(ValueError):
+        opening_text("other")
+
+
+@pytest.mark.parametrize("text, ends", [
+    ("Okay, goodbye.", True), ("Hang up please", True), ("that's all, thanks", True),
+    ("That is all.", True), ("end the call", True), ("End call.", True),
+    ("Say goodbye to the old branch?", False), ("Is that all of the tests?", False),
+    ("", False), ("we should not hang the release up", False),
+])
+def test_vuc_d1_end_phrases(text, ends):
+    assert wants_to_end(text) is ends
+
+
+async def test_vuc_d1_end_phrase_ends_the_call_after_the_reply():
+    async with Server("subset", canned="Goodbye.") as server:
+        server.args.speed = 20.0
+        c, talker, events, out, tasks = await make_call(server, script={0: "start", 20: "end"},
+                                                        stt_texts=["Okay, that's all. Goodbye."])
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        for _ in range(30):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await asyncio.wait_for(c.ended_event.wait(), 20)
+        assert c.ended == "user_requested"
+        ended = [e for e in events if e["type"] == "ended"]
+        assert ended == [{"type": "ended", "reason": "user_requested"}]
+        # The talker's reply to the goodbye was let finish before the end.
+        reply = [r for r in c.responses.values() if r["kind"] == "reply"]
+        assert reply and reply[0].get("done") and reply[0]["done"] <= c.ended_at
+        await stop(c, talker, out, tasks)
+
+
+async def test_vuc_d1_hangup_and_max_duration_end_once():
+    async with Server("subset") as server:
+        c, talker, events, out, tasks = await make_call(server, max_duration=0.3)
+        await c.answer()
+        await asyncio.wait_for(c.ended_event.wait(), 10)
+        assert c.ended == "max_duration"
+        await c.end("client_closed")  # a later end changes nothing
+        assert c.ended == "max_duration"
+        assert [e["reason"] for e in events if e["type"] == "ended"] == ["max_duration"]
+        # Frames after the end never reach the talker.
+        before = len(server.sessions[0].items)
+        await c.on_frame(SILENCE)
+        assert len(server.sessions[0].items) == before and c.refused_frames == 1
+        await stop(c, talker, out, tasks)
+
+
+async def test_vuc_d1_ws_output_is_paced_in_20ms_frames():
+    sent = []
+    loop = asyncio.get_running_loop()
+
+    class FakePlayer:
+        def __init__(self):
+            self.left = OUT_RATE * 2 * 2  # 2 s of audio
+
+        @property
+        def playing(self):
+            return self.left > 0
+
+        def take(self, n):
+            self.left -= n
+            return b"\1" * n
+
+    out = WsOutput(FakePlayer(), lambda pcm: sent.append((loop.time(), pcm)))
+    out.start()
+    await asyncio.sleep(2.4)
+    out.stop()
+    assert len(sent) == 100 and all(len(pcm) == OUT_RATE // 50 * 2 for _, pcm in sent)
+    t0 = sent[0][0]
+    # Real-time pace: frame k leaves at t0 + 20 ms k, never more than 60 ms
+    # late (a loaded host), and the whole 2 s within 2 frames of schedule.
+    lateness = [t - (t0 + 0.02 * k) for k, (t, _) in enumerate(sent)]
+    assert max(lateness) < 0.06
+    assert abs((sent[-1][0] - t0) - 0.02 * 99) < 0.04
+
+
+def test_vuc_d1_shared_talker_is_refused():
+    class Talker:
+        session = {"x_clients": 2}
+
+    assert call_mode.talker_is_shared(Talker()) is True
+    Talker.session = {"x_clients": 1}
+    assert call_mode.talker_is_shared(Talker()) is False
+    Talker.session = {}
+    assert call_mode.talker_is_shared(Talker()) is False
+
+
+async def test_vuc_d1_events_map_the_call_states():
+    async with Server("subset", canned="Let me check that.") as server:
+        server.args.speed = 20.0
+        c, talker, events, out, tasks = await make_call(server, script={0: "start", 20: "end"},
+                                                        stt_texts=["What failed?"])
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        for _ in range(30):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: any(e.get("role") == "user" for e in events if e["type"] == "transcript"),
+                    "the user's words are transcribed")
+        await until(lambda: sum(1 for r in c.responses.values() if r.get("done")) >= 2, "the reply ends")
+        states = [e["state"] for e in events if e["type"] == "state"]
+        # connected, then the opening speaks; the user speaks; the call thinks; the reply speaks.
+        for later, earlier in (("user-speaking", "connected"), ("thinking", "user-speaking"),
+                               ("assistant-speaking", "thinking")):
+            assert later in states and states.index(earlier) < len(states) - 1 - states[::-1].index(later)
+        user = [e for e in events if e["type"] == "transcript" and e["role"] == "user"]
+        assert user == [{"type": "transcript", "role": "user", "turn": 1, "text": "What failed?"}]
+        await stop(c, talker, out, tasks)
+
+
+class DecidingBrain:
+    """A scripted brain whose second answer carries a confirmed decision, as
+    brain.py reports one (test_call_brain.py covers brain.py itself)."""
+
+    def __init__(self):
+        self.requests = []
+
+    async def check(self):
+        return True
+
+    async def send(self, events, on_first=None, on_event=None, request_id=None, **_kw):
+        self.requests.append(events)
+        if on_first:
+            on_first(time.time())
+        decided = len(self.requests) >= 2
+        return {"event": "done", "id": request_id, "status": "completed", "note": None,
+                "decision": "Cut rc1 at 18:00 without retry-budget." if decided else None, "raw": ""}
+
+    async def cancel(self, request_id):
+        return {}
+
+    async def close(self):
+        pass
+
+
+async def test_vuc_d1_a_confirmed_decision_reaches_the_page():
+    async with Server("subset", canned="So: option B. OK?") as server:
+        server.args.speed = 20.0
+        talker = RealtimeTalker(server.url, instructions="x")
+        await talker.connect()
+        events = []
+        args = parse_args(["--input-wav", "x.wav", "--note-grace", "0.3", "--brain-wait-talker", "0.5"])
+        c = CallConductor(args, talker, FakeSTT(["Let's do B.", "OK."]), DecidingBrain(),
+                          Timeline(out=io.StringIO()), ScriptedDetector({0: "start", 20: "end", 60: "start", 80: "end"}),
+                          kind="urgent", summary=SUMMARY, emit=events.append)
+        out = WsOutput(c.player, lambda pcm: None)
+        out.start()
+        tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker()),
+                 asyncio.create_task(c.brain_loop())]
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        for _ in range(200):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+            if c.decisions:
+                break
+        await until(lambda: c.decisions, "the decision is reported")
+        assert [d["text"] for d in c.decisions] == ["Cut rc1 at 18:00 without retry-budget."]
+        decided = [e for e in events if e["type"] == "decision"]
+        assert decided == [{"type": "decision", "turn": decided[0]["turn"],
+                            "text": "Cut rc1 at 18:00 without retry-budget."}]
+        # Only the request after the OK carried it: the first ("Let's do B.") did not.
+        assert decided[0]["turn"] == 2
+        await stop(c, talker, out, tasks)
+
+
+def test_vuc_d1_talker_instructions_add_the_decision_contract_to_the_c9_prompt():
+    text = call_talker_instructions("Harbor")
+    # The pre-registered brief prompt, unchanged, first.
+    assert text.startswith(talker_instructions("Harbor", brief=True))
+    tail = text[len(talker_instructions("Harbor", brief=True)):]
+    assert "read the decision back" in tail and "OK" in tail and "only after" in tail
+    assert "goodbye" in tail
+
+
+async def test_vuc_d1_the_briefs_identifiers_are_the_stt_prompt():
+    class PromptedSTT:
+        def __init__(self):
+            self.prompts = []
+
+        async def transcribe(self, pcm, prompt=None):
+            self.prompts.append(prompt)
+            return "What failed on lq-demo-17?"
+
+    async with Server("subset") as server:
+        server.args.speed = 20.0
+        talker = RealtimeTalker(server.url, instructions="x")
+        await talker.connect()
+        stt = PromptedSTT()
+        args = parse_args(["--input-wav", "x.wav"])
+        c = CallConductor(args, talker, stt, None, Timeline(out=io.StringIO()), ScriptedDetector({0: "start", 20: "end"}),
+                          kind="urgent", summary=SUMMARY, emit=lambda e: None,
+                          stt_ids=["lq-demo-17", "feature/retry-budget", "v0.9.0-rc1"])
+        out = WsOutput(c.player, lambda pcm: None)
+        out.start()
+        tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker())]
+        await c.answer()
+        for _ in range(30):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: stt.prompts, "STT is asked")
+        assert stt.prompts == ["lq-demo-17, feature/retry-budget, v0.9.0-rc1"]
+        await stop(c, talker, out, tasks)
+
+
+async def test_vuc_d1_the_call_record_keeps_turns_transcript_timings_and_decisions(tmp_path):
+    """D1.5: the operator's turns as WAV, the transcript, the timings and the
+    decisions, in a 0700 directory of 0600 files; nothing outside it."""
+    import json as _json
+    import stat
+    import wave
+
+    from call_record import CallRecord
+
+    root = tmp_path / "records"
+    async with Server("subset", canned="Merge matrices is still running.") as server:
+        server.args.speed = 20.0
+        talker = RealtimeTalker(server.url, instructions="x")
+        await talker.connect()
+        record = CallRecord(root, "call-7", kind="urgent", talker="minicpm", brief_title="Fixture")
+        events = []
+        args = parse_args(["--input-wav", "x.wav", "--note-grace", "0.3"])
+        c = CallConductor(args, talker, FakeSTT(["Which job is it on?"]), None, Timeline(out=io.StringIO()),
+                          ScriptedDetector({0: "start", 20: "end"}), kind="urgent", summary=SUMMARY,
+                          emit=events.append, record=record)
+        out = WsOutput(c.player, lambda pcm: None)
+        out.start()
+        tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker())]
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        for _ in range(30):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: any(e["type"] == "timing" and e["what"] == "reply" for e in events), "a reply is timed")
+        await c.end("client_closed")
+        record.close(c)
+        await stop(c, talker, out, tasks)
+
+    call_dir = root / "call-7"
+    assert stat.S_IMODE(call_dir.stat().st_mode) == 0o700
+    files = sorted(p.relative_to(call_dir).as_posix() for p in call_dir.rglob("*") if p.is_file())
+    assert files == ["call.json", "turns/turn-001.wav"]
+    for p in call_dir.rglob("*"):
+        assert stat.S_IMODE(p.stat().st_mode) == (0o700 if p.is_dir() else 0o600), p
+    with wave.open(str(call_dir / "turns" / "turn-001.wav")) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16000, 1, 2) and w.getnframes() > 0
+    data = _json.loads((call_dir / "call.json").read_text())
+    assert data["label"] == "evidence for VUC-T7 and VUC-C9 (the operator's own speech; not uploaded)"
+    assert data["call_id"] == "call-7" and data["talker"] == "minicpm" and data["ended"] == "client_closed"
+    assert {"role": "user", "turn": 1, "text": "Which job is it on?"} in [
+        {k: e[k] for k in ("role", "turn", "text")} for e in data["transcript"]]
+    assert any(t["what"] == "reply" and t["turn"] == 1 and t["secs"] > 0 for t in data["timings"])
+    assert data["decisions"] == [] and data["turn_audio"] == ["turns/turn-001.wav"]
+
+
+async def test_vuc_d1_timings_reach_the_page():
+    async with Server("subset", canned="Let me check.") as server:
+        server.args.speed = 20.0
+        c, talker, events, out, tasks = await make_call(server, script={0: "start", 20: "end"},
+                                                        stt_texts=["What failed?"])
+        await c.answer()
+        await until(lambda: any(e["type"] == "timing" and e["what"] == "opening" for e in events),
+                    "the opening is timed")
+        for _ in range(30):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: any(e["type"] == "timing" and e["what"] == "reply" for e in events), "a reply is timed")
+        reply = next(e for e in events if e["type"] == "timing" and e["what"] == "reply")
+        # From the turn's end of speech (the VAD's) to the reply's first audible sample.
+        assert reply["turn"] == 1 and 0 < reply["secs"] < 10
+        await stop(c, talker, out, tasks)

@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-25
+last_updated: 2026-11-26
 ---
 
 # Balance Model
@@ -268,11 +268,19 @@ A surplus is **perishable** when its value is lost if it goes unused.
 | Rented compute idling  | Per rented executor, the hours it has run with no session in the last `fleet.balance.window`, projected to its auto-stop     |
 
 Idle owned compute is reported as slack but is not perishable: its cost is the
-same whether it works or not. Perishable surplus raises the urgency of whichever
-remedy would use it. Quota that resets within the next 24 hours, next to a
-backlog deficit, is what makes the fleet manager start a hunting campaign
-without waiting for the operator
-([Backlog-Remedies.md → Who acts](Backlog-Remedies.md#who-acts)).
+same whether it works or not. The exception is the away hours (_amended
+2026-11-26_): compute and inference left unused while the operator is away,
+when their unused share raises the `away-capacity-unused` evidence, are reported
+as waste beside the perishable surplus, in the snapshot's `away_waste`
+([Away-Hours.md → Going to waste](Away-Hours.md#going-to-waste)). They do
+not raise any remedy's urgency the way perishable surplus does.
+
+Perishable surplus raises the urgency of whichever remedy would use it.
+(_Amended 2026-11-26:_ it no longer makes the fleet manager start a
+hunting campaign without waiting for the operator; hunting starts from the
+triggers the manager sets up with the operator,
+[Backlog-Remedies.md → Hunt](Backlog-Remedies.md#6-hunt), and quota about
+to reset is one reason the guide gives for such a trigger.)
 
 ## Executor ownership
 
@@ -492,6 +500,14 @@ for them.
   largest `session_hours` first, then the compute entries, largest
   `idle_hours` first. The popup shows the first entry that qualifies (quota
   resetting within 24 hours, or rented compute idle for more than an hour).
+- **`away_waste`** (_proposed 2026-11-26_): present only while the
+  `away-capacity-unused` evidence holds. `away_nights`, and `compute` and
+  `inference`: the session-hours each left unused per night over the
+  evidence's span, capped by the observed peak, `null` for a resource whose
+  unused share does not raise the evidence
+  ([Away-Hours.md → Going to waste](Away-Hours.md#going-to-waste)). The
+  presentations list them after the perishable entries; the popup shows
+  them only when no perishable entry qualifies.
 - **Breakdown rows.** The one row per account that
   [Inference supply](#inference-supply-i) keeps, and one row per executor, are
   not in the default snapshot. `GET /api/v1/fleet/balance?detail=accounts,executors`

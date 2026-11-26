@@ -203,3 +203,103 @@ export const Loading: Story = {
 export const NotHosted: Story = {
   render: () => page({ tab: 'areqs', workspaceId: 'ws-client-projects' }),
 };
+
+/** Replaces the page's filter (its default status terms) with `text`. */
+function typeInFilter(text: string) {
+  return async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByTestId('workspace-index-list');
+    const input = await canvas.findByTestId('workspace-index-filter-input');
+    await userEvent.clear(input);
+    await userEvent.type(input, text);
+  };
+}
+
+/** The workspace switcher opened on the index page itself, its rows with their counters (WSI-48, WSI-52). */
+export const WorkspaceSwitcherOpen: Story = {
+  render: () => page({ tab: 'issues' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await userEvent.click(await within(canvasElement).findByTestId('workspace-switcher-trigger'));
+    await within(canvasElement.ownerDocument.body).findByTestId('workspace-switcher-popup');
+  },
+};
+
+/** `?` typed in the filter box: the keys this page serves (WSI-10). */
+export const FilterKeyMenuOpen: Story = {
+  render: () => page({ tab: 'issues' }),
+  play: typeInFilter('?'),
+};
+
+/** A filter matching nothing, with Reset (WSI-43). */
+export const NoMatch: Story = {
+  render: () => page({ tab: 'issues' }),
+  play: async (context: { canvasElement: HTMLElement }) => {
+    await typeInFilter('zqxjvw')(context);
+    await within(context.canvasElement).findByText(/No issue matches/);
+  },
+};
+
+/** The issues tab filtered to `!nonconforming`: cards with their `:status:` text (WSI-17). */
+export const Nonconforming: Story = {
+  render: () => page({ tab: 'issues' }),
+  play: typeInFilter('!nonconforming'),
+};
+
+/** A workspace with no issue files (WSI-44). */
+export const EmptyWorkspace: Story = {
+  render: () =>
+    page({
+      tab: 'issues',
+      api: {
+        listIssues: async id => ({
+          ...(await standInWorkspaceIndexApi().listIssues(id)),
+          items: [],
+        }),
+      },
+    }),
+};
+
+/** A listing the server cut short: the truncated notice (WSI-13). */
+export const Truncated: Story = {
+  render: () =>
+    page({
+      tab: 'issues',
+      api: {
+        listIssues: async id => ({
+          ...(await standInWorkspaceIndexApi().listIssues(id)),
+          truncated: true,
+        }),
+      },
+    }),
+};
+
+/** A selected item whose file could not be read (WSI-35). */
+export const DetailError: Story = {
+  render: () =>
+    page({
+      tab: 'issues',
+      item: newestOpenIssue,
+      api: {
+        getIssue: async (_id, name) => {
+          throw new Error(`${name} is not valid UTF-8`);
+        },
+      },
+    }),
+};
+
+/** The keyboard: `/` to the filter, Escape back, `j` `j` and ↓ move the selection (WSI-29). */
+export const KeyboardFocus: Story = {
+  render: () => page({ tab: 'issues' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await within(canvasElement).findByTestId('workspace-index-list');
+    await userEvent.keyboard('/');
+    await userEvent.keyboard('{Escape}');
+    await userEvent.keyboard('jj{ArrowDown}');
+  },
+};
+
+/** A 390 px phone: both sidebars hidden by default (WSI-30). */
+export const NarrowPhone: Story = {
+  render: () => page({ tab: 'issues' }),
+  globals: { viewport: { value: 'mobile1', isRotated: false } },
+};
