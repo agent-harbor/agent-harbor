@@ -61,6 +61,7 @@
    | RA-M7     | The monitor and injection are pushed to | =ra-db-routing= (continues after RA-M1b)    | after RA-M1a and RA-M1b                      | M2–M6                        | notification-routing owners                                           |
    | RA-M8     | Launch without unused work              | =ra-cli-start= (continues after RA-M2)      | after RA-M2                                  | everything                   | —                                                                     |
    | RA-M9     | Verified at 1, 10 and 50 sessions       | lead                                        | after each milestone, and at the end         | —                            | agent-upgrades (the pin to deploy)                                    |
+   | RA-M10    | Remote traffic report on one connection | =ra-proxy-quiet= (after RA-M5)              | at once                                      | everything                   | the remote proxy's operators (deploy of =serve-remote=)               |
 
    Six executors at once at most (M1a, M1b, M2, M4, M5, and M3 after M1a).
    Files more than one track touches:
@@ -393,3 +394,33 @@
 
 *** Verification
     - bench: an idle session's own cost does not grow with N; the daemon's grows at most linearly with N; zero wrapper connections to the hub.
+
+** RA-M10: The remote traffic report reuses one connection
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: small
+   :END:
+
+   The rest of finding R7. In remote mode each relay read the remote
+   proxy's capture log every 15 s on a new TCP and TLS connection
+   (=remote/relay.rs= =read_after=, =Connection: close=), because
+   =serve-remote= answered one request per connection. Measured on
+   nixos-ci-bare-003 (pin 0.6.17, 32 remote-mode sessions against
+   macbook-2012): an idle session's relay opens 7-8 connections per 2 min to
+   the remote proxy, about 240 handshakes an hour per session on both ends,
+   on top of the agent's own tunnels. The daemon-link alternative (R4,
+   RA-M3) is not taken here; a kept-alive connection does not block it.
+
+*** Deliverables
+    - [ ] =serve-remote= answers a capture-records read that sends =Connection: keep-alive= with =connection: keep-alive= and a =content-length=, and serves the device's next request on the same connection, authenticated and routed as on a new one; idle for 60 s, it closes. Every other answer still closes ([[file:../specs/LLM-Traffic-Sources.md::### Proxy capture records][LLM-Traffic-Sources.md § Proxy capture records]]).
+    - [ ] The relay's =CaptureRecordsReader= keeps the connection between reads, frames each answer by =content-length=, and dials again when the proxy closed it (once per read) or answers =connection: close= (a proxy that predates this: one connection per read, as before). The 15 s report interval is the backoff after a failed read.
+    - [ ] Chosen: HTTP/1.1 keep-alive on the existing hand-written client and server. A long-poll or a record stream would make an idle session send nothing at all, but neither end has one; it is left for the daemon link (RA-M3) if it is wanted.
+
+*** Verification
+    - test_name: the_remote_traffic_report_reuses_one_connection
+      description: The real =raw-tls-mitm-launch --remote-proxy= with an idle agent for 60 s against the real =serve-remote=, through a loopback forwarder that counts accepted connections (justified in =tests/relay_traffic_report.rs=): the five reads use one connection, not five, and the declaration, a final proxy batch and no failure status still arrive.
+      status: pending
+    - test_name: a_connection_is_kept_only_when_asked
+      description: The server keeps a connection only for a request whose =Connection= header names =keep-alive=.
+      status: pending
