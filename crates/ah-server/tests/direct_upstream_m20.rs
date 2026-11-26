@@ -324,6 +324,158 @@ async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> b
     condition()
 }
 
+/// What a stand-in hub saw of one append: when it arrived, the batch's last
+/// record (`X-AH-Last-Event-Seq`), and when the hub answered it.
+struct TimedAppend {
+    arrived: std::time::Instant,
+    last_seq: u64,
+    answered: Option<std::time::Instant>,
+}
+
+/// A stand-in hub that times every append, holding the first one for
+/// `hold` before it answers, and acknowledges every batch in full.
+async fn start_timing_server(hold: Duration, appends: Arc<Mutex<Vec<TimedAppend>>>) -> String {
+    let app = Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route("/api/v1/metrics/tokens", get(idle_sse))
+        .route("/api/v1/daemon-channel", get(idle_sse))
+        .route(
+            "/api/v1/sessions/:id/direct",
+            put(|| async {
+                (
+                    StatusCode::CREATED,
+                    axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/append",
+            post(move |headers: axum::http::HeaderMap| {
+                let appends = appends.clone();
+                async move {
+                    let last_seq = headers
+                        .get("x-ah-last-event-seq")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or_default();
+                    let index = {
+                        let mut appends = appends.lock().unwrap();
+                        appends.push(TimedAppend {
+                            arrived: std::time::Instant::now(),
+                            last_seq,
+                            answered: None,
+                        });
+                        appends.len() - 1
+                    };
+                    if index == 0 {
+                        tokio::time::sleep(hold).await;
+                    }
+                    appends.lock().unwrap()[index].answered = Some(std::time::Instant::now());
+                    axum::Json(ah_rest_api_contract::RecordingAppendResponse {
+                        acknowledged_seq: last_seq,
+                    })
+                    .into_response()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// HHP-M5: an event written while the upload worker is in its pass (its
+/// append in flight) is sent as soon as that pass ends, not at the worker's
+/// next poll. The wake that announces it (`events_written`) comes while no
+/// worker waits, and `Notify::notify_waiters` keeps no permit, so before the
+/// fix the worker slept out its whole `poll_interval` (500 ms here) first:
+/// 0-500 ms on every live event under steady output.
+#[tokio::test(flavor = "current_thread")]
+async fn an_event_written_during_an_upload_is_sent_without_waiting_for_the_poll() {
+    let _log = TestLog::new("wake-during-pass");
+    let hold = Duration::from_millis(200);
+    let tmp = tempfile::tempdir().unwrap();
+    let appends = Arc::new(Mutex::new(Vec::<TimedAppend>::new()));
+    let url = start_timing_server(hold, appends.clone()).await;
+    let pool = pool_for(Some(url.as_str()));
+    let config = DirectUpstreamConfig {
+        poll_interval: Duration::from_millis(500),
+        reverse_stream: false,
+        ..fast_config()
+    };
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        config,
+    );
+    let session_id = "s-woken";
+    let registry = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+        tmp.path().to_path_buf(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    let write = |index: u32| {
+        let event = SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            format!("line {index}"),
+            None,
+            1_700_000_000_000 + u64::from(index),
+        );
+        registry.write_event(session_id, &event, index).expect("write an event");
+        registry.flush_session(session_id);
+    };
+    write(0);
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started(session_id);
+    assert!(
+        wait_until(Duration::from_secs(10), || !appends
+            .lock()
+            .unwrap()
+            .is_empty())
+        .await,
+        "the first record is uploaded"
+    );
+
+    // The first append is held by the hub: the worker is in its pass. The
+    // recorder writes another event and announces it.
+    write(1);
+    upstream.events_written(session_id);
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            appends.lock().unwrap().iter().any(|append| append.last_seq >= 2)
+        })
+        .await,
+        "the second record is uploaded"
+    );
+    let appends = appends.lock().unwrap();
+    let first = appends[0].answered.expect("the first append was answered");
+    let second = appends
+        .iter()
+        .find(|append| append.last_seq >= 2)
+        .expect("the second record's append")
+        .arrived;
+    let after = second.saturating_duration_since(first);
+    assert_eq!(
+        appends[0].last_seq, 1,
+        "the first pass sent only the first record"
+    );
+    assert!(
+        after < Duration::from_millis(100),
+        "the event written during the pass waited {after:?} after the pass ended \
+         (poll interval 500 ms)"
+    );
+    drop(appends);
+    upstream.shutdown();
+    pool.shutdown();
+}
+
 /// A server that answers every append `404` lost the session each time: the
 /// daemon registers it again, at most `max_reregistrations` times, then gives
 /// that session's upload up and sends nothing more.

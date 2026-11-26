@@ -57,8 +57,18 @@
 //! The gateway **fails closed**: when a read of the policy fails, no
 //! read-tier call is forwarded. A gateway launched without a session id holds
 //! no copy and keeps the behaviour from before the policy layer: its
-//! read-tier calls are forwarded and logged with no policy revision. Write-gated
-//! calls are held as before; the server decides them with its own resolution.
+//! read-tier calls are forwarded and logged with no policy revision.
+//!
+//! Write-gated calls are sent to the server to be held, as before; the server
+//! decides them with its own resolution (it selects the capability, and
+//! refuses a `denied` one with `403` `capability-denied`). The copy decides
+//! only one thing about them: a write-gated tool whose rule's own capability
+//! the copy makes `denied` in the `write_gated` tier is hidden from
+//! `tools/list`, and a call of it gets a tool error naming the capability and
+//! the key, with nothing sent to the server. Without a copy a write-gated call
+//! is not refused on that account. Every answer of `POST /api/v1/proposals`,
+//! the held call and the refusal alike, carries the policy revision, and a
+//! newer one makes the copy be read again (APR-AREQ11).
 //!
 //! # Why the proxy forwards what it parsed, not what it read
 //!
@@ -140,7 +150,7 @@ use tokio::sync::Mutex;
 
 use super::gateway_policy::{
     CallLog, CallOutcome, CallRecord, GatewayClock, PolicyCache, PolicySource, READ_ONLY_TIER,
-    SystemClock,
+    SystemClock, WRITE_GATED_TIER,
 };
 use crate::config::ConfigResult;
 use crate::rest_cli::RestTargetArgs;
@@ -165,13 +175,34 @@ const INVALID_REQUEST: i64 = -32600;
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 
+/// Why the server did not hold a write-gated call: what the agent is told,
+/// and the policy revision the refusal carried, if any (a `403`
+/// `capability-denied` carries it, `specs/Interactive-Login-Requests.md`
+/// APR-AREQ11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldRefusal {
+    /// The refusal in the server's words.
+    pub message: String,
+    /// The current policy revision, when the refusal named one.
+    pub policy_revision: Option<u64>,
+}
+
+impl From<String> for HoldRefusal {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            policy_revision: None,
+        }
+    }
+}
+
 /// Where the interceptor sends a write-gated call to be held.
 pub trait ProposalSink {
     /// Hold the call; the answer is what the agent is told.
     fn hold(
         &self,
         request: CreateProposalRequest,
-    ) -> impl std::future::Future<Output = std::result::Result<CreateProposalResponse, String>> + Send;
+    ) -> impl std::future::Future<Output = std::result::Result<CreateProposalResponse, HoldRefusal>> + Send;
 }
 
 /// What the proxy does with one line from the agent.
@@ -408,7 +439,7 @@ impl Interceptor {
                 id,
                 format!("{} The tool was not executed.", reason.describe(tool)),
             ),
-            ConnectorToolDecision::WriteGated(_) => {
+            ConnectorToolDecision::WriteGated(rule) => {
                 let Some(session_id) = self.session.clone() else {
                     return tool_error(
                         id,
@@ -420,6 +451,9 @@ impl Interceptor {
                         ),
                     );
                 };
+                if let Some(refusal) = self.denied_write(id, tool, &rule.capability, sink).await {
+                    return refusal;
+                }
                 let arguments =
                     params.and_then(|p| p.get("arguments")).cloned().unwrap_or(Value::Null);
                 let supporting_documents = params
@@ -468,13 +502,22 @@ impl Interceptor {
                         )
                     }
                     // Nothing was recorded, so nothing is pending and nothing ran.
-                    Err(why) => tool_error(
-                        id,
-                        format!(
-                            "{tool} is a write-gated tool and could not be held for approval \
-                             ({why}). It was not executed."
-                        ),
-                    ),
+                    // A refusal carries the policy revision too (APR-AREQ11:
+                    // a `403` `capability-denied` names it); a newer one makes
+                    // the copy be read again.
+                    Err(refusal) => {
+                        if let Some(revision) = refusal.policy_revision {
+                            self.policy_cache.note_revision(revision);
+                        }
+                        tool_error(
+                            id,
+                            format!(
+                                "{tool} is a write-gated tool and could not be held for approval \
+                                 ({why}). It was not executed.",
+                                why = refusal.message
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -482,6 +525,53 @@ impl Interceptor {
 }
 
 impl Interceptor {
+    /// The gateway's own refusal of a write-gated call of `tool`, whose rule
+    /// names `capability` (`specs/Department-SaaS-Connectors.md` § "What each
+    /// effect does to a connector call": "`denied` [...] The gateway already
+    /// refuses it from its copy"): a tool error naming the capability and the
+    /// key when the copy denies `(capability, write_gated)`, and nothing is
+    /// sent to the server. `None` sends the call to the server as before.
+    ///
+    /// - **The rule's own capability only.** The gateway does not evaluate
+    ///   `escalate` ("The server selects"), so a capability a condition
+    ///   selects may be denied while the rule's own is not; the server's own
+    ///   check refuses that call. This refusal is sound although a condition's
+    ///   capability is not always as strict as the rule's (an admin entry on
+    ///   the refinement can loosen it, APR-AREQ7, and a cap matches only its
+    ///   exact name): while the server holds no trusted option values it
+    ///   judges the call under the strictest effect of the rule's own
+    ///   capability and every condition's, so a call whose rule's own
+    ///   capability is `denied` is one the server refuses too. (Once trusted
+    ///   option values exist, a call the server selects under a looser
+    ///   refinement would be refused here and held there; the section must
+    ///   settle that before they do.)
+    /// - **No copy refuses nothing.** When the policy cannot be read, the call
+    ///   is not refused on that account: the server decides it, as before the
+    ///   policy layer. (A read-tier call fails closed instead, because the
+    ///   copy is the only thing that decides it.)
+    async fn denied_write(
+        &self,
+        id: &Value,
+        tool: &str,
+        capability: &str,
+        source: &impl PolicySource,
+    ) -> Option<LineAction> {
+        let copy = self.policy_cache.fresh(source).await.ok()?;
+        let decided = copy.effect(capability, WRITE_GATED_TIER)?;
+        (decided.effect == Effect::Denied).then(|| {
+            tool_error(
+                id,
+                format!(
+                    "{tool} was not executed and not held for approval: the capability \
+                     {capability} is denied in this session by the workspace's capability \
+                     policy (revision {revision}, key {key}).",
+                    revision = copy.revision(),
+                    key = decided.key
+                ),
+            )
+        })
+    }
+
     /// The call-log record of a forwarded read of `tool` under `capability`,
     /// in the `session` context with the effect `unattended`, decided by the
     /// copy at `revision` (none: no copy decided). Its time and outcome are
@@ -757,19 +847,24 @@ impl ToolsListFilter {
     }
 
     /// Whether the connector may list `tool` to the agent: a read-only or
-    /// write-gated tool, unless it is a read-tier tool the last copy of the
-    /// session's policy denies (`specs/Department-SaaS-Connectors.md` § "What
-    /// each effect does to a connector call": "`denied`: the tool is removed
-    /// from `tools/list`").
+    /// write-gated tool, unless the last copy of the session's policy denies
+    /// its entry's or rule's own capability in its tier
+    /// (`specs/Department-SaaS-Connectors.md` § "What each effect does to a
+    /// connector call": "`denied`: the tool is removed from `tools/list`").
+    /// The section says so for a read; a write-gated tool the copy denies is
+    /// hidden the same way, since every call of it is refused (a write-gated
+    /// tool denied only under an `escalate` capability stays listed: the
+    /// gateway does not select).
     pub fn advertises(&self, tool: &str) -> bool {
+        let denied = |capability: &str, tier: &str| {
+            self.policy_cache.last().is_some_and(|copy| {
+                copy.effect(capability, tier)
+                    .is_some_and(|decided| decided.effect == Effect::Denied)
+            })
+        };
         match evaluate_connector_tool(&self.policy, tool) {
-            ConnectorToolDecision::ReadOnly(entry) => {
-                !self.policy_cache.last().is_some_and(|copy| {
-                    copy.effect(&entry.capability, READ_ONLY_TIER)
-                        .is_some_and(|decided| decided.effect == Effect::Denied)
-                })
-            }
-            ConnectorToolDecision::WriteGated(_) => true,
+            ConnectorToolDecision::ReadOnly(entry) => !denied(&entry.capability, READ_ONLY_TIER),
+            ConnectorToolDecision::WriteGated(rule) => !denied(&rule.capability, WRITE_GATED_TIER),
             ConnectorToolDecision::Forbidden(_) => false,
         }
     }
@@ -966,12 +1061,28 @@ impl ProposalSink for RestProposalSink {
     async fn hold(
         &self,
         request: CreateProposalRequest,
-    ) -> std::result::Result<CreateProposalResponse, String> {
+    ) -> std::result::Result<CreateProposalResponse, HoldRefusal> {
         self.target
             .rest_client()
             .create_proposal(&request)
             .await
-            .map_err(|err| crate::rest_cli::describe_rest_client_error(&err))
+            .map_err(|err| hold_refusal(&err))
+    }
+}
+
+/// The refusal of `POST /api/v1/proposals` as the agent is told it, with the
+/// policy revision a problem document carried in its `errors`
+/// ([`ah_rest_api_contract::POLICY_REVISION_MEMBER`]).
+pub fn hold_refusal(error: &ah_rest_client::RestClientError) -> HoldRefusal {
+    let policy_revision = match error {
+        ah_rest_client::RestClientError::ServerError { details, .. } => {
+            ah_rest_api_contract::problem_policy_revision(details)
+        }
+        _ => None,
+    };
+    HoldRefusal {
+        message: crate::rest_cli::describe_rest_client_error(error),
+        policy_revision,
     }
 }
 
@@ -1453,6 +1564,9 @@ mod tests {
         policy_unreadable: Mutex<bool>,
         /// The sessions whose policy was read, one per read.
         policy_reads: Mutex<Vec<String>>,
+        /// The server refuses every hold as `403` `capability-denied`,
+        /// carrying this policy revision.
+        refuse: Mutex<Option<u64>>,
     }
 
     impl RecordingSink {
@@ -1575,9 +1689,18 @@ mod tests {
         async fn hold(
             &self,
             request: CreateProposalRequest,
-        ) -> std::result::Result<CreateProposalResponse, String> {
+        ) -> std::result::Result<CreateProposalResponse, HoldRefusal> {
             if self.fail {
-                return Err("the server is unreachable".to_string());
+                return Err("the server is unreachable".to_string().into());
+            }
+            if let Some(revision) = *self.refuse.lock().unwrap() {
+                return Err(HoldRefusal {
+                    message: format!(
+                        "Capability Denied: capability 'payments.refund' is denied by workspace \
+                         policy revision {revision} (HTTP 403)"
+                    ),
+                    policy_revision: Some(revision),
+                });
             }
             let id = "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B".to_string();
             self.held.lock().unwrap().push(request);
@@ -1992,6 +2115,194 @@ mod tests {
         assert!(sink.held.lock().unwrap().is_empty(), "nothing is held");
         // Still listed: only `denied` hides a tool.
         assert!(interceptor.tools_list_filter().advertises("stripe.balance.get"));
+    }
+
+    /// A write-gated tool whose own capability the copy denies in the
+    /// `write_gated` tier is refused with a tool error naming the capability
+    /// and the key, and the server is not asked to hold it; a `tools/list`
+    /// hides it, as it hides a denied read. Other tools are untouched.
+    #[tokio::test]
+    async fn a_denied_write_is_refused_without_asking_the_server_and_hidden() {
+        for key in ["payments.refund", "tier:write_gated"] {
+            let sink = RecordingSink::with_entries(&[(key, Effect::Denied)]);
+            let interceptor = stripe();
+            let text = refusal_text(
+                &interceptor
+                    .on_agent_line(
+                        &call(
+                            json!(1),
+                            "stripe.refunds.create",
+                            json!({ "amount_usd": 1 }),
+                        ),
+                        &sink,
+                    )
+                    .await,
+            );
+            assert!(text.contains("payments.refund"), "{key}: {text}");
+            assert!(text.contains("denied"), "{key}: {text}");
+            assert!(text.contains(&format!("key {key}")), "{key}: {text}");
+            assert!(text.contains("revision 1"), "{key}: {text}");
+            assert!(text.contains("not executed"), "{key}: {text}");
+            assert!(
+                sink.held.lock().unwrap().is_empty(),
+                "{key}: the server was not asked"
+            );
+
+            let list = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
+            assert!(matches!(
+                interceptor.on_agent_line(list, &sink).await,
+                LineAction::Forward(_)
+            ));
+            let filter = interceptor.tools_list_filter();
+            assert!(!filter.advertises("stripe.refunds.create"), "{key}");
+            assert!(filter.advertises("stripe.balance.get"), "{key}: reads stay");
+            let other_denied = key == "tier:write_gated";
+            assert_eq!(
+                filter.advertises("stripe.credit_notes.create"),
+                !other_denied,
+                "{key}"
+            );
+            // A read of the same connector is still forwarded.
+            assert!(matches!(
+                interceptor
+                    .on_agent_line(&call(json!(4), "stripe.balance.get", json!({})), &sink)
+                    .await,
+                LineAction::Forward(_)
+            ));
+        }
+    }
+
+    /// `approval`, and `unattended` too, send a write-gated call to the server
+    /// as before (the server decides it; the gateway evaluates no `escalate`
+    /// condition), and the tool stays listed.
+    #[tokio::test]
+    async fn a_write_that_is_not_denied_is_sent_to_the_server_as_before() {
+        for effect in [Effect::Approval, Effect::Unattended] {
+            let sink = RecordingSink::with_entries(&[("payments.refund", effect)]);
+            let interceptor = stripe();
+            let held = interceptor
+                .on_agent_line(
+                    &call(
+                        json!(1),
+                        "stripe.refunds.create",
+                        json!({ "amount_usd": 1 }),
+                    ),
+                    &sink,
+                )
+                .await;
+            assert_eq!(
+                reply(&held)["result"]["structuredContent"]["status"],
+                "proposal_queued",
+                "{effect:?}"
+            );
+            assert_eq!(sink.held.lock().unwrap().len(), 1, "{effect:?}");
+            assert!(
+                interceptor.tools_list_filter().advertises("stripe.refunds.create"),
+                "{effect:?}"
+            );
+        }
+    }
+
+    /// With no copy (the policy cannot be read), a write-gated call is not
+    /// refused on that account: it goes to the server, which decides it, and
+    /// the tool is not hidden.
+    #[tokio::test]
+    async fn without_a_copy_a_write_gated_call_still_goes_to_the_server() {
+        let sink = RecordingSink::with_entries(&[("payments.refund", Effect::Denied)]);
+        *sink.policy_unreadable.lock().unwrap() = true;
+        let interceptor = stripe();
+        let held = interceptor
+            .on_agent_line(
+                &call(
+                    json!(1),
+                    "stripe.refunds.create",
+                    json!({ "amount_usd": 1 }),
+                ),
+                &sink,
+            )
+            .await;
+        assert_eq!(
+            reply(&held)["result"]["structuredContent"]["status"],
+            "proposal_queued"
+        );
+        assert_eq!(sink.held.lock().unwrap().len(), 1);
+        assert!(interceptor.policy_cache().last().is_none());
+        assert!(interceptor.tools_list_filter().advertises("stripe.refunds.create"));
+    }
+
+    /// The server's `403` `capability-denied` carries the policy revision
+    /// (APR-AREQ11): the agent gets the server's refusal as a tool error, and
+    /// a newer revision makes the copy be read again at the next decision,
+    /// though the copy is young.
+    #[tokio::test]
+    async fn a_refusal_carrying_a_newer_revision_makes_the_copy_be_read_again() {
+        let sink = RecordingSink::with_entries(&[]);
+        let interceptor = stripe();
+        let read = |id: u64| call(json!(id), "stripe.balance.get", json!({}));
+        assert!(matches!(
+            interceptor.on_agent_line(&read(1), &sink).await,
+            LineAction::Forward(_)
+        ));
+        assert_eq!(sink.reads(), 1);
+        *sink.refuse.lock().unwrap() = Some(4);
+        let text = refusal_text(
+            &interceptor
+                .on_agent_line(
+                    &call(
+                        json!(2),
+                        "stripe.refunds.create",
+                        json!({ "amount_usd": 1 }),
+                    ),
+                    &sink,
+                )
+                .await,
+        );
+        assert!(text.contains("Capability Denied"), "{text}");
+        assert!(text.contains("could not be held"), "{text}");
+        assert_eq!(sink.reads(), 1, "the copy was young");
+        assert!(matches!(
+            interceptor.on_agent_line(&read(3), &sink).await,
+            LineAction::Forward(_)
+        ));
+        assert_eq!(sink.reads(), 2, "revision 4 is newer than the copy's 1");
+    }
+
+    /// The REST sink reads the revision a refusal carries from the problem
+    /// document's `errors` member, as the server writes it, and a refusal
+    /// without one carries none.
+    #[test]
+    fn a_server_refusal_names_its_policy_revision() {
+        let mut errors = std::collections::HashMap::new();
+        errors.insert(
+            "capability".to_string(),
+            vec!["payments.refund".to_string()],
+        );
+        errors.insert("key".to_string(), vec!["payments.refund".to_string()]);
+        errors.insert(
+            ah_rest_api_contract::POLICY_REVISION_MEMBER.to_string(),
+            vec!["9".to_string()],
+        );
+        let problem = ah_rest_api_contract::ProblemDetails {
+            problem_type: "https://docs.example.com/errors/capability-denied".to_string(),
+            title: "Capability Denied".to_string(),
+            status: Some(403),
+            detail: "capability 'payments.refund' is denied".to_string(),
+            errors,
+        };
+        let refusal = hold_refusal(&ah_rest_client::RestClientError::ServerError {
+            status: reqwest::StatusCode::FORBIDDEN,
+            details: Box::new(problem),
+        });
+        assert_eq!(refusal.policy_revision, Some(9));
+        assert!(
+            refusal.message.contains("403") && refusal.message.contains("is denied"),
+            "{}",
+            refusal.message
+        );
+        let other = hold_refusal(&ah_rest_client::RestClientError::UnexpectedResponse(
+            "no body".to_string(),
+        ));
+        assert_eq!(other.policy_revision, None);
     }
 
     /// The copy is read again before a decision once it is 30 seconds old,

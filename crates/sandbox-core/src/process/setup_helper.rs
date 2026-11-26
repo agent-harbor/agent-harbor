@@ -142,6 +142,63 @@ pub(super) struct SetupPayload {
     /// `LevelFilter`'s `Display` form (`"off"`, `"warn"`, ...), so the helper
     /// does not encode events nobody will record.
     pub(super) log_max_level: String,
+    /// The caller's `LD_PRELOAD` as raw bytes, when the helper was started
+    /// without the AgentHarborFS interpose shim it named
+    /// ([`withhold_interpose_shim`]): the workload starts with it again.
+    pub(super) workload_ld_preload: Option<Vec<u8>>,
+}
+
+/// The dynamic loader's preload variable.
+const LD_PRELOAD: &str = "LD_PRELOAD";
+
+/// The file-name stem of the AgentHarborFS interpose shim
+/// (`libagentharborfs_interpose_shim.so`).
+const INTERPOSE_SHIM_STEM: &str = "agentharborfs_interpose_shim";
+
+/// Remove the AgentHarborFS interpose shim from `env`'s `LD_PRELOAD`, for the
+/// setup helper's own environment, and return the caller's full
+/// `LD_PRELOAD` (raw bytes) for the workload. `None`, leaving `env` as it
+/// was, when no preloaded library is the shim.
+///
+/// A caller bound to an interpose branch (`specs/CLI/snapshot.md` § `ah
+/// branch exec`, "Branches isolated by process interposition": "A nested
+/// `ah sandbox` ... stays in the branch and binds every process it starts")
+/// carries the shim, the daemon endpoint and the branch id. The shim
+/// mediates every path operation of the process it is loaded into, so the
+/// helper's construction of the mount namespace would be served by the
+/// branch, not the kernel
+/// (`issues/2026-11-26-a-nested-ah-sandbox-inside-an-interpose-branch-cannot-build-its-mount-tree.org`).
+/// The helper is this build's own code and never touches the workspace's
+/// content; the workload, and everything it starts, is bound again.
+/// Other preloaded libraries stay in both.
+pub(super) fn withhold_interpose_shim(env: &mut ChildEnv) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let original = env.get(LD_PRELOAD)?.to_os_string();
+    // ld.so(8): the list is separated by colons or spaces.
+    let entries: Vec<&[u8]> = original
+        .as_bytes()
+        .split(|byte| *byte == b':' || *byte == b' ')
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    let is_shim = |entry: &&[u8]| {
+        std::path::Path::new(std::ffi::OsStr::from_bytes(entry))
+            .file_name()
+            .is_some_and(|name| {
+                name.as_bytes()
+                    .windows(INTERPOSE_SHIM_STEM.len())
+                    .any(|window| window == INTERPOSE_SHIM_STEM.as_bytes())
+            })
+    };
+    if !entries.iter().any(is_shim) {
+        return None;
+    }
+    let kept: Vec<&[u8]> = entries.into_iter().filter(|entry| !is_shim(entry)).collect();
+    if kept.is_empty() {
+        env.remove(LD_PRELOAD);
+    } else {
+        env.set(LD_PRELOAD, std::ffi::OsString::from_vec(kept.join(&b':')));
+    }
+    Some(original.into_vec())
 }
 
 /// The descriptors the setup helper inherits besides its payload, as the
@@ -160,9 +217,11 @@ impl SetupPayload {
         supervisor_pid: Pid,
         supervisor_cwd: Option<PathBuf>,
         fds: &SetupFds,
+        workload_ld_preload: Option<Vec<u8>>,
     ) -> Self {
         use std::os::unix::ffi::OsStringExt as _;
         Self {
+            workload_ld_preload,
             magic: PAYLOAD_MAGIC.to_string(),
             manager: manager.clone(),
             prepared,
@@ -214,6 +273,12 @@ pub(super) struct SetupExec {
     /// sibling launches never inherit them): their flag is cleared in the
     /// child, right before `execve`.
     keep_across_exec: Vec<RawFd>,
+    /// Execute the helper with the `execve` system call itself rather than
+    /// libc's wrapper: set when the helper's environment withholds a preloaded
+    /// AgentHarborFS interpose shim ([`withhold_interpose_shim`]), whose
+    /// `execve` hook, still loaded in this forked copy of the caller, would put
+    /// it back.
+    raw_execve: bool,
 }
 
 impl SetupExec {
@@ -227,6 +292,7 @@ impl SetupExec {
         payload: &SetupPayload,
         env: &ChildEnv,
         keep_fds: &[RawFd],
+        raw_execve: bool,
     ) -> Result<Self> {
         let encoded = serde_json::to_vec(payload).map_err(|e| {
             Error::Execution(format!("failed to encode the sandbox setup request: {e}"))
@@ -289,6 +355,7 @@ impl SetupExec {
             _argv: argv,
             _envp: envp,
             keep_across_exec,
+            raw_execve,
         })
     }
 
@@ -317,13 +384,23 @@ impl SetupExec {
             }
         }
         // SAFETY: both arrays are NULL-terminated and point at live,
-        // NUL-terminated strings owned by `self`.
+        // NUL-terminated strings owned by `self`. The raw system call is
+        // async-signal-safe like the wrapper (execve(2)).
         unsafe {
-            libc::execve(
-                SELF_EXE.as_ptr(),
-                self.argv_ptrs.as_ptr(),
-                self.envp_ptrs.as_ptr(),
-            );
+            if self.raw_execve {
+                libc::syscall(
+                    libc::SYS_execve,
+                    SELF_EXE.as_ptr(),
+                    self.argv_ptrs.as_ptr(),
+                    self.envp_ptrs.as_ptr(),
+                );
+            } else {
+                libc::execve(
+                    SELF_EXE.as_ptr(),
+                    self.argv_ptrs.as_ptr(),
+                    self.envp_ptrs.as_ptr(),
+                );
+            }
         }
         fail_before_exec(format_args!(
             "Failed to execute the sandbox setup helper ({}): {}",
@@ -487,6 +564,7 @@ fn run_setup_helper(fd: Option<RawFd>) -> String {
         supervisor_cwd,
         child_to_parent_write,
         parent_to_child_read,
+        workload_ld_preload,
         ..
     } = payload;
     let supervisor_cwd = supervisor_cwd.map(|bytes| {
@@ -500,6 +578,10 @@ fn run_setup_helper(fd: Option<RawFd>) -> String {
         supervisor_cwd,
         child_to_parent_write,
         parent_to_child_read,
+        workload_ld_preload: workload_ld_preload.map(|bytes| {
+            use std::os::unix::ffi::OsStringExt as _;
+            std::ffi::OsString::from_vec(bytes)
+        }),
     })
 }
 
@@ -511,6 +593,9 @@ pub(super) struct SetupContext {
     supervisor_cwd: Option<PathBuf>,
     child_to_parent_write: RawFd,
     parent_to_child_read: RawFd,
+    /// The caller's `LD_PRELOAD` the helper was started without; see
+    /// [`SetupPayload::workload_ld_preload`].
+    workload_ld_preload: Option<std::ffi::OsString>,
 }
 
 impl ProcessManager {
@@ -527,6 +612,7 @@ impl ProcessManager {
             supervisor_cwd,
             child_to_parent_write,
             parent_to_child_read,
+            workload_ld_preload,
         } = context;
         // Validated by the parent before it forked.
         let args: Vec<CString> = match self
@@ -545,6 +631,10 @@ impl ProcessManager {
         // execve. This process's own environment is the supervisor's,
         // captured before the fork (see [`SetupExec::prepare`]).
         let mut child_env = ChildEnv::inherited();
+        // The workload is bound again: see `withhold_interpose_shim`.
+        if let Some(preload) = &workload_ld_preload {
+            child_env.set(LD_PRELOAD, preload);
+        }
 
         // A session of our own: no controlling terminal (so the
         // workload cannot inject input into the caller's terminal
@@ -1213,6 +1303,7 @@ mod tests {
                 parent_to_child_read: 9,
                 log: 11,
             },
+            Some(b"/lib/libagentharborfs_interpose_shim.so".to_vec()),
         );
 
         let encoded = serde_json::to_vec(&payload).expect("encode");
@@ -1243,6 +1334,10 @@ mod tests {
             (1000, 100, Some("alice"))
         );
         assert_eq!(decoded.supervisor_pid, 4242);
+        assert_eq!(
+            decoded.workload_ld_preload.as_deref(),
+            Some(&b"/lib/libagentharborfs_interpose_shim.so"[..])
+        );
         assert_eq!(
             decoded.supervisor_cwd.as_deref(),
             Some(cwd.as_os_str().as_bytes())
@@ -1281,7 +1376,50 @@ mod tests {
                 parent_to_child_read: -1,
                 log: -1,
             },
+            None,
         )
+    }
+
+    /// WA3b F1: the setup helper of a launch bound to an AgentHarborFS
+    /// interpose branch starts without the interpose shim and keeps every
+    /// other preloaded library; the caller's whole `LD_PRELOAD` is returned
+    /// for the workload. A launch that preloads no shim is left alone.
+    #[test]
+    fn the_setup_helper_starts_without_the_interpose_shim() {
+        let shim = "/nix/store/x-ah/lib/libagentharborfs_interpose_shim.so";
+        let mut env = ChildEnv::default();
+        env.set(
+            "LD_PRELOAD",
+            format!("/opt/libtrace.so:{shim} /opt/libother.so"),
+        );
+        env.set("AGENTHARBORFS_BRANCH_ID", "00000000000000a1");
+        let withheld = withhold_interpose_shim(&mut env).expect("the shim is withheld");
+        assert_eq!(
+            withheld,
+            format!("/opt/libtrace.so:{shim} /opt/libother.so").into_bytes()
+        );
+        assert_eq!(
+            env.get("LD_PRELOAD").and_then(std::ffi::OsStr::to_str),
+            Some("/opt/libtrace.so:/opt/libother.so")
+        );
+
+        let mut only_shim = ChildEnv::default();
+        only_shim.set("LD_PRELOAD", shim);
+        assert!(withhold_interpose_shim(&mut only_shim).is_some());
+        assert_eq!(
+            only_shim.get("LD_PRELOAD"),
+            None,
+            "an emptied list is removed"
+        );
+
+        let mut unbound = ChildEnv::default();
+        unbound.set("LD_PRELOAD", "/opt/libtrace.so");
+        assert_eq!(withhold_interpose_shim(&mut unbound), None);
+        assert_eq!(
+            unbound.get("LD_PRELOAD").and_then(std::ffi::OsStr::to_str),
+            Some("/opt/libtrace.so")
+        );
+        assert_eq!(withhold_interpose_shim(&mut ChildEnv::default()), None);
     }
 
     /// A memfd holding `bytes`, sealed with `seals`.

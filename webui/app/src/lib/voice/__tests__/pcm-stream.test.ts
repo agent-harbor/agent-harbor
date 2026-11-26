@@ -16,6 +16,7 @@ import {
   CALL_FRAME_BYTES,
   CALL_IN_RATE,
   CALL_OUT_RATE,
+  FADE_SAMPLES,
   Pcm16Downsampler,
   StreamingPcmPlayer,
   pcm16BytesToFloat32,
@@ -85,17 +86,26 @@ describe('pcm16BytesToFloat32', () => {
 
 class RecordingContext {
   currentTime = 10;
+  sampleRate = 24_000;
+  baseLatency = 0.005;
+  outputLatency = 0.02;
   readonly destination = {};
-  readonly started: { at: number; seconds: number }[] = [];
+  readonly started: { at: number; seconds: number; data: Float32Array }[] = [];
   readonly stopped: number[] = [];
   createBuffer(_channels: number, length: number, rate: number) {
-    return { duration: length / rate, getChannelData: () => new Float32Array(length) };
+    const data = new Float32Array(length);
+    return { duration: length / rate, getChannelData: () => data };
   }
   createBufferSource() {
     const node = {
-      buffer: null as null | { duration: number },
+      buffer: null as null | { duration: number; getChannelData: (c: number) => Float32Array },
       connect: () => undefined,
-      start: (at: number) => this.started.push({ at, seconds: node.buffer!.duration }),
+      start: (at: number) =>
+        this.started.push({
+          at,
+          seconds: node.buffer!.duration,
+          data: node.buffer!.getChannelData(0),
+        }),
       stop: () => this.stopped.push(this.currentTime),
       onended: null as null | (() => void),
     };
@@ -133,5 +143,83 @@ describe('StreamingPcmPlayer', () => {
     player.stop();
     expect(ctx.stopped).toHaveLength(2);
     expect(player.playing).toBe(false);
+  });
+
+  // Window 2's blips: a frame that comes late leaves the scheduled audio run out.
+  const loud = () => {
+    const bytes = new Uint8Array((CALL_OUT_RATE / 50) * 2);
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < bytes.length / 2; i += 1) view.setInt16(i * 2, 16384, true);
+    return bytes.buffer;
+  };
+
+  it('counts a short gap as an underrun, with the silence it made, and leads further after it', () => {
+    const ctx = new RecordingContext();
+    const player = new StreamingPcmPlayer(ctx as unknown as AudioContext, {
+      leadSeconds: 0.1,
+      leadStepSeconds: 0.04,
+    });
+    player.enqueue(frame); // plays 10.10-10.12
+    ctx.currentTime = 10.2; // the next frame is 80 ms late
+    player.enqueue(frame);
+    expect(+ctx.started[1]!.at.toFixed(3)).toBe(10.34); // now + the longer lead, 0.14
+    const stats = player.stats();
+    expect(stats.underruns).toBe(1);
+    expect(+stats.underrun_secs.toFixed(3)).toBe(0.22); // 10.12 -> 10.34
+    expect(+stats.lead_secs.toFixed(3)).toBe(0.14);
+  });
+
+  it('a long silence (between replies) is no underrun and keeps the lead', () => {
+    const ctx = new RecordingContext();
+    const player = new StreamingPcmPlayer(ctx as unknown as AudioContext, { leadSeconds: 0.1 });
+    player.enqueue(frame);
+    ctx.currentTime = 15;
+    player.enqueue(frame);
+    expect(player.stats().underruns).toBe(0);
+    expect(player.stats().lead_secs).toBe(0.1);
+  });
+
+  it('never leads by more than its maximum', () => {
+    const ctx = new RecordingContext();
+    const player = new StreamingPcmPlayer(ctx as unknown as AudioContext, {
+      leadSeconds: 0.1,
+      leadStepSeconds: 0.1,
+      maxLeadSeconds: 0.25,
+    });
+    player.enqueue(frame);
+    for (let i = 0; i < 5; i += 1) {
+      ctx.currentTime += 0.5; // late every time
+      player.enqueue(frame);
+    }
+    expect(player.stats().underruns).toBe(5);
+    expect(player.stats().lead_secs).toBe(0.25);
+  });
+
+  it('fades in a stream that starts after silence, and leaves back-to-back audio alone', () => {
+    const ctx = new RecordingContext();
+    const player = new StreamingPcmPlayer(ctx as unknown as AudioContext);
+    player.enqueue(loud());
+    player.enqueue(loud());
+    const [first, second] = ctx.started;
+    expect(Math.abs(first!.data[0]!)).toBeLessThan(0.01); // from (almost) zero: no click
+    expect(first!.data[FADE_SAMPLES]).toBeCloseTo(0.5, 5);
+    expect(second!.data[0]).toBeCloseTo(0.5, 5); // continues the first: untouched
+  });
+
+  it('reports the AudioContext, its buffer level and its counters', () => {
+    const ctx = new RecordingContext();
+    const player = new StreamingPcmPlayer(ctx as unknown as AudioContext, { leadSeconds: 0.1 });
+    expect(player.bufferedSecs()).toBe(0);
+    player.enqueue(frame);
+    player.enqueue(frame);
+    expect(+player.bufferedSecs().toFixed(3)).toBe(0.14);
+    expect(player.stats()).toMatchObject({
+      underruns: 0,
+      underrun_secs: 0,
+      context_rate: 24_000,
+      base_latency: 0.005,
+      output_latency: 0.02,
+      lead_secs: 0.1,
+    });
   });
 });

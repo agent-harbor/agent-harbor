@@ -16,7 +16,8 @@ use chrono::Utc;
 
 use super::*;
 
-fn session(id: &str, status: SessionStatus) -> Session {
+/// A session row for a test topic (shared with the stream tests).
+pub(crate) fn session(id: &str, status: SessionStatus) -> Session {
     let now = Utc::now();
     Session {
         cost: None,
@@ -572,35 +573,26 @@ fn a_retransmitted_upload_is_not_published_again() {
 }
 
 #[tokio::test]
-async fn a_gap_in_the_producer_numbering_turns_the_topic_history_only() {
+async fn increasing_producer_numbers_with_gaps_are_published() {
+    // An uploader that numbers every frame (PTY data too): its agent
+    // events' numbers increase with gaps.
     let topic = producer_topic();
-    topic.publish_producer(1, event(1), 1).expect("published");
-    let mut follower = topic.subscribe(None);
-    assert_eq!(follower.backlog.len(), 1);
-
-    assert!(
-        topic.publish_producer(3, event(3), 1).is_none(),
-        "upload 2 is missing"
-    );
-    assert_eq!(topic.history_only(), Some(HistoryOnlyReason::Gap));
+    topic.publish_producer(3, event(3), 1).expect("published");
+    let mut follower = topic.subscribe(Some(id(3)));
+    topic.publish_producer(7, event(7), 1).expect("published past a gap");
     match follower.recv().await {
-        Some(Delivery::Lagged { after }) => assert_eq!(after, Some(id(1))),
-        other => panic!("expected the follower to be told it lagged, got {other:?}"),
+        Some(Delivery::Event(e)) => assert_eq!(e.id(), id(7)),
+        other => panic!("expected event 7 live, got {other:?}"),
     }
-    let late = topic.subscribe(Some(id(1)));
-    assert_eq!(late.history_only, Some(HistoryOnlyReason::Gap));
     assert_eq!(
-        late.history,
-        Some(HistoryGap {
-            after: Some(id(1)),
-            through: None
-        })
+        topic.history_only(),
+        None,
+        "a gap is no reason to serve from history"
     );
-    assert!(late.backlog.is_empty());
-    // Nothing more is published or kept.
-    assert!(topic.publish_producer(4, event(4), 1).is_none());
-    topic.publish_as(9, event(9), 1);
-    assert!(topic.subscribe(None).backlog.is_empty());
+    assert_eq!(ids(&topic.subscribe(None).backlog), ["3", "7"]);
+    // A retransmission is still not published again.
+    assert!(topic.publish_producer(5, event(5), 1).is_none());
+    assert_eq!(topic.meta().events_published, 2);
 }
 
 #[test]

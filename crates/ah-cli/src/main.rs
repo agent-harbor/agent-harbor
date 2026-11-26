@@ -1236,6 +1236,8 @@ async fn run() -> Result<()> {
             if cli.non_interactive {
                 args.non_interactive = true;
             }
+            // And the global `--repo`, the repository `--attach-bundle` packs from.
+            args.repo = cli.repo.clone();
             args.run(&config_result.config).await
         }
         Some(Commands::Threads(args)) => args.run(&config_result).await,

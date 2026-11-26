@@ -1060,6 +1060,39 @@ impl DaemonClient {
         }
     }
 
+    /// Unmount only the interpose session whose socket is `socket`.
+    pub fn unmount_agentharborfs_interpose_at(
+        &self,
+        socket: &std::path::Path,
+    ) -> Result<(), DaemonError> {
+        match self.send_request(Request::unmount_agentharborfs_interpose_at(socket))? {
+            Response::Success(_) => Ok(()),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to AgentHarborFS interpose unmount".to_string(),
+            )),
+        }
+    }
+
+    /// The status of the interpose session whose socket is `socket`
+    /// (`Unmounted` when none runs there).
+    pub fn status_agentharborfs_interpose_at(
+        &self,
+        socket: &std::path::Path,
+    ) -> Result<AgentHarborFsInterposeStatusData, DaemonError> {
+        match self.send_request(Request::status_agentharborfs_interpose_at(socket))? {
+            Response::AgentHarborFsInterposeStatus(status) => Ok(status),
+            Response::Error(msg) => Err(DaemonError::DaemonError(
+                String::from_utf8_lossy(&msg).to_string(),
+            )),
+            _ => Err(DaemonError::ProtocolError(
+                "Unexpected response to AgentHarborFS interpose status".to_string(),
+            )),
+        }
+    }
+
     pub fn status_agentharborfs_interpose(
         &self,
     ) -> Result<AgentHarborFsInterposeStatusData, DaemonError> {

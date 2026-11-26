@@ -106,6 +106,43 @@ class CascadedTalker(Talker):
             await self.http.close()
         self._emit("closed")
 
+    # -- warming --------------------------------------------------------------
+    async def warm(self) -> dict:
+        """Prime the chat model's prompt cache and wake TTS while the call rings.
+
+        The chat request is the exact prefix the opening will send: the
+        system message, then the pending system items as the note they
+        become (respond() merges them the same way), for one token, so
+        llama.cpp's prompt cache (`cache_prompt`, on by default; its server
+        README) holds it when the opening comes. Nothing is added to the
+        conversation and no event is emitted. Seconds per part, or "error";
+        never raises: a cold opening is slower, not broken.
+        https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md
+        """
+        import time  # noqa: PLC0415
+
+        out: dict = {}
+        messages = [{"role": "system", "content": self.instructions}, *self.messages]
+        if self.pending_notes:
+            messages.append({"role": "user", "content": "\n".join(SYSTEM_NOTE.format(text=n) for n in self.pending_notes)})
+        body = {"model": self.llm_model, "stream": False, "max_tokens": 1, "temperature": 0.7, "cache_prompt": True,
+                "chat_template_kwargs": NO_THINKING, "messages": messages}
+        try:
+            t0 = time.monotonic()
+            async with self.http.post(f"{self.llm_url}/chat/completions", json=body) as resp:
+                resp.raise_for_status()
+                await resp.read()
+            out["llm_secs"] = round(time.monotonic() - t0, 3)
+            t0 = time.monotonic()
+            tts = {"model": self.tts_model, "voice": self.voice, "input": "Hello.", "response_format": "pcm"}
+            async with self.http.post(f"{self.tts_url}/audio/speech", json=tts) as resp:
+                resp.raise_for_status()
+                await resp.read()
+            out["tts_secs"] = round(time.monotonic() - t0, 3)
+        except Exception as e:  # noqa: BLE001 - reported to the caller, see above
+            out["error"] = f"{type(e).__name__}: {e}"[:300]
+        return out
+
     # -- the user's turn ------------------------------------------------------
     async def begin_user_audio(self):
         self.audio = bytearray()
