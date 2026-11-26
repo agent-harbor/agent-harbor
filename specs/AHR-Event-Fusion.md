@@ -770,17 +770,42 @@ Design (serves the requirements above):
   candidates whose verdict can change with nothing under a root changing (a
   session the map does not name yet, an ambiguous set) after 1 s, 2 s, 4 s
   and so on up to the safety rescan, again from 1 s after any change that
-  starts a pass; and passes at 150 ms for 5 s after a change of a file the
-  pass then proved for now only (its first record still being written), of
-  a directory (one created under a root may gain files before its own watch
-  is added), or after lost changes. Another's session keeps none of these
+  starts a pass; and one more full walk 1 s after the watch began to cover
+  something new (`DISCOVERY_CONFIRM_WALK_DELAY`), for what was written while
+  the new coverage took effect where that is not synchronous (the daemon's
+  hub learns a widened subscription from a frame). Until 2026-11-26 passes
+  also ran at 150 ms for 5 s after a change of a file proved for now only,
+  of a directory, or after lost changes. They are gone: the file's further
+  writes and the directory's new files are changes the watch reports, a
+  directory's own watch is added before the pass reads it, and lost changes
+  start a full walk. Another's session keeps none of these
   going; an unmapped one this recording may not take keeps only the decaying
   recheck, since its verdict can change with nothing under a root changing
   (the grace of a lease that names no agent, another recording ending). A **safety rescan** runs every 2 minutes as the backstop for
   a change the platform did not report, and forgets every settled
-  rejection. A discovery that waits for changes checks every 150 ms whether
-  its recording stops, which reads a flag and scans nothing. No two passes
+  rejection. A discovery learns that its recording stops from the
+  recording's stop notice (`NativeSessionWatchPlan::with_stop_notice`,
+  notified with the stop flag by `ah agent record` and the passthrough
+  recorder), that a forwarder failed the source closed from a notice of its
+  own, and that the recorder's receiver is gone from the channel; it wakes
+  for none of them on a clock. Only a recording that gives no stop notice
+  has its flag looked at every 150 ms while discovery waits. No two passes
   start less than 150 ms apart, so a burst of changes is one pass.
+- **The index of native files.** A pass does not walk the roots to learn
+  which session files they hold. Discovery keeps the files its last full
+  walk found and amends them with every change its watch reports: a changed
+  path that is now a session file is added, one that is gone (or is no
+  longer a regular file) is dropped with everything under it, and a changed
+  directory is walked by itself. A pass woken by its own session's write
+  therefore reads that path, not every project directory of the home. The
+  roots are walked whole on the first pass, after lost changes, whenever
+  the watch begins to cover something it did not (a watch added or walked
+  again, a wider interest, the daemon taking over or giving back the watch:
+  a change made there before was not reported), on every pass of a
+  discovery that runs on its timer, and with the safety rescan. A file
+  under a root that the watch does not cover (another workspace's project
+  directory in Claude Code's narrowed `projects`) is found by the safety
+  rescan, as its changes never woke a pass either.
 - **Lost changes.** A queue overflow the platform reports (inotify
   `IN_Q_OVERFLOW`, FSEvents `MustScanSubDirs`), or more distinct changed
   paths than the recorder keeps (4096), starts a full pass, and on Linux the
@@ -917,8 +942,12 @@ Design:
   nudge through the daemon. The first nudge after a quiet second is sent at
   once.
 - **Scope.** The watchers of one append-only file take the wake: Claude Code,
-  Codex, Gemini, Qwen, Grok and Copilot. Shared SQLite stores (OpenCode,
-  Goose, ZCode) and the other watchers still poll. That is a separate step.
+  Codex, Gemini, Qwen, Grok and Copilot. So do the watchers of the shared
+  SQLite stores a recording follows, OpenCode's and Goose's: a store is written
+  through its write-ahead log, so a change of `<store>-wal` (or `-shm`) is
+  routed to the watcher of `<store>`, which then runs its session's queries
+  once instead of every 50 ms. The other watchers still poll; none of them
+  follows a recording (Cursor's store watcher serves `ah session file`).
 - **Measured.** `DiscoveryStats::tail_wakeups` counts the waits nudged
   watchers ended and `forwarder_wakeups` the forwarders' ticks. The tests hold
   an idle followed session to at most two of each and fewer than 20 read

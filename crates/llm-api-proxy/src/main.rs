@@ -1439,6 +1439,12 @@ enum Commands {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Inspect a remote proxy's cold-cache account ledger offline
+    /// (`specs/Loss-Metrics.md` LOSS-AREQ4).
+    ColdCacheLedger {
+        #[command(subcommand)]
+        action: ColdCacheLedgerAction,
+    },
     /// Serve the deterministic multi-tenant prompt-cache provider simulator
     /// (RAR1): per-credential cache partitions, `403 AccountMismatch` on
     /// inconsistent account headers, TTL expiry on a virtual clock.
@@ -1932,6 +1938,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             drop(logging_guard);
             std::process::exit(exit_code);
         }
+        Commands::ColdCacheLedger {
+            action: ColdCacheLedgerAction::Report { state_dir, json },
+        } => {
+            run_cold_cache_ledger_report(&state_dir, json)?;
+        }
         Commands::AccountCacheSimulator {
             config,
             listen,
@@ -2162,6 +2173,91 @@ fn serve_remote_key_store() -> Option<(std::sync::Arc<dyn ah_proxy_ca_custody::C
         ),
         ah_proxy_ca_custody::CustodyPlatform::current().allows_key_file_fallback(),
     ))
+}
+
+/// `cold-cache-ledger` actions.
+#[derive(Subcommand)]
+enum ColdCacheLedgerAction {
+    /// Classify every turn of the ledger as the exporter does, and print the
+    /// turns per class, the cold turns by cause and the `new_prefix` turns an
+    /// earlier turn of the same session would explain. Read only; streams the
+    /// file, so it may run beside the proxy.
+    Report {
+        /// The directory holding `cold-cache-ledger.jsonl` (for `serve-remote`,
+        /// its CA state directory).
+        #[arg(long = "state-dir")]
+        state_dir: PathBuf,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Print the cold-cache ledger report of `state_dir` (LOSS-AREQ4).
+fn run_cold_cache_ledger_report(
+    state_dir: &std::path::Path,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use llm_api_proxy::cold_cache_loss::{
+        COLD_CACHE_LEDGER_FILE, CacheLifetimeTable, REPORT_LOOKBACK_TURNS, TURN_CLASSES,
+        report_ledger,
+    };
+    let path = state_dir.join(COLD_CACHE_LEDGER_FILE);
+    let file = std::fs::File::open(&path)
+        .map_err(|error| format!("open the cold-cache ledger {}: {error}", path.display()))?;
+    let report = report_ledger(std::io::BufReader::new(file), CacheLifetimeTable::default())
+        .map_err(|error| format!("cold-cache ledger {}: {error:#}", path.display()))?;
+    // The report is the command's output, not a log line: it is written to
+    // stdout through `std::io::Write` (specs/Logging-Guidelines.md, "A failed
+    // write to stdout or stderr is not a panic").
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    if json {
+        text = serde_json::to_string_pretty(&report)?;
+        text.push('\n');
+    } else {
+        let count = |counts: &std::collections::BTreeMap<&str, u64>, class: &str| {
+            counts.get(class).copied().unwrap_or_default()
+        };
+        writeln!(text, "ledger: {}", path.display())?;
+        writeln!(
+            text,
+            "entries: {}  sessions: {}",
+            report.entries, report.sessions
+        )?;
+        writeln!(text, "turns by class:")?;
+        for class in TURN_CLASSES {
+            writeln!(text, "  {class:<18} {}", count(&report.classified, class))?;
+        }
+        writeln!(text, "cold turns by cause:")?;
+        if report.cold_by_cause.is_empty() {
+            writeln!(text, "  (none)")?;
+        }
+        for (cause, totals) in &report.cold_by_cause {
+            writeln!(
+                text,
+                "  {cause:<18} {} turns, {} cache-write tokens",
+                totals.turns, totals.write_tokens
+            )?;
+        }
+        writeln!(
+            text,
+            "new_prefix turns that extend one of the {} served turns before the immediately \
+             preceding one: {} (a lower bound)",
+            REPORT_LOOKBACK_TURNS - 1,
+            report.new_prefix_with_an_earlier_match
+        )?;
+        writeln!(text, "  classified against that earlier turn instead:")?;
+        for class in TURN_CLASSES {
+            writeln!(
+                text,
+                "    {class:<16} {}",
+                count(&report.new_prefix_reclassified, class)
+            )?;
+        }
+    }
+    std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())?;
+    Ok(())
 }
 
 /// `serve-remote` maintenance actions.

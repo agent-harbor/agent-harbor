@@ -87,6 +87,11 @@ name = "launcher_resume_carry"
 path = "tests/launcher_resume_carry.rs"
 harness = true
 
+[[test]]
+name = "fixtures_isolate_the_managed_config"
+path = "tests/fixtures_isolate_the_managed_config.rs"
+harness = true
+
 [dependencies]
 ah-test-paths = { workspace = true }
 # Re-exported as `private_daemon`: each launch's own local daemon, stopped by

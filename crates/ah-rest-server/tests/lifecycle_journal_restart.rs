@@ -75,10 +75,9 @@ fn config(dir: &std::path::Path) -> ServerConfig {
 async fn hub_restart_does_not_force_a_full_resync() {
     let mut log = TestLog::new("hub_restart_does_not_force_a_full_resync");
     let dir = tempfile::tempdir().expect("temp dir");
-    let journal_file = ah_rest_server::session_lifecycle_persist::journal_path(
-        &config(dir.path()).database_path,
-    )
-    .expect("a file database");
+    let journal_file =
+        ah_rest_server::session_lifecycle_persist::journal_path(&config(dir.path()).database_path)
+            .expect("a file database");
 
     // The server before the restart: two running sessions, a daemon caught up.
     let (epoch, cursor, interrupted, kept) = {
@@ -109,7 +108,9 @@ async fn hub_restart_does_not_force_a_full_resync() {
         }
         let head = journal.head();
         let cursor = journal.cursor(head);
-        log.line(format!("before the restart: head {head}, daemon cursor {cursor}"));
+        log.line(format!(
+            "before the restart: head {head}, daemon cursor {cursor}"
+        ));
         // The journal is persisted within a second of changing.
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -154,21 +155,38 @@ async fn hub_restart_does_not_force_a_full_resync() {
         .expect("server state")
         .into_state_with_abort_handles();
     let journal = state.session_store.session_lifecycle().expect("a lifecycle feed");
-    log.line(format!("after the restart: epoch {}, head {}", journal.epoch(), journal.head()));
+    log.line(format!(
+        "after the restart: epoch {}, head {}",
+        journal.epoch(),
+        journal.head()
+    ));
     assert_eq!(journal.epoch(), epoch, "the journal continues its epoch");
 
     let subscription = journal.subscribe(Some(&cursor));
     let SubscriptionStart::Replay(records) = subscription.start else {
-        panic!("the daemon's cursor resynced after the restart: {:?}", subscription.start);
+        panic!(
+            "the daemon's cursor resynced after the restart: {:?}",
+            subscription.start
+        );
     };
     let missed = records
         .iter()
-        .map(|record| (record.event.session_id.clone(), record.event.kind, record.event.status.clone()))
+        .map(|record| {
+            (
+                record.event.session_id.clone(),
+                record.event.kind,
+                record.event.status.clone(),
+            )
+        })
         .collect::<Vec<_>>();
     log.line(format!("replayed: {missed:?}"));
     assert_eq!(
         missed,
-        vec![(interrupted.clone(), SessionLifecycleKind::SessionCompleted, SessionStatus::Interrupted)],
+        vec![(
+            interrupted.clone(),
+            SessionLifecycleKind::SessionCompleted,
+            SessionStatus::Interrupted
+        )],
         "only the change the daemon missed: the session settled while the server was down"
     );
     assert!(
@@ -181,7 +199,10 @@ async fn hub_restart_does_not_force_a_full_resync() {
     let seq = cursor.rsplit_once('-').expect("cursor").1.parse::<u64>().expect("seq");
     let lost = format!("{epoch}-{}", seq + 1);
     assert!(
-        matches!(journal.subscribe(Some(&lost)).start, SubscriptionStart::Resync(_)),
+        matches!(
+            journal.subscribe(Some(&lost)).start,
+            SubscriptionStart::Resync(_)
+        ),
         "a lost position resyncs"
     );
     for abort in aborts {

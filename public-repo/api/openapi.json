@@ -31830,7 +31830,14 @@
               "string",
               "null"
             ],
-            "description": "`--account` for the sub-session in this slot."
+            "description": "`--account` for the sub-session in this slot: the operator's named\naccount, which the sub-session's launcher binds without its\nconcurrency bound or admission gate."
+          },
+          "accountHint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--account-hint` for the sub-session in this slot: an account the\ncommand chose for it (the `ah review codebase` fan-out), which the\nsub-session's launcher takes only if, when it binds, the account is\nbelow its concurrency bound and not refused by the admission gate, and\notherwise selects another (`specs/Credentials-Management.md`\n§ Five-hour admission, \"Every binding path\"). Ignored when an\n`account` applies."
           },
           "collectOutputFiles": {
             "type": "array",

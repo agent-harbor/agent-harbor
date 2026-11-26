@@ -26,6 +26,12 @@
 //! - **Probe agent** (`remote-proxy-probe-agent`) instead of a real agent
 //!   CLI. Justification: what is under test is the relay's reporting, not an
 //!   agent's HTTP client; the probe sends one request as Claude Code does.
+//! - **Counting forwarder** (`the_remote_traffic_report_reuses_one_connection`):
+//!   a loopback TCP listener between the relay and the real `serve-remote`
+//!   that copies bytes both ways and counts the connections it accepts.
+//!   Justification: each accepted connection is one TLS handshake with the
+//!   proxy, and neither binary exposes a handshake count; the forwarder sees
+//!   only TLS ciphertext and changes nothing in it.
 //!
 //! Every key and token here is a fake test value.
 
@@ -59,6 +65,38 @@ async fn run_recorded_relay(
     log: &mut TestLog,
 ) -> Vec<TrafficSourceEvent> {
     let home = work.join("agent-home");
+    let child = vec![
+        env!("CARGO_BIN_EXE_remote-proxy-probe-agent").into(),
+        "--report".into(),
+        home.join("probe-report.json").into_os_string(),
+    ];
+    run_recorded_relay_with(
+        work,
+        proxy.addr().port(),
+        &proxy.ca_sha256,
+        ca_path,
+        capture_session_id,
+        token,
+        child,
+        log,
+    )
+    .await
+}
+
+/// [`run_recorded_relay`] with the relay dialing the remote proxy at
+/// `remote_port` on [`PUBLIC_NAME`] and running `child` as its agent.
+#[allow(clippy::too_many_arguments)]
+async fn run_recorded_relay_with(
+    work: &Path,
+    remote_port: u16,
+    ca_sha256: &str,
+    ca_path: &Path,
+    capture_session_id: &str,
+    token: &str,
+    child: Vec<std::ffi::OsString>,
+    log: &mut TestLog,
+) -> Vec<TrafficSourceEvent> {
+    let home = work.join("agent-home");
     let cwd = work.join("agent-cwd");
     let out_dir = work.join("relay-out");
     for dir in [&home, &cwd] {
@@ -75,17 +113,15 @@ async fn run_recorded_relay(
         .arg("--notification-socket")
         .arg(&socket)
         .arg("--remote-proxy")
-        .arg(format!("https://{PUBLIC_NAME}:{}", proxy.addr().port()))
+        .arg(format!("https://{PUBLIC_NAME}:{remote_port}"))
         .arg("--remote-proxy-ca")
         .arg(ca_path)
-        .args(["--remote-proxy-ca-sha256", &proxy.ca_sha256])
+        .args(["--remote-proxy-ca-sha256", ca_sha256])
         .arg("--remote-proxy-credential-fifo")
         .arg(&fifo)
         .args(["--inject-node-extra-ca", "--inject-curl-ca"])
         .arg("--")
-        .arg(env!("CARGO_BIN_EXE_remote-proxy-probe-agent"))
-        .arg("--report")
-        .arg(home.join("probe-report.json"))
+        .args(&child)
         .current_dir(&cwd)
         .env("HOME", &home)
         .env("ANTHROPIC_API_KEY", PLACEHOLDER)
@@ -358,4 +394,105 @@ async fn relay_reports_an_unreachable_proxy_log() {
     );
     let json = format!("{records:?}");
     log.check(!json.contains(UNKNOWN_TOKEN), "no record carries the token");
+}
+
+/// A loopback listener that forwards every connection to `upstream` and
+/// counts them: one per TLS handshake with the proxy behind it.
+struct CountingForwarder {
+    port: u16,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CountingForwarder {
+    async fn start(upstream: std::net::SocketAddr) -> Self {
+        let listener =
+            tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind forwarder");
+        let port = listener.local_addr().expect("forwarder address").port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&accepted);
+        let task = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            accepted,
+            task,
+        }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for CountingForwarder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// AD-AREQ9, R7 (RA-M10 of `milestones/2026-11-25-Single-Instance-Work.milestones.org`):
+/// a remote-mode relay whose agent stays idle for 60 s reads the proxy's
+/// capture log every 15 s on one kept-alive connection, not a new TCP and
+/// TLS handshake per read. Its reports still arrive: the declaration first,
+/// a final batch of each kind, no failure status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_remote_traffic_report_reuses_one_connection() {
+    let mut log = TestLog::new("the_remote_traffic_report_reuses_one_connection");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let (_setup, proxy, ca_path, session) =
+        proxy_with_session(work.path(), &provider, &mut log).await;
+    let forwarder = CountingForwarder::start(proxy.addr()).await;
+
+    // Idle for 60 s: the reports at 15, 30, 45 and 60 s, then the final one.
+    let child = vec!["/bin/sh".into(), "-c".into(), "sleep 61".into()];
+    let records = run_recorded_relay_with(
+        work.path(),
+        forwarder.port,
+        &proxy.ca_sha256,
+        &ca_path,
+        &session,
+        VALID_TOKEN,
+        child,
+        &mut log,
+    )
+    .await;
+    let connections = forwarder.accepted();
+    log.line(format!(
+        "connections to the proxy: {connections}; records: {records:#?}"
+    ));
+
+    log.check(
+        matches!(records.first(), Some(TrafficSourceEvent::Sources(_))),
+        "the relay declares its sources first",
+    );
+    log.check(
+        !records.iter().any(|record| matches!(record, TrafficSourceEvent::Status(_))),
+        "every read on the kept connection succeeded",
+    );
+    log.check(
+        records.iter().any(
+            |record| matches!(record, TrafficSourceEvent::ProxyRequests(batch) if batch.is_final),
+        ),
+        "the final read of the proxy's log is reported",
+    );
+    // The relay opens no tunnel for an idle agent: every connection to the
+    // proxy is the reporter's. Five reads, one connection; one more is
+    // allowed for a launch-time exchange the relay may make on its own.
+    log.check(
+        (1..=2).contains(&connections),
+        format!(
+            "five reads over 60 s use one kept-alive connection, not one each: {connections} \
+             connections"
+        ),
+    );
 }

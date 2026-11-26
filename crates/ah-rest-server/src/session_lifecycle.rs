@@ -229,7 +229,12 @@ impl SessionLifecycleJournal {
                 .iter()
                 .filter_map(|(session_id, (org_id, team))| {
                     let status = state.published.get(session_id)?;
-                    Some((session_id.clone(), status.clone(), org_id.clone(), team.clone()))
+                    Some((
+                        session_id.clone(),
+                        status.clone(),
+                        org_id.clone(),
+                        team.clone(),
+                    ))
                 })
                 .collect(),
         }
@@ -391,7 +396,9 @@ impl SessionLifecycleJournal {
         if session.status.is_terminal() {
             state.active_scopes.remove(&session.id);
         } else {
-            state.active_scopes.insert(session.id.clone(), (session.org_id.clone(), team.clone()));
+            state
+                .active_scopes
+                .insert(session.id.clone(), (session.org_id.clone(), team.clone()));
         }
     }
 

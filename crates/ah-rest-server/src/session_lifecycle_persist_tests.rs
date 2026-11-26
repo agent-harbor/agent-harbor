@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Tests of the persisted session lifecycle journal (HHP-M3 L9). The restart
 //! of a real server is tested in `tests/lifecycle_journal_restart.rs`.
 
@@ -9,7 +12,8 @@ use crate::test_harness::rest_harness::RestHarness;
 
 /// A session as the server builds one, with `id` and `status`.
 fn session(id: &str, status: SessionStatus) -> ah_rest_api_contract::Session {
-    static TEMPLATE: std::sync::OnceLock<ah_rest_api_contract::Session> = std::sync::OnceLock::new();
+    static TEMPLATE: std::sync::OnceLock<ah_rest_api_contract::Session> =
+        std::sync::OnceLock::new();
     let template = TEMPLATE.get_or_init(|| {
         std::thread::spawn(|| {
             tokio::runtime::Builder::new_current_thread()
@@ -41,7 +45,13 @@ fn replayed(start: &SubscriptionStart) -> Vec<(u64, String, SessionLifecycleKind
     match start {
         SubscriptionStart::Replay(records) => records
             .iter()
-            .map(|record| (record.seq, record.event.session_id.clone(), record.event.kind))
+            .map(|record| {
+                (
+                    record.seq,
+                    record.event.session_id.clone(),
+                    record.event.kind,
+                )
+            })
             .collect(),
         SubscriptionStart::Resync(reason) => panic!("a resync ({reason:?}), not a replay"),
     }
@@ -62,7 +72,10 @@ fn previous_journal() -> SessionLifecycleJournal {
     journal.session_updated(&session("a", SessionStatus::Running), None, Some(None));
     journal.session_created(&session("b", SessionStatus::Running), None);
     journal.session_updated(&session("b", SessionStatus::Completed), None, None);
-    journal.session_created(&session("c", SessionStatus::Running), Some(Some("team-1".into())));
+    journal.session_created(
+        &session("c", SessionStatus::Running),
+        Some(Some("team-1".into())),
+    );
     journal
 }
 
@@ -73,15 +86,25 @@ fn a_snapshot_survives_its_file_format() {
     let mut active = snapshot.active.clone();
     active.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
-        active.iter().map(|(id, status, _, team)| (id.as_str(), status.clone(), team.clone())).collect::<Vec<_>>(),
+        active
+            .iter()
+            .map(|(id, status, _, team)| (id.as_str(), status.clone(), team.clone()))
+            .collect::<Vec<_>>(),
         vec![
             ("a", SessionStatus::Running, Some(None)),
-            ("c", SessionStatus::Running, Some(Some("team-1".to_string()))),
+            (
+                "c",
+                SessionStatus::Running,
+                Some(Some("team-1".to_string()))
+            ),
         ],
         "only the active sessions, each with its team scope (an ended one is dropped)"
     );
     let decoded = decode(&encode(&snapshot).expect("encode")).expect("decode");
-    assert_eq!(decoded, snapshot, "every team scope round-trips, the unknown one included");
+    assert_eq!(
+        decoded, snapshot,
+        "every team scope round-trips, the unknown one included"
+    );
 }
 
 #[test]
@@ -122,7 +145,11 @@ fn a_restored_journal_replays_what_a_cursor_missed_and_resyncs_lost_positions() 
     journal.session_updated(&session("a", SessionStatus::Completed), None, Some(None));
     assert_eq!(
         replayed(&journal.subscribe(Some(&format!("{epoch}-5"))).start),
-        vec![(head + 1, "a".to_string(), SessionLifecycleKind::SessionCompleted)]
+        vec![(
+            head + 1,
+            "a".to_string(),
+            SessionLifecycleKind::SessionCompleted
+        )]
     );
     // Another epoch still resyncs.
     assert_eq!(
@@ -140,7 +167,10 @@ fn a_restored_journal_deduplicates_against_what_it_published_before() {
     journal.session_updated(&session("a", SessionStatus::Running), None, Some(None));
     assert_eq!(journal.head(), head);
     let snapshot = journal.snapshot();
-    assert!(snapshot.active.iter().any(|(id, ..)| id == "a"), "a restore keeps the active set");
+    assert!(
+        snapshot.active.iter().any(|(id, ..)| id == "a"),
+        "a restore keeps the active set"
+    );
 }
 
 #[test]

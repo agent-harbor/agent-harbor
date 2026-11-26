@@ -27,7 +27,8 @@ of sessions older than a week are removed by later launches. Codex keys
 the trust of a hook by the path of the file declaring it, so the linked
 `hooks.json` and `config.toml` would make every hook the user trusted "new"
 and an interactive Codex would open "Hooks need review" at start; the
-user's trust is carried into the directory instead (decision Q101). (A launch in
+user's trust is carried into the directory instead (decision Q101; for an
+ACP client's bridged Codex, decision Q127). (A launch in
 the caller's own home uses the relay directory instead.) The agent's
 credential variables are removed rather than set to the placeholder,
 because Codex prefers `CODEX_API_KEY` over `auth.json` and an API-key
@@ -345,7 +346,7 @@ simulated providers these tests share.
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q101) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **What the device's agent sees.**
 
@@ -508,5 +509,61 @@ JSON>` under the session `HOME`'s `.agent-harbor/held-login/`), so the
   user's file (and, in this directory, a link to it); and linking the
   directory's configuration under its original path, which Codex cannot do
   because it reads both the login and the configuration from one
-  `CODEX_HOME`. An ACP client's bridged Codex (decision Q96) is launched by
-  the client with arguments of its own and is not covered.
+  `CODEX_HOME`. ~~An ACP client's bridged Codex (decision Q96) is launched by
+  the client with arguments of its own and is not covered.~~ _Superseded by
+  Q127 (2026-11-25): the bridged Codex is covered, through the bridge's own
+  configuration channel._
+
+- **The user's Codex hooks behind an ACP client's `codex-acp`.** An ACP
+  client whose agent is Codex bridged through `codex-acp` (decision Q96) on
+  a held login runs that Codex in `held-login-<id>/` too, so every hook the
+  user trusted was new there as well, and Q101 excluded it: the bridge's
+  command line is the client's `--acp-agent-cmd`, which Agent Harbor does
+  not rewrite. A local ACP launch of `codex-acp` with an isolated session
+  home had the same gap, because its `.codex` holds a copy of the user's
+  `config.toml`. The current bridge, `@agentclientprotocol/codex-acp` 1.0
+  and later (which replaced the deprecated `@zed-industries/codex-acp`;
+  2.1.1 verified), starts Codex as `codex app-server`, the binary named by
+  `CODEX_PATH`, and passes none of its own arguments to it. It reads Codex
+  configuration from its `CODEX_CONFIG` environment variable, a JSON
+  object, and sends that object as the `config` of every thread it starts;
+  Codex applies a thread's `config` in the session-flags layer, the one a
+  `-c` override writes to (`codex-rs/app-server/src/config_manager.rs`,
+  `load_with_cli_overrides`).
+
+  _Resolved (Q127, 2026-11-25):_ the bridged Codex carries the user's hook
+  trust the way Q101 carries it, in `CODEX_CONFIG`. The trust is read and
+  re-keyed exactly as for native Codex (the same origins, hashes unchanged)
+  onto the `CODEX_HOME` the bridged Codex runs with: `held-login-<id>/` on a
+  held login, set by the relay's environment, and the session home's
+  `.codex` for a local isolated-home launch, set by the ACP adapter. The
+  entries go into `hooks.state` of the `CODEX_CONFIG` object the launch
+  would otherwise pass: one the operator exported, or the ACP adapter's
+  own, is kept with every key it has, and an entry it already holds wins.
+  A value that is not a JSON object, whose `hooks` or `hooks.state` is not
+  an object, or that names a dotted `hooks.…` key (which Codex applies as an
+  override of its own, in no fixed order with the table) is left as it is
+  and nothing is carried. The client starts the bridge with that
+  environment, the bridge sends it with each thread, and nothing is written;
+  a new or changed hook, a hook never trusted and a repository's hooks still
+  need review. No flag, subcommand or environment variable of Agent
+  Harbor's is added. The deprecated `@zed-industries/codex-acp` is not
+  covered: 0.13.0 checks no hook trust at all, and 0.14 to 0.16 take Codex
+  configuration only from `-c` arguments on their own command line, which is
+  the client's. Rejected:
+  - appending the carried `-c hooks={…}` to the bridged command when it
+    names `codex-acp`: it rewrites the command line Q96 leaves to the
+    client, and the current bridge ignores `-c` anyway;
+  - a session-owned copy of `config.toml` in `held-login-<id>/` with the
+    trust written in: it breaks the directory's "link every entry" layout,
+    so Codex's own edits (a trusted project, a saved model) would no longer
+    reach the user's file, which the held-login decision and Q109 rely on;
+  - writing the trust into the `config.toml` an isolated session home
+    copies: it is the session's copy of the user's file, and Q101 keeps all
+    carried trust out of files, so a later launch never inherits trust it
+    did not re-derive from the user's own;
+  - a Codex environment variable selecting its hook state or configuration
+    file: Codex has none apart from `CODEX_HOME`;
+  - `bypass_hook_trust` (which the bridge would forward as a thread
+    `config` key), for the reason Q101 rejected
+    `--dangerously-bypass-hook-trust`: it also runs hooks nobody reviewed.
