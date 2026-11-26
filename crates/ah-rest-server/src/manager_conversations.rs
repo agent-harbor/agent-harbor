@@ -37,6 +37,10 @@ use crate::error::{ServerError, ServerResult};
 
 /// `manager.conversation-hide-settled-after`.
 pub const HIDE_SETTLED_AFTER_ENV: &str = "AH_MANAGER_CONVERSATION_HIDE_SETTLED_AFTER";
+/// `manager.conversation-summarize-on-expiry` (`specs/Configuration.md`
+/// § `[manager]`): summarize a settled conversation before it is hidden
+/// (`FM-AREQ48`). Default off.
+pub const SUMMARIZE_ON_EXPIRY_ENV: &str = "AH_MANAGER_CONVERSATION_SUMMARIZE_ON_EXPIRY";
 const DEFAULT_HIDE_SETTLED_AFTER: Duration = Duration::from_secs(3 * 24 * 3600);
 /// A title derived from a first message is cut to this many characters.
 const TITLE_MAX_CHARS: usize = 80;
@@ -49,6 +53,8 @@ pub struct ConversationSettings {
     /// Where conversations are kept; `None` keeps them in memory only.
     pub dir: Option<PathBuf>,
     pub hide_settled_after: Duration,
+    /// Write a summary before a settled conversation is hidden (`FM-AREQ48`).
+    pub summarize_on_expiry: bool,
 }
 
 impl Default for ConversationSettings {
@@ -56,6 +62,7 @@ impl Default for ConversationSettings {
         Self {
             dir: None,
             hide_settled_after: DEFAULT_HIDE_SETTLED_AFTER,
+            summarize_on_expiry: false,
         }
     }
 }
@@ -71,9 +78,21 @@ impl ConversationSettings {
             }),
             Err(_) => DEFAULT_HIDE_SETTLED_AFTER,
         };
+        let summarize_on_expiry = match std::env::var(SUMMARIZE_ON_EXPIRY_ENV) {
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" | "" => false,
+                _ => {
+                    tracing::warn!(variable = SUMMARIZE_ON_EXPIRY_ENV, value = %raw, "not a boolean; summaries stay off");
+                    false
+                }
+            },
+            Err(_) => false,
+        };
         Self {
             dir,
             hide_settled_after,
+            summarize_on_expiry,
         }
     }
 }
@@ -99,6 +118,10 @@ struct Stored {
     settled_at: Option<DateTime<Utc>>,
     settle_note: Option<String>,
     summary: Option<String>,
+    /// When a summary was last attempted for the current settling, so a
+    /// Manager that cannot write one is not asked again every sweep.
+    #[serde(default)]
+    summary_attempted_at: Option<DateTime<Utc>>,
     /// The operator has read the turns up to this one.
     last_read_seq: u64,
     turns: Vec<ConversationTurn>,
@@ -210,6 +233,51 @@ impl ConversationStore {
             hide_after,
             conversations: Mutex::new(conversations),
         }
+    }
+
+    /// Whether a settled conversation is summarized before it is hidden.
+    pub fn summarize_on_expiry(&self) -> bool {
+        self.settings.summarize_on_expiry
+    }
+
+    /// The settled conversations about to be hidden (within `lead` of their
+    /// hide time, or past it) that have no summary attempt for this
+    /// settling: `(tenant, id)`, oldest settling first.
+    pub fn due_for_summary(
+        &self,
+        lead: chrono::Duration,
+        now: DateTime<Utc>,
+    ) -> Vec<(String, String)> {
+        let mut due: Vec<(DateTime<Utc>, String, String)> = self
+            .lock()
+            .values()
+            .filter(|stored| stored.summary_attempted_at.is_none())
+            .filter_map(|stored| {
+                let settled = stored.settled_at?;
+                (now >= settled + self.hide_after - lead)
+                    .then(|| (settled, stored.tenant.clone(), stored.id.clone()))
+            })
+            .collect();
+        due.sort();
+        due.into_iter().map(|(_, tenant, id)| (tenant, id)).collect()
+    }
+
+    /// Record a summary attempt for `id`: its text when the Manager wrote
+    /// one, or only the attempt when it could not.
+    pub fn record_summary(
+        &self,
+        scope: Scope<'_>,
+        id: &str,
+        summary: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> ServerResult<()> {
+        self.update(scope, id, |stored| {
+            stored.summary_attempted_at = Some(now);
+            if let Some(text) = summary.map(str::trim).filter(|t| !t.is_empty()) {
+                stored.summary = Some(text.to_string());
+            }
+            Ok(())
+        })
     }
 
     pub fn hide_settled_after(&self) -> Duration {
@@ -426,6 +494,7 @@ impl ConversationStore {
             settled_at: None,
             settle_note: None,
             summary: None,
+            summary_attempted_at: None,
             // The operator has read what they wrote themselves.
             last_read_seq: u64::from(author == TurnAuthor::Operator),
             turns: vec![ConversationTurn {
@@ -519,6 +588,8 @@ impl ConversationStore {
         self.update(scope, id, |stored| {
             if stored.settled_at.is_none() {
                 stored.settled_at = Some(now);
+                // A new settling is summarized anew (FM-AREQ48).
+                stored.summary_attempted_at = None;
             }
             stored.settle_note = note.filter(|n| !n.trim().is_empty());
             Ok(())
@@ -631,7 +702,50 @@ mod tests {
         ConversationStore::open(ConversationSettings {
             dir,
             hide_settled_after: Duration::from_secs(3 * 24 * 3600),
+            summarize_on_expiry: false,
         })
+    }
+
+    #[test]
+    fn a_settled_conversation_is_due_for_a_summary_just_before_it_hides() {
+        let store = store(None);
+        let id = create(&store, "summarize me", at(0));
+        let lead = chrono::Duration::hours(1);
+        let three_days = 3 * 24 * 60;
+        // Active: never due.
+        assert!(store.due_for_summary(lead, at(three_days + 10)).is_empty());
+        store.settle(None, &id, None, &[], at(0)).unwrap();
+        // Hidden at three days; due from an hour before.
+        assert!(store.due_for_summary(lead, at(three_days - 61)).is_empty());
+        assert_eq!(
+            store.due_for_summary(lead, at(three_days - 30)),
+            vec![(DEFAULT_TENANT.to_string(), id.clone())]
+        );
+        // Summarized once per settling.
+        store
+            .record_summary(
+                None,
+                &id,
+                Some("What was asked and decided."),
+                at(three_days - 30),
+            )
+            .unwrap();
+        assert!(store.due_for_summary(lead, at(three_days)).is_empty());
+        let read = store.get(None, &id, &|_| 0, at(three_days)).unwrap();
+        assert_eq!(
+            read.summary.summary.as_deref(),
+            Some("What was asked and decided.")
+        );
+        // An attempt that wrote nothing is not retried either.
+        let other = create(&store, "nothing to say", at(0));
+        store.settle(None, &other, None, &[], at(0)).unwrap();
+        store.record_summary(None, &other, None, at(three_days - 30)).unwrap();
+        assert!(store.due_for_summary(lead, at(three_days)).is_empty());
+        // Reopened and settled again: due again for the new settling.
+        store.reopen(None, &id).unwrap();
+        store.settle(None, &id, None, &[], at(three_days + 5)).unwrap();
+        assert!(store.due_for_summary(lead, at(three_days + 6)).is_empty());
+        assert_eq!(store.due_for_summary(lead, at(2 * three_days)).len(), 1);
     }
 
     #[test]
@@ -952,6 +1066,7 @@ mod tests {
             settled_at: None,
             settle_note: None,
             summary: None,
+            summary_attempted_at: None,
             last_read_seq: 0,
             turns: vec![],
         })
