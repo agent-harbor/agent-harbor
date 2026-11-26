@@ -242,3 +242,12 @@ Entry format:
 - Category: tool-defect (hook configuration); environment
 - Project-agnostic? yes: parallel agents sharing one worktree and a stashing hook do not mix
 - Follow-up: use one worktree per writing agent for larger parallel jobs
+
+## 2026-11-26 The primer can outweigh the material under review
+
+- Where: master-table clusters packed in `experiment/bundle-inventory.md`; e.g. `ctfs-seek-reader-and-format-evolution`: body 66K tokens, primer 83K; `bod-schema` and `bod-privacy-reliability-integration`: primer 124K against reviews of about 143K and 146K
+- What happened: the primer (Glossary and Architecture-Map style files meant to frame the topic) is more than half of some bundles, so a reviewer's context and attention go mostly to material it is not asked to judge, and 10 of 75 first-wave bundles exceed 150K because of it. The master table's own estimate (`est_tokens_with_primer`) also counts ledger files that the packer excludes, so the two numbers differ by up to 80K tokens for one cluster
+- Expected: `Review-Methodology.md` adds a primer so the reviewer can name the owning spec of an external dependency; it does not say how large a primer may be
+- Category: spec-gap (no primer budget), tool-gap (no per-cluster primer cap in `ah bundle`)
+- Project-agnostic? yes: a primer is a cost paid on every review; its size should be a stated fraction of the bundle
+- Follow-up: M6 candidate: a primer size cap (for example a share of `max-tokens`) and a shorter "primer card" per repository; the master table should report one review size, with and without primer
