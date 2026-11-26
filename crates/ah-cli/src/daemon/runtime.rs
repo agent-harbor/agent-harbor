@@ -1416,6 +1416,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let (database_ready, mut database_ready_init) = if super::exec_in_place::started_as_new_build()
     {
         ah_local_db::connection::deferred_migrations::defer();
+        // `exec_handover` is `#[cfg(unix)]`-gated in `ah-server` (in-place
+        // hand-over is unix-only; `started_as_new_build()` above always
+        // returns `false` off unix, so this body never runs there, but it
+        // still has to type-check).
+        #[cfg(unix)]
         if std::env::var_os(ah_server::exec_handover::TEST_EXTRA_MIGRATION_ENV).is_some() {
             ah_local_db::connection::deferred_migrations::enable_test_extra_migration();
         }
@@ -2264,6 +2269,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             bootstrap_state: bootstrap_state.clone(),
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
+            history_index_features: crate::chat_history_cmd::configured_history_index_features(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
             manager_agent: Some(manager.agent),
@@ -4403,6 +4409,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         .filter(|ctx| !ctx.declared.entries.is_empty() || ctx.declared.vault_join.is_some())
         .map(|ctx| tokio::spawn(crate::fleet::declared::maintain(ctx, fleet_pool.clone())));
 
+    // The crash-recovery sweep of the lease directory runs here, once per
+    // host, on start and every `DAEMON_SWEEP_PERIOD`, instead of at the start
+    // of every short-lived `ah` (`specs/Auto-Daemonization.md` R5). Each
+    // sweep stamps the directory, which is what tells those processes to
+    // skip theirs; a daemon that stops stamping hands the sweep back to them
+    // within `SWEEP_INTERVAL`.
+    #[cfg(unix)]
+    let lease_sweeper = crate::live_anti_halting::spawn_daemon_lease_sweeper();
+
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
     // Every readiness invariant now holds (PID file written, all IPC endpoints bound, the
     // accept loop pumping, REST serving), so this is the precise "serving" point.
@@ -4623,6 +4638,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         handle.abort();
         let _ = handle.await;
     }
+    // A sweep in flight on the blocking pool finishes within its budget; the
+    // runtime's bounded shutdown covers it.
+    #[cfg(unix)]
+    lease_sweeper.abort();
     {
         let announced = crate::server::enrollment_pool::broadcast_goodbye(
             fleet_pool.handles(),

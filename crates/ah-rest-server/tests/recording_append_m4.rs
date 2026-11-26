@@ -639,6 +639,16 @@ async fn enter_topic(state: &ah_rest_server::state::AppState, session_id: &str) 
     });
 }
 
+/// How many transactions the server's recording-summary maintainer has
+/// committed (0 where the server keeps no summaries).
+fn fold_commits(state: &ah_rest_server::state::AppState) -> u64 {
+    state
+        .ahr_event_writers
+        .as_ref()
+        .and_then(|registry| registry.recording_summaries())
+        .map_or(0, |maintainer| maintainer.fold_commits())
+}
+
 /// The end-to-end append test's shape: how many sessions append at once
 /// (`AH_TEST_APPEND_SESSIONS`, default 10) and how many appends each makes in
 /// turn (`AH_TEST_APPEND_ROUNDS`, default 10). HHP-M5's experiments: longer
@@ -717,6 +727,7 @@ async fn append_commits_are_grouped_body() {
         }
     }
     let commits_before = db.hwm_group_commits();
+    let fold_commits_before = fold_commits(&state);
     // The server runs in this process: its per-step append timing
     // (`ah_rest_server::append_timing`) covers exactly the appends below.
     ah_rest_server::append_timing::reset();
@@ -824,6 +835,14 @@ async fn append_commits_are_grouped_body() {
         index_uploads(),
         enter_topics()
     ));
+    // The recording summaries' folds commit beside the high-water marks, on
+    // the same SQLite writer (HHP-M5, audit row I10).
+    let fold_line = format!(
+        "summary fold commits: {} for {appends} appends",
+        fold_commits(&state).saturating_sub(fold_commits_before)
+    );
+    log.record(&fold_line);
+    report_measurement(&fold_line);
     let steps = ah_rest_server::append_timing::report();
     log.record(format!("append steps (mean/runs): {steps}"));
     // On stdout too, so a run's output shows where an append's time goes

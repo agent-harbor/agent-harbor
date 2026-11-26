@@ -215,12 +215,12 @@ reported once, and the process is unguarded until it succeeds again.
 `AH_MEMORY_CAP_AGENT_LAUNCHER`, `AH_MEMORY_CAP_DAEMON`) sets one component's
 cap, `AH_MEMORY_CAP` every other's:
 
-| Value                               | Cap                                                                       |
-| ----------------------------------- | ------------------------------------------------------------------------- |
-| unset                               | the smaller of 25 % of the available memory and 8 GiB (the daemon: 2 GiB) |
-| `<n>`, `<n>KiB`, `<n>MiB`, `<n>GiB` | that many bytes                                                           |
-| `<p>%`                              | `p` % of the available memory                                             |
-| `off`                               | no guard                                                                  |
+| Value                               | Cap                                                                                |
+| ----------------------------------- | ---------------------------------------------------------------------------------- |
+| unset                               | the smaller of 25 % of the available memory and 8 GiB (the daemon: at least 4 GiB) |
+| `<n>`, `<n>KiB`, `<n>MiB`, `<n>GiB` | that many bytes                                                                    |
+| `<p>%`                              | `p` % of the available memory                                                      |
+| `off`                               | no guard                                                                           |
 
 The available memory is the host's `MemTotal`, or the lowest `memory.max` of
 the process's cgroup (v2) and its ancestors when that is lower, so that a
@@ -229,14 +229,14 @@ the cgroup's OOM killer. A value that does not parse is reported once and the
 default applies. The wrappers and the daemon measured on bare-004 run at
 0.1–0.8 GB, so the default leaves an order of magnitude of headroom.
 
-The daemon's default stops at 2 GiB rather than 8 GiB. One daemon serves the
-whole host, and its sessions need the memory: on a 30 GB workstation
-(xps-nixos, 2026-11-24) an 8 GiB default would have let a daemon growing at
-1.8 GB/h reach 7.5 GiB, a quarter of the host, and that daemon wedged the host
-for ten hours at 6.7 GB before the kernel killed it. A healthy daemon stays
-under 0.8 GB (0.5 GB after 3 h 22 min on bare-004, 2026-11-24), so 2 GiB is
-still more than twice its size, and a daemon stopped at its cap is started
-again by the next `ah` command that needs it.
+The daemon's default is never below 4 GiB, and a growth limit stops it long
+before its cap (§ [Growth](#growth)). A 2 GiB default (2026-11-24, after a
+daemon on the 30 GB xps-nixos wedged it at 6.7 GB) was too low: a daemon that
+has read one long recording whole holds about 2.6 GB from its first minutes
+and stays there (nixos-ci-bare-001, 2026-11-25: a 913 MB recording, 165
+wrappers, flat at 2.53–2.74 GB for 40 min), so it would have been stopped at
+start-up and started again by the next `ah` command, in a loop. A daemon of a
+host without such recordings stays under 0.8 GB.
 
 The cap is per process: it stops one runaway process, which is the failure
 seen in the field. It does not bound the sum of several guarded processes;
@@ -247,6 +247,31 @@ needed more; a host-wide budget would be a design of its own.
 overrides it, for tests) on a thread of its own, so a stalled event loop does
 not stop it. A check reads one small procfs file; at that rate it costs
 microseconds per minute.
+
+### Growth
+
+Serves: PMB-AREQ2.
+
+A cap high enough for a process's legitimate peaks stops a leak late, so the
+daemon's guard also stops it on sustained growth below the cap
+(`ah_memory_guard::GrowthLimit::for_component`):
+
+- **Start-up.** No growth is judged in the first 15 minutes: the daemon reads
+  its state and makes its first passes then.
+- **Windows.** After it, the footprint is compared over consecutive 10-minute
+  windows. A window that grew more than 1 GiB/h (about 170 MiB) counts.
+- **Stop.** Two consecutive windows that count stop the process as the cap
+  does (§ [Escalation](#escalation): shed, `SIGTERM`, a forced exit after the
+  grace period), with the growth in the log line. One step that then stays
+  flat, such as a client reading a long session once, does not.
+- **Observed by.** The guard's tests run it over simulated hours: the
+  bare-001 start-up (2.9 GB at 3 min, then flat) is never stopped, nor is one
+  1.5 GB step; a steady 1 MB/s leak is stopped at 35 minutes, at about
+  4.8 GB, and the bare-001 steps (+1.7 GB and +1.3 GB 13 minutes apart) after
+  the second, both below the cap.
+
+The wrappers have no growth limit: their footprint follows the agent's
+transcript, which grows for as long as the session does.
 
 ### Escalation
 

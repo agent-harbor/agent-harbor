@@ -133,7 +133,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 31] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -159,6 +159,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
+    ("history_index_words", "DELETE,INSERT,SELECT", ""),
     ("history_sync_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("image_gc_reconciliation_runs", "SELECT", ""),
     ("imported_sessions", "INSERT,SELECT,UPDATE", ""),
@@ -4838,6 +4839,13 @@ impl DefaultServerDependencies {
 
     async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
         let start_executor = options.start_executor;
+        // The capability registry: the step capabilities and the connector
+        // capabilities, with the tiers the served connectors give them
+        // (Department-SaaS-Connectors.md § "The connector entries of the
+        // registry"). A failure stops the server rather than leaving it with
+        // the step capabilities alone.
+        let capability_registry =
+            crate::handlers::connector_catalog::load_capability_registry().await?;
         // Notification-Routing A.1 wires its own SqlitePool against the
         // same database URL (sqlite only — postgres support lands later).
         // Captured here so we can build the store after the main DB.
@@ -6241,9 +6249,7 @@ impl DefaultServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
-            capability_registry: std::sync::Arc::new(
-                ah_rest_api_contract::CapabilityRegistry::default(),
-            ),
+            capability_registry: std::sync::Arc::new(capability_registry),
         };
 
         // Best-effort: pick up adapter manifests from

@@ -6,6 +6,10 @@
 //! not a gate: it is ignored by default, and the gates are the
 //! `discovery_wakeups` tests of `session_watchers::recorder_ingest`.
 //!
+//! With `AH_MEASURE_DAEMON=1` the busy measurement subscribes every recorder
+//! to one native-watch hub served on a socket, as the daemon serves it
+//! (`specs/AHR-Event-Fusion.md` § "Discovery wakeups through the daemon").
+//!
 //! Two measurements:
 //!
 //! * `measure_idle_claude_discovery`: `AH_MEASURE_WATCHERS` (default 8)
@@ -156,11 +160,42 @@ impl Sample {
     }
 }
 
-/// Start a Claude Code recorder watcher for `workspace` on `config_dir`.
+/// A stand-in for the daemon's task-manager socket that serves only
+/// native-watch subscribers, through one hub, as the daemon does
+/// (`ah_server::recorder::RecordingAggregator`): the measurement of
+/// discovery through the daemon (`AH_MEASURE_DAEMON=1`).
+fn serve_native_watch(
+    socket: &Path,
+) -> ah_agents::session_watchers::native_watch_hub::NativeWatchHub {
+    use ah_agents::session_watchers::native_watch_hub::{
+        NativeWatchHub, serve_native_watch_subscriber,
+    };
+    use ah_core::task_manager_wire::TaskManagerMessage;
+    let mut listener = ah_ipc::IpcListener::bind(socket).expect("bind the socket");
+    let hub = NativeWatchHub::spawn();
+    let serving = hub.clone();
+    tokio::spawn(async move {
+        while let Ok(mut stream) = listener.accept().await {
+            let hub = serving.clone();
+            tokio::spawn(async move {
+                if let Ok(TaskManagerMessage::RegisterNativeWatchSubscriber(first)) =
+                    TaskManagerMessage::read_from(&mut stream).await
+                {
+                    let _ = serve_native_watch_subscriber(&hub, stream, &first).await;
+                }
+            });
+        }
+    });
+    hub
+}
+
+/// Start a Claude Code recorder watcher for `workspace` on `config_dir`,
+/// subscribed to the native-watch hub at `daemon` when one is given.
 fn start_watcher(
     config_dir: &Path,
     workspace: &Path,
     stop: &Arc<AtomicBool>,
+    daemon: Option<&Path>,
 ) -> (
     Arc<DiscoveryStats>,
     tokio::sync::mpsc::Receiver<ah_agents::SessionFileEvent>,
@@ -172,7 +207,8 @@ fn start_watcher(
     )];
     let plan = prepare_recorder_session_watcher(&AgentType::ClaudeCode, &env, workspace)
         .expect("prepare the watch plan")
-        .with_agent_pid(Some(std::process::id()));
+        .with_agent_pid(Some(std::process::id()))
+        .with_native_watch_socket(daemon.map(Path::to_path_buf));
     let stats = plan.discovery_stats();
     let events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, Arc::clone(stop))
         .expect("Claude Code has a recorder watcher");
@@ -200,6 +236,7 @@ async fn measure_idle_claude_discovery() {
             Path::new(&config_dir),
             &temp.path().join(format!("workspace-{index}")),
             &stop,
+            None,
         );
         stats.push(watcher_stats);
         receivers.push(events);
@@ -231,9 +268,16 @@ async fn measure_busy_claude_home() {
     let mut receivers = Vec::new();
     let mut stats = Vec::new();
     let mut sessions: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+    let daemon_socket = base.join("task-manager.sock");
+    let hub = std::env::var_os("AH_MEASURE_DAEMON").map(|_| serve_native_watch(&daemon_socket));
     for index in 0..watchers {
         let workspace = base.join(format!("workspace-{index}"));
-        let (watcher_stats, events) = start_watcher(&config_dir, &workspace, &stop);
+        let (watcher_stats, events) = start_watcher(
+            &config_dir,
+            &workspace,
+            &stop,
+            hub.as_ref().map(|_| daemon_socket.as_path()),
+        );
         stats.push(watcher_stats);
         receivers.push(events);
         let project = config_dir
@@ -282,7 +326,13 @@ async fn measure_busy_claude_home() {
     appending.store(false, Ordering::Relaxed);
     let _ = appender.join();
     stop.store(true, Ordering::Relaxed);
-    println!("{}", after.report(&before, "busy", watchers));
+    let label = if hub.is_some() { "busy-daemon" } else { "busy" };
+    let subscribed = stats.iter().filter(|stats| stats.daemon_watch()).count();
+    println!(
+        "{} subscribed={subscribed} hub_watchers={}",
+        after.report(&before, label, watchers),
+        hub.as_ref().map_or(0, |hub| hub.stats().watchers())
+    );
     for task in drained {
         let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
     }
