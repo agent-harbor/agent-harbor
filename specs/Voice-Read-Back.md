@@ -204,11 +204,15 @@ What is measured so far, in the voice prototypes:
 - End of input (VUC-R2): 1500 ms for short inputs; a dictation ends on an explicit end or a
   closing phrase (pause 200 ms, hold 1200 ms; VUC-R6, synthetic speech).
 
-Correction, the read-back shown and the read-back spoken are unmeasured. The metrics, all run on
+The share confirmed with no correction and the rounds to OK are unmeasured. The metrics, all run on
 the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
 
-- read-back latency: from the true end of speech to the read-back shown, and to it audible, with a
-  per-stage breakdown;
+- read-back latency: from the end of input to the read-back shown, and to it audible, with a
+  per-stage breakdown. The read-back budget runs from the moment input ends, whatever the
+  context's end rule is (a key release, a closing phrase, a turn end or a silence); the wait for
+  the end of input itself is measured separately (VUC-R2, VUC-R6). VUC-R1 (m1-mini, synthetic
+  speech, 2026-11-26): shown 1.29 s median (p90 1.47 s) and first audio 1.48 s (p90 1.72 s)
+  after a 0.6 s turn end. _Approved 2026-11-26 by Zahary Karadjov (R1-1)._
 - the share of read-backs confirmed with no correction;
 - the rounds to OK.
 
