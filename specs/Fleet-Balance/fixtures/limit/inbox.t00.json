@@ -1,11 +1,11 @@
 {
   "items": [
     {
-      "id": "inbox-sim-0038",
+      "id": "inbox-sim-0041",
       "kind": "blocked_question",
       "session": {
-        "id": "sim-0038",
-        "title": "Tidy the release notes",
+        "id": "sim-0041",
+        "title": "Add retry to the uploader",
         "host": "build-03",
         "agent": "claude",
         "status": "running"
@@ -14,33 +14,32 @@
       "effectivePriority": "normal",
       "position": 1,
       "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:32:08Z",
+      "enteredAt": "2026-11-24T10:27:18Z",
       "question": "Which of the two approaches should I take?"
     },
     {
-      "id": "inbox-sim-0035",
-      "kind": "blocked_question",
+      "id": "inbox-sim-0045",
+      "kind": "ended_turn",
       "session": {
-        "id": "sim-0035",
-        "title": "Port the parser to the new API",
-        "host": "gpu-01",
+        "id": "sim-0045",
+        "title": "Profile the slow dashboard query",
+        "host": "build-02",
         "agent": "claude",
         "status": "running"
       },
       "priority": "normal",
       "effectivePriority": "normal",
       "position": 2,
-      "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:37:14Z",
-      "question": "Which of the two approaches should I take?"
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:34:39Z"
     },
     {
-      "id": "inbox-sim-0013",
+      "id": "inbox-sim-0029",
       "kind": "blocked_question",
       "session": {
-        "id": "sim-0013",
+        "id": "sim-0029",
         "title": "Profile the slow dashboard query",
-        "host": "build-03",
+        "host": "mac-01",
         "agent": "claude",
         "status": "running"
       },
@@ -48,41 +47,7 @@
       "effectivePriority": "normal",
       "position": 3,
       "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:47:14Z",
-      "question": "Which of the two approaches should I take?"
-    },
-    {
-      "id": "inbox-sim-0037",
-      "kind": "blocked_question",
-      "session": {
-        "id": "sim-0037",
-        "title": "Profile the slow dashboard query",
-        "host": "build-01",
-        "agent": "claude",
-        "status": "running"
-      },
-      "priority": "normal",
-      "effectivePriority": "normal",
-      "position": 4,
-      "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:49:51Z",
-      "question": "Which of the two approaches should I take?"
-    },
-    {
-      "id": "inbox-sim-0040",
-      "kind": "blocked_question",
-      "session": {
-        "id": "sim-0040",
-        "title": "Fix the flaky sync test",
-        "host": "build-02",
-        "agent": "claude",
-        "status": "running"
-      },
-      "priority": "normal",
-      "effectivePriority": "normal",
-      "position": 5,
-      "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:52:27Z",
+      "enteredAt": "2026-11-24T10:39:59Z",
       "question": "Which of the two approaches should I take?"
     },
     {
@@ -91,133 +56,33 @@
       "session": {
         "id": "sim-0043",
         "title": "Port the parser to the new API",
-        "host": "mac-01",
-        "agent": "claude",
-        "status": "running"
-      },
-      "priority": "normal",
-      "effectivePriority": "normal",
-      "position": 6,
-      "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:52:55Z",
-      "question": "Which of the two approaches should I take?"
-    },
-    {
-      "id": "inbox-sim-0023",
-      "kind": "blocked_question",
-      "session": {
-        "id": "sim-0023",
-        "title": "Split the settings page",
-        "host": "rent-01",
-        "agent": "claude",
-        "status": "running"
-      },
-      "priority": "normal",
-      "effectivePriority": "normal",
-      "position": 7,
-      "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:53:26Z",
-      "question": "Which of the two approaches should I take?"
-    },
-    {
-      "id": "inbox-sim-0046",
-      "kind": "blocked_question",
-      "session": {
-        "id": "sim-0046",
-        "title": "Tidy the release notes",
         "host": "build-03",
         "agent": "claude",
         "status": "running"
       },
       "priority": "normal",
       "effectivePriority": "normal",
-      "position": 8,
+      "position": 4,
       "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:53:45Z",
+      "enteredAt": "2026-11-24T10:43:07Z",
       "question": "Which of the two approaches should I take?"
     },
     {
-      "id": "inbox-sim-0036",
-      "kind": "ended_turn",
-      "session": {
-        "id": "sim-0036",
-        "title": "Write the migration for accounts",
-        "host": "gpu-01",
-        "agent": "claude",
-        "status": "running"
-      },
-      "priority": "normal",
-      "effectivePriority": "normal",
-      "position": 9,
-      "explanation": "Finished its turn",
-      "enteredAt": "2026-11-24T10:54:58Z"
-    },
-    {
-      "id": "inbox-sim-0032",
+      "id": "inbox-sim-0005",
       "kind": "blocked_question",
       "session": {
-        "id": "sim-0032",
-        "title": "Fix the flaky sync test",
-        "host": "build-01",
+        "id": "sim-0005",
+        "title": "Profile the slow dashboard query",
+        "host": "build-02",
         "agent": "claude",
         "status": "running"
       },
       "priority": "normal",
       "effectivePriority": "normal",
-      "position": 10,
+      "position": 5,
       "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:55:13Z",
+      "enteredAt": "2026-11-24T10:46:51Z",
       "question": "Which of the two approaches should I take?"
-    },
-    {
-      "id": "inbox-sim-0028",
-      "kind": "blocked_question",
-      "session": {
-        "id": "sim-0028",
-        "title": "Write the migration for accounts",
-        "host": "gpu-01",
-        "agent": "claude",
-        "status": "running"
-      },
-      "priority": "normal",
-      "effectivePriority": "normal",
-      "position": 11,
-      "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:57:05Z",
-      "question": "Which of the two approaches should I take?"
-    },
-    {
-      "id": "inbox-sim-0014",
-      "kind": "blocked_question",
-      "session": {
-        "id": "sim-0014",
-        "title": "Tidy the release notes",
-        "host": "gpu-01",
-        "agent": "claude",
-        "status": "running"
-      },
-      "priority": "normal",
-      "effectivePriority": "normal",
-      "position": 12,
-      "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:57:07Z",
-      "question": "Which of the two approaches should I take?"
-    },
-    {
-      "id": "inbox-sim-0006",
-      "kind": "ended_turn",
-      "session": {
-        "id": "sim-0006",
-        "title": "Tidy the release notes",
-        "host": "gpu-01",
-        "agent": "claude",
-        "status": "running"
-      },
-      "priority": "normal",
-      "effectivePriority": "normal",
-      "position": 13,
-      "explanation": "Finished its turn",
-      "enteredAt": "2026-11-24T10:58:30Z"
     },
     {
       "id": "inbox-sim-0047",
@@ -225,7 +90,139 @@
       "session": {
         "id": "sim-0047",
         "title": "Split the settings page",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 6,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:52:36Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0003",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0003",
+        "title": "Port the parser to the new API",
         "host": "mac-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 7,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:55:07Z"
+    },
+    {
+      "id": "inbox-sim-0035",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0035",
+        "title": "Port the parser to the new API",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 8,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:55:30Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0042",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0042",
+        "title": "Review the cache eviction plan",
+        "host": "build-03",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 9,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:56:06Z"
+    },
+    {
+      "id": "inbox-sim-0051",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0051",
+        "title": "Port the parser to the new API",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 10,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:57:54Z"
+    },
+    {
+      "id": "inbox-sim-0044",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0044",
+        "title": "Write the migration for accounts",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 11,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:58:07Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0024",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0024",
+        "title": "Fix the flaky sync test",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 12,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:58:45Z"
+    },
+    {
+      "id": "inbox-sim-0022",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0022",
+        "title": "Tidy the release notes",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 13,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:58:47Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0040",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0040",
+        "title": "Fix the flaky sync test",
+        "host": "build-03",
         "agent": "claude",
         "status": "running"
       },
@@ -233,24 +230,7 @@
       "effectivePriority": "normal",
       "position": 14,
       "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:59:42Z",
-      "question": "Which of the two approaches should I take?"
-    },
-    {
-      "id": "inbox-sim-0031",
-      "kind": "blocked_question",
-      "session": {
-        "id": "sim-0031",
-        "title": "Split the settings page",
-        "host": "build-01",
-        "agent": "claude",
-        "status": "running"
-      },
-      "priority": "normal",
-      "effectivePriority": "normal",
-      "position": 15,
-      "explanation": "Asked a question",
-      "enteredAt": "2026-11-24T10:59:53Z",
+      "enteredAt": "2026-11-24T10:59:20Z",
       "question": "Which of the two approaches should I take?"
     }
   ],

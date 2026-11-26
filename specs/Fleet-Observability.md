@@ -749,6 +749,14 @@ unchanged.
 | `ah_fleet_away_spare`                        | gauge 0/1 | —             | —                                                                               | 1 while the `fleet.away_spare` condition holds.                                              |
 | `ah_fleet_away_spare_sessions`               | gauge     | sessions      | `resource`                                                                      | Spare sustainable sessions now, while the operator is away; absent while present.            |
 
+**Low backlog** (hub; ☐ proposed 2026-11-26,
+[Backlog-Remedies.md](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)):
+
+| Metric                   | Type      | Unit  | Labels | HELP                                                                                       |
+| ------------------------ | --------- | ----- | ------ | ------------------------------------------------------------------------------------------ |
+| `ah_fleet_backlog_cover` | gauge     | ratio | `pool` | Ready work (the backlog supply) over the sessions compute and inference could run.         |
+| `ah_fleet_backlog_low`   | gauge 0/1 | —     | —      | 1 while the `fleet.backlog_low` condition holds (ready work low after a period of plenty). |
+
 **Label values.** `kind` (operator item kinds, the inbox's and the
 balance's): `question`, `turn_end`, `permission`, `login`, `approval`,
 `feedback`, `budget`, `spec_review`, `plan_review`, `initiative`,
@@ -786,15 +794,22 @@ signals; the dashboard says so in their descriptions.
 **Proposed for the fleet dialog's details** (2026-11-25, to reconcile with the
 metrics collection the operator has another session implementing;
 [Fleet-Summary.md → Data sources and gaps](Fleet-Balance/Fleet-Summary.md#data-sources-and-gaps),
-G10 to G13):
+G10 to G13). _Amended 2026-11-26:_ G10 proposes no metric of its own. Its
+tokens and API-rate dollars are the proxy's existing families
+([Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)):
+`ah_llm_proxy_usage_tokens_total{agent,provider,account,model,type}` and
+`ah_llm_proxy_usage_list_price_cost_usd_total{agent,provider,account,model,source}`,
+summed by `model`. Subscription or API billing is not a label there: it
+comes from `account`, whose stored credential is either a subscription
+(OAuth or session) or an API key. How that join is exported for dashboards
+(an account info series, or the hub's join only) is the one point left to
+reconcile.
 
-| Metric                            | Type    | Unit     | Labels                                                                                                          | Meaning                                                                   |
-| --------------------------------- | ------- | -------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| `ah_llm_tokens_total`             | counter | tokens   | `model`, `provider`, `billing` (`subscription`, `api`), `kind` (`input`, `output`, `cache_read`, `cache_write`) | Tokens the fleet's sessions used, per model                               |
-| `ah_llm_api_equivalent_usd_total` | counter | USD      | `model`, `billing`                                                                                              | What those tokens would cost at the provider's API prices (an equivalent) |
-| `ah_sessions`                     | gauge   | sessions | `project`, `agent`, `state` (`working`, `waiting`)                                                              | Sessions now, per project and agent                                       |
-| `ah_git_commits_total`            | counter | commits  | `repository`                                                                                                    | Commits made in the fleet's repositories                                  |
-| `ah_git_lines_changed_total`      | counter | lines    | `repository`, `language`, `change` (`added`, `edited`, `removed`)                                               | Lines changed by those commits                                            |
+| Metric                       | Type    | Unit     | Labels                                                            | Meaning                                  |
+| ---------------------------- | ------- | -------- | ----------------------------------------------------------------- | ---------------------------------------- |
+| `ah_sessions`                | gauge   | sessions | `project`, `agent`, `state` (`working`, `waiting`)                | Sessions now, per project and agent      |
+| `ah_git_commits_total`       | counter | commits  | `repository`                                                      | Commits made in the fleet's repositories |
+| `ah_git_lines_changed_total` | counter | lines    | `repository`, `language`, `change` (`added`, `edited`, `removed`) | Lines changed by those commits           |
 
 ## 6. Tests
 

@@ -397,15 +397,13 @@ renders it at 390×844 (an exception to the named sizes).
 The lead's older names map to current ids: `default-left-maximized` →
 `left-wide`; `default-right-maximized` / `files-wide` → `code-wide`;
 `files-wide-diff-only` → `code-wide-diff-only`; `one-agent-pill` …
-`six-agents-pill` → `one-agent` … `six-agents`. These have no current story:
+`six-agents-pill` → `one-agent` … `six-agents`; `default-strip-hover` →
+`shell-top-bar--strip-popup-moment`; `default-inbox-open` →
+`pages-taskdetails--inbox-list-open`; `search-open` →
+`shell-top-bar--search-completions`. These have no current story:
 
 - `pages-taskdetails--default-top` — the feed scrolled to its top, the
   STARTED event first (header model's starting-point event).
-- `pages-taskdetails--default-strip-hover` — the activity strip hovered with
-  its popup ([top-bar.md](top-bar.md)).
-- `pages-taskdetails--default-inbox-open` — the status bar's inbox list open
-  ([status-bar.md](status-bar.md)).
-- `pages-taskdetails--search-open` — the top bar search completion open.
 - `pages-taskdetails--loading` — every read pending: shell and skeletons
   (TDP-4, PLB-AREQ2).
 - `pages-taskdetails--sidebars-loading` — the centre loaded, both sidebars

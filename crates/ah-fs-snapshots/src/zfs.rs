@@ -1873,14 +1873,94 @@ impl ZfsProvider {
                 // intent `running` — indistinguishable from "the owner chose
                 // to keep this workspace" — so the obligation was silently
                 // dropped instead of retried.
-                delete_provider.cleanup_workspace_retained_children(store, &clone).await?;
+                //
+                // First, keep every branch that depends on this one (WA3b D1,
+                // `specs/CLI/snapshot.md` § `delete`): the daemon promotes
+                // the dependent clone of the newest depended-on snapshot, so
+                // those snapshots move to it, and reports this branch's own
+                // snapshots and the origin a promote charged to it, which go
+                // with the clone.
+                let prepare = |provider: Self, target: String, branch: String, lease: String| async move {
+                    let what = target.clone();
+                    tokio::task::spawn_blocking(move || {
+                        provider.daemon_client.prepare_zfs_clone_teardown_exact(
+                            &target,
+                            Self::exact_resource_policy(
+                                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                                &branch,
+                                &lease,
+                            ),
+                        )
+                    })
+                    .await
+                    .map_err(|error| anyhow::anyhow!("ZFS teardown worker failed: {error}"))?
+                    .map_err(|error| {
+                        anyhow::anyhow!("failed to prepare the teardown of {what}: {error}")
+                    })
+                };
+                let mut teardown = prepare(
+                    delete_provider.clone(),
+                    clone.clone(),
+                    delete_branch.clone(),
+                    delete_lease.clone(),
+                )
+                .await?;
+                // Retained snapshots of this branch that nothing depends on
+                // and that a promote would move go first, through their own
+                // obligations, as every retained snapshot of a deleted
+                // branch does; then the promote moves none of them.
+                if !teardown.retained_first.is_empty() {
+                    delete_provider
+                        .cleanup_workspace_retained_children(
+                            store,
+                            &clone,
+                            Some(&teardown.retained_first),
+                        )
+                        .await?;
+                    teardown = prepare(
+                        delete_provider.clone(),
+                        clone.clone(),
+                        delete_branch.clone(),
+                        delete_lease.clone(),
+                    )
+                    .await?;
+                    anyhow::ensure!(
+                        teardown.retained_first.is_empty(),
+                        "retained snapshots of {clone} remain after their deletion: {:?}",
+                        teardown.retained_first
+                    );
+                }
+                for charged in &teardown.charged {
+                    tracing::info!(
+                        component = LOG_COMPONENT,
+                        clone = %clone,
+                        snapshot = %charged,
+                        "charged a moved snapshot to the promoted branch"
+                    );
+                }
+                if let Some(promoted) = &teardown.promoted {
+                    tracing::info!(
+                        component = LOG_COMPONENT,
+                        clone = %clone,
+                        promoted = %promoted,
+                        "promoted the dependent clone before deleting its parent"
+                    );
+                }
+                delete_provider
+                    .delete_exact_targets(&teardown.own_snapshots, &delete_branch, &delete_lease)
+                    .await?;
+                delete_provider.cleanup_workspace_retained_children(store, &clone, None).await?;
+                let origin = teardown.origin.clone();
+                let after = delete_provider.clone();
+                let (after_branch, after_lease) = (delete_branch.clone(), delete_lease.clone());
                 tokio::task::spawn_blocking(move || {
                     delete_provider
                         .cleanup_workspace_exact(&delete_token, &delete_branch, &delete_lease)
                         .map_err(anyhow::Error::from)
                 })
                 .await
-                .map_err(|error| anyhow::anyhow!("ZFS cleanup worker failed: {error}"))?
+                .map_err(|error| anyhow::anyhow!("ZFS cleanup worker failed: {error}"))??;
+                after.delete_exact_targets(origin.as_slice(), &after_branch, &after_lease).await
             },
             move || async move {
                 tokio::task::spawn_blocking(move || {
@@ -1951,8 +2031,46 @@ impl ZfsProvider {
         Ok(promoted)
     }
 
+    /// Delete each of `targets` under the exact identity of a workspace
+    /// closure (`branch_id`, `lease_id`), in order.
+    async fn delete_exact_targets(
+        &self,
+        targets: &[String],
+        branch_id: &str,
+        lease_id: &str,
+    ) -> anyhow::Result<()> {
+        for target in targets {
+            let provider = self.clone();
+            let (target, branch, lease) =
+                (target.clone(), branch_id.to_string(), lease_id.to_string());
+            tokio::task::spawn_blocking(move || {
+                timed_zfs_operation("zfs_delete", &target, || {
+                    provider
+                        .daemon_client
+                        .delete_zfs_exact(
+                            &target,
+                            Self::exact_resource_policy(
+                                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                                &branch,
+                                &lease,
+                            ),
+                        )
+                        .map_err(|error| {
+                            ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                                "failed to delete ZFS target {target}: {error}"
+                            ))
+                        })
+                })
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("ZFS delete worker failed: {error}"))??;
+        }
+        Ok(())
+    }
+
     /// Delete retained snapshots living on a workspace clone ahead of its
-    /// teardown.
+    /// teardown: all of them, or only the ones `only` names (those a promote
+    /// would otherwise move away from the deleted branch).
     ///
     /// See the call site in [`Self::cleanup_workspace_after_intent`] for why
     /// explicit teardown cascades while async reconciliation stays hold-only.
@@ -1973,6 +2091,7 @@ impl ZfsProvider {
         &self,
         store: &ResourceIntentStore,
         clone: &str,
+        only: Option<&[String]>,
     ) -> anyhow::Result<()> {
         let intents = store.list_active(LedgerProvider::Zfs).await?;
         let ledger_refs = workspace_retained_snapshot_refs(&intents, clone);
@@ -1992,7 +2111,11 @@ impl ZfsProvider {
         // block its destroy. Anything deeper belongs to a descendant
         // dataset, which the destroy fails loudly on as before.
         let prefix = format!("{clone}@");
-        for child in children.iter().filter(|name| name.starts_with(&prefix)) {
+        for child in children
+            .iter()
+            .filter(|name| name.starts_with(&prefix))
+            .filter(|name| only.is_none_or(|only| only.contains(name)))
+        {
             // R3.1: only AH snapshots participate. Anything else (foreign
             // snapshots, other tooling) is left for the clone destroy to
             // fail loudly on.

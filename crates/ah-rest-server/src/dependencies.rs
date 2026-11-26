@@ -133,7 +133,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 31] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -159,6 +159,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
+    ("history_index_words", "DELETE,INSERT,SELECT", ""),
     ("history_sync_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("image_gc_reconciliation_runs", "SELECT", ""),
     ("imported_sessions", "INSERT,SELECT,UPDATE", ""),
@@ -231,14 +232,16 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261120000200_session_wait_state`), which only a single-user server
 /// keeps, the cloud-session registry
 /// (`20261125000100_cloud_sessions`), whose routes the open server alone
-/// mounts, and the recorded workspace circuit-breaker states
+/// mounts, the cloud-session watcher's state
+/// (`20261126000100_cloud_session_watch`), which only `ah cloud watch` keeps
+/// in a device's own database, and the recorded workspace circuit-breaker states
 /// (`20261123000100_workspace_breaker_states`), which the dispatch gate
 /// writes beside the spend ledger and no hosted path reads or writes yet. The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 45] = [
     "agents",
     "runtimes",
     "operations",
@@ -263,6 +266,9 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
     "account_limit_latest_bindings",
     "account_standings",
     "cloud_sessions",
+    "cloud_session_watch",
+    "cloud_session_events",
+    "cloud_event_sink_checkpoints",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -4838,6 +4844,13 @@ impl DefaultServerDependencies {
 
     async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
         let start_executor = options.start_executor;
+        // The capability registry: the step capabilities and the connector
+        // capabilities, with the tiers the served connectors give them
+        // (Department-SaaS-Connectors.md § "The connector entries of the
+        // registry"). A failure stops the server rather than leaving it with
+        // the step capabilities alone.
+        let capability_registry =
+            crate::handlers::connector_catalog::load_capability_registry().await?;
         // Notification-Routing A.1 wires its own SqlitePool against the
         // same database URL (sqlite only — postgres support lands later).
         // Captured here so we can build the store after the main DB.
@@ -5515,6 +5528,13 @@ impl DefaultServerDependencies {
                     Some(preparer) => task_executor.with_contract_preparer(preparer),
                     None => task_executor,
                 };
+            // NSP5: sessions admitted from a named starting point are
+            // prepared from its publication.
+            let task_executor =
+                match crate::named_starting_point_sessions::NamedSessions::from_config(&config) {
+                    Ok(sessions) => task_executor.with_named_sessions(sessions),
+                    Err(_) => task_executor,
+                };
             // Graph-Workflows GW4: a registered command's execution reaches
             // the SDK with a token bound to its own operation, at this
             // server's own address — so a run it starts is nested under the
@@ -5967,6 +5987,7 @@ impl DefaultServerDependencies {
             account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
@@ -6234,9 +6255,7 @@ impl DefaultServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
-            capability_registry: std::sync::Arc::new(
-                ah_rest_api_contract::CapabilityRegistry::default(),
-            ),
+            capability_registry: std::sync::Arc::new(capability_registry),
         };
 
         // Best-effort: pick up adapter manifests from
@@ -6250,6 +6269,30 @@ impl DefaultServerDependencies {
         // (Session-Activity-States.md § "Recording summaries are kept as
         // recordings are written"): kept from here on, and backfilled now.
         crate::recording_summaries::start(&state);
+        // The session lifecycle journal continues from before the restart
+        // (HHP-M3 L9): its epoch and replay window, and the changes made to
+        // the sessions it published as active while the server was down. A
+        // daemon following the feed reconnects with its cursor instead of
+        // resyncing. Boxed: a debug build's start-up frame is near the 2 MiB
+        // stack limit (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`).
+        Box::pin(crate::session_lifecycle_persist::restore(&state)).await;
+        // The roster of active sessions (HHP-M3): the sessions active before
+        // this start, entered once (a task that ends when it has); it answers
+        // the running list from then on.
+        {
+            let seed_state = state.clone();
+            tokio::spawn(async move { crate::roster::seed(&seed_state).await });
+        }
+        // A server that runs (not a read-only replay, which starts no task and
+        // writes nothing) writes the journal beside its database as it
+        // changes, and compares the active sessions' rows with the roster for
+        // the writers that change a row without the store.
+        if start_executor {
+            let persist = tokio::spawn(crate::session_lifecycle_persist::run(state.clone()));
+            background_abort_handles.push(persist.abort_handle());
+            let checks = tokio::spawn(crate::roster::run_row_checks(state.clone()));
+            background_abort_handles.push(checks.abort_handle());
+        }
         // The rows of the sessions that have none yet, or an incomplete or
         // outdated one (Session-Activity-States.md § "The wait state is kept
         // per session", "Backfill"). A read-only server runs no backfill,

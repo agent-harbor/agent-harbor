@@ -94,6 +94,29 @@
           "enum": ["policy", "authority", "supply", "rule", null]
         }
       }
+    },
+    "away_waste": {
+      "description": "Proposed 2026-11-26 (Fleet-Balance/Away-Hours.md, Going to waste): present only while the away-capacity-unused evidence holds. The compute and inference that went unused while the operator was away, per night (away window) over the evidence's span, in session-hours, capped by the observed peak: only the resources whose unused share raised the evidence carry a number, the other is null. The presentations list them under Going to waste after the perishable surplus.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["away_nights", "compute", "inference"],
+      "properties": {
+        "away_nights": {
+          "description": "Away windows in the evidence's span.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "compute": {
+          "description": "Machine capacity unused per night: unused_compute / away_nights (measured spare CPU, Balance-Model.md, Compute supply); null when compute did not raise the evidence.",
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "inference": {
+          "description": "Inference quota unused per night: unused_inference / away_nights; null when inference did not raise the evidence.",
+          "type": ["number", "null"],
+          "minimum": 0
+        }
+      }
     }
   },
   "$defs": {

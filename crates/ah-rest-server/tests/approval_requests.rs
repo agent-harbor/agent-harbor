@@ -2567,11 +2567,12 @@ async fn captcha_cover_is_the_sessions_own_grant_for_the_site_with_no_window() {
         ])
         .await;
     let db = harness.state.db.as_ref();
+    let registry = harness.state.capability_registry.as_ref();
     let tenant = harness.tenant.clone();
     let cover = |session: String, site: &'static str, attempt: &'static str| {
         let tenant = tenant.clone();
         async move {
-            reserve_captcha_cover(db, &tenant, &session, site, attempt)
+            reserve_captcha_cover(db, &tenant, registry, &session, site, attempt)
                 .await
                 .expect("cover")
         }
@@ -4885,8 +4886,19 @@ async fn standard_preset_keeps_todays_behaviour() {
     let harness = Harness::new().await;
     let summaries = harness.capabilities_of("default").await;
     log.record(format_args!("{summaries:?}"));
-    assert_eq!(summaries.len(), Capability::ALL.len());
-    for summary in &summaries {
+    // The registry also holds the connector capabilities
+    // (`policy_routes_accept_connector_capability_keys` checks their
+    // effects); this test is about the step capabilities.
+    assert_eq!(
+        summaries.len(),
+        Capability::ALL.len() + ah_extensions::connector_capability::CONNECTOR_CAPABILITIES.len()
+    );
+    let steps: Vec<_> = summaries
+        .iter()
+        .filter(|summary| Capability::ALL.iter().any(|step| step.name() == summary.entry.name))
+        .collect();
+    assert_eq!(steps.len(), Capability::ALL.len());
+    for summary in steps {
         assert_eq!(summary.effects.len(), 1);
         assert_eq!(
             summary.effects[0].session.effect,
@@ -5504,6 +5516,160 @@ async fn workspace_files_only_tighten_and_the_org_configuration_caps() {
     );
 }
 
+/// Set the org configuration's `[org.capability_policy.cap]` (a tenant
+/// fragment, replaced on every call) to `cap`.
+async fn seed_org_configuration_cap(harness: &Harness, cap: serde_json::Value) {
+    ah_local_db::ConfigFragmentsStore::new(harness.state.db.pool())
+        .upsert_fragment(
+            harness.tenant.org_id().as_str(),
+            &ah_local_db::NewConfigFragment {
+                scope: ah_local_db::FragmentScope::Org,
+                scope_key: String::new(),
+                fragment_name: "capability-cap".to_string(),
+                document: serde_json::json!({ "org": { "capability_policy": { "cap": cap } } }),
+                enforced: Vec::new(),
+                updated_by: None,
+            },
+        )
+        .await
+        .expect("seed the org configuration");
+}
+
+/// The session-context effect and source of `capability`'s operation in
+/// `tier` (`None` for a step capability) in a `GET /api/v1/capabilities`
+/// listing.
+fn listed_effect(
+    summaries: &[ah_rest_api_contract::CapabilitySummary],
+    capability: &str,
+    tier: Option<&str>,
+) -> ah_rest_api_contract::ContextEffect {
+    summaries
+        .iter()
+        .find(|summary| summary.entry.name == capability)
+        .and_then(|summary| summary.effects.iter().find(|op| op.tier.as_deref() == tier))
+        .unwrap_or_else(|| panic!("{capability} in tier {tier:?} is listed"))
+        .session
+        .clone()
+}
+
+/// The org configuration's cap is checked against the server's registry, with
+/// the connector entries of the Extensions it serves (APR-AREQ9; Department
+/// SaaS Connectors § "The connector entries of the registry"). A cap naming a
+/// connector capability is read like any other cap and bounds exactly that
+/// capability. A cap with a dotted key the registry does not know cannot be
+/// read: like a malformed one it fails closed, so nothing runs unattended,
+/// instead of a key that matches nothing silently dropping the rule it was
+/// written to keep (APR-AREQ7's keys; `400` for an unknown key on a written
+/// policy, REST-Service/API.md).
+#[tokio::test]
+async fn the_org_configuration_cap_reads_connector_keys_and_fails_closed_on_an_unknown_one() {
+    let mut log = FailureLog::new("approval-requests", "org-configuration-cap-connector-keys");
+    let harness = Harness::new().await;
+
+    // A connector key: `ledger.read` is capped to a person, the other
+    // read-tier reads keep `standard`'s `unattended`.
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.read": { "effect": "approval" } }),
+    )
+    .await;
+    let summaries = harness.capabilities_of("default").await;
+    let ledger = listed_effect(&summaries, "ledger.read", Some("read_only"));
+    let payments = listed_effect(&summaries, "payments.read", Some("read_only"));
+    log.record(format_args!(
+        "connector key: ledger.read {ledger:?}; payments.read {payments:?}"
+    ));
+    assert_eq!(ledger.effect, ah_rest_api_contract::Effect::Approval);
+    assert_eq!(
+        ledger.source,
+        ah_rest_api_contract::EffectSource::Cap {
+            layer: "org-config".into(),
+            key: "ledger.read".into()
+        }
+    );
+    assert_eq!(
+        payments.effect,
+        ah_rest_api_contract::Effect::Unattended,
+        "a connector key caps only its own capability"
+    );
+
+    // An unknown dotted key: the cap cannot be read, and every operation is
+    // capped to a person.
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.raed": { "effect": "approval" } }),
+    )
+    .await;
+    let summaries = harness.capabilities_of("default").await;
+    let payments = listed_effect(&summaries, "payments.read", Some("read_only"));
+    log.record(format_args!("unknown key: payments.read {payments:?}"));
+    assert_eq!(payments.effect, ah_rest_api_contract::Effect::Approval);
+    assert_eq!(
+        payments.source,
+        ah_rest_api_contract::EffectSource::Cap {
+            layer: "org-config".into(),
+            key: "*".into()
+        },
+        "the unreadable cap fails closed"
+    );
+}
+
+/// The captcha cover (`reserve_captcha_cover`, which the daemon's browser
+/// host calls) resolves the workspace policy and the caps under the registry
+/// it is given, the server's: an org configuration cap naming a connector key
+/// leaves a policy-settled solve settled, and one naming an unknown key fails
+/// closed, so the solve waits for a grant or a person.
+#[tokio::test]
+async fn the_captcha_cover_resolves_under_the_servers_registry() {
+    use ah_rest_server::handlers::session_capabilities::{CaptchaCover, reserve_captcha_cover};
+    let mut log = FailureLog::new("approval-requests", "captcha-cover-server-registry");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    let site = "captcha.example.invalid";
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "solve_captcha": {
+                "effect": "unattended", "cancelWindowSeconds": 0,
+                "limits": { "sites": [site] }
+            } } }),
+            None,
+        )
+        .await
+        .expect("unattended captcha solves");
+    let session = harness.session().await;
+    let registry = harness.state.capability_registry.as_ref();
+    let db = harness.state.db.as_ref();
+
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.read": { "effect": "approval" } }),
+    )
+    .await;
+    let cover = reserve_captcha_cover(db, &harness.tenant, registry, &session, site, "a1")
+        .await
+        .expect("cover");
+    log.record(format_args!("connector key cap: {cover:?}"));
+    assert!(
+        matches!(cover, CaptchaCover::CoveredByPolicy { .. }),
+        "{cover:?}"
+    );
+
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.raed": { "effect": "approval" } }),
+    )
+    .await;
+    let cover = reserve_captcha_cover(db, &harness.tenant, registry, &session, site, "a2")
+        .await
+        .expect("cover");
+    log.record(format_args!("unknown key cap: {cover:?}"));
+    assert_eq!(cover, CaptchaCover::NotGranted);
+}
+
 /// A counterparty is approved when a person approved it (APR-AREQ7, after
 /// EML-AREQ2): a person approved a message to it, or put it in a grant's or a
 /// policy entry's counterparties. A message the policy or a grant settled on
@@ -5610,4 +5776,100 @@ async fn approved_counterparty_is_one_a_person_approved() {
     // An entry naming another address does not approve this one.
     let elsewhere = raise(session.clone(), "elsewhere@example.test".into()).await;
     assert_eq!(elsewhere.status, LoginStatus::Pending, "{elsewhere:?}");
+}
+
+/// The server registers the connector capabilities
+/// (`specs/Department-SaaS-Connectors.md` § "The connector entries of the
+/// registry"): the policy routes accept a key naming a connector operation,
+/// which a registry of the step capabilities alone refuses, and the
+/// capability listing shows the connector entries with their tiers. The
+/// connectors are the built-in manifests the server's own Extension store
+/// serves; no connector is faked.
+#[tokio::test]
+async fn policy_routes_accept_connector_capability_keys() {
+    let mut log = FailureLog::new("approval-requests", "policy-connector-capability-keys");
+    let mut harness = Harness::new().await;
+    harness.catalog_workspace(WORKSPACE_A).await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+
+    // The server's registry holds them.
+    for name in ["cms.draft.create", "ledger.read", "docs.suggest.legal"] {
+        assert!(
+            harness.state.capability_registry.get(name).is_some(),
+            "{name}"
+        );
+    }
+    let summaries = harness.capabilities_of(WORKSPACE_A).await;
+    let cms_read = summaries
+        .iter()
+        .find(|summary| summary.entry.name == "cms.read")
+        .expect("cms.read is listed");
+    assert_eq!(cms_read.entry.tiers, ["read_only", "write_gated"]);
+    let tiers: Vec<(Option<&str>, ah_rest_api_contract::Effect)> = cms_read
+        .effects
+        .iter()
+        .map(|row| (row.tier.as_deref(), row.session.effect))
+        .collect();
+    log.record(format_args!("cms.read under standard: {tiers:?}"));
+    assert_eq!(
+        tiers,
+        [
+            (Some("read_only"), ah_rest_api_contract::Effect::Unattended),
+            (Some("write_gated"), ah_rest_api_contract::Effect::Approval),
+        ]
+    );
+
+    let effects = serde_json::json!({
+        "cms.draft.create": { "effect": "unattended" },
+        "family:ledger": { "effect": "approval" },
+        "tier:read_only": { "effect": "unattended" },
+    });
+    let written = harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            Some(WORKSPACE_A),
+            serde_json::json!({ "effects": effects }),
+            None,
+        )
+        .await
+        .expect("connector keys are accepted");
+    assert_eq!(written.revision, 1);
+    for key in ["cms.draft.create", "family:ledger", "tier:read_only"] {
+        assert!(written.policy.effects.contains_key(key), "{key}");
+    }
+    harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            Some(WORKSPACE_A),
+            serde_json::json!({ "effects": { "cms.publish.public": { "effect": "denied" } } }),
+            Some(1),
+        )
+        .await
+        .expect("a connector key is accepted by PATCH");
+
+    // A registry of the step capabilities alone refuses the same keys.
+    harness.state.capability_registry = Arc::new(ah_rest_api_contract::CapabilityRegistry::steps());
+    for (key, why) in [
+        ("cms.draft.create", "is not a capability of the registry"),
+        ("family:ledger", "no capability is of family 'ledger'"),
+    ] {
+        let refused = harness
+            .put_policy_in(
+                &admin,
+                "workspace",
+                None,
+                serde_json::json!({ "effects": { key: { "effect": "approval" } } }),
+                None,
+            )
+            .await
+            .expect_err("a steps-only registry refuses a connector key");
+        log.record(format_args!("steps only, {key}: {refused:?}"));
+        assert!(
+            matches!(refused, ServerError::BadRequest(ref message) if message.contains(why)),
+            "{key}: {refused:?}"
+        );
+    }
 }

@@ -1,6 +1,6 @@
 ---
 status: Approved
-last_updated: 2026-11-24
+last_updated: 2026-11-26
 ---
 
 <!-- cspell:ignore shuold -- verbatim operator quotes keep their typos -->
@@ -153,9 +153,14 @@ _Amended 2026-11-25_ ([FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grow
 the section reads in three states, `normal`, `remedies-left` (the bottleneck
 sentence, then "What's left before the practical limit" without
 `backlog.unblock`, the first highlighted) and `near-practical-limit` (the
-reassurance and "Nothing to do: this is a healthy load."), and names a
-capped inference "inference, at the workspace's limit"
-([Fleet-Summary.md → Balance](Fleet-Summary.md#balance)).
+reassurance and "Nothing to do: this is a healthy load."), and, while
+inference is capped, ends the sentence "Inference is at the workspace's
+limit." ([Fleet-Summary.md → Balance](Fleet-Summary.md#balance)).
+_Amended 2026-11-25_ (the operator): the capacities are named You,
+**Inference**, Machines and Ready work ("Accounts" is no longer a capacity
+name), and a `release.*` remedy is never one of the two remedies: it has
+its own "Going to waste" line under them, in every state
+([Fleet-Summary.md → Remedies](Fleet-Summary.md#remedies)).
 
 - **Headline.** It names the state of the pool `any` from the
   [balance model](Balance-Model.md#binding-resource-and-state): "Limited by
@@ -188,12 +193,16 @@ capped inference "inference, at the workspace's limit"
 - **Perishable surplus.** The largest
   [perishable surplus](Balance-Model.md#perishable-surplus) in amber, with its
   deadline. Quota that resets within 24 hours, and rented executors idle for more
-  than an hour, qualify.
+  than an hour, qualify. _Amended 2026-11-26:_ the line is the first of the
+  summary's Going to waste list: with no perishable entry, the first entry
+  of what the away hours left unused ("Machine capacity unused while you're
+  away, about 45 session-hours a night",
+  [Away-Hours.md → Going to waste](Away-Hours.md#going-to-waste)).
 
 ### Fleet
 
 _Amended 2026-11-25:_ superseded as a section: machines are in the Fleet CPU
-indicator's executor status, accounts in the Accounts capacity row, work in
+indicator's executor status, accounts in the Inference capacity row, work in
 the Sessions indicator and the Ready work row.
 
 Three rows, each linking to its page:

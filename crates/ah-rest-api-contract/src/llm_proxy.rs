@@ -73,10 +73,13 @@ pub struct IssueServiceTokenRequest {
     /// Optional lifetime in seconds (at least 3600); no expiry when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in_seconds: Option<u64>,
-    /// What the proxy may do beyond introspection and registration. The one
-    /// scope is `account-limits:write` (post limit observations to
+    /// What the proxy may do beyond introspection and registration:
+    /// `account-limits:write` (post limit observations to
     /// `POST /api/v1/account-limits/observations:batch`,
-    /// `specs/Account-Limits-Dashboard.md` § REST API). None when omitted.
+    /// `specs/Account-Limits-Dashboard.md` § REST API), `account-limits:read`
+    /// (read `GET /api/v1/account-limits/{account_id}/history` only,
+    /// `specs/Loss-Metrics.md` § Design) and `llm-usage:write` (post usage
+    /// records, `specs/LLM-Request-Capture.md` LRC-AREQ1). None when omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
 }
@@ -149,8 +152,8 @@ pub struct LlmProxyTokenSummary {
     /// Whether the token is usable now: not revoked, not expired, device not
     /// revoked.
     pub active: bool,
-    /// A service token's scopes (`account-limits:write`); empty for device
-    /// tokens.
+    /// A service token's scopes (`account-limits:write`,
+    /// `account-limits:read`, `llm-usage:write`); empty for device tokens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
 }

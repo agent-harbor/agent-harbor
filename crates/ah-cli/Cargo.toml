@@ -568,6 +568,7 @@ ah-project-materializer = { workspace = true }
 # Session prompt assembly (base prompt, role prompt, `[[prompt_fragments]]`),
 # shared with the REST server (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }
+ah-unix-image = { workspace = true }
 
 # HTTP client
 ah-proxy-ca-custody = { workspace = true }
@@ -598,6 +599,8 @@ ah-scheduled-tasks-runtime = { workspace = true }
 # SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
 # CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
 ah-screen-activity = { workspace = true }
+# CRED-AREQ11: every prompt that reads a secret (no echo on a terminal).
+ah-secret-prompt = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-server = { workspace = true }
 ah-snapshot-service = { workspace = true }

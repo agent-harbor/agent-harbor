@@ -74,6 +74,7 @@ pub mod health;
 pub mod hosted_platform;
 pub mod inbound_email;
 pub mod inbox;
+pub mod inbox_events;
 pub mod irc_oauth;
 pub mod linear_oauth;
 pub mod login;

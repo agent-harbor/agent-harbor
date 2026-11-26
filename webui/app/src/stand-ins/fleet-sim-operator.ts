@@ -30,10 +30,11 @@ import {
   type AwayEvidence,
   awayHours,
   awaySummary,
+  awayWaste,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/away-capacity';
 
 import type { FleetSim, SimScenario } from './fleet-sim';
-import { simBalance, simHistory, simRemedies } from './fleet-sim-balance';
+import { simBalance, simHistory, simNight, simRemedies } from './fleet-sim-balance';
 
 /**
  * The evidence `away-capacity-unused` of the simulated week
@@ -87,8 +88,7 @@ const ACTIVE_PER_ANSWER: Record<SimScenario, number> = {
 };
 /** Answers given without the operator in an hour: the manager answers while they are away too. */
 function forYou(scenario: SimScenario, operatorAnswers: number, hourStart: number): number {
-  const hour = new Date(hourStart).getUTCHours();
-  if (hour < 7 || hour >= 22) return scenario === 'calm' ? 0 : 2;
+  if (simNight(scenario, hourStart)) return scenario === 'calm' ? 0 : 2;
   return Math.round(operatorAnswers * FOR_YOU_PER_ANSWER[scenario]);
 }
 
@@ -96,7 +96,7 @@ function forYou(scenario: SimScenario, operatorAnswers: number, hourStart: numbe
 function pastAnswers(scenario: SimScenario, hourStart: number): { count: number; median: number } {
   const hour = new Date(hourStart).getUTCHours();
   // The away fleet's operator kept normal days before this one; they are away now.
-  if (hour < 7 || hour >= 22) return { count: 0, median: 0 };
+  if (simNight(scenario, hourStart)) return { count: 0, median: 0 };
   const base: Record<SimScenario, number> = {
     calm: 4,
     busy: 9,
@@ -261,7 +261,11 @@ export function simOffer(
   scenario: SimScenario,
 ): { snapshot: BalanceSnapshot; remedies: RemedySummary[] } {
   const snapshot = simBalance(sim.state());
-  const remedies = simRemedies(snapshot, sim.state(), awayInputs(sim, scenario));
+  const away = awayInputs(sim, scenario);
+  const remedies = simRemedies(snapshot, sim.state(), away);
+  // What the away hours waste, beside the perishable surplus (Away-Hours.md § Going to waste).
+  const waste = away ? awayWaste(away.evidence, 7 * 86_400_000) : null;
+  if (waste) snapshot.away_waste = waste;
   const pool = snapshot.pools[0]!;
   let answers = 0;
   let forYouCount = 0;

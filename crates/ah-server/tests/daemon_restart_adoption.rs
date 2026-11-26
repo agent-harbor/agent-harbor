@@ -177,7 +177,7 @@ impl Host {
         let Some(startup_grace) = startup_grace else {
             let aggregator = RecordingAggregator::with_recordings_index_and_graces_for_tests(
                 self.recordings.clone(),
-                Some(self.db.pool().clone()),
+                Some(Database::clone(&self.db)),
                 Duration::from_millis(200),
                 Duration::ZERO,
             )
@@ -213,7 +213,7 @@ impl Host {
         .unwrap();
         let aggregator = RecordingAggregator::with_recordings_index_and_graces_for_tests(
             self.recordings.clone(),
-            Some(self.db.pool().clone()),
+            Some(Database::clone(&self.db)),
             Duration::from_millis(200),
             startup_grace,
         )

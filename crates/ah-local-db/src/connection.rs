@@ -1956,7 +1956,14 @@ pub struct Database {
     /// use and shared by the clones of this handle
     /// ([`Database::bump_acknowledged_seq_grouped`]).
     hwm_committer: Arc<OnceLock<crate::group_commit::HwmCommitter>>,
+    /// State a higher layer keeps once per database, shared by the clones of
+    /// this handle ([`Database::extension`]).
+    extensions: Arc<std::sync::Mutex<DatabaseExtensions>>,
 }
+
+/// [`Database::extension`]'s values, one per type.
+type DatabaseExtensions =
+    std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>;
 
 impl Database {
     /// Get the default agent-harbor base directory based on AH_HOME environment variable or platform defaults.
@@ -2495,6 +2502,7 @@ impl Database {
                 single_owner_postgres: false,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
                 account_limit_changes: Default::default(),
+                extensions: Default::default(),
                 hwm_committer: Default::default(),
             })
         })
@@ -2576,6 +2584,7 @@ impl Database {
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
+            extensions: Default::default(),
             hwm_committer: Default::default(),
         })
     }
@@ -2736,6 +2745,29 @@ impl Database {
     /// ([`crate::AccountLimitStore::for_database`]).
     pub fn account_limit_changes(&self) -> &Arc<crate::AccountLimitChanges> {
         &self.account_limit_changes
+    }
+
+    /// This database's one value of `T`, made with `T::default()` on first
+    /// use and shared by every clone of this handle: state a higher layer
+    /// keeps per database, such as an in-memory view of some of its tables
+    /// (the REST server's view of the account limits, Hub Hot-Path
+    /// Performance R4), without a field in each of its owners.
+    pub fn extension<T>(&self) -> Arc<T>
+    where
+        T: std::any::Any + Send + Sync + Default,
+    {
+        let mut extensions =
+            self.extensions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let value = extensions
+            .entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(T::default()) as Arc<dyn std::any::Any + Send + Sync>)
+            .clone();
+        drop(extensions);
+        match value.downcast::<T>() {
+            Ok(value) => value,
+            // Keyed by `T`'s type id: the entry is a `T`.
+            Err(_) => unreachable!("a database extension of another type under T's type id"),
+        }
     }
 
     /// Subscribe to every change of the account limits tables: this
@@ -3160,6 +3192,7 @@ impl Database {
             single_owner_postgres: false,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
+            extensions: Default::default(),
             hwm_committer: Default::default(),
         })
     }

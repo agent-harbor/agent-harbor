@@ -2512,6 +2512,91 @@ mod tests {
         .await;
     }
 
+    /// SEL-T-136 at the `ah review codebase` fan-out's later waves (EWS9 S3,
+    /// MUT-120). The fan-out plans every reviewer's account once, before any
+    /// reviewer starts, but the review loop starts them in waves
+    /// (`runBounded`), so a reviewer of a later wave binds after sessions
+    /// started meanwhile. Its planned account reaches its launcher as
+    /// `--account-hint`, never as a named `--account`, and the launcher
+    /// re-checks it at its own bind: taken while the account still has room,
+    /// left for the selection once the account reached its bound or the gate
+    /// refused it after the plan was made.
+    ///
+    /// No mocks: the production envelope rendering, the production
+    /// launcher-flag parser and conversion, and the production resolution
+    /// over a temporary registry with invented signed-in accounts.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_later_wave_reviewer_rechecks_its_planned_account_at_its_bind() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Launcher {
+            #[command(flatten)]
+            flags: crate::common_agent_flags::CommonAgentFlags,
+        }
+        let temp_dir = TempDir::new().unwrap();
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::Balanced;
+        hinted_and_spare(&config).await;
+
+        // The plan: the fan-out assigned `hinted` to a first-wave and a
+        // later-wave reviewer.
+        let common =
+            crate::review::reparse(&["--agent=claude".to_string()]).expect("the invocation parses");
+        let reviewers = ["first-wave".to_string(), "later-wave".to_string()];
+        let planned = [Some("hinted".to_string()), Some("hinted".to_string())];
+        let envelope =
+            crate::review::launch_envelope_with_accounts(&common, &reviewers, &planned, "run-1")
+                .expect("the envelope builds");
+        let mut hints = Vec::new();
+        for reviewer in &reviewers {
+            // The executor drops its sandbox sentinel before the launcher
+            // parses the line.
+            let args: Vec<String> = envelope
+                .launcher_args(Some(reviewer))
+                .expect("the slot renders")
+                .into_iter()
+                .filter(|arg| arg != "__enable_sandbox")
+                .collect();
+            assert!(
+                !args.iter().any(|arg| arg == "--account"),
+                "{reviewer}: the planned account is no named --account: {args:?}"
+            );
+            let parsed = Launcher::try_parse_from(std::iter::once("ah".to_string()).chain(args))
+                .expect("the reviewer's launcher parses its line");
+            let start = parsed
+                .flags
+                .into_agent_start_args(AgentSoftware::Claude)
+                .expect("the launch arguments convert");
+            assert_eq!(start.account, None, "{reviewer}");
+            hints.push(start.account_hint);
+        }
+        assert_eq!(
+            hints,
+            [Some("hinted".to_string()), Some("hinted".to_string())]
+        );
+
+        // Each reviewer's launcher binds under the load of its own moment.
+        let mut decided = 0;
+        for (limits, hinted_live, expected, case) in [
+            (no_limit_snapshots(), 1, "hinted", "first wave, room left"),
+            (no_limit_snapshots(), 2, "spare", "later wave, at its bound"),
+            (
+                hinted_refused_by_the_gate(),
+                1,
+                "spare",
+                "later wave, refused by the gate",
+            ),
+        ] {
+            let mut resolution = with_hinted_live(limits, hinted_live);
+            resolution.task_account_hint = hints[1].clone();
+            let picked = resolved_name(resolve_account(&config, &resolution).await.unwrap());
+            assert_eq!(picked, expected, "{case}");
+            decided += 1;
+        }
+        assert_eq!(decided, 3, "vacuity: every wave was decided");
+    }
+
     /// The configured default account, named by its name or by its alias,
     /// never binds a new session to an account at its bound or refused by
     /// the gate: the launch spills to the selection.

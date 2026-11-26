@@ -129,7 +129,7 @@ function simSidebar(
   scenario: SimScenario,
   speed: number,
   width = 288,
-  dialog?: { focus?: Indicator | null; today?: boolean },
+  dialog?: { focus?: Indicator | null; today?: boolean; idleRented?: boolean },
 ) {
   const vm = createWorkspaceSidebarVM(
     createStandInWorkspaceSidebarServices({
@@ -138,6 +138,7 @@ function simSidebar(
         speed,
         seed: 7,
         ...(dialog?.today ? { today: true } : {}),
+        ...(dialog?.idleRented ? { idleRented: true } : {}),
       }),
     }),
     { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
@@ -439,9 +440,9 @@ export const DialogFromBurn: Story = {
   render: () => sidebar('above', { open: 'overview', focus: 'burn' }),
 };
 
-/** Clicking the cpu tile, on an overloaded fleet. */
+/** Clicking the cpu tile, on an overloaded fleet: machines are the bottleneck, so the remedies add machines. */
 export const DialogFromCpu: Story = {
-  render: () => sidebar('onTarget', { open: 'overview', focus: 'cpu', cpu: 'overloaded' }),
+  render: () => sidebar('above', { open: 'overview', focus: 'cpu', cpu: 'overloaded' }),
 };
 
 /**
@@ -477,19 +478,28 @@ export const DialogNearLimit: Story = {
 };
 
 /**
+ * Near the practical limit with a rented machine idling: "Nothing to do:
+ * this is a healthy load." stands, and the release remedy has its own
+ * "Going to waste" line under it (the operator, 2026-11-25).
+ */
+export const DialogNearLimitIdleRented: Story = {
+  render: () => simSidebar('limit', 10, 288, { idleRented: true }),
+};
+
+/**
  * Remedies left: the same load and autonomy, but the away hours go unused
  * and the interview is open, so the bottleneck stands and they follow
  * "What's left before the practical limit", the away-hours remedy first;
- * the rented machine idles, so a release remedy follows them.
+ * the rented machine idles, so its release remedy has its own "Going to waste" line.
  */
 export const DialogRemediesLeft: Story = {
   render: () => simSidebar('remedies-left', 10, 288, {}),
 };
 
 /**
- * Inference capped by the workspace's policy: the bottleneck is "inference,
- * at the workspace's limit" (wording awaiting the operator) and no
- * subscription is offered.
+ * Inference capped by the workspace's policy: "The current bottleneck is
+ * inference: … Inference is at the workspace's limit." and no subscription
+ * is offered.
  */
 export const DialogAcquisitionCapped: Story = {
   render: () => simSidebar('capped', 10, 288, {}),

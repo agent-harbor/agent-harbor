@@ -665,3 +665,43 @@ async fn a_restarted_producer_turns_its_topic_history_only() {
         Some(Delivery::Lagged { .. })
     ));
 }
+
+/// HHP-M5: a new recording generation (ingest's generation-change path,
+/// `ingest_facts::generation_changed`) both invalidates the topic's ingest
+/// facts and turns a producer-numbered topic history-only, since the new
+/// generation's uploads number from 1 again; a store-numbered topic keeps
+/// its ring.
+#[tokio::test]
+async fn a_generation_change_invalidates_the_facts_and_restarts_the_producer() {
+    let producer = producer_topic();
+    producer.publish_producer(1, event(1), 1).expect("published");
+    let mut follower = producer.subscribe(Some(id(1)));
+    let version = producer.ingest().version();
+    crate::ingest_facts::generation_changed_on(&producer);
+    assert!(
+        !producer.ingest().still(version),
+        "the facts were invalidated"
+    );
+    assert_eq!(producer.ingest().snapshot().1, None);
+    assert_eq!(
+        producer.history_only(),
+        Some(HistoryOnlyReason::ProducerRestarted)
+    );
+    assert!(matches!(
+        follower.recv().await,
+        Some(Delivery::Lagged { .. })
+    ));
+
+    let store = topic(ActiveSessionConfig::default());
+    assert_eq!(store.fix_numbering(Numbering::Store), Numbering::Store);
+    store.publish_as(1, event(1), 1);
+    let version = store.ingest().version();
+    crate::ingest_facts::generation_changed_on(&store);
+    assert!(!store.ingest().still(version), "the facts were invalidated");
+    assert_eq!(
+        store.history_only(),
+        None,
+        "a store-numbered topic keeps its ring"
+    );
+    assert_eq!(seqs(&store.subscribe(None).backlog), [1]);
+}

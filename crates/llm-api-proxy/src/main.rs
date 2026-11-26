@@ -1439,6 +1439,12 @@ enum Commands {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Inspect a remote proxy's cold-cache account ledger offline
+    /// (`specs/Loss-Metrics.md` LOSS-AREQ4).
+    ColdCacheLedger {
+        #[command(subcommand)]
+        action: ColdCacheLedgerAction,
+    },
     /// Serve the deterministic multi-tenant prompt-cache provider simulator
     /// (RAR1): per-credential cache partitions, `403 AccountMismatch` on
     /// inconsistent account headers, TTL expiry on a virtual clock.
@@ -1612,8 +1618,36 @@ fn remove_unparsed_shield_secrets_file(args: impl IntoIterator<Item = std::ffi::
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Runtime workers for `raw-tls-mitm-launch`, the per-session capture
+/// wrapper. A host runs one per session, tens to a hundred of them, and each
+/// relays one agent's traffic: two workers carry that, while one per CPU
+/// gave every idle session's wrapper 32+ parked threads that inflate the
+/// host's thread count for everything that walks `/proc` (AD-AREQ9, finding
+/// R7; `specs/Auto-Daemonization.md` § Work that runs once per host).
+const RAW_MITM_LAUNCH_WORKER_THREADS: usize = 2;
+
+/// Overrides the runtime's worker count (a positive integer) for every
+/// subcommand: the fallback that restores a worker per CPU on a host where
+/// [`RAW_MITM_LAUNCH_WORKER_THREADS`] proves too few, without a new build.
+const WORKER_THREADS_ENV: &str = "AH_LLM_API_PROXY_WORKER_THREADS";
+
+/// The runtime's worker count for `command`: `None` is tokio's default of
+/// one per CPU, which the long-lived `proxy` and `serve-remote` servers
+/// keep, since they serve many sessions. A `WORKER_THREADS_ENV` value that
+/// is not a positive integer is ignored, with a warning.
+fn runtime_worker_threads(command: &Commands, env_value: Option<&str>) -> Option<usize> {
+    if let Some(value) = env_value {
+        match value.trim().parse::<usize>() {
+            Ok(workers) if workers > 0 => return Some(workers),
+            _ => say_before_the_agent_starts(&format!(
+                "ignoring {WORKER_THREADS_ENV}={value:?}: not a positive integer"
+            )),
+        }
+    }
+    matches!(command, Commands::RawTlsMitmLaunch { .. }).then_some(RAW_MITM_LAUNCH_WORKER_THREADS)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
@@ -1624,6 +1658,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             error.exit();
         }
     };
+    let env_workers = std::env::var(WORKER_THREADS_ENV).ok();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all();
+    if let Some(workers) = runtime_worker_threads(&cli.command, env_workers.as_deref()) {
+        runtime.worker_threads(workers);
+    }
+    runtime.build()?.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Kept alive until the process ends; the launches below drop it before
     // `process::exit`, which runs no destructor, so the file gets their last
     // records.
@@ -1894,6 +1938,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             drop(logging_guard);
             std::process::exit(exit_code);
         }
+        Commands::ColdCacheLedger {
+            action: ColdCacheLedgerAction::Report { state_dir, json },
+        } => {
+            run_cold_cache_ledger_report(&state_dir, json)?;
+        }
         Commands::AccountCacheSimulator {
             config,
             listen,
@@ -2124,6 +2173,91 @@ fn serve_remote_key_store() -> Option<(std::sync::Arc<dyn ah_proxy_ca_custody::C
         ),
         ah_proxy_ca_custody::CustodyPlatform::current().allows_key_file_fallback(),
     ))
+}
+
+/// `cold-cache-ledger` actions.
+#[derive(Subcommand)]
+enum ColdCacheLedgerAction {
+    /// Classify every turn of the ledger as the exporter does, and print the
+    /// turns per class, the cold turns by cause and the `new_prefix` turns an
+    /// earlier turn of the same session would explain. Read only; streams the
+    /// file, so it may run beside the proxy.
+    Report {
+        /// The directory holding `cold-cache-ledger.jsonl` (for `serve-remote`,
+        /// its CA state directory).
+        #[arg(long = "state-dir")]
+        state_dir: PathBuf,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Print the cold-cache ledger report of `state_dir` (LOSS-AREQ4).
+fn run_cold_cache_ledger_report(
+    state_dir: &std::path::Path,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use llm_api_proxy::cold_cache_loss::{
+        COLD_CACHE_LEDGER_FILE, CacheLifetimeTable, REPORT_LOOKBACK_TURNS, TURN_CLASSES,
+        report_ledger,
+    };
+    let path = state_dir.join(COLD_CACHE_LEDGER_FILE);
+    let file = std::fs::File::open(&path)
+        .map_err(|error| format!("open the cold-cache ledger {}: {error}", path.display()))?;
+    let report = report_ledger(std::io::BufReader::new(file), CacheLifetimeTable::default())
+        .map_err(|error| format!("cold-cache ledger {}: {error:#}", path.display()))?;
+    // The report is the command's output, not a log line: it is written to
+    // stdout through `std::io::Write` (specs/Logging-Guidelines.md, "A failed
+    // write to stdout or stderr is not a panic").
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    if json {
+        text = serde_json::to_string_pretty(&report)?;
+        text.push('\n');
+    } else {
+        let count = |counts: &std::collections::BTreeMap<&str, u64>, class: &str| {
+            counts.get(class).copied().unwrap_or_default()
+        };
+        writeln!(text, "ledger: {}", path.display())?;
+        writeln!(
+            text,
+            "entries: {}  sessions: {}",
+            report.entries, report.sessions
+        )?;
+        writeln!(text, "turns by class:")?;
+        for class in TURN_CLASSES {
+            writeln!(text, "  {class:<18} {}", count(&report.classified, class))?;
+        }
+        writeln!(text, "cold turns by cause:")?;
+        if report.cold_by_cause.is_empty() {
+            writeln!(text, "  (none)")?;
+        }
+        for (cause, totals) in &report.cold_by_cause {
+            writeln!(
+                text,
+                "  {cause:<18} {} turns, {} cache-write tokens",
+                totals.turns, totals.write_tokens
+            )?;
+        }
+        writeln!(
+            text,
+            "new_prefix turns that extend one of the {} served turns before the immediately \
+             preceding one: {} (a lower bound)",
+            REPORT_LOOKBACK_TURNS - 1,
+            report.new_prefix_with_an_earlier_match
+        )?;
+        writeln!(text, "  classified against that earlier turn instead:")?;
+        for class in TURN_CLASSES {
+            writeln!(
+                text,
+                "    {class:<16} {}",
+                count(&report.new_prefix_reclassified, class)
+            )?;
+        }
+    }
+    std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())?;
+    Ok(())
 }
 
 /// `serve-remote` maintenance actions.
@@ -2796,7 +2930,7 @@ fn say_before_the_agent_starts(line: &str) {
 /// Handle exposed by [`NotificationSocketServer`] for graceful shutdown
 /// from outside the task that owns `server.run()`.
 struct NotificationSocketServerShutdown {
-    shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shutdown: tokio_util::sync::CancellationToken,
     client_tracker: TaskTracker,
 }
 
@@ -4006,7 +4140,7 @@ async fn run_raw_tls_mitm_launch(
         }
         let event_tx = server.event_sender();
         let shutdown_handle = NotificationSocketServerShutdown {
-            shutdown_flag: server.shutdown_flag(),
+            shutdown: server.shutdown_token(),
             client_tracker: server.client_tracker(),
         };
         let join = tokio::spawn(async move {
@@ -4563,7 +4697,7 @@ async fn run_raw_tls_mitm_launch(
         }
     }
     if let Some((shutdown_handle, server_join)) = notification_server_handle {
-        shutdown_handle.shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        shutdown_handle.shutdown.cancel();
         shutdown_handle.client_tracker.close();
         if let Err(error) = tokio::time::timeout(
             RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT,
@@ -13165,6 +13299,43 @@ timeline:
             0,
             "timed-out capture task must be aborted"
         );
+    }
+
+    /// AD-AREQ9 (R7): the per-session capture wrapper runs two runtime
+    /// workers, the long-lived servers keep one per CPU, and the override
+    /// applies to every subcommand when it is a positive integer.
+    #[test]
+    fn the_capture_launch_runs_two_workers_unless_overridden() {
+        let launch = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--",
+            "true",
+        ])
+        .expect("parse raw-tls-mitm-launch")
+        .command;
+        let server = Cli::try_parse_from(["llm-api-proxy", "proxy"]).expect("parse proxy").command;
+
+        assert_eq!(runtime_worker_threads(&launch, None), Some(2));
+        assert_eq!(runtime_worker_threads(&server, None), None);
+        assert_eq!(runtime_worker_threads(&launch, Some("32")), Some(32));
+        assert_eq!(runtime_worker_threads(&server, Some(" 4 ")), Some(4));
+        for ignored in ["0", "-1", "many", ""] {
+            assert_eq!(
+                runtime_worker_threads(&launch, Some(ignored)),
+                Some(2),
+                "{ignored:?}"
+            );
+            assert_eq!(
+                runtime_worker_threads(&server, Some(ignored)),
+                None,
+                "{ignored:?}"
+            );
+        }
     }
 
     /// RAR1: the account cache-affinity flags parse, build a rewriter and a

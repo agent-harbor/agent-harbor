@@ -6,7 +6,7 @@
     {
       "pool": "any",
       "label": "Any",
-      "compute": 31.6,
+      "compute": 28.6,
       "inference": 24,
       "backlog": 32,
       "operator": 19,
@@ -28,7 +28,7 @@
     }
   ],
   "total": {
-    "compute": 31.6,
+    "compute": 28.6,
     "inference": 24,
     "backlog": 32,
     "operator": 19,
@@ -71,15 +71,15 @@
   },
   "fleet": {
     "machines": {
-      "room": 2,
-      "ok": 4,
+      "room": 4,
+      "ok": 2,
       "full": 0,
       "unknown": 0,
       "offline": 0,
       "executors": [
         {
           "name": "build-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "build-02",
@@ -91,7 +91,7 @@
         },
         {
           "name": "mac-01",
-          "status": "ok"
+          "status": "room"
         },
         {
           "name": "gpu-01",
@@ -114,5 +114,10 @@
       "ready": 11,
       "waiting_on_operator": 10
     }
+  },
+  "away_waste": {
+    "away_nights": 7,
+    "compute": 192.714,
+    "inference": 187.714
   }
 }

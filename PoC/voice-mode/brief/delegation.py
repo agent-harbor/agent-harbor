@@ -350,8 +350,9 @@ def run_session(url: str, q: dict, summary: str, work: Path) -> dict:
     return rec
 
 
-def acquire_lock(log) -> None:
-    """The shared-GPU mutex of the R6/C9 tracks: mkdir, retried every minute."""
+def acquire_lock(log, track: str = TRACK) -> None:
+    """The shared-GPU mutex of the R6/C9 tracks: mkdir, retried every minute;
+    the owner file names `track`."""
     while True:
         try:
             LOCK.mkdir()
@@ -360,7 +361,7 @@ def acquire_lock(log) -> None:
                 "waiting a minute")
             time.sleep(60)
             continue
-        LOCK_OWNER.write_text(f"{TRACK} {dt.datetime.now().astimezone().isoformat(timespec='seconds')} pid {os.getpid()}\n")
+        LOCK_OWNER.write_text(f"{track} {dt.datetime.now().astimezone().isoformat(timespec='seconds')} pid {os.getpid()}\n")
         log("gpu2 lock taken")
         return
 
@@ -470,11 +471,9 @@ def support(client: Client, sources: str, claim: str) -> dict:
 
 
 def sources_of(rec: dict, part: str) -> str:
-    """What the talker knew when it said reply `part` (c9_delegation.md, "Sources")."""
-    parts = [f"[instructions]\n{rec['instructions']}", f"[call brief summary]\n{rec['brief_item']}"]
-    if part == "r2":
-        parts.append(f"[finding]\n{rec['finding_item']}")
-    return "\n\n".join(parts)
+    """What the talker knew when it said reply `part` (c9_delegation.md,
+    "Sources"): check_c9_results.sources_text, so judge and checker agree."""
+    return c9.sources_text(rec, part)
 
 
 def judge_main(args) -> int:

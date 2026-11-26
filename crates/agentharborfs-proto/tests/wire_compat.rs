@@ -175,3 +175,34 @@ fn v2_lists_carry_the_genesis_facts_in_new_variants() {
     assert_ne!(bytes[0], SELECTOR_SNAPSHOT_LIST);
     assert_eq!(Response::from_ssz_bytes(&bytes).unwrap(), snapshots);
 }
+
+/// `snapshot.delete` is additive (§ Versioning): its request and reply are
+/// variants appended after every existing one, so no earlier selector moves
+/// (the pre-WA3b `branch.delete` request keeps its selector 8, its reply its
+/// layout), and both round-trip.
+#[test]
+fn snapshot_delete_is_appended_to_both_unions() {
+    const SELECTOR_BRANCH_DELETE_REQUEST: u8 = 8;
+    let delete = Request::branch_delete("1111222233334444".to_string(), false);
+    assert_eq!(delete.as_ssz_bytes()[0], SELECTOR_BRANCH_DELETE_REQUEST);
+
+    let request = Request::snapshot_delete("abcdef".to_string());
+    let bytes = request.as_ssz_bytes();
+    let endpoint = Request::branch_endpoint("1111222233334444".to_string()).as_ssz_bytes();
+    assert_eq!(
+        bytes[0],
+        endpoint[0] + 1,
+        "the request variant follows branch.endpoint"
+    );
+    assert_eq!(Request::from_ssz_bytes(&bytes).unwrap(), request);
+
+    let reply = Response::snapshot_delete(b"abcdef".to_vec(), 42);
+    let reply_bytes = reply.as_ssz_bytes();
+    let last_before = Response::snapshot_list_reply(true, Vec::new()).as_ssz_bytes();
+    assert_eq!(
+        reply_bytes[0],
+        last_before[0] + 1,
+        "the reply follows snapshot.list v2"
+    );
+    assert_eq!(Response::from_ssz_bytes(&reply_bytes).unwrap(), reply);
+}

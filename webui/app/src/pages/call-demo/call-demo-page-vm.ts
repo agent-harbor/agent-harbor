@@ -1,0 +1,145 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The staged agent-call page's view-model (VUC-D1.6): the staging choices
+ * (urgent call or call request, the delay before it rings, which talker),
+ * and everything the call server reports, as signals for the view.
+ */
+
+import { createSignal } from 'solid-js';
+import type {
+  CallDemoClient,
+  CallDemoEvent,
+  CallDemoKind,
+  CallDemoPhase,
+  CallDemoRing,
+  CallDemoTalker,
+} from '~/lib/voice/call-demo-client';
+import type { CallPanelEntry, CallPanelTiming } from '~/components/call/CallPanel';
+
+export type CallDemoClientFactory = (onEvent: (event: CallDemoEvent) => void) => CallDemoClient;
+
+const MAX_ERRORS = 5;
+
+export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
+  const [phase, setPhase] = createSignal<CallDemoPhase>('connecting');
+  const [ring, setRing] = createSignal<CallDemoRing | null>(null);
+  const [callState, setCallState] = createSignal<string>('connecting');
+  const [entries, setEntries] = createSignal<CallPanelEntry[]>([]);
+  const [timings, setTimings] = createSignal<CallPanelTiming[]>([]);
+  const [decisions, setDecisions] = createSignal<{ turn: number; text: string }[]>([]);
+  const [brief, setBrief] = createSignal('');
+  const [endedReason, setEndedReason] = createSignal<string | undefined>(undefined);
+  const [errors, setErrors] = createSignal<string[]>([]);
+  const [talkerInCall, setTalkerInCall] = createSignal<CallDemoTalker>('minicpm');
+  const [kind, setKind] = createSignal<CallDemoKind>('urgent');
+  const [talker, setTalker] = createSignal<CallDemoTalker>('minicpm');
+  const [delay, setDelay] = createSignal(0);
+
+  const onEvent = (event: CallDemoEvent) => {
+    switch (event.type) {
+      case 'phase':
+        setPhase(event.phase);
+        break;
+      case 'ring':
+        // A new call: a clean view.
+        setRing(event);
+        setBrief(event.brief);
+        setTalkerInCall(event.talker);
+        setEntries([]);
+        setTimings([]);
+        setDecisions([]);
+        setEndedReason(undefined);
+        setCallState('connecting');
+        break;
+      case 'state':
+        setCallState(event.state);
+        break;
+      case 'transcript':
+        setEntries(list => [
+          ...list,
+          {
+            type: 'transcript',
+            role: event.role,
+            turn: event.turn,
+            text: event.text,
+            interrupted: event.interrupted ?? false,
+          },
+        ]);
+        break;
+      case 'finding':
+        setEntries(list => [...list, { type: 'finding', turn: event.turn, text: event.text }]);
+        break;
+      case 'timing':
+        setTimings(list => [...list, { turn: event.turn, what: event.what, secs: event.secs }]);
+        break;
+      case 'decision':
+        setDecisions(list => [...list, { turn: event.turn, text: event.text }]);
+        break;
+      case 'ended':
+        setEndedReason(event.reason);
+        setCallState('ended');
+        break;
+      case 'error':
+        setErrors(list => [...list, event.message].slice(-MAX_ERRORS));
+        break;
+      default:
+        break;
+    }
+  };
+
+  const client = makeClient(onEvent);
+
+  return {
+    phase,
+    ring,
+    callState,
+    entries,
+    timings,
+    decisions,
+    brief,
+    endedReason,
+    errors,
+    talkerInCall,
+    kind,
+    setKind,
+    talker,
+    setTalker,
+    delay,
+    setDelay,
+    stage: () => client.stage({ kind: kind(), delaySeconds: delay(), talker: talker() }),
+    answer: () => client.answer(),
+    decline: () => client.decline(),
+    later: () => client.later(),
+    textMe: () => client.textMe(),
+    hangup: () => client.hangup(),
+    dispose: () => client.close(),
+  };
+}
+
+export type CallDemoPageVM = ReturnType<typeof createCallDemoPageVM>;
+
+/**
+ * The call server's WebSocket: the page's own origin (on m1-mini the call
+ * server serves this page itself), or `?server=` when it is a ws:// or wss://
+ * URL; anything else is ignored.
+ */
+export function callDemoServerUrl(location: {
+  protocol: string;
+  host: string;
+  search: string;
+}): string {
+  const override = new URLSearchParams(location.search).get('server');
+  if (override && /^wss?:\/\//.test(override)) return override;
+  return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/call-demo/ws`;
+}
+
+/**
+ * Labs pages exist in development builds and in a build made with
+ * VITE_AH_LABS=1 (the staged demo's bundle); never in the hub's WebUI, whose
+ * Labs area is decided with D2 (gap G3).
+ */
+export function labsEnabled(env: { DEV?: boolean; VITE_AH_LABS?: string }): boolean {
+  return Boolean(env.DEV) || env.VITE_AH_LABS === '1';
+}

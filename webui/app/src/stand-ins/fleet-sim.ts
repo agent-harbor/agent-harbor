@@ -15,14 +15,18 @@
  *   is answered.
  * - Tokens: each working session burns about 280 tok/s with per-session
  *   noise; bursts of 1.6× come and go.
- * - CPU per machine: a base load plus a share per session (the scenario's
- *   cost) with slow noise; past saturation the excess is CPU pressure (PSI).
+ * - CPU per machine: a base load plus a share per working session (the
+ *   scenario's cost; a session waiting for input idles at a sixth of it)
+ *   with slow noise; past saturation the excess is CPU pressure (PSI).
  *   Every so often a machine drops offline for a few minutes and comes back.
  */
 
 import { createSignal } from 'solid-js';
 
-import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import {
+  cpuDemand,
+  type ExecutorCpu,
+} from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
 import { cpuStat, type CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 import type {
   ActivityFrame,
@@ -189,7 +193,9 @@ const PARAMS: Record<SimScenario, Params> = {
     answerMedianMin: 12,
     answerSigma: 0.7,
     sessionCost: 0.12,
-    machines: MACHINES,
+    // At its end state the fleet rents nothing: the five owned machines
+    // (`idleRented` adds rent-01, idling, so that story counts six).
+    machines: MACHINES.slice(0, 5),
     away: false,
     readyBase: 14,
     accounts: 6,
@@ -269,7 +275,12 @@ export interface FleetSim {
   /** Each executor's busy cores and sessions, recorded every minute (the last hour). */
   executorSamples(): Array<{
     t: number;
-    rows: Array<{ executor: string; busy_cores: number | null; sessions: number }>;
+    rows: Array<{
+      executor: string;
+      busy_cores: number | null;
+      pressure: number | null;
+      sessions: number;
+    }>;
   }>;
   /** The scenario's machines. */
   machines(): Array<{ name: string; cores: number }>;
@@ -298,9 +309,28 @@ export interface SimState {
 }
 
 export function createFleetSim(
-  options: { scenario?: SimScenario; seed?: number; start?: number } = {},
+  options: {
+    scenario?: SimScenario;
+    seed?: number;
+    start?: number;
+    /** The rented machine idles, billing (a `release.*` remedy), whatever the scenario. */
+    idleRented?: boolean;
+  } = {},
 ): FleetSim {
-  const p = PARAMS[options.scenario ?? 'busy'];
+  const base = PARAMS[options.scenario ?? 'busy'];
+  // An idling rented machine joins a fleet that has none, so the count says six.
+  const rented = MACHINES.find(m => m.name.startsWith('rent-'))!;
+  const p: Params =
+    options.idleRented === undefined
+      ? base
+      : {
+          ...base,
+          idleRented: options.idleRented,
+          machines:
+            options.idleRented && !base.machines.includes(rented)
+              ? [...base.machines, rented]
+              : base.machines,
+        };
   const rnd = prng(options.seed ?? 7);
   const gauss = () => {
     const u = Math.max(1e-9, rnd());
@@ -337,6 +367,9 @@ export function createFleetSim(
 
   const online = (i: number) => offlineUntil[i]! <= t;
   const load = (i: number) => sessions.filter(s => s.machine === i).length;
+  /** The CPU a machine's sessions use, in working sessions: a waiting one idles at a sixth. */
+  const cpuSessions = (i: number) =>
+    sessions.reduce((n, s) => n + (s.machine !== i ? 0 : s.waiting ? 1 / 6 : 1), 0);
 
   function step() {
     t += 1000;
@@ -427,6 +460,7 @@ export function createFleetSim(
         rows: sim.executors().map(e => ({
           executor: e.executor,
           busy_cores: e.online ? e.cpu_util * e.cores : null,
+          pressure: e.online ? cpuDemand(e).pressure : null,
           sessions: load(p.machines.findIndex(m => m.name === e.executor)),
         })),
       });
@@ -464,7 +498,7 @@ export function createFleetSim(
     },
     executors() {
       return p.machines.map((m, i) => {
-        const n = load(i);
+        const n = cpuSessions(i);
         const demand = 0.08 + n * p.sessionCost * (16 / m.cores) + noise[i]!;
         const util = Math.min(1, Math.max(0.02, demand));
         const psi = Math.max(0, Math.min(1, demand - 0.97));
@@ -552,6 +586,8 @@ export function createSimFleetPulseServices(
     seed?: number;
     speed?: number;
     navigate?: (path: string) => void;
+    /** The rented machine idles (a `release.*` remedy), whatever the scenario. */
+    idleRented?: boolean;
     /**
      * A server of today: the activity stream, the inbox, the executor count
      * and the account limits are served; the balance, its history, the
@@ -563,6 +599,7 @@ export function createSimFleetPulseServices(
   const sim = createFleetSim({
     ...(options.scenario ? { scenario: options.scenario } : {}),
     ...(options.seed !== undefined ? { seed: options.seed } : {}),
+    ...(options.idleRented !== undefined ? { idleRented: options.idleRented } : {}),
   });
   const speed = options.speed ?? 1;
   const sinks = new Set<ActivitySink>();
@@ -639,9 +676,17 @@ export function createSimFleetPulseServices(
         steps: attentionSteps(sim, scenario, Math.min(hours, 24 * 31)),
       });
     },
-    // Accepting the away-hours remedy opens a Manager conversation (Away-Hours.md).
+    // Accepting the away-hours or the hunting remedy opens a Manager
+    // conversation (Away-Hours.md; Backlog-Remedies.md § Hunt).
     acceptRemedy: remedy =>
-      ready({ href: remedy.action === 'operator.away_work' ? '/c/conv-away-hours' : remedy.href }),
+      ready({
+        href:
+          remedy.action === 'operator.away_work'
+            ? '/c/conv-away-hours'
+            : remedy.action === 'backlog.hunt'
+              ? '/c/conv-issue-hunting'
+              : remedy.href,
+      }),
     tokensByModel: (from, to) => {
       if (today) return gap('by-model');
       const h = sim.history();
@@ -679,6 +724,13 @@ export function createSimFleetPulseServices(
           points: samples.map(s => {
             const r = s.rows.find(x => x.executor === m.name)!;
             return { t: s.t, v: r.busy_cores === null ? null : r.busy_cores / m.cores };
+          }),
+          load: samples.map(s => {
+            const r = s.rows.find(x => x.executor === m.name)!;
+            return {
+              t: s.t,
+              v: r.busy_cores === null ? null : r.busy_cores / m.cores + (r.pressure ?? 0),
+            };
           }),
           sessions: samples.map(s => ({
             t: s.t,
