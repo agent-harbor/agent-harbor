@@ -549,14 +549,14 @@ async fn land_never_forces_or_skips_hooks() {
 
     // 1. A running session is not landed.
     let run = env.land(&["session_landR", "--checkout", co], &mut log).await;
-    assert_eq!(run.status, 8, "{}", run.stderr);
+    assert_eq!(run.status, 10, "{}", run.stderr);
     assert_eq!(run.json()["refusal"], "session_not_stopped");
 
     // 2. The gate fails: refused at `gates`, nothing pushed, the checkout
     //    back on agents with the work branch kept.
     write(Path::new(&format!("{co}.gate-fail")), "");
     let run = env.land(&["session_landA", "--checkout", co], &mut log).await;
-    assert_eq!(run.status, 8, "{}", run.stderr);
+    assert_eq!(run.status, 10, "{}", run.stderr);
     let answer = run.json();
     assert_eq!(answer["status"], "refused");
     assert_eq!(answer["refusal"], "hook_failed");
@@ -602,7 +602,7 @@ async fn land_never_forces_or_skips_hooks() {
         ),
     );
     let run = env.land(&["session_landA", "--checkout", co], &mut log).await;
-    assert_eq!(run.status, 8, "{}", run.stderr);
+    assert_eq!(run.status, 10, "{}", run.stderr);
     let answer = run.json();
     assert_eq!(answer["refusal"], "non_fast_forward", "{answer}");
     assert_eq!(
@@ -670,14 +670,14 @@ async fn land_never_forces_or_skips_hooks() {
     // 5. Landing it again: nothing to land, nothing pushed.
     let runs_before = gate_runs(&checkout);
     let run = env.land(&["session_landA", "--checkout", co], &mut log).await;
-    assert_eq!(run.status, 8);
+    assert_eq!(run.status, 10);
     assert_eq!(run.json()["refusal"], "nothing_to_land");
     assert_eq!(gate_runs(&checkout), runs_before, "no push attempted");
     assert_eq!(tip(&bare, "agents"), landed);
 
     // 6. A conflicting branch: refused at integrate, the merge aborted.
     let run = env.land(&["session_landC", "--checkout", co], &mut log).await;
-    assert_eq!(run.status, 8);
+    assert_eq!(run.status, 10);
     assert_eq!(run.json()["refusal"], "merge_conflict");
     assert_eq!(current_branch(&checkout), "agents");
     assert!(
@@ -696,11 +696,11 @@ async fn land_never_forces_or_skips_hooks() {
             &mut log,
         )
         .await;
-    assert_eq!(run.status, 8);
+    assert_eq!(run.status, 10);
     assert_eq!(run.json()["refusal"], "pr_only_branch");
     git(&checkout, &["config", "remote.origin.mirror", "true"]);
     let run = env.land(&["session_landA", "--checkout", co], &mut log).await;
-    assert_eq!(run.status, 8);
+    assert_eq!(run.status, 10);
     assert_eq!(run.json()["refusal"], "mirror_remote");
     git(&checkout, &["config", "--unset", "remote.origin.mirror"]);
     // A forcing push refspec in the remote's configuration is not used.
@@ -727,7 +727,7 @@ async fn land_never_forces_or_skips_hooks() {
     // not a commit hook refusing.
     write(&checkout.join("race.txt"), "untracked\n");
     let run = env.land(&["session_landC", "--checkout", co], &mut log).await;
-    assert_eq!(run.status, 8, "{}", run.stdout);
+    assert_eq!(run.status, 10, "{}", run.stdout);
     assert_eq!(run.json()["refusal"], "checkout_dirty", "{}", run.stdout);
     assert_eq!(current_branch(&checkout), "agents");
     assert_eq!(tip(&bare, "agents"), landed);
@@ -864,7 +864,7 @@ async fn land_applies_patch_bundle_on_fleet_host() {
             &mut log,
         )
         .await;
-    assert_eq!(run.status, 8, "{}", run.stderr);
+    assert_eq!(run.status, 10, "{}", run.stderr);
     assert_eq!(run.json()["refusal"], "bundle_repo_mismatch");
     // A file that is not format-patch output is refused.
     let not_a_patch = format!("{issue}.engine-notapatch.patch");
@@ -1017,7 +1017,7 @@ async fn land_applies_patch_bundle_on_fleet_host() {
             &mut log,
         )
         .await;
-    assert_eq!(run.status, 8, "{}", run.stdout);
+    assert_eq!(run.status, 10, "{}", run.stdout);
     assert_eq!(
         run.json()["refusal"],
         "patch_does_not_apply",
