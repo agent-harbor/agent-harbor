@@ -235,7 +235,10 @@ fn a_pinned_manager_keeps_its_executor() {
         let request = |settings, executor: Option<&str>| {
             ah_rest_server::manager_fresh_spawn::manager_task_request(
                 &choice,
-                "/var/lib/ah/manager-workdir",
+                ah_rest_server::manager_fresh_spawn::FixedDir {
+                    path: "/var/lib/ah/manager-workdir",
+                    unpinned_runs_here: false,
+                },
                 executor,
                 "evaluate".to_string(),
                 "evaluation",
