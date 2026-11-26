@@ -3921,6 +3921,119 @@ async fn the_hub_claims_a_direct_sessions_item_at_its_origin() {
     assert_eq!(relay.hub.holder(&item), None, "and nothing on the hub");
 }
 
+/// How long the inbox stream takes to send a claim's change when it is woken:
+/// well within its `SAFETY_INTERVAL` (30 s), after which it would re-read
+/// without being woken.
+const STREAM_WOKEN: Duration = Duration::from_secs(10);
+
+/// An open `GET /api/v1/inbox/events` stream, read frame by frame.
+struct InboxStream {
+    response: reqwest::Response,
+    buffer: String,
+}
+
+impl InboxStream {
+    /// The stream of the server at `url`, past its first frame (`resync`).
+    async fn open(url: &str) -> Self {
+        let response = reqwest::get(format!("{url}/api/v1/inbox/events"))
+            .await
+            .expect("GET /api/v1/inbox/events");
+        assert!(response.status().is_success(), "{}", response.status());
+        let mut stream = Self {
+            response,
+            buffer: String::new(),
+        };
+        let (event, data) = stream.frame().await;
+        assert_eq!(event, "resync", "the stream starts with a resync: {data}");
+        stream
+    }
+
+    /// The next frame with an `event`, as its event and its `data`.
+    async fn frame(&mut self) -> (String, serde_json::Value) {
+        loop {
+            if let Some(end) = self.buffer.find("\n\n") {
+                let block: String = self.buffer.drain(..end + 2).collect();
+                let mut event = String::new();
+                let mut data = String::new();
+                for line in block.lines() {
+                    if let Some(value) = line.strip_prefix("event:") {
+                        event = value.trim().to_string();
+                    } else if let Some(value) = line.strip_prefix("data:") {
+                        data.push_str(value.trim());
+                    }
+                }
+                if !event.is_empty() {
+                    return (event, serde_json::from_str(&data).expect("a JSON frame"));
+                }
+                continue;
+            }
+            let chunk = self.response.chunk().await.expect("bytes").expect("the stream stays open");
+            self.buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+        }
+    }
+
+    /// The first `changed` frame naming a change of `item`'s claim within
+    /// `limit`, or `None`.
+    async fn claim_change(&mut self, item: &str, limit: Duration) -> Option<serde_json::Value> {
+        tokio::time::timeout(limit, async {
+            loop {
+                let (event, data) = self.frame().await;
+                let names_item = data["claims"]
+                    .as_array()
+                    .is_some_and(|claims| claims.iter().any(|claimed| claimed == item));
+                if event == "changed" && names_item {
+                    return data;
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+}
+
+/// FM25 S3b with Hub Hot-Path Performance HHP-M3 (`specs/REST-Service/API.md`
+/// § The inbox stream: "each fleet server's own stream covers its own"; §
+/// Claim an inbox item, the relay to a direct session's origin). A claim on a
+/// direct session's item posted to the hub is taken at the origin, and the
+/// origin's inbox stream says so at once, as for a claim taken there: a
+/// `changed` frame naming the item's claim, for the claim and for its
+/// release. The hub's stream names no claim of the item: the hub holds none.
+///
+/// @spec specs/REST-Service/API.md#inbox-stream
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relayed_claim_wakes_the_origins_inbox_stream_and_not_the_hubs() {
+    let relay = ClaimRelay::start(None).await;
+    let item = relay.item.clone();
+    let claimant = "evaluation-scheduler:one";
+    let mut origin = InboxStream::open(&relay.origin.url).await;
+    let mut hub = InboxStream::open(&relay.hub.url).await;
+
+    let (status, body) = relay.hub.claim(&item, claimant).await;
+    assert_eq!(status, 200, "the origin's claim is relayed: {body}");
+    let claimed = origin.claim_change(&item, STREAM_WOKEN).await;
+    assert!(
+        claimed.is_some(),
+        "the origin's stream names the claim at once"
+    );
+
+    let (status, _) = relay.hub.release(&item, claimant).await;
+    assert_eq!(status, 204);
+    let released = origin.claim_change(&item, STREAM_WOKEN).await;
+    assert!(
+        released.is_some(),
+        "the origin's stream names the release at once"
+    );
+    assert_eq!(relay.origin.holder(&item), None);
+
+    assert_eq!(
+        hub.claim_change(&item, RELAY_QUIET * 2).await,
+        None,
+        "the hub's stream names no claim of the item: the hub holds none"
+    );
+    relay.upstream.shutdown();
+    relay.pool.shutdown();
+}
+
 /// FM25 S3b (daemon-channel kinds `claimItem` and `releaseClaim`, "the same
 /// session rule as for `prompt`"). The origin takes a relayed claim only for
 /// a session it sends that hub. The hub lists a second waiting session under
