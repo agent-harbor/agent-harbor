@@ -96,6 +96,10 @@ ah-badge-attribution = { workspace = true }
 # stand-in enrollment connection) and bridge a real recorder session socket over
 # it, proving the cross-machine leg of `--remote-via-daemon`.
 ah-connectivity = { workspace = true }
+# FM25 S3b: `tests/direct_upstream_m20.rs` runs a hub's and a daemon's
+# evaluation schedulers over a scripted Manager LLM
+# (`ah_manager_agent::decision::ScriptedManagerLlm`).
+ah-manager-agent = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-process-output = { workspace = true }
 # Badge M6 (D6): the same test's fetcher (see ah-badge-attribution above).

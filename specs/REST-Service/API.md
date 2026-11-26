@@ -2934,7 +2934,20 @@ loop's decision point and an agentic campaign manager all claim here.
     `releaseClaim`, § Daemon channel). The origin's answer is relayed
     unchanged. So the origin's own scheduler and every other scheduler see one
     claim. While no reverse stream of the origin is live, the answer is `503`
-    `{"code": "origin_unreachable"}`, and no claim is taken. ☐ Proposed, approval pending (FM25, 2026-11-24): this
+    `{"code": "origin_unreachable"}`, and no claim is taken. ☐ Proposed, approval pending (FM25, 2026-11-26): the
+    same holds for a renewal and a release. While the stream is down, a
+    renewal is answered `503` `{"code": "origin_unreachable"}` and renews
+    nothing, so the claim at the origin lapses at its `expiresAt` unless a
+    renewal reaches the origin after the stream returns (a scheduler takes
+    it as a renewal it could not get answered, "The claim is a lease"
+    above); a release is answered the same `503` and releases nothing, and
+    that claim lapses at the origin on its own. A relayed claim or release
+    the origin does not answer within 4 s is answered `503`
+    `{"code": "origin_no_answer"}`; the caller cannot tell whether it was
+    taken, and a claim taken so lapses at the origin unless renewed. This
+    server keeps no claim of its own for a direct session's item, so its
+    own scheduler claims, renews and releases the item at the origin in the
+    same way. ☐ Proposed, approval pending (FM25, 2026-11-24): this
     server authorizes the caller itself (above) before it relays. The origin
     answers the relayed request as it answers a relayed prompt: as for a
     local caller that presents no credential, trusting the reverse stream it

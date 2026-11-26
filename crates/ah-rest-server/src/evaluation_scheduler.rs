@@ -798,6 +798,66 @@ fn claim_ms(claim: &ah_rest_api_contract::InboxClaim) -> u64 {
     unix_ms(claim.expires_at)
 }
 
+/// Where an item is claimed and its decision delivered when that is not this
+/// server's own claims ([`ManagerItemEvaluator::remote_site`]).
+#[derive(Debug, Clone)]
+enum RemoteSite {
+    /// A connected server, by its catalog name ([`WaitingItem::server`]):
+    /// its claim route and its `manager-decision` route.
+    Server(String),
+    /// The origin of a direct session this server holds by upload, reached
+    /// down its reverse stream (`claimItem`, `releaseClaim`,
+    /// `managerDecision`).
+    Origin { org_id: String, device_id: String },
+}
+
+impl std::fmt::Display for RemoteSite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Server(server) => f.write_str(server),
+            Self::Origin { device_id, .. } => write!(f, "the session's origin {device_id}"),
+        }
+    }
+}
+
+/// A relayed claim's answer as the claim route's: `200` with the claim, `409`
+/// with the claim another holds; any other answer (the item is not waiting
+/// there, the session is not sent here) is an error.
+fn origin_claim_outcome(
+    answer: ah_rest_api_contract::DaemonDiffAnswer,
+) -> anyhow::Result<InboxClaimOutcome> {
+    let claim = || {
+        serde_json::from_value::<ah_rest_api_contract::InboxClaim>(answer.body.clone())
+            .map_err(|error| anyhow::anyhow!("the origin's claim could not be read: {error}"))
+    };
+    match answer.status {
+        200 => Ok(InboxClaimOutcome::Claimed(claim()?)),
+        409 => Ok(InboxClaimOutcome::Held(claim()?)),
+        status => Err(anyhow::anyhow!(
+            "the origin answered the claim {status}: {}",
+            answer.body
+        )),
+    }
+}
+
+/// A relayed decision's answer as the `manager-decision` route's: `200` is
+/// the owner's verdict, `409` its refusal; any other answer is an error.
+fn origin_decision_answer(
+    answer: ah_rest_api_contract::DaemonDiffAnswer,
+) -> Result<ManagerDecisionAnswer, String> {
+    let unreadable =
+        |error: serde_json::Error| format!("the origin's answer could not be read: {error}");
+    match answer.status {
+        200 => serde_json::from_value(answer.body)
+            .map(ManagerDecisionAnswer::Answered)
+            .map_err(unreadable),
+        409 => serde_json::from_value(answer.body)
+            .map(ManagerDecisionAnswer::Refused)
+            .map_err(unreadable),
+        status => Err(format!("the origin answered {status}: {}", answer.body)),
+    }
+}
+
 /// What an evaluation made, and how long the Manager's decision took when it
 /// was asked for one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -834,48 +894,116 @@ impl ManagerItemEvaluator {
         })
     }
 
-    /// Claim `item` on its owning server `server`, within
-    /// [`crate::inbox::FLEET_INBOX_TIMEOUT`].
-    async fn claim_on(
-        &self,
-        server: &str,
-        item: &WaitingItem,
-    ) -> anyhow::Result<InboxClaimOutcome> {
-        let upstream = self.upstream(server)?;
-        match tokio::time::timeout(
-            crate::inbox::FLEET_INBOX_TIMEOUT,
-            upstream.claim_item(server, &item.id, &self.claimant),
+    /// Where `item`'s claim is taken and its decision delivered when that is
+    /// not this server's own claims: its owning server for another server's
+    /// item, or, for this server's direct session (held by upload), the
+    /// session's origin, down its reverse stream (`specs/Manager-Agent.md`
+    /// § The evaluation scheduler, "Sessions on other servers": "The claim
+    /// of a direct session's item is taken at the session's origin"). So
+    /// the origin's own scheduler and this one never both decide the item.
+    /// `None` for an item claimed and delivered here.
+    async fn remote_site(&self, item: &WaitingItem) -> anyhow::Result<Option<RemoteSite>> {
+        if let Some(server) = item.server.as_deref() {
+            return Ok(Some(RemoteSite::Server(server.to_string())));
+        }
+        let (org_id, _) = crate::inbox::default_inbox_scope(&self.state);
+        let direct = crate::handlers::direct_sessions::direct_session_in_org(
+            &self.state,
+            &org_id,
+            &item.session_id,
         )
         .await
-        {
-            Ok(Ok(outcome)) => Ok(outcome),
-            Ok(Err(error)) => Err(anyhow::anyhow!(
-                crate::error::ServerError::from(error).to_string()
-            )),
-            Err(_) => Err(anyhow::anyhow!(
-                "'{server}' did not answer the claim in time"
-            )),
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        Ok(direct.map(|direct| RemoteSite::Origin {
+            org_id,
+            device_id: direct.origin_device_id,
+        }))
+    }
+
+    /// Claim `item` at `site`, within [`crate::inbox::FLEET_INBOX_TIMEOUT`].
+    async fn claim_on(
+        &self,
+        site: &RemoteSite,
+        item: &WaitingItem,
+    ) -> anyhow::Result<InboxClaimOutcome> {
+        match site {
+            RemoteSite::Server(server) => {
+                let upstream = self.upstream(server)?;
+                match tokio::time::timeout(
+                    crate::inbox::FLEET_INBOX_TIMEOUT,
+                    upstream.claim_item(server, &item.id, &self.claimant),
+                )
+                .await
+                {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(error)) => Err(anyhow::anyhow!(
+                        crate::error::ServerError::from(error).to_string()
+                    )),
+                    Err(_) => Err(anyhow::anyhow!(
+                        "'{server}' did not answer the claim in time"
+                    )),
+                }
+            }
+            RemoteSite::Origin { org_id, device_id } => {
+                match tokio::time::timeout(
+                    crate::inbox::FLEET_INBOX_TIMEOUT,
+                    self.state.daemon_channels.request_claim_item(
+                        org_id,
+                        device_id,
+                        &item.session_id,
+                        &item.id,
+                        &self.claimant,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(answer)) => origin_claim_outcome(answer),
+                    Ok(Err(error)) => Err(anyhow::anyhow!("{site}: {error}")),
+                    Err(_) => Err(anyhow::anyhow!("{site} did not answer the claim in time")),
+                }
+            }
         }
     }
 
-    /// Release this scheduler's own claim on `item_id` on `server`; another
+    /// Release this scheduler's own claim on `item` at `site`; another
     /// claimant's claim there is left alone (the owner ends the item's other
     /// claims). Best effort: a claim that is not released lapses there.
-    async fn release_on(&self, server: &str, item_id: &str) {
-        let Ok(upstream) = self.upstream(server) else {
-            return;
+    async fn release_on(&self, site: &RemoteSite, session_id: &str, item_id: &str) {
+        let released = match site {
+            RemoteSite::Server(server) => {
+                let Ok(upstream) = self.upstream(server) else {
+                    return;
+                };
+                matches!(
+                    tokio::time::timeout(
+                        crate::inbox::FLEET_INBOX_TIMEOUT,
+                        upstream.release_item_claim(server, item_id, &self.claimant),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
+            }
+            RemoteSite::Origin { org_id, device_id } => matches!(
+                tokio::time::timeout(
+                    crate::inbox::FLEET_INBOX_TIMEOUT,
+                    self.state.daemon_channels.request_release_claim(
+                        org_id,
+                        device_id,
+                        session_id,
+                        item_id,
+                        &self.claimant,
+                    ),
+                )
+                .await,
+                Ok(Ok(answer)) if answer.status == 204
+            ),
         };
-        let released = tokio::time::timeout(
-            crate::inbox::FLEET_INBOX_TIMEOUT,
-            upstream.release_item_claim(server, item_id, &self.claimant),
-        )
-        .await;
-        if !matches!(released, Ok(Ok(()))) {
-            tracing::warn!(item = %item_id, %server, "evaluation scheduler: could not release its claim on the owning server; it lapses there");
+        if !released {
+            tracing::warn!(item = %item_id, %site, "evaluation scheduler: could not release its claim where the item is claimed; it lapses there");
         }
     }
 
-    /// Keep the claim on `item` that `server` holds for this scheduler,
+    /// Keep the claim on `item` that `site` holds for this scheduler,
     /// taken at `taken_ms` and lapsing at `expires_ms` unless renewed: renew
     /// it halfway between each taking and its lapse, for as long as the
     /// evaluation runs, on this server's clock. Returns only when the claim
@@ -883,7 +1011,7 @@ impl ManagerItemEvaluator {
     /// renewed before it lapsed), with why.
     async fn keep_claim_on(
         &self,
-        server: &str,
+        site: &RemoteSite,
         item: &WaitingItem,
         mut taken_ms: u64,
         mut expires_ms: u64,
@@ -893,13 +1021,13 @@ impl ManagerItemEvaluator {
             let wait = (expires_ms.saturating_sub(taken_ms) / 2).max(MIN_RENEWAL_WAIT_MS);
             clock.sleep_until(at_ms(taken_ms.saturating_add(wait))).await;
             let asked_at = unix_ms(clock.now());
-            match self.claim_on(server, item).await {
+            match self.claim_on(site, item).await {
                 Ok(InboxClaimOutcome::Claimed(claim)) => {
                     taken_ms = asked_at;
                     expires_ms = claim_ms(&claim);
                 }
                 Ok(InboxClaimOutcome::Held(held)) => {
-                    return format!("the claim on {server} was taken by {}", held.claimant);
+                    return format!("the claim on {site} was taken by {}", held.claimant);
                 }
                 Err(error) => {
                     // Asked again halfway to the lapse, a second later at
@@ -907,10 +1035,10 @@ impl ManagerItemEvaluator {
                     taken_ms = asked_at;
                     if unix_ms(clock.now()) >= expires_ms {
                         return format!(
-                            "the claim on {server} could not be renewed before it lapsed: {error}"
+                            "the claim on {site} could not be renewed before it lapsed: {error}"
                         );
                     }
-                    tracing::warn!(item = %item.id, %server, %error, "evaluation scheduler: could not renew its claim on the owning server; retrying");
+                    tracing::warn!(item = %item.id, %site, %error, "evaluation scheduler: could not renew its claim where the item is claimed; retrying");
                 }
             }
         }
@@ -981,12 +1109,16 @@ impl ManagerItemEvaluator {
         // recorder reports it resumed; it is not decided again
         // (`specs/REST-Service/API.md` § Deliver a Manager decision, "An item
         // already answered").
-        if item.server.is_none()
-            && claims.decisions().answered(&item.id, item.request_id.as_deref())
-        {
+        let site = match self.remote_site(item).await {
+            Ok(site) => site,
+            Err(error) => {
+                return not_evaluated(format!("could not tell where the item is claimed: {error}"));
+            }
+        };
+        if site.is_none() && claims.decisions().answered(&item.id, item.request_id.as_deref()) {
             return not_evaluated("a decision was delivered to the item already".into());
         }
-        let evaluating = match item.server.as_deref() {
+        let evaluating = match &site {
             None => match claims.claim(&item.id, &self.claimant, now_ms) {
                 Ok(claim) => Evaluating {
                     now_ms,
@@ -996,7 +1128,7 @@ impl ManagerItemEvaluator {
                 },
                 Err(held) => return not_evaluated(format!("claimed by {}", held.claimant)),
             },
-            Some(server) => match self.claim_on(server, item).await {
+            Some(site) => match self.claim_on(site, item).await {
                 // The owner's claim is a lease, renewed while the Manager
                 // decides; the wait for the Manager is this server's own
                 // claim lifetime, as for its own items.
@@ -1007,24 +1139,27 @@ impl ManagerItemEvaluator {
                     remote_lease_ms: Some(claim_ms(&claim)),
                 },
                 Ok(InboxClaimOutcome::Held(held)) => {
-                    return not_evaluated(format!("claimed by {} on {server}", held.claimant));
+                    return not_evaluated(format!("claimed by {} on {site}", held.claimant));
                 }
                 Err(error) => {
                     return not_evaluated(format!(
-                        "the claim could not be taken on {server}: {error}"
+                        "the claim could not be taken on {site}: {error}"
                     ));
                 }
             },
         };
-        let outcome = match self.try_evaluate(item, planned, evaluating, &mut decision_time).await {
+        let outcome = match self
+            .try_evaluate(item, planned, evaluating, site.as_ref(), &mut decision_time)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
         };
-        match item.server.as_deref() {
+        match &site {
             None => {
                 claims.release(&item.id, &self.claimant);
             }
-            Some(server) => self.release_on(server, &item.id).await,
+            Some(site) => self.release_on(site, &item.session_id, &item.id).await,
         }
         Evaluated {
             outcome,
@@ -1037,6 +1172,7 @@ impl ManagerItemEvaluator {
         item: &WaitingItem,
         planned: PlannedEvaluation,
         evaluating: Evaluating,
+        site: Option<&RemoteSite>,
         decision_time: &mut Option<Duration>,
     ) -> anyhow::Result<EvaluationOutcome> {
         let Evaluating {
@@ -1168,10 +1304,8 @@ impl ManagerItemEvaluator {
         .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
         // A claim on the owning server is kept while the Manager decides.
         let kept = async {
-            match (item.server.as_deref(), remote_lease_ms) {
-                (Some(server), Some(lease)) => {
-                    self.keep_claim_on(server, item, now_ms, lease).await
-                }
+            match (site, remote_lease_ms) {
+                (Some(site), Some(lease)) => self.keep_claim_on(site, item, now_ms, lease).await,
                 _ => std::future::pending().await,
             }
         };
@@ -1233,16 +1367,16 @@ impl ManagerItemEvaluator {
         // to decide, and delivering too would decide the wait twice.
         // On the owning server the claim is asked for again: renewed if it
         // is still this scheduler's, refused if another took it.
-        let claim_held = match item.server.as_deref() {
+        let claim_held = match site {
             None => self
                 .state
                 .config
                 .inbox_claims
                 .holder(&item.id, decided_at)
                 .is_some_and(|claim| claim.claimant == self.claimant),
-            Some(server) => {
+            Some(site) => {
                 matches!(
-                    self.claim_on(server, item).await,
+                    self.claim_on(site, item).await,
                     Ok(InboxClaimOutcome::Claimed(_))
                 )
             }
@@ -1264,13 +1398,15 @@ impl ManagerItemEvaluator {
         // /api/v1/sessions/{id}/manager-decision` there), never a delivery
         // here, where the session is not held ("Sessions on other servers",
         // "Only the decision crosses the substrate").
-        if let Some(server) = item.server.as_deref() {
+        // A direct session held here by upload is delivered by its origin,
+        // down its reverse stream, where its claim was taken.
+        if let Some(site) = site {
             let ConsentDecision::Act(action) = &outcome.consent else {
                 return Ok(EvaluationOutcome::Deferred(
                     "the boundary deferred it".into(),
                 ));
             };
-            return Ok(self.deliver_on(server, item, action).await);
+            return Ok(self.deliver_on(site, item, action).await);
         }
         // Recorded beside the decisions other servers' schedulers deliver
         // here, so that none of them answers the item again while it is
@@ -1397,14 +1533,10 @@ impl ManagerItemEvaluator {
     /// session ran: only the decision is sent.
     async fn deliver_on(
         &self,
-        server: &str,
+        site: &RemoteSite,
         item: &WaitingItem,
         action: &ah_manager_agent::decision::ManagerAction,
     ) -> EvaluationOutcome {
-        let upstream = match self.upstream(server) {
-            Ok(upstream) => upstream,
-            Err(error) => return EvaluationOutcome::NotEvaluated(error.to_string()),
-        };
         let delivery = ManagerDecisionDelivery {
             item_id: item.id.clone(),
             request_id: item.request_id.clone(),
@@ -1414,31 +1546,59 @@ impl ManagerItemEvaluator {
             operation_id: Some(remote_operation_id(item)),
         };
         // A relaying hub waits up to its own answer timeout for the origin.
-        let answered = tokio::time::timeout(
-            crate::daemon_channel::DAEMON_ANSWER_TIMEOUT + crate::inbox::FLEET_INBOX_TIMEOUT,
-            upstream.deliver_manager_decision(server, &item.session_id, &delivery),
-        )
-        .await;
+        let within =
+            crate::daemon_channel::DAEMON_ANSWER_TIMEOUT + crate::inbox::FLEET_INBOX_TIMEOUT;
+        let answered: Result<ManagerDecisionAnswer, String> = match site {
+            RemoteSite::Server(server) => {
+                let upstream = match self.upstream(server) {
+                    Ok(upstream) => upstream,
+                    Err(error) => return EvaluationOutcome::NotEvaluated(error.to_string()),
+                };
+                match tokio::time::timeout(
+                    within,
+                    upstream.deliver_manager_decision(server, &item.session_id, &delivery),
+                )
+                .await
+                {
+                    Ok(Ok(answer)) => Ok(answer),
+                    Ok(Err(error)) => Err(crate::error::ServerError::from(error).to_string()),
+                    Err(_) => Err("no answer in time".to_string()),
+                }
+            }
+            // The origin makes the claim, wait and consent checks itself, as
+            // the hub's own route would relay them (`managerDecision`).
+            RemoteSite::Origin { org_id, device_id } => match tokio::time::timeout(
+                within,
+                self.state.daemon_channels.request_manager_decision(
+                    org_id,
+                    device_id,
+                    &item.session_id,
+                    delivery,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(answer)) => origin_decision_answer(answer),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("no answer in time".to_string()),
+            },
+        };
         match answered {
-            Ok(Ok(ManagerDecisionAnswer::Answered(answer))) => match answer.outcome {
+            Ok(ManagerDecisionAnswer::Answered(answer)) => match answer.outcome {
                 ManagerDecisionOutcome::Delivered => {
-                    tracing::info!(item = %item.id, %server, operation = %answer.operation_id, "evaluation scheduler: the owning server delivered the decision");
+                    tracing::info!(item = %item.id, %site, operation = %answer.operation_id, "evaluation scheduler: the owning server delivered the decision");
                     EvaluationOutcome::Delivered
                 }
                 ManagerDecisionOutcome::Deferred => EvaluationOutcome::Deferred(format!(
-                    "{server} deferred it: {}",
+                    "{site} deferred it: {}",
                     answer.reason.as_deref().unwrap_or("no reason given")
                 )),
             },
-            Ok(Ok(ManagerDecisionAnswer::Refused(refused))) => EvaluationOutcome::NotEvaluated(
-                format!("{server} refused the decision: {}", refused.code),
+            Ok(ManagerDecisionAnswer::Refused(refused)) => EvaluationOutcome::NotEvaluated(
+                format!("{site} refused the decision: {}", refused.code),
             ),
-            Ok(Err(error)) => EvaluationOutcome::NotEvaluated(format!(
-                "the decision could not be delivered to {server}: {}",
-                crate::error::ServerError::from(error)
-            )),
-            Err(_) => EvaluationOutcome::NotEvaluated(format!(
-                "{server} did not answer the decision in time"
+            Err(error) => EvaluationOutcome::NotEvaluated(format!(
+                "the decision could not be delivered to {site}: {error}"
             )),
         }
     }
@@ -1812,8 +1972,13 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                         // released; the owner ends the item's other claims.
                         Some(server) => {
                             let evaluator = evaluator.clone();
-                            let (server, left) = (server.clone(), left.clone());
-                            tokio::spawn(async move { evaluator.release_on(&server, &left).await });
+                            let site = RemoteSite::Server(server.clone());
+                            let left = left.clone();
+                            tokio::spawn(async move {
+                                let session =
+                                    left.rsplit_once('@').map_or("", |(session, _)| session);
+                                evaluator.release_on(&site, session, &left).await;
+                            });
                         }
                     }
                     // Its wait ended: its record goes with it.

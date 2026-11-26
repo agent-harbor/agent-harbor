@@ -3549,7 +3549,11 @@ was given, and so it does not schedule evaluations.
     owner holds claimed is passed over, as a local one is. The claim of a
     direct session's item is taken at the session's origin, which the hub
     relays it to. So the hub's scheduler and the origin's scheduler never
-    both decide the item.
+    both decide the item. ☐ Proposed, approval pending (FM25, 2026-11-26):
+    the hub's own scheduler, too, claims, renews and releases a direct
+    session's item at the origin, down the origin's reverse stream, and
+    sends its decision there; the hub holds no claim of its own for such an
+    item.
   - **The claim is a lease** (☐ Proposed, approval pending (FM25, 2026-11-24)). A claim on another server is the
     ordinary claim of that server, with its `expiresAt` and its lifetime
     (the owner's `manager.claim-lifetime`). The scheduler renews it while the
