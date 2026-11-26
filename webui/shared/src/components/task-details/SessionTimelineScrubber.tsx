@@ -145,7 +145,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
 
         {/* Progress fill */}
         <div
-          class="absolute left-0 h-1 rounded-full bg-gradient-to-r from-brand-primary/60 to-brand-primary/80 transition-all duration-300"
+          class="absolute left-0 h-1 rounded-full bg-gradient-to-r from-brand-primary/60 to-brand-primary/80 transition-all duration-slow"
           style={{ width: `${currentMomentPosition()}%` }}
         />
 
@@ -178,7 +178,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                   disabled={props.disabled}
                   class={`
                     relative flex items-center justify-center
-                    rounded-full transition-all duration-200
+                    rounded-full transition-all duration-base
                     focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
                     ${props.disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}
                     ${
@@ -219,7 +219,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                       bg-surface-overlay/95 border border-bdr
                       backdrop-blur-sm shadow-xl shadow-black/30
                       whitespace-nowrap
-                      transition-opacity duration-200
+                      transition-opacity duration-base
                       z-20
                     `}
                     data-testid={`moment-tooltip-${moment.id}`}

@@ -1928,10 +1928,18 @@ function ExecutiveSummary(props: {
   /** The turn's events unfold BELOW the expand row (the summary is read first and never moves). */
   const entries = (
     <div class="af-exec-entries" aria-label={`This turn's ${events()}`}>
-      {/* The summary carries the turn's mark; its entries do not repeat it. */}
+      {/* The summary carries the turn's mark; its entries do not repeat it.
+          The entries are inside one conversation event (the turn), so no fork
+          point stands between them (TDP-AREQ7): fork points are only between
+          top-level rows. */}
       <RowList
         items={props.turn.entries}
-        ctx={Object.create(props.ctx, { marked: { value: () => false } }) as Ctx}
+        ctx={
+          Object.create(props.ctx, {
+            marked: { value: () => false },
+            beforeRow: { value: undefined },
+          }) as Ctx
+        }
       />
     </div>
   );
@@ -2174,6 +2182,12 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
     list: listRef,
     enabled: virtualized,
     estimate: 48,
+    keep: () => {
+      const id = props.keepRowId;
+      if (id === undefined) return undefined;
+      const index = visibleTop().findIndex(item => item.id === id);
+      return index < 0 ? undefined : index;
+    },
   });
   createEffect(() => {
     const element = props.scroller?.();

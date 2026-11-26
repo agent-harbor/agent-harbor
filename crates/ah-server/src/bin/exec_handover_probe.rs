@@ -19,6 +19,28 @@
 //! `<dir>/report-<n>.json`: its pid, start mode and the descriptors it
 //! inherited, listed before it opened any.
 //!
+//! With `AH_TEST_PROBE_TASK_MANAGER=both` the probe also serves the two
+//! task-manager sockets of an `AH_HOME` daemon (`specs/Auto-Daemonization.md`
+//! AD-AREQ10): `<dir>/tm.sock` (the transition path) and `<dir>/run/tm.sock`,
+//! registered in that order as the daemon registers them. `<dir>/run/` stands
+//! for the socket's private leaf directory: an image that binds `run/tm.sock`
+//! afresh creates it owner-only first, and refuses one that is not a `0700`
+//! directory of this user's: it then serves `<dir>/tm.sock` alone and writes
+//! the reason to `<dir>/task-manager-problem`. Each answers a
+//! connection at once with `pong <pid> <start mode>`, before reading
+//! anything, so a client's probe (`task_manager_socket_answers`) sees it
+//! accepted. Each image takes a passed task-manager socket only at the path
+//! it is bound to, and binds afresh the one not passed.
+//!
+//! `AH_TEST_PROBE_PRE_MOVE_WHEN=<start mode>[,<start mode>…]` (`fresh`,
+//! `exec-target`, `fallback`) makes the image started in those modes behave
+//! as a build that
+//! predates `run/`: it takes the FIRST passed task-manager socket by role
+//! alone, as such a build's `take_listener(role)` did, and serves it as its
+//! one task-manager socket, binding `<dir>/tm.sock` when none was passed. It
+//! stands in for an older build, which the test cannot build; the role-only
+//! take is the behaviour that matters across the exec.
+//!
 //! `exec_handover_probe --version` succeeds (the target check runs it).
 
 #[cfg(unix)]
@@ -71,14 +93,11 @@ mod probe {
             std::process::exit(1);
         }
         let socket_path = dir.join("probe.sock");
-        let unix = match eh::take_listener(ListenerRole::Control) {
+        let unix = match eh::take_listener(ListenerRole::Control, Some(&socket_path)) {
             Some(fd) => std::os::unix::net::UnixListener::from(fd),
-            None => {
-                let _ = std::fs::remove_file(&socket_path);
-                std::os::unix::net::UnixListener::bind(&socket_path).expect("bind probe.sock")
-            }
+            None => bind_fresh(&socket_path),
         };
-        let tcp = match eh::take_listener(ListenerRole::Rest) {
+        let tcp = match eh::take_listener(ListenerRole::Rest, None) {
             Some(fd) => std::net::TcpListener::from(fd),
             None => std::net::TcpListener::bind("127.0.0.1:0").expect("bind tcp"),
         };
@@ -86,6 +105,13 @@ mod probe {
         eh::register_listener(ListenerRole::Rest, tcp.as_fd()).expect("register tcp");
         unix.set_nonblocking(true).expect("nonblocking");
         tcp.set_nonblocking(true).expect("nonblocking");
+        let task_managers = task_manager_listeners(&dir, report.mode);
+        for listener in &task_managers {
+            eh::register_listener(ListenerRole::TaskManager, listener.as_fd())
+                .expect("register a task-manager socket");
+            listener.set_nonblocking(true).expect("nonblocking");
+        }
+        write_served(&dir, &task_managers);
         let port = tcp.local_addr().expect("addr").port();
         std::fs::write(dir.join("port"), port.to_string()).expect("port file");
         let pid_contents = ah_server::pidfile::DaemonPidFile {
@@ -115,6 +141,11 @@ mod probe {
         let mode = format!("{:?}", report.mode);
         loop {
             serve_pending(&unix, &tcp, &mode);
+            for listener in &task_managers {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    let _ = writeln!(stream, "pong {} {mode}", std::process::id());
+                }
+            }
             if SIGNALLED.swap(false, Ordering::SeqCst) {
                 if let Some(request) = eh::take_exec_request(&pid_file) {
                     if let Ok(accepted) = eh::accept_or_refuse(&pid_file, &request) {
@@ -127,6 +158,94 @@ mod probe {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn bind_fresh(path: &Path) -> std::os::unix::net::UnixListener {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("socket directory");
+        }
+        let _ = std::fs::remove_file(path);
+        std::os::unix::net::UnixListener::bind(path).expect("bind a probe socket")
+    }
+
+    /// The task-manager sockets of this image (see the module comment): none
+    /// unless `AH_TEST_PROBE_TASK_MANAGER=both`.
+    fn task_manager_listeners(
+        dir: &Path,
+        mode: eh::StartMode,
+    ) -> Vec<std::os::unix::net::UnixListener> {
+        if std::env::var("AH_TEST_PROBE_TASK_MANAGER").as_deref() != Ok("both") {
+            return Vec::new();
+        }
+        let legacy = dir.join("tm.sock");
+        let run = dir.join("run").join("tm.sock");
+        let mode_name = serde_json::to_value(mode)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let pre_move = std::env::var("AH_TEST_PROBE_PRE_MOVE_WHEN")
+            .is_ok_and(|modes| modes.split(',').any(|when| when == mode_name));
+        if pre_move {
+            // The first passed task-manager socket, by role alone.
+            let first = eh::adopted_listeners()
+                .into_iter()
+                .find(|(role, _)| *role == ListenerRole::TaskManager);
+            let taken = first.and_then(|(_, path)| {
+                eh::take_listener(ListenerRole::TaskManager, path.as_deref())
+            });
+            return vec![match taken {
+                Some(fd) => std::os::unix::net::UnixListener::from(fd),
+                None => bind_fresh(&legacy),
+            }];
+        }
+        let mut listeners = Vec::new();
+        for path in [&legacy, &run] {
+            if let Some(fd) = eh::take_listener(ListenerRole::TaskManager, Some(path)) {
+                listeners.push(std::os::unix::net::UnixListener::from(fd));
+                continue;
+            }
+            // The `run/` socket's leaf is created owner-only, or refused,
+            // before it is bound, as the daemon does
+            // (`ah_core::task_manager_wire::ensure_private_socket_dir`). A
+            // refusal does not fail this image's start (the manager's ruling
+            // of 2026-11-25): it binds nothing there, serves the transition
+            // path alone, and reports the reason, in `<dir>/task-manager-problem`
+            // and on standard error.
+            if path == &run {
+                if let Err(error) = ah_core::task_manager_wire::ensure_private_socket_dir(
+                    run.parent().expect("run/"),
+                ) {
+                    let _ = writeln!(std::io::stderr(), "probe: {error}");
+                    let _ = std::fs::write(dir.join("task-manager-problem"), error.to_string());
+                    continue;
+                }
+            }
+            listeners.push(bind_fresh(path));
+        }
+        listeners
+    }
+
+    /// `<dir>/served-<pid>-<n>.json`: the paths this image's task-manager
+    /// sockets are bound to, as the sockets say.
+    fn write_served(dir: &Path, listeners: &[std::os::unix::net::UnixListener]) {
+        let served: Vec<Option<PathBuf>> = listeners
+            .iter()
+            .map(|listener| {
+                listener
+                    .local_addr()
+                    .ok()
+                    .and_then(|address| address.as_pathname().map(Path::to_path_buf))
+            })
+            .collect();
+        let mut n = 0;
+        let path = loop {
+            let candidate = dir.join(format!("served-{n}.json"));
+            if !candidate.exists() {
+                break candidate;
+            }
+            n += 1;
+        };
+        let _ = std::fs::write(path, serde_json::to_vec(&served).unwrap_or_default());
     }
 
     fn serve_pending(

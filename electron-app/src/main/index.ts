@@ -60,6 +60,7 @@ import {
 import { createApplicationMenu } from './menu';
 import { readSourceRevision } from './app-version';
 import { openHealthWindow, setupHealthIpcHandlers } from './health/health-window';
+import { readWebuiMotion } from './ui-motion';
 import { routeWindowOpensToBrowser } from './external-links';
 import { showWhenFirstReady } from './window-show';
 import {
@@ -1030,6 +1031,10 @@ app.setAboutPanelOptions({
 ipcMain.handle('get-platform', () => {
   return process.platform;
 });
+
+// The WebUI's `ui.motion` / `ui.motionSpeed` for the wizard and the Health page,
+// `file://` pages that cannot read the WebUI's store (Design-System.md § Motion).
+ipcMain.handle('ui:motion', () => readWebuiMotion(mainWindow));
 
 // The WebUI's theme bar colours (window-controls.ts): the Windows and Linux
 // overlay is repainted with them, so the controls sit on the top bar's colour

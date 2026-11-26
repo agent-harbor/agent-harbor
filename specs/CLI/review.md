@@ -590,9 +590,13 @@ DESCRIPTION
   (structural integrity, all deliverables `[x]`, verification criteria and
   per-entry specification approval satisfied), i.e. the `ah milestone complete`
   check-then-close logic — and ONLY
-  if every gate passes flips the milestone's `:status:` to `completed`. On any
+  if every gate passes flips the milestone's `:status:` to `completed` and
+  records the passed review in the milestone's properties as
+  `:review: passed <YYYY-MM-DD> by <who>` (operator decision, 2026-11-24; the
+  AREQ ledger's `reviewed` stage reads it, Manager-Agent.md FM-AREQ42). A
+  review of a milestone that is already completed records it too. On any
   failure it exits non-zero, prints the failing gate, and leaves `:status:`
-  unchanged.
+  and `:review:` unchanged. `ah milestone complete` never writes `:review:`.
 
   This is the single close step for the agentic outer loop: implement (via
   `ah implement <file> <milestone> "<guidance>"`) → review (via
@@ -609,6 +613,9 @@ DESCRIPTION
 
 OPTIONS
   --run-tests           Also run referenced tests before closing.
+  --reviewer <WHO>      Who reviewed, as `:review:` records it. Default: the
+                        running session's id (`AH_SESSION_ID`), else the
+                        operating-system user.
 
                         NOT IMPLEMENTED: `--diff-base <REV>` (also check the
                         milestone's review record against the diff since REV, the
@@ -630,7 +637,7 @@ OPTIONS
                         binary answers `unexpected argument '--shared-context-fork'`.
 
 EXIT CODES
-  0   Review passed; milestone status set to `completed`
+  0   Review passed; milestone status set to `completed`, `:review:` recorded
   1   Review failed; status left unchanged
 
 EXAMPLES

@@ -49,6 +49,7 @@ import { randomUUID } from 'node:crypto';
 
 import { expect, test, type Page } from '@playwright/test';
 import { TestContext, getMockApiBaseUrl } from '../test-helpers/mock-server';
+import { moneyForms } from '../../app/src/test/money-forms';
 
 const LIVE = process.env.AH_E2E_WEBUI_LIVE === '1';
 
@@ -225,14 +226,21 @@ test.describe('Spend Circuit-Breakers M5 — budget approval in the WebUI', () =
     await expect(card.getByTestId('budget-cache-countdown')).toContainText('Cache warm for');
     await expect(card.getByTestId('budget-custom-toggle')).toBeVisible();
     await expect(card.getByTestId('budget-cancel-session')).toBeVisible();
-    // WUI-AREQ1: the card shows no API-price dollar figure; the only dollar
-    // amounts are the top-ups on its action buttons.
-    const cardText = await card.evaluate(element => {
-      const clone = element.cloneNode(true) as HTMLElement;
-      clone.querySelector('[data-testid="budget-actions"]')?.remove();
-      return clone.textContent ?? '';
+    // WUI-AREQ1: money only in the allowed forms. The details give the real
+    // (subscription-equivalent) cost, which the budget does not carry and says so,
+    // and the API-rate equivalent, labelled; the top-ups are the operator's budget
+    // amounts. No other amount, and no API-rate figure outside the details.
+    const money = card.getByTestId('budget-spend-money');
+    await expect(money.locator('dt')).toHaveText(['Real cost', 'API-equivalent cost']);
+    await expect(money.locator('dd')).toHaveText([
+      'not known: the budget counts its spend at API rates',
+      '$5.02 of the $5.00 ceiling',
+    ]);
+    expect(await card.evaluate(moneyForms)).toEqual({
+      unlabelled: [],
+      apiRateOutsidePopup: [],
+      chips: [],
     });
-    expect(cardText).not.toMatch(/\$/);
 
     // Approve +$10 against the real server: a solo workspace refuses a
     // browser that is nobody's local approver, and the card says how to

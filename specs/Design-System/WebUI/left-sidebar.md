@@ -110,15 +110,16 @@ Top workflows:
   42 px, the right sidebar's tab bar) less its 8 px top inset (LSB-45,
   LSB-52), the strip filling the width left of the button.
 - **LSB-1a** **The fleet pulse strip** is a row of three tiles, each its
-  own button that opens the fleet dialog on its factor's drill-down
-  (sessions on the operator, tok/s on inference, cpu on compute); a click
-  between the tiles opens the overview. Its tiles and their states are
+  own button that opens the fleet dialog with its own indicator in focus at
+  the top, larger and with axes (the operator, 2026-11-25); a click between
+  the tiles opens the dialog with none in focus. Its tiles and their states are
   [Fleet-Summary.md → The top row](../../Fleet-Balance/Fleet-Summary.md#the-top-row):
   **sessions** (the working count and the operator response latency over
   the working and waiting lines; the waiting count is the inbox bell's, not
   repeated here), **tok/s** (the burn rate against a thin target line) and,
-  from a row width of 250 px, **cpu** ("N/M" over the fleet CPU profile,
-  a line like the other two plots). The tiles are 4 px apart, the same
+  from a row width of 250 px, **cpu** (since 2026-11-25: the average CPU
+  load and the executors' status, a green count or a red offline count,
+  over the last hour's average, highest and lowest load against the ideal). The tiles are 4 px apart, the same
   distance as the last tile's gap to + New (one token, `pulse`; the
   operator, 2026-11-24: "I still don't see the margin between them as big
   as I requested"). The shown tiles are **equal in width** (the operator,
@@ -391,8 +392,8 @@ Top workflows:
   opens, Shift+Enter on the toggle maximizes; the filter box's keys as
   RSB-72.
 - **LSB-48** Motion: chevron and count state ≤ 150 ms; maximize ≤ 150 ms;
-  the running pie's 2.8 s cycle; all stop under `prefers-reduced-motion:
-reduce`. No motion when the order recomputes (at most once a minute) —
+  the running pie's 2.8 s cycle; all stop with
+  motion off (Design-System.md § Motion). No motion when the order recomputes (at most once a minute) —
   rows jump without animation or cross-fade ≤ 150 ms, and never under the
   pointer.
 
@@ -503,7 +504,7 @@ stories that render a fixed width (`width-*`) are captured at `1600`
 | `task-details-sessiongraph--parallel-implementations`     | 1600      | both   | components                    |
 | `task-details-sessiongraph--research-recovery`            | 1600      | dark   | components                    |
 | `task-details-sessiongraph--interactive`                  | 1600      | dark   | components                    |
-| `task-details-taskprogressviewer--milestones-view`        | 1600      | both   | popups                        |
+| `pages-taskdetails--pie-popup`                            | 1600      | both   | popups                        |
 | `components-sessioncard--active-with-three-activity-rows` | 1600      | both   | components (with DASH)        |
 | `components-sessioncard--long-prompt-truncated`           | 1600      | dark   | components (with DASH)        |
 
@@ -513,20 +514,21 @@ stories that render a fixed width (`width-*`) are captured at `1600`
 
 ### Missing stories (needed for this brief)
 
-- `components-workspacesidebar--pie-popup-open` — a row's pie clicked: the
-  anchored progress popup (LSB-35).
-- `components-workspacesidebar--filter-key-menu-open` — `?` typed in the
-  history filter (LSB-5).
+- (Done: `components-workspacesidebar--pie-popup-open` (LSB-35); 2026-11-26:
+  `components-workspacesidebar--filter-key-menu-open` (`?` typed in the
+  History filter, LSB-5), `--width-560` and `--width-600` (either side of
+  the card breakpoint, LSB-30). The History advanced panel open is
+  `pages-taskdetails--history-search-options-open`.)
 - `components-workspacesidebar--history-chat-rows` — History open with chat
   entries (provider tag, account line, snippet) beside session rows
-  (LSB-22).
+  (LSB-22): the stand-in history has no chat entries yet.
 - `components-workspacesidebar--stale` and `--sign-in-required` — the
-  notices of LSB-26 (also `pages-home--server-error` shows only the error).
+  notices of LSB-26: the stand-in tree has no stale or signed-out mode yet.
 - `components-workspacesidebar--keyboard-focus` — play function tabbing
   onto a row, the pie and the count (LSB-46).
-- `components-workspacesidebar--width-560` and `--width-600` — either side
-  of the card breakpoint (LSB-30; also requested by the dashboard brief).
-- `components-workspacesidebar--full-screen-nested-selected` — LSB-33.
+- `components-workspacesidebar--full-screen-nested-selected` — LSB-33: the
+  full-screen story is the home page, which selects a conversation, not a
+  nested session.
 
 ### Target and stop criteria
 

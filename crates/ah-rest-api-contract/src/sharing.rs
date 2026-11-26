@@ -758,6 +758,12 @@ pub struct SharedViewDescriptor {
     /// Whether the grantee stream is redaction-filtered (forced for external
     /// scopes).
     pub redacted: bool,
+    /// The session's description (the first line of its task prompt, at most
+    /// 120 characters), so a joiner can name the session it is about to
+    /// steer before it joins. Absent for a redacted (external) grant and from
+    /// older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// Request body for `POST /api/v1/sessions/{id}/shares` (mint).

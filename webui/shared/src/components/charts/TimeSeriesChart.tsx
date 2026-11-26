@@ -5,8 +5,13 @@
  * TimeSeriesChart -- the fleet dialog's plot (specs/Fleet-Balance/
  * Fleet-Summary.md § Charts): one value axis (never two), one or two series
  * of the same unit, an optional dashed reference line (a target, a
- * threshold), optional shaded spans (the hours a resource bound), 3 round
- * value ticks and the span's start, middle and end times.
+ * threshold) drawn over the series, optional shaded spans (the hours a
+ * resource bound), 3 round value ticks (in the caller's steps when given)
+ * and the span's start, middle and end times. The floor reads "0" in every
+ * unit (never "0s"). Zero sits 3 px above the baseline, a hairline at the
+ * plot's foot, so a series at 0 reads as a line resting on the floor, not as
+ * the floor; the baseline and every tick's gridline are the structural
+ * hairline (`--border-default`), faint but visible in every theme.
  *
  * Marks: 2 px lines in the series' token colour (the first the brand, the
  * second the secondary text colour, dashed, so identity is never colour
@@ -22,6 +27,7 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
 import {
+  crispPosition,
   nearestIndex,
   niceTicks,
   seriesAreaPath,
@@ -38,6 +44,12 @@ export interface ChartSeries {
   step?: boolean;
   /** A faint area under the line (the first series only reads well filled). */
   area?: boolean;
+  /** A monotone cubic curve (a rate): through every sample, never overshooting. */
+  smooth?: boolean;
+  /** Dashed (the default for the second series). */
+  dashed?: boolean;
+  /** The series' colour class; else the first is the brand colour, the second secondary text. */
+  class?: string;
 }
 
 export interface ChartBand {
@@ -54,17 +66,33 @@ export interface TimeSeriesChartProps {
   format: (value: number) => string;
   /** Formats a time for the axis, the readout and the table. */
   formatTime: (t: number) => string;
-  reference?: { value: number; label: string } | null;
+  /** A reference rule: dashed for a target, solid for an ideal. */
+  reference?: { value: number; label: string; dashed?: boolean } | null;
   /** Shaded spans with what they mean (shown in the legend). */
-  bands?: { label: string; spans: readonly ChartBand[] } | null;
+  bands?: {
+    label: string;
+    spans: readonly ChartBand[];
+    /** The bands' tint: the waiting tone (default), or the error tone for a failure ("no usable account"). */
+    tone?: 'waiting' | 'error';
+  } | null;
   /** The value axis's top at least this (a capacity, 100 %). */
   domainFloor?: number;
+  /**
+   * The ticks' candidate steps, in the values' unit (a duration's 15 m,
+   * 30 m, 1 h, 2 h), so the axis reads in even steps; else 1, 2, 5 × 10^n.
+   */
+  tickSteps?: readonly number[];
   /** The plot area's height in px (default 112). */
   height?: number;
   testId?: string;
 }
 
 const PAD = { left: 40, right: 8, top: 6, bottom: 18 };
+/**
+ * Zero sits this far above the axis rule: a series that stays at 0 (no
+ * ready work) is drawn as its own line, never as the axis.
+ */
+const ZERO_LIFT = 3;
 const TABLE_ROWS = 24;
 const SERIES_CLASS = ['text-brand-primary', 'text-secondary'] as const;
 
@@ -72,12 +100,24 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
   let host: HTMLDivElement | undefined;
   const [width, setWidth] = createSignal(560);
   const [cursor, setCursor] = createSignal<number | null>(null);
+  // The fraction of a pixel the drawing starts at: rules are snapped where
+  // they land on the screen (Fleet-Summary.md § Charts → Crisp rules).
+  let svgEl: SVGSVGElement | undefined;
+  const [origin, setOrigin] = createSignal({ x: 0, y: 0 });
+  const measureOrigin = () => {
+    const r = svgEl?.getBoundingClientRect();
+    if (r) setOrigin({ x: r.left - Math.floor(r.left), y: r.top - Math.floor(r.top) });
+  };
+  const crispY = (y: number) => crispPosition(origin().y + y) - origin().y;
+  const crispX = (x: number) => crispPosition(origin().x + x) - origin().x;
   onMount(() => {
     if (!host) return;
     if (host.clientWidth > 0) setWidth(host.clientWidth);
+    measureOrigin();
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
       if (host && host.clientWidth > 0) setWidth(host.clientWidth);
+      measureOrigin();
     });
     observer.observe(host);
     onCleanup(() => observer.disconnect());
@@ -96,11 +136,15 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
       Math.max(((props.reference?.value ?? 0) * 1.5) / 1.1, props.domainFloor ?? 0),
     ),
   );
-  const ticks = createMemo(() => niceTicks(domain().max * 0.95, 3));
+  const ticks = createMemo(() => niceTicks(domain().max * 0.95, 3, props.tickSteps));
+  // The values' box: the plot less the zero lift at its foot.
+  const valueBox = () => ({ width: plot().width, height: plot().height - ZERO_LIFT });
   const yOf = (v: number) =>
     PAD.top +
-    plot().height -
-    ((v - domain().min) / (domain().max - domain().min || 1)) * plot().height;
+    valueBox().height -
+    ((v - domain().min) / (domain().max - domain().min || 1)) * valueBox().height;
+  /** A tick's rule: 0 on the axis itself, the plot's foot. */
+  const tickY = (v: number) => (v === domain().min ? PAD.top + plot().height : yOf(v));
   const xOf = (t: number) => {
     const s = props.span;
     return (
@@ -164,7 +208,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
             {(s, i) => (
               <span class="inline-flex items-center gap-1">
                 <svg
-                  class={`h-2 w-4 ${SERIES_CLASS[i()] ?? 'text-secondary'}`}
+                  class={`h-2 w-4 ${s.class ?? SERIES_CLASS[i()] ?? 'text-secondary'}`}
                   viewBox="0 0 16 8"
                   aria-hidden="true"
                 >
@@ -175,7 +219,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                     y2="4"
                     stroke="currentColor"
                     stroke-width="2"
-                    stroke-dasharray={i() === 1 ? '4 2' : undefined}
+                    stroke-dasharray={(s.dashed ?? i() === 1) ? '4 2' : undefined}
                   />
                 </svg>
                 {s.label}
@@ -193,6 +237,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                     y2="4"
                     stroke="var(--text-secondary)"
                     stroke-width="1.5"
+                    stroke-dasharray={ref().dashed ? '3 2' : undefined}
                   />
                 </svg>
                 {ref().label}
@@ -202,7 +247,11 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
           <Show when={(props.bands?.spans.length ?? 0) > 0}>
             <span class="inline-flex items-center gap-1">
               <span
-                class="inline-block h-2 w-3 rounded-sm bg-status-waiting-bg ring-1 ring-status-waiting/40"
+                class={`inline-block h-2 w-3 rounded-sm ring-1 ${
+                  props.bands?.tone === 'error'
+                    ? 'bg-status-error-bg ring-status-error/40'
+                    : 'bg-status-waiting-bg ring-status-waiting/40'
+                }`}
                 aria-hidden="true"
               />
               {props.bands!.label}
@@ -212,6 +261,7 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
       </Show>
       <div ref={host} class="relative w-full">
         <svg
+          ref={svgEl}
           role="img"
           aria-label={props.title}
           tabindex="0"
@@ -232,31 +282,34 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
                 y={PAD.top}
                 width={Math.max(1, xOf(band.to) - xOf(band.from))}
                 height={plot().height}
-                class="fill-status-waiting-bg"
+                class={
+                  props.bands?.tone === 'error' ? 'fill-status-error-bg' : 'fill-status-waiting-bg'
+                }
                 data-band=""
               />
             )}
           </For>
-          {/* Grid and value ticks: recessive. */}
+          {/* Grid and value ticks: recessive hairlines; the floor's is the baseline. */}
           <For each={ticks()}>
             {tick => (
               <>
                 <line
                   x1={PAD.left}
                   x2={PAD.left + plot().width}
-                  y1={yOf(tick)}
-                  y2={yOf(tick)}
-                  stroke="var(--border-subtle)"
+                  y1={crispY(tickY(tick))}
+                  y2={crispY(tickY(tick))}
+                  stroke="var(--border-default)"
                   stroke-width="1"
+                  data-grid={tick === domain().min ? 'baseline' : ''}
                 />
                 <text
                   x={PAD.left - 6}
-                  y={yOf(tick)}
+                  y={tickY(tick)}
                   text-anchor="end"
                   dominant-baseline="middle"
                   class="fill-[var(--text-secondary)] text-[10px] tabular-nums"
                 >
-                  {props.format(tick)}
+                  {tick === 0 ? '0' : props.format(tick)}
                 </text>
               </>
             )}
@@ -273,48 +326,56 @@ export function TimeSeriesChart(props: TimeSeriesChartProps): JSX.Element {
               </text>
             )}
           </For>
-          <Show when={props.reference}>
-            {ref => (
-              <line
-                x1={PAD.left}
-                x2={PAD.left + plot().width}
-                y1={yOf(ref().value)}
-                y2={yOf(ref().value)}
-                stroke="var(--text-secondary)"
-                stroke-opacity="0.8"
-                stroke-width="1.5"
-                data-reference=""
-              />
-            )}
-          </Show>
           <g transform={`translate(${PAD.left} ${PAD.top})`}>
             <For each={props.series}>
               {(s, i) => (
-                <g class={SERIES_CLASS[i()] ?? 'text-secondary'} data-series={s.id}>
+                <g class={s.class ?? SERIES_CLASS[i()] ?? 'text-secondary'} data-series={s.id}>
                   <Show when={s.area}>
                     <path
-                      d={seriesAreaPath(s.points, plot(), props.span, domain(), { step: !!s.step })}
+                      d={seriesAreaPath(s.points, valueBox(), props.span, domain(), {
+                        step: !!s.step,
+                        smooth: !!s.smooth,
+                      })}
                       fill="currentColor"
                       opacity="0.12"
                     />
                   </Show>
                   <path
-                    d={seriesPath(s.points, plot(), props.span, domain(), { step: !!s.step })}
+                    d={seriesPath(s.points, valueBox(), props.span, domain(), {
+                      step: !!s.step,
+                      smooth: !!s.smooth,
+                    })}
                     fill="none"
                     stroke="currentColor"
                     stroke-width="2"
                     stroke-linejoin="round"
                     stroke-linecap="round"
-                    stroke-dasharray={i() === 1 ? '5 3' : undefined}
+                    stroke-dasharray={(s.dashed ?? i() === 1) ? '5 3' : undefined}
                   />
                 </g>
               )}
             </For>
           </g>
+          {/* The reference over the series: a target is never hidden under a line at the floor. */}
+          <Show when={props.reference}>
+            {ref => (
+              <line
+                x1={PAD.left}
+                x2={PAD.left + plot().width}
+                y1={crispY(yOf(ref().value))}
+                y2={crispY(yOf(ref().value))}
+                stroke="var(--text-secondary)"
+                stroke-opacity="0.8"
+                stroke-width="1"
+                stroke-dasharray={ref().dashed ? '4 3' : undefined}
+                data-reference=""
+              />
+            )}
+          </Show>
           <Show when={cursorT() !== null}>
             <line
-              x1={xOf(cursorT()!)}
-              x2={xOf(cursorT()!)}
+              x1={crispX(xOf(cursorT()!))}
+              x2={crispX(xOf(cursorT()!))}
               y1={PAD.top}
               y2={PAD.top + plot().height}
               stroke="var(--text-secondary)"

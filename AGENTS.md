@@ -53,8 +53,9 @@ set and others — 22 in total) that 0.1.3 and earlier do not provide under
 those names. Native Windows recipes use whatever `repro` is on your `PATH`, so
 an older one fails at _parse_ time with a message that names only the first
 missing import and never mentions versions at all. (The Nix dev shell pins its
-own `repro` through the `repro-pin` flake input, which the Reprobuild project
-materializer's tests use; it needs 0.2.13 or newer.)
+own `repro` at the organisation's Reprobuild pin, metacraft-github-actions
+`pins/reprobuild.json`, which the Reprobuild project materializer's tests use;
+it needs 0.2.13 or newer.)
 
 ```text
 repro.nim(88, 33) Error: cannot open file: repro_dsl_stdlib/packages/prek
@@ -182,7 +183,26 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
   above the checkout, or above its main checkout for a `git worktree add`
   elsewhere; with neither, it stops before the lint and asks you to name one
   (`AH_LANDING_STORE=<path>`, or `AH_LANDING_STORE=none` for an unregistered
-  branch, which is then linted whole). Each push of a registered branch asks the queue to land
+  branch, which is then linted whole).
+  **A new clone or sibling workspace** needs two things before its first push:
+  - `repro hooks ensure --vcs .` in the checkout. A fresh `git clone` has
+    only git's sample hooks, so a push from it runs **no** pre-push check at
+    all, and says nothing (roster's `b44489f034`, 2026-11-26).
+  - a `reprobuild-llm-agent-packages` checkout beside it (a clone, or a
+    worktree of the one you have). `repro.nim` imports it by relative path and
+    `repro.lock` does not pin it, so without it no dev shell starts.
+  - initialised submodules (`git submodule update --init`). The pre-push
+    `check-added-large-files` hook checks `public-repo/api/openapi.json`
+    against the `dump_openapi` example. It skips that when the schema is the
+    one `origin/agents` or `origin/dev` holds, so fetch them first. When the
+    schema differs, it runs cargo, which fails with "failed to load manifest"
+    while submodules are missing, and otherwise builds a ~1.6 GB target on
+    your host: point `CARGO_TARGET_DIR` at a shared one, or delete `target/`
+    after the push.
+
+  `register` warns when the checkout it runs in lacks either; it registers
+  anyway, since a manager may register from a checkout other than the
+  session's. Each push of a registered branch asks the queue to land
   that tip, so push work in progress to an unregistered `<b>-wip` instead (it
   is gated like any unregistered push). The queue merges it into `agents` with
   other branches (up to 4), gates the merged tree once with the full pre-push
@@ -202,6 +222,7 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
   - `just land-status --branch <b>` shows the last landing and the bounces.
   - While the landing mode is `queue`, never push `agents` yourself: the
     `landing-queue-check` hook refuses it.
+
 - **Unregistered branch (direct push, today's flow).** Push to `agents`
   (`git push origin HEAD:agents`). The full pre-push gate runs on your host. A
   push the remote moved past fails in seconds; fetch, rebase or merge, and push

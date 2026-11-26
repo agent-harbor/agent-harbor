@@ -815,6 +815,23 @@
       "additionalProperties": false,
       "description": "Minimal history section for schema generation (mirrors `ah_config_types::history::HistoryConfig`).",
       "properties": {
+        "index-features": {
+          "description": "The indexing and search features the history store builds: \"words\" (always on), \"identifier-parts\", \"vocabulary-trigrams\", \"full-trigrams\". Absent, the store keeps what it has (a new store builds words and full trigrams); a change rebuilds the affected index tables.",
+          "items": {
+            "description": "An indexing feature of the history store (mirrors `ah_config_types::history::HistoryIndexFeature`).",
+            "enum": [
+              "words",
+              "identifier-parts",
+              "vocabulary-trigrams",
+              "full-trigrams"
+            ],
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "key-storage": {
           "description": "Where the chat history master key may be kept: \"os-store\" (default; the OS credential store, a 0600 key file only on Linux without a Secret Service) or \"file\" (a 0600 key file; Linux only).",
           "enum": [

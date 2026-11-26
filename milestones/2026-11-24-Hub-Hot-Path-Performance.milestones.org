@@ -62,6 +62,30 @@
    The hot fix removed the stall tail (the 102 s acquire, the 500s); the
    steady cost (X1, X2, L1, F8) is unchanged.
 
+   After X1 and X2 were deployed (system zb4dd5qx, hub restarted
+   2026-11-25 09:32 local), read at 10:02 after 30 minutes up:
+
+   | Reading                     | Hot fix (21:52)                       | X1 + X2 (10:02)                         |
+   |-----------------------------+---------------------------------------+-----------------------------------------|
+   | Hub CPU                     | 3.6 cores                             | 3.58 cores                              |
+   | CPU pressure (some, avg10)  | 90 %                                  | 79–84 %                                 |
+   | Host load, swap             | ~30                                   | 12, 0                                   |
+   | Read syscalls               | 56 MB/s; 347 k/s of 19 B (/proc walk) | 76 MB/s; 17 k/s of 4 KB (SQLite pages)  |
+   | Slow pool acquires          | 5.6/s; p50 2.8 s, p99 7.9 s, max 12 s | 10.2/s; p50 2.8 s, p99 6.5 s, max 8.3 s |
+   | HTTP 500s                   | 0                                     | 0                                       |
+
+   X2 removed the process-table walk. CPU is unchanged because of L1.
+   Requests per minute, from the hub's per-request audit lines since the
+   restart, and the history rebuilds each one costs:
+   - =GET /sessions=: 29/min. Each 200-row page still loads every row's
+     history in =attach_list_costs=, so about 5,800 history rebuilds a
+     minute. An authenticated =ah session list= took 27.8 s.
+   - =GET /sessions/{id}/events= (SSE connects and reconnects): 47/min, at
+     2–3 rebuilds each, so about 140 a minute (F2).
+   - =account-limits/sync/windows=: 192/min. Indexed and cheap, but it
+     takes a pool connection three times a second.
+   L1 is therefore the next production fix, then L3 and F8.
+
    So the hub does three orders of magnitude more work than its traffic
    needs: ingest is 37 KB/s, but the hub reads 50 MB/s and burns 3.3 cores.
    Requests queue for the SQLite pool for seconds, and that queue is the
@@ -259,8 +283,47 @@
     - [ ] Handoff: when the build that exports =/metrics= is pinned on macbook-2012, its pin goes to observability-mgr. It enables the gated scrape job and its day-one alerts (OBS-AREQ7 noise budget): PAGE on the DB-pool deadlock signature and on runtime stalls over 1 s for 5 min. DIGEST on watchdog lateness p99 over 100 ms for 15 min, and on a route's p99 over its target for 15 min at ≥ 0.1 req/s. Pool wait over 1 s starts as a dashboard and rule only, until HHP brings its p99 under about 2 s. A missing scrape for 10 min warns.
     - [X] "Server listening" and the log file's path printed through tracing as well as stdout; the log path stated in =specs/CLI/server.md= § =ah server start=. Landed in 9f8f05e3c2.
     - [ ] Harness (lead): =crates/ah-hub-loadgen= and =bench/hub-hot-paths/= per HPA-AREQ3: seeds a hub, replays the reference workload (appends, SSE followers, late joiners, watch cards, the sidebar, =SessionContext=, inbox and TUI polls), reports p50/p99/p99.9 per target, and samples the hub's CPU, read bytes, RSS and the watchdog's lateness.
-    - [ ] Baseline (lead): the harness run on =agents= at the tip before HHP-M2, recorded in this file.
-    - [ ] CI: a scaled-down harness run (factor 0.05) in CI, failing on a regression of more than 25 % against the CI host's stored baseline. Owner: hub-perf-obs (branch hub-perf-obs-ci-wip). =bench/hub-hot-paths/ci_gate.py= takes the median p99 of 3 repeats, gates paths with ≥ 50 samples, and fails on > 25 % and > 2 ms over the runner host's baseline, or on an error rate > 1 %. It lands report-only (=HUB_PERF_GATE= unset) and blocks once HPA-AREQ3 is approved (=HUB_PERF_GATE=enforce=).
+    - [X] Baseline (lead): the harness run on =agents= at the tip before HHP-M2, recorded in this file.
+
+      Measured 2026-11-25 08:20–08:27 local on xps-nixos (12 cores, load
+      3.7 at the start; the hub pinned to cores 0–3, the load generator to
+      4–7). The hub was =agents= aab7e28ff0, before any HHP-M2 fix. The
+      load generator was hub-hot-path-perf c7aca9a109, including the
+      start-time measurement of 00f87d1bd2. Scale 0.05: 1,000 historical
+      and 100 active sessions, 20 appending, 50 followers, 20 WebUI clients
+      with 3 watch cards each, 30 CLI pollers, 5 FM25 schedulers; 30 s
+      warm-up, 300 s measured.
+
+      | Path               | count | errors | incomplete |    p50 |    p99 | target p99 |
+      |--------------------+-------+--------+------------+--------+--------+------------|
+      | append             |  3231 |      0 |          0 | 735 ms | 3.49 s |      10 ms |
+      | fanout             |  8143 |      0 |          0 | 786 ms | 3.31 s |      20 ms |
+      | follow_first_event |    39 |      0 |          1 | 484 ms | 60.9 s |      50 ms |
+      | load_get_session   |    39 |      0 |          0 | 702 ms | 4.31 s |     100 ms |
+      | load_recent        |    59 |      0 |          0 | 518 ms | 3.24 s |     100 ms |
+      | list_running       |   903 |      0 |          0 | 791 ms | 3.69 s |      20 ms |
+      | list_page_50       |   201 |      0 |          0 | 16.6 s | 22.2 s |     100 ms |
+      | list_sidebar_200   |   100 |     78 |          0 | 60.0 s | 60.0 s |     100 ms |
+      | inbox              |  3122 |      0 |          0 | 147 ms | 1.09 s |      50 ms |
+      | watch_first_frame  |   237 |      0 |          0 | 750 ms | 4.39 s |      50 ms |
+
+      Whole hub:
+      - CPU 3.89 of 4 pinned cores.
+      - Read syscalls 99.6 MB/s, nearly all served from the page cache
+        (disk 0.01 MB/s).
+      - Ingest 36.9 KB/s, so 2,632 bytes read per byte ingested.
+      - Max RSS 2.1 GB.
+
+      78 of the 100 sidebar polls (=perPage=200=) timed out at the 60 s
+      request timeout: per-row history rebuilds (L1, X1). Every target is
+      missed by one to three orders of magnitude, as in production on
+      2026-11-24 (3.3 cores, about 1,400 bytes read per byte ingested).
+      JSON report: xps-nixos:/var/tmp/hub-perf-baseline/report-20261125T062022Z.json.
+    - [ ] CI: a scaled-down harness run (factor 0.05) in CI, failing on a regression of more than 25 % against the CI host's stored baseline. Owner: hub-perf-obs (branch hub-perf-obs-ci-wip). =bench/hub-hot-paths/ci_gate.py= takes the median p99 of 3 repeats, gates paths with ≥ 50 samples, and fails on > 25 % and > 2 ms over the runner host's baseline, or on an error rate > 1 %. It lands report-only (=HUB_PERF_GATE= unset) and blocks once HPA-AREQ3 is approved (=HUB_PERF_GATE=enforce=). Decided 2026-11-25:
+      - Errors over 1 % on a gated path keep any baseline from being stored; they mean a broken harness or setup.
+      - Incomplete requests are stored with the first baseline, because on today's hub they are what is being tracked. A rise in a path's incomplete count fails the gate, the same as a p99 regression.
+      - The baseline is lowered after a fix only by =workflow_dispatch= =update_baseline=, never automatically.
+      - Landed report-only in agents 3bb4db3096 (hub-perf-obs 69b801123b, 2026-11-25). Its gate tests pass 20/20. The tolerance follows as e8e23416c1 (merged as 8b2d7cfa72). Incomplete counts get a tolerance: the gate fails only when a path's per-run mean rises by more than max(1, 10 %).
 
 *** Verification
     - test_name: slow_request_is_logged_at_info_with_route_and_latency
@@ -288,6 +351,7 @@
     - [ ] X1: every caller of =require_tenant_session= that reads no events uses =require_tenant_session_row=; =authorize= in =usage_summary.rs= and the watch facts reader among them. The callers that keep it are listed in the commit with why.
     - [ ] X2: one process-liveness snapshot, refreshed on the blocking pool at most every 2 s (or from the hub's own launch registry), read in memory by all six call sites; no process walk on an async worker.
     - [ ] L1: =attach_list_costs= reads each row's cost from the folded recording summaries in one batched query; no history load per row.
+      Production lane, decided 2026-11-25: the hotfix onto the deployed revision carries no schema change. The usage fold is kept in =recording_summaries.fold_state= as an optional field. Applying the agents migration =20261125005000= in production first would make the next pin refuse its 15 older-numbered, not yet applied migrations as back-dated. Tests show that the deployed build reads and rewrites a fold_state carrying the field safely, and that the next pin seeds its usage columns from it before any background fill.
     - [ ] F8: the watch facts reader reads status and awaiting-input from the session row.
     - [ ] L3: =WHERE org_id = ?= (no =CAST=), using =idx_sessions_tenant*=; the exact =COUNT(*)= cached or dropped for the sidebar.
     - [ ] F10, F11: the AHR download streamed with =ReaderStream= after copying the flushed length under the lock; the recording RPCs' =load_local_recording= on =spawn_blocking=, with a cache keyed by (path, length, mtime).
@@ -308,6 +372,42 @@
       description: With the process-table reader instrumented to record its thread, list, get, resolve and history loads never read it on a Tokio worker thread.
       status: pending
     - harness: sidebar poll p99, CPU and bytes read per byte ingested before and after, in the commit message.
+    - L1 measured 2026-11-25 on xps-nixos with ABBA runs from the baseline's seed (load 1.2–4.9 at each start): before = hub-perf-quick 26d9ca987f (X1, F8, X2); after = 9dbd38ae2a (L1). Both binaries were built release with lto=false and codegen-units=16. Full workload, 300 s each. Means of the two runs of each binary:
+
+      | Path               | before p50 / p99  | after p50 / p99  | target p99 |
+      |--------------------+-------------------+------------------+------------|
+      | list_sidebar_200   | 12.6 s / 16.6 s   | 102 ms / 227 ms  |     100 ms |
+      | list_page_50       | 3.55 s / 6.51 s   | 72 ms / 185 ms   |     100 ms |
+      | list_running       | 491 ms / 1.58 s   | 102 ms / 224 ms  |      20 ms |
+      | append             | 439 ms / 2.24 s   | 55 ms / 867 ms   |      10 ms |
+      | fanout             | 432 ms / 1.19 s   | 270 ms / 594 ms  |      20 ms |
+      | follow_first_event | 129 ms / 613 ms   | 6 ms / 50 ms     |      50 ms |
+      | load_get_session   | 217 ms / 1.38 s   | 9 ms / 44 ms     |     100 ms |
+      | inbox              | 45 ms / 331 ms    | 5 ms / 22 ms     |      50 ms |
+      | watch_first_frame  | 197 ms / 1.26 s   | 16 ms / 531 ms   |      50 ms |
+
+      Whole hub, before → after:
+      - CPU 3.92 → 2.06 of 4 pinned cores.
+      - Bytes read per byte ingested 3,250 → 1,470.
+      - Ingest achieved 43 → 61 KB/s, because appends are no longer throttled.
+      - Sidebar polls completed: 455–479 → 1,201, every poll of the 5 s cadence.
+
+      With L1, three targets are met: inbox, get session and the first followed event. Results: xps-nixos:~/hub-perf-bench/results/quick-pair2-*.
+    - X1, F8 and X2 measured the same way (pair 1): before = agents 6b39c1fc66 (hub-perf-ingest's ah-before binary), after = 26d9ca987f. Means of two runs each:
+
+      | Path               | before p50 / p99           | after p50 / p99  |
+      |--------------------+----------------------------+------------------|
+      | list_sidebar_200   | 80 of 100 time out at 60 s | 12.6 s / 17.0 s  |
+      | list_page_50       | 18.8 s / 30.0 s            | 4.1 s / 7.0 s    |
+      | list_running       | 855 ms / 3.7 s             | 493 ms / 1.43 s  |
+      | append             | 789 ms / 2.86 s            | 436 ms / 2.31 s  |
+      | fanout             | 858 ms / 2.68 s            | 441 ms / 1.24 s  |
+      | follow_first_event | 607 ms / 2.09 s            | 109 ms / 648 ms  |
+      | load_get_session   | 810 ms / 2.86 s            | 213 ms / 1.39 s  |
+      | inbox              | 176 ms / 1.03 s            | 45 ms / 288 ms   |
+      | watch_first_frame  | 896 ms / 4.66 s            | 191 ms / 1.57 s  |
+
+      Hub CPU stays at 3.93 of 4 cores, which matches production after the X1+X2 deploy (CPU unchanged); L1 is what frees it. From base to L1, the sidebar goes from timing out at 60 s to 102 ms, and CPU falls from 3.93 to 2.06 cores.
 
 ** HHP-M3: The roster of active sessions answers the list and the inbox
    :PROPERTIES:
@@ -323,6 +423,11 @@
     - [ ] Inbox: the waiting set held in memory and updated from wait-state changes; =GET /inbox= O(waiting items) with no O(H) query; drift repair and =progress()= off the request path; an inbox SSE stream; claims check the one item (L6, L7). FM25's constraints hold (claims keyed by item id with =expiresAt= leases, the origin's wait-start, the new optional item fields); the stream's shape is sent to mgr-substrate@fm-mgr so the evaluation scheduler drops its 15 s poll.
     - [ ] Lifecycle feed: executor and team resolved once at publish into =LifecycleRecord=; the journal epoch and cursor persisted, so a hub restart does not resync every daemon (L9).
     - [ ] WebUI and TUI: the sidebar, =SessionContext= and the inbox follow the lifecycle and inbox streams, and poll only as a fallback at ≥ 60 s.
+    - [ ] Account limits, the hub side of ah-redundancy-audit R4 (=specs/Auto-Daemonization.md= § R4; its RA-M3 moves the wrappers onto the daemon's relay, one upstream per host). Production on 2026-11-25 (11:03–12:51 UTC): =GET /account-limits= at 597/min, the hub's busiest route, plus =sync/windows= at 279/min and =observations:batch= at 104/min. Two changes:
+      - =GET /account-limits= is answered from an in-memory view of the windows, kept current by their writes, so it costs O(accounts) with no query per request.
+      - The stream R4 names is the session event stream, not =/account-limits/events=, corrected 2026-11-25 by hub-perf-roster. Each wrapper's usage feed (=ah-cli/src/agent/remote_llm_proxy/usage_feed.rs=) holds =GET /sessions/{id}/events= and keeps only the usage records, and every reconnect replays the whole history. The fix is HHP-M4's: the =Last-Event-ID= / =?after== resume from the ring, plus a usage-only filter applied before encoding; hub-perf-fanout owns both. =/account-limits/events= gets a cursor only if RA-M3's relay needs one. Shape (HHP-M4 commit 2b): =GET /sessions/{id}/events?kinds=llm_usage= (a comma list of wire type names; an unknown kind is refused with 400). The filter applies before encoding to history, ring, live and the proxy's usage frames. A filtered stream resumes from =Last-Event-ID= strictly after that id in the session's global order.
+      The harness models the =GET /account-limits= poll with =--wrappers= (default 300, every 30 s). =--wrapper-streams= currently holds =/account-limits/events=; it should move to usage-filtered session event streams once the filter exists.
+      Correction of 2026-11-26: until then the harness never reached the account-limits handler. =/account-limits= is an SDS5 data endpoint (=ah-rest-server/src/data_auth.rs=). It never takes the unauthenticated tenant-zero path, and the bench hub, like production, has no REST credential configured. So every poll was a 401 in about 1 ms on both hubs, and the account-limits runs of 2026-11-26 05:25-05:56 on xps-nixos are void. Production's hub also has no =/sessions/{id}/watch= route, and the load generator retried a failed card watch with no backoff, about 17,000 failing requests per run. The fix: =run.sh --data-credential= mints a UI credential over the hub's control socket (=ah webui --gui-token=) and hands it to the load generator in =AH_LOADGEN_DATA_AUTHORIZATION=, which sends it only to the data endpoints, and a failed card watch backs off 5 s. Checked on production's hub: 401 without the token, 200 with it.
 
 *** Verification
     - test_name: running_list_is_constant_in_history
@@ -335,6 +440,28 @@
       description: A daemon following the lifecycle feed reconnects after a hub restart with its cursor and receives only the records it missed, without paging GET /sessions.
       status: pending
     - harness: list running, list history page and inbox p50/p99 at the reference workload.
+    - Measured 2026-11-26 on xps-nixos with ABBA runs, list-and-inbox scenario: before = d4a5f38eb8 (agents 5fc91e2173 plus the harness), after = 4ac95fc8da (plus the HHP-M3 commit). Both binaries were built with lto=false and codegen-units=16. Means of two runs each:
+
+      | Path             | before p50 / p99           | after p50 / p99          |
+      |------------------+----------------------------+--------------------------|
+      | list_running     | 804 ms / 3.2 s             | 20 ms / 161 ms           |
+      | inbox            | 131 ms / 795 ms            | 76 ms / 311 ms           |
+      | list_page_50     | 15.7 s / 28.8 s            | 11.1 s / 16.3 s          |
+      | list_sidebar_200 | ~46 s, 41 timeouts in 2 runs | ~32 s, no timeout      |
+
+      The roster takes the running list down 40× at p50. Pages and the sidebar are still dominated by this pre-L1 base's per-row cost fold, which also keeps the hub CPU at ~3.9 cores.
+
+    - Measured 2026-11-26 on xps-nixos with the same binaries, ABBA runs, full scenario (300 s each; the two values are the two runs of each side):
+
+      | Path             | before p50 / p99                  | after p50 / p99                 |
+      |------------------+-----------------------------------+---------------------------------|
+      | list_running     | 1366 / 1121 ms; 9.0 / 3.6 s       | 28 / 24 ms; 243 / 195 ms        |
+      | inbox            | 308 / 240 ms; 6.3 / 1.1 s         | 225 / 216 ms; 1.6 / 1.1 s       |
+      | append           | 1291 / 1069 ms; 10.5 / 4.0 s      | 989 / 996 ms; 6.0 / 3.9 s       |
+      | list_sidebar_200 | 100 / 93 timeouts of 100          | 83 / 100 timeouts of 100        |
+      | hub CPU          | 3.64 / 3.92 cores                 | 3.78 / 3.91 cores               |
+
+      In the full mix the running list drops 40–50× at p50 but stays over its 20 ms target, because the hub is CPU-saturated by work the roster doesn't touch. The other paths are unchanged within the ~25% cross-run variance. The first before run started while the host load was falling from 9 to 5, which explains its wider tail.
 
 ** HHP-M4: A topic per active session, fanned out once, resumed by sequence number
    :PROPERTIES:
@@ -345,6 +472,7 @@
 
 *** Deliverables
     - [X] First, alone: the =ActiveSession= interface (metadata, =broadcast= of =Arc<EncodedEvent>=, ring of the last K events with monotonic per-session sequence numbers, the writer handle, the durable offset) and the sharded topic map, with no behaviour change. HHP-M3 and HHP-M5 start when it lands. Landed in agents cad3a05782 (hub-perf-fanout a6499ea2be, 41a45b5704, db30ac34a5; 2026-11-24T20:19:53Z).
+    - Commit 1 landed in agents e4e391d920 (fanout 22e135fedb, 2026-11-25): store events are published to their session topic at =session_events.seq=, with =publish_as= and =publish_session_event_at=, and topics are removed on delete; SSE is unchanged. Commit 2a is in test: =EventId=, producer-numbered topics for direct sessions, =p.k= hub events with the anchor stored in the payload, history-only topics counted by =ah_hub_topic_history_only_total{reason}=, the =DatabaseSessionStore::publish_session_event_at= override, and =ActiveSession::producer_restarted= for ingest. The SSE switch to the ring and lagged handling follow.
     - [ ] Publish: an accepted event gets its sequence number (the store's per-session seq; for daemon-uploaded sessions the daemon's =event_idx=), is pushed to the ring and broadcast at once; persistence (SQL, AHR) follows in batches through ingest's =append_events= (I9). Daemon-uploaded direct sessions, macbook-2012's dominant path, publish through the topic in this milestone; only legacy uploads whose positional history disagrees with =event_idx= stay on the history path, counted by a metric. No unbounded =events= vectors in the global caches.
     - [ ] Numbering (decided 2026-11-24): each topic has one source, fixed at entry. STORE topics (hub-numbered sessions) use =session_events.seq=; PRODUCER topics (recorder uploads) use the producer's =event_idx=. On a PRODUCER topic the hub's own events take compound ids =p.k= (=p= the producer seq they follow, =k= counting from 1), go into the ring, and persist their anchor =p=, so history reconstruction gives the same ids. =Last-Event-ID= accepts =p= or =p.k= and resumes strictly after it. In-VM and import uploads, and any producer gap or renumbering, stay history-only, counted by =ah_hub_topic_history_only_total{reason}=. The id format is documented in the spec as opaque, ordered and resumable.
     - [ ] Serialize once: each event's SSE frame is encoded once per redaction policy and shared as =Bytes= (F4).
@@ -380,7 +508,14 @@
     - [ ] The topic owns its writer: no registry-wide lock per record; writers closed and synced after unlocking; the writer cap sized from N (I5).
     - [ ] One brotli block per batch (or per 250 ms), not per record (I7).
     - [ ] The verified length and last block's offset persisted; a reopen recovers the last block only (I6).
-    - [ ] Measured 2026-11-25 (hub-perf-ingest, debug, nixos-ci-bare-001; 100 appends, 10 sessions): about 38 ms per append, of which =index_row= (the =recordings_index= row read in =ensure_row=) is 28 ms of waiting, =hwm_commit= 5.1 ms (group commit under =FULL=), =write= 2.1 ms, =session_lookup= 1.2 ms, the session index only 0.8 ms. The row state therefore moves into memory first.
+    - [ ] Measured 2026-11-25 (hub-perf-ingest, debug, nixos-ci-bare-001; 100 appends, 10 sessions): about 38 ms per append, of which =index_row= (the =recordings_index= row read in =ensure_row=) is 28 ms of waiting, =hwm_commit= 5.1 ms (group commit under =FULL=), =write= 2.1 ms, =session_lookup= 1.2 ms, the session index only 0.8 ms. The row state therefore moves into memory first. A second run (WIP 2b3f423c25: debounced session index, boxed append paths) moved the ~30 ms wait into =hwm_commit= (26.4 ms, from 5.1): another SQLite writer holds the write lock. The recording-summary fold, which commits per append (I10), is the prime suspect; the next run separates lock wait from fsync. Separated at d67b482222 (debug, nixos-ci-bare-001): a group-commit transaction takes 0.09 ms to acquire, 1.97 ms in its statements (write-lock wait) and 2.19 ms to commit (fsync), so it is fsync-bound. The debounced index adds only ~0.3 ms. With the row read moved to the read pool, =hwm_commit= is ~7 ms per append. =index_row= is now only the first-sight INSERT burst (mean 17.5 ms, all from 10 first sightings). Steady state is ~9 ms per append in a debug build on a loaded host. Next: create the row at session registration, and batch the summary folds (I10). Read attribution (WIP 0ef489e46a, debug): about 99 KB is read per append, ~25 SQLite pages from the OS cache, and the session index adds only ~10 % (906 vs 818 bytes read per byte appended). In WAL mode any connection's commit invalidates every other connection's page cache, so each of the append's ~10 queries re-reads, and SQLCipher re-decrypts, its pages; a larger cache cannot help. The remedy is fewer queries per append: per-session facts in memory (I2) and batched folds (I10). The target is the group commit plus at most one read per steady-state append. Per-step attribution (one session appending alone, ~150 KB read per append): session lookup 19 KB, generation 12 KB, index row 10 KB, origin check 8 KB, the HWM commit 32 KB, and ~68 KB between steps in the background fold and index flush. The session index adds 12 % at 100 appends per session, so its debounce stays at 500 ms. Decided 2026-11-25: the per-session facts (existence, generation, direct origin, HWM, upload-auth placement) go into an ingest-owned slot on =ActiveSession=. A generation change must not race a concurrent append, and a test covers that race. hub-perf-ingest adds the slot itself, as an additive commit to =active_session.rs= (=ActiveSession::ingest()= returning an =IngestSlot=: a leaf =Mutex<Option<IngestFacts>>= and an =AtomicU64= version). The lead approved it while hub-perf-fanout was down; fanout reviews it on its return.
+    - Landings:
+      - landing 1 in agents d281fbee38: I5, I6, I7, I12, and the =append_events= seam;
+      - landing 2 in agents 596dbf6b67: the group-committed HWM upsert, the passive checkpointer, I1 one-read existence, the index row on the read pool, I4, I11, the 500 ms I8 debounce, step timing with read attribution;
+      - I2 in agents dfbdec3da2: the ingest slot on =ActiveSession= and =ingest_facts.rs=, with the race test =an_append_that_read_before_a_generation_change_writes_nothing=; fanout has reviewed it;
+      - I10 queued as hub-perf-ingest 2c82c1a9be: the summary folds of several sessions in one transaction, one savepoint per session, and the decode permit no longer held across the write. Measured (debug): fold commits 42 → 30; =hwm_commit= per append mean 20.0 → 15.1 ms, max 81.8 → 38.5 ms.
+      Waiting on fanout's commit 2a: the publish seam at =event_idx= and =producer_restarted()=.
+      With I2, a steady-state append is the group commit plus no read; the session lookup is 0.04 ms (was 0.82). Next: I10, the summary folds batched across sessions.
     - [ ] =ensure_row= only on a topic's first sight; the high-water mark kept in the topic and persisted in batches (I3); summary folds of several sessions in one transaction (I10).
     - [ ] Session index: appends debounced per session and built on the blocking pool; index rows append-only instead of reseal-the-entry (I8), with sds3-fix.
     - [ ] Parse once, zero-copy; batches over 1 MiB parsed on the blocking pool (I4).
@@ -405,6 +540,19 @@
       description: Over HTTP, appends to 10 sessions make no more commits than appends (a commit counter). Every acknowledged frame is in the recording exactly once after a restart. Retransmits are filtered by the committed marks.
       status: pending
     - harness: append p50/p99/p99.9 and CPU at the reference workload, including the 600 MB recording.
+    - Measured 2026-11-25 on xps-nixos with ABBA runs, append-only workload (20 sessions appending, no readers, 300 s each): before = agents 6b39c1fc66, after = d67b482222 (6b39c1fc66 plus HHP-M5 only). Both binaries were built release with lto=false and codegen-units=16. Means of two runs each:
+      - append p50 45.7 → 9.8 ms, p99 761 → 184 ms, p99.9 1.60 s → 579 ms;
+      - ingest achieved 63 → 68 KB/s;
+      - hub CPU 0.63 → 0.58 cores;
+      - bytes read per byte ingested 644 → 498.
+      With no readers, the hub still reads 35–41 MB/s, so the append path itself re-reads. I10 (the summary fold's tail decode) and I1 (the session lookup's refresh and clone) are next.
+    - The same binaries under the full workload (ABBA). Means of two runs each:
+      - append p50 1.00 s → 686 ms, p99 3.87 → 3.13 s;
+      - fanout p50 1.04 s → 822 ms, p99 3.50 → 2.70 s;
+      - ingest achieved 31.3 → 37.7 KB/s;
+      - unchanged: hub CPU at 3.9 of 4 cores, list page 50 at ~23 s, the sidebar timing out (80 of 100), the inbox.
+      On a base without L1, the per-row list rebuilds saturate the CPU and mask most of HHP-M5's gain; L1 and HHP-M5 should add up.
+      Caution: the same base binary measured up to ~25 % slower here than in quick's pair 1, run earlier. ABBA controls this within a pair, so compare numbers within a pair, not across pairs.
 
 ** HHP-M6: Late joiners read the recent past from memory and older history by index
    :PROPERTIES:

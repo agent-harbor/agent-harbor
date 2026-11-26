@@ -18,7 +18,8 @@ use ah_domain_types::egress_host::{MAX_BROKER_REF_COMPONENT_LEN, is_valid_broker
 use serde::{Deserialize, Serialize};
 
 use crate::connector_capability::{
-    ConnectorCapability, ConnectorCapabilityClass, capabilities_in_bundle, connector_capability,
+    CapabilityClass, ConnectorCapability, capabilities_in_bundle, connector_capability,
+    is_read_tier_class,
 };
 
 /// Errors returned by the Extra parser, loader, and resolver.
@@ -1066,13 +1067,6 @@ pub const SAAS_CONNECTOR_CATEGORY: &str = "saas-connector";
 /// [`SAAS_CONNECTOR_CATEGORY`].
 pub const DEPARTMENT_PRESET_CATEGORY: &str = "department-preset";
 
-/// The request categories a write-gated connector tool may route its approval
-/// to (`specs/Department-SaaS-Connectors.md` §"Read-Only Default vs.
-/// Write-Gated Tool Policies"). A closed subset of the
-/// `RequestCategory` vocabulary owned by `ah-org-context`.
-pub const CONNECTOR_APPROVAL_CATEGORIES: &[&str] =
-    &["spend.approve", "publication.approve", "legal.approve"];
-
 /// The `forbidden_tools` entry that forbids every tool the connector does not
 /// list in `read_only_tools` (`mercury-brex-treasury` is read-only at the
 /// protocol floor).
@@ -1316,7 +1310,7 @@ impl WriteGatedToolRule {
     /// unchanged. `None` only for an unregistered capability, which
     /// validation refuses.
     pub fn approval_category(&self) -> Option<&'static str> {
-        self.capability_entry().map(|entry| entry.bundle)
+        self.capability_entry().map(|entry| entry.bundle.as_str())
     }
 }
 
@@ -1521,13 +1515,13 @@ impl ConnectorPolicy {
         for entry in &self.read_only_tools {
             let tool = &entry.tool;
             let capability = registered(&format!("read_only_tools '{tool}'"), &entry.capability)?;
-            if !capability.class.is_read_tier_class() {
+            if !is_read_tier_class(capability.class) {
                 return Err(format!(
                     "read_only_tools '{tool}': capability '{}' is of class '{}': only a read or \
                      local capability runs in the session, so the tool belongs in \
                      write_gated_tools",
                     capability.name,
-                    capability.class.token()
+                    capability.class.as_str()
                 ));
             }
         }
@@ -1597,13 +1591,13 @@ fn check_write_gated_capability(
 ) -> Result<(), String> {
     let name = capability.name;
     match capability.class {
-        ConnectorCapabilityClass::Local => {
+        CapabilityClass::Local => {
             return Err(format!(
                 "{context}: capability '{name}' is of class 'local': a local tool sends nothing \
                  out, so it belongs in read_only_tools"
             ));
         }
-        ConnectorCapabilityClass::Read => {
+        CapabilityClass::Read => {
             if !rule.idempotent {
                 return Err(format!(
                     "{context}: capability '{name}' is of class 'read', so the rule needs \
@@ -1619,7 +1613,10 @@ fn check_write_gated_capability(
         }
         _ => {}
     }
-    match (capability.amount_limits, rule.amount_field.is_some()) {
+    match (
+        capability.takes_amount_limits(),
+        rule.amount_field.is_some(),
+    ) {
         (true, false) => Err(format!(
             "{context}: capability '{name}' takes amount limits, so the rule needs an \
              amount_field"
@@ -1666,7 +1663,7 @@ pub struct TriggerAdapterSpec {
 
 /// The Trigger-Bindings source whose deliveries are authenticated by a
 /// signature header.
-const HTTP_WEBHOOK_SOURCE: &str = "http-webhook";
+pub(crate) const HTTP_WEBHOOK_SOURCE: &str = "http-webhook";
 
 /// Whether `header` is an HTTP header field name (RFC 9110 §5.1 `token`).
 fn is_http_header_name(header: &str) -> bool {
@@ -1709,12 +1706,12 @@ impl TriggerAdapterSpec {
                     self.capability
                 ));
             }
-            Some(capability) if capability.class != ConnectorCapabilityClass::Read => {
+            Some(capability) if capability.class != CapabilityClass::Read => {
                 return fail(format!(
                     "capability '{}' is of class '{}': a trigger operation admits data into \
                      Agent Harbor, so its capability is of class 'read'",
                     capability.name,
-                    capability.class.token()
+                    capability.class.as_str()
                 ));
             }
             Some(_) => {}
@@ -3010,6 +3007,10 @@ pub struct Extra {
     content_address: String,
     raw_manifest: String,
     active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+    /// Each UI plugin's intent-form requests, by its `path`, captured from its
+    /// `ah-plugin.json` (`crate::intent_requests`).
+    ui_plugin_intents:
+        std::collections::BTreeMap<String, Vec<crate::capability::CapabilityRequest>>,
 }
 
 impl Extra {
@@ -3018,13 +3019,25 @@ impl Extra {
         raw_manifest: String,
         content_address: String,
         active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+        ui_plugin_intents: std::collections::BTreeMap<
+            String,
+            Vec<crate::capability::CapabilityRequest>,
+        >,
     ) -> Self {
         Self {
             manifest,
             raw_manifest,
             content_address,
             active_proxy_inspection,
+            ui_plugin_intents,
         }
+    }
+
+    /// The intent-form requests the UI plugin at `path` declares in its
+    /// `ah-plugin.json` (`specs/Intents.md` § Capabilities); empty for a
+    /// manifest-only parse.
+    pub fn ui_plugin_intent_requests(&self, path: &str) -> &[crate::capability::CapabilityRequest] {
+        self.ui_plugin_intents.get(path).map(Vec::as_slice).unwrap_or_default()
     }
 
     /// Parse an Extra from a manifest TOML string (no payload). The content
@@ -3042,6 +3055,7 @@ impl Extra {
             content_address,
             raw_manifest: toml_str.to_string(),
             active_proxy_inspection: Vec::new(),
+            ui_plugin_intents: std::collections::BTreeMap::new(),
         })
     }
 

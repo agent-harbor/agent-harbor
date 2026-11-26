@@ -52,6 +52,12 @@ other) behaves the same way:
   `\r\n`) removed, with nothing else trimmed; nothing is turned off. Piped and scripted input
   keeps working.
 
+A secret that is a document rather than a line, the provider credential JSON that
+`mint --provider codex|gemini --from-stdin` reads, is read the same way up to end-of-input instead
+of to the end of a line: on a terminal without echo, ended by Ctrl-D at the start of a line
+(Ctrl-Z then Enter on Windows), the prompt naming that key; from a pipe, the whole input, with
+nothing removed.
+
 An empty answer is an error of the command that asked ("no vault passphrase provided" for the
 vault passphrase). Prompts that do not read a secret (a yes/no confirmation) keep their echo.
 
@@ -81,7 +87,9 @@ OPTIONS
   --vault-passphrase <P>        Vault passphrase (the VAULT UNLOCK ORDER of `unlock`; the prompt, without
                                 echo, only on a terminal).
   --claude-bin <PATH>           Path to the Claude Code binary (default: claude).
-  --from-stdin, --token-stdin   Read an already-minted credential from stdin instead of running login.
+  --from-stdin, --token-stdin   Read an already-minted credential from stdin instead of running login
+                                (claude: the token, one line; codex, gemini: the credential JSON, to
+                                end-of-input). On a terminal it is read without echo (Secret prompts).
   --from-file <PATH>            Read an already-minted credential from a file or agent home directory.
   --encrypted                   Refused for `mint`: the encrypted copy of a minted credential is the `ah-vault`
                                 object (committing XChaCha20-Poly1305, UMK + 2SKD), never the legacy
@@ -2105,12 +2113,12 @@ DESCRIPTION
 
 ## Planned Changes
 
-- ☐ **Vault passphrase handling (CRED-AREQ11, CRED-AREQ12):** the no-echo
-  [Secret prompts](#secret-prompts) and
-  [ah credentials passphrase change](#ah-credentials-passphrase-change) are specified and not yet
-  implemented; today every prompt echoes what is typed and there is no passphrase-change command
+- ☐ **Vault passphrase change (CRED-AREQ12):**
+  [ah credentials passphrase change](#ah-credentials-passphrase-change) is specified and not yet
+  implemented; there is no passphrase-change command today
   ([`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org),
-  VP1 and VP2).
+  VP2). The no-echo [Secret prompts](#secret-prompts) (CRED-AREQ11) are implemented (VP1,
+  [`ah-secret-prompt`](../../crates/ah-secret-prompt/src/lib.rs)).
 - ☐ **Safari in `ah credentials scan --browsers`:** parse `Cookies.binarycookies` (needs Full
   Disk Access) so Safari profiles appear in the scan; implemented today: Chromium family and
   Firefox family ([ah credentials scan](#ah-credentials-scan)).

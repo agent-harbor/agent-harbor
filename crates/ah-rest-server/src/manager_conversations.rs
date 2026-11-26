@@ -334,6 +334,19 @@ impl ConversationStore {
     }
 
     /// Whether the conversation exists.
+    /// The operator's first message of each conversation the operator
+    /// started that `scope` sees, with when it was sent (the composer's
+    /// prompt history).
+    pub fn first_operator_messages(&self, scope: Scope<'_>) -> Vec<(String, DateTime<Utc>)> {
+        self.lock()
+            .values()
+            .filter(|stored| stored.visible_to(scope))
+            .filter_map(|stored| stored.turns.first())
+            .filter(|turn| turn.author == TurnAuthor::Operator)
+            .map(|turn| (turn.text.clone(), turn.at))
+            .collect()
+    }
+
     pub fn exists(&self, scope: Scope<'_>, id: &str) -> bool {
         self.lock().get(id).is_some_and(|stored| stored.visible_to(scope))
     }
@@ -619,6 +632,44 @@ mod tests {
             dir,
             hide_settled_after: Duration::from_secs(3 * 24 * 3600),
         })
+    }
+
+    #[test]
+    fn prompt_history_lists_only_the_callers_tenants_operator_messages() {
+        let store = store(None);
+        let request = |message: &str| CreateConversationRequest {
+            message: message.into(),
+            title: None,
+            origin: None,
+            split_from: None,
+            origin_reason: None,
+            origin_event: None,
+        };
+        store.create("org-a", request("mine"), TurnAuthor::Operator, at(0)).unwrap();
+        store.create("org-b", request("theirs"), TurnAuthor::Operator, at(1)).unwrap();
+        // A conversation the Manager started is no operator prompt.
+        store
+            .create(
+                "org-a",
+                request("from the manager"),
+                TurnAuthor::Manager,
+                at(2),
+            )
+            .unwrap();
+
+        let mine: Vec<String> = store
+            .first_operator_messages(Some("org-a"))
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(mine, ["mine"]);
+        let theirs: Vec<String> = store
+            .first_operator_messages(Some("org-b"))
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(theirs, ["theirs"]);
+        assert!(store.first_operator_messages(Some("org-c")).is_empty());
     }
 
     #[test]

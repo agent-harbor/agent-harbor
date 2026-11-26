@@ -359,8 +359,48 @@ impl Link {
     }
 
     /// Connect and register. `Ok(None)` is a refusal.
+    /// Connect and register on the task manager: on the socket the recorder
+    /// was handed, or, for an `AH_HOME` daemon's `run/` socket that does not
+    /// answer the registration in time, on the transition path a daemon that
+    /// predates `run/` serves (`specs/Auto-Daemonization.md` AD-AREQ10). The
+    /// registration's verdict is the answer waited for: a `run/` socket that
+    /// listens with nobody accepting completes the connect and never answers.
     async fn connect(&mut self) -> std::io::Result<Option<Halves>> {
-        let stream = connect_trusted(&self.config.socket).await.inspect_err(|error| {
+        let candidates =
+            ah_core::task_manager_wire::task_manager_socket_fallbacks(&self.config.socket);
+        let (last, earlier) = candidates.split_last().expect("at least the handed socket");
+        for candidate in earlier {
+            match tokio::time::timeout(
+                ah_core::task_manager_wire::TASK_MANAGER_CANDIDATE_PROBE_TIMEOUT
+                    .min(VERDICT_TIMEOUT),
+                self.connect_to(candidate, VERDICT_TIMEOUT),
+            )
+            .await
+            {
+                Ok(Ok(registered)) => return Ok(registered),
+                Ok(Err(error)) => debug!(
+                    session_id = %self.config.session_id,
+                    socket = %candidate.display(),
+                    %error,
+                    "task-manager socket unavailable; trying the next"
+                ),
+                Err(_) => debug!(
+                    session_id = %self.config.session_id,
+                    socket = %candidate.display(),
+                    "task-manager socket did not answer in time; trying the next"
+                ),
+            }
+        }
+        let last = last.clone();
+        self.connect_to(&last, VERDICT_TIMEOUT).await
+    }
+
+    async fn connect_to(
+        &mut self,
+        socket: &std::path::Path,
+        verdict_timeout: std::time::Duration,
+    ) -> std::io::Result<Option<Halves>> {
+        let stream = connect_trusted(socket).await.inspect_err(|error| {
             if error.kind() == std::io::ErrorKind::PermissionDenied {
                 warn!(session_id = %self.config.session_id, %error, "not registering with an untrusted listener");
             }
@@ -374,7 +414,7 @@ impl Link {
         .write_to(&mut writer)
         .await?;
         let verdict =
-            tokio::time::timeout(VERDICT_TIMEOUT, TaskManagerMessage::read_from(&mut reader))
+            tokio::time::timeout(verdict_timeout, TaskManagerMessage::read_from(&mut reader))
                 .await
                 .map_err(|_| {
                     std::io::Error::new(
@@ -610,6 +650,76 @@ mod tests {
         .await
         .expect("a frame in time")
         .expect("read frame")
+    }
+
+    /// `specs/Auto-Daemonization.md` AD-AREQ10: a recorder handed an `AH_HOME`
+    /// daemon's `$AH_HOME/run/task-manager/task-manager.sock` registers on the transition
+    /// path `$AH_HOME/task-manager.sock` when `run/` does not answer: with no
+    /// `run/` socket (a daemon that predates `run/`), and with a `run/` socket
+    /// that listens but is never accepted on (one an in-place exec passed to
+    /// an image that did not take it), within the probe budget rather than
+    /// the registration's 10 s.
+    ///
+    /// Real sockets; the "daemon" is this test answering the registration, as
+    /// the other tests here do. `AH_HOME` is set for the duration (serialized
+    /// with every test that sets the environment).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_recorder_handed_run_registers_on_the_transition_path_of_an_older_daemon() {
+        let ah_home = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let layout = ah_core::task_manager_wire::AhHomeTaskManagerSockets::of(ah_home.path());
+        let saved: Vec<_> = ["AH_HOME", "AH_SOCKET_DIR"]
+            .iter()
+            .map(|name| (*name, std::env::var_os(name)))
+            .collect();
+        std::env::set_var("AH_HOME", ah_home.path());
+        std::env::remove_var("AH_SOCKET_DIR");
+        let restore = || {
+            for (name, value) in &saved {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        };
+
+        let mut legacy =
+            ah_core::task_manager_ipc::IpcListener::bind(&layout.legacy).expect("bind legacy");
+        let spawn = |session: &str| {
+            let (routes, _inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
+            RecorderControlLink::spawn(
+                LinkConfig {
+                    socket: layout.run.clone(),
+                    session_id: session.into(),
+                    session_socket: None,
+                    capability: RecorderControlCapability::mint(),
+                    start_offset: 0,
+                    initial_size: None,
+                },
+                routes,
+            )
+        };
+
+        // No run/ socket at all.
+        let _first = spawn("ses-older-daemon");
+        let (_stream, payload) = accept_registration(&mut legacy, RECORDER_CONTROL_ACCEPTED).await;
+        assert_eq!(payload.session_id, b"ses-older-daemon".to_vec());
+
+        // A run/ socket nobody accepts on.
+        std::fs::create_dir_all(layout.run.parent().expect("run/")).expect("run/");
+        let _unaccepted =
+            ah_core::task_manager_ipc::IpcListener::bind(&layout.run).expect("bind run/");
+        let started = std::time::Instant::now();
+        let _second = spawn("ses-unaccepted-run");
+        let (_stream, payload) = accept_registration(&mut legacy, RECORDER_CONTROL_ACCEPTED).await;
+        let took = started.elapsed();
+        restore();
+        assert_eq!(payload.session_id, b"ses-unaccepted-run".to_vec());
+        assert!(
+            took < VERDICT_TIMEOUT,
+            "fell back within the probe budget, not the registration's: {took:?}"
+        );
     }
 
     /// An answer for the parked native-TUI question reaches the record loop

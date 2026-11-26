@@ -87,6 +87,23 @@ pub enum CloudCommands {
     /// never with force and never skipping a hook. Each step is recorded in
     /// the session registry. A refusal exits 10 and names its code.
     Land(LandArgs),
+    /// Watch every session and publish its state changes as events
+    ///
+    /// Publishes waiting-approval (with the pending command), waiting-limit,
+    /// waiting-github, finished, failed, unknown, silent and batch-complete
+    /// events to the coordinator (`cloud.events.coordinator-command`) and
+    /// fleet-attention (`cloud.events.attention-log`), sends the follow-up
+    /// to a session whose usage limit has reset, and answers approvals an
+    /// `auto` rule of `[cloud.approval]` allows. `--json` prints each event
+    /// as one JSON line.
+    Watch(super::watch::WatchArgs),
+    /// Answer a session's pending tool approval under the repository policy
+    ///
+    /// Allowing needs a `[[cloud.approval.rules]]` entry of the user
+    /// configuration matching the repository, the tool and the command
+    /// (exit 8 otherwise); `--deny` is always permitted. Exit 9 when nothing
+    /// is pending. The answer is recorded with who gave it.
+    Approve(super::watch::ApproveArgs),
 }
 
 /// The flags every `ah cloud` command takes (besides the global `--json`).
@@ -226,7 +243,7 @@ pub struct CloudCommandFailed {
 }
 
 impl CloudCommandFailed {
-    fn new(code: &str, message: impl Into<String>, json: bool) -> Self {
+    pub(super) fn new(code: &str, message: impl Into<String>, json: bool) -> Self {
         Self {
             code: code.to_owned(),
             message: message.into(),
@@ -242,9 +259,9 @@ impl CloudCommandFailed {
     /// The process exit status of this failure (spec § Commands, the exit
     /// code table): 2 usage (with `invalid_session_id` and
     /// `invalid_base_url`), 3 `login_missing` / `login_expired`, 4
-    /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, 10
-    /// `land_refused`, and 5 for every other API, transport, git or registry
-    /// error.
+    /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, 8
+    /// `policy_refused`, 9 `no_pending_approval`, 10 `land_refused`, and 5
+    /// for every other API, transport, git or registry error.
     pub fn exit_status(&self) -> i32 {
         match self.code.as_str() {
             "usage" | "invalid_session_id" | "invalid_base_url" => 2,
@@ -252,6 +269,8 @@ impl CloudCommandFailed {
             "not_found" => 4,
             "device_bound_session" => 6,
             "session_archived" => 7,
+            "policy_refused" => 8,
+            "no_pending_approval" => 9,
             "land_refused" => 10,
             _ => 5,
         }
@@ -263,21 +282,21 @@ impl CloudCommandFailed {
     }
 }
 
-type CmdResult<T> = Result<T, CloudCommandFailed>;
+pub(super) type CmdResult<T> = Result<T, CloudCommandFailed>;
 
 /// What every command runs with.
-struct Ctx {
-    json: bool,
-    env: CloudEnv,
-    access: ServerAccessContext,
+pub(super) struct Ctx {
+    pub(super) json: bool,
+    pub(super) env: CloudEnv,
+    pub(super) access: ServerAccessContext,
 }
 
 impl Ctx {
-    fn fail_cloud(&self, error: &CloudError) -> CloudCommandFailed {
+    pub(super) fn fail_cloud(&self, error: &CloudError) -> CloudCommandFailed {
         CloudCommandFailed::from_cloud(error, self.json)
     }
 
-    fn fail_registry(&self, error: &RegistryError) -> CloudCommandFailed {
+    pub(super) fn fail_registry(&self, error: &RegistryError) -> CloudCommandFailed {
         CloudCommandFailed::new(
             "registry",
             format!("the cloud-session registry: {error}"),
@@ -285,17 +304,17 @@ impl Ctx {
         )
     }
 
-    fn fail_output(&self, error: &anyhow::Error) -> CloudCommandFailed {
+    pub(super) fn fail_output(&self, error: &anyhow::Error) -> CloudCommandFailed {
         CloudCommandFailed::new("output", format!("{error:#}"), self.json)
     }
 
-    fn client(&self, common: &CloudCommonArgs) -> CmdResult<CloudClient> {
+    pub(super) fn client(&self, common: &CloudCommonArgs) -> CmdResult<CloudClient> {
         CloudClient::from_env(common.claude_config_dir.as_deref(), &self.env)
             .map_err(|e| self.fail_cloud(&e))
     }
 
     /// The account label a read records ([`AccountChoice`]).
-    fn account(&self, common: &CloudCommonArgs) -> AccountChoice {
+    pub(super) fn account(&self, common: &CloudCommonArgs) -> AccountChoice {
         AccountChoice {
             explicit: common.account.clone().filter(|a| !a.trim().is_empty()),
             fallback: account_label(common.claude_config_dir.as_deref(), &self.env)
@@ -303,17 +322,17 @@ impl Ctx {
         }
     }
 
-    async fn registry(&self) -> CmdResult<Registry> {
+    pub(super) async fn registry(&self) -> CmdResult<Registry> {
         Registry::from_config(&self.access).await.map_err(|e| self.fail_registry(&e))
     }
 
-    fn print_json<T: Serialize>(&self, value: &T) -> CmdResult<()> {
+    pub(super) fn print_json<T: Serialize>(&self, value: &T) -> CmdResult<()> {
         let text = serde_json::to_string_pretty(value)
             .map_err(|e| self.fail_output(&anyhow::Error::new(e)))?;
         write_stdout_line(text).map_err(|e| self.fail_output(&e))
     }
 
-    fn print_line(&self, text: impl AsRef<str>) -> CmdResult<()> {
+    pub(super) fn print_line(&self, text: impl AsRef<str>) -> CmdResult<()> {
         write_stdout_line(text).map_err(|e| self.fail_output(&e))
     }
 }
@@ -325,7 +344,7 @@ impl Ctx {
 /// `.claude.json` [`ah_claude_cloud::token::account_file`] finds, else
 /// [`DEFAULT_ACCOUNT`]. Only an explicit
 /// `--account` that differs from the recorded one is a launch-fact conflict.
-struct AccountChoice {
+pub(super) struct AccountChoice {
     /// `--account`, when given and not blank.
     explicit: Option<String>,
     /// The config dir's label, else [`DEFAULT_ACCOUNT`].
@@ -334,7 +353,7 @@ struct AccountChoice {
 
 impl AccountChoice {
     /// The label to record on the session whose local copy is `local`.
-    fn for_session(&self, local: Option<&CloudSessionRecord>) -> String {
+    pub(super) fn for_session(&self, local: Option<&CloudSessionRecord>) -> String {
         self.explicit
             .clone()
             .or_else(|| local.map(|l| l.account.clone()).filter(|a| !a.is_empty()))
@@ -344,13 +363,13 @@ impl AccountChoice {
 
 /// A malformed session id is a usage error (exit 2), refused before the
 /// login is read or any request is made.
-fn validate_id(ctx: &Ctx, id: &str) -> CmdResult<()> {
+pub(super) fn validate_id(ctx: &Ctx, id: &str) -> CmdResult<()> {
     ah_claude_cloud::client::validate_session_id(id).map_err(|e| ctx.fail_cloud(&e))
 }
 
 /// Reports a registry write that did not reach the hub (spec § Registry: "a
 /// refused record stays unshared and its reason is reported").
-fn warn_unshared(sharing: &Sharing) {
+pub(super) fn warn_unshared(sharing: &Sharing) {
     if let Sharing::NotYetShared { reason } = sharing {
         use std::io::Write as _;
         let _ = writeln!(
@@ -377,6 +396,8 @@ pub async fn handle_cloud_command(
         CloudCommands::Log(args) => log(&ctx, &args).await,
         CloudCommands::Send(args) => send(&ctx, &args).await,
         CloudCommands::Land(args) => land(&ctx, &args).await,
+        CloudCommands::Watch(args) => super::watch::watch(&ctx, &args).await,
+        CloudCommands::Approve(args) => super::watch::approve(&ctx, &args).await,
     }
 }
 
@@ -387,7 +408,7 @@ pub async fn handle_cloud_command(
 /// it is cut to `max` characters, and text that looks like it holds a secret
 /// is dropped (spec § Registry, "Validation": the record refuses such
 /// text, and a read must still record the session).
-fn fit_text(text: &str, max: usize) -> String {
+pub(super) fn fit_text(text: &str, max: usize) -> String {
     let one_line: String =
         text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect();
     if ah_domain_types::secret_patterns::contains_secret(&one_line) {
@@ -399,7 +420,7 @@ fn fit_text(text: &str, max: usize) -> String {
 
 /// The record's `state_detail`: the pending action (`tool: command`), the
 /// cause of `unknown` (`field=value`), or an idle, blocked session's detail.
-fn state_detail(derived: &DerivedState) -> String {
+pub(super) fn state_detail(derived: &DerivedState) -> String {
     if let Some(pending) = &derived.pending_action {
         let tool = pending.tool_name.as_deref().unwrap_or("tool");
         return match &pending.command {
@@ -418,7 +439,7 @@ fn state_detail(derived: &DerivedState) -> String {
 
 /// The registry state of a derived state (the two enums share their
 /// spelling).
-fn registry_state(derived: &DerivedState) -> CloudSessionState {
+pub(super) fn registry_state(derived: &DerivedState) -> CloudSessionState {
     CloudSessionState::parse(derived.state.as_str()).unwrap_or(CloudSessionState::Unknown)
 }
 
@@ -428,7 +449,7 @@ fn registry_state(derived: &DerivedState) -> CloudSessionState {
 /// are kept from `local`, so a later read without them still wins the merge
 /// by its newer `observed_at_ms` without erasing them. The launch facts
 /// other than `account` are the launcher's and stay empty.
-fn record_of(
+pub(super) fn record_of(
     session: &Session,
     derived: &DerivedState,
     account: &str,
@@ -479,7 +500,7 @@ fn record_of(
 
 /// Writes the record of one read (local first, then the hub) and reports a
 /// record that did not reach the hub.
-async fn write_record(
+pub(super) async fn write_record(
     ctx: &Ctx,
     registry: &Registry,
     session: &Session,
@@ -499,7 +520,7 @@ async fn write_record(
 // list
 
 /// The repository a session works on: its first `config.sources` URL.
-fn repository(session: &Session) -> Option<String> {
+pub(super) fn repository(session: &Session) -> Option<String> {
     session.config.as_ref()?.pointer("/sources/0/url")?.as_str().map(str::to_owned)
 }
 
@@ -830,7 +851,7 @@ async fn log(ctx: &Ctx, args: &LogArgs) -> CmdResult<()> {
 }
 
 /// `text` on one line (newlines and other control characters as spaces).
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
@@ -1195,6 +1216,8 @@ mod tests {
         assert_eq!(status("registry"), 5);
         assert_eq!(status("device_bound_session"), 6);
         assert_eq!(status("session_archived"), 7);
+        assert_eq!(status("policy_refused"), 8);
+        assert_eq!(status("no_pending_approval"), 9);
         assert_eq!(status("land_refused"), 10);
     }
 

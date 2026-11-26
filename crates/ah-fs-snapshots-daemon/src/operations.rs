@@ -1681,9 +1681,331 @@ pub async fn handle_zfs_delete_exact(target: String, policy: ZfsExactResourcePol
         Err(error) => return Response::error(error),
     }
     if let Err(error) = authorize_zfs_exact_resource(&target, &policy).await {
-        return Response::error(error);
+        // A snapshot a promote charged to another branch is no longer this
+        // obligation's to delete: it is done with it.
+        return match zfs_charged_away_from(&target, &policy).await {
+            Ok(true) => Response::success(),
+            Ok(false) => Response::error(error),
+            Err(read) => Response::error(format!("{error}; {read}")),
+        };
     }
     handle_zfs_delete_inner(target, true).await
+}
+
+/// Whether `target` is a snapshot a promote charged away from the obligation
+/// `policy` names ([`crate::types::ZFS_CHARGED_FROM_PROPERTY`]).
+async fn zfs_charged_away_from(
+    target: &str,
+    policy: &ZfsExactResourcePolicy,
+) -> Result<bool, String> {
+    if !target.contains('@') {
+        return Ok(false);
+    }
+    let (_, branch, lease_id, _) = validate_zfs_exact_policy(policy)?;
+    Ok(
+        zfs_property(target, crate::types::ZFS_CHARGED_FROM_PROPERTY).await?
+            == Some(format!("{branch}/{lease_id}")),
+    )
+}
+
+/// `name`'s value of the ZFS property `property`, `None` when it has none.
+async fn zfs_property(name: &str, property: &str) -> Result<Option<String>, String> {
+    let output = run_privileged_command("zfs", &["get", "-H", "-p", "-o", "value", property, name])
+        .await
+        .map_err(|error| format!("failed to read {property} of ZFS target {name}: {error}"))?;
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!value.is_empty() && value != "-").then_some(value))
+}
+
+/// The snapshots of `dataset` (direct ones only), oldest first, with the
+/// clones that depend on each.
+async fn zfs_snapshots_with_clones(dataset: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+    let output = run_privileged_command(
+        "zfs",
+        &[
+            "list",
+            "-H",
+            "-p",
+            "-t",
+            "snapshot",
+            "-d",
+            "1",
+            "-s",
+            "createtxg",
+            "-o",
+            "name,clones",
+            dataset,
+        ],
+    )
+    .await
+    .map_err(|error| format!("failed to list the snapshots of ZFS dataset {dataset}: {error}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(name, clones)| {
+            let clones = clones
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty() && *c != "-")
+                .map(str::to_string)
+                .collect();
+            (name.to_string(), clones)
+        })
+        .collect())
+}
+
+/// Make the exact workspace clone `clone` deletable without touching the
+/// branches that depend on it (`Request::PrepareZfsCloneTeardownExact`).
+///
+/// 1. It deletes the snapshots of `clone` that carry its own exact identity
+///    and that nothing depends on (a promoted branch's former origin, now its
+///    child): a promote would move them where no obligation deletes them.
+/// 2. When a snapshot of the clone has dependent clones, the dependent clone
+///    of the newest such snapshot is promoted. `zfs promote` moves every
+///    snapshot up to that one to the promoted clone, so no remaining
+///    snapshot of `clone` has dependents, and makes the promoted clone a
+///    clone of `clone`'s own origin. That origin, when it carries `clone`'s
+///    identity, is then charged to the promoted branch: its `ah:branch` and
+///    `ah:lease-id` become the promoted clone's, and
+///    [`crate::types::ZFS_CHARGED_FROM_PROPERTY`] records the former owner.
+/// 3. It reports the snapshots it deleted, and `clone`'s origin when a
+///    promote charged that to it, which the teardown deletes after the clone.
+pub async fn handle_zfs_prepare_clone_teardown_exact(
+    clone: String,
+    policy: ZfsExactResourcePolicy,
+) -> Response {
+    match prepare_zfs_clone_teardown_exact(&clone, &policy).await {
+        Ok(plan) => match serde_json::to_vec(&plan) {
+            Ok(json) => Response::SuccessWithList(json),
+            Err(error) => Response::error(format!("failed to encode the teardown plan: {error}")),
+        },
+        Err(error) => {
+            error!(operation = "zfs_prepare_teardown", clone = %clone, error = %error, "ZFS teardown preparation failed");
+            Response::error(error)
+        }
+    }
+}
+
+async fn prepare_zfs_clone_teardown_exact(
+    clone: &str,
+    policy: &ZfsExactResourcePolicy,
+) -> Result<crate::types::ZfsCloneTeardownPlan, String> {
+    let mut plan = crate::types::ZfsCloneTeardownPlan::default();
+    if clone.contains('@') {
+        return Err(format!("{clone} is a snapshot, not a workspace clone"));
+    }
+    let (owner, branch, lease_id, _) = validate_zfs_exact_policy(policy)?;
+    if !zfs_resource_presence(clone).await? {
+        return Ok(plan);
+    }
+    authorize_zfs_exact_resource(clone, policy).await?;
+    let own_origin = zfs_property(clone, "origin").await?;
+
+    // First the clone's own snapshots that nothing depends on (a promoted
+    // branch's former origin among them): a promote below would move them to
+    // the promoted clone, where no obligation would ever delete them.
+    for (snapshot, dependents) in zfs_snapshots_with_clones(clone).await? {
+        if dependents.is_empty()
+            && authorize_zfs_resource_identity(
+                &snapshot,
+                &owner,
+                crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                Some((&branch, &lease_id)),
+            )
+            .await
+            .is_ok()
+        {
+            run_privileged_command("zfs", &["destroy", &snapshot])
+                .await
+                .map_err(|error| format!("failed to delete ZFS snapshot {snapshot}: {error}"))?;
+            plan.own_snapshots.push(snapshot);
+        }
+    }
+
+    let snapshots = zfs_snapshots_with_clones(clone).await?;
+    let newest_depended = snapshots.iter().rposition(|(_, dependents)| !dependents.is_empty());
+    // A promote moves every snapshot up to the newest depended-on one. A
+    // retained snapshot of this branch that nothing depends on would land on
+    // the promoted clone, away from the obligation that deletes it with this
+    // branch: report those first, so the teardown deletes them through their
+    // own obligations and asks again.
+    if let Some(newest) = newest_depended {
+        for (snapshot, dependents) in &snapshots[..=newest] {
+            if dependents.is_empty()
+                && authorize_zfs_resource_identity(
+                    snapshot,
+                    &owner,
+                    crate::types::ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+                    None,
+                )
+                .await
+                .is_ok()
+            {
+                plan.retained_first.push(snapshot.clone());
+            }
+        }
+        if !plan.retained_first.is_empty() {
+            return Ok(plan);
+        }
+    }
+    if let Some(newest) = newest_depended {
+        let (snapshot, dependents) = &snapshots[newest];
+        // What the promote moves, decided before it renames them: the
+        // retained snapshots a branch still depends on, and any snapshot
+        // charged to this branch. Each is charged to the promoted branch
+        // below, as this branch's origin is.
+        let mut to_charge = Vec::new();
+        for (moved, _) in &snapshots[..=newest] {
+            let retained = authorize_zfs_resource_identity(
+                moved,
+                &owner,
+                crate::types::ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+                None,
+            )
+            .await
+            .is_ok();
+            let ours = authorize_zfs_resource_identity(
+                moved,
+                &owner,
+                crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                Some((&branch, &lease_id)),
+            )
+            .await
+            .is_ok();
+            if retained || ours {
+                let short = moved.split_once('@').map(|(_, short)| short.to_string());
+                to_charge.extend(short);
+            }
+        }
+        let promoted = dependents[0].clone();
+        // The promoted clone must be an AH workspace clone of the same owner:
+        // a promote rearranges its origin chain, so it is a mutation of it.
+        authorize_zfs_resource_identity(
+            &promoted,
+            &owner,
+            crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+            None,
+        )
+        .await
+        .map_err(|error| format!("refusing to promote the dependent of {snapshot}: {error}"))?;
+        tracing::info!(operation = "zfs_promote", clone = %promoted, from = %clone, snapshot = %snapshot, "promoting the dependent clone");
+        run_privileged_command("zfs", &["promote", &promoted])
+            .await
+            .map_err(|error| format!("failed to promote ZFS clone {promoted}: {error}"))?;
+        // Charge the origin the promoted clone now depends on to it.
+        if let Some(origin) = own_origin.as_deref() {
+            let now_origin = zfs_property(&promoted, "origin").await?;
+            let ours = authorize_zfs_resource_identity(
+                origin,
+                &owner,
+                crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                Some((&branch, &lease_id)),
+            )
+            .await
+            .is_ok();
+            if now_origin.as_deref() == Some(origin) && ours {
+                let identity = read_zfs_identity(&promoted).await?;
+                let field = |name: &str| {
+                    identity
+                        .get(name)
+                        .filter(|(_, source)| source == "local")
+                        .map(|(value, _)| value.clone())
+                        .ok_or_else(|| format!("{promoted} has no local {name}"))
+                };
+                let (to_branch, to_lease) = (field("ah:branch")?, field("ah:lease-id")?);
+                let charged_from = format!(
+                    "{}={branch}/{lease_id}",
+                    crate::types::ZFS_CHARGED_FROM_PROPERTY
+                );
+                run_privileged_command(
+                    "zfs",
+                    &[
+                        "set",
+                        &format!("ah:branch={to_branch}"),
+                        &format!("ah:lease-id={to_lease}"),
+                        &charged_from,
+                        origin,
+                    ],
+                )
+                .await
+                .map_err(|error| format!("failed to charge {origin} to {promoted}: {error}"))?;
+            }
+        }
+        for short in to_charge {
+            let moved = format!("{promoted}@{short}");
+            charge_moved_snapshot(&moved, &promoted).await?;
+            plan.charged.push(moved);
+        }
+        plan.promoted = Some(promoted);
+    }
+
+    // An origin a promote charged to this clone goes with it.
+    if let Some(origin) = zfs_property(clone, "origin").await? {
+        let charged =
+            zfs_property(&origin, crate::types::ZFS_CHARGED_FROM_PROPERTY).await?.is_some();
+        if charged
+            && authorize_zfs_resource_identity(
+                &origin,
+                &owner,
+                crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                Some((&branch, &lease_id)),
+            )
+            .await
+            .is_ok()
+        {
+            plan.origin = Some(origin);
+        }
+    }
+    Ok(plan)
+}
+
+/// Charge `moved`, a snapshot a promote moved to `promoted`, to the promoted
+/// branch: its `ah:branch` and `ah:lease-id` become `promoted`'s, its
+/// lifecycle `ephemeral-workspace` (it now goes with that branch's clone, as
+/// the clone's own undepended snapshots do), and
+/// [`crate::types::ZFS_CHARGED_FROM_PROPERTY`] records the obligation it was
+/// charged from, whose exact delete and absence check then treat it as gone.
+async fn charge_moved_snapshot(moved: &str, promoted: &str) -> Result<(), String> {
+    let local = |identity: &std::collections::HashMap<String, (String, String)>,
+                 owner: &str,
+                 name: &str| {
+        identity
+            .get(name)
+            .filter(|(_, source)| source == "local")
+            .map(|(value, _)| value.clone())
+            .ok_or_else(|| format!("{owner} has no local {name}"))
+    };
+    let to = read_zfs_identity(promoted).await?;
+    let from = read_zfs_identity(moved).await?;
+    let (to_branch, to_lease) = (
+        local(&to, promoted, "ah:branch")?,
+        local(&to, promoted, "ah:lease-id")?,
+    );
+    let (from_branch, from_lease) = (
+        local(&from, moved, "ah:branch")?,
+        local(&from, moved, "ah:lease-id")?,
+    );
+    run_privileged_command(
+        "zfs",
+        &[
+            "set",
+            &format!("ah:branch={to_branch}"),
+            &format!("ah:lease-id={to_lease}"),
+            &format!(
+                "{}={}",
+                crate::types::ZFS_LIFECYCLE_PROPERTY,
+                crate::types::ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE
+            ),
+            &format!(
+                "{}={from_branch}/{from_lease}",
+                crate::types::ZFS_CHARGED_FROM_PROPERTY
+            ),
+            moved,
+        ],
+    )
+    .await
+    .map_err(|error| format!("failed to charge {moved} to {promoted}: {error}"))?;
+    Ok(())
 }
 
 /// Confirm exact-target absence without mutating ZFS. A present matching target
@@ -1703,7 +2025,13 @@ pub async fn handle_zfs_confirm_absent_exact(
                 "ZFS target {target} {}",
                 crate::types::ZFS_TARGET_REMAINS_PRESENT
             )),
-            Err(error) => Response::error(error),
+            // Charged to another branch by a promote: gone from this
+            // obligation.
+            Err(error) => match zfs_charged_away_from(&target, &policy).await {
+                Ok(true) => Response::success(),
+                Ok(false) => Response::error(error),
+                Err(read) => Response::error(format!("{error}; {read}")),
+            },
         },
         Err(error) => Response::error(error),
     }

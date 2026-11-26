@@ -54,3 +54,24 @@
     for the recorder suite.
   - Until fixed: after each package run on a shared host, list the target's
     processes (=pgrep -af <target>/debug/=) and end those with parent pid 1.
+
+* Observed again (2026-11-24 and 2026-11-25)
+
+  - nixos-ci-bare-001, 2026-11-25, during EWS9's =ah-cli= runs (cargo target
+    =~/ah/fixes/ews9/target-ews9=): 29 =ah daemon serve= processes whose executable was
+    that target's =debug/ah=, 27 of them leaked within about 2 hours and holding about
+    6.7 GB of RAM (counted and ended by the campaign manager); the host's available memory
+    fell to 5 GB. Earlier, 34 on nixos-ci-bare-002 (above).
+  - Also left running on nixos-ci-bare-001, parented to the suite wrapper rather than pid 1:
+    =ah server start --rest-port <port>= and =ah server enrollment-agent --state-dir <dir>=
+    test servers, the family
+    =2026-11-25-test-fixture-servers-outlive-their-run-and-hold-the-callers-build-lock= records.
+  - The manager's reading, not yet verified in code: the daemon scrubs the environment
+    marker that the suite's cleanup uses to recognise a test daemon, so the cleanup cannot
+    find it after it daemonizes.
+
+* Fix direction (the campaign manager, 2026-11-25)
+
+  Track each auto-started test daemon by its pid file (in the test home) instead of by an
+  inherited environment marker, end it when its test or run ends, and add a test that fails
+  when a daemon outlives the test that started it.

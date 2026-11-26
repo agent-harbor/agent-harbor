@@ -271,6 +271,43 @@ pub fn is_observations_ingest(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == OBSERVATIONS_BATCH_PATH
 }
 
+/// The last segment of one account's limit history route,
+/// `/api/v1/account-limits/{account_id}/history` (milestone AL18).
+pub const ACCOUNT_LIMIT_HISTORY_SEGMENT: &str = "history";
+
+/// Whether a `method` request to `path` reads one account's limit history:
+/// `GET` or `HEAD` of exactly `/api/v1/account-limits/{account_id}/history`
+/// for one non-empty `{account_id}` segment, as the router matches it. It is
+/// the one route of the `account-limits` source a proxy service token with
+/// the `account-limits:read` scope may read ([`authorize_proxy_history_read`];
+/// `specs/Loss-Metrics.md` § Design, "Hub history read"), so it never
+/// matches a prefix or another method.
+pub fn is_account_limit_history_read(method: &Method, path: &str) -> bool {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/v1/account-limits/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let account = segments.next().unwrap_or_default();
+    !account.is_empty()
+        && segments.next() == Some(ACCOUNT_LIMIT_HISTORY_SEGMENT)
+        && segments.next().is_none()
+}
+
+/// Whether the request presents `Authorization: Bearer ahps_…`, a remote
+/// proxy's service token (not yet authenticated: only its shape is read).
+fn presents_proxy_service_token(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|token| {
+            token.trim().starts_with(ah_rest_api_contract::LLM_PROXY_SERVICE_TOKEN_PREFIX)
+        })
+}
+
 /// How the WebUI's session cookie is treated on the two manual-refresh
 /// `POST`s of the account limits dashboard (milestone AL11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1366,8 +1403,10 @@ pub fn presents_only_webui_session_cookie(headers: &HeaderMap) -> bool {
 /// Middleware enforcing data-endpoint authentication. It runs before the
 /// tenant middleware: for a principal it authenticates itself it injects the
 /// tenant-zero context (so the tenant middleware's unauthenticated fallback is
-/// never what admits the request), and it refuses a session capability token
-/// on every other route.
+/// never what admits the request), except a proxy service token on the limit
+/// history read, which reads under its own organization
+/// ([`authorize_proxy_history_read`]), and it refuses a session capability
+/// token on every other route.
 pub async fn data_endpoint_auth_middleware(
     State(state): State<AppState>,
     mut req: Request,
@@ -1438,6 +1477,15 @@ pub async fn data_endpoint_auth_middleware(
         }
         return next.run(req).await;
     };
+
+    // A proxy service token on the history read: authenticated and its
+    // `account-limits:read` scope checked here, on a single-user and a
+    // multi-tenant server alike, since no other layer knows the token.
+    if is_account_limit_history_read(req.method(), &path)
+        && presents_proxy_service_token(req.headers())
+    {
+        return authorize_proxy_history_read(&state, req, next).await;
+    }
 
     if is_observations_ingest(req.method(), &path)
         && matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
@@ -1526,14 +1574,7 @@ pub async fn data_endpoint_auth_middleware(
 async fn authorize_observations_ingest(state: &AppState, mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let multi_tenant = matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
-    let bearer_service_token = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|token| {
-            token.trim().starts_with(ah_rest_api_contract::LLM_PROXY_SERVICE_TOKEN_PREFIX)
-        });
+    let bearer_service_token = presents_proxy_service_token(req.headers());
     let admitted: Result<IngestCaller, ServerError> = match presented_credential(req.headers()) {
         Presented::SessionToken(_) if multi_tenant => Err(ServerError::DataAuthRequired(
             "local daemon credentials are not accepted by a multi-tenant deployment".to_string(),
@@ -1632,6 +1673,81 @@ async fn authorize_observations_ingest(state: &AppState, mut req: Request, next:
                     header::WWW_AUTHENTICATE,
                     HeaderValue::from_static("AhSessionToken, Bearer"),
                 );
+            }
+            response
+        }
+    }
+}
+
+/// Admit a proxy service token (`Authorization: Bearer ahps_…`) to the
+/// history read of one account ([`is_account_limit_history_read`]): the remote
+/// proxy's unspent-limits-loss exporter reads it (`specs/Loss-Metrics.md`
+/// § Design, "Hub history read"; `specs/Account-Limits-Dashboard.md` § REST
+/// API, "Access control"; milestone LSM2b).
+///
+/// The token must be an active service token (`401` otherwise, as every
+/// service-token route answers) and carry
+/// [`ah_local_db::ACCOUNT_LIMITS_READ_SCOPE`] (`403` otherwise:
+/// `account-limits:write` does not read). The read is the token's
+/// organization's, set here as the request's tenant, so the history handler
+/// serves it unchanged and the tenant middleware, which no proxy token would
+/// satisfy, takes the context as given.
+async fn authorize_proxy_history_read(state: &AppState, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let admitted =
+        match crate::handlers::llm_proxy::authenticate_service(state, req.headers()).await {
+            Ok(caller)
+                if caller
+                    .scopes
+                    .iter()
+                    .any(|scope| scope == ah_local_db::ACCOUNT_LIMITS_READ_SCOPE) =>
+            {
+                ah_local_db::TenantId::new(caller.org_id.clone())
+                    .map(|org| (caller, TenantContext::new(org)))
+                    .map_err(|error| {
+                        ServerError::Internal(format!(
+                            "the service token's organization is not a tenant id: {error}"
+                        ))
+                    })
+            }
+            Ok(_) => Err(ServerError::Forbidden(format!(
+                "this proxy service token lacks the {scope} scope, which the limit history read \
+             needs; mint the proxy a token with its current scopes plus `--scope {scope}` \
+             (`ah servers proxy service-token mint`)",
+                scope = ah_local_db::ACCOUNT_LIMITS_READ_SCOPE
+            ))),
+            Err(error) => Err(error),
+        };
+    match admitted {
+        Ok((caller, tenant)) => {
+            tracing::info!(
+                target: "ah_audit",
+                event = "data_endpoint_auth",
+                path = %path,
+                principal = "proxy-service",
+                org_id = %caller.org_id,
+                token_id = %caller.token_id,
+                "authenticated a proxy's limit history read"
+            );
+            req.extensions_mut().insert(TeamContext::new(tenant.clone(), None));
+            req.extensions_mut().insert(tenant);
+            req.extensions_mut().insert(RequestPrincipal::default());
+            req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "data_endpoint_auth_failure",
+                path = %path,
+                reason = %error,
+                "refused a proxy's limit history read"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
             }
             response
         }
@@ -2551,6 +2667,48 @@ mod tests {
             assert_eq!(
                 data_endpoint_sources(&method, path),
                 Some(ACCOUNT_LIMITS_SOURCES),
+                "{method} {path}"
+            );
+        }
+    }
+
+    /// LSM2b: the proxy's history read is exactly `GET`/`HEAD` of one
+    /// account's history route, never a prefix, another method or another
+    /// route of the tree, which keep their own admission.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_proxy_history_read_route_is_exactly_one_account_history() {
+        // Vacuity guard: the matcher accepts the route it exists for.
+        let history = "/api/v1/account-limits/claude%3Aaccount-A/history";
+        assert!(is_account_limit_history_read(&Method::GET, history));
+        assert!(is_account_limit_history_read(&Method::HEAD, history));
+        for (method, path) in [
+            (Method::POST, history),
+            (Method::DELETE, history),
+            (Method::GET, "/api/v1/account-limits"),
+            (Method::GET, "/api/v1/account-limits/"),
+            (Method::GET, "/api/v1/account-limits/claude%3Aaccount-A"),
+            (
+                Method::GET,
+                "/api/v1/account-limits/claude%3Aaccount-A/history/x",
+            ),
+            (
+                Method::GET,
+                "/api/v1/account-limits/claude%3Aaccount-A/history/",
+            ),
+            (Method::GET, "/api/v1/account-limits//history"),
+            (Method::GET, "/api/v1/account-limits/a/b/history"),
+            (
+                Method::GET,
+                "/api/v1/account-limits/claude%3Aaccount-A/refresh",
+            ),
+            (Method::GET, "/api/v1/account-limits/history"),
+            (Method::POST, OBSERVATIONS_BATCH_PATH),
+            (Method::GET, "/api/v1/account-limitsx/a/history"),
+            (Method::GET, "/api/v1/credentials/a/history"),
+        ] {
+            assert!(
+                !is_account_limit_history_read(&method, path),
                 "{method} {path}"
             );
         }

@@ -113,6 +113,7 @@ pub use ah_extensions as ah_extras;
 
 // `<agent> --version` probing for version-stamped session formats
 pub mod installed_version;
+pub mod version_probe_cache;
 
 // Claude Code session writer
 pub mod claude_code;

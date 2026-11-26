@@ -1241,7 +1241,7 @@ async fn admit(
     let sealed = seal(
         &resolve_contract(&LaunchSettings::default()),
         &SealInputs {
-            contraction: Some(record.clone()),
+            contraction: Some(Box::new(record.clone())),
             policy_revision: policy_revision([]),
             ..SealInputs::default()
         },

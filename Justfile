@@ -1158,6 +1158,17 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
 test-packer-session-image:
     ./tests/packer-session-image/run.sh
 
+# AWP4: the reference AWS account module's local checks
+# (contrib/terraform/aws-session-provisioning/tests/run.sh): the reaper's
+# decisions and its code against Moto's EC2, the rendered IAM policies through
+# a local policy evaluator, validate and plans with a secret scan, and the
+# credential minting script. Runs in a network namespace with only loopback,
+# so nothing reaches AWS. Pass check names (unit reaper policies plans mint)
+# to run a subset. Builds Terraform and its providers through Nix on first use.
+[positional-arguments]
+test-aws-session-provisioning-module *checks:
+    ./contrib/terraform/aws-session-provisioning/tests/run.sh "$@"
+
 # The AWS session image's agent CLI step (infra/packer/scripts/install-agents.sh)
 # run for real against local release archives: the pinned agent installs only
 # after its SHA-256 and version match (specs/Cloud-VM-Base-Images.md §3.0,
@@ -1421,6 +1432,18 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 [positional-arguments]
 test-sandboxed-session-suites-linux *args:
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test connector_broker_launch --test connector_approved_call --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | binary(connector_broker_launch) | binary(connector_approved_call) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
+
+# The `branch_tree` cells that need a host filesystem (a ZFS pool and this
+# checkout's ah-fs-snapshots daemon, the Btrfs loop device, FUSE): the WA3b
+# branch-tree shape on each provider. They fail, never skip, without their
+# prerequisites (`just create-test-filesystems`,
+# `just start-ah-fs-snapshots-daemon`), so only this recipe runs them, on a
+# host that has them; the Git cells of the same file run anywhere.
+BRANCH_TREE_HOST_FS_TESTS := "tree_deleting_a_parent_keeps_its_children_zfs|tree_deleting_a_parent_keeps_its_children_btrfs|tree_deleting_a_parent_keeps_its_children_agentharborfs_fuse|tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs|wa3b_snapshot_create_without_rest_target_captures_locally_zfs|wa3b_snapshot_create_without_rest_target_captures_locally_btrfs|wa3b_snapshot_create_without_rest_target_captures_locally_agentharborfs_fuse"
+
+[positional-arguments]
+test-branch-tree-host-fs *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test branch_tree -E "test(/^({{BRANCH_TREE_HOST_FS_TESTS}})$/)"'"$({{quote-args}})"
 
 # The ZFS-only `sandbox_repository_boundary` tests, for a host with a ZFS pool
 # and the ah-fs-snapshots daemon (`just create-test-filesystems`,
@@ -4953,6 +4976,15 @@ test-install-script-windows-served *ARGS:
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
 
+# Windows binaries are signed inside electron-builder (MSI4 (a)): the hook and
+# its wiring in electron-builder.yml and release.yml, its argument handling,
+# and the check that the update metadata hashes the signed installers. No
+# Windows host: signing itself is proved by the release job's checks.
+test-windows-signing:
+    @python3 "{{root-dir}}/tests/windows_signing_contract_test.py"
+    @python3 "{{root-dir}}/tests/check_windows_update_metadata_test.py"
+    @node --test "{{root-dir}}/tests/custom_sign_hook_test.cjs"
+
 # Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
 test-install-script-intel-macos:
     @"{{root-dir}}/tests/install-script-intel-macos-test"
@@ -5395,6 +5427,11 @@ test-private-submodule-checkout-contract:
 # job exports REPROBUILD_REPO_ROOT before its first repro step.
 test-workflow-reprobuild-paths-contract:
     @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
+
+# Validate that every workflow runs metacraft-github-actions at a full commit
+# SHA, and that setup-dev-env's pin names the ref it was taken from.
+test-workflow-action-pins-contract:
+    @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
 
 # Validate that the manual release publisher keeps least-privilege tokens,
 # env-only inputs and a fail-closed expected artifact set.
@@ -6212,8 +6249,8 @@ notarize-local *args:
     fi
     ./scripts/notarize-local.sh {{ args }}
 
-# Run the local Windows signing pipeline: build → sign → verify
-# Requires WIN_CSC_LINK (local dev) or AZURE_KEY_VAULT_URI (production).
+# Run the local Windows signing pipeline: build (signing inside electron-builder) → verify
+# Requires WIN_CSC_LINK (local dev) or AZURE_CODE_SIGNING_ENDPOINT (production).
 # Run `just user-setup` first to generate a self-signed certificate.
 sign-windows-local *args:
     #!/usr/bin/env bash
@@ -6701,6 +6738,10 @@ test-mitm-grok mode="ah":
 # Manual AntiGravity MITM smoke test.
 test-mitm-agy mode="ah":
     just test-mitm-agent agy "{{mode}}"
+
+# Manual MiniMax Code MITM smoke test (needs a MiniMax login or Token Plan key).
+test-mitm-minimax-code mode="ah":
+    just test-mitm-agent minimax-code "{{mode}}"
 
 
 
@@ -9148,7 +9189,8 @@ build-cli-windows-arm64:
 # Electron Windows Desktop Application
 # ============================================================================
 # Build Electron-based desktop application for Windows.
-# Produces NSIS (.exe) and MSI installers.
+# Produces the MSI installer, the only Windows installer (MSI1 (b), Zahary
+# Karadjov, 2026-11-25; specs/Packaging.md § Windows Packaging).
 #
 # The Electron app bundles:
 #   - ah.exe (for spawning `ah webui` subprocess; voice features compiled in)
@@ -9168,37 +9210,23 @@ provision-voice-models-windows:
     @echo "Provisioning bundled voice models for the Windows package..."
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile windows-package
 
-# electron-builder 26 takes the NSIS toolset and signtool from variables that
+# electron-builder 26 takes signtool from a variable that
 # scripts/electron-builder-windows-toolsets.sh sets from the realized
-# electron-builder-* packages of repro.nim (see the script for the mapping).
+# electron-builder-win-code-sign package of repro.nim (see the script).
 
-# Build Electron app for Windows x64 (NSIS + MSI)
+# Build Electron app for Windows x64 (the MSI)
 build-electron-windows-x64: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron app for Windows x64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --x64
     @echo "Windows packages built in electron-app/release/"
 
-# Build Electron app for Windows arm64 (NSIS + MSI)
+# Build Electron app for Windows arm64 (the MSI)
 build-electron-windows-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron app for Windows arm64..."
     cd electron-app && yarn build:dev
     cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --arm64
     @echo "Windows arm64 packages built in electron-app/release/"
-
-# Build Electron NSIS installer only for Windows x64
-build-electron-windows-nsis: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
-    @echo "Building Electron NSIS installer for Windows x64..."
-    cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --x64
-    @echo "NSIS installer built in electron-app/release/"
-
-# Build Electron NSIS installer only for Windows arm64
-build-electron-windows-nsis-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
-    @echo "Building Electron NSIS installer for Windows arm64..."
-    cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win nsis --arm64
-    @echo "NSIS installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows x64
 build-electron-windows-msi: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows

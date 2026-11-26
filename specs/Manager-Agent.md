@@ -1,7 +1,7 @@
 ---
 title: Manager Agent
 status: Draft
-last_updated: 2026-11-18
+last_updated: 2026-11-26
 ---
 
 <!-- cspell:ignore jornal makese overriden principes reivewed shoudl -->
@@ -17,7 +17,7 @@ last_updated: 2026-11-18
 
 ## Summary
 
-The Manager Agent is the evolution of the Start-Up Agent defined in [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md). Where the Start-Up Agent wakes up, picks a strategy, and terminates, the Manager Agent maintains rich external state that makes it feel like a persistent collaborator — even though each session is stateless. It uses the [Semantic Index](Semantic-Index.md) to understand the full project landscape, [Agent Memory](Agent-Memory.md) to recall past decisions and user preferences, and [Communication Channels](Communication-Channels.md) to interact with users across multiple interfaces.
+The Manager Agent is the evolution of the Start-Up Agent defined in [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md). Where the Start-Up Agent wakes up, picks a strategy, and terminates, the Manager Agent keeps its state in files that make it a persistent collaborator across short-lived sessions: the Manager Journal is its near-term memory, and the specs, the workspace knowledge base and the Workspace Index are its long-term memory ([Memory Layers](#memory-layers)). It uses the [Semantic Index](Semantic-Index.md) to search the full project landscape, [Agent Memory](Agent-Memory.md) for user preferences and expertise, and [Communication Channels](Communication-Channels.md) to interact with users across multiple interfaces.
 
 ☐ The Manager takes one of two roles ([Manager Roles](#manager-roles)): the
 **fleet manager**, the operator's single point of contact, which turns requests into
@@ -33,16 +33,16 @@ any time"; a Manager session is never compacted (FM-AREQ24)._
 
 ## Goals
 
-- Provide continuity across stateless sessions by reconstructing context from external state on every startup.
+- Provide continuity across sessions by seeding each one from the Workspace Index, the Manager Behavior Files and the Manager Journal ([FM-AREQ22](#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal)).
 - Route tasks intelligently by querying the Semantic Index for relevant specs, prior art, and related decisions.
 - Proactively surface issues and suggest actions, woken by the events that call for a decision rather than by a timer.
 - Maintain a holistic understanding of all projects under its control.
-- Keep every durable fact outside the session: milestones files, the workspace feed checkpoint, Agent Memory and the substrate's records. A Manager session is a cache of that state, never its only copy.
+- Keep every durable fact outside the session: milestones files, the workspace feed checkpoint, the Manager Journal, the workspace knowledge base and the substrate's records. A Manager session is a cache of that state, never its only copy.
 - ☐ Give every initiative an owner with a checkable goal, and give the operator one place to ask about all of them.
 
 ## Non-Goals
 
-- Holding state that exists nowhere else. A Manager session may live for days, but anything it would need after a compaction or a rebuild is written down first.
+- Holding state that exists nowhere else. A Manager session may take several events (the fork lifetime knob, FM-AREQ25), but anything a later session needs is written down first.
 - Replacing human architectural judgment. The Manager Agent advises; the user decides.
 - Provisioning infrastructure or deploying. The fleet manager handles fleet operations only through Agent Harbor's own commands (placement, session control, garbage collection, account selection) and routes anything that needs the operator's credentials or root access to the operator.
 
@@ -257,7 +257,10 @@ it (FM-AREQ25), from three file groups:
    Manager Journal entries, Workspace Index updates, and behavior distillations land on
    `latest` immediately across all workspaces.
 
-The journal is the Manager's memory (operator decision, 2026-11-13): a spawned
+The journal is the Manager's near-term memory (operator decision, 2026-11-13; its
+long-term memory is the repositories' specs and the workspace knowledge base, which
+it reads on demand and does not carry in the seed, operator decision, 2026-11-24; see
+[Memory Layers](#memory-layers)): a spawned
 Manager session may write journal entries, and the next spawn's seed includes them.
 The seed is assembled in a **fixed order**, the most stable parts first and the
 journal last, and journal entries are **appended**, never rewritten in place, so each
@@ -734,19 +737,19 @@ renumbered at its merge, as any colliding AREQ number is.
 
 An AREQ is in exactly one stage at a time:
 
-| Stage                | Means                                                                               | Computed from                                                                                     |
-| -------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card (see below)                                                       |
-| `approved`           | Approved (as worded, or after rewording), by the operator or by the approval policy | `[status:approved]` (the operator) or `[status:approved by policy:<value>]` (FM-AREQ50)           |
-| `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                             |
-| `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                            |
-| `reviewed`           | Their review passed                                                                 | the milestones' review records ([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)) |
-| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's `unstable` role branch                                               |
-| `landed on mainline` | They reached the mainline (`dev`)                                                   | reachability from the `mainline` role branch                                                      |
-| `shipped`            | They are in a release                                                               | reachability from a release tag                                                                   |
-| `rejected`           | The operator rejected it                                                            | `[status:rejected]`                                                                               |
-| `superseded`         | Another AREQ replaced it                                                            | `[status:superseded by <ID>]`                                                                     |
-| `withdrawn`          | Its proposer retracted it before approval                                           | `[status:withdrawn]`                                                                              |
+| Stage                | Means                                                                               | Computed from                                                                           |
+| -------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `proposed`           | A Manager proposed it; it is not approved                                           | `[status:proposed]` on the card (see below)                                             |
+| `approved`           | Approved (as worded, or after rewording), by the operator or by the approval policy | `[status:approved]` (the operator) or `[status:approved by policy:<value>]` (FM-AREQ50) |
+| `planned`            | A milestones file plans its delivery                                                | a milestone whose `*** Spec Changes` or requirement list cites the id                   |
+| `implemented`        | Every milestone citing it is complete                                               | those milestones' `:status: completed`                                                  |
+| `reviewed`           | Their review passed                                                                 | those milestones' `:review: passed <date> by <who>` property (see below)                |
+| `merged into agents` | The completing commits reached the integration branch                               | reachability from the repo's `unstable` role branch                                     |
+| `landed on mainline` | They reached the mainline (`dev`)                                                   | reachability from the `mainline` role branch                                            |
+| `shipped`            | They are in a release                                                               | reachability from a release tag                                                         |
+| `rejected`           | The operator rejected it                                                            | `[status:rejected]`                                                                     |
+| `superseded`         | Another AREQ replaced it                                                            | `[status:superseded by <ID>]`                                                           |
+| `withdrawn`          | Its proposer retracted it before approval                                           | `[status:withdrawn]`                                                                    |
 
 The stages from `proposed` to `shipped` are the operator's ("These AREQs go from
 proposed to approved to planned to implemented, reivewed, merged into agents,
@@ -754,6 +757,16 @@ shipped into a release, etc."); `landed on mainline`, `rejected`, `superseded`
 and `withdrawn` are the "etc." (all kept, operator, 2026-11-19). A repository
 with no `unstable` branch skips `merged into agents`; one with no releases ends
 at `landed on mainline`.
+
+`implemented` and `reviewed` are told apart by two properties of the citing
+milestones (operator decision, 2026-11-24): `:status: completed`, which the
+completion gate sets (`ah milestone complete`, and `ah review milestone` through
+it), and `:review: passed <YYYY-MM-DD> by <who>`, which only a passing
+`ah review milestone` writes
+([Milestones-Files.md → Review Record](../ah-lib/specs/Milestones-Files.md#review-record);
+[CLI/review.md → ah review milestone](CLI/review.md#ah-review-milestone)). An
+AREQ is `reviewed` when every milestone citing it carries that line; a
+milestone completed without it leaves the AREQ `implemented`.
 
 The stage tags are read from the card's heading only, with or without code-span
 backticks around them. A `☐ Proposed` marker is the documentation conventions'
@@ -1294,7 +1307,29 @@ responsibilities, in priority order:
    short side ([Backlog-Remedies.md](Fleet-Balance/Backlog-Remedies.md)), and
    offers the operator the rest, such as adding accounts, renting executors and,
    when the fleet economics favour it, buying a machine
-   ([Remedies.md](Fleet-Balance/Remedies.md)).
+   ([Remedies.md](Fleet-Balance/Remedies.md)). _Proposed 2026-11-25:_ it
+   reasons with the suite's objective and end state
+   ([Fleet-Balance.md → Objective and the end state](Fleet-Balance/Fleet-Balance.md#objective-and-the-end-state)):
+   grow inference, compute and backlog until the operator binds, then need
+   less of the operator, and reassure at the practical limit, following
+   [`ah-lib/guides/Fleet-Economics-For-Managers.md`](../ah-lib/guides/Fleet-Economics-For-Managers.md).
+   _Proposed 2026-11-25:_ when
+   compute or inference went unused while the operator was away, the
+   `operator.away_work` remedy asks it to set up away-hours work; it follows
+   [`ah-lib/guides/Away-Hours-Work.md`](../ah-lib/guides/Away-Hours-Work.md),
+   keeps the policy in `.ah/manager/away-hours.md`, acts on the
+   `fleet.away_spare` condition and reports to the operator when they return
+   ([Away-Hours.md](Fleet-Balance/Away-Hours.md)). _Proposed 2026-11-26:_
+   setting up issue hunting is its job, not the remedies': it agrees with
+   the operator on the triggers that start
+   [issue-hunting campaigns](Fleet-Balance/Issue-Hunting-Campaigns.md)
+   (trigger bindings and scheduled tasks in the workspace), following
+   [`ah-lib/guides/Issue-Hunting-Triggers.md`](../ah-lib/guides/Issue-Hunting-Triggers.md),
+   and keeps them in `.ah/manager/issue-hunting.md`. The `backlog.hunt`
+   remedy asks it to, and the
+   [`fleet.backlog_low`](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)
+   alert wakes it to start that conversation when ready work runs low
+   after a period of plenty.
 6. **Reorganizing management.** It may assign a campaign manager to several sibling
    plans, merge or split campaigns between managers, retire a manager whose campaign
    ended, and start **ad-hoc oracles**: persistent agents that build expertise in
@@ -2738,6 +2773,46 @@ when the two plans disagree on a decision only the operator can make. "I noticed
 something" is not a reason to send: an intervention must change what its recipient
 should do next.
 
+## Memory Layers
+
+A Manager session holds nothing the next one needs. Its memory is files, in layers that differ in how long they last and in how they reach a session:
+
+| Layer                                   | Holds                                                                                                                                                                                  | Lives in                                                                                                                                      | Reaches a Manager session                                                                                                                                                       |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Near-term: the Manager Journal**      | What the Manager and the fleet did, decided and saw recently, as pointers ([FM-AREQ26](#fm-areq26-mandatory-speclog-reading-before-deciding-and-pointer-rich-manager-journal-entries)) | `manager-journal-dir`                                                                                                                         | In the seed (its trimmed tail), then as deltas ([FM-AREQ22](#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal), `FM-AREQ24`) |
+| **Orientation and behavior**            | What each project is and where its specs are; how the Manager acts                                                                                                                     | The Workspace Index and the Manager Behavior Files                                                                                            | In the seed                                                                                                                                                                     |
+| **Long-term: specs**                    | Each repository's specs and areqs                                                                                                                                                      | Each repository                                                                                                                               | Read on demand, found through the Workspace Index                                                                                                                               |
+| **Long-term: workspace knowledge base** | Operator-confirmed workspace knowledge that is neither spec nor behavior                                                                                                               | `knowledge-base-dir` ([Operator-Remedies.md → The workspace knowledge base](Fleet-Balance/Operator-Remedies.md#the-workspace-knowledge-base)) | Read on demand, found through its annotated link index                                                                                                                          |
+| **Agent notes**                         | What agents noted for themselves, unconfirmed ([Agent Memory](Agent-Memory.md))                                                                                                        | `.ah/memory/`                                                                                                                                 | Read on demand (`expertise.md` by the `judgement` approval policy) and searched with `ah search --memory`                                                                       |
+
+- **Pointers, not copies.** A journal entry points into the long-term layers and does not restate them. A fact that must outlive the journal's tail is written to the document that owns it, by the taxonomy of [FM-AREQ28](#fm-areq28-evaluating-every-operator-message-for-areqs-manager-behavior-or-host-memory-fork-to-distill), and the entry names that document.
+- **Only the seed layers are in the cached prefix.** Everything else is read on demand, which keeps the prefix byte-stable across spawns ([FM-AREQ25](#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
+- **Notes become knowledge by confirmation.** An agent note enters the knowledge base only through an operator interview.
+
+### ☐ Derived recall (planned)
+
+A workspace may enable **derived representations** of the long-term layers and of the journal entries older than the seed's tail: a graph of the pointers the journal and specs already contain (specs, commits, milestones, sessions, hosts), or an index built by a third-party tool. They are offered as [practices](Enabled-Practices.md) or [extensions](Extensions.md) that the workspace enables explicitly; none is part of the base, and a workspace without one reads on demand as above.
+
+When a Manager session is spawned for a new conversation or for an event, an enabled recall backend is queried with the cue (the event, the conversation's first message, the pending question) and returns **pointers**, each with a path, a date, and one line on why it matches: older journal entries, specs, knowledge pages and agent notes. The Manager reads the sources behind the pointers as [FM-AREQ26](#fm-areq26-mandatory-speclog-reading-before-deciding-and-pointer-rich-manager-journal-entries) requires. A pointer whose source a later entry supersedes names the superseding entry.
+
+- **The cached prefix is untouched.** Recall output is delivered after the seed, as a tool result or an appended block, never inside it ([FM-AREQ25](#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
+- **Default backend.** The [Semantic Index](Semantic-Index.md) over journal, specs, knowledge pages and memory, with the cross-reference graph of `ah-doc-index`. A practice may replace it.
+- **Sources stay authoritative.** A derived representation is rebuildable from the files and never holds a fact that exists nowhere else. Extraction that sends documents to a model API follows the workspace's repository LLM policy ([Workspace Repository Reduction and LLM Account Routing](#workspace-repository-reduction-and-llm-account-routing-)).
+
+#### The study fork (planned backend kind)
+
+A recall backend may be a **study fork**: a Manager session spawned from the same seed as any event fork ([FM-AREQ25](#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)), whose prompt after the seed asks it to find the memories and context relevant to the cue. When it ends, the server spawns the **decision fork** from the same seed with the study's output appended as a suffix. The study fork's searching and dead ends stay out of the decision fork's context, and the cached prefix is shared by both.
+
+- **Trigger.** Only for events no operator is waiting on (heartbeats, feed events, a session parked on a question). A new operator conversation never waits for a study. A per-event-class policy skips the study where the journal tail in the seed suffices, so routine events cost one fork.
+- **Output.** Ranked pointers, each with a path, a date, one line on why it matters, and the superseding entry where one exists. It states no conclusion the sources do not contain. The decision fork reads the sources behind the pointers ([FM-AREQ26](#fm-areq26-mandatory-speclog-reading-before-deciding-and-pointer-rich-manager-journal-entries)).
+- **Bounds.** A token budget, a time limit and a cap on the output's size. A study that exceeds one ends, and the decision fork starts without it and says so in its journal entry. The event never waits on an unbounded study.
+- **Model.** The study's agent and model are options of the backend, so a workspace may run it on a cheaper model than the decision fork.
+- **Read-only.** The study fork writes no journal entry, behavior file or knowledge page; the decision fork records the outcome.
+
+It may use the other backends as tools (the Semantic Index, a graph, a third-party index) and adds the judgement they lack, such as whether a later entry reversed an earlier decision.
+
+> **Decision Needed:** whether the server queries the backend and appends the result when it spawns a session, or the Manager calls it as a tool (which requires the tool in the Manager's fixed MCP set, [FM-AREQ38](#fm-areq38-every-manager-session-starts-with-its-mcp-servers-fixed)); a study fork is spawned by the server, so it takes the first route. Also open: whether a study's output is kept as a short journal entry for reuse by later events of the same class and target, with a time limit on its reuse, or discarded after the decision fork; and which backend ships first.
+
 ## Relationship to the Start-Up Agent
 
 The [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) spec defines the Start-Up Agent as a meta-agent that:
@@ -2748,8 +2823,8 @@ The [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) spec defines t
 
 The Manager Agent **subsumes** the Start-Up Agent. It performs all of the above, plus:
 
-- Loads and queries the Semantic Index before strategy selection
-- Injects relevant memory (past decisions, user preferences) into context
+- Reads the Workspace Index and the specs it points to before strategy selection
+- Starts from the journal tail in its seed, which carries recent decisions and activity
 - Cites specific specs when delegating to implementation agents
 - Runs periodic heartbeats to check on in-progress tasks
 - Manages multi-project awareness
@@ -2759,34 +2834,39 @@ When the Manager Agent feature is enabled, the Start-Up Agent role in the loop d
 
 ## Session Lifecycle
 
-Every Manager Agent session follows this reconstruction sequence:
+Every Manager Agent session follows this sequence:
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│  1. CONTEXT RECONSTRUCTION (first ~10% of context window)         │
-│     ├─ Load user profile and preferences (from Agent Memory)      │
-│     ├─ Load org-context summary (.ah/org/ — people, roles,        │
-│     │  escalation chains; see Organizational-Context.md)          │
-│     ├─ Load workspace project summaries                              │
-│     ├─ Load relevant memory files from .ah/memory/   │
-│     └─ Load pending feedback requests                             │
+│  1. SEED (fixed order, FM-AREQ22)                                 │
+│     ├─ Workspace Index (project overview, spec index)             │
+│     ├─ Manager Behavior Files (AGENTS.md, .ah/manager/*.md,       │
+│     │  .ah/autonomy.md)                                           │
+│     └─ Manager Journal (trimmed tail, then deltas)                │
 ├──────────────────────────────────────────────────────────────────┤
 │  2. TASK ANALYSIS                                                 │
 │     ├─ Parse incoming task/prompt/heartbeat trigger               │
-│     ├─ Query Semantic Index for relevant specs and docs           │
-│     ├─ Query Agent Memory for related past decisions              │
+│     ├─ Read the specs found through the Workspace Index and the   │
+│     │  files, commits, milestones and issues the journal cites    │
+│     │  (FM-AREQ26)                                                │
+│     ├─ Search the Semantic Index, the knowledge base and Agent    │
+│     │  Memory when the cue calls for older material               │
+│     ├─ Read the org context (.ah/org/ — people, roles, escalation │
+│     │  chains; see Organizational-Context.md) when the situation  │
+│     │  needs it                                                   │
 │     └─ Identify cross-project implications                        │
 ├──────────────────────────────────────────────────────────────────┤
 │  3. DECISION & ACTION                                             │
 │     ├─ Select execution strategy (if new task)                    │
 │     ├─ Route to implementation agents with cited context          │
-│     ├─ Record decision rationale to Agent Memory                  │
 │     ├─ Send notifications via Communication Channels              │
 │     └─ Schedule next heartbeat (if applicable)                    │
 ├──────────────────────────────────────────────────────────────────┤
-│  4. PERSIST & TERMINATE                                           │
-│     ├─ Write any new memory files to .ah/memory/                   │
-│     ├─ Update project state summaries                             │
+│  4. PERSIST & END                                                 │
+│     ├─ Write a pointer-rich Manager Journal entry (decisions,     │
+│     │  rationale, state changes)                                  │
+│     ├─ Write durable statements to the document that owns them    │
+│     │  (FM-AREQ28)                                                │
 │     └─ Session ends (all state is external)                       │
 └──────────────────────────────────────────────────────────────────┘
 ```
@@ -2795,31 +2875,31 @@ Every Manager Agent session follows this reconstruction sequence:
 
 The Manager Agent is disciplined about context window usage:
 
-| Phase                   | Budget       | Content                                      |
-| ----------------------- | ------------ | -------------------------------------------- |
-| User profile            | ~500 tokens  | Name, preferences, communication style       |
-| Active projects         | ~1000 tokens | Summary per project (max 5 projects)         |
-| Recent memory           | ~2000 tokens | Last 10-20 relevant memory files             |
-| Semantic search results | ~2000 tokens | Top-ranked specs/docs for current task       |
-| Task prompt             | Variable     | The actual user request or heartbeat context |
-| Working space           | Remainder    | For reasoning, tool calls, and output        |
+| Phase                   | Budget        | Content                                                     |
+| ----------------------- | ------------- | ----------------------------------------------------------- |
+| Workspace Index         | Seed          | Project overview and spec index                             |
+| Behavior Files          | Seed          | Operating rules and autonomy policy                         |
+| Journal tail            | Seed          | Bounded by `context-token-budget` (FM-AREQ24)               |
+| Material read on demand | Working space | Specs, knowledge pages and search results the cue calls for |
+| Task prompt             | Variable      | The actual user request or heartbeat context                |
+| Working space           | Remainder     | For reasoning, tool calls, and output                       |
 
 ## Task Routing
 
 When the Manager Agent receives a task, it does not just pick a strategy — it assembles a rich context package for the implementation agent:
 
 1. **Semantic search**: Query the index with the task description. Retrieve top-5 relevant specs.
-2. **Memory recall**: Query Agent Memory for related past decisions ("last time we touched the auth system, we...").
+2. **Recall**: Read the journal entries and knowledge pages the cue points to for related past decisions ("last time we touched the auth system, we..."); with [derived recall](#-derived-recall-planned) enabled, start from the pointers it returns.
 3. **Spec citation**: Include direct quotes and links from relevant specs in the implementation agent's system prompt.
-4. **Constraint injection**: Add known constraints from memory (e.g., "user prefers minimal dependencies", "project uses SQLite not Postgres").
+4. **Constraint injection**: Add known constraints from the Behavior Files, the knowledge base and the preferences in Agent Memory (e.g., "user prefers minimal dependencies", "project uses SQLite not Postgres").
 
 ```typescript
 interface TaskContext {
   task_prompt: string;
   relevant_specs: RankedResult[]; // from Semantic Index
-  related_decisions: MemoryEntry[]; // from Agent Memory
+  related_decisions: MemoryEntry[]; // from the Manager Journal and the knowledge base
   user_preferences: Preference[]; // from Agent Memory
-  project_constraints: string[]; // derived from memory + specs
+  project_constraints: string[]; // derived from knowledge base, behavior files + specs
   suggested_strategy: ExecutionStrategy;
   selected_repositories?: string[]; // reduced repository set for implementation agents
 }
@@ -2907,18 +2987,19 @@ fallback. In field use, a manager woken every thirty minutes produced a stream o
 cheap "no change" turns, and still lacked the one prompt that mattered: what should
 this campaign do next.
 
-| Trigger                 | Source                                                                                                                                                                      | Woken                                                               | Default                       |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------- |
-| Question asked          | `session.awaiting_input`, a new feedback request                                                                                                                            | Campaign manager of the session                                     | Immediate                     |
-| Session finished        | `session.finished` / `session.ended` of a session it launched                                                                                                               | Its launcher                                                        | Immediate                     |
-| Feedback received       | The operator responds to a feedback request                                                                                                                                 | The requester's manager                                             | Immediate                     |
-| Halt concluded          | `stall.concluded`, `loop.detected`, `thinking.stall`, `safety.prompt.parked` ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#1-halting-and-stall-detection)) | Campaign manager; fleet manager when several campaigns are affected | Immediate                     |
-| Account limit hit       | A limit window reaching its cap, a credential expiring ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                         | Fleet manager                                                       | Immediate                     |
-| Capacity signal changed | A [capacity signal](Fleet-Capacity.md) starting or clearing                                                                                                                 | Fleet manager                                                       | Immediate                     |
-| Error threshold         | A task accumulates N consecutive failures                                                                                                                                   | Campaign manager                                                    | Immediate                     |
-| Feed events             | Unread [workspace feed](Workspace-Feed.md) events (commits, plan and issue changes)                                                                                         | Fleet manager                                                       | Batched to the cache lifetime |
-| Operator message        | The operator types to the manager, or appends to its instructions inbox                                                                                                     | That manager                                                        | Immediate                     |
-| Fallback timer          | No other wake for the interval                                                                                                                                              | Both roles                                                          | Every 4 hours                 |
+| Trigger                       | Source                                                                                                                                                                      | Woken                                                               | Default                       |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------- |
+| Question asked                | `session.awaiting_input`, a new feedback request                                                                                                                            | Campaign manager of the session                                     | Immediate                     |
+| Session finished              | `session.finished` / `session.ended` of a session it launched                                                                                                               | Its launcher                                                        | Immediate                     |
+| Feedback received             | The operator responds to a feedback request                                                                                                                                 | The requester's manager                                             | Immediate                     |
+| Halt concluded                | `stall.concluded`, `loop.detected`, `thinking.stall`, `safety.prompt.parked` ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#1-halting-and-stall-detection)) | Campaign manager; fleet manager when several campaigns are affected | Immediate                     |
+| Account limit hit             | A limit window reaching its cap, a credential expiring ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                         | Fleet manager                                                       | Immediate                     |
+| Capacity signal changed       | A [capacity signal](Fleet-Capacity.md) starting or clearing                                                                                                                 | Fleet manager                                                       | Immediate                     |
+| Operator away, capacity spare | The [`fleet.away_spare` condition](Fleet-Balance/Away-Hours.md#the-away-condition-fleetaway_spare) starting or clearing (☐ proposed 2026-11-25); its updates are routine    | Fleet manager                                                       | Immediate                     |
+| Error threshold               | A task accumulates N consecutive failures                                                                                                                                   | Campaign manager                                                    | Immediate                     |
+| Feed events                   | Unread [workspace feed](Workspace-Feed.md) events (commits, plan and issue changes)                                                                                         | Fleet manager                                                       | Batched to the cache lifetime |
+| Operator message              | The operator types to the manager, or appends to its instructions inbox                                                                                                     | That manager                                                        | Immediate                     |
+| Fallback timer                | No other wake for the interval                                                                                                                                              | Both roles                                                          | Every 4 hours                 |
 
 The needs of launched sessions arrive on the [fleet stream](Fleet-Monitoring.md) (draft, awaiting operator approval); the fallback timer is only a fallback to it, not the way to find out.
 
@@ -2978,12 +3059,12 @@ interface ProjectState {
   active_tasks: number;
   last_activity: Date;
   key_technologies: string[]; // from Semantic Index
-  recent_decisions: string[]; // from Agent Memory
+  recent_decisions: string[]; // from the Manager Journal
   health: 'healthy' | 'stalled' | 'needs_attention';
 }
 ```
 
-Project state is scoped to the workspace and persisted as memory files in `.ah/memory/`. It is reconstructed on each session startup. The Manager Agent can identify cross-project implications (e.g., "this change to the shared library will affect project B").
+Project state is scoped to the workspace and is not stored separately: each session derives it from the Workspace Index (project overview), the Manager Journal (recent decisions and activity) and the workspace feed (health). The Manager Agent can identify cross-project implications (e.g., "this change to the shared library will affect project B").
 
 ## Channel Management
 
@@ -3048,8 +3129,8 @@ Routing notes:
 
 Under long-horizon execution the Manager Agent does more than answer questions: each time it
 is woken it **reviews the implementer agent's recent messages and decides how to keep the
-campaign progressing**. This whole behavior is implemented as **prompts** — the Manager is
-relatively stateless (see [Session Lifecycle](#session-lifecycle)); the system assembles its
+campaign progressing**. This whole behavior is implemented as **prompts** — the Manager's
+state is external (see [Memory Layers](#memory-layers)); the system assembles its
 context automatically and the prompt tells it what to do in the situation it was woken for.
 There is only a small amount of durable state (per outstanding feedback request: that feedback
 was requested, when, and whether the Manager has already produced a recommendation). The
@@ -3868,8 +3949,8 @@ short spoken updates or through the active WebUI/channel surface.
 
 Thinking assistants use the same external-state discipline as normal Manager
 sessions: they read Agent Harbor ground truth through REST/MCP-style resources,
-update existing context-file and Agent Memory records, and leave durable notes
-for later Manager sessions. They may inspect and intervene in active projects,
+update existing context-file and Agent Memory records, and write Manager Journal
+entries for later Manager sessions. They may inspect and intervene in active projects,
 tasks, and sessions only through the existing orchestration APIs and only within
 the user's consent and safety boundaries.
 
@@ -5105,7 +5186,8 @@ See [Semantic Index](Semantic-Index.md) and [Repository Layout](Repository-Layou
 ## Cross-References
 
 - [Semantic Index](Semantic-Index.md) — the knowledge retrieval layer used for task routing and spec citation
-- [Agent Memory](Agent-Memory.md) — the persistence layer for decisions, preferences, and experiential knowledge
+- [Agent Memory](Agent-Memory.md) — what agents note for themselves: preferences, expertise and episodes, unconfirmed
+- [Operator Remedies → The workspace knowledge base](Fleet-Balance/Operator-Remedies.md#the-workspace-knowledge-base) — the operator-confirmed long-term knowledge the Manager reads on demand
 - [Communication Channels](Communication-Channels.md) — the multi-channel notification and interaction system
 - [Voice Channel](Voice-Channel.md) — voice-specific communication channel
 - [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) — the execution framework; Manager Agent subsumes the Start-Up Agent role

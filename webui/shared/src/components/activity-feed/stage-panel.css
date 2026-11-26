@@ -74,13 +74,8 @@
   border-radius: 999px;
   background: var(--af-pipe-running);
   box-shadow: 0 0 0 3px color-mix(in oklab, var(--af-pipe-running) 22%, transparent);
-  animation: af-pipe-pulse 1.4s ease-in-out infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-pipe-note-dot {
-    animation: none;
-  }
+  animation: af-pipe-pulse calc(var(--motion-duration-cycle) * 1.4) var(--motion-ease-standard)
+    infinite;
 }
 
 /* ---- The panel ----------------------------------------------------------- */
