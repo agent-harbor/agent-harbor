@@ -1725,6 +1725,8 @@ pub(crate) fn acp_adapter_agent_software(acp_agent_cmd: &str) -> Option<AgentSof
         b if b.starts_with("qwen") => AgentSoftware::Qwen,
         // `agy acp`, the Antigravity CLI's ACP mode.
         b if b.starts_with("agy") => AgentSoftware::AntiGravity,
+        // `mcode acp`, MiniMax Code's ACP mode.
+        "mcode" => AgentSoftware::MinimaxCode,
         _ => return None,
     })
 }
