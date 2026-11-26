@@ -16138,8 +16138,8 @@ mod tests {
             fixture.turn("ses_ours", "msg_1", "FIRST", now)?;
             let first = next_message(&mut events, Duration::from_secs(8)).await;
             // The store is followed, the nudge of the first write is taken,
-            // discovery's follow-up passes end, and the session goes idle.
-            tokio::time::sleep(DISCOVERY_FOLLOW_UP_WINDOW + Duration::from_secs(1)).await;
+            // discovery's confirmation walk runs, and the session goes idle.
+            tokio::time::sleep(DISCOVERY_CONFIRM_WALK_DELAY + Duration::from_secs(1)).await;
             let tail_before = stats.tail_wakeups();
             let ticks_before = stats.forwarder_wakeups();
             let passes_before = stats.passes();
