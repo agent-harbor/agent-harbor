@@ -39,6 +39,7 @@ const sample = (t: number, c: number, i: number, b: number, state: string): Bala
   running: 0,
   ready: 0,
   waiting_on_operator: 0,
+  spare_compute: 0,
 });
 
 describe('the balance headline', () => {

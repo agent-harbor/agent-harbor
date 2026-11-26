@@ -189,7 +189,7 @@ describe('the dialog', () => {
       true,
     );
     expect(within(dialog).getByTestId('fleet-factor-backlog').textContent).toContain('Ready work');
-    expect(within(dialog).getByTestId('fleet-perishable').textContent).toContain(
+    expect(within(dialog).getAllByTestId('fleet-waste-line')[0]!.textContent).toContain(
       "team-pool-b's quota resets in 21h, 32 session-hours unused",
     );
     fireEvent.click(within(dialog).getByTestId('fleet-node-changes'));
@@ -594,6 +594,24 @@ describe('the end state', () => {
     expect(screen.getByTestId('fleet-root-summary-capacity').textContent).not.toMatch(
       /bind|bottleneck/i,
     );
+  });
+
+  it('lists what the away hours left unused as going to waste, under the away remedy', async () => {
+    // Away-Hours.md § Going to waste: the resources whose unused share raised the
+    // remedy are what was wasted, in their own terms, per night.
+    mountSim('capped');
+    await waitFor(() =>
+      expect(screen.getByTestId('fleet-root-summary-capacity').textContent).toMatch(
+        /Machine capacity unused while you're away, about \d+ session-hours a night · Inference quota unused while you're away, about \d+ session-hours a night$/,
+      ),
+    );
+    expect(screen.getByTestId('fleet-root-summary-capacity').textContent).not.toMatch(
+      /Nothing is going to waste/,
+    );
+    fireEvent.click(screen.getByTestId('fleet-node-capacity'));
+    const lines = (await screen.findAllByTestId('fleet-waste-line')).map(l => l.textContent ?? '');
+    expect(lines.at(-2)).toMatch(/^⚠Machine capacity unused while you're away, about /);
+    expect(lines.at(-1)).toMatch(/^⚠Inference quota unused while you're away, about /);
   });
 
   it("names a capped inference as the workspace's limit and offers no subscription", async () => {

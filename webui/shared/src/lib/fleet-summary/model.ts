@@ -294,6 +294,18 @@ export type PerishableEntry =
 
 export type MachineStatus = 'room' | 'ok' | 'full' | 'unknown' | 'offline';
 
+/**
+ * The compute and inference that went unused while the operator was away,
+ * per night (an away window) over the evidence's span, in session-hours,
+ * capped by the observed peak: only the resources whose unused share raised the
+ * evidence, the other `null` (Away-Hours.md § Going to waste).
+ */
+export interface AwayWaste {
+  away_nights: number;
+  compute: number | null;
+  inference: number | null;
+}
+
 /** The balance snapshot (`fleet-balance-snapshot.v1`). */
 export interface BalanceSnapshot {
   at: string;
@@ -314,6 +326,11 @@ export interface BalanceSnapshot {
   operator?: OperatorBlock;
   /** Whether more inference can be bought (absent from a server before 2026-11-25: read as open). */
   inference?: InferenceAcquisition;
+  /**
+   * What the away hours waste (Away-Hours.md § Going to waste, proposed
+   * 2026-11-26): present while the evidence `away-capacity-unused` holds.
+   */
+  away_waste?: AwayWaste;
   fleet: {
     machines: {
       room: number;
@@ -364,6 +381,12 @@ export interface BalanceSample {
   running: number;
   ready: number;
   waiting_on_operator: number;
+  /**
+   * Σ `spare_sessions` over the online executors, from their measured CPU
+   * and memory (Balance-Model.md § Compute supply): the compute no session
+   * uses (Fleet-Summary.md G3, amended 2026-11-26).
+   */
+  spare_compute: number;
 }
 
 /** Per-executor CPU samples (`?detail=executors`, Fleet-Summary.md § Compute). */
