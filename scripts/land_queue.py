@@ -380,7 +380,54 @@ class Store:
 
         tracking = f"refs/remotes/{self.remote}/{branch}"
         git(self.path, "fetch", "-q", self.remote, f"+refs/heads/{branch}:{tracking}")
+        self._clear_drafts_in_the_way(tracking)
         git(self.path, "rebase", "-q", "--autostash", tracking)
+
+    #: Where ``_clear_drafts_in_the_way`` keeps a draft that differs from the
+    #: record that replaces it, under the checkout's git directory.
+    DISPLACED_DRAFTS = "land-queue-displaced-drafts"
+
+    def _clear_drafts_in_the_way(self, tracking: str) -> list[str]:
+        """Removes untracked files that ``tracking`` is about to add, so the rebase can.
+
+        Reprobuild's post-commit hook writes a draft lock record,
+        ``locks/<project>/<repo>/<sha>.toml``, into the store untracked. When
+        the commit is pushed from another host (a sibling workspace there),
+        that host publishes the same record, and every later rebase here
+        stops with "untracked working tree files would be overwritten"
+        (ra-cli-start on nixos-ci-bare-003, 2026-11-26). A draft byte-identical
+        to the published record is already present, so it is deleted and the
+        rebase writes the same bytes back. One that differs is moved into the
+        git directory, never deleted, and named on stderr. Returns the paths
+        that differed.
+        """
+
+        added = git(self.path, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", tracking).stdout
+        if not added.strip("\0"):
+            return []
+        displaced = []
+        for name in filter(None, added.split("\0")):
+            draft = self.path / name
+            if not draft.is_file() or draft.is_symlink():
+                continue  # absent, or not a file git would write over; the rebase says so
+            if git(self.path, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", name,
+                   check=False).returncode == 0:
+                continue  # staged, not a draft
+            ours = git_out(self.path, "hash-object", "--", name)
+            theirs = git_out(self.path, "rev-parse", f"{tracking}:{name}")
+            if ours == theirs:
+                draft.unlink()
+                continue
+            aside = Path(git_out(self.path, "rev-parse", "--path-format=absolute", "--git-path", self.DISPLACED_DRAFTS))
+            target = aside / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                target = target.with_name(f"{target.name}.{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}")
+            draft.rename(target)
+            displaced.append(name)
+            print(f"land-queue: moved the untracked {name}, which differs from the published record, to {target}",
+                  file=sys.stderr)
+        return displaced
 
     def refresh(self) -> None:
         with self.locked():
