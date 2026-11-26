@@ -79,6 +79,40 @@ describe('createCallDemoPageVM', () => {
     expect(vm.endedReason()).toBe('user_requested');
   });
 
+  it("follows the thinking assistant's activity per turn: asked, then its outcome", () => {
+    const { vm, emit } = setup();
+    emit({ type: 'brain', turn: 2, state: 'asked', question: "What's this PR about?" });
+    expect(vm.brain()).toEqual([{ turn: 2, state: 'asked', question: "What's this PR about?" }]);
+    emit({
+      type: 'brain',
+      turn: 2,
+      state: 'finding',
+      text: 'It pins the talker image.',
+      secs: 11.9,
+    });
+    emit({ type: 'brain', turn: 3, state: 'asked', question: 'Okay.' });
+    emit({ type: 'brain', turn: 3, state: 'nothing', secs: 4.2 });
+    expect(vm.brain()).toEqual([
+      {
+        turn: 2,
+        state: 'finding',
+        question: "What's this PR about?",
+        text: 'It pins the talker image.',
+        secs: 11.9,
+      },
+      { turn: 3, state: 'nothing', question: 'Okay.', secs: 4.2 },
+    ]);
+  });
+
+  it('knows how many pages are open, so a second tab can say it rings too', () => {
+    const { vm, emit } = setup();
+    expect(vm.pagesOpen()).toBe(1);
+    emit({ type: 'hello', kinds: ['urgent', 'call_request'], pages: 2 });
+    expect(vm.pagesOpen()).toBe(2);
+    emit({ type: 'pages', count: 1 });
+    expect(vm.pagesOpen()).toBe(1);
+  });
+
   it('a new ring starts a clean call view', () => {
     const { vm, emit } = setup();
     emit({ type: 'transcript', role: 'user', turn: 1, text: 'old' });
@@ -94,6 +128,7 @@ describe('createCallDemoPageVM', () => {
       brief: 'B2',
     });
     expect(vm.entries()).toEqual([]);
+    expect(vm.brain()).toEqual([]);
     expect(vm.endedReason()).toBeUndefined();
     expect(vm.talkerInCall()).toBe('cascade');
   });

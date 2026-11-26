@@ -2456,6 +2456,40 @@ impl AgentHarborFsFuse {
                     }
                 }
             }
+            // `snapshot.delete`: delete a snapshot and reclaim what only it
+            // held; `EBUSY` while a live branch was made from it
+            // (`AgentHarborFS-Control-Messages.md` § Operations).
+            Request::SnapshotDelete((_, req)) => {
+                let snapshot_str = String::from_utf8_lossy(&req.snapshot).to_string();
+                let response = match snapshot_str.parse() {
+                    Err(_) => Response::error(
+                        format!("invalid snapshot id: {snapshot_str}"),
+                        Some(EINVAL as u32),
+                    ),
+                    Ok(snapshot_id) => match self.core.snapshot_delete_reclaiming(snapshot_id) {
+                        Ok(bytes_reclaimed) => {
+                            Response::snapshot_delete(req.snapshot.clone(), bytes_reclaimed)
+                        }
+                        Err(FsError::Busy) => Response::error(
+                            format!(
+                                "snapshot {snapshot_str} is in use: a live branch was made from it"
+                            ),
+                            Some(EBUSY as u32),
+                        ),
+                        Err(e) => {
+                            let errno = match e {
+                                FsError::NotFound => ENOENT,
+                                FsError::InvalidArgument => EINVAL,
+                                _ => EIO,
+                            };
+                            Response::error(format!("{:?}", e), Some(errno as u32))
+                        }
+                    },
+                };
+                Ok(Self::frame_response_bytes(
+                    <Response as Encode>::as_ssz_bytes(&response),
+                ))
+            }
             // F18: BranchUnbind - Unbind a process from its current branch.
             // Note: The protocol unbinds by PID, returning the previous branch binding.
             Request::BranchUnbind((_, req)) => {

@@ -389,6 +389,7 @@ pub struct DiscoveryStats {
     tail_wakeups: Arc<AtomicU64>,
     forwarder_wakeups: Arc<AtomicU64>,
     discovery_wakeups: Arc<AtomicU64>,
+    store_writes_passed_over: AtomicU64,
 }
 
 impl DiscoveryStats {
@@ -453,6 +454,14 @@ impl DiscoveryStats {
     pub fn discovery_wakeups(&self) -> u64 {
         self.discovery_wakeups.load(Ordering::Relaxed)
     }
+
+    /// Writes to a followed shared store that woke discovery and were no
+    /// pass: the store's session rows were as the last look saw them
+    /// ([`SharedStoreCursors`]).
+    #[must_use]
+    pub fn store_writes_passed_over(&self) -> u64 {
+        self.store_writes_passed_over.load(Ordering::Relaxed)
+    }
 }
 
 /// The watchers of the files a recording follows, nudged on each change the
@@ -512,6 +521,14 @@ impl TailNudges {
         }
         for path in changes.paths.keys() {
             if let Some(nudger) = self.by_path.get(path) {
+                nudger.nudge();
+            }
+            // A SQLite store is written through its write-ahead log: a change
+            // of `<store>-wal` (or `-shm`) is a change of the store its
+            // watcher follows.
+            if let Some(nudger) =
+                sqlite_sidecar_database(path).and_then(|database| self.by_path.get(&database))
+            {
                 nudger.nudge();
             }
         }
@@ -5758,6 +5775,133 @@ fn sqlite_sidecar_database(path: &Path) -> Option<PathBuf> {
         .map(|database| path.with_file_name(database))
 }
 
+/// What discovery last read of each shared store it was woken for
+/// (`specs/AHR-Event-Fusion.md` § "Discovery wakeups", "a shared store's
+/// cursor"). A store gains rows by writes, so a write to it (or to its
+/// `-wal`) is a change of interest; but once the recording's session is
+/// pinned, all a pass reads of a store are its identity and its session rows,
+/// and the writes of the store's other sessions (their messages, every
+/// session's `time_updated`) leave those as they were.
+#[derive(Debug, Default)]
+struct SharedStoreCursors(HashMap<PathBuf, [u8; 32]>);
+
+impl SharedStoreCursors {
+    /// Whether every path in `woken_by` is a shared store, or a file SQLite
+    /// keeps beside one, whose cursor ([`shared_store_cursor`]) is the one
+    /// this last saw: a pass would decide nothing new. Each store's cursor is
+    /// read before the pass it may start, so that pass reads at least what
+    /// the cursor saw. A store whose cursor cannot be read is always looked
+    /// at.
+    fn unchanged(&mut self, woken_by: Option<&[PathBuf]>, agent: &AgentType) -> bool {
+        let Some(paths) = woken_by.filter(|paths| !paths.is_empty()) else {
+            return false;
+        };
+        let mut stores: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            let store = if is_shared_sqlite_store(path, agent) {
+                path.clone()
+            } else {
+                match sqlite_sidecar_database(path)
+                    .filter(|database| is_shared_sqlite_store(database, agent))
+                {
+                    Some(database) => database,
+                    None => return false,
+                }
+            };
+            if !stores.contains(&store) {
+                stores.push(store);
+            }
+        }
+        let mut unchanged = true;
+        for store in stores {
+            match shared_store_cursor(&store, agent) {
+                Some(cursor) => {
+                    if self.0.insert(store, cursor) != Some(cursor) {
+                        unchanged = false;
+                    }
+                }
+                None => {
+                    self.0.remove(&store);
+                    unchanged = false;
+                }
+            }
+        }
+        unchanged
+    }
+}
+
+/// A shared store's cursor: a digest of its identity and of every session
+/// row's columns ownership is decided by (the session, its workspace, its
+/// parent, its creation time; [`declared_shared_sqlite_sessions`],
+/// [`opencode_rows_written_since`]). A new row (a sub-agent's session,
+/// another launch's), a removed one, an edited one, or a replaced store moves
+/// it; a message does not. `None` when the store cannot be read, or holds
+/// more rows than discovery reads.
+fn shared_store_cursor(path: &Path, agent: &AgentType) -> Option<[u8; 32]> {
+    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+    use rusqlite::types::ValueRef;
+
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    let identity = native_session_file_identity(path, &metadata);
+    // Opened as discovery's other reads of a foreign store are.
+    let conn = open_foreign_sqlite(
+        path,
+        ForeignOpenOptions::new().without_side_files().polling(),
+    )
+    .ok()?;
+    let query = if is_opencode_sqlite_store(path, agent) {
+        let has_parent = conn
+            .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = 'parent_id'")
+            .and_then(|mut statement| statement.exists([]))
+            .ok()?;
+        if has_parent {
+            "SELECT id, directory, parent_id, time_created FROM session"
+        } else {
+            "SELECT id, directory, NULL, time_created FROM session"
+        }
+    } else if is_goose_sqlite_store(path, agent) {
+        "SELECT id, working_dir, NULL, created_at FROM sessions"
+    } else {
+        return None;
+    };
+    let mut statement = conn.prepare(query).ok()?;
+    let mut rows = statement.query([]).ok()?;
+    let mut digest = Sha256::new();
+    digest.update(identity.primary.to_le_bytes());
+    digest.update(identity.secondary.to_le_bytes());
+    let mut count = 0_usize;
+    while let Some(row) = rows.next().ok()? {
+        count += 1;
+        if count > NATIVE_SESSION_SHARED_STORE_ROW_LIMIT {
+            return None;
+        }
+        for column in 0..4 {
+            // Each value tagged with its type, and text and blobs with their
+            // length, so that no two rows digest alike.
+            match row.get_ref(column).ok()? {
+                ValueRef::Null => digest.update([0]),
+                ValueRef::Integer(value) => {
+                    digest.update([1]);
+                    digest.update(value.to_le_bytes());
+                }
+                ValueRef::Real(value) => {
+                    digest.update([2]);
+                    digest.update(value.to_bits().to_le_bytes());
+                }
+                ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+                    digest.update([3]);
+                    digest.update((bytes.len() as u64).to_le_bytes());
+                    digest.update(bytes);
+                }
+            }
+        }
+    }
+    Some(digest.finalize().into())
+}
+
 /// What [`discovery_interest`] judges a reported change by.
 struct DiscoveryState<'a> {
     agent: &'a AgentType,
@@ -6085,6 +6229,8 @@ async fn run_watch_loop(
     };
     // The changed paths that woke this pass, if a change did.
     let mut woken_by: Option<Vec<PathBuf>> = None;
+    // What the last look at each shared store's session rows saw.
+    let mut store_cursors = SharedStoreCursors::default();
     // The next look at unsettled candidates, and the wait after it.
     let mut unsettled_recheck: Option<(tokio::time::Instant, Duration)> = None;
     let mut pinned_at: Option<tokio::time::Instant> = None;
@@ -7016,50 +7162,67 @@ async fn run_watch_loop(
             .filter(|(_, kind)| *kind == SideDirKind::SessionMap)
             .map(|(dir, _)| dir.as_path())
             .collect::<Vec<_>>();
-        woken_by = wait_for_next_discovery_pass(
-            &mut wake,
-            pass_started_at,
-            due,
-            &notices,
-            || {
-                let interrupted = stop.load(Ordering::Relaxed)
-                    || tx.is_closed()
-                    || fail_closed.load(Ordering::Relaxed);
-                if interrupted {
-                    attention.raise();
-                }
-                interrupted
-            },
-            |changes| {
-                tails.route(changes);
-                native_files.note(changes);
-                // An entry a change names is read again even when its size
-                // and times look unchanged (a rewrite within one timestamp
-                // tick).
-                for path in changes.paths.keys() {
-                    if side_maps.iter().any(|map| path.starts_with(map)) {
-                        registry.forget(path);
+        // Once the session is pinned and nothing waits to be proven, a write
+        // to a shared store that leaves its session rows as they were (another
+        // session's message) is no pass: the store's cursor is looked at
+        // instead, at most once per poll interval.
+        let store_cursor_gate = pinned_session_id.is_some()
+            && !unsettled
+            && unproven_paths.is_empty()
+            && !awaiting_stability;
+        let mut looked_at = pass_started_at;
+        woken_by = loop {
+            let woken = wait_for_next_discovery_pass(
+                &mut wake,
+                looked_at,
+                due,
+                &notices,
+                || {
+                    let interrupted = stop.load(Ordering::Relaxed)
+                        || tx.is_closed()
+                        || fail_closed.load(Ordering::Relaxed);
+                    if interrupted {
+                        attention.raise();
                     }
-                }
-            },
-            |path| {
-                discovery_interest(
-                    path,
-                    &DiscoveryState {
-                        agent: &agent,
-                        plan: &plan,
-                        side_dirs: &side_dirs,
-                        watched_sources: &watched_sources,
-                        settled_rejections: &settled_rejections,
-                        pinned: pinned_session_id.is_some(),
-                        registration_needed,
-                        unsettled,
-                        unproven: !unproven_paths.is_empty(),
-                    },
-                )
-            },
-        )
-        .await;
+                    interrupted
+                },
+                |changes| {
+                    tails.route(changes);
+                    native_files.note(changes);
+                    // An entry a change names is read again even when its size
+                    // and times look unchanged (a rewrite within one timestamp
+                    // tick).
+                    for path in changes.paths.keys() {
+                        if side_maps.iter().any(|map| path.starts_with(map)) {
+                            registry.forget(path);
+                        }
+                    }
+                },
+                |path| {
+                    discovery_interest(
+                        path,
+                        &DiscoveryState {
+                            agent: &agent,
+                            plan: &plan,
+                            side_dirs: &side_dirs,
+                            watched_sources: &watched_sources,
+                            settled_rejections: &settled_rejections,
+                            pinned: pinned_session_id.is_some(),
+                            registration_needed,
+                            unsettled,
+                            unproven: !unproven_paths.is_empty(),
+                        },
+                    )
+                },
+            )
+            .await;
+            if store_cursor_gate && store_cursors.unchanged(woken.as_deref(), &agent) {
+                stats.store_writes_passed_over.fetch_add(1, Ordering::Relaxed);
+                looked_at = tokio::time::Instant::now();
+                continue;
+            }
+            break woken;
+        };
     }
 
     // However discovery ended, the forwarders look at the flags now.
@@ -7141,6 +7304,10 @@ async fn start_resumed_session(
                 OpenCodeSessionWatcher::new_pinned(path.clone(), session_id.clone())
                     .with_history_before(launch_started_at),
             );
+            // Nudged like every other followed source (`make_watcher`), so
+            // the continued store is not polled every 50 ms while the agent
+            // waits for input.
+            watcher.set_tail_wake(tails.wake_for(&path));
             let rx = match watcher.start(false).await {
                 Ok(rx) => rx,
                 Err(error) => {
@@ -16084,6 +16251,199 @@ mod tests {
         #[serial_test::parallel(env)]
         async fn an_idle_followed_session_costs_no_wakeups_through_the_daemon() -> Result<()> {
             an_idle_followed_session_costs_no_wakeups(true).await
+        }
+
+        /// IDLE4(a), the shared SQLite stores (`specs/AHR-Event-Fusion.md` §
+        /// "Tail wakeups", "Scope"): a recording following its session in
+        /// OpenCode's shared store while the agent waits for input costs
+        /// nothing on a clock either. The store's watcher waits for the
+        /// nudge discovery's watch gives when the store changes (OpenCode
+        /// writes in WAL mode, so the change is usually the `-wal` sidecar's),
+        /// not on a 50 ms poll that re-runs the session's queries. A turn the
+        /// agent writes afterwards is forwarded at once, woken by the nudge:
+        /// the watcher's fallback here is longer than the test.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn an_idle_followed_opencode_store_costs_no_wakeups() -> Result<()> {
+            const IDLE: Duration = Duration::from_secs(3);
+            const PROMPT: Duration = Duration::from_millis(1500);
+            let log = RecorderIngestTestLog::new("tail-wakeups-opencode-store")?;
+            let fixture = OpenCodeSqliteFixture::new()?;
+            // OpenCode writes its store in WAL mode; the pragma answers the
+            // mode it set.
+            let mode: String = fixture
+                .conn
+                .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                .context("switch the store to WAL")?;
+            anyhow::ensure!(mode.eq_ignore_ascii_case("wal"), "journal mode {mode}");
+            let before = chrono::Utc::now().timestamp_millis() - 60_000;
+            fixture.session("ses_ours", None, None, before)?;
+            fixture.turn("ses_ours", "msg_0", "HISTORY", before)?;
+            let plan = fixture
+                .plan(&["--session", "ses_ours"])?
+                .with_agent_pid(Some(std::process::id()))
+                .with_tail_fallback(Duration::from_secs(60));
+            let stats = plan.discovery_stats();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut events =
+                spawn_recorder_session_watcher(AgentType::OpenCode, plan, stop.clone())
+                    .context("OpenCode has a recorder watcher")?;
+            first_pass(&stats).await?;
+            let now = chrono::Utc::now().timestamp_millis() + 1;
+            fixture.turn("ses_ours", "msg_1", "FIRST", now)?;
+            let first = next_message(&mut events, Duration::from_secs(8)).await;
+            // The store is followed, the nudge of the first write is taken,
+            // discovery's confirmation walk runs, and the session goes idle.
+            tokio::time::sleep(DISCOVERY_CONFIRM_WALK_DELAY + Duration::from_secs(1)).await;
+            let tail_before = stats.tail_wakeups();
+            let ticks_before = stats.forwarder_wakeups();
+            let passes_before = stats.passes();
+            #[cfg(target_os = "linux")]
+            let reads_before = read_syscalls();
+            tokio::time::sleep(IDLE).await;
+            let tail = stats.tail_wakeups() - tail_before;
+            let ticks = stats.forwarder_wakeups() - ticks_before;
+            let passes = stats.passes() - passes_before;
+            #[cfg(target_os = "linux")]
+            let reads = read_syscalls().zip(reads_before).map(|(after, before)| after - before);
+            #[cfg(not(target_os = "linux"))]
+            let reads: Option<u64> = None;
+            let written_at = std::time::Instant::now();
+            fixture.turn("ses_ours", "msg_2", "SECOND", now + 1)?;
+            let second = next_message(&mut events, Duration::from_secs(8)).await;
+            let second_after = written_at.elapsed();
+            log.append(format!(
+                "first={first:?} idle: tail_wakeups={tail} forwarder_wakeups={ticks} \
+                 discovery_passes={passes} \
+                 read_syscalls={reads:?} second={second:?} after {second_after:?}"
+            ))?;
+            stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                first.as_deref() == Some("FIRST"),
+                "our session in the store was not followed: {first:?}; {}",
+                log.failure_hint()
+            );
+            // A 50 ms poll wakes 60 times in 3 s and runs the session's
+            // queries each time.
+            anyhow::ensure!(
+                tail <= 2 && ticks <= 2 && passes <= 2 && reads.is_none_or(|reads| reads < 20),
+                "an idle followed OpenCode store cost {tail} watcher wakeups, {ticks} forwarder \
+                 wakeups, {passes} discovery passes and {reads:?} reads in {IDLE:?}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                second.as_deref() == Some("SECOND") && second_after < PROMPT,
+                "a turn written to the idle store was not forwarded promptly: {second:?} after \
+                 {second_after:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
+        }
+
+        /// `specs/AHR-Event-Fusion.md` § "Discovery wakeups", "a shared
+        /// store's cursor": once a recording follows its session in a shared
+        /// store, another session's writes to the store are no discovery
+        /// pass. A pass reads the store's session rows; another session's
+        /// messages leave them as they were. A new row (a sub-agent's
+        /// session, another launch's) still wakes a pass at once.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn another_sessions_writes_to_a_followed_store_need_no_pass() -> Result<()> {
+            const BUSY: Duration = Duration::from_secs(5);
+            const WRITE_EVERY: Duration = Duration::from_millis(50);
+            let log = RecorderIngestTestLog::new("store-cursor")?;
+            let fixture = OpenCodeSqliteFixture::new()?;
+            let mode: String = fixture
+                .conn
+                .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                .context("switch the store to WAL")?;
+            anyhow::ensure!(mode.eq_ignore_ascii_case("wal"), "journal mode {mode}");
+            let elsewhere = fixture.temp.path().join("elsewhere");
+            std::fs::create_dir_all(&elsewhere)?;
+            let before = chrono::Utc::now().timestamp_millis() - 60_000;
+            fixture.session("ses_ours", None, None, before)?;
+            fixture.session("ses_other", Some(&elsewhere), None, before)?;
+            fixture.turn("ses_ours", "msg_0", "HISTORY", before)?;
+            let plan = fixture
+                .plan(&["--session", "ses_ours"])?
+                .with_agent_pid(Some(std::process::id()))
+                .with_tail_fallback(Duration::from_secs(60));
+            let stats = plan.discovery_stats();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut events =
+                spawn_recorder_session_watcher(AgentType::OpenCode, plan, stop.clone())
+                    .context("OpenCode has a recorder watcher")?;
+            first_pass(&stats).await?;
+            let now = chrono::Utc::now().timestamp_millis() + 1;
+            fixture.turn("ses_ours", "msg_1", "FIRST", now)?;
+            let first = next_message(&mut events, Duration::from_secs(8)).await;
+            tokio::time::sleep(DISCOVERY_CONFIRM_WALK_DELAY + Duration::from_secs(1)).await;
+
+            // Another session of the store is busy: a message every 50 ms.
+            let passes_before = stats.passes();
+            let wakeups_before = stats.discovery_wakeups();
+            let tail_before = stats.tail_wakeups();
+            #[cfg(target_os = "linux")]
+            let reads_before = read_syscalls();
+            let cpu_before = process_cpu();
+            let busy_started = std::time::Instant::now();
+            let mut written = 0_u32;
+            while busy_started.elapsed() < BUSY {
+                fixture.turn(
+                    "ses_other",
+                    &format!("msg_other_{written}"),
+                    "OTHER",
+                    now + 1 + i64::from(written),
+                )?;
+                written += 1;
+                tokio::time::sleep(WRITE_EVERY).await;
+            }
+            let passes = stats.passes() - passes_before;
+            let wakeups = stats.discovery_wakeups() - wakeups_before;
+            let tail = stats.tail_wakeups() - tail_before;
+            let cpu = process_cpu().saturating_sub(cpu_before);
+            #[cfg(target_os = "linux")]
+            let reads = read_syscalls().zip(reads_before).map(|(after, before)| after - before);
+            #[cfg(not(target_os = "linux"))]
+            let reads: Option<u64> = None;
+
+            // A new row: the store's sessions changed.
+            let passes_before_row = stats.passes();
+            let row_written = std::time::Instant::now();
+            fixture.session("ses_child", None, Some("ses_ours"), now + 10_000)?;
+            let row_pass = tokio::time::timeout(Duration::from_secs(3), async {
+                while stats.passes() == passes_before_row {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .ok()
+            .map(|()| row_written.elapsed());
+            log.append(format!(
+                "first={first:?} busy {written} writes in {BUSY:?}: discovery_passes={passes} \
+                 discovery_wakeups={wakeups} tail_wakeups={tail} read_syscalls={reads:?} \
+                 cpu={cpu:?}; new row passed after {row_pass:?}"
+            ))?;
+            stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                first.as_deref() == Some("FIRST"),
+                "our session in the store was not followed: {first:?}; {}",
+                log.failure_hint()
+            );
+            // Every write woke a pass at the 150 ms floor: 33 in 5 s.
+            anyhow::ensure!(
+                passes <= 2,
+                "another session's {written} writes cost {passes} discovery passes in {BUSY:?}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                row_pass.is_some_and(|after| after < Duration::from_secs(1)),
+                "a new session row woke no pass within 1 s: {row_pass:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
         }
 
         /// `specs/AHR-Event-Fusion.md` § "Discovery wakeups", "the index of

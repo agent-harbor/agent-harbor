@@ -192,3 +192,37 @@ def test_vuc_d1_cascade_sentences(text, sentences):
         out += split.push(ch)
     out += split.flush()
     assert out == sentences
+
+
+async def test_vuc_d1_cascade_warm_primes_the_models_prefix_and_tts_without_a_reply():
+    """Window 2: the cascade's first reply took 17-26 s, cold. Warming while the
+    call rings sends the exact prefix the opening will send (the instructions,
+    then the brief as a note), for one token, and wakes TTS; nothing is spoken."""
+    async with Stubs() as s:
+        t = s.talker
+        await t.inject_text("[call brief] Fixture summary.", role="system", respond=False)
+        timing = await t.warm()
+        assert set(timing) >= {"llm_secs", "tts_secs"} and "error" not in timing
+        warm = s.chat_bodies[0]
+        assert warm["max_tokens"] == 1 and warm["stream"] is False and warm.get("cache_prompt") is True
+        assert warm["messages"] == [{"role": "system", "content": "You are Harbor."},
+                                    {"role": "user", "content": "(System note: [call brief] Fixture summary.)"}]
+        assert len(s.tts_texts) == 1
+        assert t.queue.empty() or all(e.kind in ("ready", "item_created") for e in list(t.queue._queue))
+        # The opening's request starts with the warmed prefix.
+        await t.inject_text("[call opens] Speak first.", role="system", respond=True)
+        await collect(t)
+        opening = s.chat_bodies[1]["messages"]
+        assert opening[0] == warm["messages"][0]
+        assert opening[1]["content"].startswith(warm["messages"][1]["content"])
+
+
+async def test_vuc_d1_cascade_warm_failure_is_reported_not_raised():
+    t = CascadedTalker(stt_url="http://127.0.0.1:9", llm_url="http://127.0.0.1:9/v1",
+                       tts_url="http://127.0.0.1:9/v1", instructions="x")
+    await t.connect()
+    try:
+        timing = await t.warm()
+        assert "error" in timing
+    finally:
+        await t.close()

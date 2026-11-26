@@ -3113,6 +3113,18 @@ pub enum AccountLimitsSink {
     /// database; neither the token nor the URL is ever an argv element
     /// ([`with_account_limits_env`]).
     SessionListener(ah_server::rpc::client::SessionIngestCapability),
+    /// Sink (a) while a daemon answers (RA-M1b S3): a launch on the host
+    /// whose daemon minted a limit-ingest capability. The observations go to
+    /// the daemon's ingest route like sink (b)'s; the wrapper keeps the
+    /// database path only to read the cached windows through one read-only
+    /// connection, and to report breakage (AL22), which a sandboxed wrapper
+    /// never does. It writes nothing to the file.
+    HostViaDaemon {
+        /// The daemon database the wrapper reads.
+        database: PathBuf,
+        /// The capability the daemon minted for this session.
+        capability: ah_server::rpc::client::SessionIngestCapability,
+    },
 }
 
 /// What a capture-wrapped launch hands the wrapper's limit recorder
@@ -3188,6 +3200,41 @@ impl AccountLimitsRecording {
             agent,
             account: account.to_string(),
         })
+    }
+
+    /// The recording of a launch on the host (RA-M1b S3): through the daemon
+    /// when `capability` mints one for the stored account, which then owns
+    /// the writes; otherwise (no daemon, one that predates the route, or one
+    /// that refuses) exactly [`Self::for_launch`], the wrapper writing the
+    /// database itself. The capability is asked only when a direct recording
+    /// exists, since minting one costs a round trip to the daemon.
+    pub async fn for_launch_via_daemon<F, Fut>(
+        agent: AgentSoftware,
+        account: Option<&str>,
+        database: Option<&std::path::Path>,
+        capability: F,
+        device_id: impl FnOnce() -> Option<String>,
+    ) -> Option<Self>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Option<ah_server::rpc::client::SessionIngestCapability>>,
+    {
+        let direct = Self::for_launch(agent, account, database, device_id)?;
+        let AccountLimitsSink::Database(path) = &direct.sink else {
+            return Some(direct);
+        };
+        let qualified =
+            ah_account_limits::account_id(agent, ah_domain_types::account_label(&direct.account));
+        match capability(qualified).await {
+            Some(capability) => Some(Self {
+                sink: AccountLimitsSink::HostViaDaemon {
+                    database: path.clone(),
+                    capability,
+                },
+                ..direct
+            }),
+            None => Some(direct),
+        }
     }
 
     /// The recording of a sandboxed launch (milestone AL2c), whose wrapper
@@ -3282,12 +3329,21 @@ pub(crate) fn with_account_limits_args(
         // The coordinates travel in the wrapper's environment
         // (`with_account_limits_env`), never here: argv is world-readable.
         AccountLimitsSink::SessionListener(_) => "--account-limits-ingest".to_string(),
+        AccountLimitsSink::HostViaDaemon { .. } => "--account-limits-ingest".to_string(),
     };
     let mut inserted = vec![
         sink,
         format!("--account-limits-device-id={}", recording.device_id),
         format!("--account-limits-agent={}", recording.agent.cli_arg()),
     ];
+    // The database a host wrapper reads (and reports breakage for) beside the
+    // daemon's ingest route.
+    if let AccountLimitsSink::HostViaDaemon { database, .. } = &recording.sink {
+        inserted.push(format!(
+            "--account-limits-database={}",
+            database.to_string_lossy()
+        ));
+    }
     if !names_an_account {
         inserted.push(format!("--credential-account={}", recording.account));
     }
@@ -3304,7 +3360,10 @@ pub(crate) fn with_account_limits_env(
     recording: Option<&AccountLimitsRecording>,
 ) -> Vec<(&'static str, String)> {
     match recording.map(|recording| &recording.sink) {
-        Some(AccountLimitsSink::SessionListener(capability)) => vec![
+        Some(
+            AccountLimitsSink::SessionListener(capability)
+            | AccountLimitsSink::HostViaDaemon { capability, .. },
+        ) => vec![
             (
                 ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV,
                 capability.session_url.clone(),
@@ -4971,6 +5030,81 @@ mod tests {
                 "exactly one agent option, naming {agent}"
             );
         }
+    }
+
+    /// RA-M1b S3: a launch on the host whose daemon answers hands its wrapper
+    /// the ingest route AND the database (which it only reads and reports
+    /// breakage for); the token travels only in the environment. A daemon that
+    /// gives no capability leaves the wrapper writing the database itself, as
+    /// before, and a launch that records nothing mints nothing.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_host_launch_records_through_the_daemon_and_falls_back_to_the_database() {
+        use ah_server::rpc::client::SessionIngestCapability;
+        let token = "invented-ingest-token-ra-m1b";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("daemon.sqlite");
+        std::fs::write(&database, b"").expect("a daemon database file");
+        let device = || Some("device-fixture-ra-m1b".to_string());
+
+        let answered = AccountLimitsRecording::for_launch_via_daemon(
+            AgentSoftware::Claude,
+            Some("work-fixture"),
+            Some(&database),
+            |account: String| async move {
+                assert_eq!(account, "claude:work-fixture");
+                Some(SessionIngestCapability {
+                    token: token.to_string(),
+                    session_url: "http://127.0.0.1:41733/api/v1".to_string(),
+                })
+            },
+            device,
+        )
+        .await
+        .expect("a host launch records");
+        let line = with_account_limits_args(wrapper_line(&[]), Some(&answered));
+        let options = wrapper_options(&line);
+        let database_option = format!("--account-limits-database={}", database.display());
+        for expected in ["--account-limits-ingest", database_option.as_str()] {
+            assert!(options.contains(&expected), "{expected}: {line:?}");
+        }
+        assert!(
+            line.iter().all(|arg| !arg.contains(token)),
+            "no token in argv: {line:?}"
+        );
+        assert_eq!(with_account_limits_env(Some(&answered)).len(), 2);
+
+        let unanswered = AccountLimitsRecording::for_launch_via_daemon(
+            AgentSoftware::Claude,
+            Some("work-fixture"),
+            Some(&database),
+            |_account: String| async { None },
+            device,
+        )
+        .await
+        .expect("a host launch still records");
+        let line = with_account_limits_args(wrapper_line(&[]), Some(&unanswered));
+        let options = wrapper_options(&line);
+        assert!(options.contains(&database_option.as_str()), "{line:?}");
+        assert!(!options.contains(&"--account-limits-ingest"), "{line:?}");
+        assert!(with_account_limits_env(Some(&unanswered)).is_empty());
+
+        let never = |_account: String| async {
+            panic!("no capability is minted for a launch that records nothing");
+            #[allow(unreachable_code)]
+            None
+        };
+        assert!(
+            AccountLimitsRecording::for_launch_via_daemon(
+                AgentSoftware::Claude,
+                None,
+                Some(&database),
+                never,
+                device,
+            )
+            .await
+            .is_none()
+        );
     }
 
     /// Account Limits Dashboard AL2c: a sandboxed launch's wrapper records
@@ -9067,6 +9201,7 @@ from-env = ["DATABASE_URL"]
             state_dir: "/var/lib/ah/feed/conv".into(),
             fork_margin_blocks: 5,
             never_warm: false,
+            seed: None,
         };
         let args: Vec<String> = [
             "raw-tls-mitm-launch",

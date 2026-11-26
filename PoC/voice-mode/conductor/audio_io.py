@@ -57,10 +57,24 @@ class Player:
     current response was heard. `on_start(tag)` fires when a response's first
     sample is played, `on_drained(tag)` when the buffer runs dry after it.
     Both are called on the event loop.
+
+    A talker that streams slower than real time (MiniCPM-o on gpu-server-002
+    sends whole 0.48 s chunks and can fall behind) makes the buffer run dry
+    mid-reply: a stall. The audio before a stall ends with a FADE_SAMPLES
+    fade and the audio after it starts with one, so a stall is a pause and
+    never a click (a waveform cut at a non-zero sample). Once a reply has
+    stalled it resumes only when `rebuffer_secs` of it are queued, or it is
+    complete (`complete(tag)`), or a later reply is queued behind it; 0
+    resumes with whatever arrives, as before. The first audio of a reply is
+    never held.
     """
 
-    def __init__(self, loop, on_start=None, on_drained=None, recorder=None):
+    FADE_SAMPLES = 120  # 5 ms at 24 kHz: below what is heard as a fade, enough to remove the click
+
+    def __init__(self, loop, on_start=None, on_drained=None, recorder=None, rebuffer_secs=0.0):
         self.loop = loop
+        self.rebuffer_bytes = int(rebuffer_secs * OUT_RATE) * 2
+        self.completed = set()  # tags whose audio has all arrived
         self.on_start = on_start
         self.on_drained = on_drained
         self.recorder = recorder
@@ -96,6 +110,31 @@ class Player:
                 self.chunks.append([tag, bytearray(pcm)])
             self.queued_bytes += len(pcm)
 
+    def complete(self, tag):
+        """All of `tag`'s audio has arrived: what is left plays whatever its length."""
+        with self.lock:
+            self.completed.add(tag)
+
+    def _held(self, tag, data) -> bool:
+        """Whether a stalled reply waits for more before it resumes (under the lock)."""
+        if not self.rebuffer_bytes or not self.played.get(tag) or tag in self.completed:
+            return False
+        if len(self.chunks) > 1:  # a later reply is queued: this one gets nothing more
+            return False
+        return len(data) < self.rebuffer_bytes
+
+    @classmethod
+    def _fade(cls, buf, start, end, rising):
+        """Ramp the PCM16 samples of buf[start:end] (bytes) linearly, in place."""
+        n = (end - start) // 2
+        if n <= 0:
+            return
+        pcm = np.frombuffer(bytes(buf[start:end]), dtype=np.int16).astype(np.float32)
+        ramp = np.linspace(0.0, 1.0, n, endpoint=False, dtype=np.float32) + 1.0 / n
+        if not rising:
+            ramp = ramp[::-1] - 1.0 / n
+        buf[start:end] = (pcm * ramp).astype(np.int16).tobytes()
+
     def flush(self):
         """Stop at once. Returns (tag, seconds of it that were played)."""
         with self.lock:
@@ -125,8 +164,12 @@ class Player:
             while len(out) < nbytes and self.chunks:
                 tag, data = self.chunks[0]
                 if tag != self.current:
+                    if self.current is None and self._held(tag, data):
+                        break  # a stalled reply, rebuffering
                     if self.current is not None:
                         drained.append(self.current)
+                    if self.played.get(tag):  # resuming after a stall: fade in
+                        self._fade(data, 0, min(len(data), self.FADE_SAMPLES * 2) & ~1, rising=True)
                     self.current = tag
                     started.append(tag)
                 piece = data[: nbytes - len(out)]
@@ -144,6 +187,8 @@ class Player:
                 if not data:
                     self.chunks.popleft()
             if not self.chunks and self.current is not None and len(out) < nbytes:
+                # Ran dry (the end of the reply, or a stall): fade out what this block holds of it.
+                self._fade(out, max(0, len(out) - self.FADE_SAMPLES * 2), len(out), rising=False)
                 drained.append(self.current)
                 self.current = None
                 # The rest of this block is silence, so the speaker is quiet from now.
