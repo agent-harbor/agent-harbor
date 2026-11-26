@@ -490,7 +490,7 @@ class CallServer:
         try:
             reply = await asyncio.wait_for(
                 brain.verdict(list(record.data.get("transcript", [])), list(ring.conductor.decisions),
-                              timeout=self.verdict_timeout),
+                              timeout=self.verdict_timeout, open_items=list(ring.conductor.open_items)),
                 self.verdict_timeout + 5)
             text = (reply.get("verdict") or "").strip()
             if reply.get("status") != "completed" or not text:

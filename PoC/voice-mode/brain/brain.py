@@ -102,7 +102,11 @@ CALL_BRIEF = (
     "Your notes are heard, not read: phrase each NOTE in plain words, saying what a finding means for the "
     "decision and why it matters, not the identifiers behind it. Leave out pull request and issue numbers, "
     "commit hashes and revisions, file names and paths, task, milestone and question ids, configuration keys "
-    "and host names, unless the user asked for that identifier; then give it exactly."
+    "and host names, unless the user asked for that identifier; then give it exactly.\n\n"
+    # Question 5, S3 (ii) (the operator, 2026-11-26): one mind; "let me check" is kept.
+    "When the talker has told the user \"Let me check\" or \"Let me think about this\", that is a promise you "
+    "must answer: reply with a NOTE that answers the question, or, when you cannot find it, a NOTE that says "
+    "so plainly. Never answer NOTHING to a promised check."
 )
 
 # The call's final verdict (the operator's addendum of 2026-11-26: "The
@@ -126,20 +130,23 @@ VERDICT_PROMPT = (
     "Use only what was said on the call and what the brief and the workspace hold; never invent a decision. "
     "Do not write any files and do not run any tools for this: your reply is the verdict.\n\n"
     "The call's transcript (from speech recognition, which can contain mistakes):\n{transcript}\n\n"
-    "Decisions the user confirmed after a read-back:\n{decisions}"
+    "Decisions the user confirmed after a read-back:\n{decisions}\n\n"
+    "Promised on the call and not answered (list each under Still open):\n{open}"
 )
 
 
-def verdict_prompt(transcript, decisions):
-    """VERDICT_PROMPT with the call's transcript ([{"role", "turn", "text"}]) and confirmed decisions."""
+def verdict_prompt(transcript, decisions, open_items=()):
+    """VERDICT_PROMPT with the call's transcript ([{"role", "turn", "text"}]), confirmed decisions and
+    the checks promised on the call that found nothing ([{"turn", "question"}])."""
     lines = []
     for e in transcript:
         who = "User" if e.get("role") == "user" else "Agent"
         text = str(e.get("text") or "").replace('"', "'")
         lines.append(f'{who} (turn {e.get("turn")}): "{text}"')
     said = [f"- turn {d.get('turn')}: {d.get('text')}" for d in decisions if d.get("text")]
+    still = [f"- turn {o.get('turn')}: {o.get('question')}" for o in open_items]
     return VERDICT_PROMPT.format(transcript="\n".join(lines) or "(nothing was said)",
-                                 decisions="\n".join(said) or "(none)")
+                                 decisions="\n".join(said) or "(none)", open="\n".join(still) or "(none)")
 
 # Tool kinds the agent may use without asking (ACP ToolKind values).
 SAFE_KINDS = {"read", "search", "fetch", "think"}
@@ -896,7 +903,8 @@ class Brain:
         brief first, as _prompt gives them. Returns {"status": "completed" |
         "failed", "verdict", "elapsed", "error"?}. Nothing is written."""
         started = time.time()
-        prompt = verdict_prompt(list(body.get("transcript") or []), list(body.get("decisions") or []))
+        prompt = verdict_prompt(list(body.get("transcript") or []), list(body.get("decisions") or []),
+                                list(body.get("open") or []))
         try:
             with self.lock:
                 if not self.thinker_primed:
