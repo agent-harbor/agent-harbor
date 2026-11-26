@@ -261,7 +261,8 @@ and [Extensions-Marketplace-WebUI → default editors](../../Extensions-Marketpl
     Theme submenu ([top-bar.md TOP-64](top-bar.md), the one `ThemeList`
     component in its `page` layout), laid out as a grid of preview cards (190
     px columns, 12 px gaps; three per row in the tab's `max-w-2xl` column):
-    "System (dark/light)" first, then every theme of
+    "System (dark/light)" first (its meta text the theme it shows now,
+    "→ Graphite"), then every theme of
     [Themes.md](../Themes.md), each card the theme's name, the editor scheme
     it is modelled on as muted meta text, a leading brand check on the chosen
     one, and the live `ThemePreview` of the UI in that theme. The card is

@@ -93,7 +93,7 @@ class ScriptedSTT:
 class BrainProcess:
     """brain.py on a free port, driving fake_acp_agent.py with `rules`."""
 
-    def __init__(self, tmp, rules):
+    def __init__(self, tmp, rules, extra_args=()):
         self.tmp = tmp
         self.gates = tmp / "gates"
         self.gates.mkdir()
@@ -108,7 +108,8 @@ class BrainProcess:
         self.log_file = open(self.brain_log, "w")
         self.proc = subprocess.Popen(
             [sys.executable, str(BRAIN), "--responder", "none", "--port", "0", "--port-file", str(port_file),
-             "--cwd", str(tmp / "workspace"), "--agent-command", f"{sys.executable} {FAKE_AGENT}"],
+             "--cwd", str(tmp / "workspace"), "--agent-command", f"{sys.executable} {FAKE_AGENT}",
+             *extra_args],
             cwd=BRAIN.parent, env=env, stdout=self.log_file, stderr=subprocess.STDOUT)
         deadline = time.time() + 30
         while not port_file.exists():

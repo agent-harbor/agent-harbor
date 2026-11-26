@@ -122,6 +122,16 @@ inference is spare ([Away-Hours.md → The away condition](Fleet-Balance/Away-Ho
   stop, so the campaign resumes when the condition starts again.
 - **Visibility.** The binding's runs carry the origin `trigger_binding`, which
   the away evidence counts under `worked`.
+- **`fleet.backlog_low`** (☐ proposed 2026-11-26,
+  [Backlog-Remedies.md → The low-backlog condition](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)):
+  ready work has run quite low after a period of plenty. The same rules
+  apply, with payload `fleet-backlog-low.v1`, `state` `started` or
+  `cleared`, deduplicated by `(state, at)`, and its authoritative condition
+  `GET /api/v1/fleet/backlog-low`. Its hysteresis (a new period of plenty
+  before a restart, at most one start per cooldown) bounds how often a
+  binding fires. A level-triggered binding on it is the simplest hunting
+  trigger: it hunts while the backlog is low and drains when it is
+  refilled ([`ah-lib/guides/Issue-Hunting-Triggers.md`](../ah-lib/guides/Issue-Hunting-Triggers.md)).
 
 ### Event envelope and mapping
 

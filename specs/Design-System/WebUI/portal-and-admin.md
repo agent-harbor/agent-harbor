@@ -431,7 +431,7 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
 `components-marketplace-marketplaceframework--with-installed` and
 `admin-fleetdashboard--healthy-fleet` at 1280 and 1600, both themes, beside
 `pages-settings--default`, the account-limits story and
-`sign-in-password--default`.
+`pages-sign-in--password`.
 
 ### Hosted consistency set (`secondary-pages`, informational)
 

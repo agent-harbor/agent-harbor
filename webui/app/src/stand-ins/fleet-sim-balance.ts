@@ -17,6 +17,9 @@
  *   concurrency cap (the fleet never runs more sessions than its cap, so
  *   room beyond it is not capacity it can use). So an overloaded fleet's
  *   "can run" is below the sessions working, as its CPU above the ideal says.
+ *   A sample's `spare_compute` is the CPU room at the ideal that no session
+ *   uses: the compute less the sessions working (the waiting ones' CPU is
+ *   already netted out of the compute), at least 0.
  * - **Inference**: about six sessions per usable account (not at a limit,
  *   signed in), at most 1.5 × the cap.
  *
@@ -190,6 +193,7 @@ export function syntheticSample(scenario: SimScenario, t: number): BalanceSample
   const st = stateOf(sup);
   const running = Math.max(0, Math.round(st.throughput * (0.85 + 0.1 * drift(t, 5))));
   const waitShare = awayWork ? 0.04 : night ? 0.4 : 0.12;
+  const waiting = Math.round(running * waitShare);
   return {
     t,
     ...sup,
@@ -197,7 +201,8 @@ export function syntheticSample(scenario: SimScenario, t: number): BalanceSample
     state: st.state,
     running,
     ready: Math.max(0, Math.round(sup.backlog - running)),
-    waiting_on_operator: Math.round(running * waitShare),
+    waiting_on_operator: waiting,
+    spare_compute: round1(Math.max(0, compute - (running - waiting))),
   };
 }
 
@@ -245,6 +250,7 @@ export function simSample(s: SimState): BalanceSample {
     running: s.working + s.waiting,
     ready: s.ready,
     waiting_on_operator: s.waiting,
+    spare_compute: round1(Math.max(0, sup.compute - s.working)),
   };
 }
 
@@ -535,8 +541,11 @@ export function simRemedies(
           'rem_hunt',
           'backlog',
           'backlog.hunt',
-          'Keep the fleet busy by starting a spec-review hunt in agent-harbor',
+          // A request to the fleet manager (Backlog-Remedies.md § Hunt, amended
+          // 2026-11-26): it opens a Manager conversation, like the away hours'.
+          'Keep the fleet busy by asking the manager to set up issue hunting',
           '/',
+          true,
         ),
       );
     }

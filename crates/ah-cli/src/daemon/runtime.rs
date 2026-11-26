@@ -1416,6 +1416,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let (database_ready, mut database_ready_init) = if super::exec_in_place::started_as_new_build()
     {
         ah_local_db::connection::deferred_migrations::defer();
+        // `exec_handover` is `#[cfg(unix)]`-gated in `ah-server` (in-place
+        // hand-over is unix-only; `started_as_new_build()` above always
+        // returns `false` off unix, so this body never runs there, but it
+        // still has to type-check).
+        #[cfg(unix)]
         if std::env::var_os(ah_server::exec_handover::TEST_EXTRA_MIGRATION_ENV).is_some() {
             ah_local_db::connection::deferred_migrations::enable_test_extra_migration();
         }
@@ -2264,6 +2269,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             bootstrap_state: bootstrap_state.clone(),
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
+            history_index_features: crate::chat_history_cmd::configured_history_index_features(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
             manager_agent: Some(manager.agent),

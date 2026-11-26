@@ -1,0 +1,68 @@
+#+TITLE: A relaunch after a server restart starts a new Claude Code conversation instead of resuming
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ 29b9d93a1a (origin/agents) plus an unrelated admission fix in `ah-execution-profiles`; Claude Code 2.1.322; Linux
+  :area: session continuation after a restart (the Dormant session's wake-up into a workspace branched from its own)
+  :END:
+
+* Observed
+
+  A session launched with `working_copy_mode: worktree` and a static sandbox is
+  left Dormant (`interrupted`, liveness `dormant`) by stopping the server
+  under it; after a restart, `POST /api/v1/sessions/{id}/prompt` is accepted
+  (`deliveryState: delivered`) and the agent is relaunched in a new worktree
+  branched from the first (`.../git-worktrees/ah_<pid>_<ts>_0_ah-branch-...`).
+  The relaunched Claude Code does not resume the first conversation: the model
+  endpoint receives a request whose `messages` holds only the wake-up prompt,
+  and the session ends without the work the first conversation set up.
+
+  The first conversation's transcript is in the agent's configuration
+  directory under the first worktree's project key
+  (`agents/claude/.claude/projects/-...-git-worktrees-ah-<first>-.../<id>.jsonl`);
+  the relaunch writes a new transcript under the branched worktree's key, and a
+  third copy appears inside the branched worktree's own `.claude/projects/`.
+
+  Reproduced on one host with two different task bodies (one with
+  `blacklist-paths` and `ro-paths`, one without); see "Measurements".
+
+* Last known good
+
+  The same relaunch (a downstream integration gate that drives a real
+  `ah server` through a restart, and a second downstream gate's relaunch
+  step) last passed with Claude Code 2.1.312 at
+  agent-harbor `2d49e82746`.
+
+* Measurements
+
+  The downstream relaunch gate, one server at a time on one Linux host,
+  2026-11-25:
+
+  | `ah`                                  | task body                      | Claude Code | result                                                   |
+  |---------------------------------------+--------------------------------+-------------+----------------------------------------------------------|
+  | `29b9d93a1a`, clean worktree          | without sandbox path classes   | 2.1.322     | fails: the wake-up is a new conversation (one message)   |
+  | `29b9d93a1a`, clean worktree          | without sandbox path classes   | 2.1.312     | fails: the wake-up carries the briefing and a synthetic   |
+  |                                       |                                |             | "No response requested." answer, none of the first        |
+  |                                       |                                |             | conversation's tool turns                                 |
+  | `29b9d93a1a` plus an admission fix    | with `blacklist-paths`, `ro-paths` | 2.1.312 | fails: a new conversation (one message)                  |
+  | `29b9d93a1a` plus an admission fix    | with `blacklist-paths`, `ro-paths` | 2.1.322 | fails: a new conversation (one message), twice here and  |
+  |                                       |                                |             | twice in the second downstream gate's relaunch step      |
+  | `29b9d93a1a` plus an admission fix    | without sandbox path classes   | 2.1.322     | fails: a new conversation (one message)                  |
+
+  The task body without path classes is the one the gate's dispatcher sent
+  before those classes were added (the caller's revision from before that
+  change, clean). So the
+  failure follows neither the Claude Code version (2.1.312, last known good,
+  fails too) nor the sandbox's path classes: it is between agent-harbor
+  `2d49e82746` and `29b9d93a1a`, or in the host. In every run the first
+  launch's two tool turns reached the model, the restarted server held the
+  session Dormant, and the wake-up was accepted and delivered.
+
+* Expected
+
+  The wake-up resumes the conversation the session had (the continuation
+  path a park's wake-up takes); a relaunch in a branched workspace carries the
+  transcript to the project key Claude Code reads for the new working
+  directory, or resumes it by id.

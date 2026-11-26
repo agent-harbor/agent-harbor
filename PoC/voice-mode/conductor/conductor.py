@@ -989,7 +989,7 @@ class Conductor:
         request["note"] = body.get("note")
         request["server_elapsed"] = body.get("elapsed")
         self.mark("brain_done", request["done"], n, secs=elapsed, note=body.get("note"), request=rid,
-                  status=body.get("status"))
+                  status=body.get("status"), decision=body.get("decision"))
         for tn in user_turns:
             self.turns[tn]["brain_done"] = time.time()
         note = (body.get("note") or "").strip()
