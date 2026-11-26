@@ -712,3 +712,12 @@ Entry format:
 - Category: spec-gap (the amendment is wrong about stderr), tool-defect (harness), test-gap
 - Project-agnostic? yes: verify a log contract by running the tool, not by reading its spec
 - Follow-up: harness fix (per-cell AH_LOG_FILE, NO_COLOR, hash of the trimmed text); the branch author is asked to correct the amendment, add an outcome line and pin the call sites
+
+## 2026-11-26 Test runs of the ah-cli suite leave orphan `ah-command-relay` processes that ignore SIGTERM, and a full-suite baseline needs more than 20 minutes of setup
+
+- Where: `nixos-ci-bare-002`, after the first attachments verifier's suite runs; nextest setup script `build-workspace-bin-llm-api-proxy` (limit 1200 s)
+- What happened: after the verifier ended, 18 `ah-command-relay` processes (parent init, about 5 hours old, sleeping) and nine `ah daemon serve` processes from its target directory were still alive; SIGTERM did not stop the relays, SIGKILL did. They held a 27 GB target directory and a 1.6 GB worktree open. A second verifier's full-suite runs on the branch and on the baseline both hit the 1200 s limit of the `llm-api-proxy` build step under host load (load average 90 to 640), so one run executed 0 of 7,384 tests and the baseline never ran. Cleaned up by confirmed PID and command line: the first verifier's daemons, relays and tmux server, its worktree and target directory (27 GB), and the bundle verifier's target directory (25 GB): about 54 GB freed
+- Expected: a test run cleans up its helpers; a setup step has a budget that covers a cold build on a shared host
+- Category: tool-defect (test harness cleanup), environment
+- Project-agnostic? yes: long-lived helpers started by tests need a parent that reaps them
+- Follow-up: branch suite still running; baseline to be compared on the failing tests only
