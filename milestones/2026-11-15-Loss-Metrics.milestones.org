@@ -1354,6 +1354,13 @@
       directory is synced after the checkpoint's rename; the temporary file is forced to
       0600; spec wording. Kept: a ledger append that fails after the account tracker saw the
       turn (an ordering that predates D4) can now persist in a checkpoint.
+    - *Landed (2026-11-26).* Docs c1d9076a21e0 as 596886fa59d8; D1+D2 4962cabe558a as
+      a5e044cb16af; D5's test 85c008605daa as 30f609f6e5fe; D4 8d892e370e3f as 388fd400fa80.
+      Open: the deploy (LSM2b's deploy note; at the proxy's first start with D4 the 756 MB
+      ledger is read once and rotated, logged as "rotated the cold-cache ledger"), the fleet
+      check, the operator's decision on the predecessor rule (D3, on the offline report's
+      numbers from macbook-2012), and D8's Grafana names to observability-mgr (in the
+      executor's report).
     - *Order.* Docs slice first (this entry, =specs/Loss-Metrics.md= LOSS-AREQ4, LOSS-AREQ5,
       the design bullets, the open point, LOSS-T-17 to LOSS-T-19, ledger row R72); then D1 and
       D2 together (they share the class names), then D4, then D5. D3 waits for the
