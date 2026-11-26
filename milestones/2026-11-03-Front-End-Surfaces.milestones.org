@@ -215,6 +215,18 @@
     - [ ] A front-end subscribed to the hub's feed sees an =ai --ah-lite= session appear within one registration round trip.
     - [ ] A fleet scenario with a direct session starting mid-scenario.
 
+*** Spec Changes
+    - spec: specs/Session-Lifecycle.md
+      sections: Every Session on the Lifecycle Feed (FES-M0)
+      summary: Says how a session learns its origin: the value's spelling, the creation requests that name it (inherited from the parent when absent), AH_ORIGIN_FRONT_END for the ah launchers, taken out of the agent's environment unless it is manager, and ah-background's extension-id form.
+      commits: a2d157a482
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Session Lifecycle Feed
+      summary: Adds the optional originFrontEnd field to POST /api/v1/tasks, POST /api/v1/sessions and PUT /api/v1/sessions/{id}/direct, and says that frames and session objects always carry it, with a missing field read as unknown.
+      commits: a2d157a482
+      approval: pending
+
 *** Verification
     - test_name: test_direct_session_registration_emits_lifecycle_created_without_recording_event
       file: crates/ah-rest-server/tests/direct_session_lifecycle.rs
