@@ -217,7 +217,9 @@ fn inspect_upload(path: &Path) -> Result<UploadFile> {
     }
     let absolute = std::fs::canonicalize(path)
         .with_context(|| format!("--upload {}: cannot resolve the path", path.display()))?;
-    let name = absolute
+    // The service shows the name the caller gave (a symbolic link's own
+    // name), while the host reads the bytes from the resolved target.
+    let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_string)
@@ -591,14 +593,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_symbolic_link_to_a_file_attaches_the_target_under_its_own_name() {
+    fn a_symbolic_link_attaches_the_target_bytes_under_the_name_given() {
         let dir = tempfile::tempdir().unwrap();
         let target = write(dir.path(), "real.md", b"text");
         let link = dir.path().join("link.md");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let files = inspect_uploads(&[link]).unwrap();
-        assert_eq!(files[0].name, "real.md");
+        // "Under its own file name": the name the caller gave, not the target's.
+        assert_eq!(files[0].name, "link.md");
         assert_eq!(files[0].bytes, 4);
+        // The host reads the target.
+        assert_eq!(files[0].path, std::fs::canonicalize(&target).unwrap());
     }
 
     #[test]

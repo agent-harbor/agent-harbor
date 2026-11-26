@@ -957,7 +957,9 @@ text had rendered
 **What changes.**
 
 ☐ **`--upload <FILE>` (repeatable)** attaches each FILE to the message as a
-real file attachment, unchanged, under its own file name. It is the only option
+real file attachment, unchanged, under its own file name: the last component
+of the path as given. A symbolic link is followed: the bytes are read from its
+target, and the file is attached under the link's name. It is the only option
 that sends bytes rather than text. The three delivery shapes are:
 
 | Shape                    | Command                                                         |
