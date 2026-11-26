@@ -260,3 +260,12 @@ Entry format:
 - Category: tool-gap (`fleet-campaign load`/`launch` ignore memory), environment (heavy builds on a memory-short host)
 - Project-agnostic? yes: place builds by memory headroom as well as cores, and bound each build's parallelism
 - Follow-up: the fix session moved to `nixos-ci-bare-002` (125 GB, 38 GB available) with `CARGO_BUILD_JOBS=8` and a memory note in its brief; the monitor checks `journalctl` for OOM when a window dies
+
+## 2026-11-26 The pre-commit clippy hook OOM-killed the session that ran it
+
+- Where: `arch:attach-feature@spec-review`, 04:02 EET: journal "Memory cgroup out of memory: Killed process 999231 (clippy-driver) anon-rss:6653552kB"; the claude session in the same cgroup exited 143
+- What happened: the session had 18 files staged and was committing; the repository's pre-commit hook compiled the workspace under clippy (about 7 GB RSS on `ah-cli`) on a host with 6 to 23 GB available, and the kernel killed the hook's compiler and then the session. Nothing was pushed, the commit never completed, and the previous manager note ("commit and push now") arrived while the hook was already running. The staged work survived on disk and was exported with `git bundle` and `git diff --cached --binary`
+- Expected: a commit does not risk the session that makes it; a hook that needs several GB of memory should say so, run outside the agent's cgroup, or be bounded
+- Category: tool-defect (hook memory use inside the agent's cgroup), environment
+- Project-agnostic? yes: any pre-commit hook that compiles the whole project can kill a session on a memory-limited host
+- Follow-up: session moved to `nixos-ci-bare-002`; its brief says commit in small steps, bound the build, and check the journal on a kill. Candidate for M6/M7: run heavy hooks under `systemd-run --scope -p MemoryMax=` so only the hook dies
