@@ -406,9 +406,16 @@
     - [X] Presence is the open connection, so the 5 s heartbeat is removed.
       Landed in d88453a7106b: the presence row stays (it goes in RA-M7b); the daemon refreshes it on receipt of
       a wait, at most once per 5 s, and the monitor's own heartbeat runs only while it holds no wait.
-    - [ ] (3a, RA-M7a) The daemon side of the injection peek: a wait for the =TuiInject= reader that refreshes
+    - [X] (3a, RA-M7a) The daemon side of the injection peek: a wait for the =TuiInject= reader that refreshes
       no monitor presence (a monitor's wait would mark a monitor attached and the injector's own claims would
       be refused =MonitorAttached=), and a =TuiInject= route in =DaemonQueueReader=.
+      Landed in 6863bb5a02af (f1474fa7c5): =tui-inject= on the session-queue route is a
+      =StatelessReader::Waiter=, which may only wait. Its wait names no position
+      ({=protocol=: 1, =op=: =wait=, =version=, =max_ms=}, =DrainRequest::watch=) and writes no presence or
+      cursor. =version= is the signal version last seen, so a change between the injector's read and its next
+      wait returns at once, as for the monitor. It is capped at =MAX_WAIT=, and an ended session answers at
+      once. A position-free wait on =monitor=, or any other request on =tui-inject=, is refused. Test:
+      =a_tui_inject_wait_wakes_on_its_sessions_queue_and_records_no_presence= (a real in-process daemon).
     - [ ] (3b, =ra-idle-floor=, inside RA-M4) The recorder's injection peek (=notification_inject.rs:115=,
       =OFFER_INTERVAL= 500 ms) waits on 3a's wait instead of its timer.
     - [X] Delivery stays at most once (=record_delivery=).
