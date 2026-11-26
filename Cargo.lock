@@ -1219,6 +1219,7 @@ dependencies = [
  "ashpd",
  "async-trait",
  "block2 0.6.2",
+ "chrono",
  "config-core",
  "dirs 5.0.1",
  "futures",

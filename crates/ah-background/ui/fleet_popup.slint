@@ -1,0 +1,428 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// The Fleet popup (specs/Fleet-Balance/Fleet-Popup.md, presenting
+// specs/Fleet-Balance/Fleet-Summary.md § Tray presentation). The window draws
+// generic rows; Rust (src/fleet_popup/view_model.rs) decides what they say,
+// in which order, and in which colour role. Every visual constant is in
+// FleetPopupStyle below, so a design change is an edit there or in the view
+// model, not in the window. No animation: the popup has nothing to animate
+// (Fleet-Summary.md § Motion: no animation for its own sake).
+
+import { Theme, Pressable } from "common.slint";
+
+// One line of an indicator's plot: SVG path data in the plot's logical
+// pixels, a colour role and a stroke width in logical pixels.
+export struct FleetPlotLine {
+    commands: string,
+    role: string,
+    width: float,
+}
+
+export struct FleetPopupLink {
+    text: string,
+    target: int,
+}
+
+// One row (RowKind in view_model.rs names the kinds and their fields).
+export struct FleetPopupRow {
+    kind: string,
+    text: string,
+    detail: string,
+    role: string,
+    value: string,
+    value-role: string,
+    fraction: float,
+    rule: float,
+    strong: bool,
+    lines: [FleetPlotLine],
+    note: string,
+    target: int,
+    accessible: string,
+    links: [FleetPopupLink],
+}
+
+// The popup's sizes and its colour roles. The colours are the WebUI's
+// tokens (webui/app/src/app.css, specs/Design-System/Themes.md): Graphite in
+// the dark theme, Figma Clean in the light one; coloured text uses the
+// `-text` variants, which meet 4.5:1.
+export global FleetPopupStyle {
+    out property <length> width: 360px;
+    out property <length> max-height: 560px;
+    out property <length> padding: 14px;
+    out property <length> plot-width: self.width - 2 * self.padding - 2 * self.control-padding;
+    out property <length> plot-height: 24px;
+    out property <length> row-gap: 4px;
+    out property <length> control-padding: 4px;
+    out property <length> radius: 10px;
+    out property <length> control-radius: 6px;
+    out property <length> font-size: 12px;
+    out property <length> small-font-size: 11px;
+    out property <length> header-font-size: 13px;
+    out property <length> verdict-font-size: 13.5px;
+    out property <length> bar-height: 10px;
+    out property <length> rule-overhang: 3px;
+    out property <length> capacity-label-width: 70px;
+    out property <length> capacity-value-width: 30px;
+    out property <length> focus-ring-width: 1.5px;
+
+    out property <bool> dark: Theme.dark;
+    out property <color> surface: dark ? #181818 : #ffffff;
+    out property <color> border: dark ? #363636 : #d9dfe8;
+    out property <color> divider: dark ? #262626 : #e7e9ee;
+    out property <color> hover: dark ? #ffffff10 : #0000000a;
+    out property <color> brand-fill: dark ? #4daafc2e : #1a66d91f;
+    out property <color> bar: dark ? #4daafc59 : #1a66d959;
+    out property <color> on-brand: dark ? #0b1a29 : #ffffff;
+
+    public pure function role-color(role: string) -> color {
+        return role == "text" ? (dark ? #e4e4e4 : #111827)
+            : role == "secondary" ? (dark ? #b4b4b4 : #4b5563)
+            : role == "muted" ? (dark ? #9d9d9d : #626b79)
+            : role == "brand" ? (dark ? #4daafc : #1a66d9)
+            : role == "brand-faint" ? (dark ? #4daafc8c : #1a66d98c)
+            : role == "waiting" ? (dark ? #e2c08d : #855800)
+            : role == "waiting-line" ? (dark ? #e2c08d : #b98000)
+            : role == "warning" ? (dark ? #f5a56c : #a63c0c)
+            : role == "error" ? (dark ? #f48771 : #b91c1c)
+            : role == "success" ? (dark ? #89d185 : #15803d)
+            : role == "active" ? (dark ? #3cc6c0 : #0891b2)
+            : role == "rule" ? (dark ? #4a4a4a : #c3cad6)
+            : (dark ? #cccccc : #111827);
+    }
+}
+
+component Label inherits Text {
+    color: FleetPopupStyle.role-color("text");
+    font-size: FleetPopupStyle.font-size;
+    vertical-alignment: center;
+}
+
+// A control drawn as one row: hover fill, keyboard focus ring (Pressable).
+component RowButton inherits Pressable {
+    in property <bool> highlighted;
+    horizontal-stretch: 1;
+    border-radius: FleetPopupStyle.control-radius;
+    background: self.highlighted ? FleetPopupStyle.brand-fill : self.has-hover ? FleetPopupStyle.hover : transparent;
+}
+
+component Plot inherits Rectangle {
+    in property <[FleetPlotLine]> lines;
+    height: FleetPopupStyle.plot-height;
+    for line in root.lines: Path {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        viewbox-width: FleetPopupStyle.plot-width / 1px;
+        viewbox-height: FleetPopupStyle.plot-height / 1px;
+        commands: line.commands;
+        stroke: FleetPopupStyle.role-color(line.role);
+        stroke-width: line.width * 1px;
+        fill: transparent;
+        visible: line.commands != "";
+    }
+}
+
+component RowView {
+    in property <FleetPopupRow> data;
+    callback activate(int);
+
+    VerticalLayout {
+        if root.data.kind == "header": VerticalLayout {
+            spacing: 2px;
+            Label {
+                text: root.data.text;
+                font-size: FleetPopupStyle.header-font-size;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            Label {
+                text: root.data.detail;
+                color: FleetPopupStyle.role-color("secondary");
+                wrap: word-wrap;
+            }
+        }
+        if root.data.kind == "stale" || root.data.kind == "saving" || root.data.kind == "note" || root.data.kind == "capacity-key" || root.data.kind == "verdict-note": Label {
+            text: root.data.text;
+            color: FleetPopupStyle.role-color(root.data.role);
+            font-size: root.data.kind == "saving" || root.data.kind == "note" ? FleetPopupStyle.font-size : FleetPopupStyle.small-font-size;
+            wrap: word-wrap;
+        }
+        if root.data.kind == "verdict": Label {
+            text: root.data.text;
+            color: FleetPopupStyle.role-color(root.data.role);
+            font-size: FleetPopupStyle.verdict-font-size;
+            font-weight: root.data.role == "text" ? 600 : 400;
+            wrap: word-wrap;
+        }
+        if root.data.kind == "heading": VerticalLayout {
+            padding-top: 2px;
+            Label {
+                text: root.data.text;
+                color: FleetPopupStyle.role-color("secondary");
+                font-size: FleetPopupStyle.small-font-size;
+                font-weight: 600;
+            }
+        }
+        if root.data.kind == "divider": VerticalLayout {
+            padding-top: 4px;
+            padding-bottom: 4px;
+            Rectangle {
+                height: 1px;
+                background: FleetPopupStyle.divider;
+            }
+        }
+        if root.data.kind == "wake": Pressable {
+            label: root.data.accessible;
+            border-radius: FleetPopupStyle.control-radius;
+            background: FleetPopupStyle.role-color("brand");
+            clicked => {
+                root.activate(root.data.target);
+            }
+            HorizontalLayout {
+                padding: 7px;
+                alignment: center;
+                Label {
+                    text: root.data.text;
+                    color: FleetPopupStyle.on-brand;
+                    font-weight: 600;
+                }
+            }
+        }
+        if root.data.kind == "indicator": RowButton {
+            label: root.data.accessible;
+            clicked => {
+                root.activate(root.data.target);
+            }
+            VerticalLayout {
+                padding: FleetPopupStyle.control-padding;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Label {
+                        text: root.data.text;
+                        font-weight: 600;
+                    }
+                    Label {
+                        text: root.data.detail;
+                        color: FleetPopupStyle.role-color(root.data.role);
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    if root.data.value != "": Label {
+                        text: root.data.value;
+                        color: FleetPopupStyle.role-color(root.data.value-role);
+                        font-weight: 700;
+                    }
+                    Label {
+                        text: "›";
+                        color: FleetPopupStyle.role-color("muted");
+                    }
+                }
+                if root.data.note == "": Plot {
+                    lines: root.data.lines;
+                }
+                if root.data.note != "": Label {
+                    min-height: FleetPopupStyle.plot-height;
+                    text: root.data.note;
+                    font-size: FleetPopupStyle.small-font-size;
+                    color: FleetPopupStyle.role-color("muted");
+                    wrap: word-wrap;
+                }
+            }
+        }
+        if root.data.kind == "remedy": RowButton {
+            label: root.data.accessible;
+            highlighted: root.data.strong;
+            clicked => {
+                root.activate(root.data.target);
+            }
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                spacing: 6px;
+                Label {
+                    text: root.data.text;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                    font-weight: root.data.strong ? 600 : 400;
+                }
+                Label {
+                    text: "→";
+                    color: FleetPopupStyle.role-color("secondary");
+                }
+            }
+        }
+        if root.data.kind == "gap": Rectangle {
+            border-radius: FleetPopupStyle.control-radius;
+            border-width: 1px;
+            border-color: FleetPopupStyle.border;
+            VerticalLayout {
+                padding: 6px;
+                spacing: 1px;
+                Label {
+                    text: "◌ " + root.data.text;
+                    color: FleetPopupStyle.role-color("secondary");
+                    font-weight: 600;
+                }
+                Label {
+                    text: root.data.detail;
+                    color: FleetPopupStyle.role-color("muted");
+                    font-size: FleetPopupStyle.small-font-size;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        if root.data.kind == "capacity": RowButton {
+            label: root.data.accessible;
+            clicked => {
+                root.activate(root.data.target);
+            }
+            HorizontalLayout {
+                padding-left: FleetPopupStyle.control-padding;
+                padding-right: FleetPopupStyle.control-padding;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                spacing: 8px;
+                Label {
+                    width: FleetPopupStyle.capacity-label-width;
+                    text: root.data.text;
+                    color: FleetPopupStyle.role-color(root.data.role);
+                    font-weight: root.data.strong ? 700 : 400;
+                }
+                bar := Rectangle {
+                    horizontal-stretch: 1;
+                    height: FleetPopupStyle.bar-height;
+                    if root.data.detail == "": Rectangle {
+                        x: 0;
+                        width: bar.width * root.data.fraction;
+                        height: bar.height;
+                        border-radius: 2px;
+                        background: root.data.strong ? FleetPopupStyle.role-color("brand") : FleetPopupStyle.bar;
+                    }
+                    if root.data.detail == "": Rectangle {
+                        x: round(bar.width * root.data.rule / 1px) * 1px;
+                        y: -FleetPopupStyle.rule-overhang;
+                        width: 1px;
+                        height: bar.height + 2 * FleetPopupStyle.rule-overhang;
+                        background: FleetPopupStyle.role-color("text");
+                    }
+                    if root.data.detail != "": Label {
+                        x: 0;
+                        width: bar.width;
+                        height: bar.height;
+                        text: root.data.detail;
+                        color: FleetPopupStyle.role-color("muted");
+                        font-size: FleetPopupStyle.small-font-size;
+                        overflow: elide;
+                    }
+                }
+                Label {
+                    width: FleetPopupStyle.capacity-value-width;
+                    text: root.data.value;
+                    horizontal-alignment: right;
+                    font-weight: 600;
+                }
+                Label {
+                    text: "›";
+                    color: FleetPopupStyle.role-color("muted");
+                }
+            }
+        }
+        if root.data.kind == "waste": Label {
+            text: "⚠ " + root.data.text;
+            color: FleetPopupStyle.role-color(root.data.role);
+            wrap: word-wrap;
+        }
+        if root.data.kind == "footer": HorizontalLayout {
+            spacing: 2px;
+            alignment: start;
+            for link[index] in root.data.links: HorizontalLayout {
+                spacing: 2px;
+                if index > 0: Label {
+                    text: "·";
+                    color: FleetPopupStyle.role-color("muted");
+                }
+                RowButton {
+                    horizontal-stretch: 0;
+                    label: link.text;
+                    clicked => {
+                        root.activate(link.target);
+                    }
+                    HorizontalLayout {
+                        padding: FleetPopupStyle.control-padding;
+                        Label {
+                            text: link.text;
+                            color: FleetPopupStyle.role-color("brand");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component FleetPopupWindow inherits Window {
+    in property <[FleetPopupRow]> rows;
+    // A control was chosen: its index in the controller's target list.
+    callback activate(int);
+    // Esc (Fleet-Popup.md § Opening and closing).
+    callback close-requested();
+    out property <length> content-height: column.preferred-height;
+    out property <length> popup-height: min(self.content-height, FleetPopupStyle.max-height);
+
+    title: "Fleet overview";
+    no-frame: true;
+    width: FleetPopupStyle.width;
+    preferred-height: self.popup-height;
+    background: transparent;
+    forward-focus: keys;
+
+    // Opening starts keyboard navigation from the top (Rust calls this on
+    // every open: the rows are rebuilt, so a focused row may be gone).
+    public function focus-start() {
+        keys.focus();
+    }
+
+    card := Rectangle {
+        background: FleetPopupStyle.surface;
+        border-radius: FleetPopupStyle.radius;
+        clip: true;
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close-requested();
+                return accept;
+            }
+            return reject;
+        }
+
+        flick := Flickable {
+            viewport-width: self.width;
+            viewport-height: column.preferred-height;
+            column := VerticalLayout {
+                width: flick.width;
+                padding: FleetPopupStyle.padding;
+                spacing: FleetPopupStyle.row-gap;
+                alignment: start;
+                for row in root.rows: RowView {
+                    data: row;
+                    activate(target) => {
+                        root.activate(target);
+                    }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        border-width: 1px;
+        border-color: FleetPopupStyle.border;
+        border-radius: FleetPopupStyle.radius;
+    }
+}
