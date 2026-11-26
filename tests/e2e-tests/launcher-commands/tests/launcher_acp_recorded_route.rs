@@ -889,6 +889,15 @@ impl Fixture {
                 self.ah_home.join(self.control_sock_name),
             )
             .env("AH_DETACHED_RUNS_DIR", self.root.path().join("detached"))
+            // No managed layer from the host (`/etc/agent-harbor/users/…`),
+            // so a host whose file declares a fleet server does not have this
+            // fixture's daemon sign in to it with the host's declared API key
+            // (`private_daemon::no_managed_config` says why the file must not
+            // exist). Seen on nixos-ci-bare-003, 2026-11-26.
+            .env(
+                private_daemon::MANAGED_CONFIG_ENV,
+                private_daemon::absent_managed_config(&self.ah_home),
+            )
             .env("TMUX_TEST_SOCKET", &self.tmux_socket);
         if self.socket_dir_env {
             invocation.env("AH_SOCKET_DIR", &self.socket_dir);

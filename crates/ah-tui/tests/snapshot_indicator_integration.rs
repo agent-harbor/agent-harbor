@@ -1868,6 +1868,8 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
     fn probe_process<T>(pid: i32, read: impl FnOnce(&sysinfo::Process) -> T) -> Option<T> {
         let pid = SysPid::from_u32(pid.try_into().ok()?);
         let mut system = System::new();
+        // Test: reads the process's status as well as its identity (RA-M6).
+        #[allow(clippy::disallowed_methods)]
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
             true,
