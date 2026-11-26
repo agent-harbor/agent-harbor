@@ -1717,6 +1717,66 @@ timeoutMs, persistent }`, `scheduleWakeup { inSeconds }`,
 are checked when given. A `needsInput` that contradicts the state is a load
 error, as is a step with no `expect`.
 
+### Fleet scenarios (☐ proposed, FES-M0, awaiting operator approval)
+
+> **Status:** ☐ Proposed, 2026-11-26, for FES-M1 of
+> `milestones/2026-11-03-Front-End-Surfaces.milestones.org`. Nothing here is
+> implemented. Design only: it serves FES-AREQ9 and FES-AREQ10
+> ([Session-Lifecycle.md](Session-Lifecycle.md#every-session-on-the-lifecycle-feed--proposed-fes-m0-awaiting-operator-approval))
+> by letting front-ends test those behaviors against the mock server.
+
+A **fleet scenario** describes several sessions, each with its own timeline,
+and the fleet-level events around them, so a front-end's tests can watch a
+fleet appear, change and need input without a real server or real agents. The
+mock server plays it (`mock_server --scenario <file>`); the front-end talks to
+the mock exactly as it would to a server.
+
+Fleet scenarios are a separate file kind, like session-state scenarios, under
+`tests/scenarios/fleet/`, loaded by `ah_scenario_format` as `FleetScenario`. A
+file is:
+
+```yaml
+name: three_front_ends_one_waits # equals the file name
+description: optional prose
+sessions:
+  - id: s-webui
+    originFrontEnd: webui
+    startAtMs: 0
+    agent: mock
+    timeline: [] # the single-session timeline format above, unchanged
+  - id: s-lite
+    originFrontEnd: ah-lite
+    direct: true # registered as a direct session, not created by the server
+    startAtMs: 1500
+    timeline: []
+  - id: s-tui
+    originFrontEnd: tui
+    startAtMs: 3000
+    timeline: []
+fleet:
+  - [4000, { statusChanged: { session: s-webui, status: completed } }]
+  - [5000, { inboxItem: { session: s-tui, kind: agent_question, text: 'Use the v2 API?' } }]
+  - [9000, { sessionRemoved: { session: s-lite } }]
+```
+
+- **One clock.** The fleet has one clock in milliseconds from the start of
+  playback. A session's `startAtMs` is when it appears (on
+  `GET /api/v1/sessions` and as `session_created` on the lifecycle feed), and
+  its timeline's times count from then. `GET /__mock__/state` reports the fleet
+  clock, so a test can wait for a point in the fleet rather than for wall time.
+- **Fleet events** are `[atMs, event]` pairs: `sessionStarted` (a session
+  started elsewhere, for a session listed with `startAtMs` omitted),
+  `statusChanged`, `sessionRemoved`, `inboxItem` (added, with `kind` and
+  `text`) and `inboxItemAnswered`. Later milestones add their own
+  (initiative progress, FES-M3; test-run events, FES-M6) without changing these.
+- **Compatibility.** Every existing scenario stays valid and is not a fleet
+  scenario. The loader accepts a fleet scenario only from a file with a
+  `sessions:` list; a fleet of one session with no `fleet:` events plays as that
+  session's scenario does today.
+- A load error names the file and the entry: an unknown session id in a fleet
+  event, two sessions with one id, an event before its session starts, or a
+  `direct` session without an `originFrontEnd`.
+
 ### References
 
 - CLI behaviors and flow: [CLI.md](CLI.md)

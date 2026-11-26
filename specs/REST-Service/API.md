@@ -2908,6 +2908,59 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
   covers the daemon's own items; each fleet server's own stream covers its
   items.
 
+<a id="inbox-cursors"></a>
+
+#### Inbox cursors (☐ proposed, FES-M0 for FES-M13, awaiting operator approval)
+
+> **Status:** ☐ Proposed, 2026-11-26. Not implemented. It gives the shared
+> cursor of [Inbox-Prioritization.md § CLI and Streaming](../Inbox-Prioritization.md#cli-and-streaming)
+> ("server state per user: the item it is on and the items it visited") a wire
+> contract, so that every front-end walks the inbox with one cursor. Proposed
+> requirement for the operator to confirm:
+>
+> **☐ FES-AREQ11: Any front-end continues the operator's walk through the
+> inbox where another left off.** Why: the operator moves between the WebUI,
+> the TUI, a terminal and CodeTracer on one machine and expects Next and Prev
+> to mean the same thing in each. Observed: pressing Next in the WebUI and
+> then Next in CodeTracer opens the second item in the inbox's order, not the
+> first again; Prev in CodeTracer then returns to the first.
+
+- `POST /api/v1/inbox/cursors/{name}/next`
+- `POST /api/v1/inbox/cursors/{name}/prev`
+
+Same credentials, scoping and `org_id`/`project_id` filters as
+`GET /api/v1/inbox`. `{name}` names a cursor of the caller: `default` is the
+caller's cursor for the client device that sends `X-AH-Device-Id` (so the
+terminal and the browser on one machine share it, as the spec above says), and
+any other name (`[a-z0-9-]{1,64}`) is a cursor a tool keeps for itself. A cursor
+is created on first use, holds the item it is on and the stack of items it
+visited, and lives in the server's store, so it survives a restart. Serves:
+FES-AREQ11.
+
+- `next` moves to the first item of the selector's current order
+  ([§ Next-Item Selector](../Inbox-Prioritization.md#next-item-selector)) that is
+  not the item the cursor is on, pushes the item it was on onto the visited
+  stack, and answers `200` with `{"item": <the inbox item, as GET /api/v1/inbox
+lists it>, "visitedDepth": <n>}`. With no other item waiting it answers `200`
+  with `{"item": null, "visitedDepth": <n>}` and leaves the cursor unchanged.
+- `prev` pops the visited stack to the most recent item that is still listed,
+  skipping and discarding items that left the inbox (answered, dismissed, their
+  session deleted), and answers like `next`. With nothing left on the stack it
+  answers `{"item": null, ...}` and leaves the cursor unchanged.
+- An item that leaves the inbox stays on no cursor: a cursor on it moves to
+  nothing, and the next `next` starts from the top of the order.
+- The cursor's position is told to other readers by the inbox stream: a move
+  sends a `changed` frame with `reasons: ["cursor"]` and `cursors: ["<name>"]` on
+  the caller's streams, so a front-end showing the cursor's item follows a move
+  made in another (Serves: FES-AREQ11).
+- The mock server serves both endpoints for fleet scenarios
+  ([Scenario-Format.md § Fleet scenarios](../Scenario-Format.md#fleet-scenarios--proposed-fes-m0-awaiting-operator-approval)).
+
+Open questions for the operator: (1) Should `default` be per user and device
+(proposed, as the spec above says), or per user across devices, so that a walk
+started on the desktop continues on the phone? (2) Should `prev` past the start
+of the stack wrap to the last item of the order, or stop (proposed: stop)?
+
 <a id="viewing-heartbeat"></a>
 
 #### Viewing heartbeat
@@ -3612,6 +3665,18 @@ Frames:
 - `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
 
 The cursor can also be passed as `?from=` or the `Last-Event-ID` header (the query wins). A server whose session store keeps no journal answers `501`.
+
+_Amendment (FES-M0 for FES-M2, ☐ proposed, awaiting operator approval):_ direct
+sessions (`PUT /sessions/{id}/direct`) appear on this feed like any other:
+`session_created` on first registration, `session_status_changed` /
+`session_completed` when a re-registration changes the status, and
+`session_removed` when the session is deleted; nothing is written into the
+origin's recording. Every `lifecycle` frame, and every row of
+`GET /api/v1/sessions`, carries `originFrontEnd` (`cli`, `ah-lite`, `webui`,
+`tui`, `manager`, an extension's front-end id, or `unknown` for sessions
+recorded before the field). See
+[Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed--proposed-fes-m0-awaiting-operator-approval)
+(FES-AREQ9, FES-AREQ10).
 
 #### Session Recording Upstream (M10)
 
