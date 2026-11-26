@@ -410,6 +410,7 @@ pub struct Recorder {
     samples: Mutex<HashMap<&'static str, Vec<u64>>>,
     errors: Mutex<HashMap<&'static str, u64>>,
     incomplete: Mutex<HashMap<&'static str, u64>>,
+    timed_out: Mutex<HashMap<&'static str, u64>>,
     ingested_bytes: AtomicU64,
 }
 
@@ -462,6 +463,20 @@ impl Recorder {
             if !ok {
                 *self.errors.lock().expect("errors lock").entry(ticket.target).or_default() += 1;
             }
+        }
+    }
+
+    /// The request of `ticket` hit the client's request timeout
+    /// (`--request-timeout-secs`). The hub was too slow, which is what the
+    /// harness measures, so it is timed at its elapsed time and counted as
+    /// timed out, not as an error: errors are real failures (a 4xx or 5xx, a
+    /// broken connection). A consumer such as the CI gate treats it like an
+    /// incomplete request.
+    fn finish_timed_out(&self, ticket: Ticket) {
+        self.inflight.lock().expect("inflight lock").remove(&ticket.id);
+        if self.in_window(ticket.started) {
+            self.push(ticket.target, ticket.started.elapsed());
+            *self.timed_out.lock().expect("timed_out lock").entry(ticket.target).or_default() += 1;
         }
     }
 
@@ -525,6 +540,8 @@ pub struct Outcome {
     pub errors: HashMap<&'static str, u64>,
     /// Measured requests still in flight when the drain ended.
     pub incomplete: HashMap<&'static str, u64>,
+    /// Measured requests that hit the client's request timeout.
+    pub timed_out: HashMap<&'static str, u64>,
     pub ingested_bytes: u64,
     pub measured: Duration,
     pub proc_start: Option<ProcSample>,
@@ -906,10 +923,12 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
     let samples = std::mem::take(&mut *recorder.samples.lock().expect("samples lock"));
     let errors = std::mem::take(&mut *recorder.errors.lock().expect("errors lock"));
     let incomplete = std::mem::take(&mut *recorder.incomplete.lock().expect("incomplete lock"));
+    let timed_out = std::mem::take(&mut *recorder.timed_out.lock().expect("timed_out lock"));
     Ok(Outcome {
         samples,
         errors,
         incomplete,
+        timed_out,
         ingested_bytes: recorder.ingested_bytes.load(Ordering::Relaxed),
         measured,
         proc_start,
@@ -945,14 +964,18 @@ fn spawn_poller(
 
 async fn timed_get(hub: &Hub, recorder: &Recorder, target: &'static str, path: &str) {
     let ticket = recorder.begin(target);
-    let ok = match hub.request(Method::GET, path).send().await {
+    let outcome = match hub.request(Method::GET, path).send().await {
         Ok(response) => {
             let ok = response.status().is_success();
-            ok && response.bytes().await.is_ok()
+            response.bytes().await.map(|_| ok)
         }
-        Err(_) => false,
+        Err(error) => Err(error),
     };
-    recorder.finish(ticket, ok);
+    match outcome {
+        Ok(ok) => recorder.finish(ticket, ok),
+        Err(error) if error.is_timeout() => recorder.finish_timed_out(ticket),
+        Err(_) => recorder.finish(ticket, false),
+    }
 }
 
 /// Follow a session's SSE stream: time to the first event, then the
@@ -1173,6 +1196,31 @@ fn markers(event: &[u8]) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timed_out_request_is_timed_and_counted_apart_from_errors() {
+        let recorder = Recorder::default();
+        recorder.open_window();
+        let slow = recorder.begin(target::LIST_SIDEBAR);
+        recorder.finish_timed_out(slow);
+        let failed = recorder.begin(target::LIST_SIDEBAR);
+        recorder.finish(failed, false);
+        recorder.close_window();
+        assert_eq!(
+            recorder.samples.lock().unwrap().get(target::LIST_SIDEBAR).map(Vec::len),
+            Some(2),
+            "both are timed"
+        );
+        assert_eq!(
+            recorder.timed_out.lock().unwrap().get(target::LIST_SIDEBAR),
+            Some(&1)
+        );
+        assert_eq!(
+            recorder.errors.lock().unwrap().get(target::LIST_SIDEBAR),
+            Some(&1)
+        );
+        assert_eq!(recorder.measured_inflight(), 0);
+    }
 
     #[test]
     fn a_fresh_session_keeps_its_device_and_has_no_seeded_history() {
