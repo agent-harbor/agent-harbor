@@ -20,6 +20,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
+mod provenance;
+pub use provenance::{
+    FileRecord, FileState, HEADER_FIRST_LINE, HEADER_LAST_LINE, PackedPath, Provenance, RepoRecord,
+    decode_field, encode_field,
+};
+
 /// Arguments for the `ah bundle` command.
 #[derive(Args, Clone)]
 #[command(
@@ -337,11 +343,16 @@ fn glob_match_impl(pattern: &[u8], name: &[u8]) -> bool {
     }
 }
 
-/// Pack a bundle (primer then includes).
+/// Pack a bundle: its provenance header, then its primer, then its includes.
 ///
 /// Packs natively in Rust (glob-expand → concatenate with per-file headers) —
 /// no external `repomix` dependency. `format_override` and `max_tokens_override`
 /// let callers override config-declared values (e.g. from CLI flags).
+///
+/// This is the whole pack as one stream: what `ah bundle --stdout` prints and
+/// what `ah ask --attach-bundle` attaches (`specs/CLI/ai-workflow.md`: the two
+/// are equivalent), so every consumer that packs through here carries the same
+/// provenance header.
 ///
 /// Returns the packed content as a string.
 pub fn pack_bundle(
@@ -351,34 +362,13 @@ pub fn pack_bundle(
     format_override: Option<BundleFormat>,
     max_tokens_override: Option<u64>,
 ) -> Result<String> {
-    let format = format_override.or(config.format).unwrap_or_default();
-    let header = config.header.as_deref().unwrap_or(name);
-
-    let mut parts: Vec<String> = Vec::new();
-
-    // Pack primer files first, in declared order.
-    if !config.primer.is_empty() {
-        let primer_label = format!("{header} — primer");
-        let primer_content = pack_native(repo_root, &config.primer, &primer_label, format)
-            .context("failed to pack primer")?;
-        parts.push(primer_content);
-    }
-
-    // Pack the include set.
-    if !config.include.is_empty() {
-        let body_content = pack_native(repo_root, &config.include, header, format)
-            .context("failed to pack include set")?;
-        parts.push(body_content);
-    }
-
-    if parts.is_empty() {
-        anyhow::bail!("bundle {name:?} has no include globs or primer — nothing to pack");
-    }
+    let prepared = PreparedBundle::prepare(name, config, repo_root, format_override)?;
+    let packed = prepared.render_whole();
 
     // Self-check: warn if over token budget.
     let effective_max = max_tokens_override.or(config.max_tokens);
     if let Some(budget) = effective_max {
-        let estimated = estimate_tokens(&parts.join("\n\n"));
+        let estimated = estimate_tokens(&packed);
         if estimated > budget {
             warn!(
                 bundle = name,
@@ -387,7 +377,123 @@ pub fn pack_bundle(
         }
     }
 
-    Ok(parts.join("\n\n"))
+    Ok(packed)
+}
+
+/// One file read for packing.
+struct BundleFile {
+    /// The path the section heading shows (relative to the bundle repository).
+    display: String,
+    /// The file's content, read once and used for both rendering and sizing.
+    content: String,
+}
+
+/// A bundle whose files are read and whose provenance is collected, ready to
+/// render as one pack or as parts.
+pub struct PreparedBundle {
+    /// The text of the sections' comment labels (`header`, else the name).
+    label: String,
+    format: BundleFormat,
+    primer: Vec<BundleFile>,
+    include: Vec<BundleFile>,
+    provenance: Provenance,
+}
+
+impl PreparedBundle {
+    /// Expand `config`'s patterns under `repo_root`, read every file and
+    /// collect the provenance of the packed content.
+    pub fn prepare(
+        name: &str,
+        config: &BundleConfig,
+        repo_root: &Path,
+        format_override: Option<BundleFormat>,
+    ) -> Result<Self> {
+        let format = format_override.or(config.format).unwrap_or_default();
+        let label = config.header.as_deref().unwrap_or(name).to_string();
+
+        let primer_paths =
+            expand_globs(repo_root, &config.primer).context("failed to pack primer")?;
+        let include_paths =
+            expand_globs(repo_root, &config.include).context("failed to pack include set")?;
+        if primer_paths.is_empty() && include_paths.is_empty() {
+            anyhow::bail!("bundle {name:?} has no include globs or primer — nothing to pack");
+        }
+
+        let read = |paths: &[PathBuf]| -> Result<Vec<BundleFile>> {
+            paths
+                .iter()
+                .map(|path| {
+                    let content = std::fs::read_to_string(path)
+                        .with_context(|| format!("failed to read {}", path.display()))?;
+                    Ok(BundleFile {
+                        display: display_path(path, repo_root),
+                        content,
+                    })
+                })
+                .collect()
+        };
+        let primer = read(&primer_paths)?;
+        let include = read(&include_paths)?;
+
+        // Packing order: primer files, then include files. The provenance
+        // header refers to files by this index.
+        let packed: Vec<PackedPath<'_>> = primer_paths
+            .iter()
+            .zip(&primer)
+            .map(|(abs, file)| PackedPath {
+                abs,
+                display: &file.display,
+                primer: true,
+            })
+            .chain(
+                include_paths.iter().zip(&include).map(|(abs, file)| PackedPath {
+                    abs,
+                    display: &file.display,
+                    primer: false,
+                }),
+            )
+            .collect();
+        let provenance = Provenance::collect(name, repo_root, &packed)
+            .with_context(|| format!("recording the provenance of bundle {name:?}"))?;
+
+        Ok(PreparedBundle {
+            label,
+            format,
+            primer,
+            include,
+            provenance,
+        })
+    }
+
+    /// The primer section, or `None` when the bundle has no primer.
+    fn primer_section(&self) -> Option<String> {
+        if self.primer.is_empty() {
+            return None;
+        }
+        let label = format!("{} — primer", self.label);
+        Some(render_section(&label, self.format, self.primer.iter()))
+    }
+
+    /// The whole bundle as one pack: header (`part 1 1`), primer, includes.
+    pub fn render_whole(&self) -> String {
+        let header = self.provenance.render(1, 1, &|_| "1".to_string());
+        let mut sections: Vec<String> = Vec::new();
+        sections.extend(self.primer_section());
+        if !self.include.is_empty() {
+            sections.push(render_section(
+                &self.label,
+                self.format,
+                self.include.iter(),
+            ));
+        }
+        format!("{header}{}", sections.join("\n\n"))
+    }
+}
+
+/// How the pack names `path`: relative to the bundle repository.
+fn display_path(path: &Path, root: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.display().to_string()
 }
 
 /// Native packer: expand globs relative to `repo_root` and concatenate files.
@@ -448,39 +554,65 @@ fn render_files(
     format: BundleFormat,
     root: &Path,
 ) -> Result<String> {
-    let mut output = String::new();
+    let files = files
+        .iter()
+        .map(|path| {
+            let content = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            Ok(BundleFile {
+                display: display_path(path, root),
+                content,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(render_section(header, format, files.iter()))
+}
+
+/// One labelled section of a pack: its opening, a block per file, its close.
+/// The three pieces are separate functions so a split can size a part from
+/// the same text it writes.
+fn render_section<'a>(
+    label: &str,
+    format: BundleFormat,
+    files: impl Iterator<Item = &'a BundleFile>,
+) -> String {
+    let mut output = section_open(label, format);
+    for file in files {
+        output.push_str(&file_block(file, format));
+    }
+    output.push_str(section_close(format));
+    output
+}
+
+fn section_open(label: &str, format: BundleFormat) -> String {
+    match format {
+        BundleFormat::Markdown => format!("<!-- {label} -->\n\n"),
+        BundleFormat::Xml => format!("<bundle header=\"{label}\">\n"),
+    }
+}
+
+fn section_close(format: BundleFormat) -> &'static str {
+    match format {
+        BundleFormat::Markdown => "",
+        BundleFormat::Xml => "</bundle>\n",
+    }
+}
+
+fn file_block(file: &BundleFile, format: BundleFormat) -> String {
+    let newline = if file.content.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
     match format {
         BundleFormat::Markdown => {
-            output.push_str(&format!("<!-- {header} -->\n\n"));
-            for path in files {
-                let rel = path.strip_prefix(root).unwrap_or(path);
-                let content = std::fs::read_to_string(path)
-                    .with_context(|| format!("failed to read {}", path.display()))?;
-                output.push_str(&format!("## `{}`\n\n", rel.display()));
-                output.push_str(&content);
-                if !content.ends_with('\n') {
-                    output.push('\n');
-                }
-                output.push('\n');
-            }
+            format!("## `{}`\n\n{}{newline}\n", file.display, file.content)
         }
-        BundleFormat::Xml => {
-            output.push_str(&format!("<bundle header=\"{header}\">\n"));
-            for path in files {
-                let rel = path.strip_prefix(root).unwrap_or(path);
-                let content = std::fs::read_to_string(path)
-                    .with_context(|| format!("failed to read {}", path.display()))?;
-                output.push_str(&format!("  <file path=\"{}\">\n", rel.display()));
-                output.push_str(&content);
-                if !content.ends_with('\n') {
-                    output.push('\n');
-                }
-                output.push_str("  </file>\n");
-            }
-            output.push_str("</bundle>\n");
-        }
+        BundleFormat::Xml => format!(
+            "  <file path=\"{}\">\n{}{newline}  </file>\n",
+            file.display, file.content
+        ),
     }
-    Ok(output)
 }
 
 /// Rough token estimate: 1 token ≈ 4 chars (OpenAI heuristic).
@@ -980,5 +1112,283 @@ max-tokens = 50000
             "the error names the missing repository; got: {message}"
         );
         assert!(!out.exists(), "nothing is written");
+    }
+
+    // ── provenance header (specs/CLI/ai-workflow.md § "Planned Changes:
+    // Bundle Provenance, Splitting, Primer Cap and Sized Listing") ───────
+    // The fixtures are real git repositories made with the `git` CLI, the same
+    // tool the header is computed with and a reader would check it with;
+    // nothing is mocked.
+
+    /// Run `git args` in `dir` with a fixed identity and dates, so commits
+    /// are reproducible and no user configuration (signing) interferes.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        use ah_process_output::ReliableOutput as _;
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Bundle Test",
+                "-c",
+                "user.email=bundle@test.invalid",
+            ])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .env("GIT_AUTHOR_DATE", "2026-01-02T03:04:05+00:00")
+            .env("GIT_COMMITTER_DATE", "2026-01-02T03:04:05+00:00")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .reliable_output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// A git repository in `dir` holding `files`, all committed.
+    fn committed_repo(dir: &Path, files: &[(&str, &str)]) {
+        git(dir, &["init", "-q"]);
+        for (path, content) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", "fixture"]);
+    }
+
+    /// The provenance header block of `pack`: from its first line through
+    /// its last, which must open the pack.
+    fn header_lines(pack: &str) -> Vec<String> {
+        assert!(
+            pack.starts_with(HEADER_FIRST_LINE),
+            "the pack starts with the provenance header; got:\n{}",
+            &pack[..pack.len().min(400)]
+        );
+        let mut lines = Vec::new();
+        for line in pack.lines() {
+            lines.push(line.to_string());
+            if line == HEADER_LAST_LINE {
+                return lines;
+            }
+        }
+        panic!("the provenance header is never closed:\n{pack}");
+    }
+
+    fn demo_config() -> BundleConfig {
+        BundleConfig {
+            primer: vec!["primer.md".to_string()],
+            include: vec!["docs/*.md".to_string()],
+            ..Default::default()
+        }
+    }
+
+    // ── fields never hold a space or `--`, and decode back ──────────────
+    #[test]
+    #[serial_test::parallel(env)]
+    fn provenance_fields_round_trip_without_spaces_or_double_dashes() {
+        let cases = [
+            ("docs/plain.md", "docs/plain.md"),
+            ("with space.md", "with%20space.md"),
+            ("50%.md", "50%25.md"),
+            ("a--b---c.md", "a-%2Db-%2D%2Dc.md"),
+            ("tab\there\nnl", "tab%09here%0Anl"),
+            ("-", "%2D"),
+            ("ünïcode-ok.md", "ünïcode-ok.md"),
+        ];
+        for (raw, encoded) in cases {
+            let got = encode_field(raw);
+            assert_eq!(got, encoded, "encoding {raw:?}");
+            assert!(!got.contains(' ') && !got.contains("--"), "{got:?}");
+            assert_eq!(decode_field(&got).unwrap(), raw, "decoding {got:?}");
+        }
+        assert!(
+            decode_field("bad%2").is_err(),
+            "a truncated escape is refused"
+        );
+    }
+
+    // ── a clean checkout: commit, date, name and every blob ─────────────
+    #[test]
+    #[serial_test::parallel(env)]
+    fn provenance_header_names_the_commit_and_every_blob_of_a_clean_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("demo-repo");
+        std::fs::create_dir(&repo).unwrap();
+        committed_repo(
+            &repo,
+            &[
+                ("primer.md", "PRIMER\n"),
+                ("docs/a.md", "A\n"),
+                ("docs/b.md", "B\n"),
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/org/the-name.git",
+            ],
+        );
+        let commit = git(&repo, &["rev-parse", "HEAD"]);
+        let date = git(&repo, &["log", "-1", "--format=%cI"]);
+        let blob = |path: &str| git(&repo, &["hash-object", path])[..12].to_string();
+
+        let pack = pack_bundle("demo", &demo_config(), &repo, None, None).unwrap();
+
+        assert_eq!(
+            header_lines(&pack),
+            vec![
+                HEADER_FIRST_LINE.to_string(),
+                format!("tool ah {}", encode_field(&crate::version_string())),
+                "bundle demo".to_string(),
+                "part 1 1".to_string(),
+                format!("repo . the-name {commit} {date} clean"),
+                format!("file * {} clean primer.md", blob("primer.md")),
+                format!("file 1 {} clean docs/a.md", blob("docs/a.md")),
+                format!("file 1 {} clean docs/b.md", blob("docs/b.md")),
+                HEADER_LAST_LINE.to_string(),
+            ]
+        );
+    }
+
+    // ── an edited checkout packs differently from a clean one ───────────
+    #[test]
+    #[serial_test::parallel(env)]
+    fn provenance_header_tells_an_edited_checkout_from_a_clean_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        committed_repo(repo, &[("primer.md", "PRIMER\n"), ("docs/a.md", "A\n")]);
+        let clean = pack_bundle("demo", &demo_config(), repo, None, None).unwrap();
+
+        // An untracked file the bundle packs is `new`, and alone does not
+        // make the tree dirty.
+        std::fs::write(repo.join("docs/c.md"), "C\n").unwrap();
+        let untracked =
+            header_lines(&pack_bundle("demo", &demo_config(), repo, None, None).unwrap());
+        assert!(
+            untracked.iter().any(|l| l.starts_with("repo . ") && l.ends_with(" clean")),
+            "{untracked:#?}"
+        );
+        assert!(
+            untracked.iter().any(|l| l.ends_with(" new docs/c.md")),
+            "{untracked:#?}"
+        );
+
+        // An edit to a tracked file makes it `modified` and the tree dirty.
+        std::fs::write(repo.join("docs/a.md"), "A edited\n").unwrap();
+        let edited = pack_bundle("demo", &demo_config(), repo, None, None).unwrap();
+        let lines = header_lines(&edited);
+        assert!(
+            lines.iter().any(|l| l.starts_with("repo . ") && l.ends_with(" dirty")),
+            "{lines:#?}"
+        );
+        let edited_blob = git(repo, &["hash-object", "docs/a.md"])[..12].to_string();
+        assert!(
+            lines.contains(&format!("file 1 {edited_blob} modified docs/a.md")),
+            "the edited file carries the blob of its packed content; {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.ends_with(" clean primer.md")),
+            "{lines:#?}"
+        );
+        assert_ne!(header_lines(&clean), lines, "the edit shows in the header");
+    }
+
+    // ── the same deterministic block in both formats ────────────────────
+    #[test]
+    #[serial_test::parallel(env)]
+    fn provenance_header_is_the_same_deterministic_block_in_markdown_and_xml() {
+        let dir = tempfile::tempdir().unwrap();
+        committed_repo(dir.path(), &[("primer.md", "P\n"), ("docs/a.md", "A\n")]);
+        let markdown = pack_bundle("demo", &demo_config(), dir.path(), None, None).unwrap();
+        let again = pack_bundle("demo", &demo_config(), dir.path(), None, None).unwrap();
+        let xml = pack_bundle(
+            "demo",
+            &demo_config(),
+            dir.path(),
+            Some(BundleFormat::Xml),
+            None,
+        )
+        .unwrap();
+        assert_eq!(markdown, again, "packing twice gives the same bytes");
+        assert_eq!(header_lines(&markdown), header_lines(&xml));
+        let header = header_lines(&xml).join("\n");
+        let inner = header.strip_prefix("<!--").and_then(|rest| rest.strip_suffix("-->")).unwrap();
+        assert!(
+            !inner.contains("--"),
+            "the block is a valid XML comment: {header}"
+        );
+        assert!(
+            xml[header.len()..].trim_start().starts_with("<bundle"),
+            "{xml}"
+        );
+    }
+
+    // ── a nested repository is its own record ───────────────────────────
+    #[test]
+    #[serial_test::parallel(env)]
+    fn provenance_lists_a_file_of_a_nested_repository_under_that_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path();
+        committed_repo(outer, &[("primer.md", "P\n")]);
+        let inner = outer.join("vendor/inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        committed_repo(&inner, &[("docs/x.md", "X\n")]);
+        let inner_commit = git(&inner, &["rev-parse", "HEAD"]);
+        let config = BundleConfig {
+            primer: vec!["primer.md".to_string()],
+            include: vec!["vendor/inner/docs/x.md".to_string()],
+            ..Default::default()
+        };
+
+        let lines = header_lines(&pack_bundle("nested", &config, outer, None, None).unwrap());
+        let repo_at =
+            |path: &str| lines.iter().position(|l| l.starts_with(&format!("repo {path} ")));
+        let (outer_at, inner_at) = (repo_at(".").unwrap(), repo_at("vendor/inner").unwrap());
+        let x_at = lines.iter().position(|l| l.ends_with(" vendor/inner/docs/x.md")).unwrap();
+        assert!(outer_at < inner_at && inner_at < x_at, "{lines:#?}");
+        assert!(
+            lines[inner_at].contains(&format!(" inner {inner_commit} ")),
+            "{lines:#?}"
+        );
+    }
+
+    // ── files in no git repository are recorded as unknown ──────────────
+    #[test]
+    #[serial_test::parallel(env)]
+    fn provenance_of_files_in_no_repository_is_unknown_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        assert!(
+            canonical.ancestors().all(|d| !d.join(".git").exists()),
+            "precondition: the temporary directory {} is in no git repository",
+            canonical.display()
+        );
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/a.md"), "A\n").unwrap();
+        let config = BundleConfig {
+            include: vec!["docs/a.md".to_string()],
+            ..Default::default()
+        };
+        let lines = header_lines(&pack_bundle("plain", &config, dir.path(), None, None).unwrap());
+        assert!(lines.contains(&"repo . - - - -".to_string()), "{lines:#?}");
+        assert!(
+            lines.contains(&"file 1 - - docs/a.md".to_string()),
+            "{lines:#?}"
+        );
     }
 }

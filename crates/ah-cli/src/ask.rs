@@ -1170,6 +1170,31 @@ mod tests {
         );
     }
 
+    // ── --attach-bundle attaches exactly the pack `ah bundle --stdout` prints
+    // specs/CLI/ai-workflow.md: `ah ask --attach-bundle <name>` is equivalent
+    // to `ah bundle <name> --stdout`, which prints `bundle::pack_bundle` with
+    // no overrides (pinned end to end in tests/bundle_cli.rs). The attached
+    // text is that pack byte for byte, provenance header included.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn attach_bundle_attaches_the_pack_bundle_stdout_prints() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("primer.md"), "PRIMER\n").unwrap();
+        std::fs::write(repo.path().join("doc.md"), "DOC\n").unwrap();
+        let config = config_with_bundles(serde_json::json!({
+            "probe": { "primer": ["primer.md"], "include": ["doc.md"], "max-tokens": 1 }
+        }));
+        let mut args = parse(&["--attach-bundle", "probe", "Q?"]);
+        args.repo = Some(repo.path().to_string_lossy().into_owned());
+
+        let question = args.with_attached_bundles(&config, "Q?".to_string()).unwrap();
+        let bundles = config.bundles().cloned().unwrap_or_default();
+        let stdout_pack =
+            crate::bundle::pack_bundle("probe", &bundles["probe"], repo.path(), None, None)
+                .unwrap();
+        assert_eq!(question, format!("{stdout_pack}\n\n---\n\nQ?"));
+    }
+
     // ── --attach-bundle refuses a pattern that matches no file ──────────
     // specs/Spec-Writing.md: "a bundle whose `include` or `primer` pattern
     // matches no file is refused rather than packed without that document".
