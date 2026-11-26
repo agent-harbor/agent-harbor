@@ -587,16 +587,16 @@
       On a base without L1, the per-row list rebuilds saturate the CPU and mask most of HHP-M5's gain; L1 and HHP-M5 should add up.
       Caution: the same base binary measured up to ~25 % slower here than in quick's pair 1, run earlier. ABBA controls this within a pair, so compare numbers within a pair, not across pairs.
 
-    - The daemon-side upload fixes (013ca5cb1f, the direct upload's lost wakeup; 98c74a06dc, the M10 uploader's 250 ms interval) have no xps pair: =ah-hub-loadgen= posts to =/recording/append= itself, standing in for the daemon, so no =ah-server= uploader runs there, and =--upload-shape daemon= reproduces only the shape of what a daemon sends. Their measurement is their tests, each checked against a revert on nixos-ci-bare-001 (debug), and they land on those:
-      - test_name: an_event_written_during_an_upload_is_sent_without_waiting_for_the_poll
-        description: A stand-in hub holds the first append 200 ms; an event written and announced meanwhile is appended under 100 ms after that append is answered, with the poll at 500 ms. Without the fix: 504.9 ms.
-        status: passing
-      - test_name: a_frame_queued_while_idle_is_sent_at_once
-        description: Three frames, each queued to an idle M10 uploader, each reach the server under 50 ms, and no append is made without a frame. Without the fix: 252.5 ms.
-        status: passing
-      - test_name: frames_queued_during_an_append_go_together_in_the_next
-        description: Three frames queued while an append is held go in one append, under 50 ms after it is answered. Without the fix: 252.4 ms.
-        status: passing
+    - The daemon-side upload fixes (013ca5cb1f, the direct upload's lost wakeup; 98c74a06dc, the M10 uploader's 250 ms interval) have no xps pair: =ah-hub-loadgen= posts to =/recording/append= itself, standing in for the daemon, so no =ah-server= uploader runs there, and =--upload-shape daemon= reproduces only the shape of what a daemon sends. Their measurement is their tests, each checked against a revert on nixos-ci-bare-001 (debug), and they land on those.
+    - test_name: an_event_written_during_an_upload_is_sent_without_waiting_for_the_poll
+      description: A stand-in hub holds the first append 200 ms; an event written and announced meanwhile is appended under 100 ms after that append is answered, with the poll at 500 ms. Without the fix: 504.9 ms.
+      status: passing
+    - test_name: a_frame_queued_while_idle_is_sent_at_once
+      description: Three frames, each queued to an idle M10 uploader, each reach the server under 50 ms, and no append is made without a frame. Without the fix: 252.5 ms.
+      status: passing
+    - test_name: frames_queued_during_an_append_go_together_in_the_next
+      description: Three frames queued while an append is held go in one append, under 50 ms after it is answered. Without the fix: 252.4 ms.
+      status: passing
     - Production reading after the deploy, read-only: the end-to-end time from an agent event's write on its fleet daemon to its arrival at a hub follower, split at the hub's acknowledgment of the upload. It needs no writes, restarts or signals on the hub or the daemon, and it is taken only when agent-upgrades gives the go.
       1. Pick a live direct session on a fleet daemon host D that is owed to the production hub H and writes steadily (a running agent).
       2. Keep everything on D, so one clock times both ends. Clock skew drops out, and nothing runs on H.
