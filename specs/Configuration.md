@@ -1581,6 +1581,28 @@ key-storage = "os-store"   # default; or "file"
 - `"file"`: Linux keeps the key in a `0600` key file (the OS store is still
   consulted first). macOS and Windows ignore the value with a warning.
 
+`index-features` lists the indexing and search features the history store
+builds
+([Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md),
+"Index features are configurable"):
+
+```toml
+[history]
+index-features = ["words", "identifier-parts", "full-trigrams"]
+```
+
+- `"words"`: stemmed words, phrases and short words. Always on.
+- `"identifier-parts"`: camelCase, PascalCase, snake_case, kebab-case, dotted
+  and path terms are indexed as their parts too.
+- `"vocabulary-trigrams"`: trigrams of the distinct indexed words, for
+  substrings inside words and did-you-mean suggestions.
+- `"full-trigrams"`: trigrams of all the text, for substrings anywhere.
+
+Absent, a store keeps the features it was built with; a new store builds
+`words` and `full-trigrams`. A server that opens a store built with other
+features rebuilds the affected index tables. A search reports the features
+its store has, and names the parts of a query the store cannot serve.
+
 Typed as `ah_config_types::history::HistoryConfig`. The daemon reads it at
 startup and the `ah chat-history` commands on each run.
 

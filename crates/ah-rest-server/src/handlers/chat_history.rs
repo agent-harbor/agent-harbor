@@ -32,7 +32,7 @@ use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 use ah_local_db::history::{
     ChatSessionStore, CodingSessionGate, HistoryBackend, NoCodingSessions, PgContentStore,
-    open_history_backend,
+    open_history_backend_with,
 };
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
@@ -362,7 +362,9 @@ pub(crate) async fn open_backend_for_tenant(
             ));
         }
         let store = open_store_for_tenant(state, tenant, principal).await?;
-        return open_history_backend(store).await.map_err(map_chat_history_err);
+        return open_history_backend_with(store, state.config.history_index_features)
+            .await
+            .map_err(map_chat_history_err);
     }
     // No master key: on PostgreSQL the history is protected at rest by the
     // database's own encryption, and nothing in the content store is sealed
