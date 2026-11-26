@@ -37,6 +37,11 @@ improvement lands, such as a path's incomplete count reaching 0, or after
 the host changes). The baseline never follows an improvement on its own, so
 a lucky run never becomes the reference.
 
+A baseline is only compared with runs of the same workload (the report's
+`workload`: scale, upload shape, client counts...). When they differ, no path
+is gated and nothing is stored; the gate says what changed and asks for a
+re-baselining.
+
 `--mode report` (the default until HPA-AREQ3 is approved) records the
 verdict and prints a `REGRESSION:` line but exits 0; `--mode enforce` (CI:
 HUB_PERF_GATE=enforce) fails the build. `--summary FILE` appends the table
@@ -235,6 +240,16 @@ def markdown(verdicts: list[Verdict], heading: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def workload_changes(baseline: dict | None, workload: dict | None) -> list[str]:
+    """How the run's workload differs from the one the baseline measured, as
+    "key: before -> now" lines; empty when either is unknown or they match."""
+    before = (baseline or {}).get("workload")
+    if not isinstance(before, dict) or not isinstance(workload, dict):
+        return []
+    keys = sorted(set(before) | set(workload))
+    return [f"{k}: {before.get(k, '-')} -> {workload.get(k, '-')}" for k in keys if before.get(k) != workload.get(k)]
+
+
 def baseline_document(current: dict[str, PathSummary], reports: list[dict], commit: str) -> dict:
     return {
         "commit": commit,
@@ -277,10 +292,11 @@ def main(argv: list[str] | None = None) -> int:
     current = summarize(reports)
     baseline_path = args.baseline_dir / f"{args.host}.json"
     baseline = json.loads(baseline_path.read_text()) if baseline_path.exists() else None
+    changes = workload_changes(baseline, reports[0].get("workload") if reports else None)
 
     verdicts = compare(
         current,
-        (baseline or {}).get("paths", {}),
+        {} if changes else (baseline or {}).get("paths", {}),
         threshold=args.threshold,
         floor_ms=args.floor_ms,
         min_samples=args.min_samples,
@@ -290,12 +306,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"baseline: {baseline_path} (commit {baseline.get('commit', '?')}, {baseline.get('runs', '?')} runs)")
     print(table(verdicts))
 
-    status = gate(args, verdicts, baseline, baseline_path, current, reports)
+    if changes and not args.update:
+        print(
+            "the workload differs from the baseline's, so no path was gated and nothing was stored "
+            "(re-baseline with workflow_dispatch update_baseline):\n  " + "\n  ".join(changes)
+        )
+        status = "not gated: the workload differs from the baseline's"
+    else:
+        status = gate(args, verdicts, baseline, baseline_path, current, reports)
     if args.summary:
         heading = f"Hub hot paths on {args.host} ({args.mode} mode): {status}"
         with args.summary.open("a") as out:
             out.write(markdown(verdicts, heading))
-    if status in ("ok", "stored"):
+    if status in ("ok", "stored") or status.startswith("not gated"):
         return 0
     print(f"REGRESSION: {status}", file=sys.stderr)
     if args.mode == "report":

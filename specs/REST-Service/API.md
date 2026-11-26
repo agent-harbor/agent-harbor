@@ -301,8 +301,9 @@ worker busy period, as JSON and as a table. A request is measured by its
 start; one still open when the run's drain ends counts as incomplete. The full
 run is made on reference-class hardware before a change to a hot path lands.
 
-A scaled-down run (factor 0.05) is part of CI, gated against the stored
-baseline of the CI host. A path regresses when its p99 rises more than 25 %
+A scaled-down run (factor 0.05, with a fleet daemon's upload shape) is part of
+CI, gated against the stored baseline of the CI host; a run is compared only
+with a baseline of the same workload. A path regresses when its p99 rises more than 25 %
 over the baseline's, or when the requests it leaves incomplete, or that hit the load
 generator's client timeout (`timed_out`, counted apart from errors), rise per
 run by more than max(1, 10 %) over the baseline's (the counts jitter between
