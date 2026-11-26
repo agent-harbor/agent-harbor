@@ -1,8 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! A program linking the preparer crate (`ah-session-view`) that passes every
-//! preparation abort point (WA3's session-view stages, then the named
+//! A program linking the preparer crate (`ah-session-subset`) that passes every
+//! preparation abort point (WA3's session-subset stages, then the named
 //! starting-point stages NSP3 added) and then prints `SURVIVED`.
 //!
 //! `tests/wa3_abort_points_release.rs` and
@@ -16,11 +16,11 @@
 use std::io::Write as _;
 
 fn main() {
-    let stages = ah_session_view::abort_points::STAGES
+    let stages = ah_session_subset::abort_points::STAGES
         .iter()
-        .chain(ah_session_view::abort_points::PREPARATION_STAGES);
+        .chain(ah_session_subset::abort_points::PREPARATION_STAGES);
     for stage in stages {
-        ah_session_view::abort_points::abort_point(stage);
+        ah_session_subset::abort_points::abort_point(stage);
     }
     // The probe's result, read by the test: program output, not a log line
     // (`specs/Logging-Guidelines.md`). A failed write fails the probe, which

@@ -2954,8 +2954,8 @@ When a task starts and is received by the Manager session:
 2. **Workspace repository reduction**: During **Task Analysis** and **Decision & Action**, the
    Manager Agent determines which repositories in the workspace are needed for the implementation
    work and reduces the workspace for spawned implementation sub-sessions (via sub-session
-   `repositories` grants or execution-profile session views; see
-   [Workspace Repositories → Full workspace starting points and session views](Workspace-Repositories.md#full-workspace-starting-points-and-session-views)
+   `repositories` grants or execution-profile session subsets; see
+   [Workspace Repositories → Full workspace starting points and session subsets](Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets)
    and [CLI Repository Selection](CLI-Repository-Selection.md)). Excluded repositories remain parked
    in `<session-root>/.ah-parked/<repo-id>` and hidden by the session sandbox.
 3. **Clean-history handoff and remaining-repository credential selection**:

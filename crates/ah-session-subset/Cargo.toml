@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 [package]
-name = "ah-session-view"
-description = "Full workspace baselines and parked-repository session views (WA3)"
+name = "ah-session-subset"
+description = "Full workspace baselines and parked-repository session subsets (WA3)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -30,8 +30,8 @@ tokio = { workspace = true }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # The ZFS provider's snapshots-daemon client (`provider::ZfsDaemonProvider`):
 # ZFS is a Linux provider with experimental macOS support. The other
-# providers are not wired into session views yet; see
-# issues/2026-11-20-session-views-select-only-zfs-and-never-agentharborfs-or-btrfs.org.
+# providers are not wired into session subsets yet; see
+# issues/2026-11-20-session-subsets-select-only-zfs-and-never-agentharborfs-or-btrfs.org.
 ah-fs-snapshots-daemon = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

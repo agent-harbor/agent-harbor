@@ -1,11 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Full workspace baselines and parked-repository session views (milestone
+//! Full workspace baselines and parked-repository session subsets (milestone
 //! WA3 of `milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org`).
 //!
 //! `specs/Workspace-Repositories.md` § "Full workspace starting points and
-//! session views" is the normative text. In short:
+//! session subsets" is the normative text. In short:
 //!
 //! 1. A **baseline** is a prepared (materialized and built) workspace,
 //!    captured immutably by a copy-on-write provider
@@ -22,7 +22,7 @@
 //!    stores ([`isolation`]).
 //! 4. The layout is verified and the instance **published** before the
 //!    session's first sandboxed command can start
-//!    ([`view::PublishedSessionView`] is the only way to that command). A
+//!    ([`view::PublishedSessionSubset`] is the only way to that command). A
 //!    crash before publication leaves an unpublished instance that cleanup
 //!    discards; the next attempt clones the baseline again
 //!    ([`abort_points`]).
@@ -48,15 +48,15 @@ pub use provider::ZfsDaemonProvider;
 pub use provider::{ClonedInstance, CowProvider};
 pub use view::{
     BaselineRecord, BuiltBaseline, CleanupReport, ClosureMaterializer, InstancePhase,
-    InstanceRecord, PreparationPath, PublishedSessionView, SessionViewRequest, SessionViewStore,
-    ViewRepository,
+    InstanceRecord, PreparationPath, PublishedSessionSubset, SessionSubsetRequest,
+    SessionSubsetStore, SubsetRepository,
 };
 
-/// Why preparing or cleaning up a session view failed.
+/// Why preparing or cleaning up a session subset failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SessionViewError {
+pub enum SessionSubsetError {
     /// The request is malformed (an unknown repository, a bad id).
-    #[error("invalid session view request: {0}")]
+    #[error("invalid session subset request: {0}")]
     InvalidRequest(String),
     /// A repository's Git layout is neither supported layout; the workspace
     /// is refused and left as it is.
@@ -99,7 +99,7 @@ pub enum SessionViewError {
     #[error("copy-on-write provider: {0}")]
     Provider(String),
     /// The prepared instance does not have the layout its record promises.
-    #[error("session view verification failed: {0}")]
+    #[error("session subset verification failed: {0}")]
     Verification(String),
     /// The build recipe failed.
     #[error("build recipe failed: {0}")]
@@ -117,7 +117,7 @@ pub enum SessionViewError {
     },
 }
 
-impl SessionViewError {
+impl SessionSubsetError {
     pub(crate) fn io(context: impl Into<String>, error: impl std::fmt::Display) -> Self {
         Self::Io {
             context: context.into(),

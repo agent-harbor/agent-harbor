@@ -1,22 +1,23 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! NSP3 `test_new_abort_points_absent_from_release_builds`.
+//! WA3 `test_preparation_abort_points_absent_from_release_builds`.
 //!
-//! Extends WA3's release-build guard (`tests/wa3_abort_points_release.rs`) to
-//! the abort points the preparation of a named starting point adds
-//! (`ah_session_view::abort_points::PREPARATION_STAGES`: after `produce`,
-//! before the artifact record, after the record, before publication). The
-//! same probe (`examples/abort_points_probe.rs`, which passes WA3's stages
-//! and then these), built by the same nextest setup script
-//! (`scripts/build-abort-points-probe-for-tests.sh`) in two configurations:
+//! The preparer's abort points (`src/abort_points.rs`) exist only in builds
+//! with debug assertions. This test judges real builds of the preparer crate:
+//! `examples/abort_points_probe.rs`, a program linking `ah-session-subset` that
+//! passes every stage's abort point and then prints `SURVIVED`, as built by
+//! the nextest setup script `scripts/build-abort-points-probe-for-tests.sh`
+//! in two configurations, each checked against the profile Cargo reports:
 //!
-//! - the release configuration (`release-check` profile): the binary contains
-//!   neither the hook nor the name of its control variable, and with the
-//!   control set to each new stage it survives;
+//! - the release configuration (`release-check` profile: the release
+//!   profile's `debug-assertions = false`, `opt-level = 3`, `cfg` and
+//!   features, with LTO off; root `Cargo.toml`): the binary contains neither
+//!   the hook nor the name of its control variable, and with the control set
+//!   to every stage it survives;
 //! - the test build (dev profile; vacuity guard and negative control): the
-//!   scan finds the control in it, and it dies with SIGABRT at each new stage
-//!   it is asked to stop at.
+//!   same scan finds the control's name in it, and it dies with SIGABRT at
+//!   the requested stage.
 //!
 //! No mocks: real Cargo builds of the crate and real processes.
 
@@ -56,25 +57,14 @@ fn contains(binary: &Path, needle: &str) -> bool {
 }
 
 #[test]
-fn test_new_abort_points_absent_from_release_builds() {
-    // The stages NSP3 added, kept in step with the crate's list.
-    let stages = [
-        "produced",
-        "before-record",
-        "recorded",
-        "before-publication",
-    ];
-    assert_eq!(ah_session_view::abort_points::PREPARATION_STAGES, stages);
-    // None of them shadows a WA3 stage, so stopping at one proves the probe
-    // passed every WA3 stage first and reached it.
-    for stage in stages {
-        assert!(
-            !ah_session_view::abort_points::STAGES.contains(&stage),
-            "{stage}"
-        );
-    }
+fn test_preparation_abort_points_absent_from_release_builds() {
+    // Kept in step with the crate's own list by the assertion below.
+    let stages = ["cloned", "parked", "verified"];
+    assert_eq!(ah_session_subset::abort_points::STAGES, stages);
+    // The control's name, as the test build defines it: the scan looks for
+    // exactly what the hook reads.
     #[cfg(debug_assertions)]
-    assert_eq!(ah_session_view::abort_points::ABORT_AT_ENV, CONTROL);
+    assert_eq!(ah_session_subset::abort_points::ABORT_AT_ENV, CONTROL);
 
     let release = probe("AH_WA3_ABORT_PROBE_RELEASE");
     assert!(
@@ -91,8 +81,8 @@ fn test_new_abort_points_absent_from_release_builds() {
         );
     }
 
-    // Vacuity guard and negative control: the test build of the same program
-    // names the control and stops at each new stage when asked.
+    // Vacuity guard and negative control: the same scan finds the control in
+    // the test build of the same program, which stops where asked.
     let dev = probe("AH_WA3_ABORT_PROBE_DEV");
     assert!(
         contains(&dev, CONTROL),
@@ -109,4 +99,10 @@ fn test_new_abort_points_absent_from_release_builds() {
         );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("SURVIVED"));
     }
+    let output = Command::new(&dev).reliable_output().unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("SURVIVED"),
+        "no control: no abort ({:?})",
+        output.status
+    );
 }

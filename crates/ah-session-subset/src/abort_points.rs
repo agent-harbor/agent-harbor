@@ -1,12 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Test-only abort points in session-view preparation (WA3) and in the
+//! Test-only abort points in session-subset preparation (WA3) and in the
 //! preparation of a named starting point (NSP3).
 //!
 //! A crash between cloning an instance and publishing it must never publish a
 //! partial instance (`specs/Workspace-Repositories.md` § "Full workspace
-//! starting points and session views": "a crash before publication discards
+//! starting points and session subsets": "a crash before publication discards
 //! the instance"). A real crash cannot be placed at a chosen stage
 //! reproducibly, so preparation calls [`abort_point`] at each stage and a test
 //! names one stage in [`ABORT_AT_ENV`]: the process then dies there, as a

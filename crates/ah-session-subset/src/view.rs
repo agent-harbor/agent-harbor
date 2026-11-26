@@ -3,7 +3,7 @@
 
 //! Baselines, session instances, publication and cleanup.
 //!
-//! State lives in one directory ([`SessionViewStore`]):
+//! State lives in one directory ([`SessionSubsetStore`]):
 //!
 //! - `baselines/<id>.json`: a [`BaselineRecord`];
 //! - `instances/<id>.json`: an [`InstanceRecord`], written as `preparing`
@@ -32,7 +32,7 @@ use ah_process_output::ReliableOutput;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::SessionViewError;
+use crate::SessionSubsetError;
 use crate::abort_points::{STAGE_CLONED, STAGE_PARKED, STAGE_VERIFIED, abort_point};
 use crate::focus::{
     ViewPathFocus, apply_focus, check_focus, focus_parking_dir, refuse_enforced, verify_focus,
@@ -43,7 +43,7 @@ use crate::provider::CowProvider;
 
 /// One repository of a baseline.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ViewRepository {
+pub struct SubsetRepository {
     /// The stable repository id (also its parking name).
     pub id: String,
     /// Its path relative to the workspace root.
@@ -64,7 +64,7 @@ pub struct BaselineRecord {
     /// The prepared directory (canonical); hidden on hosted executors.
     pub root: PathBuf,
     /// The repositories it holds, sorted by id.
-    pub repositories: Vec<ViewRepository>,
+    pub repositories: Vec<SubsetRepository>,
     /// Each repository's Git layout, by id.
     pub layouts: BTreeMap<String, RepositoryLayout>,
     /// The copy-on-write provider that captured it, if any.
@@ -74,14 +74,14 @@ pub struct BaselineRecord {
 }
 
 /// A workspace whose layouts and commits were checked and whose recipe ran
-/// ([`SessionViewStore::build_baseline`]), not yet captured or recorded.
+/// ([`SessionSubsetStore::build_baseline`]), not yet captured or recorded.
 #[derive(Debug)]
 pub struct BuiltBaseline {
     id: String,
     cache_key: String,
     tenant: String,
     root: PathBuf,
-    repositories: Vec<ViewRepository>,
+    repositories: Vec<SubsetRepository>,
     layouts: BTreeMap<String, RepositoryLayout>,
 }
 
@@ -167,13 +167,13 @@ pub trait ClosureMaterializer {
     /// `destination`, which exists and is empty.
     fn materialize(
         &self,
-        repositories: &[ViewRepository],
+        repositories: &[SubsetRepository],
         destination: &Path,
     ) -> Result<(), String>;
 }
 
-/// A request for a session view.
-pub struct SessionViewRequest<'a> {
+/// A request for a session subset.
+pub struct SessionSubsetRequest<'a> {
     /// The session.
     pub session_id: String,
     /// The baseline to derive from.
@@ -195,15 +195,15 @@ pub struct SessionViewRequest<'a> {
     pub focus: Option<ViewPathFocus>,
 }
 
-/// A published session view: the only way to a session's first sandboxed
+/// A published session subset: the only way to a session's first sandboxed
 /// command, so that command cannot start before parking, verification and
 /// publication are done.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublishedSessionView {
+pub struct PublishedSessionSubset {
     record: InstanceRecord,
 }
 
-impl PublishedSessionView {
+impl PublishedSessionSubset {
     /// The instance record.
     pub fn record(&self) -> &InstanceRecord {
         &self.record
@@ -252,14 +252,14 @@ impl PublishedSessionView {
         readable_paths: Vec<PathBuf>,
         network: sandbox_core::SessionNetwork,
         command: &sandbox_core::SessionCommand,
-    ) -> Result<sandbox_core::SandboxedChild, SessionViewError> {
+    ) -> Result<sandbox_core::SandboxedChild, SessionSubsetError> {
         let sandbox =
             sandbox_core::SessionSandbox::new(self.sandbox_config(readable_paths, network))
-                .map_err(|error| SessionViewError::Sandbox(error.to_string()))?;
+                .map_err(|error| SessionSubsetError::Sandbox(error.to_string()))?;
         sandbox
             .spawn(command)
             .await
-            .map_err(|error| SessionViewError::Sandbox(error.to_string()))
+            .map_err(|error| SessionSubsetError::Sandbox(error.to_string()))
     }
 }
 
@@ -275,8 +275,8 @@ pub struct CleanupReport {
     pub kept_baselines: Vec<String>,
 }
 
-/// The session-view state of one executor.
-pub struct SessionViewStore {
+/// The session-subset state of one executor.
+pub struct SessionSubsetStore {
     state_dir: PathBuf,
     provider: Option<Arc<dyn CowProvider>>,
     tenant_cache: Option<TenantClonesCache>,
@@ -286,17 +286,17 @@ pub struct SessionViewStore {
     private_paths: Vec<PathBuf>,
 }
 
-impl SessionViewStore {
+impl SessionSubsetStore {
     /// A store in `state_dir` (created if missing) over `provider`; `None`
     /// is a provider without same-filesystem copy-on-write clones.
     pub fn new(
         state_dir: impl Into<PathBuf>,
         provider: Option<Arc<dyn CowProvider>>,
-    ) -> Result<Self, SessionViewError> {
+    ) -> Result<Self, SessionSubsetError> {
         let state_dir = state_dir.into();
         for sub in ["baselines", "instances", "fallback"] {
             std::fs::create_dir_all(state_dir.join(sub))
-                .map_err(|error| SessionViewError::io(format!("create {sub} state"), error))?;
+                .map_err(|error| SessionSubsetError::io(format!("create {sub} state"), error))?;
         }
         let state_dir = canonical(&state_dir)?;
         Ok(Self {
@@ -345,7 +345,7 @@ impl SessionViewStore {
         id: &str,
         descriptor: &WorkspaceStartingPointDescriptor,
         root: &Path,
-    ) -> Result<BaselineRecord, SessionViewError> {
+    ) -> Result<BaselineRecord, SessionSubsetError> {
         let built = self.build_baseline(id, descriptor, root)?;
         self.publish_built_baseline(built)
     }
@@ -361,7 +361,7 @@ impl SessionViewStore {
         id: &str,
         descriptor: &WorkspaceStartingPointDescriptor,
         root: &Path,
-    ) -> Result<BuiltBaseline, SessionViewError> {
+    ) -> Result<BuiltBaseline, SessionSubsetError> {
         check_id(id)?;
         let root = canonical(root)?;
         let tenant_cache = match &self.tenant_cache {
@@ -372,14 +372,14 @@ impl SessionViewStore {
         let mut layouts = BTreeMap::new();
         for repo_id in &descriptor.inputs.closure {
             let entry = descriptor.inputs.commit_map.get(repo_id).ok_or_else(|| {
-                SessionViewError::InvalidRequest(format!(
+                SessionSubsetError::InvalidRequest(format!(
                     "closure repository {repo_id} has no commit map entry"
                 ))
             })?;
             check_id(repo_id)?;
             let layout =
                 classify_repository(&root, Path::new(&entry.path), tenant_cache.as_deref())?;
-            repositories.push(ViewRepository {
+            repositories.push(SubsetRepository {
                 id: repo_id.clone(),
                 path: entry.path.clone(),
                 commit: entry.commit.clone(),
@@ -405,7 +405,7 @@ impl SessionViewStore {
     pub fn publish_built_baseline(
         &self,
         built: BuiltBaseline,
-    ) -> Result<BaselineRecord, SessionViewError> {
+    ) -> Result<BaselineRecord, SessionSubsetError> {
         let BuiltBaseline {
             id,
             cache_key,
@@ -436,19 +436,20 @@ impl SessionViewStore {
     }
 
     /// Whether a baseline record `id` exists.
-    pub fn has_baseline(&self, id: &str) -> Result<bool, SessionViewError> {
+    pub fn has_baseline(&self, id: &str) -> Result<bool, SessionSubsetError> {
         check_id(id)?;
         Ok(self.baseline_path(id).is_file())
     }
 
     /// Every baseline record.
-    pub fn baselines(&self) -> Result<Vec<BaselineRecord>, SessionViewError> {
+    pub fn baselines(&self) -> Result<Vec<BaselineRecord>, SessionSubsetError> {
         let mut records = Vec::new();
         let dir = self.state_dir.join("baselines");
         let entries = std::fs::read_dir(&dir)
-            .map_err(|error| SessionViewError::io("list baselines", error))?;
+            .map_err(|error| SessionSubsetError::io("list baselines", error))?;
         for entry in entries {
-            let path = entry.map_err(|error| SessionViewError::io("list baselines", error))?.path();
+            let path =
+                entry.map_err(|error| SessionSubsetError::io("list baselines", error))?.path();
             if path.extension().is_some_and(|e| e == "json") {
                 if let Some(record) = read_json(&path)? {
                     records.push(record);
@@ -460,15 +461,15 @@ impl SessionViewStore {
     }
 
     /// The baseline `id`.
-    pub fn baseline(&self, id: &str) -> Result<BaselineRecord, SessionViewError> {
+    pub fn baseline(&self, id: &str) -> Result<BaselineRecord, SessionSubsetError> {
         check_id(id)?;
         read_json(&self.baseline_path(id))?
-            .ok_or_else(|| SessionViewError::UnknownBaseline(id.into()))
+            .ok_or_else(|| SessionSubsetError::UnknownBaseline(id.into()))
     }
 
     // ---- Session instances ------------------------------------------------
 
-    /// Prepare and publish the session view of `request`.
+    /// Prepare and publish the session subset of `request`.
     ///
     /// Refused before anything is prepared when the isolation the placement
     /// needs is unavailable on the backend. Otherwise: record the instance as
@@ -478,8 +479,8 @@ impl SessionViewStore {
     /// point in test builds.
     pub fn prepare(
         &self,
-        request: &SessionViewRequest<'_>,
-    ) -> Result<PublishedSessionView, SessionViewError> {
+        request: &SessionSubsetRequest<'_>,
+    ) -> Result<PublishedSessionSubset, SessionSubsetError> {
         let isolation =
             decide_selection_isolation(request.placement, request.backend, &request.host_os)?;
         let baseline = self.baseline(&request.baseline_id)?;
@@ -491,7 +492,7 @@ impl SessionViewStore {
                 check_focus(focus)?;
                 let repository =
                     selected.iter().find(|repo| repo.id == focus.repository).ok_or_else(|| {
-                        SessionViewError::InvalidRequest(format!(
+                        SessionSubsetError::InvalidRequest(format!(
                             "the path focus is on {}, which the selection does not hold",
                             focus.repository
                         ))
@@ -535,7 +536,7 @@ impl SessionViewStore {
                 abort_point(STAGE_CLONED);
                 for repo in &excluded {
                     park_repository_at(&record.root, &repo.id, Path::new(&repo.path)).map_err(
-                        |error| SessionViewError::io(format!("park {}", repo.id), error),
+                        |error| SessionSubsetError::io(format!("park {}", repo.id), error),
                     )?;
                 }
                 record.parked = excluded.iter().map(|r| r.id.clone()).collect();
@@ -548,7 +549,7 @@ impl SessionViewStore {
                     Some(_) => format!("baseline {} has no copy-on-write image", baseline.id),
                 };
                 let Some(materializer) = request.fallback else {
-                    return Err(SessionViewError::InvalidRequest(format!(
+                    return Err(SessionSubsetError::InvalidRequest(format!(
                         "{reason}, and the request has no closure materializer for the fallback"
                     )));
                 };
@@ -557,13 +558,13 @@ impl SessionViewStore {
                 record.preparation_path = PreparationPath::Fallback { reason };
                 write_atomically(&record_path, &record)?;
                 std::fs::create_dir(&root)
-                    .map_err(|error| SessionViewError::io("create fallback instance", error))?;
+                    .map_err(|error| SessionSubsetError::io("create fallback instance", error))?;
                 record.root = canonical(&root)?;
                 write_atomically(&record_path, &record)?;
-                let owned: Vec<ViewRepository> = selected.iter().map(|r| (*r).clone()).collect();
+                let owned: Vec<SubsetRepository> = selected.iter().map(|r| (*r).clone()).collect();
                 materializer
                     .materialize(&owned, &record.root)
-                    .map_err(SessionViewError::Provider)?;
+                    .map_err(SessionSubsetError::Provider)?;
                 abort_point(STAGE_CLONED);
                 abort_point(STAGE_PARKED);
             }
@@ -584,7 +585,7 @@ impl SessionViewStore {
         record.phase = InstancePhase::Published;
         write_atomically(&record_path, &record)?;
         drop(lock);
-        Ok(PublishedSessionView { record })
+        Ok(PublishedSessionSubset { record })
     }
 
     /// Prepare and publish the view of `request`, then start the session's
@@ -595,11 +596,11 @@ impl SessionViewStore {
     #[cfg(target_os = "linux")]
     pub async fn prepare_and_launch(
         &self,
-        request: &SessionViewRequest<'_>,
+        request: &SessionSubsetRequest<'_>,
         readable_paths: Vec<PathBuf>,
         network: sandbox_core::SessionNetwork,
         command: impl FnOnce(&Path) -> sandbox_core::SessionCommand,
-    ) -> Result<(PublishedSessionView, sandbox_core::SandboxedChild), SessionViewError> {
+    ) -> Result<(PublishedSessionSubset, sandbox_core::SandboxedChild), SessionSubsetError> {
         let view = self.prepare(request)?;
         let command = command(view.session_root());
         let child = view.launch_first_command(readable_paths, network, &command).await?;
@@ -607,24 +608,25 @@ impl SessionViewStore {
     }
 
     /// Mark the instance of a torn-down session ended; cleanup removes it.
-    pub fn end_session(&self, instance_id: &str) -> Result<(), SessionViewError> {
+    pub fn end_session(&self, instance_id: &str) -> Result<(), SessionSubsetError> {
         check_id(instance_id)?;
         let path = self.instance_path(instance_id);
         let mut record: InstanceRecord = read_json(&path)?.ok_or_else(|| {
-            SessionViewError::InvalidRequest(format!("no session instance {instance_id}"))
+            SessionSubsetError::InvalidRequest(format!("no session instance {instance_id}"))
         })?;
         record.phase = InstancePhase::Ended;
         write_atomically(&path, &record)
     }
 
     /// Every instance record.
-    pub fn instances(&self) -> Result<Vec<InstanceRecord>, SessionViewError> {
+    pub fn instances(&self) -> Result<Vec<InstanceRecord>, SessionSubsetError> {
         let mut records = Vec::new();
         let dir = self.state_dir.join("instances");
         let entries = std::fs::read_dir(&dir)
-            .map_err(|error| SessionViewError::io("list instances", error))?;
+            .map_err(|error| SessionSubsetError::io("list instances", error))?;
         for entry in entries {
-            let path = entry.map_err(|error| SessionViewError::io("list instances", error))?.path();
+            let path =
+                entry.map_err(|error| SessionSubsetError::io("list instances", error))?.path();
             if path.extension().is_some_and(|e| e == "json") {
                 if let Some(record) = read_json(&path)? {
                     records.push(record);
@@ -643,7 +645,7 @@ impl SessionViewStore {
     /// the provider), fallback directories below the state directory, and
     /// baseline images. A clones cache or a `.repo/` object store is never
     /// pruned, moved or deleted.
-    pub fn cleanup(&self, retire: &[String]) -> Result<CleanupReport, SessionViewError> {
+    pub fn cleanup(&self, retire: &[String]) -> Result<CleanupReport, SessionSubsetError> {
         let mut report = CleanupReport::default();
         let mut referenced = BTreeSet::new();
         for record in self.instances()? {
@@ -675,7 +677,7 @@ impl SessionViewStore {
         Ok(report)
     }
 
-    fn destroy_instance(&self, record: &InstanceRecord) -> Result<(), SessionViewError> {
+    fn destroy_instance(&self, record: &InstanceRecord) -> Result<(), SessionSubsetError> {
         match &record.preparation_path {
             PreparationPath::Clone { .. } => {
                 if let (Some(provider), Some(handle)) = (&self.provider, &record.handle) {
@@ -690,7 +692,7 @@ impl SessionViewStore {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
-                        return Err(SessionViewError::io(
+                        return Err(SessionSubsetError::io(
                             format!("remove {}", dir.display()),
                             error,
                         ));
@@ -714,9 +716,9 @@ impl SessionViewStore {
         &self,
         baseline: &BaselineRecord,
         record: &InstanceRecord,
-        selected: &[&ViewRepository],
-        excluded: &[&ViewRepository],
-    ) -> Result<Vec<PathBuf>, SessionViewError> {
+        selected: &[&SubsetRepository],
+        excluded: &[&SubsetRepository],
+    ) -> Result<Vec<PathBuf>, SessionSubsetError> {
         let mut hidden = BTreeSet::new();
         if matches!(record.preparation_path, PreparationPath::Clone { .. }) {
             hidden.insert(parking_dir(&record.root));
@@ -736,7 +738,7 @@ impl SessionViewStore {
             // Resolved now: a private directory may have been created (or
             // reached through a symbolic link) after the store was.
             hidden.extend(self.private_paths.iter().filter_map(|path| canonical(path).ok()));
-            let stores = |repos: &[&ViewRepository]| -> BTreeSet<PathBuf> {
+            let stores = |repos: &[&SubsetRepository]| -> BTreeSet<PathBuf> {
                 repos
                     .iter()
                     .filter_map(|repo| baseline.layouts.get(&repo.id))
@@ -760,24 +762,24 @@ impl SessionViewStore {
         self.state_dir.join("instances").join(format!("{id}.json"))
     }
 
-    fn lock_instance(&self, id: &str) -> Result<File, SessionViewError> {
+    fn lock_instance(&self, id: &str) -> Result<File, SessionSubsetError> {
         self.try_lock_instance(id)?.ok_or_else(|| {
-            SessionViewError::InvalidRequest(format!("instance {id} is already being prepared"))
+            SessionSubsetError::InvalidRequest(format!("instance {id} is already being prepared"))
         })
     }
 
-    fn try_lock_instance(&self, id: &str) -> Result<Option<File>, SessionViewError> {
+    fn try_lock_instance(&self, id: &str) -> Result<Option<File>, SessionSubsetError> {
         let path = self.state_dir.join("instances").join(format!("{id}.lock"));
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)
-            .map_err(|error| SessionViewError::io(format!("open {}", path.display()), error))?;
+            .map_err(|error| SessionSubsetError::io(format!("open {}", path.display()), error))?;
         match file.try_lock() {
             Ok(()) => Ok(Some(file)),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(SessionViewError::io(
+            Err(std::fs::TryLockError::Error(error)) => Err(SessionSubsetError::io(
                 format!("lock {}", path.display()),
                 error,
             )),
@@ -789,18 +791,18 @@ impl SessionViewStore {
 fn split_selection<'b>(
     baseline: &'b BaselineRecord,
     selection: &[String],
-) -> Result<(Vec<&'b ViewRepository>, Vec<&'b ViewRepository>), SessionViewError> {
+) -> Result<(Vec<&'b SubsetRepository>, Vec<&'b SubsetRepository>), SessionSubsetError> {
     let known: BTreeSet<&str> = baseline.repositories.iter().map(|r| r.id.as_str()).collect();
     let unknown: Vec<&String> =
         selection.iter().filter(|id| !known.contains(id.as_str())).collect();
     if !unknown.is_empty() {
-        return Err(SessionViewError::InvalidRequest(format!(
+        return Err(SessionSubsetError::InvalidRequest(format!(
             "baseline {} does not hold {unknown:?}",
             baseline.id
         )));
     }
     if selection.is_empty() {
-        return Err(SessionViewError::InvalidRequest(
+        return Err(SessionSubsetError::InvalidRequest(
             "the selection is empty".to_string(),
         ));
     }
@@ -812,23 +814,23 @@ fn split_selection<'b>(
 /// clone path, parked.
 fn verify_instance(
     root: &Path,
-    selected: &[&ViewRepository],
-    excluded: &[&ViewRepository],
+    selected: &[&SubsetRepository],
+    excluded: &[&SubsetRepository],
     path: &PreparationPath,
-) -> Result<(), SessionViewError> {
+) -> Result<(), SessionSubsetError> {
     verify_heads(root, selected.iter().copied())?;
     let parked =
-        parked_repositories(root).map_err(|error| SessionViewError::io("list parked", error))?;
+        parked_repositories(root).map_err(|error| SessionSubsetError::io("list parked", error))?;
     for repo in excluded {
         if std::fs::symlink_metadata(root.join(&repo.path)).is_ok() {
-            return Err(SessionViewError::Verification(format!(
+            return Err(SessionSubsetError::Verification(format!(
                 "excluded repository {} is still at {}",
                 repo.id, repo.path
             )));
         }
         let should_be_parked = matches!(path, PreparationPath::Clone { .. });
         if should_be_parked != parked.contains(&repo.id) {
-            return Err(SessionViewError::Verification(format!(
+            return Err(SessionSubsetError::Verification(format!(
                 "excluded repository {} is {}parked",
                 repo.id,
                 if should_be_parked { "not " } else { "" }
@@ -841,8 +843,8 @@ fn verify_instance(
 /// Each repository is at its path and its `HEAD` is its commit.
 fn verify_heads<'a>(
     root: &Path,
-    repositories: impl Iterator<Item = &'a ViewRepository>,
-) -> Result<(), SessionViewError> {
+    repositories: impl Iterator<Item = &'a SubsetRepository>,
+) -> Result<(), SessionSubsetError> {
     for repo in repositories {
         let dir = root.join(&repo.path);
         let output = std::process::Command::new("git")
@@ -851,11 +853,11 @@ fn verify_heads<'a>(
             .args(["rev-parse", "HEAD"])
             .reliable_output()
             .map_err(|error| {
-                SessionViewError::io(format!("git rev-parse in {}", dir.display()), error)
+                SessionSubsetError::io(format!("git rev-parse in {}", dir.display()), error)
             })?;
         let head = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !output.status.success() || head != repo.commit {
-            return Err(SessionViewError::Verification(format!(
+            return Err(SessionSubsetError::Verification(format!(
                 "repository {} at {} is at {:?}, not {}: {}",
                 repo.id,
                 repo.path,
@@ -872,7 +874,7 @@ fn verify_heads<'a>(
 fn run_recipe(
     root: &Path,
     descriptor: &WorkspaceStartingPointDescriptor,
-) -> Result<(), SessionViewError> {
+) -> Result<(), SessionSubsetError> {
     let recipe = &descriptor.inputs.recipe;
     for command in &recipe.commands {
         let Some((program, args)) = command.split_first() else {
@@ -883,9 +885,9 @@ fn run_recipe(
             .current_dir(root)
             .envs(&recipe.environment)
             .reliable_output()
-            .map_err(|error| SessionViewError::Recipe(format!("{command:?}: {error}")))?;
+            .map_err(|error| SessionSubsetError::Recipe(format!("{command:?}: {error}")))?;
         if !output.status.success() {
-            return Err(SessionViewError::Recipe(format!(
+            return Err(SessionSubsetError::Recipe(format!(
                 "{command:?} exited with {}: {}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
@@ -896,7 +898,7 @@ fn run_recipe(
 }
 
 /// An id is one path component of safe characters: ids name record files.
-fn check_id(id: &str) -> Result<(), SessionViewError> {
+fn check_id(id: &str) -> Result<(), SessionSubsetError> {
     let valid = !id.is_empty()
         && id != "."
         && id != ".."
@@ -904,7 +906,7 @@ fn check_id(id: &str) -> Result<(), SessionViewError> {
     if valid {
         Ok(())
     } else {
-        Err(SessionViewError::InvalidRequest(format!(
+        Err(SessionSubsetError::InvalidRequest(format!(
             "{id:?} is not a valid id"
         )))
     }
@@ -941,13 +943,13 @@ fn unique_suffix() -> String {
     format!("{}{nanos}", std::process::id())
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, SessionViewError> {
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, SessionSubsetError> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
-            .map_err(|error| SessionViewError::io(format!("parse {}", path.display()), error)),
+            .map_err(|error| SessionSubsetError::io(format!("parse {}", path.display()), error)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(SessionViewError::io(
+        Err(error) => Err(SessionSubsetError::io(
             format!("read {}", path.display()),
             error,
         )),
@@ -955,25 +957,26 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
 }
 
 /// Write `value` beside `path`, flush it, then rename it over `path`.
-fn write_atomically<T: Serialize>(path: &Path, value: &T) -> Result<(), SessionViewError> {
+fn write_atomically<T: Serialize>(path: &Path, value: &T) -> Result<(), SessionSubsetError> {
     use std::io::Write as _;
     let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|error| SessionViewError::io("encode record", error))?;
+        .map_err(|error| SessionSubsetError::io("encode record", error))?;
     let temporary = path.with_extension("json.tmp");
-    let mut file = File::create(&temporary)
-        .map_err(|error| SessionViewError::io(format!("create {}", temporary.display()), error))?;
+    let mut file = File::create(&temporary).map_err(|error| {
+        SessionSubsetError::io(format!("create {}", temporary.display()), error)
+    })?;
     file.write_all(&bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|error| SessionViewError::io(format!("write {}", temporary.display()), error))?;
+        .map_err(|error| SessionSubsetError::io(format!("write {}", temporary.display()), error))?;
     std::fs::rename(&temporary, path)
-        .map_err(|error| SessionViewError::io(format!("publish {}", path.display()), error))
+        .map_err(|error| SessionSubsetError::io(format!("publish {}", path.display()), error))
 }
 
-fn remove_file_if_present(path: &Path) -> Result<(), SessionViewError> {
+fn remove_file_if_present(path: &Path) -> Result<(), SessionSubsetError> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(SessionViewError::io(
+        Err(error) => Err(SessionSubsetError::io(
             format!("remove {}", path.display()),
             error,
         )),
@@ -997,23 +1000,23 @@ mod tests {
         fn name(&self) -> &str {
             "nested"
         }
-        fn capture_baseline(&self, _: &str, _: &Path) -> Result<Value, SessionViewError> {
+        fn capture_baseline(&self, _: &str, _: &Path) -> Result<Value, SessionSubsetError> {
             unreachable!()
         }
-        fn planned_instance_handle(&self, _: &Value, _: &str) -> Result<Value, SessionViewError> {
+        fn planned_instance_handle(&self, _: &Value, _: &str) -> Result<Value, SessionSubsetError> {
             unreachable!()
         }
         fn clone_instance(
             &self,
             _: &Value,
             _: &str,
-        ) -> Result<crate::ClonedInstance, SessionViewError> {
+        ) -> Result<crate::ClonedInstance, SessionSubsetError> {
             unreachable!()
         }
-        fn destroy_instance(&self, _: &Value) -> Result<(), SessionViewError> {
+        fn destroy_instance(&self, _: &Value) -> Result<(), SessionSubsetError> {
             unreachable!()
         }
-        fn release_baseline(&self, _: &Value) -> Result<(), SessionViewError> {
+        fn release_baseline(&self, _: &Value) -> Result<(), SessionSubsetError> {
             unreachable!()
         }
         fn private_copy_paths(&self, _: &Value) -> Vec<PathBuf> {
@@ -1036,7 +1039,7 @@ mod tests {
         let private = base.path().join("preparer-state");
         std::fs::create_dir_all(&private).unwrap();
         let provider = Arc::new(NestedCloneProvider(clone_root.clone()));
-        let store = SessionViewStore::new(base.path().join("views"), Some(provider))
+        let store = SessionSubsetStore::new(base.path().join("views"), Some(provider))
             .unwrap()
             .with_private_paths([private.clone()]);
         let baseline = BaselineRecord {

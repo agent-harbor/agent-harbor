@@ -1,9 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Path-subset session views: a sparse working tree of one repository of the
+//! Path-subset session subsets: a sparse working tree of one repository of the
 //! instance (`specs/Workspace-Repositories.md` § "Full workspace starting
-//! points and session views", "Path subsets of a repository (NSP6)";
+//! points and session subsets", "Path subsets of a repository (NSP6)";
 //! `specs/Named-Starting-Points.md` § "Monorepo path subsets (NSP6)").
 //!
 //! The repository's working tree is restricted with Git's own sparse
@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use ah_process_output::ReliableOutput;
 use serde::{Deserialize, Serialize};
 
-use crate::SessionViewError;
+use crate::SessionSubsetError;
 use crate::isolation::SelectionIsolation;
 
 /// The focus parking directory, relative to the session root.
@@ -39,7 +39,7 @@ pub fn focus_parking_dir(root: &Path) -> PathBuf {
     root.join(FOCUS_PARKING_DIR)
 }
 
-/// The path subset of one selected repository a session view holds.
+/// The path subset of one selected repository a session subset holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewPathFocus {
     /// The repository's id (one of the selection).
@@ -54,9 +54,9 @@ pub struct ViewPathFocus {
 pub fn refuse_enforced(
     focus: &ViewPathFocus,
     isolation: SelectionIsolation,
-) -> Result<(), SessionViewError> {
+) -> Result<(), SessionSubsetError> {
     if isolation == SelectionIsolation::Enforced {
-        return Err(SessionViewError::EnforcedPathIsolation {
+        return Err(SessionSubsetError::EnforcedPathIsolation {
             repository: focus.repository.clone(),
         });
     }
@@ -65,7 +65,7 @@ pub fn refuse_enforced(
 
 /// Check `focus`'s directories: non-empty, sorted, unique, each a relative
 /// `/`-separated path with no empty, `.`, `..` or `.git` component.
-pub fn check_focus(focus: &ViewPathFocus) -> Result<(), SessionViewError> {
+pub fn check_focus(focus: &ViewPathFocus) -> Result<(), SessionSubsetError> {
     let sorted_unique = focus.directories.windows(2).all(|pair| pair[0] < pair[1]);
     let bad: Vec<&String> = focus
         .directories
@@ -78,7 +78,7 @@ pub fn check_focus(focus: &ViewPathFocus) -> Result<(), SessionViewError> {
         })
         .collect();
     if focus.directories.is_empty() || !sorted_unique || !bad.is_empty() {
-        return Err(SessionViewError::InvalidRequest(format!(
+        return Err(SessionSubsetError::InvalidRequest(format!(
             "the path focus on {} names directories {:?} that are not sorted, unique paths \
              inside the repository (offending: {bad:?})",
             focus.repository, focus.directories
@@ -103,17 +103,17 @@ fn cone(directories: &[String]) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
 }
 
 /// Run `git -C dir args`; its stdout, or the failure with its stderr.
-fn git(dir: &Path, args: &[&str]) -> Result<String, SessionViewError> {
+fn git(dir: &Path, args: &[&str]) -> Result<String, SessionSubsetError> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
         .reliable_output()
         .map_err(|error| {
-            SessionViewError::io(format!("git {args:?} in {}", dir.display()), error)
+            SessionSubsetError::io(format!("git {args:?} in {}", dir.display()), error)
         })?;
     if !output.status.success() {
-        return Err(SessionViewError::Verification(format!(
+        return Err(SessionSubsetError::Verification(format!(
             "git {args:?} in {} failed ({}): {}",
             dir.display(),
             output.status,
@@ -130,7 +130,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, SessionViewError> {
 fn outside_cone(
     repository: &Path,
     directories: &[String],
-) -> Result<Vec<PathBuf>, SessionViewError> {
+) -> Result<Vec<PathBuf>, SessionSubsetError> {
     let (kept, leading) = cone(directories);
     let mut outside = Vec::new();
     for level in &leading {
@@ -139,15 +139,16 @@ fn outside_cone(
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                return Err(SessionViewError::io(
+                return Err(SessionSubsetError::io(
                     format!("list {}", dir.display()),
                     error,
                 ));
             }
         };
         for entry in entries {
-            let entry = entry
-                .map_err(|error| SessionViewError::io(format!("list {}", dir.display()), error))?;
+            let entry = entry.map_err(|error| {
+                SessionSubsetError::io(format!("list {}", dir.display()), error)
+            })?;
             let relative = level.join(entry.file_name());
             if level.as_os_str().is_empty() && entry.file_name() == ".git" {
                 continue;
@@ -171,7 +172,7 @@ pub fn apply_focus(
     root: &Path,
     repository: &Path,
     focus: &ViewPathFocus,
-) -> Result<(), SessionViewError> {
+) -> Result<(), SessionSubsetError> {
     check_focus(focus)?;
     let mut args = vec!["sparse-checkout", "set", "--cone", "--"];
     args.extend(focus.directories.iter().map(String::as_str));
@@ -181,11 +182,11 @@ pub fn apply_focus(
         let target = parked.join(&relative);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
-                SessionViewError::io(format!("create {}", parent.display()), error)
+                SessionSubsetError::io(format!("create {}", parent.display()), error)
             })?;
         }
         std::fs::rename(repository.join(&relative), &target).map_err(|error| {
-            SessionViewError::io(
+            SessionSubsetError::io(
                 format!("park {} of {}", relative.display(), focus.repository),
                 error,
             )
@@ -198,13 +199,13 @@ pub fn apply_focus(
 /// checkout is the focus's cone, Git reports no change to a tracked file
 /// (nothing shows as deleted), every focus directory is present and nothing
 /// lies outside the cone.
-pub fn verify_focus(repository: &Path, focus: &ViewPathFocus) -> Result<(), SessionViewError> {
+pub fn verify_focus(repository: &Path, focus: &ViewPathFocus) -> Result<(), SessionSubsetError> {
     let listed: Vec<String> = git(repository, &["sparse-checkout", "list"])?
         .lines()
         .map(str::to_string)
         .collect();
     if listed != focus.directories {
-        return Err(SessionViewError::Verification(format!(
+        return Err(SessionSubsetError::Verification(format!(
             "the sparse checkout of {} lists {listed:?}, not {:?}",
             focus.repository, focus.directories
         )));
@@ -214,7 +215,7 @@ pub fn verify_focus(repository: &Path, focus: &ViewPathFocus) -> Result<(), Sess
         &["status", "--porcelain=v1", "--untracked-files=no"],
     )?;
     if !status.trim().is_empty() {
-        return Err(SessionViewError::Verification(format!(
+        return Err(SessionSubsetError::Verification(format!(
             "Git reports changes to tracked files of {} after restricting it to {:?}: {}",
             focus.repository,
             focus.directories,
@@ -223,7 +224,7 @@ pub fn verify_focus(repository: &Path, focus: &ViewPathFocus) -> Result<(), Sess
     }
     for dir in &focus.directories {
         if !repository.join(dir).is_dir() {
-            return Err(SessionViewError::Verification(format!(
+            return Err(SessionSubsetError::Verification(format!(
                 "the focus directory {dir} of {} is missing",
                 focus.repository
             )));
@@ -231,7 +232,7 @@ pub fn verify_focus(repository: &Path, focus: &ViewPathFocus) -> Result<(), Sess
     }
     let outside = outside_cone(repository, &focus.directories)?;
     if !outside.is_empty() {
-        return Err(SessionViewError::Verification(format!(
+        return Err(SessionSubsetError::Verification(format!(
             "{} still holds {outside:?} outside its focus {:?}",
             focus.repository, focus.directories
         )));

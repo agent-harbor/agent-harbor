@@ -7,7 +7,7 @@
 use ah_domain_types::sandbox::{MatrixCell, SandboxKind, path_class_cell};
 use serde::{Deserialize, Serialize};
 
-use crate::SessionViewError;
+use crate::SessionSubsetError;
 
 /// Where the session runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,12 +52,12 @@ pub fn decide_selection_isolation(
     placement: ExecutorPlacement,
     backend: SandboxKind,
     host_os: &str,
-) -> Result<SelectionIsolation, SessionViewError> {
+) -> Result<SelectionIsolation, SessionSubsetError> {
     match placement {
         ExecutorPlacement::Developer => Ok(SelectionIsolation::Focus),
         ExecutorPlacement::Hosted => match path_class_cell(backend, host_os) {
             MatrixCell::Measured => Ok(SelectionIsolation::Enforced),
-            MatrixCell::Unmeasured => Err(SessionViewError::EnforcedIsolationUnavailable {
+            MatrixCell::Unmeasured => Err(SessionSubsetError::EnforcedIsolationUnavailable {
                 backend: backend.as_str().to_string(),
                 host_os: host_os.to_string(),
             }),

@@ -5,7 +5,7 @@
 //! descriptor's cache key changes with every semantic preparation input and
 //! with the tenant, and not with incidental paths
 //! (`specs/Workspace-Repositories.md` § "Full workspace starting points and
-//! session views": "Cache keys exclude incidental paths but include semantic
+//! session subsets": "Cache keys exclude incidental paths but include semantic
 //! preparation inputs and the tenant"). No mocks: pure values.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
