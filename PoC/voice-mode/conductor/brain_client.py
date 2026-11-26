@@ -103,13 +103,14 @@ class BrainClient:
         done.setdefault("elapsed", time.time() - started)
         return done
 
-    async def verdict(self, transcript, decisions, timeout=120.0):
+    async def verdict(self, transcript, decisions, timeout=120.0, open_items=()):
         """The call's final verdict (POST /v1/brain/verdict): {"status", "verdict", "elapsed", "error"?}."""
         import aiohttp
 
         session = await self._http()
         async with session.post(self.url + "/v1/brain/verdict",
-                                json={"name": self.name, "transcript": transcript, "decisions": decisions},
+                                json={"name": self.name, "transcript": transcript, "decisions": decisions,
+                                      "open": list(open_items)},
                                 timeout=aiohttp.ClientTimeout(total=timeout)) as r:
             if r.status != 200:
                 raise RuntimeError(f"brain {r.status}: {(await r.text())[:200]}")
@@ -139,8 +140,8 @@ class FakeBrainClient:
         self.verdicts = []  # what verdict() was asked with
         self.closed = False
 
-    async def verdict(self, transcript, decisions, timeout=120.0):
-        self.verdicts.append({"transcript": transcript, "decisions": decisions})
+    async def verdict(self, transcript, decisions, timeout=120.0, open_items=()):
+        self.verdicts.append({"transcript": transcript, "decisions": decisions, "open": list(open_items)})
         await asyncio.sleep(min(self.delay, 0.05))
         if isinstance(self.verdict_reply, BaseException):
             raise self.verdict_reply

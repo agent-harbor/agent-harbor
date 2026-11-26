@@ -94,6 +94,7 @@ class Snapshot:
     revision: str
     taken_at: str
     workspace: str
+    branch: str | None = None  # the checkout's branch; given, so the writer never guesses one
 
 
 @dataclass
@@ -242,7 +243,7 @@ def situation(session: Session, question: SessionQuestion, snap: Snapshot, *, ki
                         f"({question.header}); no work on it goes on until the user answers. "
                         f"Its manager, {session.manager or 'unknown'}, agreed to this call."),
             "what_happened": f"{qid}: {question.text}",
-            "repos": [{"name": snap.repo, "head": snap.revision,
+            "repos": [{"name": snap.repo, **({"branch": snap.branch} if snap.branch else {}), "head": snap.revision,
                        "note": f"read-only snapshot of {snap.workspace}, taken {snap.taken_at}"}],
             "sessions": [{"id": session.window, "agent": session.name, "state": f"waiting on question {qid}",
                           "task": f"the work in {session.cwd or snap.workspace}"}],
@@ -277,6 +278,11 @@ def write(client, record: dict, kind: str, count) -> Written:
     import writer  # noqa: PLC0415
 
     brief, markdown, _secs = writer.write_brief(client, record)
+    # The model's title may itself begin "Call brief:", which the template already writes (window 3a).
+    title = re.sub(r"^\s*call brief\s*:\s*", "", brief.title, flags=re.IGNORECASE)
+    if title != brief.title:
+        markdown = markdown.replace(f"# Call brief: {brief.title}", f"# Call brief: {title}", 1)
+        brief.title = title
     markdown = pl.with_plain(markdown, writer.write_plain(client, markdown, brief))
     summary, tokens, within, _attempts, _ = writer.write_summary(client, markdown, kind, count)
     return Written(markdown=markdown, summary=summary, tokens=tokens, within_limit=within)
@@ -296,6 +302,7 @@ def main(argv=None) -> int:
     ap.add_argument("--snapshot", required=True, help="the extracted read-only snapshot of its workspace")
     ap.add_argument("--repo", required=True)
     ap.add_argument("--revision", required=True)
+    ap.add_argument("--branch", help="the checkout's branch (git rev-parse --abbrev-ref HEAD)")
     ap.add_argument("--taken-at", required=True)
     ap.add_argument("--workspace", required=True, help="the live workspace's path (shown, never read)")
     ap.add_argument("--kind", choices=["call_request", "urgent"], default="call_request")
@@ -312,7 +319,7 @@ def main(argv=None) -> int:
         if question is None:
             raise SessionError(f"{session.window} does not wait on {opts.question}")
     snap = Snapshot(root=Path(opts.snapshot), repo=opts.repo, revision=opts.revision, taken_at=opts.taken_at,
-                    workspace=opts.workspace)
+                    workspace=opts.workspace, branch=opts.branch)
     record = situation(session, question, snap, kind=opts.kind, max_chars=opts.max_context)
     out = Path(opts.out)
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
