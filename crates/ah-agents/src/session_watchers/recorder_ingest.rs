@@ -514,6 +514,14 @@ impl TailNudges {
             if let Some(nudger) = self.by_path.get(path) {
                 nudger.nudge();
             }
+            // A SQLite store is written through its write-ahead log: a change
+            // of `<store>-wal` (or `-shm`) is a change of the store its
+            // watcher follows.
+            if let Some(nudger) =
+                sqlite_sidecar_database(path).and_then(|database| self.by_path.get(&database))
+            {
+                nudger.nudge();
+            }
         }
     }
 
@@ -7141,6 +7149,10 @@ async fn start_resumed_session(
                 OpenCodeSessionWatcher::new_pinned(path.clone(), session_id.clone())
                     .with_history_before(launch_started_at),
             );
+            // Nudged like every other followed source (`make_watcher`), so
+            // the continued store is not polled every 50 ms while the agent
+            // waits for input.
+            watcher.set_tail_wake(tails.wake_for(&path));
             let rx = match watcher.start(false).await {
                 Ok(rx) => rx,
                 Err(error) => {
@@ -16084,6 +16096,94 @@ mod tests {
         #[serial_test::parallel(env)]
         async fn an_idle_followed_session_costs_no_wakeups_through_the_daemon() -> Result<()> {
             an_idle_followed_session_costs_no_wakeups(true).await
+        }
+
+        /// IDLE4(a), the shared SQLite stores (`specs/AHR-Event-Fusion.md` §
+        /// "Tail wakeups", "Scope"): a recording following its session in
+        /// OpenCode's shared store while the agent waits for input costs
+        /// nothing on a clock either. The store's watcher waits for the
+        /// nudge discovery's watch gives when the store changes (OpenCode
+        /// writes in WAL mode, so the change is usually the `-wal` sidecar's),
+        /// not on a 50 ms poll that re-runs the session's queries. A turn the
+        /// agent writes afterwards is forwarded at once, woken by the nudge:
+        /// the watcher's fallback here is longer than the test.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn an_idle_followed_opencode_store_costs_no_wakeups() -> Result<()> {
+            const IDLE: Duration = Duration::from_secs(3);
+            const PROMPT: Duration = Duration::from_millis(1500);
+            let log = RecorderIngestTestLog::new("tail-wakeups-opencode-store")?;
+            let fixture = OpenCodeSqliteFixture::new()?;
+            // OpenCode writes its store in WAL mode; the pragma answers the
+            // mode it set.
+            let mode: String = fixture
+                .conn
+                .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                .context("switch the store to WAL")?;
+            anyhow::ensure!(mode.eq_ignore_ascii_case("wal"), "journal mode {mode}");
+            let before = chrono::Utc::now().timestamp_millis() - 60_000;
+            fixture.session("ses_ours", None, None, before)?;
+            fixture.turn("ses_ours", "msg_0", "HISTORY", before)?;
+            let plan = fixture
+                .plan(&["--session", "ses_ours"])?
+                .with_agent_pid(Some(std::process::id()))
+                .with_tail_fallback(Duration::from_secs(60));
+            let stats = plan.discovery_stats();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut events =
+                spawn_recorder_session_watcher(AgentType::OpenCode, plan, stop.clone())
+                    .context("OpenCode has a recorder watcher")?;
+            first_pass(&stats).await?;
+            let now = chrono::Utc::now().timestamp_millis() + 1;
+            fixture.turn("ses_ours", "msg_1", "FIRST", now)?;
+            let first = next_message(&mut events, Duration::from_secs(8)).await;
+            // The store is followed, the nudge of the first write is taken,
+            // discovery's confirmation walk runs, and the session goes idle.
+            tokio::time::sleep(DISCOVERY_CONFIRM_WALK_DELAY + Duration::from_secs(1)).await;
+            let tail_before = stats.tail_wakeups();
+            let ticks_before = stats.forwarder_wakeups();
+            let passes_before = stats.passes();
+            #[cfg(target_os = "linux")]
+            let reads_before = read_syscalls();
+            tokio::time::sleep(IDLE).await;
+            let tail = stats.tail_wakeups() - tail_before;
+            let ticks = stats.forwarder_wakeups() - ticks_before;
+            let passes = stats.passes() - passes_before;
+            #[cfg(target_os = "linux")]
+            let reads = read_syscalls().zip(reads_before).map(|(after, before)| after - before);
+            #[cfg(not(target_os = "linux"))]
+            let reads: Option<u64> = None;
+            let written_at = std::time::Instant::now();
+            fixture.turn("ses_ours", "msg_2", "SECOND", now + 1)?;
+            let second = next_message(&mut events, Duration::from_secs(8)).await;
+            let second_after = written_at.elapsed();
+            log.append(format!(
+                "first={first:?} idle: tail_wakeups={tail} forwarder_wakeups={ticks} \
+                 discovery_passes={passes} \
+                 read_syscalls={reads:?} second={second:?} after {second_after:?}"
+            ))?;
+            stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                first.as_deref() == Some("FIRST"),
+                "our session in the store was not followed: {first:?}; {}",
+                log.failure_hint()
+            );
+            // A 50 ms poll wakes 60 times in 3 s and runs the session's
+            // queries each time.
+            anyhow::ensure!(
+                tail <= 2 && ticks <= 2 && passes <= 2 && reads.is_none_or(|reads| reads < 20),
+                "an idle followed OpenCode store cost {tail} watcher wakeups, {ticks} forwarder \
+                 wakeups, {passes} discovery passes and {reads:?} reads in {IDLE:?}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                second.as_deref() == Some("SECOND") && second_after < PROMPT,
+                "a turn written to the idle store was not forwarded promptly: {second:?} after \
+                 {second_after:?}; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
         }
 
         /// `specs/AHR-Event-Fusion.md` § "Discovery wakeups", "the index of

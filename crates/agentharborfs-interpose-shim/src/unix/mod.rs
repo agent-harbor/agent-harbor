@@ -742,6 +742,27 @@ struct RemoteHandle {
 static REMOTE_HANDLE_MAP: std::sync::LazyLock<Mutex<HashMap<c_int, RemoteHandle>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The kernel's working directory of this process, by the raw `getcwd`
+/// syscall (the libc function is hooked).
+#[cfg(target_os = "linux")]
+fn kernel_cwd() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = [0u8; 4096];
+    // SAFETY: the kernel writes at most `buf.len()` bytes, NUL-terminated.
+    let n = unsafe { libc::syscall(libc::SYS_getcwd, buf.as_mut_ptr(), buf.len()) };
+    if n <= 0 {
+        return None;
+    }
+    let text = CStr::from_bytes_until_nul(&buf).ok()?;
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(text.to_bytes()));
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kernel_cwd() -> Option<PathBuf> {
+    None
+}
+
 /// Per-process directory file descriptor mapping
 #[derive(Clone, Debug)]
 struct DirfdMapping {
@@ -759,9 +780,18 @@ impl DirfdMapping {
         // `close(2)` at process exit. The launcher sets PWD to the sandbox
         // working directory; fall back to "/" if a caller supplied a relative
         // or missing value.
+        //
+        // The mapping can be created before this process's environment is
+        // readable (a hook reached from the loader's own initialization), so
+        // a missing PWD falls back to the kernel's cwd, read with the raw
+        // syscall on Linux (no libc wrapper, so no hook re-entry). Without
+        // it every relative path of a process started in the workspace
+        // resolved against "/" (`open("f")` became `/f`, outside the
+        // workspace).
         let cwd = std::env::var_os("PWD")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
+            .or_else(kernel_cwd)
             .unwrap_or_else(|| PathBuf::from("/"));
         Self {
             cwd,
@@ -1960,8 +1990,42 @@ fn initialize() {
                 );
                 std::process::exit(1);
             }
+            if bound_launch_requested() {
+                fail_closed_unbound(&err);
+            }
         }
     }
+}
+
+/// Whether the launcher asked for this process to be bound to a branch
+/// (`AGENTHARBORFS_BRANCH_ID`): `ah branch exec` and `ah sandbox` start a
+/// bound process that way.
+fn bound_launch_requested() -> bool {
+    std::env::var_os(ENV_BRANCH_ID).is_some_and(|value| !value.is_empty())
+}
+
+/// A process its launcher asked to bind could not be bound (the daemon could
+/// not be reached, does not hold the branch, or refused the bind). It is
+/// never served from the source or another branch instead: the hooks are
+/// enabled with no daemon connection, so every mediated filesystem call
+/// fails (`EIO`) rather than falling through to the host
+/// (`specs/CLI/snapshot.md` § `ah branch exec`, "Binding fails closed";
+/// `specs/AgentHarborFS/AgentHarborFS.md` § Interpose). Read-only opens of
+/// system-immutable paths (the Nix store, the loader's libraries) still pass
+/// through, so the process can report the failure.
+fn fail_closed_unbound(err: &str) {
+    let line = format!(
+        "agentharborfs-interpose-shim: {err}; this process is not bound to its branch, so its \
+         filesystem calls fail instead of reaching the source\n"
+    );
+    // SAFETY: a plain write(2) of a byte buffer we own to stderr, before the
+    // hooks are enabled.
+    let _ = unsafe { libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len()) };
+    // Never fall back to native calls for this process: `send_request` sees
+    // no stream and fails each request.
+    EVER_CONNECTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    stackable_hooks::enable_auto_propagation();
+    stackable_hooks::enable_hooks();
 }
 
 fn is_enabled() -> bool {
@@ -2492,9 +2556,20 @@ fn attempt_handshake(
                         "failed to bind current process to branch {}: {}",
                         branch_id_str, err
                     ));
-                    // Don't fail the handshake if branch binding fails
+                    // Binding fails closed: a process whose branch the daemon
+                    // does not hold, or refuses to bind it to, must not be
+                    // served from the default branch or the host
+                    // (`specs/AgentHarborFS/AgentHarborFS.md` § Interpose).
+                    return Err(format!(
+                        "the AgentHarborFS daemon at '{}' did not bind this process to branch {}: {}",
+                        socket_display, branch_id_str, err
+                    ));
                 }
             }
+        } else {
+            return Err(format!(
+                "{ENV_BRANCH_ID} is not valid UTF-8, so no branch can be bound"
+            ));
         }
     }
 
@@ -4668,7 +4743,27 @@ mod interpose {
             return true;
         }
 
+        // A process `ah branch exec` bound to an interpose branch is isolated
+        // from its source only: everything outside the workspace is the
+        // host's (`specs/CLI/snapshot.md` § `ah branch exec`, "The binding is
+        // filesystem isolation only"). Its launcher says so, and those paths
+        // are served natively, with the host's identities, rather than
+        // through the daemon (whose descriptors for them are placeholders or
+        // copies, so a component-by-component `openat` walk that checks
+        // `fstat` against `fstatat`, as `ah`'s own log directory does, saw
+        // a different directory).
+        if host_paths_outside_workspace() && !is_agentharborfs_workspace_path(&normalized_path) {
+            return true;
+        }
+
         false
+    }
+
+    /// Whether the launcher declared every path outside the workspace the
+    /// host's (`AGENTHARBORFS_INTERPOSE_HOST_OUTSIDE_WORKSPACE=1`, set by
+    /// `ah branch exec`; never by a sandbox, which confines those paths).
+    fn host_paths_outside_workspace() -> bool {
+        std::env::var_os("AGENTHARBORFS_INTERPOSE_HOST_OUTSIDE_WORKSPACE").is_some_and(|v| v == "1")
     }
 
     /// Return whether a path belongs to a launcher-owned native temp/cache root.
@@ -4929,6 +5024,7 @@ mod interpose {
         // host inode the daemon would have opened anyway — just
         // without the IPC round-trip.
         let path_str = resolved_path.to_string_lossy();
+        log_message(&format!("open: resolved to {path_str}"));
         if should_fastpath_open(&path_str, flags) {
             log_message(&format!(
                 "fast-path: passing through read-only system open of {} to libc",
@@ -5179,6 +5275,34 @@ mod interpose {
         let _ = stackable_hooks::call_real!(close, fd);
     }
 
+    /// `EPERM` when a bound process asks to start an image the shim cannot
+    /// load into (`ah_unix_image`): it would run unbound and write into the
+    /// source (`specs/CLI/snapshot.md` § `ah branch exec`, "A bound process
+    /// cannot start an image the shim cannot load into"). `requested` is the
+    /// path the process named, for the diagnostic; `target` the file the
+    /// kernel would execute. `None` for an unbound process, and for an image
+    /// the kernel should decide on (an unreadable one included).
+    fn refuse_unloadable_image(requested: &CStr, target: &CStr) -> Option<c_int> {
+        if !super::bound_launch_requested() {
+            return None;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let target = Path::new(std::ffi::OsStr::from_bytes(target.to_bytes()));
+        let unloadable = ah_unix_image::shim_cannot_load(target).ok()??;
+        let line = format!(
+            "agentharborfs-interpose-shim: refusing to start {}: {unloadable}\n",
+            requested.to_string_lossy()
+        );
+        log_message(line.trim_end());
+        let _ = stackable_hooks::call_real!(
+            write,
+            libc::STDERR_FILENO,
+            line.as_ptr().cast(),
+            line.len()
+        );
+        Some(libc::EPERM)
+    }
+
     /// The path `execve` runs (see [`backstore_exec_path`]).
     fn exec_target(candidate: CString) -> CString {
         candidate
@@ -5289,10 +5413,18 @@ mod interpose {
                     candidate.to_string_lossy()
                 ));
                 let exec_path = exec_target(candidate);
+                if let Some(errno) = refuse_unloadable_image(c_path, &exec_path) {
+                    unsafe { set_errno(errno) };
+                    return -1;
+                }
                 let rc = stackable_hooks::call_next!(exec_path.as_ptr(), argv, envp);
                 if unsafe { get_errno() } != libc::ENOENT {
                     return rc;
                 }
+            }
+            if let Some(errno) = refuse_unloadable_image(c_path, c_path) {
+                unsafe { set_errno(errno) };
+                return -1;
             }
 
             stackable_hooks::call_next!(path, argv, envp)
@@ -5314,10 +5446,18 @@ mod interpose {
                     candidate.to_string_lossy()
                 ));
                 let exec_path = exec_target(candidate);
+                if let Some(errno) = refuse_unloadable_image(c_path, &exec_path) {
+                    unsafe { set_errno(errno) };
+                    return -1;
+                }
                 let rc = stackable_hooks::call_next!(exec_path.as_ptr(), argv);
                 if unsafe { get_errno() } != libc::ENOENT {
                     return rc;
                 }
+            }
+            if let Some(errno) = refuse_unloadable_image(c_path, c_path) {
+                unsafe { set_errno(errno) };
+                return -1;
             }
 
             stackable_hooks::call_next!(path, argv)
@@ -5338,10 +5478,16 @@ mod interpose {
                     candidate.to_string_lossy()
                 ));
                 let exec_path = exec_target(candidate);
+                if let Some(errno) = refuse_unloadable_image(c_path, &exec_path) {
+                    return errno;
+                }
                 let rc = stackable_hooks::call_next!(pid, exec_path.as_ptr(), file_actions, attrp, argv, envp);
                 if rc != libc::ENOENT {
                     return rc;
                 }
+            }
+            if let Some(errno) = refuse_unloadable_image(c_path, c_path) {
+                return errno;
             }
 
             stackable_hooks::call_next!(pid, path, file_actions, attrp, argv, envp)

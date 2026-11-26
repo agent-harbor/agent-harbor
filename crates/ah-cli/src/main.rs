@@ -362,7 +362,11 @@ fn main() -> Result<()> {
         if let Some(failed) = error.downcast_ref::<ah_cli::cloud::commands::CloudCommandFailed>() {
             use std::io::Write as _;
             if failed.json {
-                let _ = writeln!(std::io::stdout(), "{}", failed.to_json());
+                // A command that already printed its answer (`land`'s report)
+                // prints no second JSON document.
+                if !failed.answered {
+                    let _ = writeln!(std::io::stdout(), "{}", failed.to_json());
+                }
                 let _ = std::io::stdout().flush();
             } else {
                 let _ = writeln!(std::io::stderr(), "Error: {failed}");
