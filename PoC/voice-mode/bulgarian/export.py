@@ -187,6 +187,11 @@ def build_export(stt_run: dict, tts_runs: list[dict], rt_run: dict | None, fetch
             "raw": raw, "derived": derive(raw, draws)}
 
 
+def cell(s: str) -> str:
+    """A table cell's text, with the condition separator `|` escaped (GFM tables)."""
+    return s.replace("|", "\\|")
+
+
 def fmt_ci(v, c) -> str:
     return "–" if v is None else f"{v:.3f} ({c[0]:.3f}–{c[1]:.3f})" if c else f"{v:.3f}"
 
@@ -206,7 +211,7 @@ def markdown(export: dict, stem: str) -> str:
              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for c, f in d["conditions"].items():
         m, x, e, s = f["mono"], f["mix"], f["en"], f[fixture.SECONDARY_SET]
-        lines.append(f"| `{c}` | {fmt_ci(m.get('cer'), m.get('cer_ci95'))} | {fmt_ci(x.get('cer'), x.get('cer_ci95'))} | "
+        lines.append(f"| `{cell(c)}` | {fmt_ci(m.get('cer'), m.get('cer_ci95'))} | {fmt_ci(x.get('cer'), x.get('cer_ci95'))} | "
                      f"{fmt_ci(m.get('wer'), m.get('wer_ci95'))} | {fmt_ci(x.get('wer'), x.get('wer_ci95'))} | "
                      f"{fmt_ci(x.get('identifier_recall'), x.get('identifier_recall_ci95'))} | "
                      f"{fmt_ci(x.get('identifier_cyrillic_share'), x.get('identifier_cyrillic_share_ci95'))} | "
@@ -220,7 +225,7 @@ def markdown(export: dict, stem: str) -> str:
     lines += ["", "## Factor contrasts (a − b, paired)", "", "| contrast | Δ CER (70 bg) | Δ id recall (B-mix) |",
               "| --- | --- | --- |"]
     for k, v in d["paired"]["factors"].items():
-        lines.append(f"| {k} | {fmt_ci(v['cer_bg'], v['cer_bg_ci95'])} | "
+        lines.append(f"| {cell(k)} | {fmt_ci(v['cer_bg'], v['cer_bg_ci95'])} | "
                      f"{fmt_ci(v['identifier_recall_mix'], v['identifier_recall_mix_ci95'])} |")
     lines += ["", "## TTS on m4's CPU", "",
               "| voice | licence | commercial | download | RTF p10 / p50 / p90 | m4 load (median) | round-trip CER B-mono "
@@ -252,7 +257,8 @@ def main(argv=None) -> int:
     export = build_export(load(a.stt_run), [load(p) for p in a.tts_run],
                           load(a.roundtrip_run) if a.roundtrip_run else None, load(a.fetch))
     stem = Path(a.out)
-    stem.with_suffix(".json").write_text(json.dumps(export, indent=1, ensure_ascii=False) + "\n")
+    # Compact: the raw records make an indented export exceed the repo's 1 MB file limit.
+    stem.with_suffix(".json").write_text(json.dumps(export, ensure_ascii=False, separators=(",", ":")) + "\n")
     stem.with_suffix(".md").write_text(markdown(export, stem.name))
     print(f"wrote {stem}.json and {stem}.md")
     return 0
