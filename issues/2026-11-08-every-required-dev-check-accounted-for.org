@@ -176,3 +176,98 @@
    are gone; what is left is the contended-host class this ledger describes at
    length, and it is a different set of tests each run, which is the signature
    of that class rather than of a defect.
+
+* Updated, 2026-11-24: four required checks died on two hosts' resource guards, and none of them judged the tree
+
+  First required-gate reading recorded since 2026-11-09 — this file, the
+  five-red file and the four-Rust-failures file were all last touched on
+  2026-11-08 or 2026-11-09, while PR #663 stayed open for another fifteen
+  days. Head =f4d59a0d8db=; =Deploy sites= run 45300517862 complete, =Nix CI=
+  45300517864 and =CI= 45300517689 still running when this was read.
+
+  | required context                      | 2026-11-08 | now                               |
+  |---------------------------------------+------------+-----------------------------------|
+  | lint                                  | failure    | *success*                         |
+  | webui                                 | success    | success                           |
+  | Build package \vert x86_64-linux      | in flight  | *success*                         |
+  | Build package \vert aarch64-darwin    | success    | success                           |
+  | Build devshell \vert aarch64-darwin   | success    | success                           |
+  | Build devshell \vert x86_64-linux     | success    | *failure* — host disk guard       |
+  | Deploy Docs site                      | failure    | failure — *different cause*: 12 GiB memory cap |
+  | Deploy WebUI                          | success    | *failure* — host disk guard       |
+  | Deploy Website                        | success    | *failure* — host disk guard       |
+  | Rust tests                            | in flight  | no verdict yet; darwin shard red  |
+
+  So =lint= and =Build package | x86_64-linux= closed, and three checks that
+  were *green* two weeks ago went red without the code changing. All four reds
+  failed in the same step, =Setup Nix=, and none of them is a verdict on the
+  change: each carries a host annotation saying so in its own words.
+
+** Two guards, not one, and the floor is per job
+
+   | required context                  | runner              | host                | guard                                                        | exit | Setup Nix |
+   |-----------------------------------+---------------------+---------------------+--------------------------------------------------------------+------+-----------|
+   | Deploy Docs site                  | =garm-c57t64qp1dyc= | =nixos-ci-bare-001= | 12 GiB memory cap, kernel OOM-killed 1 process               |  137 |   6.7 min |
+   | Deploy WebUI                      | =garm-erajmmq1zbsx= | =nixos-ci-bare-002= | pool at *6.5 GiB* free, guard floor 9 GiB                    |  143 |  21.4 min |
+   | Build devshell \vert x86_64-linux | =garm-clrqcgfssut1= | =nixos-ci-bare-002= | pool at *9.0 GiB* free, guard floor 9 GiB                    |  143 |  28.0 min |
+   | Deploy Website                    | =garm-yqj9cdmf7zut= | =nixos-ci-bare-002= | pool at *10.4 GiB* free, guard floor *21 GiB*                |  143 |  30.1 min |
+
+   The memory one, verbatim:
+
+   #+begin_quote
+   nixos-ci-bare-001: this job reached 12 GiB memory cap and the kernel
+   OOM-killed 1 process(es) in it. A `Killed` or exit 137 above is that, not a
+   crash: the job needs less memory (fewer parallel builds, e.g. nix
+   --max-jobs/--cores, cargo -j) or a larger runner.
+   #+end_quote
+
+   And the disk one:
+
+   #+begin_quote
+   nixos-ci-bare-002: the runner pool zfs_root/root/var/lib/incus-storage has
+   6.5 GiB free (guard floor 9 GiB), so the host stopped this job, the largest
+   writer on the pool, before the disk filled. This is an infrastructure
+   failure, not a verdict on the change: re-run the job.
+   #+end_quote
+
+   Three things worth reading off that table rather than inferring.
+
+   - *The guard floor differs between jobs on the same host* — 9 GiB for two of
+     them and 21 GiB for =Deploy Website= — so the floor is declared per job,
+     not per host. =Deploy Website= was stopped at 10.4 GiB free, which would
+     have passed the other two jobs' floor.
+   - *The disk guard is doing its job.* It stopped the largest writer instead
+     of letting the pool fill, which is what turned previous occurrences of
+     this into ENOSPC mid-compile with no attribution. The failure is
+     legible precisely because the guard fired.
+   - *Only the memory one has an in-repo lever.* Its own message names it:
+     fewer parallel builds in the step (=nix --max-jobs= / =--cores=) for the
+     deploy workflows' =Setup Nix=. The three disk stops are operator state on
+     =nixos-ci-bare-002= — this repository cannot free that pool, and the
+     annotation's own remedy is "re-run the job".
+
+** =Rust tests= has no verdict, and the darwin shard is red on its own tests
+
+   The aggregate had not reported when this was read. Of its shards:
+
+   | shard                                 | verdict | where                                            |
+   |---------------------------------------+---------+--------------------------------------------------|
+   | =Rust tests \vert aarch64-darwin (1/1)= | failure | =Run library-unit tests (shard 1/1)=, exit 100, 57 min on =m3-agent-harbor-002= |
+   | =Rust tests \vert x86_64-linux (1/1)=   | pending | --                                               |
+   | =Rust tests \vert windows-x64 (1/1)=    | pending | --                                               |
+
+   Exit 100 in the test step is =nextest= reporting failures, so this one is
+   the tree or the contended-host class, not a guard. *Which cases failed
+   cannot be read yet*: run 45300517689 has not completed, so
+   =gh run view --job … --log= answers "logs will be available when it is
+   complete". That is the next thing to read, against the four already named in
+   [[file:2026-11-09-four-rust-test-failures-block-the-promotion-gate.org]].
+
+** What this changes about the campaign's posture
+
+   The gate cannot currently be read as a statement about the promotion. Six of
+   the ten are settled green, one is genuinely red on tests, and three died on
+   one host's disk. Re-running the three is free of code work and is what their
+   annotations ask for, but it is worth doing only once =nixos-ci-bare-002='s
+   pool is above the highest floor any of these jobs declares — 21 GiB — or the
+   re-run spends two scarce runners to produce the same annotation.
