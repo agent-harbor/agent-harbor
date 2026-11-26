@@ -239,7 +239,7 @@ const SYNTAX_TEXT = [
 ];
 const LANES = Array.from({ length: 12 }, (_, i) => `--lane-${i + 1}`);
 /** The `:root` tokens that are layout, not colour: the same in every theme. */
-const NOT_THEMED = /^--(card-|content-|center-column-|window-)/;
+const NOT_THEMED = /^--(card-|content-|center-column-|window-|motion-)/;
 /** Derived tokens, one rule for every theme: the syntax colours are the command line's. */
 const DERIVED = /^--syntax-/;
 
@@ -367,6 +367,10 @@ function pairs(): Pair[] {
   );
   all(['--text-inverse'], ['--brand-primary'], 4.5);
   all(['--action-primary-text'], ['--action-primary', '--action-primary-hover'], 4.5);
+  // The bell's count pill (InputRequiredIndicator): its numeral on the amber
+  // fill, and the bell glyph itself (an icon: 3:1) on the bars.
+  all(['--text-on-waiting'], ['--status-waiting-fill'], 4.5);
+  all(['--status-waiting'], ['--surface-chrome', '--surface-page'], 3);
   all(
     STATES.map(s => `--status-${s}-text`),
     STATUS_SURFACES,

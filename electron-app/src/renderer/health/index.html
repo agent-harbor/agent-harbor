@@ -140,11 +140,10 @@
         clip: rect(0 0 0 0);
         white-space: nowrap;
       }
-      @media (prefers-reduced-motion: reduce) {
-        * {
-          transition: none !important;
-          animation: none !important;
-        }
+      /* Motion off (ui.motion, Design-System.md § Motion): main.tsx marks the root. */
+      [data-motion='off'] * {
+        transition: none !important;
+        animation: none !important;
       }
     </style>
   </head>

@@ -628,7 +628,7 @@ export interface StartBackgroundProcessOptions
   layout?: BackgroundProcessLayout;
   /** Defaults to `app.getPath('userData')`. */
   userDataDir?: string;
-  /** Defaults to `longVersionString`. */
+  /** Defaults to `appVersionString` (`app-version.ts`). */
   appVersion?: string;
   statusDependencies?: Partial<BackgroundProcessStatusDependencies>;
 }

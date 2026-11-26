@@ -72,7 +72,8 @@ use uuid::Uuid;
 
 use crate::output_matchers::{
     AgentOutputMatcher, AntiGravityOutputMatcher, ClaudeCodeOutputMatcher, CodexOutputMatcher,
-    GooseOutputMatcher, GrokOutputMatcher, MessageBuffer, strip_ansi_codes,
+    GooseOutputMatcher, GrokOutputMatcher, MessageBuffer, MinimaxCodeOutputMatcher,
+    strip_ansi_codes,
 };
 
 /// A detected agent message with metadata.
@@ -243,6 +244,7 @@ impl AgentMessageDetector {
             AgentType::Codex => Box::new(CodexOutputMatcher::new()),
             AgentType::Goose => Box::new(GooseOutputMatcher::new()),
             AgentType::Grok => Box::new(GrokOutputMatcher::new()),
+            AgentType::MinimaxCode => Box::new(MinimaxCodeOutputMatcher::new()),
             AgentType::AntiGravity => Box::new(AntiGravityOutputMatcher::new()),
             _ => {
                 // For unknown agent types, use a generic matcher that doesn't

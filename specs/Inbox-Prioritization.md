@@ -7,7 +7,7 @@
 > (milestones M0 to M2 and M4 of
 > `milestones/2026-10-14-Inbox-Prioritization.milestones.org`). Option names,
 > the recency boost, the four priority levels and the no-money UI rule were decided
-> on 2026-10-13; keeping a cache warm through a fork is under investigation
+> on 2026-10-13 (the money rule amended on 2026-11-25, WUI-AREQ1); keeping a cache warm through a fork is under investigation
 > ([Keeping the cache warm](#keeping-the-cache-warm-experimental)).
 
 ## Overview
@@ -65,12 +65,16 @@ manager's **draft answer** is shown on the item once it exists
   set; this document only adds a timing mode.
 - Extending a cache lifetime by provider configuration, such as asking Claude Code
   for a 1-hour cache. That is the agent's launch configuration, not inbox behavior.
-- Showing money (operator's decision of 2026-10-13, recorded product-wide as
-  [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)).
-  Provider prices are API prices, and what a subscriber pays is not their sum; a
-  separate plan will estimate the value a subscription delivers. Until then the
-  UI shows time left, never a cost, and the stake below is an internal ranking
-  weight only.
+- Showing money on inbox items (operator's decision of 2026-10-13). Provider
+  prices are API prices, and what a subscriber pays is not their sum, so the
+  inbox shows time left, never a cost, and the stake below is an internal
+  ranking weight only. The product-wide rule this became,
+  [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1), was amended by the
+  operator on 2026-11-25: where a cost matters, money is shown in
+  subscription-equivalent dollars, the estimate of what a subscriber pays that
+  the separate plan delivered
+  ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+  The inbox's signal stays time.
 
 ## Inbox Items
 

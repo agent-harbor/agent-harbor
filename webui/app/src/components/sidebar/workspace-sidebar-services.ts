@@ -100,8 +100,6 @@ export interface WorkspaceSidebarServices {
   inboxPriority?: (sessionId: string) => SessionPriority | undefined;
   /** The clock that paces the Active branches' re-sorting and dates the History rows; default `Date.now`. */
   now?: () => number;
-  /** The tree's reads a fixture serves because the server lacks their route. */
-  mocked?: () => string[];
   /**
    * The search box's query mirrored in the page URL as `?q=`, so a filtered
    * history survives a reload, can be bookmarked and follows back/forward

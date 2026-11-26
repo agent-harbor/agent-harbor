@@ -27,6 +27,12 @@
 #   AH_BIN=/usr/bin/ah scripts/assert-ah-webui-embedded.sh
 #   AH_WEBUI_PORT=18099 scripts/assert-ah-webui-embedded.sh ./result/bin/ah
 #
+# On macOS the first launch's unified log (syspolicyd, XProtect, amfid) is
+# printed after the "First launch took" line; AH_WEBUI_FIRST_LAUNCH_LOG=0 turns
+# that off and =1 turns it on elsewhere (tests), and
+# AH_WEBUI_FIRST_LAUNCH_LOG_FILE also saves all of it to a file. See "First
+# launch" below.
+#
 # Exit status: 0 if the WebUI is served from embedded assets; non-zero otherwise.
 
 set -euo pipefail
@@ -48,6 +54,12 @@ MAX_WAIT_SECS="${AH_WEBUI_MAX_WAIT_SECS:-120}"
 # Bound on the first launch of the binary (see "First launch" below). Its longest
 # observed duration is about 43 s, on macOS.
 FIRST_LAUNCH_MAX_SECS="${AH_WEBUI_FIRST_LAUNCH_MAX_SECS:-180}"
+# Whether to capture the unified log of the first launch: auto (on macOS only),
+# 1 or 0. And where to save all of it, besides the excerpt printed here.
+FIRST_LAUNCH_LOG="${AH_WEBUI_FIRST_LAUNCH_LOG:-auto}"
+FIRST_LAUNCH_LOG_FILE="${AH_WEBUI_FIRST_LAUNCH_LOG_FILE:-}"
+# How many lines of the capture the job log shows; the saved file has them all.
+FIRST_LAUNCH_LOG_SHOWN_LINES=400
 
 log() { echo "[assert-webui] $*"; }
 die() {
@@ -172,6 +184,67 @@ show_server_diagnostics() {
   fi
 }
 
+# The unified log of the first launch's window, from the processes that assess
+# a new executable on macOS: syspolicyd (Gatekeeper's policy daemon and its
+# com.apple.syspolicy* subsystems), XProtect (its service and scanner
+# processes, whatever their capitalisation), amfid (code signature validation,
+# which an ad-hoc signature goes through), and any message naming the binary.
+# This is the evidence NT1 waits on: whether one of them spends the 35-46 s the
+# first launch takes on the release runners
+# (issues/2026-11-22-the-macos-release-webui-check-counts-a-slow-first-launch-and-hides-the-servers-log.org).
+# `log show` reads the persisted log; an administrator needs no root for it. A
+# missing `log` or a refusal is reported and never fails the check, which is
+# about the embedded WebUI. Predicate syntax: log(1), "PREDICATE-BASED
+# FILTERING", and
+# https://developer.apple.com/documentation/os/logging/viewing_log_messages.
+first_launch_log_wanted() {
+  case "${FIRST_LAUNCH_LOG}" in
+  1) return 0 ;;
+  0) return 1 ;;
+  *) [ "$(uname -s 2>/dev/null)" = "Darwin" ] ;;
+  esac
+}
+
+# show_first_launch_log START END: print (and save) the capture of that window,
+# both local times as 'YYYY-MM-DD HH:MM:SS', the form `log show --start` takes.
+show_first_launch_log() {
+  local start="$1" end="$2" out="${TEST_HOME}/first-launch-unified.log" err="${TEST_HOME}/first-launch-unified.err"
+  local binary_path="${AH_BIN}" predicate rc=0 lines
+  if [ -x "${AH_BIN}" ]; then
+    binary_path="$(cd "$(dirname "${AH_BIN}")" && pwd -P)/$(basename "${AH_BIN}")"
+  fi
+  predicate='process == "syspolicyd" OR subsystem BEGINSWITH "com.apple.syspolicy"'
+  predicate+=' OR process BEGINSWITH[c] "xprotect" OR subsystem CONTAINS[c] "xprotect"'
+  predicate+=" OR process == \"amfid\" OR eventMessage CONTAINS \"${binary_path}\""
+  # The executable, not this script's own log() function.
+  local log_command
+  log_command="$(type -P log 2>/dev/null || true)"
+  if [ -z "${log_command}" ]; then
+    log "First launch unified log unavailable: no 'log' command on this host; continuing."
+    return 0
+  fi
+  bounded 120 "${log_command}" show --style compact --info --start "${start}" --end "${end}" \
+    --predicate "${predicate}" >"${out}" 2>"${err}" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    log "First launch unified log unavailable: 'log show' exited with status ${rc}: $(head -c 300 "${err}" 2>/dev/null | tr '\n' ' '); continuing."
+    return 0
+  fi
+  lines="$(wc -l <"${out}" | tr -d ' ')"
+  echo "--- unified log of the first launch, ${start} to ${end} (syspolicyd, XProtect, amfid, ${binary_path}; ${lines} lines) ---"
+  head -n "${FIRST_LAUNCH_LOG_SHOWN_LINES}" "${out}"
+  if [ "${lines}" -gt "${FIRST_LAUNCH_LOG_SHOWN_LINES}" ]; then
+    echo "--- (${FIRST_LAUNCH_LOG_SHOWN_LINES} of ${lines} lines shown${FIRST_LAUNCH_LOG_FILE:+; all of them in ${FIRST_LAUNCH_LOG_FILE}}) ---"
+  fi
+  echo "--- end of the first launch's unified log ---"
+  if [ -n "${FIRST_LAUNCH_LOG_FILE}" ]; then
+    {
+      echo "# log show --style compact --info --start '${start}' --end '${end}' --predicate '${predicate}'"
+      cat "${out}"
+    } >"${FIRST_LAUNCH_LOG_FILE}" 2>/dev/null ||
+      log "Could not save the first launch's unified log to ${FIRST_LAUNCH_LOG_FILE}; continuing."
+  fi
+}
+
 log "Using ah binary: ${AH_BIN}"
 
 # First launch. The probe below both selects how the server is started (`server
@@ -190,6 +263,8 @@ log "Using ah binary: ${AH_BIN}"
 # spawn, after it. Bounded, because a launch that never finishes must fail the
 # check rather than hang the job.
 log "First launch: '${AH_BIN} server start --help' (bounded at ${FIRST_LAUNCH_MAX_SECS}s)..."
+# One second of margin before the window, for the 1 s resolution of --start.
+first_launch_wall_start="$(date -v-1S '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date -d '-1 second' '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date '+%Y-%m-%d %H:%M:%S')"
 first_launch_start=${SECONDS}
 "${AH_CMD[@]}" server start --help >"${FIRST_LAUNCH_OUT}" 2>&1 &
 FIRST_LAUNCH_PID=$!
@@ -199,6 +274,9 @@ while kill -0 "${FIRST_LAUNCH_PID}" 2>/dev/null; do
     FIRST_LAUNCH_PID=""
     echo "--- first launch output ---" >&2
     cat "${FIRST_LAUNCH_OUT}" >&2 2>/dev/null || true
+    if first_launch_log_wanted; then
+      show_first_launch_log "${first_launch_wall_start}" "$(date '+%Y-%m-%d %H:%M:%S')" >&2
+    fi
     die "first launch of ${AH_BIN} ('server start --help') did not finish within ${FIRST_LAUNCH_MAX_SECS}s"
   fi
   sleep 0.2
@@ -207,6 +285,12 @@ first_launch_status=0
 wait "${FIRST_LAUNCH_PID}" || first_launch_status=$?
 FIRST_LAUNCH_PID=""
 log "First launch took $((SECONDS - first_launch_start))s (exit status ${first_launch_status})."
+if first_launch_log_wanted; then
+  # Two seconds of margin after the window: an assessment may log its verdict
+  # just after the process it assessed has run.
+  sleep 2
+  show_first_launch_log "${first_launch_wall_start}" "$(date '+%Y-%m-%d %H:%M:%S')"
+fi
 
 # Use `server start --no-access-point-loop` so WEBUI_PID tracks the foreground
 # server process rather than the thin `ah webui` launcher which forks and exits.

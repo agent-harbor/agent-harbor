@@ -43,6 +43,7 @@ pub mod agent_screen_collector;
 pub mod browser_page_collector;
 pub mod desktop_input;
 pub(crate) mod displacement;
+pub(crate) mod exec_in_place;
 pub(crate) mod isolated;
 
 /// Declare that this process exits once the daemon it runs returns, so the
@@ -53,9 +54,10 @@ pub fn this_process_exits_after_the_daemon() {
     shutdown::this_process_exits_after_the_daemon();
 }
 pub mod footprint;
-pub(crate) mod handover;
+pub mod handover;
 pub mod hub_database;
 pub mod idle;
+pub mod launchd_start;
 mod live_runners;
 pub mod modes;
 pub(crate) mod nofile;
@@ -68,6 +70,10 @@ pub(crate) mod startup_progress;
 pub mod status;
 pub mod test_run_binding;
 pub mod upgrade;
+// The activation coordinator's fork of an overlapping successor: not on
+// macOS, where activation hands over in place (`exec_in_place`).
+#[cfg(not(target_os = "macos"))]
+pub(crate) mod upgrade_overlap;
 pub mod vault_sync_startup;
 
 pub use activate::{

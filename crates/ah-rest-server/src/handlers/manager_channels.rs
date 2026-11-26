@@ -48,6 +48,14 @@ pub struct ManagerStatusResponse {
     pub channels_count: usize,
     /// Whether the evaluation scheduler runs, and why not.
     pub evaluation: crate::evaluation_scheduler::EvaluationStatus,
+    /// The organization the Manager runs for: the caller's.
+    #[serde(default)]
+    pub tenant: String,
+    /// The executor an unpinned Manager session runs on (`manager.executor`);
+    /// absent when the standard selection decides
+    /// (`specs/Manager-Agent.md` FM-AREQ51).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
 }
 
 /// A channel entry returned to the client (credentials masked).
@@ -256,10 +264,17 @@ pub async fn get_status(
         .list(&tenant_ctx)
         .await
         .map_err(|e| map_store_error(None, e))?;
+    // The caller's own Manager, installed now when the tenant has none yet.
+    let tenant = tenant_ctx.org_id().as_str();
+    crate::manager_fresh_spawn::ensure_installed(&state, tenant).await;
     Ok(Json(ManagerStatusResponse {
         online: true,
         channels_count: channels.len(),
-        evaluation: crate::evaluation_scheduler::evaluation_status(&state),
+        evaluation: crate::evaluation_scheduler::evaluation_status(
+            &crate::manager_fresh_spawn::state_of_tenant(&state, tenant),
+        ),
+        tenant: tenant.to_string(),
+        executor: state.config.manager_executor.clone(),
     }))
 }
 

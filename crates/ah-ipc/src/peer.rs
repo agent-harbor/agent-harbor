@@ -69,6 +69,24 @@ pub enum SandboxAttestation {
     Unknown(String),
 }
 
+/// Whether this process itself runs inside a sandbox: on macOS, under a
+/// Seatbelt profile (`sandbox_check` on its own pid, the same check the peer
+/// attestation makes). `Unknown` on other platforms, where no caller needs it.
+pub fn this_process_sandbox_attestation() -> SandboxAttestation {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: geteuid cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        macos::attest(uid, i32::try_from(std::process::id()).ok())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        SandboxAttestation::Unknown(
+            "this process's own sandbox is attested on macOS only".to_string(),
+        )
+    }
+}
+
 /// Whether a peer is signed like this process. See
 /// [`PeerProcess::code_signature_attestation`].
 #[derive(Debug, Clone, PartialEq, Eq)]

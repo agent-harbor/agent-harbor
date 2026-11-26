@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-15
+last_updated: 2026-11-26
 ---
 
 # Issue-Hunting Campaigns
@@ -10,8 +10,11 @@ last_updated: 2026-11-15
 > and
 > [FBAL-AREQ10](Fleet-Balance.md#fbal-areq10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. Started by the
-> `backlog.hunt` remedy ([Backlog-Remedies.md](Backlog-Remedies.md#6-hunt)) or by
-> hand with [`ah fleet hunt`](../CLI/fleet.md#ah-fleet-hunt).
+> triggers the fleet manager sets up with the operator
+> ([Backlog-Remedies.md → Hunt](Backlog-Remedies.md#6-hunt),
+> [`ah-lib/guides/Issue-Hunting-Triggers.md`](../../ah-lib/guides/Issue-Hunting-Triggers.md))
+> or by hand with [`ah fleet hunt`](../CLI/fleet.md#ah-fleet-hunt); no
+> remedy starts one on its own (_amended 2026-11-26_).
 
 ## Summary
 
@@ -140,7 +143,9 @@ down.
 
 ## Choosing a campaign
 
-When `backlog.hunt` fires for a pool, it picks the workspace and the kind:
+When a campaign starts without its workspace or kind given (a trigger or
+`ah fleet hunt start` that leaves them to Agent Harbor), it picks them
+(_amended 2026-11-26_: it was the `backlog.hunt` remedy that started it):
 
 1. **Workspace.** Among managed workspaces whose work fits the pool and that have
    not opted out, the one with the highest expected yield. That yield is the
@@ -156,9 +161,10 @@ When `backlog.hunt` fires for a pool, it picks the workspace and the kind:
 3. **Scope.** The scope units, seeded as the campaign's open items, are the
    subsystem's spec sections, modules or user stories, ordered as each kind
    describes above.
-4. **Budget.** The campaign's share of the hunt budget
-   ([Backlog-Remedies.md → Who acts](Backlog-Remedies.md#who-acts)), in
-   session-hours.
+4. **Budget.** The budget of the execution profile its trigger runs under,
+   or `--budget`, in session-hours; without either,
+   `fleet.balance.hunt.campaign-budget` (default `8`) (_amended
+   2026-11-26_: the fleet-wide hunt budget is removed).
 
 > [!NOTE]
 > The budget is also what keeps campaigns inside an account's usage window. The

@@ -62,6 +62,7 @@ use ah_connectivity::control_messages::{AttachErr, AttachOk, ControlMessage};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::format::Record;
 
+use crate::recording_tail::RecordingTail;
 use crate::session_adoption::RecordedLifecycle;
 use ah_domain_types::session_handle::SessionName;
 use ah_rest_api_contract::{
@@ -858,10 +859,11 @@ struct Sent {
     /// status, whether it was ended, the session's identity, and its upgrade
     /// marks.
     registration: Option<RegistrationKey>,
-    /// The length of the local `events.ahr` and its record count when it
-    /// was last read: a live session whose file has not grown is not read
-    /// again.
-    seen: Option<(u64, u64)>,
+    /// How far the session's local `events.ahr` has been read, and what it
+    /// said: each pass reads only what the recording gained since
+    /// (`specs/Process-Memory-Bounds.md` PMB-AREQ1). It describes the file,
+    /// not the connection, so a new connection keeps it.
+    tail: RecordingTail,
     /// A registration of this session failed and is being retried: the
     /// first failure of the streak was logged at WARN, the repeats are DEBUG,
     /// and the next success says it recovered (`specs/Fleet-Observability.md`
@@ -890,7 +892,6 @@ struct Sent {
 fn forget_connection(sent: &mut HashMap<String, Sent>) {
     for entry in sent.values_mut() {
         entry.registration = None;
-        entry.seen = None;
     }
 }
 
@@ -1279,29 +1280,6 @@ fn untrack_settled(inner: &Inner) {
     });
 }
 
-/// Read the records of a session's local `events.ahr`. A record still being
-/// written makes the read fail; the next pass reads it whole.
-fn read_records(path: &Path) -> Result<Vec<Record>, String> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    ah_recorder::AhrReader::new(path)
-        .and_then(|mut reader| reader.read_all_records())
-        .map_err(|err| format!("read {}: {err}", path.display()))
-}
-
-/// What a session's own events say of how it stands.
-fn recorded_lifecycle(records: &[Record]) -> RecordedLifecycle {
-    let events: Vec<ah_rest_api_contract::SessionEvent> = records
-        .iter()
-        .filter_map(|record| match record {
-            Record::AgentEvent(event) => serde_json::from_slice(&event.payload).ok(),
-            _ => None,
-        })
-        .collect();
-    RecordedLifecycle::from_events(&events)
-}
-
 /// The daemon's start stopped the session less than `window` ago and its
 /// recorder may still return: its recording is not finalized yet.
 fn awaits_adoption(recorded: &RecordedLifecycle, window: Duration) -> bool {
@@ -1509,9 +1487,9 @@ fn server_lost_session(
         reregistrations = outbox.reregistrations,
         "the server does not know the session; registering it again"
     );
-    // With `acked` back at 0 the next pass reads the recording again:
-    // `pay_session`'s `unchanged` holds only while `acked` covers every
-    // record last read.
+    // With `acked` back at 0 the next pass sends the recording again from its
+    // first record, batch by batch (`RecordingTail::read` starts over at the
+    // file's first block).
     outbox.acked = 0;
     if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
         warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
@@ -1547,28 +1525,15 @@ async fn pay_session(
     let events = ah_rest_server::ahr_events::events_ahr_path(&inner.recordings_dir, session_id);
     let live = lock(&inner.live).contains(session_id);
     let len = std::fs::metadata(&events).map(|meta| meta.len()).unwrap_or(0);
-    // Nothing new to upload: a session whose recording has not grown since
-    // everything in it was acknowledged needs no read this pass (an ended one
-    // uses what the last read said of it).
-    let unchanged = (live || sent.recorded.is_some())
-        && sent.seen.is_some_and(|(seen_len, seen_records)| {
-            seen_len == len && outbox.acked >= seen_records
-        });
-    let records = if unchanged {
-        Vec::new()
-    } else {
-        match read_records(&events) {
-            Ok(records) => {
-                sent.seen = Some((len, records.len() as u64));
-                sent.recorded = Some(recorded_lifecycle(&records));
-                records
-            }
-            Err(err) => {
-                debug!(session_id = %session_id, error = %err, "the recording is not readable yet");
-                return Pass::Done;
-            }
-        }
-    };
+    // Read only the blocks the recording gained since the last pass, one at a
+    // time; a block still being written waits for the next pass. Reading the
+    // whole recording each pass held all of it in memory, half a gigabyte for
+    // a long session every half second (PMB-AREQ1, AH-MEM-CAP).
+    if let Err(err) = sent.tail.catch_up(&events, len) {
+        debug!(session_id = %session_id, error = %err, "the recording is not readable yet");
+        return Pass::Done;
+    }
+    sent.recorded = Some(sent.tail.lifecycle().clone());
     // A session the daemon cannot describe is still registered (AD-AREQ1),
     // bare: no host, agent or description. `local_record` says which.
     let described = inner.local.describe(session_id).await;
@@ -1659,17 +1624,21 @@ async fn pay_session(
         }
     }
 
-    // Step 1: upload the records past the server's acknowledgement.
-    let total = if unchanged {
-        outbox.acked
-    } else {
-        records.len() as u64
-    };
+    // Step 1: upload the records past the server's acknowledgement, a batch
+    // at a time, each read from the blocks that hold it.
+    let total = sent.tail.records();
     while outbox.acked < total {
-        let start = outbox.acked as usize;
-        let end = (start + inner.config.batch_records).min(records.len());
+        let start = outbox.acked;
+        let end = start.saturating_add(inner.config.batch_records as u64).min(total);
+        let batch = match sent.tail.read(&events, start, end) {
+            Ok(batch) => batch,
+            Err(err) => {
+                debug!(session_id = %session_id, error = %err, "the recording is not readable yet");
+                return Pass::Done;
+            }
+        };
         let mut frames = Vec::new();
-        for (offset, record) in records[start..end].iter().enumerate() {
+        for (offset, record) in batch.iter().enumerate() {
             // A record's sequence number on the server is its ordinal in the
             // session's recording (1-based), and the server checks that an
             // agent event carries it. The local `event_idx` is the daemon's own
@@ -1677,7 +1646,7 @@ async fn pay_session(
             // itself is sent unchanged.
             let mut record = upstream_record(record);
             if let Record::AgentEvent(event) = &mut record {
-                event.event_idx = u32::try_from(start + offset + 1).unwrap_or(u32::MAX);
+                event.event_idx = u32::try_from(start + offset as u64 + 1).unwrap_or(u32::MAX);
             }
             let mut bytes = Vec::new();
             if let Err(err) = record.write_to(&mut bytes) {
@@ -1689,7 +1658,7 @@ async fn pay_session(
         }
         let body = RecordingAppendRequest {
             frames,
-            last_event_seq: end as u64,
+            last_event_seq: end,
         };
         let result = with_timeout(
             inner,
@@ -1700,7 +1669,7 @@ async fn pay_session(
             Ok(answer) => {
                 // The server holds every record up to `end` (ones it had are
                 // dropped by its high-water mark).
-                outbox.acked = answer.acknowledged_seq.max(end as u64).min(total);
+                outbox.acked = answer.acknowledged_seq.max(end).min(total);
                 end_upload_streak(sent, session_id, server, outbox.acked);
                 if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, &outbox) {
                     warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
@@ -2826,14 +2795,18 @@ impl LocalSessions for AppStateLocalSessions {
     }
 
     async fn describe(&self, session_id: &str) -> Option<DirectSessionRegistration> {
-        let view = ah_rest_server::handlers::sessions::get_session(
-            axum::Extension(ah_local_db::TenantContext::default()),
-            axum::extract::State(self.state.clone()),
-            axum::extract::Path(session_id.to_string()),
+        // The registration uses only the record's fields: the view without
+        // the prompt-cache estimate, whose first read of a session decodes its
+        // whole recording. This runs on every upload pass, and for a session
+        // of 913 MB that was gigabytes each time (AH-MEM-CAP, bare-001).
+        let view = ah_rest_server::handlers::sessions::session_view(
+            &self.state,
+            &ah_local_db::TenantContext::default(),
+            session_id,
+            ah_rest_server::handlers::sessions::SessionDetail::Registration,
         )
         .await
-        .ok()?
-        .0;
+        .ok()?;
         let (handle, replace) = own_handle(&self.state, session_id).await;
         let mut registration = registration_of(
             &view.session,
@@ -3571,6 +3544,37 @@ mod tests {
             "only the ordinary DELETE tells the parent; {}",
             hint()
         );
+    }
+
+    /// AH-MEM-CAP (bare-001, 2026-11-25): describing a session for its
+    /// registration, which the upstream does on every upload pass, reads no
+    /// history. Before, it took the API's view of the session, whose
+    /// prompt-cache estimate reads the whole history the first time: for a
+    /// 913 MB recording that was a full decode, about 2 GB, each time a pass
+    /// found the estimate not yet installed. The tracker staying unhydrated
+    /// shows that nothing read it.
+    #[tokio::test]
+    async fn describing_a_session_for_its_registration_reads_no_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = server_state(dir.path(), "local").await;
+        let tenant = ah_local_db::TenantContext::default();
+        let record = ah_local_db::SessionRecord::new("s-long", "running", "2026-11-06T08:00:00Z");
+        ah_local_db::SessionStore::for_database(&local.db, &tenant)
+            .insert(&record)
+            .await
+            .expect("the launch writes its row");
+        let sessions = AppStateLocalSessions {
+            state: local.clone(),
+            host: Some("build-07".to_string()),
+        };
+        let described = sessions.describe("s-long").await.expect("the session is described");
+        assert_eq!(described.status, SessionStatus::Running);
+        assert_eq!(
+            local.cache_warmth.hydrated_warmth("s-long"),
+            None,
+            "describing the session read its history for the cache-warmth estimate"
+        );
+        assert_eq!(local.cache_warmth.queued_hydrations(), 0);
     }
 
     /// SH-AREQ1: a session launched here with `--name` (its row asks for the

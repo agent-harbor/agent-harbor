@@ -48,6 +48,8 @@ unnecessary since native Windows builds work and CI can use Windows runners.
 
 - [x] Native Rust compilation on Windows ARM64/x64 via MSVC + Clang
 - [x] Electron packaging targets: `build-electron-windows-x64`, `build-electron-windows-nsis`, `build-electron-windows-msi`
+      (2026-11-25: the NSIS installer and its `-nsis` recipes were dropped; the MSI
+      is the only Windows installer, MSI1 (b), Zahary Karadjov)
 - [x] CLI and AgentHarborFS WinFSP host binaries build natively
 
 ## W3. Windows packaging (CLI, AgentHarborFS, Electron)
@@ -90,7 +92,8 @@ bundled under `resources/cli/`.
       `win-unpacked/resources/cli/` payload when a real build exists)
 - [x] CI workflow `build-windows` job in `.github/workflows/release.yml`
       (tag-push job: bootstraps the DIY env, builds NSIS + MSI installers,
-      post-signs with Azure Artifact Signing when the secret is configured,
+      signs every binary inside electron-builder with Azure Artifact Signing
+      when the secret is configured (post-build signing retired 2026-11-25, MSI4 (a)),
       uploads `electron-windows-x64`; wired into `publish` and
       `dry-run-summary`)
 - [x] `ah.exe` actually compiles for `x86_64-pc-windows-msvc`

@@ -6,12 +6,14 @@
 // @refresh reload
 import { createHandler, StartServer } from '@solidjs/start/server';
 
-import { themeBootScript } from '@agent-harbor/webui-shared/lib/ui-settings';
+import { motionBootScript, themeBootScript } from '@agent-harbor/webui-shared/lib/ui-settings';
 
-// The saved theme (`ui.theme`) on the root before the first paint: a classic
-// script in the head runs before the body is drawn, so the page never shows
-// the default theme first (specs/Design-System/Themes.md).
-const THEME_BOOT = themeBootScript();
+// The saved theme (`ui.theme`) and motion (`ui.motion`, `ui.motionSpeed`) on
+// the root before the first paint: a classic script in the head runs before
+// the body is drawn, so the page never shows the default theme first
+// (specs/Design-System/Themes.md) and nothing animates against the user's
+// motion choice (Design-System.md, "Motion").
+const BOOT = themeBootScript() + motionBootScript();
 
 export default createHandler(() => (
   <StartServer
@@ -22,7 +24,7 @@ export default createHandler(() => (
           <meta name="viewport" content="width=device-width, initial-scale=1" />
           <title>Agent Harbor</title>
           <link rel="icon" href="/favicon.ico" />
-          <script innerHTML={THEME_BOOT} />
+          <script innerHTML={BOOT} />
           {assets}
         </head>
         <body>

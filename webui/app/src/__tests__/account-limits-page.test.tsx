@@ -420,6 +420,35 @@ describe('the account limits page', () => {
     }
   });
 
+  it("focuses the fragment's card where the browser has no `scrollIntoView` (AL7)", async () => {
+    // jsdom has no `Element.prototype.scrollIntoView`: the page's queued
+    // scroll used to throw from its microtask (an unhandled error that failed
+    // the run). It must skip the scroll and still focus the card.
+    expect(typeof Element.prototype.scrollIntoView).not.toBe('function');
+    const errors: unknown[] = [];
+    const onWindowError = (event: ErrorEvent) => errors.push(event.error);
+    const onProcessError = (error: unknown) => errors.push(error);
+    document.defaultView!.addEventListener('error', onWindowError);
+    process.on('uncaughtException', onProcessError);
+    try {
+      answer = () =>
+        json(200, {
+          now_ms: Date.now(),
+          accounts: [account(), { ...account(), account_id: 'claude:work-b', name: 'work-b' }],
+        });
+      renderPage('/#claude%3Awork-b');
+      await settle();
+
+      const target = screen.getByTestId('account-limits-card-claude-work-b');
+      expect(target.getAttribute('data-focused')).toBe('true');
+      expect(document.activeElement).toBe(target);
+      expect(errors).toEqual([]);
+    } finally {
+      document.defaultView!.removeEventListener('error', onWindowError);
+      process.off('uncaughtException', onProcessError);
+    }
+  });
+
   it('refreshes a card: posts with the WebUI header, follows the stream, words a 409 (AL11b)', async () => {
     renderPage();
     await settle();

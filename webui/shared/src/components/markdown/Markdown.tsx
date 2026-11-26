@@ -21,6 +21,7 @@ import { createEffect, createMemo, createUniqueId, onCleanup, type JSX } from 's
 import createDOMPurify from 'dompurify';
 
 import { renderMarkdownToSafeHtml } from './render-markdown.js';
+import { scrollIntoView } from '../../lib/motion.js';
 
 export interface MarkdownProps {
   /** Markdown source. Treated as untrusted. */
@@ -99,7 +100,7 @@ function scrollToFragment(root: HTMLElement, href: string): void {
   if (!id) return;
   const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id;
   const target = root.querySelector<HTMLElement>(`#${escaped}`);
-  target?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  scrollIntoView(target, { block: 'nearest' });
 }
 
 /**

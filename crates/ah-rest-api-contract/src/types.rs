@@ -9860,6 +9860,23 @@ pub struct AutocompleteResponse {
     /// Matching commands (present when `"commands"` type requested)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<AutocompleteCommand>>,
+    /// The workspace terms' ghost text: what every term shares after the
+    /// query, then the rest of the shortest (present with `workspace-terms`).
+    #[serde(
+        rename = "workspaceTermsGhost",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_terms_ghost: Option<AutocompleteGhost>,
+}
+
+/// The two parts of a completion's ghost text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AutocompleteGhost {
+    pub shared: String,
+    pub shortest: String,
 }
 
 /// A workspace in the catalog (`specs/Workspace-Repositories.md` "Identity").

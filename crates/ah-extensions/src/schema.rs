@@ -17,6 +17,11 @@ use ah_domain_types::McpTransportType;
 use ah_domain_types::egress_host::{MAX_BROKER_REF_COMPONENT_LEN, is_valid_broker_ref_component};
 use serde::{Deserialize, Serialize};
 
+use crate::connector_capability::{
+    CapabilityClass, ConnectorCapability, capabilities_in_bundle, connector_capability,
+    is_read_tier_class,
+};
+
 /// Errors returned by the Extra parser, loader, and resolver.
 #[derive(thiserror::Error, Debug)]
 pub enum ExtraError {
@@ -525,6 +530,16 @@ pub enum OptionType {
     /// string as written; a consumer converts it where it needs a number (a
     /// schedule's `every`, for example).
     Duration,
+    /// A structured JSON value, validated against the option's `schema`
+    /// (`specs/Extensions.md` §"Options & Schema-Driven Dialogs", `json`).
+    ///
+    /// Only the declaration is built for an Extension's `[[options]]`: a
+    /// connector's `escalate` condition names one (`legal_folder_ids`), and
+    /// its value is read from a trusted scope by the server. It has no string
+    /// form, so it takes no `default`, is never resolved for
+    /// `${options.<key>}` interpolation, and `ah extensions options --set`
+    /// refuses it until that path is built.
+    Json,
 }
 
 impl OptionType {
@@ -539,6 +554,7 @@ impl OptionType {
             OptionType::Enum => "enum",
             OptionType::SecretRef => "secret-ref",
             OptionType::Duration => "duration",
+            OptionType::Json => "json",
         }
     }
 }
@@ -622,6 +638,28 @@ pub struct ExtraOption {
     /// Extra to resolve.
     #[serde(default)]
     pub required: bool,
+
+    /// The JSON Schema (draft 2020-12) a `json` option's value must satisfy.
+    /// Declared only on a `json` option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Value>,
+}
+
+impl ExtraOption {
+    /// Whether this is a `json` option whose `schema` declares an array of
+    /// strings (`{ type = "array", items = { type = "string" } }`), the shape
+    /// a connector's `escalate` condition reads its list from.
+    pub fn is_string_array_json(&self) -> bool {
+        self.option_type == OptionType::Json
+            && self.schema.as_ref().is_some_and(|schema| {
+                schema.get("type").and_then(serde_json::Value::as_str) == Some("array")
+                    && schema
+                        .get("items")
+                        .and_then(|items| items.get("type"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("string")
+            })
+    }
 }
 
 /// The operating model a Workspace Template configures
@@ -1029,13 +1067,6 @@ pub const SAAS_CONNECTOR_CATEGORY: &str = "saas-connector";
 /// [`SAAS_CONNECTOR_CATEGORY`].
 pub const DEPARTMENT_PRESET_CATEGORY: &str = "department-preset";
 
-/// The request categories a write-gated connector tool may route its approval
-/// to (`specs/Department-SaaS-Connectors.md` §"Read-Only Default vs.
-/// Write-Gated Tool Policies"). A closed subset of the
-/// `RequestCategory` vocabulary owned by `ah-org-context`.
-pub const CONNECTOR_APPROVAL_CATEGORIES: &[&str] =
-    &["spend.approve", "publication.approve", "legal.approve"];
-
 /// The `forbidden_tools` entry that forbids every tool the connector does not
 /// list in `read_only_tools` (`mercury-brex-treasury` is read-only at the
 /// protocol floor).
@@ -1075,7 +1106,7 @@ fn is_slug(token: &str) -> bool {
 /// more dot-separated object keys (`$.amount_usd`, `$.invoice.total`). No
 /// array indexes, wildcards, filters or recursive descent, so the extracted
 /// amount is one unambiguous value.
-fn is_amount_field_path(path: &str) -> bool {
+pub(crate) fn is_amount_field_path(path: &str) -> bool {
     path.strip_prefix("$.").is_some_and(|keys| {
         !keys.is_empty()
             && keys.split('.').all(|key| {
@@ -1084,21 +1115,115 @@ fn is_amount_field_path(path: &str) -> bool {
     })
 }
 
+/// One `read_only_tools` entry of a `[connector_policy]`: a tool that runs in
+/// the session's own connector server when its effect is `unattended`
+/// (`specs/Department-SaaS-Connectors.md` § "The manifest rule").
+///
+/// Written as a table `{ tool, capability, artifact_dir? }`. A bare tool name
+/// is refused with an error naming the table form: the capability is what the
+/// workspace policy decides the call by, so an entry without one has no
+/// consent rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReadOnlyToolEntry {
+    /// The tool name (`xero.reports.profit_and_loss`).
+    pub tool: String,
+    /// The registered connector capability of class `read` or `local`
+    /// ([`crate::connector_capability`]).
+    pub capability: String,
+    /// The workspace-relative directory a held read's proposal is written to.
+    /// Absent, `departments/<department>/inbox/<extension name>/reads`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadOnlyToolTable {
+    tool: String,
+    capability: String,
+    #[serde(default)]
+    artifact_dir: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ReadOnlyToolEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EntryVisitor;
+        impl<'de> serde::de::Visitor<'de> for EntryVisitor {
+            type Value = ReadOnlyToolEntry;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a read_only_tools table { tool, capability, artifact_dir? }")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, tool: &str) -> Result<Self::Value, E> {
+                Err(E::custom(format!(
+                    "read_only_tools entry \"{tool}\" is a bare tool name; write it as a table \
+                     {{ tool = \"{tool}\", capability = \"<a read or local capability>\" }}"
+                )))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let table = ReadOnlyToolTable::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(ReadOnlyToolEntry {
+                    tool: table.tool,
+                    capability: table.capability,
+                    artifact_dir: table.artifact_dir,
+                })
+            }
+        }
+        deserializer.deserialize_any(EntryVisitor)
+    }
+}
+
+impl ReadOnlyToolEntry {
+    /// The registry entry of [`capability`](Self::capability), or `None` for
+    /// a name the registry does not hold (refused by validation).
+    pub fn capability_entry(&self) -> Option<&'static ConnectorCapability> {
+        connector_capability(&self.capability)
+    }
+}
+
+/// One `escalate` condition of a write-gated rule (decision O): when the
+/// call targets an object the operator listed, the server selects the
+/// stricter `capability` in place of the rule's
+/// ([`crate::capability::select_capability`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityEscalation {
+    /// The argument that identifies the target, with the grammar of
+    /// `amount_field` (`$.folder_id`).
+    pub field: String,
+    /// A declared `json` option whose schema is an array of strings
+    /// (`legal_folder_ids`), read only from a scope the agent cannot write.
+    pub in_option: String,
+    /// The capability selected when the condition matches. It refines the
+    /// rule's capability, directly or through a chain of `refines`.
+    pub capability: String,
+}
+
 /// One `write_gated_tools` entry of a `[connector_policy]`: a tool the Connector
 /// Tool Gateway intercepts and turns into an Approval Proposal instead of
 /// executing (`specs/Department-SaaS-Connectors.md` §"Read-Only Default vs.
-/// Write-Gated Tool Policies").
+/// Write-Gated Tool Policies", § "The manifest rule").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "WriteGatedToolRuleDocument")]
 pub struct WriteGatedToolRule {
     /// The tool name (`stripe.refunds.create`).
     pub tool: String,
-    /// The request category whose escalation chain approves the proposal: one
-    /// of [`CONNECTOR_APPROVAL_CATEGORIES`].
-    pub approval_category: String,
+    /// The registered connector capability of the call
+    /// ([`crate::connector_capability`]). Its bundle is the request category
+    /// whose escalation chain decides the proposal
+    /// ([`approval_category`](Self::approval_category)).
+    pub capability: String,
     /// The field of the tool-call arguments carrying the monetary amount the
     /// role's spend envelope is checked against, as `$.<key>[.<key>…]`
-    /// (`$.amount_usd`). Absent when the tool has no monetary amount.
+    /// (`$.amount_usd`). Present exactly when the capability takes the amount
+    /// limit fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount_field: Option<String>,
     /// The workspace-relative directory the proposal artifact is written to
@@ -1111,6 +1236,82 @@ pub struct WriteGatedToolRule {
     /// answer is then ambiguous and never re-sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub idempotent: bool,
+    /// Ordered conditions that select a stricter capability (decision O).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escalate: Vec<CapabilityEscalation>,
+}
+
+/// The on-disk form of a [`WriteGatedToolRule`], which still recognizes the
+/// removed `approval_category` key so that a manifest naming it is refused
+/// with the capability to use rather than a bare "unknown field".
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteGatedToolRuleDocument {
+    tool: String,
+    #[serde(default)]
+    capability: Option<String>,
+    #[serde(default)]
+    approval_category: Option<String>,
+    #[serde(default)]
+    amount_field: Option<String>,
+    artifact_dir: String,
+    #[serde(default)]
+    idempotent: bool,
+    #[serde(default)]
+    escalate: Vec<CapabilityEscalation>,
+}
+
+impl TryFrom<WriteGatedToolRuleDocument> for WriteGatedToolRule {
+    type Error = String;
+
+    fn try_from(document: WriteGatedToolRuleDocument) -> Result<Self, Self::Error> {
+        let tool = document.tool;
+        if let Some(category) = document.approval_category {
+            let candidates = capabilities_in_bundle(&category);
+            let hint = if candidates.is_empty() {
+                "a registered connector capability".to_string()
+            } else {
+                format!(
+                    "one of the capabilities in the '{category}' bundle: {}",
+                    candidates.join(", ")
+                )
+            };
+            return Err(format!(
+                "write_gated_tools '{tool}': approval_category is replaced by capability; \
+                 write capability = \"<capability>\" in its place, naming {hint}"
+            ));
+        }
+        let Some(capability) = document.capability else {
+            return Err(format!(
+                "write_gated_tools '{tool}': missing field `capability`"
+            ));
+        };
+        Ok(WriteGatedToolRule {
+            tool,
+            capability,
+            amount_field: document.amount_field,
+            artifact_dir: document.artifact_dir,
+            idempotent: document.idempotent,
+            escalate: document.escalate,
+        })
+    }
+}
+
+impl WriteGatedToolRule {
+    /// The registry entry of [`capability`](Self::capability), or `None` for
+    /// a name the registry does not hold (refused by validation).
+    pub fn capability_entry(&self) -> Option<&'static ConnectorCapability> {
+        connector_capability(&self.capability)
+    }
+
+    /// The request category the proposal routes to: the bundle of the rule's
+    /// capability. For every built-in rule it is the category the rule named
+    /// before capabilities replaced `approval_category`, so routing is
+    /// unchanged. `None` only for an unregistered capability, which
+    /// validation refuses.
+    pub fn approval_category(&self) -> Option<&'static str> {
+        self.capability_entry().map(|entry| entry.bundle.as_str())
+    }
 }
 
 /// The `[connector_policy]` table of a `saas-connector` Extension
@@ -1132,11 +1333,13 @@ pub struct ConnectorPolicy {
     /// (`specs/Outbound-Secret-Shielding.md`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shield_patterns: Vec<String>,
-    /// Tools that only query or export state and run without interruption.
+    /// Tools that only query or export state, or compute locally, each with
+    /// its `read` or `local` capability: the read tier.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub read_only_tools: Vec<String>,
-    /// Tools that mutate external state or send outward communications:
-    /// intercepted and converted into Approval Proposals.
+    pub read_only_tools: Vec<ReadOnlyToolEntry>,
+    /// Tools that mutate external state or send outward communications, and
+    /// the reads of a connector whose reads are write-gated: intercepted and
+    /// converted into Approval Proposals.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub write_gated_tools: Vec<WriteGatedToolRule>,
     /// Irreversible tools refused regardless of grants. `"*"` forbids every
@@ -1146,7 +1349,18 @@ pub struct ConnectorPolicy {
 }
 
 impl ConnectorPolicy {
-    /// Validate the policy of the Extension `extension`:
+    /// The tool names of the read tier, in manifest order.
+    pub fn read_only_tool_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.read_only_tools.iter().map(|entry| entry.tool.as_str())
+    }
+
+    /// The read-tier entry for `tool`, compared whole.
+    pub fn read_only_entry(&self, tool: &str) -> Option<&ReadOnlyToolEntry> {
+        self.read_only_tools.iter().find(|entry| entry.tool == tool)
+    }
+
+    /// Validate the policy of the Extension `extension`, whose declared
+    /// `[[options]]` are `options`:
     ///
     /// - `department` is a slug;
     /// - `allowed_egress_hosts` is non-empty, duplicate-free, and every entry
@@ -1159,11 +1373,11 @@ impl ConnectorPolicy {
     /// - `"*"` appears only in `forbidden_tools`, and a connector that forbids
     ///   every tool declares no `write_gated_tools` (nothing could be gated
     ///   that is not forbidden);
-    /// - each write-gated rule routes to a [`CONNECTOR_APPROVAL_CATEGORIES`]
-    ///   member of the closed request-category vocabulary, names an
-    ///   `amount_field` of the restricted `$.key` form when it has one, and
-    ///   writes its proposal under a safe workspace-relative `artifact_dir`.
-    fn validate(&self, extension: &str) -> Result<(), ExtraError> {
+    /// - each write-gated rule names an `amount_field` of the restricted
+    ///   `$.key` form when it has one, and writes its proposal under a safe
+    ///   workspace-relative `artifact_dir`;
+    /// - the capability rules of [`Self::validate_capabilities`].
+    fn validate(&self, extension: &str, options: &[ExtraOption]) -> Result<(), ExtraError> {
         let fail = |message: String| {
             Err(ExtraError::Validation(format!(
                 "extra '{extension}': connector_policy: {message}"
@@ -1209,10 +1423,7 @@ impl ConnectorPolicy {
 
         let forbids_all = self.forbidden_tools.iter().any(|tool| tool == FORBID_ALL_TOOLS);
         let tiers: [(&str, Vec<&str>); 3] = [
-            (
-                "read_only_tools",
-                self.read_only_tools.iter().map(String::as_str).collect(),
-            ),
+            ("read_only_tools", self.read_only_tool_names().collect()),
             (
                 "write_gated_tools",
                 self.write_gated_tools.iter().map(|rule| rule.tool.as_str()).collect(),
@@ -1257,23 +1468,19 @@ impl ConnectorPolicy {
             ));
         }
 
+        for entry in &self.read_only_tools {
+            if let Some(dir) = &entry.artifact_dir {
+                validate_relative_payload_path(
+                    &format!(
+                        "extra '{extension}': read_only_tools '{}' artifact_dir",
+                        entry.tool
+                    ),
+                    dir,
+                )?;
+            }
+        }
         for rule in &self.write_gated_tools {
             let tool = &rule.tool;
-            if !ah_org_context::is_request_category(&rule.approval_category) {
-                return fail(format!(
-                    "write_gated_tools '{tool}': approval_category '{}' is not a request \
-                     category",
-                    rule.approval_category
-                ));
-            }
-            if !CONNECTOR_APPROVAL_CATEGORIES.contains(&rule.approval_category.as_str()) {
-                return fail(format!(
-                    "write_gated_tools '{tool}': approval_category '{}' is not an approval \
-                     category a connector tool may route to ({})",
-                    rule.approval_category,
-                    CONNECTOR_APPROVAL_CATEGORIES.join(", ")
-                ));
-            }
             if let Some(path) = &rule.amount_field {
                 if !is_amount_field_path(path) {
                     return fail(format!(
@@ -1287,7 +1494,138 @@ impl ConnectorPolicy {
                 &rule.artifact_dir,
             )?;
         }
+        self.validate_capabilities(options).or_else(fail)
+    }
+
+    /// The capability rules of § "The manifest rule":
+    ///
+    /// - every `read_only_tools` entry names a registered capability of class
+    ///   `read` or `local`, and nothing else is accepted there (a write never
+    ///   runs in the session);
+    /// - every `write_gated_tools` rule names a registered capability that is
+    ///   not `local`; a `read` one needs `idempotent = true` and no
+    ///   `amount_field`;
+    /// - `amount_field` is present exactly when the capability takes the
+    ///   amount limit fields;
+    /// - every `escalate` condition has a restricted field path, names a
+    ///   declared `json` option whose schema is an array of strings, and
+    ///   selects a capability that refines the rule's, which obeys the same
+    ///   per-capability rules as the rule's own.
+    fn validate_capabilities(&self, options: &[ExtraOption]) -> Result<(), String> {
+        for entry in &self.read_only_tools {
+            let tool = &entry.tool;
+            let capability = registered(&format!("read_only_tools '{tool}'"), &entry.capability)?;
+            if !is_read_tier_class(capability.class) {
+                return Err(format!(
+                    "read_only_tools '{tool}': capability '{}' is of class '{}': only a read or \
+                     local capability runs in the session, so the tool belongs in \
+                     write_gated_tools",
+                    capability.name,
+                    capability.class.as_str()
+                ));
+            }
+        }
+        for rule in &self.write_gated_tools {
+            let tool = &rule.tool;
+            let context = format!("write_gated_tools '{tool}'");
+            let own = registered(&context, &rule.capability)?;
+            check_write_gated_capability(&context, rule, own)?;
+            for condition in &rule.escalate {
+                if !is_amount_field_path(&condition.field) {
+                    return Err(format!(
+                        "{context}: escalate field '{}' is not a field path of the form \
+                         $.<key>[.<key>…]",
+                        condition.field
+                    ));
+                }
+                let Some(option) = options.iter().find(|o| o.key == condition.in_option) else {
+                    return Err(format!(
+                        "{context}: escalate in_option '{}' is not a declared option",
+                        condition.in_option
+                    ));
+                };
+                if !option.is_string_array_json() {
+                    return Err(format!(
+                        "{context}: escalate in_option '{}' is not a json option whose schema is \
+                         an array of strings",
+                        condition.in_option
+                    ));
+                }
+                let stricter = connector_capability(&condition.capability).ok_or_else(|| {
+                    format!(
+                        "{context}: escalate capability '{}' is not a registered connector \
+                         capability",
+                        condition.capability
+                    )
+                })?;
+                if !crate::connector_capability::refines(stricter.name, own.name) {
+                    return Err(format!(
+                        "{context}: escalate capability '{}' does not refine '{}': a condition \
+                         may only select a stricter capability",
+                        stricter.name, own.name
+                    ));
+                }
+                check_write_gated_capability(&context, rule, stricter)?;
+            }
+        }
         Ok(())
+    }
+}
+
+/// The registry entry named `name`, or the error naming it under `context`.
+fn registered(context: &str, name: &str) -> Result<&'static ConnectorCapability, String> {
+    connector_capability(name).ok_or_else(|| {
+        format!("{context}: capability '{name}' is not a registered connector capability")
+    })
+}
+
+/// The per-capability rules of a write-gated rule, for its own capability
+/// and every one an `escalate` condition can select: `local` is refused; a
+/// `read` capability needs `idempotent = true` and no `amount_field`; and
+/// `amount_field` is present exactly when the capability takes the amount
+/// limit fields.
+fn check_write_gated_capability(
+    context: &str,
+    rule: &WriteGatedToolRule,
+    capability: &ConnectorCapability,
+) -> Result<(), String> {
+    let name = capability.name;
+    match capability.class {
+        CapabilityClass::Local => {
+            return Err(format!(
+                "{context}: capability '{name}' is of class 'local': a local tool sends nothing \
+                 out, so it belongs in read_only_tools"
+            ));
+        }
+        CapabilityClass::Read => {
+            if !rule.idempotent {
+                return Err(format!(
+                    "{context}: capability '{name}' is of class 'read', so the rule needs \
+                     idempotent = true"
+                ));
+            }
+            if rule.amount_field.is_some() {
+                return Err(format!(
+                    "{context}: capability '{name}' is of class 'read', which takes no \
+                     amount_field"
+                ));
+            }
+        }
+        _ => {}
+    }
+    match (
+        capability.takes_amount_limits(),
+        rule.amount_field.is_some(),
+    ) {
+        (true, false) => Err(format!(
+            "{context}: capability '{name}' takes amount limits, so the rule needs an \
+             amount_field"
+        )),
+        (false, true) => Err(format!(
+            "{context}: capability '{name}' takes no amount limits, so the rule must not \
+             declare an amount_field"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1302,6 +1640,10 @@ pub struct TriggerAdapterSpec {
     pub id: String,
     /// The Trigger-Bindings source adapter, such as `http-webhook`.
     pub source: String,
+    /// The registered connector capability of class `read` of the data the
+    /// adapter admits (§ "Triggers: the QuickBooks poll and the others"):
+    /// the capability the workspace policy decides its one operation by.
+    pub capability: String,
     /// The HTTP header carrying the delivery signature
     /// (`Stripe-Signature`). Declared together with
     /// [`signature_scheme`](Self::signature_scheme), and required for an
@@ -1321,7 +1663,7 @@ pub struct TriggerAdapterSpec {
 
 /// The Trigger-Bindings source whose deliveries are authenticated by a
 /// signature header.
-const HTTP_WEBHOOK_SOURCE: &str = "http-webhook";
+pub(crate) const HTTP_WEBHOOK_SOURCE: &str = "http-webhook";
 
 /// Whether `header` is an HTTP header field name (RFC 9110 §5.1 `token`).
 fn is_http_header_name(header: &str) -> bool {
@@ -1332,6 +1674,12 @@ fn is_http_header_name(header: &str) -> bool {
 }
 
 impl TriggerAdapterSpec {
+    /// The registry entry of [`capability`](Self::capability), or `None` for
+    /// a name the registry does not hold (refused by validation).
+    pub fn capability_entry(&self) -> Option<&'static ConnectorCapability> {
+        connector_capability(&self.capability)
+    }
+
     /// Validate one adapter of the Extension `extension`: slug `id`, non-empty
     /// `source`, a signature header and scheme given together (and always for
     /// an `http-webhook`), a well-formed header name, unique non-empty
@@ -1348,6 +1696,25 @@ impl TriggerAdapterSpec {
         }
         if self.source.trim().is_empty() {
             return fail("source must not be empty".to_string());
+        }
+        // The invariant the presets rely on (APR-AREQ8): every trigger
+        // operation has a capability of class `read`.
+        match connector_capability(&self.capability) {
+            None => {
+                return fail(format!(
+                    "capability '{}' is not a registered connector capability",
+                    self.capability
+                ));
+            }
+            Some(capability) if capability.class != CapabilityClass::Read => {
+                return fail(format!(
+                    "capability '{}' is of class '{}': a trigger operation admits data into \
+                     Agent Harbor, so its capability is of class 'read'",
+                    capability.name,
+                    capability.class.as_str()
+                ));
+            }
+            Some(_) => {}
         }
         match (&self.signature_header, &self.signature_scheme) {
             (Some(_), None) | (None, Some(_)) => {
@@ -1687,6 +2054,12 @@ impl ExtraManifest {
 
         let mut resolved = BTreeMap::new();
         for opt in &self.options {
+            // A `json` option has no string form, so it never takes part in
+            // `${options.<key>}` interpolation; its value is read from its
+            // trusted scope by the consumer that declared it.
+            if opt.option_type == OptionType::Json {
+                continue;
+            }
             if let Some(value) = overrides.get(&opt.key) {
                 resolved.insert(opt.key.clone(), value.clone());
             } else if let Some(default) = &opt.default {
@@ -1767,6 +2140,13 @@ impl ExtraManifest {
                         self.name, key, value
                     )));
                 }
+            }
+            OptionType::Json => {
+                return Err(ExtraError::Validation(format!(
+                    "extra '{}': option '{}' is a json option, which cannot be set from a \
+                     string value yet",
+                    self.name, key
+                )));
             }
         }
         Ok(())
@@ -2092,6 +2472,28 @@ impl ExtraManifest {
                     self.name, option.key
                 )));
             }
+            match (option.option_type, &option.schema) {
+                (OptionType::Json, _) if option.default.is_some() => {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': option '{}' is a json option, which takes no default: \
+                         its value comes only from a configuration scope",
+                        self.name, option.key
+                    )));
+                }
+                (OptionType::Json, Some(schema)) if !schema.is_object() => {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': option '{}' schema is not a JSON Schema object",
+                        self.name, option.key
+                    )));
+                }
+                (OptionType::Json, _) | (_, None) => {}
+                (_, Some(_)) => {
+                    return Err(ExtraError::Validation(format!(
+                        "extra '{}': option '{}' declares a schema but its type is not json",
+                        self.name, option.key
+                    )));
+                }
+            }
             // A `duration` default is a string in the configuration duration
             // syntax, so a malformed one fails here, at install-time
             // validation, rather than at the first interpolation
@@ -2287,7 +2689,7 @@ impl ExtraManifest {
                     self.name
                 )));
             }
-            (true, Some(policy)) => policy.validate(&self.name)?,
+            (true, Some(policy)) => policy.validate(&self.name, &self.options)?,
             (false, None) => {}
         }
         if connector {
@@ -2605,6 +3007,10 @@ pub struct Extra {
     content_address: String,
     raw_manifest: String,
     active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+    /// Each UI plugin's intent-form requests, by its `path`, captured from its
+    /// `ah-plugin.json` (`crate::intent_requests`).
+    ui_plugin_intents:
+        std::collections::BTreeMap<String, Vec<crate::capability::CapabilityRequest>>,
 }
 
 impl Extra {
@@ -2613,13 +3019,25 @@ impl Extra {
         raw_manifest: String,
         content_address: String,
         active_proxy_inspection: Vec<ah_domain_types::active_proxy::ActiveProxyInspection>,
+        ui_plugin_intents: std::collections::BTreeMap<
+            String,
+            Vec<crate::capability::CapabilityRequest>,
+        >,
     ) -> Self {
         Self {
             manifest,
             raw_manifest,
             content_address,
             active_proxy_inspection,
+            ui_plugin_intents,
         }
+    }
+
+    /// The intent-form requests the UI plugin at `path` declares in its
+    /// `ah-plugin.json` (`specs/Intents.md` § Capabilities); empty for a
+    /// manifest-only parse.
+    pub fn ui_plugin_intent_requests(&self, path: &str) -> &[crate::capability::CapabilityRequest] {
+        self.ui_plugin_intents.get(path).map(Vec::as_slice).unwrap_or_default()
     }
 
     /// Parse an Extra from a manifest TOML string (no payload). The content
@@ -2637,6 +3055,7 @@ impl Extra {
             content_address,
             raw_manifest: toml_str.to_string(),
             active_proxy_inspection: Vec::new(),
+            ui_plugin_intents: std::collections::BTreeMap::new(),
         })
     }
 
@@ -3223,19 +3642,19 @@ department = "finance"
 allowed_egress_hosts = ["api.stripe.com", "files.stripe.com"]
 shield_patterns = ["stripe_live_key", "iban", "routing_number", "crm_contact_pii"]
 read_only_tools = [
-  "stripe.balance.get",
-  "stripe.balance_transactions.list",
-  "stripe.customers.get",
-  "stripe.invoices.list",
-  "stripe.invoices.get",
-  "stripe.subscriptions.list",
-  "stripe.disputes.list",
-  "stripe.events.list",
+  { tool = "stripe.balance.get", capability = "payments.read" },
+  { tool = "stripe.balance_transactions.list", capability = "payments.read" },
+  { tool = "stripe.customers.get", capability = "payments.read" },
+  { tool = "stripe.invoices.list", capability = "payments.read" },
+  { tool = "stripe.invoices.get", capability = "payments.read" },
+  { tool = "stripe.subscriptions.list", capability = "payments.read" },
+  { tool = "stripe.disputes.list", capability = "payments.read" },
+  { tool = "stripe.events.list", capability = "payments.read" },
 ]
 write_gated_tools = [
-  { tool = "stripe.refunds.create", approval_category = "spend.approve", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" },
-  { tool = "stripe.credit_notes.create", approval_category = "spend.approve", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/credit-notes" },
-  { tool = "stripe.disputes.submit_evidence", approval_category = "spend.approve", artifact_dir = "departments/finance/outbox/disputes" },
+  { tool = "stripe.refunds.create", capability = "payments.refund", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/refunds" },
+  { tool = "stripe.credit_notes.create", capability = "billing.credit_note.issue", amount_field = "$.amount_usd", artifact_dir = "departments/finance/outbox/credit-notes" },
+  { tool = "stripe.disputes.submit_evidence", capability = "disputes.evidence.submit", artifact_dir = "departments/finance/outbox/disputes" },
 ]
 forbidden_tools = [
   "stripe.payouts.create",
@@ -3246,6 +3665,7 @@ forbidden_tools = [
 [[trigger_adapters]]
 id = "stripe-webhook"
 source = "http-webhook"
+capability = "payments.read"
 signature_header = "Stripe-Signature"
 signature_scheme = "stripe-v1-hmac-sha256"
 events = [
@@ -3273,7 +3693,10 @@ categories = ["saas-connector"]
 [connector_policy]
 department = "finance"
 allowed_egress_hosts = ["api.mercury.com"]
-read_only_tools = ["mercury.accounts.list", "mercury.transactions.list"]
+read_only_tools = [
+  { tool = "mercury.accounts.list", capability = "treasury.read" },
+  { tool = "mercury.transactions.list", capability = "treasury.read" },
+]
 forbidden_tools = ["*"]
 "#;
 
@@ -3531,10 +3954,14 @@ inject_as = { env = "FIGMA_API_KEY" }
         assert_eq!(policy.forbidden_tools.len(), 3);
         assert_eq!(policy.write_gated_tools.len(), 3);
         assert_eq!(policy.write_gated_tools[0].tool, "stripe.refunds.create");
+        assert_eq!(policy.write_gated_tools[0].capability, "payments.refund");
         assert_eq!(
-            policy.write_gated_tools[0].approval_category,
-            "spend.approve"
+            policy.write_gated_tools[0].approval_category(),
+            Some("spend.approve")
         );
+        assert_eq!(policy.read_only_tools[0].tool, "stripe.balance.get");
+        assert_eq!(policy.read_only_tools[0].capability, "payments.read");
+        assert_eq!(policy.read_only_tools[0].artifact_dir, None);
         assert_eq!(
             policy.write_gated_tools[0].amount_field.as_deref(),
             Some("$.amount_usd")
@@ -3548,6 +3975,7 @@ inject_as = { env = "FIGMA_API_KEY" }
         let adapter = &manifest.trigger_adapters[0];
         assert_eq!(adapter.id, "stripe-webhook");
         assert_eq!(adapter.source, "http-webhook");
+        assert_eq!(adapter.capability, "payments.read");
         assert_eq!(
             adapter.signature_header.as_deref(),
             Some("Stripe-Signature")
@@ -3572,7 +4000,7 @@ inject_as = { env = "FIGMA_API_KEY" }
         // A tool in two tiers is refused, for every pair of tiers.
         let read_and_gated = rejection(&stripe_with(
             "read_only_tools = [\n",
-            "read_only_tools = [\n  \"stripe.refunds.create\",\n",
+            "read_only_tools = [\n  { tool = \"stripe.refunds.create\", capability = \"payments.read\" },\n",
         ));
         assert!(
             read_and_gated.contains(
@@ -3627,6 +4055,15 @@ inject_as = { env = "FIGMA_API_KEY" }
                 "source = \"http-webhook\"\n",
                 "source = \"http-webhook\"\nsecret = \"x\"\n",
             ),
+            // ReadOnlyToolEntry and CapabilityEscalation.
+            (
+                "{ tool = \"stripe.balance.get\", capability = \"payments.read\" }",
+                "{ tool = \"stripe.balance.get\", capability = \"payments.read\", approver = \"x\" }",
+            ),
+            (
+                "artifact_dir = \"departments/finance/outbox/disputes\" }",
+                "artifact_dir = \"departments/finance/outbox/disputes\", escalate = [{ field = \"$.a\", in_option = \"o\", capability = \"x.y\", when = \"z\" }] }",
+            ),
         ] {
             let error = rejection(&stripe_with(from, to));
             assert!(error.contains("unknown field"), "{error}");
@@ -3655,7 +4092,7 @@ inject_as = { env = "FIGMA_API_KEY" }
         // Forbidding everything leaves nothing to gate.
         let gated = format!(
             "{TREASURY}\n[[connector_policy.write_gated_tools]]\ntool = \"mercury.transfers.create\"\n\
-             approval_category = \"spend.approve\"\nartifact_dir = \"departments/finance/outbox/x\"\n"
+             capability = \"ledger.categorize\"\nartifact_dir = \"departments/finance/outbox/x\"\n"
         );
         // (TOML keeps `[connector_policy]` keys together; the sub-table form is the same table.)
         let error = rejection(&gated);
@@ -3663,11 +4100,12 @@ inject_as = { env = "FIGMA_API_KEY" }
 
         // "*" is a forbid-all marker only; it is not a tool in the other tiers.
         for tier in [
-            "read_only_tools = [\"*\"]",
-            "read_only_tools = [\"mercury.accounts.list\", \"*\"]",
+            "{ tool = \"*\", capability = \"treasury.read\" },\n",
+            "{ tool = \"mercury.accounts.list\", capability = \"treasury.read\" },\n  \
+             { tool = \"*\", capability = \"treasury.read\" },\n",
         ] {
             let bad = TREASURY.replace(
-                "read_only_tools = [\"mercury.accounts.list\", \"mercury.transactions.list\"]",
+                "{ tool = \"mercury.accounts.list\", capability = \"treasury.read\" },\n",
                 tier,
             );
             assert_ne!(bad, TREASURY);
@@ -3744,49 +4182,469 @@ inject_as = { env = "FIGMA_API_KEY" }
         assert!(error.contains("more than once"), "{error}");
     }
 
+    /// A refund rule with `capability` replaced (and its `amount_field`
+    /// dropped when `amount` is false).
+    fn refund_rule(capability: &str, amount: bool, extra: &str) -> String {
+        let amount = if amount {
+            "amount_field = \"$.amount_usd\", "
+        } else {
+            ""
+        };
+        stripe_with(
+            REFUND_RULE,
+            &format!(
+                "capability = \"{capability}\", {amount}artifact_dir = \"departments/finance/outbox/refunds\"{extra}"
+            ),
+        )
+    }
+
+    const REFUND_RULE: &str = "capability = \"payments.refund\", amount_field = \"$.amount_usd\", artifact_dir = \"departments/finance/outbox/refunds\"";
+
+    /// The removed `approval_category` is refused, naming the capability to
+    /// use in its place, and a rule without `capability` is refused.
     #[test]
-    fn write_gated_rules_need_a_known_approval_category_and_safe_paths() {
-        // Not a request category at all.
+    fn a_rule_naming_approval_category_is_refused_with_the_capability_to_use() {
         let error = rejection(&stripe_with(
+            REFUND_RULE,
             "approval_category = \"spend.approve\", amount_field = \"$.amount_usd\", artifact_dir = \"departments/finance/outbox/refunds\"",
-            "approval_category = \"spend.aprove\", amount_field = \"$.amount_usd\", artifact_dir = \"departments/finance/outbox/refunds\"",
         ));
         assert!(
-            error.contains("'spend.aprove' is not a request category"),
+            error.contains("approval_category is replaced by capability")
+                && error.contains("capability = ")
+                && error.contains("payments.refund")
+                && error.contains("'spend.approve' bundle"),
             "{error}"
         );
-        // The categories the spec's approval flow names but the vocabulary lacks.
-        for absent in ["requirements.approve", "release.approve"] {
-            let error = rejection(&stripe_with(
-                "approval_category = \"spend.approve\", amount_field = \"$.amount_usd\", artifact_dir = \"departments/finance/outbox/refunds\"",
-                &format!(
-                    "approval_category = \"{absent}\", artifact_dir = \"departments/finance/outbox/refunds\""
-                ),
-            ));
-            assert!(
-                error.contains("is not a request category"),
-                "{absent}: {error}"
-            );
-        }
-        // A real request category that is not an approval route for a connector.
+        // Both keys at once are refused the same way: approval_category is
+        // not an alias.
         let error = rejection(&stripe_with(
-            "approval_category = \"spend.approve\", amount_field = \"$.amount_usd\", artifact_dir = \"departments/finance/outbox/refunds\"",
+            REFUND_RULE,
+            &format!("{REFUND_RULE}, approval_category = \"spend.approve\""),
+        ));
+        assert!(
+            error.contains("approval_category is replaced by capability"),
+            "{error}"
+        );
+        // A category that is not a bundle still gets the instruction.
+        let error = rejection(&stripe_with(
+            REFUND_RULE,
             "approval_category = \"task.create\", artifact_dir = \"departments/finance/outbox/refunds\"",
         ));
         assert!(
-            error.contains("not an approval category a connector tool may route to"),
+            error.contains("approval_category is replaced by capability")
+                && error.contains("a registered connector capability"),
             "{error}"
         );
-        // The three approval categories all validate.
-        for category in CONNECTOR_APPROVAL_CATEGORIES {
-            let text = stripe_with(
-                "approval_category = \"spend.approve\", amount_field = \"$.amount_usd\", artifact_dir = \"departments/finance/outbox/refunds\"",
-                &format!(
-                    "approval_category = \"{category}\", artifact_dir = \"departments/finance/outbox/refunds\""
-                ),
-            );
-            parse(&text).unwrap_or_else(|error| panic!("{category}: {error}"));
+        let error = rejection(&stripe_with(
+            REFUND_RULE,
+            "amount_field = \"$.amount_usd\", artifact_dir = \"departments/finance/outbox/refunds\"",
+        ));
+        assert!(error.contains("missing field `capability`"), "{error}");
+    }
+
+    /// A bare-string read entry is refused with an error naming the table
+    /// form, and a read entry needs its capability.
+    #[test]
+    fn a_bare_string_read_entry_is_refused_naming_the_table_form() {
+        let error = rejection(&stripe_with(
+            "{ tool = \"stripe.balance.get\", capability = \"payments.read\" }",
+            "\"stripe.balance.get\"",
+        ));
+        assert!(
+            error.contains("read_only_tools entry \"stripe.balance.get\" is a bare tool name")
+                && error.contains("{ tool = \"stripe.balance.get\", capability = "),
+            "{error}"
+        );
+        let error = rejection(&stripe_with(
+            "{ tool = \"stripe.balance.get\", capability = \"payments.read\" }",
+            "{ tool = \"stripe.balance.get\" }",
+        ));
+        assert!(error.contains("missing field `capability`"), "{error}");
+        // An optional artifact_dir is accepted, and must be safe.
+        let with_dir = stripe_with(
+            "{ tool = \"stripe.balance.get\", capability = \"payments.read\" }",
+            "{ tool = \"stripe.balance.get\", capability = \"payments.read\", artifact_dir = \"departments/finance/inbox/stripe/reads\" }",
+        );
+        let policy = parse(&with_dir).unwrap().connector_policy.unwrap();
+        assert_eq!(
+            policy.read_only_tools[0].artifact_dir.as_deref(),
+            Some("departments/finance/inbox/stripe/reads")
+        );
+        let error = rejection(&stripe_with(
+            "{ tool = \"stripe.balance.get\", capability = \"payments.read\" }",
+            "{ tool = \"stripe.balance.get\", capability = \"payments.read\", artifact_dir = \"../x\" }",
+        ));
+        assert!(
+            error.contains("read_only_tools 'stripe.balance.get' artifact_dir"),
+            "{error}"
+        );
+    }
+
+    /// Only a `read` or `local` capability is accepted in `read_only_tools`,
+    /// and an unknown name is refused there.
+    #[test]
+    fn the_read_tier_accepts_only_read_and_local_capabilities() {
+        for capability in ["ledger.read", "cms.preview", "contracts.diff"] {
+            parse(&stripe_with(
+                "{ tool = \"stripe.balance.get\", capability = \"payments.read\" }",
+                &format!("{{ tool = \"stripe.balance.get\", capability = \"{capability}\" }}"),
+            ))
+            .unwrap_or_else(|error| panic!("{capability}: {error}"));
         }
+        for (capability, class) in [
+            ("payments.refund", "spend"),
+            ("cms.draft.create", "draft"),
+            ("crm.record.update", "record"),
+            ("cms.publish.public", "outward"),
+            ("contracts.send", "binding"),
+        ] {
+            let error = rejection(&stripe_with(
+                "{ tool = \"stripe.balance.get\", capability = \"payments.read\" }",
+                &format!("{{ tool = \"stripe.balance.get\", capability = \"{capability}\" }}"),
+            ));
+            assert!(
+                error.contains(&format!(
+                    "read_only_tools 'stripe.balance.get': capability '{capability}' is of class \
+                     '{class}'"
+                )) && error.contains("only a read or local capability runs in the session"),
+                "{capability}: {error}"
+            );
+        }
+        for unknown in [
+            "payments.reads",
+            "spend.approve",
+            "Payments.read",
+            "payments",
+        ] {
+            let error = rejection(&stripe_with(
+                "{ tool = \"stripe.balance.get\", capability = \"payments.read\" }",
+                &format!("{{ tool = \"stripe.balance.get\", capability = \"{unknown}\" }}"),
+            ));
+            assert!(
+                error.contains(&format!(
+                    "read_only_tools 'stripe.balance.get': capability '{unknown}' is not a \
+                     registered connector capability"
+                )),
+                "{unknown}: {error}"
+            );
+        }
+    }
+
+    /// The write tier: unknown capabilities and `local` ones are refused; a
+    /// `read` one needs `idempotent = true` and no `amount_field`.
+    #[test]
+    fn write_gated_rules_name_a_registered_capability_that_fits_the_tier() {
+        let error = rejection(&refund_rule("payments.refunds", true, ""));
+        assert!(
+            error.contains(
+                "write_gated_tools 'stripe.refunds.create': capability 'payments.refunds' is not \
+                 a registered connector capability"
+            ),
+            "{error}"
+        );
+        for local in ["cms.preview", "contracts.diff"] {
+            let error = rejection(&refund_rule(local, false, ", idempotent = true"));
+            assert!(
+                error.contains(&format!(
+                    "write_gated_tools 'stripe.refunds.create': capability '{local}' is of class \
+                     'local'"
+                )),
+                "{local}: {error}"
+            );
+        }
+        // A read capability in the write tier (a connector whose reads are
+        // write-gated) is idempotent and has no amount.
+        parse(&refund_rule("ledger.read", false, ", idempotent = true"))
+            .expect("a write-gated idempotent read validates");
+        let error = rejection(&refund_rule("ledger.read", false, ""));
+        assert!(
+            error.contains("capability 'ledger.read' is of class 'read'")
+                && error.contains("needs idempotent = true"),
+            "{error}"
+        );
+        let error = rejection(&refund_rule("ledger.read", true, ", idempotent = true"));
+        assert!(
+            error.contains("capability 'ledger.read' is of class 'read'")
+                && error.contains("takes no amount_field"),
+            "{error}"
+        );
+        // Every write class is accepted where its amount rule is met.
+        for (capability, amount) in [
+            ("payments.refund", true),
+            ("billing.draft.create", true),
+            ("ledger.categorize", false),
+            ("cms.draft.create", false),
+            ("crm.record.update", false),
+            ("disputes.evidence.submit", false),
+            ("contracts.send", false),
+        ] {
+            parse(&refund_rule(capability, amount, ""))
+                .unwrap_or_else(|error| panic!("{capability}: {error}"));
+        }
+    }
+
+    /// `amount_field` is allowed only where the capability takes the amount
+    /// limit fields, and required on every rule of such a capability.
+    #[test]
+    fn amount_field_follows_the_capability_amount_limits() {
+        let error = rejection(&refund_rule("payments.refund", false, ""));
+        assert!(
+            error.contains(
+                "write_gated_tools 'stripe.refunds.create': capability 'payments.refund' takes \
+                 amount limits, so the rule needs an amount_field"
+            ),
+            "{error}"
+        );
+        let error = rejection(&refund_rule("ledger.categorize", true, ""));
+        assert!(
+            error.contains(
+                "write_gated_tools 'stripe.refunds.create': capability 'ledger.categorize' takes \
+                 no amount limits, so the rule must not declare an amount_field"
+            ),
+            "{error}"
+        );
+        // The rule is per rule: a second rule of the same capability without
+        // the amount is refused too.
+        let error = rejection(&stripe_with(
+            "capability = \"billing.credit_note.issue\", amount_field = \"$.amount_usd\", ",
+            "capability = \"payments.refund\", ",
+        ));
+        assert!(
+            error.contains(
+                "'stripe.credit_notes.create': capability 'payments.refund' takes amount limits"
+            ),
+            "{error}"
+        );
+    }
+
+    /// A Google Docs-like connector whose suggestion rule escalates on the
+    /// target folder (the section's example).
+    const DOCS: &str = r#"
+name = "docs-escalation"
+version = "1.0.0"
+description = "d"
+categories = ["saas-connector"]
+
+[[options]]
+key = "legal_folder_ids"
+type = "json"
+schema = { type = "array", items = { type = "string" } }
+
+[[options]]
+key = "folder_label"
+type = "string"
+
+[[options]]
+key = "folder_map"
+type = "json"
+schema = { type = "object" }
+
+[connector_policy]
+department = "legal"
+allowed_egress_hosts = ["docs.googleapis.com"]
+read_only_tools = [
+  { tool = "gdocs.documents.markdown", capability = "docs.read" },
+]
+write_gated_tools = [
+  { tool = "gdocs.suggestions.create", capability = "docs.suggest", artifact_dir = "departments/legal/outbox/suggestions", escalate = [
+    { field = "$.folder_id", in_option = "legal_folder_ids", capability = "docs.suggest.legal" },
+  ] },
+]
+"#;
+
+    const ESCALATION: &str = "{ field = \"$.folder_id\", in_option = \"legal_folder_ids\", capability = \"docs.suggest.legal\" }";
+
+    fn docs_with(from: &str, to: &str) -> String {
+        assert!(DOCS.contains(from), "fixture lost {from:?}");
+        DOCS.replacen(from, to, 1)
+    }
+
+    /// `escalate`: a restricted field path, a declared json option whose
+    /// schema is an array of strings, and a capability that refines the
+    /// rule's.
+    #[test]
+    fn escalate_conditions_can_only_make_a_call_stricter() {
+        let manifest = parse(DOCS).expect("the section's escalate example validates");
+        let rule = &manifest.connector_policy.as_ref().unwrap().write_gated_tools[0];
+        assert_eq!(rule.escalate.len(), 1);
+        assert_eq!(rule.escalate[0].field, "$.folder_id");
+        assert_eq!(rule.escalate[0].in_option, "legal_folder_ids");
+        assert_eq!(rule.escalate[0].capability, "docs.suggest.legal");
+        assert_eq!(rule.approval_category(), Some("publication.approve"));
+        let reparsed: ExtraManifest =
+            toml::from_str(&toml::to_string(&manifest).expect("serializes")).expect("reparses");
+        assert_eq!(reparsed, manifest);
+
+        for bad in ["folder_id", "$.folders[0]", "$..folder_id", "$.*"] {
+            let error = rejection(&docs_with("\"$.folder_id\"", &format!("\"{bad}\"")));
+            assert!(
+                error.contains(&format!(
+                    "write_gated_tools 'gdocs.suggestions.create': escalate field '{bad}' is not a \
+                     field path"
+                )),
+                "{bad}: {error}"
+            );
+        }
+        // A capability that does not refine the rule's would let a condition
+        // loosen or sideline the call: refused, as is the reverse direction.
+        for (capability, why) in [
+            ("docs.read", "does not refine 'docs.suggest'"),
+            ("contracts.send", "does not refine 'docs.suggest'"),
+            ("docs.suggest", "does not refine 'docs.suggest'"),
+            (
+                "docs.suggest.lega",
+                "is not a registered connector capability",
+            ),
+        ] {
+            let error = rejection(&docs_with(
+                "capability = \"docs.suggest.legal\"",
+                &format!("capability = \"{capability}\""),
+            ));
+            assert!(
+                error.contains(&format!("escalate capability '{capability}' {why}")),
+                "{capability}: {error}"
+            );
+        }
+        let reversed = docs_with(
+            "capability = \"docs.suggest\", artifact_dir",
+            "capability = \"docs.suggest.legal\", artifact_dir",
+        )
+        .replacen(
+            "capability = \"docs.suggest.legal\" }",
+            "capability = \"docs.suggest\" }",
+            1,
+        );
+        let error = rejection(&reversed);
+        assert!(
+            error.contains(
+                "escalate capability 'docs.suggest' does not refine 'docs.suggest.legal'"
+            ),
+            "{error}"
+        );
+        // The option must be declared, of type json, with an array-of-strings
+        // schema.
+        for (option, why) in [
+            ("legal_folders", "is not a declared option"),
+            (
+                "folder_label",
+                "is not a json option whose schema is an array of strings",
+            ),
+            (
+                "folder_map",
+                "is not a json option whose schema is an array of strings",
+            ),
+        ] {
+            let error = rejection(&docs_with(
+                "in_option = \"legal_folder_ids\"",
+                &format!("in_option = \"{option}\""),
+            ));
+            assert!(
+                error.contains(&format!("escalate in_option '{option}' {why}")),
+                "{option}: {error}"
+            );
+        }
+        // A json option without a schema is not known to hold strings.
+        let error = rejection(&docs_with(
+            "schema = { type = \"array\", items = { type = \"string\" } }\n",
+            "",
+        ));
+        assert!(
+            error.contains("is not a json option whose schema is an array of strings"),
+            "{error}"
+        );
+        // Several conditions are kept in order.
+        let two = docs_with(
+            ESCALATION,
+            &format!(
+                "{ESCALATION},\n    {}",
+                ESCALATION.replace("$.folder_id", "$.parent.folder_id")
+            ),
+        );
+        let policy = parse(&two).unwrap().connector_policy.unwrap();
+        let fields: Vec<&str> =
+            policy.write_gated_tools[0].escalate.iter().map(|e| e.field.as_str()).collect();
+        assert_eq!(fields, ["$.folder_id", "$.parent.folder_id"]);
+    }
+
+    /// The minimal `json` option declaration: `schema` only on json, no
+    /// default, never resolved for interpolation, not settable from a string.
+    #[test]
+    fn json_options_are_declared_with_a_schema_and_no_string_form() {
+        let manifest = parse(DOCS).unwrap();
+        let option = manifest.option("legal_folder_ids").unwrap();
+        assert_eq!(option.option_type, OptionType::Json);
+        assert_eq!(OptionType::Json.token(), "json");
+        assert!(option.is_string_array_json());
+        assert!(!manifest.option("folder_map").unwrap().is_string_array_json());
+        assert!(!manifest.option("folder_label").unwrap().is_string_array_json());
+        let error = rejection(&docs_with(
+            "key = \"folder_label\"\ntype = \"string\"\n",
+            "key = \"folder_label\"\ntype = \"string\"\nschema = { type = \"string\" }\n",
+        ));
+        assert!(
+            error.contains("declares a schema but its type is not json"),
+            "{error}"
+        );
+        let error = rejection(&docs_with(
+            "key = \"folder_map\"\ntype = \"json\"\n",
+            "key = \"folder_map\"\ntype = \"json\"\ndefault = \"x\"\n",
+        ));
+        assert!(
+            error.contains("is a json option, which takes no default"),
+            "{error}"
+        );
+        let error = rejection(&docs_with(
+            "schema = { type = \"object\" }",
+            "schema = \"object\"",
+        ));
+        assert!(
+            error.contains("schema is not a JSON Schema object"),
+            "{error}"
+        );
+        let mut overrides = BTreeMap::new();
+        overrides.insert("legal_folder_ids".to_string(), "[\"a\"]".to_string());
+        let resolved = manifest.resolve_options(&overrides).unwrap();
+        assert!(!resolved.contains_key("legal_folder_ids"), "{resolved:?}");
+        let error = manifest
+            .validate_option_value("legal_folder_ids", "[\"a\"]")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("json option"), "{error}");
+    }
+
+    /// Every trigger adapter names a registered capability of class `read`.
+    #[test]
+    fn trigger_adapters_carry_a_read_capability() {
+        let error = rejection(&stripe_with(
+            "capability = \"payments.read\"\nsignature_header",
+            "signature_header",
+        ));
+        assert!(error.contains("missing field `capability`"), "{error}");
+        for (capability, why) in [
+            ("payments.reads", "is not a registered connector capability"),
+            ("cms.preview", "is of class 'local'"),
+            ("payments.refund", "is of class 'spend'"),
+        ] {
+            let error = rejection(&stripe_with(
+                "capability = \"payments.read\"\nsignature_header",
+                &format!("capability = \"{capability}\"\nsignature_header"),
+            ));
+            assert!(
+                error.contains(&format!(
+                    "trigger_adapters 'stripe-webhook': capability '{capability}' {why}"
+                )),
+                "{capability}: {error}"
+            );
+        }
+        let manifest = parse(STRIPE).unwrap();
+        assert_eq!(
+            manifest.trigger_adapters[0].capability_entry().map(|c| c.name),
+            Some("payments.read")
+        );
+    }
+
+    #[test]
+    fn write_gated_rules_need_safe_field_paths_and_directories() {
         // amount_field: the restricted `$.key[.key]` form only.
         parse(&stripe_with("\"$.amount_usd\"", "\"$.invoice.total_usd\""))
             .expect("nested key path");
@@ -3848,7 +4706,7 @@ inject_as = { env = "FIGMA_API_KEY" }
         let without_category = stripe_with("categories = [\"saas-connector\"]\n", "");
         assert!(rejection(&without_category).contains("[connector_policy] requires categories"));
         let adapters_only = "name = \"x\"\nversion = \"1.0.0\"\ndescription = \"d\"\n\
-             [[trigger_adapters]]\nid = \"a\"\nsource = \"poll\"\n";
+             [[trigger_adapters]]\nid = \"a\"\nsource = \"poll\"\ncapability = \"payments.read\"\n";
         assert!(rejection(adapters_only).contains("[[trigger_adapters]] requires categories"));
         // A department preset only bundles: it needs depends_on, and is not a connector.
         let preset = "name = \"finance-suite\"\nversion = \"1.0.0\"\ndescription = \"d\"\n\
@@ -3913,8 +4771,9 @@ inject_as = { env = "FIGMA_API_KEY" }
         let bad_workflow = stripe_with("finance-dispute-and-dunning-triage", "Finance Triage");
         assert!(rejection(&bad_workflow).contains("default_workflow"));
         // Ids are unique within the Extension.
-        let duplicated =
-            format!("{STRIPE}\n[[trigger_adapters]]\nid = \"stripe-webhook\"\nsource = \"poll\"\n");
+        let duplicated = format!(
+            "{STRIPE}\n[[trigger_adapters]]\nid = \"stripe-webhook\"\nsource = \"poll\"\ncapability = \"payments.read\"\n"
+        );
         assert!(
             rejection(&duplicated).contains("trigger_adapters id 'stripe-webhook' is not unique")
         );

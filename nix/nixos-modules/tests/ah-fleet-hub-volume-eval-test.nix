@@ -230,6 +230,17 @@ let
       in
       sc.Type == "oneshot" && sc.User == "ah"
     )
+    ++
+      check
+        "sqlite: the snapshot job does not see the hub's database and home (the daemon key's loader reads them)"
+        (
+          let
+            env = sqliteConfig.systemd.services.ah-hub-sqlite-backup.environment;
+          in
+          env.AH_DAEMON_DB_PATH == "/var/lib/ah/db/daemon.sqlite"
+          && env.AH_HOME == (hub sqliteConfig).environment.AH_HOME
+          && env.HOME == (hub sqliteConfig).environment.HOME
+        )
     ++ check "sqlite: the snapshot job may write outside db/backups" (
       sqliteConfig.systemd.services.ah-hub-sqlite-backup.serviceConfig.ReadWritePaths == [
         "/var/lib/ah/db/backups"

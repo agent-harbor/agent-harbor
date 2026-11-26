@@ -733,3 +733,67 @@ async fn a_direct_sessions_item_id_on_the_hub_is_its_origins() {
         log.path.display()
     );
 }
+
+/// M16, third review gap 4: an operator's answer delivered through the
+/// delivery journal (committed, then projected into the recording at once).
+/// Once the maintainer has folded the recording, the answered question has
+/// left the inbox; the backfill is not run here (it may be busy elsewhere).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_delivered_answer_leaves_the_inbox_without_the_backfill() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind address"),
+        database_path: dir.path().join("rest.sqlite").to_string_lossy().to_string(),
+        recordings_dir: Some(dir.path().join("recordings")),
+        ..ServerConfig::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config).await.expect("server state");
+    let (state, aborts) = deps.into_state_with_abort_handles();
+    // The background backfill is stopped: it may be busy elsewhere.
+    for abort in aborts {
+        abort.abort();
+    }
+    register(&state, SessionStatus::Running).await;
+    let store = &state.session_store;
+    store.add_session_event(SESSION, question(1)).await.expect("q-1");
+    ah_rest_server::recording_summaries::catch_up(&state).await.expect("fold");
+    assert!(row(&state).await.expect("row").needs_input);
+    let (kind, payload) =
+        ah_rest_api_contract::durable_session_event(&resumed(2)).expect("durable form");
+    let journal = store
+        .session_delivery_store(TenantContext::default().org_id().as_str())
+        .expect("a delivery journal");
+    let org = TenantContext::default().org_id().as_str().to_string();
+    let seq = journal
+        .append_projection_event_once(
+            SESSION,
+            "answer",
+            0,
+            &ah_local_db::SessionDeliveryEvent { kind, payload },
+        )
+        .await
+        .expect("commit the delivery");
+    store
+        .project_persisted_delivery_event(SESSION, &org, seq, "answer", 0, resumed(2))
+        .await
+        .expect("project the delivery");
+    ah_rest_server::recording_summaries::catch_up(&state).await.expect("fold");
+    let after = row(&state).await.expect("row");
+    let inbox = ah_rest_server::inbox::inbox_for(
+        &state,
+        &Default::default(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        None,
+        true,
+    )
+    .await
+    .expect("inbox");
+    assert!(
+        inbox.items.is_empty(),
+        "the answered question left the inbox: needs_input={} origin={:?} items={} unknown={}",
+        after.needs_input,
+        after.origin,
+        inbox.items.len(),
+        inbox.unknown
+    );
+}

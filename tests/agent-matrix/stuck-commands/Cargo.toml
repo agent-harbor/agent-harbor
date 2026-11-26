@@ -28,6 +28,11 @@ name = "grok_stuck_commands"
 path = "tests/grok_stuck_commands.rs"
 harness = true
 
+[[test]]
+name = "minimax_code_stuck_commands"
+path = "tests/minimax_code_stuck_commands.rs"
+harness = true
+
 [dependencies]
 # E2E test infrastructure (reuse existing orchestration and agent launching)
 acp-client-runs-scenario = { path = "../../e2e-tests/acp-client-runs-scenario" }
@@ -75,3 +80,4 @@ regex = "1.10"
 
 [dev-dependencies]
 ah-process-output = { workspace = true }
+ci-skip-tracker = { workspace = true }

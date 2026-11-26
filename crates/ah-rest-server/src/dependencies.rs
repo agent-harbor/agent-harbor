@@ -133,7 +133,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 31] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -159,6 +159,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
+    ("history_index_words", "DELETE,INSERT,SELECT", ""),
     ("history_sync_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("image_gc_reconciliation_runs", "SELECT", ""),
     ("imported_sessions", "INSERT,SELECT,UPDATE", ""),
@@ -179,6 +180,11 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
 /// rollup materialization or a forge merge confirmation, each a handful of
 /// statements, so a small pool serves it.
 const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
+
+/// How often the hub checkpoints its SQLite WAL passively
+/// (`Database::spawn_wal_checkpointer`). At production's ingest rate (tens of
+/// KB/s) the WAL gains well under a MB between two checkpoints.
+const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Genesis tenant relations that no hosted serving path touches: the
 /// base-local `agents` and `runtimes` (SQLite local-mode stores only) and the
@@ -224,14 +230,16 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// server keeps (a multi-tenant one answers `404` on every proposal route),
 /// and the persisted per-session wait state
 /// (`20261120000200_session_wait_state`), which only a single-user server
-/// keeps, and the recorded workspace circuit-breaker states
+/// keeps, the cloud-session registry
+/// (`20261125000100_cloud_sessions`), whose routes the open server alone
+/// mounts, and the recorded workspace circuit-breaker states
 /// (`20261123000100_workspace_breaker_states`), which the dispatch gate
 /// writes beside the spend ledger and no hosted path reads or writes yet. The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 41] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
     "agents",
     "runtimes",
     "operations",
@@ -255,6 +263,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 41] = [
     "account_limit_device_status",
     "account_limit_latest_bindings",
     "account_standings",
+    "cloud_sessions",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -4830,6 +4839,13 @@ impl DefaultServerDependencies {
 
     async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
         let start_executor = options.start_executor;
+        // The capability registry: the step capabilities and the connector
+        // capabilities, with the tiers the served connectors give them
+        // (Department-SaaS-Connectors.md § "The connector entries of the
+        // registry"). A failure stops the server rather than leaving it with
+        // the step capabilities alone.
+        let capability_registry =
+            crate::handlers::connector_catalog::load_capability_registry().await?;
         // Notification-Routing A.1 wires its own SqlitePool against the
         // same database URL (sqlite only — postgres support lands later).
         // Captured here so we can build the store after the main DB.
@@ -4976,6 +4992,10 @@ impl DefaultServerDependencies {
                 .await?,
             )
         };
+        // The WAL is checkpointed off the request path (HHP-M5, audit row
+        // X3); `wal_autocheckpoint` only bounds it should this fall behind.
+        // Nothing on PostgreSQL or in-memory SQLite.
+        let _wal_checkpointer = db.spawn_wal_checkpointer(HUB_WAL_CHECKPOINT_INTERVAL);
         if real_hosted {
             let names = config
                 .hosted_pg_names
@@ -5230,11 +5250,13 @@ impl DefaultServerDependencies {
         }
 
         // Create AHR event writer registry if recordings directory is configured
+        // The hub keeps a writer open per active session: its cap follows
+        // its open-file limit rather than the daemon's 64 (HHP-M5, I5).
         let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
-            Arc::new(AhrEventWriterRegistry::new(
-                recordings_dir.clone(),
-                config.event_storage_policy,
-            ))
+            Arc::new(
+                AhrEventWriterRegistry::new(recordings_dir.clone(), config.event_storage_policy)
+                    .with_max_cached_writers(crate::ahr_events::writer_cap_for_this_process()),
+            )
         });
 
         let session_store = match (real_hosted, ahr_event_writers.as_ref()) {
@@ -5500,6 +5522,13 @@ impl DefaultServerDependencies {
                 ) {
                     Some(preparer) => task_executor.with_contract_preparer(preparer),
                     None => task_executor,
+                };
+            // NSP5: sessions admitted from a named starting point are
+            // prepared from its publication.
+            let task_executor =
+                match crate::named_starting_point_sessions::NamedSessions::from_config(&config) {
+                    Ok(sessions) => task_executor.with_named_sessions(sessions),
+                    Err(_) => task_executor,
                 };
             // Graph-Workflows GW4: a registered command's execution reaches
             // the SDK with a token bound to its own operation, at this
@@ -6207,7 +6236,7 @@ impl DefaultServerDependencies {
             // presence-poll step.  The `ah server start` wiring swaps
             // this for a real Tart-backed launcher.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -6220,9 +6249,7 @@ impl DefaultServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
-            capability_registry: std::sync::Arc::new(
-                ah_rest_api_contract::CapabilityRegistry::default(),
-            ),
+            capability_registry: std::sync::Arc::new(capability_registry),
         };
 
         // Best-effort: pick up adapter manifests from

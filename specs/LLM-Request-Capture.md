@@ -166,7 +166,17 @@ The production-grade path is transparent capture:
 1. The command-trace/interpose shim runs only inside the launched agent process
    tree.
 2. The shim redirects selected outbound `connect()` calls for provider socket
-   addresses to an Agent Harbor TLS MITM listener on loopback. A connect that
+   addresses to an Agent Harbor TLS MITM listener on loopback. The provider
+   addresses are of two kinds: those the launcher resolved for each routed
+   host before the agent started (literal `IP:port` rules,
+   `AH_CMDTRACE_CONNECT_REDIRECTS`), and every address, IPv4 or IPv6, that
+   the process's own `getaddrinfo(3)` returns for a routed host while it
+   runs (host rules, `AH_CMDTRACE_CONNECT_REDIRECT_HOSTS`; the shim records
+   the answers of the lookups it interposes and never resolves anything
+   itself). A provider whose DNS hands out different addresses at different
+   times is therefore redirected at whichever address the agent was given.
+   A client that resolves without `getaddrinfo(3)` (its own DNS stub, DNS
+   over HTTPS) is covered only by the literal rules. A connect that
    matches no redirect proceeds to its own destination, except under
    `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED=1`: then the shim refuses every TCP
    connect to a destination outside the host (not loopback, not the
@@ -286,6 +296,14 @@ close that gap:
   direct egress that bypasses the loopback listener, rather than redirecting one
   best-effort literal IP. A known-provider connection that cannot be routed through
   the MITM is refused, not allowed to leak.
+  _Status:_ the address-coverage part is in place for clients that resolve
+  through `getaddrinfo(3)`: the native shim's host rules redirect every
+  address a routed host resolves to in the agent's process, in both
+  families (step 2 above). The refusal is still opt-in
+  (`AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`, hermetic runs only), and a
+  client with its own resolver or DNS over HTTPS reaches provider addresses
+  no literal rule names, so the guarantee is not yet a production
+  default-deny.
 - **Per-agent capture self-tests.** At session start (and periodically) each agent
   runs a capture self-test that issues a **provider-shaped request to a synthetic,
   loopback-terminated sink** — a provider hostname the interpose resolves to the
@@ -1200,6 +1218,13 @@ Useful developer overrides:
 - `AH_REQUEST_CAPTURE_ORIGINS` supplies comma-separated `IP:PORT` connect
   origins when DNS auto-discovery is not sufficient.
 - `AH_LLM_API_PROXY_BIN` / `LLM_API_PROXY` select the `llm-api-proxy` binary.
+- `AH_LLM_API_PROXY_WORKER_THREADS` sets the proxy's runtime worker count (a
+  positive integer). `raw-tls-mitm-launch` runs two workers by default: it
+  serves one session, and a host runs one per session, so a worker per CPU in
+  each was mostly parked threads ([Auto-Daemonization.md § Work that runs once
+  per host](Auto-Daemonization.md#work-that-runs-once-per-host), R7). The
+  long-lived `proxy` and `serve-remote` keep a worker per CPU. The variable is
+  the fallback that restores more workers without a new build.
 - `AH_NODE_CONNECT_SHIM_PATH` selects the Node connect-redirection shim for
   agents that need host-level Node interception instead of native preload.
 

@@ -64,7 +64,7 @@ An optional **Interpose Mode** replaces the kernel-level overlay with user-mode 
   - **Integrity**: Permissions/ownership initialize from lower on copy-up; deletes are **whiteouts**; branch and snapshot rules are authoritative. The backstore path is **never visible** to applications.
 - **Interpose Mode (optional, zero-overhead data path)**: For selected processes, AgentHarborFS may run without a visible mount by using **API interposition** (e.g., `DYLD_INSERT_LIBRARIES` / Windows hooks).
   - The injected shim requests file opens from the AgentHarborFS server and receives **real OS handles** (SCM_RIGHTS / DuplicateHandle). Data I/O bypasses the adapter entirely; path-level ops still route to AgentHarborFS for overlay semantics.
-  - **Eager Upperization**: When FD-forwarding is enabled, the system **always returns an upper handle**. If the path has not yet been copied-up, the core **creates the upper via reflink/clone** when available or by bounded copy subject to `interpose-max-copy-bytes`. If not feasible, the server declines FD-forwarding **for that one open** and the shim **falls back to the mounted volume** (KBP) **for that file only** — see [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) T8. Not a transport switch.
+  - **Eager Upperization**: When FD-forwarding is enabled, the system **always returns an upper handle**. If the path has not yet been copied-up, the core **creates the upper via reflink/clone** when available or by bounded copy subject to `interpose-max-copy-bytes`. If not feasible, the server declines FD-forwarding **for that one open** and the shim fails that open; there is no mounted volume in interpose mode — see [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) T8.
   - **Full-filesystem overlay (interpose mode):** When interpose mode is used, the AgentHarborFS core **must be instantiated with the overlay root at the filesystem root** (`/` on Unix, or encompassing all relevant drive letters on Windows). This matches the semantics of the chroot-based FsKit implementation and ensures complete mediation of all filesystem operations. The interposed process sees a unified namespace where every path is governed by AgentHarborFS policy. See [Interpose Mode: Critical Requirements](#interpose-mode-critical-requirements) for invariants.
   - Intended for controlled developer workflows where maximum throughput is required; not universal due to platform hardening policies.
   - **Implementation details:** See [macOS-FS-Hooks.md](macOS-FS-Hooks.md) and [Windows-FS-Hooks.md](Windows-FS-Hooks.md) for complete hook specifications.
@@ -171,7 +171,6 @@ When AgentHarborFS operates in interpose mode, the following invariants **must**
    - Access to paths that should require interactive approval
 
    **Acceptable fallback behavior:**
-   - When FD-forwarding is declined **for one particular file** (e.g., file too large for bounded copy and no reflink available — the bounded case [AgentHarborFS-Core-Testing.md](AgentHarborFS-Core-Testing.md) T8 names), the shim may fall back to the **mounted AgentHarborFS volume (KBP)** for that file—this still routes through AgentHarborFS and maintains sandbox semantics. This is a per-open decision; it does not switch the session's transport and implies nothing about which transport a platform ships. Where no AgentHarborFS volume is mounted (Linux interpose without the optional branch view, [AgentHarborFS-Persistence.md § The interpose transport](AgentHarborFS-Persistence.md#the-interpose-transport), item 2), there is no such fallback: a directory's entries are served by the core through the control socket, and any other declined open fails.
    - If the AgentHarborFS server is unreachable or returns an error, the shim **must fail the operation** with an appropriate error code (e.g., `EIO`, `EACCES`), not silently fall back to the real filesystem.
 
 3. **Complete path mediation:** All path-based operations (open, stat, readdir, rename, unlink, etc.) must be routed through AgentHarborFS. The only operations that bypass AgentHarborFS are data I/O on already-opened file descriptors that were obtained from AgentHarborFS (this is the "zero-overhead data path" benefit of interpose mode).
@@ -207,6 +206,27 @@ Adapters consult these to choose optimal paths; correctness is invariant to capa
 ### Interpose
 
 `InterposeConfig` (optional component): handshake sockets, policy (allowlist of pids/bundles), PID-to-branch binding for interpose mode. Disabled by default. Note: PID-based branch binding is only used in interpose mode; FUSE/FSKit/WinFsp modes use path-prefix branch resolution.
+
+A process is bound to a branch in one of two ways. A **launcher** binds the
+process it starts: the shim reads the branch from its environment and binds
+its own process when it connects, before the process's first filesystem call.
+Every other process **inherits**: when the daemon registers a process it has
+not seen, it binds the process to its nearest bound ancestor's branch. A child
+therefore always runs in its parent's branch. A binding is never defaulted. A
+shim whose bind fails, or whose branch the daemon does not hold, fails the
+process's filesystem calls. It does not serve them from the default branch or
+the host (§ Interpose Mode: Critical Requirements, item 2). A bound process
+cannot start an image the shim cannot load into. A bound process may create
+branches. They are children of its branch, and it may bind its own
+descendants down into them, never up or sideways
+([Control Messages § Bound control channels](AgentHarborFS-Control-Messages.md#bound-control-channels)).
+A branch outlives the processes bound to it and is removed only when it is
+reclaimed; its child branches stay
+([AgentHarborFS-Snapshots-and-Branching.md](AgentHarborFS-Snapshots-and-Branching.md),
+"Branch Identification"). The `ah`-level operation is
+[`ah branch exec`](../CLI/snapshot.md#branches-isolated-by-process-interposition).
+On every platform the daemon is a local, long-lived process. It is not a
+mounted filesystem, and interpose mode mounts none.
 
 ### Path Policies
 

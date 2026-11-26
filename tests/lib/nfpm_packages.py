@@ -41,6 +41,9 @@ VARIABLE = re.compile(r"\$\{([A-Z_]+)\}")
 BINARIES = ("ah", "ah-fs-snapshots-daemon", "llm-api-proxy", "oq", "ah-mcp-connector",
             "agentharborfs-fuse", "agentharborfs-daemon", "appium", "codex", "codex-acp", "claude-code-acp")
 TOOLS = ("nfpm", "bsdtar", "dpkg-deb", "rpm")
+# The CLI the Electron app carries in resources/cli/ that the agent-harbor
+# payload also carries in bin/ (electron-builder.yml's extraResources).
+ELECTRON_CLI = ("ah", "ah-fs-snapshots-daemon", "llm-api-proxy", "oq", "ah-mcp-connector")
 
 
 def require_tools(*tools: str) -> None:
@@ -56,15 +59,16 @@ def stage(work: Path, ah_script: str | None = None) -> dict[str, str]:
     `ah_script`, when given, becomes the payload `bin/ah` (an executable
     script), for tests that run the maintainer scripts' activation.
     """
-    bindir, libdir = work / "bin", work / "lib"
-    for directory in (bindir, libdir / "appium", libdir / "claude-code-acp", work / "ah-lib", work / "electron"):
+    bindir, libdir, app = work / "bin", work / "lib", work / "electron-app"
+    for directory in (bindir, libdir / "appium", libdir / "claude-code-acp", work / "ah-lib", app / "resources/cli"):
         directory.mkdir(parents=True)
     for directory, names in ((bindir, BINARIES),
                              (libdir, ("libagentharborfs_interpose_shim.so",)),
                              (libdir / "appium", ("package.json",)),
                              (libdir / "claude-code-acp", ("package.json",)),
                              (work / "ah-lib", ("README.md",)),
-                             (work / "electron", ("agent-harbor-gui",))):
+                             (app, ("agent-harbor-gui",)),
+                             (app / "resources/cli", ELECTRON_CLI + ("ah-background",))):
         for name in names:
             (directory / name).write_text(f"stand-in {name}\n")
     # The real trees (claude-code-acp's and Appium's node_modules, the
@@ -75,8 +79,14 @@ def stage(work: Path, ah_script: str | None = None) -> dict[str, str]:
     (libdir / "claude-code-acp" / "cli-link").symlink_to("package.json")
     if ah_script is not None:
         (bindir / "ah").write_text(ah_script)
+        (app / "resources/cli/ah").write_text(ah_script)
     for binary in BINARIES:
         (bindir / binary).chmod(0o755)
+    for binary in ELECTRON_CLI + ("ah-background",):
+        (app / "resources/cli" / binary).chmod(0o755)
+    # The nFPM package carries the app with its CLI copies replaced by links
+    # into the payload's bin/, staged by the script the release build runs.
+    stage_electron(app, work / "electron")
     return {
         "VERSION": VERSION,
         "ARCH": "amd64",
@@ -91,6 +101,20 @@ def stage(work: Path, ah_script: str | None = None) -> dict[str, str]:
         "ELECTRON_DIR": str(work / "electron"),
         "DESKTOP_DIR": str(ROOT / "packaging/nfpm/desktop"),
     }
+
+
+def agent_harbor_payloads() -> tuple[str, ...]:
+    """The agent-harbor package's own bin/ payloads: its config's `${BINDIR}/<name>` sources."""
+    text = (ROOT / "packaging/nfpm/agent-harbor.yaml").read_text()
+    return tuple(re.findall(r"^  - src: \$\{BINDIR\}/(\S+)$", text, re.M))
+
+
+def stage_electron(app: Path, destination: Path) -> None:
+    """Stage `app` at `destination` as scripts/build-lightweight-packages.sh does for nFPM."""
+    result = subprocess.run(["bash", str(ROOT / "scripts/stage-nfpm-electron-tree.sh"), str(app), str(destination),
+                             *agent_harbor_payloads()], capture_output=True, text=True)
+    if result.returncode:
+        raise AssertionError(f"stage-nfpm-electron-tree.sh failed: {result.stderr}")
 
 
 def expand(text: str, variables: dict[str, str]) -> str:
@@ -140,15 +164,17 @@ def keep_only_own_depends(text: str) -> str:
 
 
 class Container:
-    """A throwaway container from a local image, without network, removed by its ID."""
+    """A throwaway container from a local image, without network unless asked, removed by its ID."""
 
-    def __init__(self, image: str, mounts: dict[Path, str], options: tuple[str, ...] = ()):
+    def __init__(self, image: str, mounts: dict[Path, str], options: tuple[str, ...] = (), network: bool = False):
         """`options` are extra `docker create` options (a test that needs a
-        different seccomp profile, for example)."""
+        different seccomp profile, for example). `network` gives the container
+        docker's default network, for a test that reads a distribution's real
+        archive."""
         if not shutil.which("docker"):
             raise AssertionError("docker is not on PATH")
         volumes = [argument for source, target in mounts.items() for argument in ("-v", f"{source}:{target}:ro")]
-        created = subprocess.run(["docker", "create", "--network", "none", *options, *volumes, image, "sleep", "3600"],
+        created = subprocess.run(["docker", "create", "--network", "bridge" if network else "none", *options, *volumes, image, "sleep", "3600"],
                                  capture_output=True, text=True)
         if created.returncode:
             raise AssertionError(f"docker create {image} failed: {created.stderr}")

@@ -22,9 +22,10 @@
   #+end_example
 
   Ten fresh-home =exec --output-format stream-json= runs gave
-  =134 134 0 0 0 134 0 0 0 0=. An aborted =exec= run prints nothing on stdout
-  and sends no model request; =mcode acp= aborted after completing a prompt,
-  at exit. A data dir that has seen several aborts is "quarantined"
+  =134 134 0 0 0 134 0 0 0 0=. Most aborted =exec= runs print nothing on
+  stdout and send no model request; one (2026-11-24 20:54 UTC, under heavy host
+  load) aborted after printing =exec.started=, =session.started= and
+  =turn.started=. =mcode acp= aborted after completing a prompt, at exit. A data dir that has seen several aborts is "quarantined"
   (=Startup recovery skipped: startup execution is quarantined= in
   =v2/observability/logs/=) and then aborted in every run.
 
@@ -33,6 +34,31 @@
   the bundle selects another SQLite binding (=MAVIS_SQLITE3_MODULE_PATH= only
   relocates better-sqlite3).
 
+* Under the recorder (2026-11-25, MiniMax Code campaign M12)
+
+  The native-TUI question tests run =mcode= under =ah agent record=. In three
+  runs (=e2e_native_tui_question_human_path_minimax_code=,
+  =e2e_native_tui_question_real_agent_minimax_code=, and a repeat of the
+  latter with =AH_DEBUG_AHR=) =mcode= reached =● Ready= with the scenario
+  prompt in its composer and aborted with this assertion every time, before
+  its first model request. Outside the recorder, the same build typing the
+  same prompt and Enter rendered its =ask_user= card in two of three runs (the
+  third aborted at startup). The recorder already removes an inherited
+  =LD_PRELOAD= (=ah_recorder::pty=, =ambient_command_trace_env_keys=); what
+  else raises the abort rate under it is not established. The two real-agent
+  tests stay off the landing branch until it is.
+
+* Follow-up (2026-11-25): the approval gate in the TUI
+
+  Four TUI runs in a fresh synthetic data dir with =permissionMode: default=
+  (=Ask=), each scripted to answer the prompt =remove old.log= with a =bash=
+  call =rm old.log=, died of this assertion as the turn started (=Loading=
+  shown, no approval prompt rendered, =old.log= left in place); the
+  captures are 80x24 =pyte= frames from a PTY, run outside the recorder. In
+  other runs of the same setup, a harmless =bash= call that =Ask= mode runs
+  without a prompt completed, as did =ask_user= turns under =bypassPermissions=. The
+  approval prompt's capture (MiniMax Code campaign M1) waits on this issue.
+
 * Expected
 
   Every run exits with the status of the turn; teardown never aborts.
@@ -40,9 +66,9 @@
 * Impact on Agent Harbor
 
   - =test_minimax_code_real_binary_exec_turn_in_synthetic_home= retries a run
-    that shows exactly this signature (SIGABRT, empty stdout, the assertion
-    on stderr) in a fresh home, at most three attempts; any other failure
-    fails the test at once.
+    that shows exactly this signature (SIGABRT, the assertion on stderr, and
+    no =exec.completed= on stdout) in a fresh home, at most three attempts;
+    any other failure fails the test at once.
   - Session automation (M7, M11) must treat a SIGABRT at exit after a
     completed ACP prompt as this defect, not as an agent failure.
 

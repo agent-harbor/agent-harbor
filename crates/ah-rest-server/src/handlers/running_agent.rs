@@ -27,7 +27,7 @@
 
 use crate::ServerResult;
 use crate::error::ServerError;
-use crate::handlers::sessions::require_tenant_session;
+use crate::handlers::sessions::{require_tenant_session, require_tenant_session_row};
 use crate::middleware::tenant::RequestPrincipal;
 use crate::models::InternalSession;
 use crate::session_delivery::deliver_to_session_as;
@@ -274,7 +274,7 @@ pub async fn post_set_model(
     if model_id.is_empty() {
         return Err(ServerError::BadRequest("modelId cannot be empty".into()));
     }
-    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     state
         .session_store
         .add_session_event(
@@ -317,7 +317,7 @@ pub async fn post_respond_permission(
     Path((session_id, req_id)): Path<(String, String)>,
     Json(payload): Json<RunningAgentPermissionRequest>,
 ) -> ServerResult<Json<RunningAgentPermissionResponse>> {
-    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     state
         .session_store
         .add_session_event(

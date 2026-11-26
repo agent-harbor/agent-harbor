@@ -466,6 +466,8 @@ pub fn import_branch_archive<R: Read>(
                 id: branch_id,
                 root_id,
                 parent_snapshot: None,
+                parent_branch: None,
+                created_within: Vec::new(),
                 name: None,
                 materialization_mode: crate::config::MaterializationMode::default(),
                 sealed_from_lower: false,

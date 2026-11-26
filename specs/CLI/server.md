@@ -124,12 +124,28 @@ DESCRIPTION
 
 Activate a complete installed Agent Harbor version and make it current for new
 daemon/session processes. If the current daemon PID file names a live old
-daemon, the command starts the new version's daemon binary with the hot-upgrade
+daemon, on Linux and other platforms the command starts the new version's daemon binary with the hot-upgrade
 handoff flags and passes through the advertised sockets from the PID file. The
 current pointer is published after the successor daemon has taken over the PID
 file; if the successor fails before takeover, activation fails and the previous
 current pointer remains in place. If no daemon is running, activation succeeds
 after publishing the current version.
+
+On macOS (operator decision 2026-11-20) the command starts no daemon: the live
+daemon, launchd's job, drains and execs the new build in place under the same
+pid, keeping its listening sockets
+([Daemon-Hot-Upgrades.md § In-place hand-over (macOS)](../Daemon-Hot-Upgrades.md#in-place-hand-over-macos)).
+When the live daemon runs the signed app bundle's own daemon binary,
+`--daemon-bin` must be that binary, `<App>.app/Contents/Resources/cli/ah`,
+updated in place; a binary in the activation store or the Nix store is then
+refused with the operator action (install or update the signed app bundle, then
+rerun). A live daemon of another build (a Mac without the app bundle) is handed
+over in place to whatever `--daemon-bin` names (operator decision 2026-11-21,
+"never displace the bundle",
+[Computer-Use.md](../Computer-Use/Computer-Use.md)). The pointer is published before
+the exec and restored when the hand-over is refused or the new build cannot
+become ready (the daemon then runs the previous build again in place, and the
+command fails saying so).
 
 This command is intended for package activation hooks, Home Manager activation
 scripts, Homebrew post-install/upgrade hooks, app first-launch activation, and
@@ -195,6 +211,15 @@ ah server activate-installed-version \
   --storage-mode external-immutable \
   --runtime-channel portable-linux \
   --activation-store "$XDG_STATE_HOME/agent-harbor/activation-store"
+
+# macOS: the app bundle was updated in place; the daemon execs its new binary.
+ah server activate-installed-version \
+  --installed-version-dir "/Applications/Agent Harbor.app/Contents/Resources/cli" \
+  --daemon-bin "/Applications/Agent Harbor.app/Contents/Resources/cli/ah" \
+  --storage-mode external-immutable \
+  --runtime-channel macos-app \
+  --activation-store "$HOME/Library/Application Support/Agent Harbor/activation-store"
+
 ```
 
 Package integrations must not call this command before their installed-version
@@ -638,6 +663,15 @@ ENVIRONMENT (set on the client side):
 - `AH_FLEET_SERVER_EXTRA_SANS` — comma-separated list of extra IPs/DNS
   names to attach as Subject Alt Names on the fleet QUIC leaf cert.
 
+**Performance.** The hub's hot paths (ingest, load, follow, list, the inbox
+and daemon streams) are governed by HPA-AREQ1 to HPA-AREQ3 in
+[REST-Service/API.md § Hot-path performance architecture](../REST-Service/API.md#hot-path-performance-architecture):
+in-memory state for active sessions, the targets they are measured against,
+and the load harness. The server writes its tracing log to
+`acp-access-point.log` in its data directory (not to stdout). ☐ Planned
+(HHP-M1): every request slower than its target and every slow background job
+is logged there with its duration.
+
 ### ah server status
 
 ```text
@@ -951,6 +985,39 @@ messages. A refusal exits non-zero with the message on stderr.
   be the mounted data volume, like the selection. It does not combine with
   `--owner` or `--postgres-url`, and it never reads the launcher file.
 
+### ah server show-launcher
+
+```text
+ah server show-launcher
+
+DESCRIPTION
+  Shows the resident launcher: the window of the Background Process
+  (`ah-background`). It asks the running process over its own control
+  endpoint (`ah-background.sock`, beside the process's instance lock, or
+  `AH_BACKGROUND_LAUNCHER_SOCK`; a named pipe on Windows). It starts nothing:
+  with no Background Process running it exits non-zero and says so, naming the
+  endpoint it looked at.
+
+  This is the way in when no global shortcut is registered: with
+  `background.quick-launch-shortcuts = false`, and on GNOME under Wayland,
+  where the GlobalShortcuts portal is not shipped
+  (Auto-Daemonization.md, "Wayland global shortcuts on GNOME"). Bind it to a
+  custom GNOME keybinding:
+
+    path=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/agent-harbor/
+    gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings \
+      "['$path']"
+    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$path \
+      name 'Agent Harbor launcher'
+    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$path \
+      command 'ah server show-launcher'
+    gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$path \
+      binding '<Super><Shift>space'
+
+  (The first `set` replaces the list of custom keybindings; read it with
+  `gsettings get` and add the path to it if you already have others.)
+```
+
 ### ah server autostart / ah server remote-tasks
 
 ```text
@@ -976,23 +1043,26 @@ DESCRIPTION
 ah server autostart
   "Start Agent Harbor automatically when this computer starts."
 
-  The "run at startup" setting, `daemon.autostart`. The per-user startup
-  service is always registered (by the installer, or by the first `enable` or
-  `disable` where no installer did); the setting decides whether that service
-  starts the server, and the Tier-1 launcher and tray it hosts, at login, or
-  exits at once (product-owner decision of 2026-11-04). With it off, every
-  `ah` command still spawns the server on demand — that is the floor, not a
-  degraded mode. Signing in (`ah login`) does not change it.
+  The one "Start at startup" toggle (operator, 2026-11-18), `daemon.autostart`.
+  It covers two login registrations together: the per-user daemon's and the
+  Background Process's (`ah-background`, the tray and launcher). On writes
+  both, off removes both. With it off nothing starts at login, and every `ah`
+  command still spawns the daemon on demand — that is the floor, not a degraded
+  mode. Signing in (`ah login`) does not change it.
 
-  enable   Sets `daemon.autostart = true` in the user configuration.
-           Registers the startup service if there is no registration, or
-           rewrites in place one AH registered that has gone stale. Starts it
-           now only when no daemon is running; beside a running daemon it
-           leaves that daemon serving and the service starts at the next login.
-  disable  Sets `daemon.autostart = false`. Registers the service the same way
-           if there is no registration, and leaves it registered; it does not
-           stop a running daemon. At the next login the service exits with
-           status 0 without starting one.
+  enable   Sets `daemon.autostart = true` in the user configuration and writes
+           both registrations (a rewrite in place for one AH registered that
+           has gone stale). Starts the daemon's now only when no daemon is
+           running; beside a running daemon it leaves that daemon serving and
+           the service starts at the next login. The Background Process is
+           registered when `ah-background` is installed beside this `ah` (or
+           named by `AH_BACKGROUND_BIN`) and is not started by the command; a
+           login registration for it that already exists and names another
+           program (a packaged AppImage's image) is left as it is.
+  disable  Sets `daemon.autostart = false` and removes both registrations,
+           including the Background Process's earlier `ah-tier1` name. It does
+           not stop a running daemon or tray. Removing what is not there
+           succeeds.
   status   Reports the setting and the registration separately.
 
   A write the configuration pins forbid (a system-scope pin on
@@ -1008,6 +1078,17 @@ ah server autostart
              the same name the NixOS module installs)
     Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run, value
              "Agent Harbor"
+
+  The Background Process's registrations are `com.agent-harbor.background`
+  (LaunchAgent), `agent-harbor-background.service` (bound to
+  `graphical-session.target`) and the Run value "Agent Harbor Background
+  Process". After a crash it is relaunched, throttled as the daemon's is:
+  launchd `KeepAlive = { SuccessfulExit = false; }` with `ThrottleInterval`
+  300 s, and systemd `Restart=on-failure`, `RestartSec=5s`,
+  `StartLimitIntervalSec=300`, `StartLimitBurst=5`. The Windows Run key
+  starts a program once at logon and cannot restart it, for the daemon as
+  for the Background Process. A deliberate quit (the tray's Quit) exits 0 and
+  is not restarted.
 
   A registration whose environment carries `AH_STARTUP_SERVICE_MANAGER`
   (the Nix modules set `home-manager`, `nixos` or `nix-darwin`) belongs to
@@ -1232,7 +1313,7 @@ ah servers proxy [--server <NAME|URL>] devices revoke <DEVICE_ID> [--reason <TEX
 ah servers proxy [--server <NAME|URL>] devices allow <DEVICE_ID>
 ah servers proxy [--server <NAME|URL>] service-token mint --name <NAME> [--output <FILE>]
                                                           [--ttl <DURATION>]
-                                                          [--scope account-limits:write|llm-usage:write]...
+                                                          [--scope account-limits:write|account-limits:read|llm-usage:write]...
 
 DESCRIPTION
   The remote LLM proxy's authority on an Agent Harbor server
@@ -1288,12 +1369,17 @@ DESCRIPTION
                   registration. `account-limits:write`: the proxy reports the
                   limit windows of the responses it serves to the server
                   ([Account-Limits-Dashboard.md § Multi-device synchronization](../Account-Limits-Dashboard.md#multi-device-synchronization)).
+                  `account-limits:read`: the proxy reads the server's limit
+                  history of each account it serves
+                  (`GET /api/v1/account-limits/{account_id}/history` only),
+                  for its unspent-limits-loss counters
+                  ([Loss-Metrics.md § Design](../Loss-Metrics.md#loss-design)).
                   `llm-usage:write`: it posts the usage record of every
                   request it serves, which the server forwards on the
                   session's event stream
                   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
-                  Without a scope the server refuses those posts (403) and
-                  the proxy logs one warning. Any other value is refused.
+                  Without a scope the server refuses those requests (403) and
+                  the proxy logs a warning. Any other value is refused.
 
   A token value is in the server's issue response only (the server keeps its
   SHA-256). With --output it is written to a new file with mode 0600 and not
@@ -1316,6 +1402,11 @@ EXAMPLES
   # The same, for a proxy that reports account limits to the server.
   ah servers proxy --server home service-token mint --name proxy-1 \
     --scope account-limits:write --output proxy-1.token
+
+  # A proxy that also exports the unspent-limits-loss counters.
+  ah servers proxy --server home service-token mint --name proxy-1 \
+    --scope account-limits:write --scope account-limits:read \
+    --scope llm-usage:write --output proxy-1.token
 
   # On a device: issue its proxy token into the store launches read.
   ah servers proxy --server home register

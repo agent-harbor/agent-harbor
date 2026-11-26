@@ -103,6 +103,7 @@ impl CurrentPortOptions {
             expected_version: None,
             version_match: crate::client::PayloadVersionMatch::Exact,
             overall_timeout: self.overall_timeout,
+            launchd_registration: None,
         }
     }
 }

@@ -79,7 +79,6 @@ REQUIRED = [
     ("linux-portable-tarball", "portable", "linux-portable-gate", "container"),
     ("homebrew", "homebrew", "homebrew-activation-gate", "disposable-host"),
     ("macos-app-bundle-dmg-cask", "macos-dmg-cask", "macos-app-bundle-cask-gate", "disposable-host"),
-    ("windows-nsis", "windows-nsis", "windows-nsis-activation-gate", "vm"),
     ("windows-msi", "windows-msi", "windows-msi-activation-gate", "vm"),
 ]
 
@@ -328,7 +327,6 @@ REQUIRED = [
     RequiredFamily("linux-portable-tarball", "portable", "Linux portable tarball", "linux-portable-gate"),
     RequiredFamily("homebrew", "homebrew", "Homebrew", "homebrew-activation-gate"),
     RequiredFamily("macos-app-bundle-dmg-cask", "macos-dmg-cask", "macOS app bundle/DMG or cask", "macos-app-bundle-cask-gate"),
-    RequiredFamily("windows-nsis", "windows-nsis", "Windows NSIS", "windows-nsis-activation-gate"),
     RequiredFamily("windows-msi", "windows-msi", "Windows MSI", "windows-msi-activation-gate"),
 ]
 REQUIRED_BY_KEY = {(item.family, item.channel): item for item in REQUIRED}
