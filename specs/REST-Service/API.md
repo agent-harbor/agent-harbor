@@ -2844,6 +2844,69 @@ loop's decision point and an agentic campaign manager all claim here.
   evaluation in flight, ends every claim too.
 - A claim never refuses the operator: their answer ends the item and the
   claim with it.
+- Checking that the item waits costs that item, not the inbox (Hub Hot-Path
+  Performance HHP-M3): the item id names its session and the start of its
+  wait, so the server reads that session's wait state. An item of a session
+  paused on a budget cap is folded with the others paused on the cap into one
+  item named after one of them, and only for it is the whole inbox read.
+
+<a id="inbox-stream"></a>
+
+#### The inbox stream
+
+- `GET /api/v1/inbox/events`
+
+Server-Sent Events that tell a reader of `GET /api/v1/inbox` when to read it
+again, so that no reader polls it (Hub Hot-Path Performance HHP-M3, the "push,
+not poll" rule of [§ Hot-path performance architecture](#hot-path-performance-architecture);
+shape agreed with the Manager's evaluation scheduler, FM25, 2026-11-24). It
+accepts the same credentials, scoping and `org_id`/`project_id` filters as
+`GET /api/v1/inbox`, a daemon's fleet credential among them, over a
+long-lived connection. A keep-alive comment is sent every 15 s.
+
+The stream notifies; it does not carry items. Ranking moves with time (cache
+warmth, budget windows), so only a fresh read orders them. A reader:
+
+1. connects, and reads `GET /api/v1/inbox` on the first frame, a `resync`;
+2. reads it again on every `changed` frame, and at the `nextChangeAt` the
+   last frame or read gave;
+3. while the stream is down, reconnects, and polls at most every 60 s.
+
+Frames (`id` is `<epoch>:<seq>`; `seq` counts the connection's frames from
+1; the epoch is the server process'):
+
+```text
+event: resync
+id: 3f6c2a9d1e0b4c77:1
+data: {"epoch":"3f6c2a9d1e0b4c77","seq":1,"reason":"connected","nextChangeAt":"2026-11-24T21:03:40Z"}
+
+event: changed
+id: 3f6c2a9d1e0b4c77:2
+data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@1793826000000"],"claims":["01HW0A2…@1793826400000"],"reasons":["left","claim"],"nextChangeAt":"2026-11-24T21:03:40Z"}
+```
+
+- `resync`: read the inbox again. `reason` is `connected` (a new connection),
+  `reconnected` (the request carried a `Last-Event-ID`: the stream keeps no
+  history of a reader's inbox, so every reconnection, of this epoch or
+  another, starts over) or `recovered` (the inbox could not be read for a
+  while, and can again).
+- `changed`: the caller's inbox differs from what the previous frame
+  described. `entered` lists the items listed now that were not; `left` the
+  items no longer listed, whatever ended them (answered, dismissed, the
+  session ended or deleted, folded into a budget item), so a scheduler ends
+  its claim on them at once; `claims` the items still listed whose claim was
+  taken, renewed, released or lapsed. `reasons` names the kinds of change
+  (`entered`, `left`, `claim`, and `rank` for a change of order or of
+  `nextChangeAt`). Empty lists are omitted.
+- The server reads the caller's inbox when something that can change it
+  happens (an event that changes what a session waits on, a session's status,
+  a claim, `nextChangeAt`, a claim's lapse, and at the latest every 30 s),
+  gathering a burst for 250 ms and reading at most once a second per
+  connection; that read costs the waiting items, not the history. A frame is
+  sent only when something changed.
+- On a daemon whose `GET /api/v1/inbox` merges its fleet's items, the stream
+  covers the daemon's own items; each fleet server's own stream covers its
+  items.
 
 <a id="viewing-heartbeat"></a>
 

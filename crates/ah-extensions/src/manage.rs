@@ -595,7 +595,7 @@ pub fn add_extra(
         let trust_warning = policy.enforce(false, name)?;
         let extra = add_from_file(name, from)?;
         // A local `--from` source is UNSIGNED: record unsigned provenance (D3).
-        record_provenance(name, &ExtraProvenance::local_unsigned())?;
+        record_provenance(name, &ExtraProvenance::local_unsigned_from(from))?;
         (extra.is_privileged(), trust_warning)
     } else {
         let privileged = match store_dir_for(name) {
@@ -668,7 +668,7 @@ pub fn install_extra(
         let trust_warning = policy.enforce(false, &name)?;
         let staged = add_from_file(&name, from)?;
         // Record unsigned local-file provenance in the store (D3).
-        record_provenance(&name, &ExtraProvenance::local_unsigned())?;
+        record_provenance(&name, &ExtraProvenance::local_unsigned_from(from))?;
         (staged, trust_warning)
     } else if let Some(market_root) = marketplace {
         // Fetch → verify → add-from-file. `fetch_verified` verifies the Ed25519

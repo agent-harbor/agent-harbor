@@ -723,6 +723,165 @@ fn test_sandbox_hides_agent_harbor_state() {
     }
 }
 
+/// SDS1, note of 2026-11-25 (`Sensitive-Data-Sources.md`;
+/// `Local-Sandboxing-on-Linux.md` §5.4.1): a **visible** state root's
+/// daemon endpoints are hidden. With `AH_HOME` at a fixture root that no
+/// hidden directory covers, the daemon's control socket (`daemon.sock`) and
+/// ACP socket (`acp.sock`) refuse a connect and are not sockets any more, and
+/// its PID file (`server.pid`) reads empty, while the task-manager socket in
+/// the root's `run/task-manager/` leaf (`Auto-Daemonization.md` AD-AREQ10),
+/// carried read-only as a launch carries it, stays connectable, and an
+/// unrelated file in the root stays readable.
+///
+/// The listeners are real sockets bound by this process, which is all the
+/// claim is about: what a workload can reach at those paths. The same
+/// connects from this unsandboxed process succeed, so each refusal is the
+/// sandbox's. The fixture lives under `target/` for the reason
+/// `test_sandbox_hides_agent_harbor_state` gives (a `/tmp` root is hidden
+/// whole and would pass vacuously).
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_the_daemon_endpoints_of_a_visible_state_root() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let base = base.canonicalize().expect("canonical fixture base");
+    let home = tempfile::Builder::new().prefix("e").tempdir_in(&base).expect("fixture AH_HOME");
+    let root = home.path().to_path_buf();
+    let leaf = root.join("run").join("task-manager");
+    std::fs::create_dir_all(&leaf).expect("run/task-manager");
+    let _control = UnixListener::bind(root.join("daemon.sock")).expect("bind daemon.sock");
+    let _acp = UnixListener::bind(root.join("acp.sock")).expect("bind acp.sock");
+    let _task_manager =
+        UnixListener::bind(leaf.join("task-manager.sock")).expect("bind task-manager.sock");
+    std::fs::write(root.join("server.pid"), b"{\"pid\":1,\"FIXTURE\":true}").expect("pid file");
+    std::fs::write(root.join("visible.txt"), b"VISIBLE").expect("visible");
+    // The control: unsandboxed, every endpoint is reachable.
+    for socket in [
+        root.join("daemon.sock"),
+        root.join("acp.sock"),
+        leaf.join("task-manager.sock"),
+    ] {
+        UnixStream::connect(&socket)
+            .unwrap_or_else(|e| panic!("control connect {}: {e}", socket.display()));
+    }
+    // SAFETY: nextest runs each test in a process of its own; the sandbox
+    // resolves the set from the environment captured before it forks.
+    unsafe { std::env::set_var("AH_HOME", &root) };
+
+    // The report goes to a directory of its own beside the root, the one
+    // path the sandbox is granted to write.
+    let out_dir = tempfile::Builder::new().prefix("o").tempdir_in(&base).expect("report dir");
+    let out = out_dir.path().join("report");
+    let script = format!(
+        r#"
+        CONNECT='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+try:
+  s.connect(sys.argv[2]); print(sys.argv[1]+"=ok")
+except OSError:
+  print(sys.argv[1]+"=failed")'
+        {{
+        python3 -c "$CONNECT" daemon_sock '{r}/daemon.sock'
+        python3 -c "$CONNECT" acp_sock '{r}/acp.sock'
+        python3 -c "$CONNECT" task_manager '{leaf}/task-manager.sock'
+        if [ -S '{r}/daemon.sock' ]; then echo daemon_sock_is_socket=yes; else echo daemon_sock_is_socket=no; fi
+        if [ -S '{r}/acp.sock' ]; then echo acp_sock_is_socket=yes; else echo acp_sock_is_socket=no; fi
+        echo "server_pid=$(cat '{r}/server.pid' 2>/dev/null)"
+        echo "visible=$(cat '{r}/visible.txt' 2>/dev/null)"
+        }} > '{out}' 2>&1
+        "#,
+        r = root.display(),
+        leaf = leaf.display(),
+        out = out.display(),
+    );
+    let out_dir_str = out_dir.path().to_string_lossy().to_string();
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let filesystem = sandbox_fs::FilesystemConfig {
+        readonly_paths: Vec::new(),
+        // Only the report needs writing; the root itself is not granted.
+        bind_mounts: vec![(out_dir_str.clone(), out_dir_str)],
+        working_dir: None,
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: false,
+        ipc_endpoint_dirs: vec![leaf.to_string_lossy().to_string()],
+        readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
+    };
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(format!("{uid} {uid} 1")),
+        gid_map: Some(format!("{gid} {gid} 1")),
+    };
+    let result = ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem)
+        .exec_as_pid1();
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("AH_HOME") };
+    result.unwrap_or_else(|e| panic!("the sandboxed probe failed to run: {e}"));
+
+    let report = std::fs::read_to_string(&out).unwrap_or_default();
+    let value = |key: &str| {
+        report
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .map(str::to_string)
+    };
+    let expected = [
+        ("daemon_sock", "failed"),
+        ("acp_sock", "failed"),
+        ("daemon_sock_is_socket", "no"),
+        ("acp_sock_is_socket", "no"),
+        ("server_pid", ""),
+        ("task_manager", "ok"),
+        ("visible", "VISIBLE"),
+    ];
+    let wrong: Vec<String> = expected
+        .iter()
+        .filter(|(key, want)| value(key).as_deref() != Some(*want))
+        .map(|(key, want)| format!("{key}: want {want:?}, got {:?}", value(key)))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "the sandbox exposes the daemon endpoints of a visible state root:\n- {}\nreport:\n{report}",
+        wrong.join("\n- ")
+    );
+    // The fixture is real: the host still sees the PID file's content.
+    assert!(
+        std::fs::read_to_string(root.join("server.pid"))
+            .expect("host read")
+            .contains("FIXTURE")
+    );
+}
+
 /// Department SaaS Connectors M3 review: on a fresh state root (no daemon
 /// ever ran, no launch ever created the connector proposal directory), a
 /// workload that can write the root cannot plant the approver credential.

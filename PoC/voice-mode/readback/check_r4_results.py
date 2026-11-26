@@ -10,11 +10,13 @@ The bench grades itself; this checker does not trust that grading, and it
 calls no model. It checks that:
 - the schema is the bench's, the host m4, and the threshold the
   pre-registered one;
-- the corpus is the committed one: corpus/r4-manifest.json matches
-  r4_corpus.py (answers, keys, read-backs, prompt and its hash, scoring,
-  threshold), its corpus and prompt hashes are the ones the export records,
-  the prompt hash is also fallback.py's now, and the same manifest file is
-  in the pre-registration commit the export names (git show);
+- the corpus is the committed one: the manifest of the export's prompt
+  revision (`prompt_revision`; an export without one is revision 3, the
+  first run's, corpus/r4-manifest.json) matches r4_corpus.py (answers, keys,
+  read-backs, prompt and its hash, scoring, threshold), its corpus and
+  prompt hashes are the ones the export records, the prompt hash is also
+  fallback.py's for that revision now, and the same manifest file is in the
+  pre-registration commit the export names (git show);
 - every held-out answer is a row, once, in corpus order, with the corpus's
   text, read-back and key, and R3's parser leaves each one unmatched (so
   the fallback, not a pattern, answered it);
@@ -50,9 +52,14 @@ A = bench.A
 INVALID, PASS, FAIL = 1, 0, 2
 
 
-def committed_manifest_sha(commit: str) -> str | None:
-    """sha256 of the manifest as committed in `commit` (None: not there)."""
-    return bench.committed_file_sha(commit, corpus.MANIFEST_REPO_PATH)
+def export_revision(export: dict) -> str:
+    """The export's prompt revision; the first run's export predates the field."""
+    return export.get("prompt_revision", "rev3")
+
+
+def committed_manifest_sha(commit: str, revision: str = F.CURRENT) -> str | None:
+    """sha256 of the revision's manifest as committed in `commit` (None: not there)."""
+    return bench.committed_file_sha(commit, corpus.manifest_repo_path(revision))
 
 
 def row_problems(row: dict, item: dict) -> list[str]:
@@ -90,24 +97,31 @@ def row_problems(row: dict, item: dict) -> list[str]:
 
 
 def problems_of(export: dict, manifest: dict, manifest_sha: str, committed_sha=None) -> list[str]:
-    """Every way `export` fails to recompute. `manifest_sha` is the sha256 of
-    the manifest file on disk; `committed_sha(commit)` gives that of the
-    manifest in a commit (default: committed_manifest_sha, git show)."""
+    """Every way `export` fails to recompute. `manifest` is the export's
+    revision's manifest and `manifest_sha` the sha256 of that file on disk;
+    `committed_sha(commit, revision)` gives that of the revision's manifest in
+    a commit (default: committed_manifest_sha, git show)."""
     committed_sha = committed_sha or committed_manifest_sha
     problems: list[str] = []
+    revision = export_revision(export)
+    if revision not in corpus.MANIFESTS:
+        return [f"unknown prompt revision {revision!r}"]
+    if "manifest" in export and export["manifest"] != corpus.manifest_repo_path(revision):
+        problems.append(f"the export names the manifest {export['manifest']!r}, not {revision}'s")
     if export.get("schema") != bench.EXPORT_SCHEMA:
         problems.append(f"schema {export.get('schema')!r} is not {bench.EXPORT_SCHEMA}")
     if export.get("host") != bench.HOST:
         problems.append(f"host {export.get('host')!r} is not {bench.HOST}")
     if export.get("threshold") != corpus.THRESHOLD or manifest.get("threshold") != corpus.THRESHOLD:
         problems.append(f"threshold {export.get('threshold')} is not the pre-registered {corpus.THRESHOLD}")
-    problems += [f"manifest: {p}" for p in corpus.manifest_problems(manifest)]
+    problems += [f"manifest: {p}" for p in corpus.manifest_problems(manifest, revision)]
     if export.get("corpus_sha256") != manifest.get("corpus_sha256"):
         problems.append("the export's corpus hash is not the manifest's")
-    if export.get("prompt_sha256") != manifest.get("prompt_sha256") or manifest.get("prompt_sha256") != F.prompt_sha256():
+    if (export.get("prompt_sha256") != manifest.get("prompt_sha256")
+            or manifest.get("prompt_sha256") != F.prompt_sha256(revision)):
         problems.append("the export's prompt hash is not the manifest's and fallback.py's")
     commit = export.get("prereg_commit")
-    if not commit or committed_sha(commit) != manifest_sha:
+    if not commit or committed_sha(commit, revision) != manifest_sha:
         problems.append(f"the manifest is not the one in the pre-registration commit {commit!r}")
     items = corpus.items()
     rows = export.get("rows", [])
@@ -141,7 +155,11 @@ def main(argv: list[str] | None = None) -> int:
     path = Path(argv[0])
     try:
         export = json.loads(path.read_text())
-        manifest_bytes = corpus.MANIFEST.read_bytes()
+        revision = export_revision(export) if isinstance(export, dict) else None
+        if revision not in corpus.MANIFESTS:
+            print(f"FAIL: unknown prompt revision {revision!r}")
+            return INVALID
+        manifest_bytes = corpus.manifest_path(revision).read_bytes()
         manifest = json.loads(manifest_bytes)
     except (OSError, ValueError) as e:
         print(f"FAIL: cannot read: {e}")

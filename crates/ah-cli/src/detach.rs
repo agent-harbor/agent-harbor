@@ -215,15 +215,7 @@ pub fn write_owner_marker_for_process(run_dir: &Path, pid: u32) -> Result<()> {
 /// already gone.
 #[must_use]
 pub fn process_start_time(pid: u32) -> Option<u64> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    system.process(Pid::from_u32(pid)).map(|process| process.start_time())
+    ah_proc_contain::identity::start_time(pid)
 }
 
 /// Write the owner marker for an arbitrary process. Exposed so a test can build
@@ -267,20 +259,12 @@ pub fn remove_owner_marker(run_dir: &Path) {
 /// tree a run builds (`ah review` → `node` loop → `ah review cleanup`), and stops
 /// at a process that has none.
 fn is_an_ancestor_of_this_process(pid: u32) -> bool {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let mut system = System::new();
-    let mut current = Pid::from_u32(std::process::id());
+    let mut current = std::process::id();
     for _ in 0..64 {
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[current]),
-            true,
-            ProcessRefreshKind::new(),
-        );
-        let Some(parent) = system.process(current).and_then(sysinfo::Process::parent) else {
+        let Some(parent) = ah_proc_contain::identity::parent_pid(current) else {
             return false;
         };
-        if parent.as_u32() == pid {
+        if parent == pid {
             return true;
         }
         if parent == current {
@@ -306,8 +290,6 @@ fn is_an_ancestor_of_this_process(pid: u32) -> bool {
 /// unreclaimable. See `test_the_orphan_guard_refuses_a_recycled_pid`.
 #[must_use]
 pub fn owner_marker_names_a_live_process(run_dir: &Path) -> bool {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
     let path = owner_marker_path(run_dir);
     let Ok(contents) = std::fs::read_to_string(&path) else {
         return false;
@@ -325,18 +307,11 @@ pub fn owner_marker_names_a_live_process(run_dir: &Path) -> bool {
         return false;
     }
     let recorded_start_time = fields.next().and_then(|field| field.parse::<u64>().ok());
-    let pid = Pid::from_u32(pid);
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    let Some(process) = system.process(pid) else {
+    let Some(process) = ah_proc_contain::identity::probe(pid) else {
         return false;
     };
     match recorded_start_time {
-        Some(recorded) => process.start_time() == recorded,
+        Some(recorded) => process.start_time == recorded,
         None => true,
     }
 }
@@ -3747,22 +3722,10 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_a_run_s_own_descendants_may_release_it() {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
         let dir = tempfile::TempDir::new().expect("tempdir");
         let run_dir = dir.path();
-        let this = Pid::from_u32(std::process::id());
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[this]),
-            true,
-            ProcessRefreshKind::new(),
-        );
-        let parent = system
-            .process(this)
-            .and_then(sysinfo::Process::parent)
-            .expect("the process table names this process's parent")
-            .as_u32();
+        let parent = ah_proc_contain::identity::parent_pid(std::process::id())
+            .expect("this process has a parent");
         for (who, pid) in [("this process", std::process::id()), ("its parent", parent)] {
             write_owner_marker_for(run_dir, pid, process_start_time(pid)).expect("write");
             assert!(

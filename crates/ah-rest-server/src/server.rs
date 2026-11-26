@@ -1988,6 +1988,13 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // GET /inbox/events - the inbox's change stream (HHP-M3;
+            // specs/REST-Service/API.md § Inbox, "The inbox stream"): the
+            // same router, so the same credentials, as GET /inbox.
+            .route(
+                "/inbox/events",
+                get(handlers::inbox_events::stream_inbox_events),
+            )
             // The AREQ ledger and the operator's decisions on proposals
             // (specs/REST-Service/API.md § AREQ Ledger; Manager-Agent.md
             // FM-AREQ39..44).

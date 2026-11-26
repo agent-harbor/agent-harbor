@@ -114,7 +114,16 @@ All three carry the user's trust with them (`ah_agents::codex_hook_trust`): each
 (the prepared directory, the user's `~/.codex` or an explicit `CODEX_HOME`)
 is re-keyed onto the same file in the relocated home, its recorded hash
 unchanged, and handed to Codex in the session-flags layer, merged into the
-launch's one `-c hooks={…}` override. Nothing is written, and only a hook
+launch's one `-c hooks={…}` override. Codex bridged through `codex-acp` (an
+ACP client's agent, on a held login or in an isolated session home) gets the
+same entries in the bridge's `CODEX_CONFIG` JSON object instead, under
+`hooks.state`, because the bridge starts `codex app-server` without passing
+on any `-c` and sends that object as the `config` of every thread, which
+Codex applies in the same layer; an object the launch already passes is
+kept and its entries win (decision Q127 of
+[Placeholder logins](../Remote-LLM-Proxy-Placeholder-Logins.md#decisions);
+`@agentclientprotocol/codex-acp` 1.0 and later, not the deprecated
+`@zed-industries/codex-acp`). Nothing is written, and only a hook
 whose identity is exactly the one the user trusted runs; a new or changed
 hook, and every hook a repository ships, still needs review. A host-home
 launch on the caller's own `CODEX_HOME` needs no carry. Agent Harbor's own

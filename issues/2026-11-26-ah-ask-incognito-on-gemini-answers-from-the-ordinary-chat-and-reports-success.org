@@ -1,0 +1,123 @@
+#+TITLE: ah ask --incognito on Gemini answers from the ordinary chat and reports success
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor @ c30a28382e
+  :area: electron-app/src/main/automation-rpc.ts, crates/ah-cli/src/cloud_coding.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign attachment research, 2026-11-26 (service-limits notes, section 3 item 6)
+  :END:
+
+* Observed
+
+  A ~submitResearchBrief~ for ~gemini~ with ~options.incognito: true~ opens
+  the ordinary ~https://gemini.google.com/~ chat and answers successfully. The
+  response has no field that says isolation was not applied. The adversarial
+  test (see ~* Confirmation~) fails with:
+
+  #+begin_example
+  Error: incognito Gemini submit loaded "https://gemini.google.com/" and answered
+  {"sessionId":"428ac14f-...","content":"mock content","model":"mock-model","durationMs":7,"conversationId":"app"}
+  instead of refusing
+  #+end_example
+
+  The ChatGPT control, on the same harness, opens
+  ~https://chatgpt.com/?temporary-chat=true~ and succeeds.
+
+  The cause is in ~providerStartUrlFor~ (~automation-rpc.ts~).
+  ~TEMPORARY_CHAT_URLS~ lists only ~chatgpt~. For any other provider the
+  function writes ~--incognito requested for provider '<p>', which has no
+  temporary-chat mode; falling back to the normal chat URL (memory/history are
+  NOT isolated).~ with ~console.error~ and returns the normal URL. Its doc
+  comment says this is deliberate: "the flag is accepted but falls back to the
+  normal start URL and a protocol-safe diagnostic (stderr) is emitted — never
+  an error." The diagnostic does not reach the user.
+  ~ElectronRpcClient::spawn~ (~crates/ah-cli/src/cloud_coding.rs~) drains the
+  host's stderr "so noisy Chromium/Electron diagnostics don't clutter the
+  terminal" and logs each line with ~debug!(target: "electron_stderr", ...)~,
+  which is off by default. (Read, not run.) The Gemini adapter has no
+  temporary-chat handling of its own: ~gemini/index.ts~ has no mention of
+  incognito or temporary.
+
+  So ~ah ask --service gemini --incognito~, and every Gemini ~ah ask~ inside
+  ~IN_AGENT_SHELL~, where ~AskArgs::resolve_incognito~ turns incognito on by
+  default, runs in the account's ordinary, history-keeping chat. Gemini's
+  memory and history can then carry context from one query into the next, and
+  the caller is told nothing.
+
+* Expected
+
+  ~specs/Encrypted-Chat-History-Database.md~ § 5.2 "Coupling with
+  ~IN_AGENT_SHELL~, ~--private~, and ~.ahr~ Recordings", item 1: "Under
+  ~incognito = true~, the browser adapter uses an ephemeral/temporary chat mode
+  (e.g., ~https://chatgpt.com/?temporary-chat=true~ or fresh incognito
+  context), so no persistent thread is created in the user's cloud sidebar."
+  The spec allows no fallback. A provider that cannot give an ephemeral chat
+  must not answer an incognito request from the ordinary chat as if it had. It
+  either uses an isolated mode or refuses with an error that names the
+  provider.
+
+  The code comment's "never an error" is a design choice that the spec does not
+  record. ~specs/CLI/ai-workflow.md~ § "ah ask" does not list ~--incognito~ (or
+  the ~--private~ spelling that ~Encrypted-Chat-History-Database.md~ § 5.2
+  adopts) at all.
+
+* Evidence
+
+  - Test: ~electron-app/src/main/__tests__/automation-rpc.test.ts~, describe
+    block ~submitResearchBrief with incognito~, on branch
+    ~provisional/incognito-is-honoured-or-refused~, commit ~cc906279bc~, which
+    is one commit on top of ~origin/agents~ ~c30a28382e~.
+  - Command (Linux, inside ~nix develop~, Playwright 1.59.1):
+    ~cd electron-app && node ../node_modules/playwright/cli.js test --project=unit src/main/__tests__/automation-rpc.test.ts -g "with incognito" --retries=0 --reporter=line~.
+    Result: 1 failed (Gemini, output as quoted), 1 passed (ChatGPT control).
+  - The test uses the file's existing ~withAutomationRpcModule~ harness, which
+    bundles ~automation-rpc.ts~ with test-time mocks of Electron, Playwright and
+    the adapters. The start-URL choice and the RPC response are the real code.
+  - That the stderr diagnostic is invisible to the user was read from
+    ~ElectronRpcClient::spawn~ at ~c30a28382e~, not run.
+
+* Suggested direction
+
+  There are two options, and they can be combined.
+
+  1. Refuse. ~providerStartUrlFor~ throws an ~RpcError~ (for example
+     ~InvalidParams~, "gemini has no temporary-chat mode; drop --incognito or
+     choose a provider that has one") instead of falling back. This is the
+     smallest change, and it matches the spec. The cost: Gemini ~ah ask~ inside
+     ~IN_AGENT_SHELL~ starts failing until the caller passes ~--no-incognito~.
+     That cost is a reason to decide the default, not to keep the silent
+     fallback.
+  2. Implement Gemini's temporary chat, if the product offers one, as a new
+     ~TEMPORARY_CHAT_URLS~ entry or a UI toggle in the adapter. This needs a
+     live check before it can be trusted.
+
+  Either way, the response should record whether isolation was applied (for
+  example ~incognitoApplied~), so ~--json~ and the chat-history index can show
+  it. ~should_retry_without_incognito~ in ~cloud_coding.rs~ also drops
+  incognito, on an authentication error, and reports that with a ~warn!~. It
+  should follow the same rule.
+
+* Related
+
+  - ~issues/2026-11-26-the-chatgpt-and-gemini-adapters-report-a-timed-out-submit-as-a-completed-answer.org~,
+    filed with this one from the same research.
+  - ~specs/Encrypted-Chat-History-Database.md~ § "Flag renamed (operator
+    decision, 2026-11-04)": ~--incognito~ is to become ~--private~. That rename
+    is pending in code and does not change this defect.
+  - ~specs/Agentic-Loop-Case-Studies/2026-07-external-review-and-login-campaign.md~:
+    the case study that introduced incognito reviews because ChatGPT memory
+    leaked context between subsystems.
+
+* Confirmation
+
+  Confirmed 2026-11-26 by the test on ~provisional/incognito-is-honoured-or-refused~
+  (~cc906279bc~), at ~c30a28382e~ on Linux. The details are under
+  ~* Evidence~. The test asserts that an incognito Gemini submit either loads a
+  start URL other than the ordinary chat or returns an RPC error. The ChatGPT
+  control passes. The test accepts either remedy. It does not drive the CLI,
+  so it does not show what the terminal prints, and it does not cover
+  ~should_retry_without_incognito~.

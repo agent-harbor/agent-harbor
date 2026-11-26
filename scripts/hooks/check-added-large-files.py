@@ -45,6 +45,19 @@ GENERATED_OPENAPI_PATH = "public-repo/api/openapi.json"
 GENERATOR_TIMEOUT_SECONDS = 900
 
 
+# Branch tips whose schema the gates have already accepted. A schema whose blob
+# is the one at one of them needs no regeneration: a push of a branch that
+# only merged `agents` names the file whenever `agents` changed it, and
+# regenerating it then compiled the contract crate on the pushing host (a
+# ~1.6 GB target in a fresh clone, or "failed to load manifest" before its
+# submodules were initialised; hub-perf-roster, 2026-11-26). What this gives
+# up is a coincidence, not a guarantee: a branch that changes the API and does
+# not regenerate the schema is caught here only when it also merged a schema
+# change, so it was never this hook that guarded against that drift.
+LANDED_REFS = ("refs/remotes/origin/agents", "refs/remotes/origin/dev")
+GIT_TIMEOUT_SECONDS = 30
+
+
 class GeneratorError(Exception):
     """The generator could not produce the schema to compare against."""
 
@@ -91,6 +104,34 @@ def generate_openapi() -> bytes:
         cwd=REPOSITORY_ROOT,
         timeout=GENERATOR_TIMEOUT_SECONDS,
     )
+
+
+def _git(*args: str) -> str | None:
+    """`git <args>` in the repository, its output stripped, or None on any failure."""
+    try:
+        done = subprocess.run(
+            ["git", *args], cwd=REPOSITORY_ROOT, capture_output=True, text=True,
+            timeout=GIT_TIMEOUT_SECONDS, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def matches_a_landed_schema(path: str) -> bool:
+    """Whether the schema at `path` is byte for byte the one a landed branch holds.
+
+    Compared by git blob id with each of `LANDED_REFS` as this clone last
+    fetched it. Anything that cannot be read (not a git checkout, no such ref,
+    no schema there) answers False, so the generator decides as before.
+    """
+    blob = _git("hash-object", "--", path)
+    if not blob:
+        return False
+    for ref in LANDED_REFS:
+        if _git("rev-parse", "--verify", "--quiet", f"{ref}:{GENERATED_OPENAPI_PATH}") == blob:
+            return True
+    return False
 
 
 def is_generated_openapi_location(path: str) -> bool:
@@ -140,6 +181,8 @@ def main(argv: list[str], generate_openapi: Callable[[], bytes] = generate_opena
             continue
         reason = ""
         if is_generated_openapi_location(path):
+            if matches_a_landed_schema(path):
+                continue
             if generated is None:
                 try:
                     generated = generate_openapi()
