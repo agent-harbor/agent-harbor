@@ -1873,8 +1873,9 @@ files the Manager will edit (the Behavior Files, the Workspace Index,
 file it has Read.
 
 **Assembly from the workspace** (`ah manager tui --workspace <dir>`; the assembly,
-the launch of S and the operator's fork are built; ☐ the daemon adopting S, so
-events fork it):
+the launch of S, the operator's fork and the server's adoption of S are built. The
+server's Manager forks an adopted S at events, in its launch configuration;
+`specs/CLI/manager.md` § ah manager tui):
 
 1. The system prompt file: the product's Manager role prompt
    (`ah-lib/agents/Manager-Agent.md`), then the workspace's system-prompt file when

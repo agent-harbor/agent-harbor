@@ -152,6 +152,31 @@ fn watches_are_armed_through_the_forks_first_message() {
     assert!(!without.fork.args.iter().any(|a| a.contains("Monitor")));
 }
 
+/// The registration names S, its feed state, the workspace and the shared
+/// launch configuration (no operator variables, no role).
+#[test]
+fn the_registration_carries_the_shared_launch_configuration() {
+    let plan = plan(
+        &seed(false),
+        Path::new("/home/op/dotfiles"),
+        Path::new("/state"),
+        S,
+        F,
+        &resume,
+    )
+    .unwrap();
+    let body = registration(&plan, Path::new("/home/op/m/manager"));
+    assert_eq!(body["conversation"], S);
+    assert_eq!(body["workspaceRoot"], "/home/op/m/manager");
+    assert!(body["stateDir"].as_str().unwrap().ends_with("/feed"));
+    let config = &body["launchConfig"];
+    assert_eq!(config["workdir"], "/home/op/dotfiles");
+    assert_eq!(config["env"]["CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS"], "1");
+    assert!(config["env"].get("TMUX").is_none());
+    assert!(config["env"].get(FORK_ROLE_ENV).is_none());
+    assert!(ManagerLaunchConfig::from_value(config).is_ok());
+}
+
 /// The ledger decides: a hand-off for S, a failure with its reason, or
 /// neither; records of other conversations are ignored.
 #[test]

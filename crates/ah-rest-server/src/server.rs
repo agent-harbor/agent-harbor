@@ -3040,6 +3040,10 @@ impl Server {
                 get(handlers::manager_channels::get_status),
             )
             .route(
+                "/manager/baseline",
+                post(handlers::manager_baseline::register_baseline),
+            )
+            .route(
                 "/manager/channels",
                 get(handlers::manager_channels::list_channels),
             )
