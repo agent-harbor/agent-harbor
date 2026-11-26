@@ -1,0 +1,40 @@
+#+TITLE: The promotion-monitor contrast test reads the dark tokens from a :root block that no longer holds them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ 8f6e64eef3 (`status-bar-m9b`, containing origin/agents 121a64da9d)
+  :area: js-libs/plugin-host/tests/promotion-monitor-render.test.ts (test "words in a status tone reach 4.5:1 on the card in both themes"), webui/app/src/app.css
+  :END:
+
+* Observed
+
+  =yarn vitest run= in =js-libs/plugin-host= on nixos-ci-bare-002:
+
+  #+begin_example
+  FAIL tests/promotion-monitor-render.test.ts > promotion-monitor web rendering >
+       words in a status tone reach 4.5:1 on the card in both themes (the app.css token values)
+  AssertionError: surface-card: expected null not to be null
+  #+end_example
+
+  The test takes the dark theme's tokens from the first block matching
+  =\n:root {= in =webui/app/src/app.css= and expects =--surface-card: #rrggbb;= in
+  it. Since the =ux-home= merges of 2026-11-25 (=32726fbe39=, "ui.motion and
+  ui.motionSpeed: one motion mechanism, its tokens and guard"), the first
+  =:root {= block (line 55) holds the motion tokens, and the dark palette with
+  =--surface-card: #0a101f;= is in the =:root,= group at line 81, which the
+  regular expression does not match.
+
+* Expected
+
+  The test reads the tokens it checks wherever app.css declares the dark and
+  light themes, so a regrouping of selectors does not hide them; the contrast
+  check itself (WCAG 2 contrast of the status tones on the card) still runs
+  and passes.
+
+* Not done here
+
+  Found while running the plugin host's whole vitest suite for M9c part D
+  (=milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=); neither
+  file is in that part's change.

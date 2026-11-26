@@ -132,6 +132,17 @@ AGENTS: dict[str, AgentSpec] = {
         ca_envs=("curl",),
         redirector="native",
     ),
+    "minimax-code": AgentSpec(
+        name="minimax-code",
+        binaries=("mcode",),
+        ah_command="minimax-code",
+        # A Token Plan key's inference host (global; China is
+        # api.minimaxi.com). specs/3rd-Party-Agents/MiniMax-Code.md § Hosts.
+        default_host="api.minimax.io",
+        ca_support="Node runtime; NODE_EXTRA_CA_CERTS (or SSL_CERT_FILE) is measured to work.",
+        ca_envs=("node",),
+        redirector="native",
+    ),
 }
 
 AGENT_SPECS = AGENTS
@@ -266,6 +277,15 @@ def which_ah() -> str:
     raise HarnessError("ah binary not found. Build it with: cargo build -p ah")
 
 
+def model_env_var(spec: AgentSpec) -> str:
+    """The per-agent model override variable, e.g. ``MINIMAX_CODE_MODEL``.
+
+    Agent names may contain ``-``, which is not valid in an environment
+    variable name, so it maps to ``_``.
+    """
+    return f"{spec.name.upper().replace('-', '_')}_MODEL"
+
+
 def ah_agent_command(spec: AgentSpec, prompt: str) -> list[str]:
     command = [
         which_ah(),
@@ -279,7 +299,7 @@ def ah_agent_command(spec: AgentSpec, prompt: str) -> list[str]:
         "--fs-snapshots",
         "disable",
     ]
-    model = env_first(f"{spec.name.upper()}_MODEL", "AH_MITM_MODEL")
+    model = env_first(model_env_var(spec), "AH_MITM_MODEL")
     home_isolation = env_first("AH_MITM_HOME_ISOLATION")
     normalized_home_isolation = home_isolation.strip().lower() if home_isolation else ""
     host_home_isolation = normalized_home_isolation in {
@@ -403,6 +423,14 @@ def agent_command(spec: AgentSpec, binary: str | None, prompt: str) -> list[str]
         ]
         if model := env_first("GROK_MODEL", "AH_MITM_MODEL"):
             command.extend(["-m", model])
+        return command
+
+    if spec.name == "minimax-code":
+        # One non-interactive turn with every tool allowed (spec § CLI).
+        command = [binary, "exec", "--permission", "full", "--output-format", "text"]
+        if model := env_first("MINIMAX_CODE_MODEL", "AH_MITM_MODEL"):
+            command.extend(["--model", model])
+        command.append(prompt)
         return command
 
     raise HarnessError(f"unsupported agent: {spec.name}")
@@ -835,6 +863,10 @@ def run_ah(
         env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
     elif spec.name == "grok":
         env.setdefault("AH_GROK_MAX_TURNS", "1")
+    elif spec.name == "minimax-code":
+        # mcode's region defaults to China when MAVIS_REGION is unset; the
+        # default route is the global API (spec § Measured behaviour).
+        env.setdefault("MAVIS_REGION", "en")
     return subprocess.run(
         command, timeout=child_timeout(), env=env, stdin=subprocess.DEVNULL
     ).returncode

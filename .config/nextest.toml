@@ -1156,6 +1156,18 @@ filter = 'package(=ah-rest-server) & binary(=gw_structured_execution)'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Self-Hosted-Fleet M7 and Host-Home HL10: each test drives two or three
+# isolated devices through dozens of real `ah` invocations against a real
+# relay (enroll, approve, push, pull, launches), and the HL10 test also starts
+# a device's own `ah daemon serve` and waits for its background sync pass.
+# About 15-25 s on an idle host; at load ~180 (2026-10-31) the enrollment
+# tests took 50 s and the HL10 test passed the 60 s default wall while making
+# progress. Every wait inside carries its own bounded deadline, so a genuine
+# hang still fails.
+filter = 'package(ah-cli) & binary(fleet_credentials_m7)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
 # platform server, an auth proxy and a per-user daemon, then drive the wizard
 # through the device grant on a pty and wait for the machine to appear in the
@@ -3045,3 +3057,13 @@ filter = 'package(=ah-cli) & binary(=session_state_scenarios_e2e) & test(/test_n
 test-group = 'host-interactive-e2e'
 threads-required = 6
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+# ── the remote traffic report's connection reuse (RA-M10) ─────────────────
+# `the_remote_traffic_report_reuses_one_connection` keeps a remote-mode relay's
+# agent idle for 60 s so the relay makes its four 15 s capture-log reads and a
+# final one (milestones/2026-11-25-Single-Instance-Work.milestones.org,
+# RA-M10). The idle window is the property under test, so the default 60 s
+# budget cannot hold it; 120 s leaves room for the launch and the drain.
+[[profile.default.overrides]]
+filter = 'package(=llm-api-proxy) & binary(=relay_traffic_report) & test(=the_remote_traffic_report_reuses_one_connection)'
+slow-timeout = { period = "120s", terminate-after = 1, grace-period = "10s" }

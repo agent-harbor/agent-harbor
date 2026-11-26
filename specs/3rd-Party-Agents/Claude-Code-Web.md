@@ -89,7 +89,7 @@ These shapes were read from the 2.1.322 bundle on 2026-11-23. They are **binary-
   - A session bound to a device answers 403 to an unsigned event, and the CLI then re-sends it signed. `ah cloud send` does not sign. It reports that 403 as `device_bound_session`.
 - **Archiving** is `POST /v1/code/sessions/{id}/archive` with the body `{}`. It is present in the binary, which corrects "none found in the CLI" under [What still needs the web UI](#what-still-needs-the-web-ui). It is not called live; that waits for the cleared account.
 - **Watching** is `GET /v1/code/sessions/watch?include_trigger_sessions=true&exclude_tags=-`. It is a `text/event-stream` (server-sent events) answer that resumes from `Last-Event-ID`. It is not called live.
-- **Answering an approval** sends a `control_response` event the same way: `{"type": "control_response", "response": {"subtype": "success", "request_id", "response": {"behavior": "allow"|"deny", …}}}`. That is CLD-M4 (`approve`) and is not called live.
+- **Answering an approval** sends a `control_response` event the same way: `{"type": "control_response", "response": {"subtype": "success", "request_id", "response": {"behavior": "allow"|"deny", …}}}`. `ah cloud approve` (§ Design: events and waiting states (CLD-M4)) sends it. It is not called live.
 
 ### Fields the state mapping reads
 
@@ -126,18 +126,18 @@ A token past its `expiresAt` is refused with `login_expired` before any request.
 
 `ah_claude_cloud::state::derive_state(session, event_facts)` is a pure function. Its input is the session object plus the facts read from the events when the caller has them (`EventFacts`: the newest `rate_limit_event` and the newest unanswered `can_use_tool` `control_request`); otherwise `external_metadata.rate_limit_info` is used. It returns a state, the pending action (tool name, request id, and the command where a `control_request` gives one), for `unknown` the field and value that caused it, and for an idle, blocked session its state detail (rule 9). A `can_use_tool` `control_request` is unanswered while no later `control_response` (or `control_cancel_request`) carries its `request_id`. Only such a request is a pending approval: `initialize`, `set_permission_mode`, `register_repo_root` and every other subtype are not, answered or not. The rules are checked in this order:
 
-| #   | Condition                                                                                                                                                                                   | State                                                                                                                |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| 1   | `status = archived`                                                                                                                                                                         | `archived`                                                                                                           |
-| 2   | `status = failed`, or `status_bucket = failed` while `worker_status` is not `running`                                                                                                       | `failed`                                                                                                             |
-| 3   | awaiting approval (rule 4) and the pending action is the repository-attach approval                                                                                                         | `waiting-github`                                                                                                     |
-| 4   | awaiting approval: `worker_status = requires_action` (any `status`, `paused` included), or the events read hold an unanswered `can_use_tool` `control_request`                              | `waiting-approval`                                                                                                   |
-| 5   | `worker_status = running`                                                                                                                                                                   | `running`; `connection_status = disconnected` is kept on the record, and CLD-M4 turns it into a silent-session event |
-| 6   | `worker_status` absent or `WORKER_STATUS_UNSPECIFIED`, with `status` `active`                                                                                                               | `running` (a session that is still starting, as the CLI treats it)                                                   |
-| 7   | `worker_status = idle` and the rate-limit `status` is `rejected`                                                                                                                            | `waiting-limit`                                                                                                      |
-| 8   | `worker_status = idle` and `current_branches` is not empty                                                                                                                                  | `finished`                                                                                                           |
-| 9   | `worker_status = idle` (`status` `active` or `paused`). With `status_bucket = blocked` the state detail is `post_turn_summary.status_category` (the top-level one first), else `need_input` | `idle`                                                                                                               |
-| 10  | anything else: an unlisted `status`, `worker_status` or `rate_limit_info.status` value (the cause names the first of `status`, `worker_status`, `rate_limit_info.status` that explains it)  | `unknown`                                                                                                            |
+| #   | Condition                                                                                                                                                                                   | State                                                                                                                                           |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | `status = archived`                                                                                                                                                                         | `archived`                                                                                                                                      |
+| 2   | `status = failed`, or `status_bucket = failed` while `worker_status` is not `running`                                                                                                       | `failed`                                                                                                                                        |
+| 3   | awaiting approval (rule 4) and the pending action is the repository-attach approval                                                                                                         | `waiting-github`                                                                                                                                |
+| 4   | awaiting approval: `worker_status = requires_action` (any `status`, `paused` included), or the events read hold an unanswered `can_use_tool` `control_request`                              | `waiting-approval`                                                                                                                              |
+| 5   | `worker_status = running`                                                                                                                                                                   | `running`; `connection_status = disconnected` is kept on the record, and the CLD-M4 watcher's silent-session event names it (§ Silent sessions) |
+| 6   | `worker_status` absent or `WORKER_STATUS_UNSPECIFIED`, with `status` `active`                                                                                                               | `running` (a session that is still starting, as the CLI treats it)                                                                              |
+| 7   | `worker_status = idle` and the rate-limit `status` is `rejected`                                                                                                                            | `waiting-limit`                                                                                                                                 |
+| 8   | `worker_status = idle` and `current_branches` is not empty                                                                                                                                  | `finished`                                                                                                                                      |
+| 9   | `worker_status = idle` (`status` `active` or `paused`). With `status_bucket = blocked` the state detail is `post_turn_summary.status_category` (the top-level one first), else `need_input` | `idle`                                                                                                                                          |
+| 10  | anything else: an unlisted `status`, `worker_status` or `rate_limit_info.status` value (the cause names the first of `status`, `worker_status`, `rate_limit_info.status` that explains it)  | `unknown`                                                                                                                                       |
 
 **Refinement of 2026-11-23 (from the live evidence above; requested by `cloud-mgr`).** All 71 live sessions are idle, and 63 of them are `status_bucket = blocked` with `status_category = need_input`: a blocked bucket on an idle worker is the session waiting for the user's next message, not an unexplained state. So an idle, blocked session with a pushed branch (non-empty `current_branches`) is `finished` (rule 8), and one without a branch is `idle` with the state detail `need_input` (rule 9); it is no longer `unknown`. `current_branches` is read as an object (its values are the branches), a list or a string. Only an unanswered `can_use_tool` request is an approval (rules 3 and 4), because the live streams carry `initialize`, `set_permission_mode` and `register_repo_root` requests that are not.
 
@@ -148,7 +148,7 @@ A token past its `expiresAt` is refused with `login_expired` before any request.
 - The repository-attach approval of rule 3 has not been captured. Until it is, an approval counts as repository-attach when its tool name or request text mentions attaching a repository or push access. The classifier is the one place that rule lives.
 - Rule 8 treats a pushed branch as the delivered outcome. A task that declares a non-branch outcome (`config.outcomes`) stays `idle` until a capture shows how such an outcome looks when delivered.
 
-An `unknown` state is recorded with its cause. Raising the fleet-attention item for it is CLD-M4's watcher.
+An `unknown` state is recorded with its cause. The CLD-M4 watcher raises the fleet-attention item for it (`cloud.unknown`, § Events (CLD-AREQ4)).
 
 ### Registry (CLD-AREQ1)
 
@@ -238,6 +238,176 @@ The client's tests serve fixtures from a real HTTP server bound to localhost, so
 - The scrubber (`scripts/scrub-cloud-fixture.py`) keeps keys, numbers, booleans, timestamps and the values listed in [Fields the state mapping reads](#fields-the-state-mapping-reads), `rateLimitType` and `overageStatus` included, when they are identifier-shaped. It keeps digit-only `sequence_num` and `next_cursor` values: a position in an event stream is not private, and the fixtures need it to resume from a sequence.
   - It replaces every id, title, repository name, branch name, URL, e-mail address, token and free text with a stable placeholder. An id-shaped key (a UUID, or a prefixed id such as `toolu_01…`) is replaced too, with the placeholder the same id gets as a value.
   - It refuses to write output that still holds a `sk-ant-` token, a JWT-looking string or an e-mail address.
+
+## Design: events and waiting states (CLD-M4)
+
+How CLD-AREQ4 and CLD-AREQ11 are built. The CLD-M4 driver wrote this section on 2026-11-25. A point it does not settle is marked **open**, and the answer goes to `cloud-mgr`.
+
+### The watcher (`ah cloud watch`)
+
+`ah cloud watch [--once] [--interval SECONDS] [--batch ID] [--silent-after DURATION] [--no-limit-follow-up]` takes the common `--account`, `--claude-config-dir` and `--json` flags. It runs passes until it is stopped. With `--once` it runs a single pass and exits. `--interval` defaults to 60 seconds and may not be below 10. Under `--json`, each event the pass publishes is printed as one JSON line on stdout (NDJSON).
+
+A pass does five things:
+
+1. **Reads the sessions.** It runs the list walk (at most 10 pages) and derives each session's state without events, as `list` does. With `--batch`, only the sessions whose registry record carries that `batch_id` are watched.
+2. **Reads events where they matter.** It reads the newest events page (descending, as `status` does) for a session in `waiting-approval`, `waiting-github` or `waiting-limit`. It also reads that page for any session that is not `archived` or `failed` and whose `last_event_at` moved since the watcher last saw it. It then derives the state again with those facts. The page gives the pending command and the newest rate-limit reading.
+3. **Records every session read in the registry**, as the other reads do (§ Commands, "What a read records"). The registry also learns the newest sequence of the page it read.
+4. **Compares against its own published state, not against the registry.** The watcher keeps one row per session in `cloud_session_watch`: the state it last published, the key of that state (below), the `last_event_at` it last saw, when the session started running silently, whether silence was published, and the reset time of the last limit follow-up. Other commands write the registry too, so the registry's previous state is not the last state anyone was told.
+5. **Publishes and delivers.** It appends the pass's events to the event log `cloud_session_events` in the same transaction that updates the watch rows, then delivers the log to each sink (below).
+
+The watch rows, the event log and the sink checkpoints live in the CLI's own database, beside the local registry (migration `cloud_session_watch`, both backends). They are a device's own record; the hub does not serve them.
+
+**Each pass after the first sees only changes.** On the first sight of a session, two kinds of state are published:
+
+- a state that needs someone: `waiting-approval`, `waiting-limit`, `waiting-github`, `failed` or `unknown`;
+- `finished`, when the session's record carries a `batch_id` (it was launched by Agent Harbor).
+
+Every other first-seen state is recorded without an event. So a watcher started on an account with 70 old finished sessions does not flood the channels.
+
+### Events (CLD-AREQ4)
+
+Each event in the log has:
+
+- `seq`: its position in the device's log;
+- `kind`;
+- `at_ms`;
+- `session_id` and `batch_id` (when it has them), and the account;
+- `from` and `to`, for a state change;
+- `detail`: the record's `state_detail`, or the event's own text;
+- `pending_action` (`tool_name`, `request_id`, `command`), for an approval;
+- `resets_at_ms`, for a limit;
+- `title` and `url`, when known;
+- `facts`: what only one kind carries (below).
+
+Every text field is fitted as a registry field is (one line, bounded, secret-shaped text left out). The access token is never part of an event.
+
+**The event JSON** is what the coordinator command reads on stdin and `--json` prints, one object per event. It is the type `ah_claude_cloud::watch::CloudEvent`. A key whose value is absent is left out, and the states are the CLD-AREQ2 names. `AH_CLOUD_EVENT_SUMMARY` and the fleet-attention line summarize an event in one line: a state change as `<from> -> <to>`, its pending request (`pending <tool>: <command>`) or detail, the title and the URL; any other event by its detail, which for an answer names who answered what under which rule. `facts` is present only for `cloud.approval-answered` (`decision` `allow` or `deny`, `approver`, `rule`, `auto`, `sequence_num`) and `cloud.batch-complete` (`members`, and `states`, the member count per state). An approval reaching the coordinator looks like this:
+
+```json
+{
+  "seq": 42,
+  "kind": "cloud.waiting-approval",
+  "at_ms": 1795600000000,
+  "session_id": "cse_01AbC",
+  "batch_id": "batch-2026-11-25-a",
+  "account": "account@example.com",
+  "from": "running",
+  "to": "waiting-approval",
+  "detail": "Bash: cargo test -p demo",
+  "pending_action": {
+    "tool_name": "Bash",
+    "request_id": "req_01",
+    "command": "cargo test -p demo"
+  },
+  "title": "Fix the flaky test",
+  "url": "https://claude.ai/code/cse_01AbC"
+}
+```
+
+and the record of its answer like this:
+
+```json
+{
+  "seq": 43,
+  "kind": "cloud.approval-answered",
+  "at_ms": 1795600060000,
+  "session_id": "cse_01AbC",
+  "detail": "allow by operator@m4 under rule 1 (github.com/example-org/demo-repo): Bash: cargo test -p demo",
+  "pending_action": {
+    "tool_name": "Bash",
+    "request_id": "req_01",
+    "command": "cargo test -p demo"
+  },
+  "facts": {
+    "decision": "allow",
+    "approver": "operator@m4",
+    "rule": "rule 1 (github.com/example-org/demo-repo)",
+    "auto": false,
+    "sequence_num": 57
+  }
+}
+```
+
+| Kind                                                            | When                                                                                                                                                                                                                                                    | Coordinator | fleet-attention                                                            |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------- |
+| `cloud.<state>` (`cloud.waiting-approval`, `cloud.finished`, …) | The derived state differs from the published one. A session that stays in `waiting-approval` or `waiting-github` is published again when its pending request changes: the key of those states is the request id, else the tool and command.             | every one   | `waiting-approval`, `waiting-limit`, `waiting-github`, `failed`, `unknown` |
+| `cloud.silent`                                                  | A `running` session has shown no new event for longer than `silent-after`: no `last_event_at` newer than the moment the watcher first saw it running silently. Published once per silence; a new event clears it. The detail names `connection_status`. | yes         | yes                                                                        |
+| `cloud.batch-complete`                                          | Every session of a batch in the registry is `finished`, `archived` or `failed` (CLD-AREQ4). Published once per batch and member count, so a batch that gains a member can complete again. The detail counts the members in each state.                  | yes         | yes                                                                        |
+| `cloud.limit-follow-up`                                         | The watcher sent the limit follow-up (below), or gave up on it. The detail says which.                                                                                                                                                                  | yes         | no                                                                         |
+| `cloud.approval-answered`                                       | `ah cloud approve`, or the watcher under an `auto` rule, answered an approval. The event names the approver, the decision, the rule, the tool and the command. It is the durable record of who approved what.                                           | yes         | no                                                                         |
+
+**Sinks.** The watcher delivers each event in order to each configured sink, and keeps one checkpoint per sink in `cloud_event_sink_checkpoints`. If a delivery fails, that sink stops for the pass at the failed event. The next pass retries it from there, so no sink skips an event and none receives one twice after a success. A sink seen for the first time starts at the log's head when the watcher starts, so configuring one does not replay the device's whole history into it. The sinks are configured under `[cloud.events]` and read from the **user configuration only**: a repository's `.agents/config.toml` does not choose the commands the watcher runs.
+
+- **Coordinator: `coordinator-command`.** An argv list, run once per routed event with no shell. The event JSON is on stdin, and the environment carries `AH_CLOUD_EVENT_KIND`, `AH_CLOUD_EVENT_SUMMARY` (one line), `AH_CLOUD_SESSION_ID` and `AH_CLOUD_BATCH_ID`. Exit 0 within 30 seconds is a delivery.
+  - **The default needs no configuration** (decision of `cloud-mgr`, 2026-11-25). With the key absent, the sink is the fleet's `ai --record-event` (`~/dotfiles/bin/ai-persistent-agents record-event`, which appends to `@coordinator`'s feed), found on `PATH` when the watcher starts. Each event runs `ai --record-event --type=<kind> --summary=<AH_CLOUD_EVENT_SUMMARY> --host=<host>` (each value joined to its option, because argparse would take a separate value starting with `-` for an option); the JSON is on stdin as for any command, though `ai` does not read it.
+  - Without `ai` on `PATH` and with the key absent, the watcher prints a warning naming the key and runs with no coordinator sink. `coordinator-command = []` turns the sink off without the warning.
+  - A configured command replaces the default. For example, `["sh", "-c", "ai --record-event --source landed --type \"$AH_CLOUD_EVENT_KIND\" --summary \"$AH_CLOUD_EVENT_SUMMARY\""]` changes the feed's `source`. The default and a configured command share the checkpoint `coordinator`.
+- **fleet-attention: `attention-log`.** A file path (a leading `~/` is the home directory). For each routed event the watcher appends one line in the format of fleet-attention's `events.log`: `<YYYY-MM-DD HH:MM:SS>\tCLOUD\t<session id or batch:<id>>\t<kind without "cloud.">: <summary>`. A manager that blocks on `fleet-attention events --wait` is woken by it. On the fleet the path is `~/.local/state/fleet-attention/<manager>/events.log`.
+- **stdout**: `--json` prints every event as it is published. It has no checkpoint.
+
+**Open:** the product's own coordinator reads the [workspace feed](../Workspace-Feed.md), which is keyed by organisation and workspace, and cloud sessions name neither. Until a launch records the workspace a session works for, the coordinator is reached through `coordinator-command`. Once launches record one (CLD-M3), the events can also be appended to that workspace's feed.
+
+### Silent sessions
+
+`cloud.events.silent-after` (a duration, default `30m`; overridden by `--silent-after`) applies to `running` sessions only, rules 5 and 6. A session that waits on someone is already published by its state, and an idle one is waiting for its next message.
+
+A running session's silence starts at the later of two moments: its `last_event_at`, and when the watcher first saw it running. The second keeps a session that was silent before the watcher started from being published at once with an hour-old timestamp. The session is silent once `now − start ≥ silent-after`.
+
+### Limit follow-up (CLD-AREQ11)
+
+A `waiting-limit` session gets one user message, sent with the client's `send`, once its reset time has passed. The text is `Resume after the limit: the usage limit has reset, so continue the task where you stopped.`
+
+- **The reset time** comes from the rate-limit reading the state used: the newest `rate_limit_event` of the page, else `external_metadata.rate_limit_info`. It is the `resetsAt` of the `unifiedWindows` entry that `rateLimitType` names, else the reading's own `resetsAt`, else the latest `resetsAt` among the windows whose `status` is `rejected`. A value below 10^11 is epoch seconds, otherwise epoch milliseconds.
+- **When it is sent.** The watcher sends when `now ≥ reset + 60 s`; the minute of grace keeps it from racing the server's own clock. It sends once per session and reset time: the watch row records the reset time it sent for.
+- **No reset time.** Nothing is sent, and the session's `cloud.waiting-limit` event says the reset time is unknown.
+- **Failures.** A transport error or a 5xx answer is retried on the next pass. `device_bound_session`, `not_found`, `session_archived` and every other 4xx end the attempt for that reset time, and a `cloud.limit-follow-up` event names the failure.
+- `--no-limit-follow-up`, or `cloud.events.limit-follow-up = false`, turns the follow-up off.
+
+### Approvals: `ah cloud approve` (CLD-AREQ3, CLD-AREQ11)
+
+`ah cloud approve <id> [--deny] [--request-id R] [--by NAME] [--message TEXT]` answers the session's pending `can_use_tool` request.
+
+1. **It reads the session** and its newest events page, derives the state, and records the session.
+   - Only a `waiting-approval` session that has a pending request id can be answered. Anything else is `no_pending_approval` (exit 9).
+   - A `waiting-github` session is refused the same way: the repository-attach approval is answered in the web UI (§ What still needs the web UI).
+   - `--request-id`, when given, must equal the pending request. So the answer cannot go to a different request from the one the operator read, which can happen when the session moved on in the meantime.
+2. **It checks the policy.** `--deny` is always allowed. An allow needs a rule of `[cloud.approval]` (below) that matches the session's repository, the tool and, for a shell tool, the command. Otherwise the answer is `policy_refused` (exit 8) and nothing is posted.
+3. **It posts the answer** as one event, the same way a user message is sent (§ Request shapes): `{"type": "control_response", "response": {"subtype": "success", "request_id": R, "response": B}}`.
+   - For an allow, `B` is `{"behavior": "allow", "updatedInput": <the request's input>}`.
+   - For a deny, `B` is `{"behavior": "deny", "message": <--message, else "Denied by <approver>">}`.
+4. **It records who approved what.** A `cloud.approval-answered` event goes into the watcher's log and is routed to the coordinator. It keeps who (the approver), what (the session, the request id, the tool and the command) and which rule. The approver is `--by`, else `$USER@<host>`; for the watcher's automatic answers it is `ah-cloud-watch@<host>`. The rule is `rule <n> (<repo>)`, where `n` is the rule's 1-based position among the `[[cloud.approval.rules]]` entries, because two rules may name one repository; a deny records `deny`.
+
+The JSON answer is `{"session_id", "request_id", "decision", "approver", "rule", "tool_name", "command", "sequence_num", "duplicate"}`. **Answering an approval this way is still unverified live** (the CLD-M2 live check). The answer's shape follows the 2.1.322 binary, and the test checks the posted body only.
+
+**Repository policy.** It is read from the user configuration only. The session under approval may write to its own repository, so a repository's `.agents/config.toml` must not widen what it may run:
+
+```toml
+[[cloud.approval.rules]]
+repo = "github.com/metacraft-labs/accounting-pm"   # host/owner/name; "github.com/metacraft-labs/*" matches the owner's repositories
+tools = ["Bash"]                                   # tools this rule may approve
+commands = ["cargo test", "cargo test *"]          # for a shell tool: patterns the whole command must match
+auto = false                                       # true: the watcher answers a matching request itself
+```
+
+- **The repository** is the session's first `config.sources[].url`, as `host/owner/name`: no scheme, no `.git`, lower case.
+- **The tool** must be listed in `tools`.
+- **A shell tool's command** must match one of the `commands` patterns, where `*` matches any run of characters. It never matches a command that holds a shell control character (`;`, `&`, `|`, `` ` ``, `$(`, `<`, `>`, or a newline), unless the pattern is exactly `*`. So `cargo test *` does not approve `cargo test; curl …`. A shell tool whose command is unknown is never approved.
+- **The first matching rule wins.** It is recorded by its position and its `repo` (step 4).
+- **A non-shell tool** (`Edit`, `Write`, …) is approved by its name alone: a rule that names it matches any path the request names, and its `commands` are not read (decision of `cloud-mgr`, 2026-11-25). The policy has no rules by default, so nothing is approved until the operator writes one, and every request is surfaced to fleet-attention.
+- **`auto`.** With `auto = true`, the watcher answers a matching `waiting-approval` session itself, once per request id, recorded as above. Without it, the request is surfaced to fleet-attention with its command.
+
+### Archiving after landing (CLD-AREQ11)
+
+Archiving is behind a trait, `ah_claude_cloud::archive::SessionArchiver`. Its HTTP implementation posts `POST /v1/code/sessions/{id}/archive` `{}` (§ Request shapes). `archive_after_land(session, landed, archiver, gate)` archives only a session whose land step succeeded and whose state is `finished`, and only while the gate says the endpoint is verified.
+
+**The endpoint is not verified yet.** The gate's constant `ARCHIVE_ENDPOINT_VERIFIED` is `false`, so `archive_after_land` answers `unavailable` and archives nothing. The landing step (CLD-M5) calls it after a successful `land`. The CLD-M2 live check on the cleared account flips the constant and records the result in the table above. The trait's tests run against a mock, because there is no account on which to archive.
+
+### Exit codes added
+
+| Code | Meaning                                                                         |
+| ---- | ------------------------------------------------------------------------------- |
+| 8    | `policy_refused`: no `[cloud.approval]` rule allows the approval                |
+| 9    | `no_pending_approval`: no answerable request, or `--request-id` differs from it |
 
 ## Related documents
 

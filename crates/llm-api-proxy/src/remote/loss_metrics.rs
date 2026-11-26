@@ -343,6 +343,9 @@ impl LossFeed {
         // are born at 0 (an unreadable account says nothing, LOSS-INV1).
         let mut read = BTreeSet::new();
         let mut failed = 0_usize;
+        // The first failure's reason, for the one warning of the refresh: a
+        // refused read names the scope the token lacks (LSM2b).
+        let mut first_failure: Option<String> = None;
         let mut results = futures::stream::iter(reads)
             .map(|(id, kind, agent, name)| async move {
                 let history = source.history(&id, &kind).await;
@@ -362,6 +365,7 @@ impl LossFeed {
                 Err(error) => {
                     failed += 1;
                     tracing::debug!(account = %id, window = %kind, %error, "loss metrics: history not read");
+                    first_failure.get_or_insert(error);
                     continue;
                 }
             };
@@ -383,6 +387,7 @@ impl LossFeed {
         if failed > 0 {
             tracing::warn!(
                 failed,
+                first = first_failure.as_deref().unwrap_or_default(),
                 "loss metrics: some limit histories could not be read; their windows are not \
                  counted until the next refresh"
             );

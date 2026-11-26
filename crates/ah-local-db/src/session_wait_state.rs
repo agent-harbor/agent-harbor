@@ -427,6 +427,36 @@ impl SessionWaitStateStore {
         rows.iter().map(Self::map).collect()
     }
 
+    /// The rows that need input of `org_id`, and with `with_unscoped` also
+    /// those recorded without an organization (a single-user server's
+    /// sessions recorded without a tenant), oldest wait first. Each part is a
+    /// range of the `(org_id, needs_input, entered_at)` index, so the read
+    /// costs the waiting rows and never the table: [`Self::waiting`] without
+    /// an organization cannot use that index and reads every session's row
+    /// (Hub Hot-Path Performance HHP-M3, L6).
+    pub async fn waiting_in_scope(
+        pool: &AnyPool,
+        org_id: &str,
+        with_unscoped: bool,
+    ) -> crate::Result<Vec<SessionWaitStateRecord>> {
+        let mut records = Self::waiting(pool, Some(org_id)).await?;
+        if with_unscoped {
+            let sql = portable(
+                pool,
+                &format!(
+                    "SELECT {COLUMNS} FROM session_wait_state \
+                     WHERE org_id IS NULL AND needs_input = 1 ORDER BY entered_at"
+                ),
+            )
+            .await?;
+            for row in sqlx::query(&sql).fetch_all(pool).await? {
+                records.push(Self::map(&row)?);
+            }
+            records.sort_by(|a, b| a.entered_at.cmp(&b.entered_at));
+        }
+        Ok(records)
+    }
+
     /// The backfill's next batch: up to `limit` ids of sessions of the
     /// `sessions` table that have no row, or whose row is `partial` or was
     /// written by a fold version other than `current_fold_version`, newest

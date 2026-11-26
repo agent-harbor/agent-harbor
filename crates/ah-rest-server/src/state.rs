@@ -2515,6 +2515,12 @@ pub struct AppState {
     /// and detail responses. The daemon's recording aggregator opens and
     /// closes it; elsewhere it stays empty.
     pub reconnect_window: crate::reconnect_window::ReconnectWindow,
+    /// When each session's runner last repeated its unchanged safe-checkpoint
+    /// report (`crate::checkpoint_liveness`): laid over the recording's
+    /// `checkpoint_reported_at` on session list and detail responses. The
+    /// daemon's recording aggregator notes the repetitions it does not
+    /// persist; elsewhere it stays empty.
+    pub checkpoint_liveness: crate::checkpoint_liveness::CheckpointLiveness,
     /// The running sessions whose runner is on an older build than the one
     /// installed, and those with an agent upgrade pending
     /// (`specs/Live-Upgrades.md` § Display): `runner_behind` and

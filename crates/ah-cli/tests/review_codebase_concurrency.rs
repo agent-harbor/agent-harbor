@@ -332,15 +332,23 @@ fn e2e_review_codebase_default_strategy_auto() {
         .find(|line| line.starts_with("test-integrity: "))
         .unwrap_or_else(|| panic!("missing test-integrity dry-run command:\n{output}"));
 
+    // The fan-out's plan reaches each reviewer as `--account-hint`, which the
+    // reviewer's launcher re-checks at its own bind; never as a named
+    // `--account` (`specs/Credentials-Management.md` § Five-hour admission,
+    // "Every binding path").
     assert!(
-        goal_line.contains("--account urgent-window"),
+        goal_line.contains("--account-hint urgent-window"),
         "codebase review should default to Auto and assign the higher-pressure account first: \
          goal_line={goal_line:?}\nfull output:\n{output}"
     );
     assert!(
-        test_line.contains("--account relaxed-window"),
+        test_line.contains("--account-hint relaxed-window"),
         "multi-account fan-out should use the lower-pressure account for the next slot instead \
          of doubling up immediately: test_line={test_line:?}\nfull output:\n{output}"
+    );
+    assert!(
+        !output.contains("--account "),
+        "a planned account is no named --account:\n{output}"
     );
     assert!(
         !output.contains("--accounts-strategy auto"),
