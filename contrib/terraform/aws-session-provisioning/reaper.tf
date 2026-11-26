@@ -19,12 +19,26 @@ data "archive_file" "reaper" {
   }
 }
 
+# The reaper role's boundary is its own policy, as for the key's user: a
+# policy attached to the role later cannot widen what it does. It also lets
+# a team that delegates IAM to a deployment role require a boundary on every
+# role that role creates (iam:PermissionsBoundary), which every role of this
+# module then meets.
+resource "aws_iam_policy" "reaper_boundary" {
+  name        = local.names.reaper_boundary
+  path        = var.iam_path
+  description = "Agent Harbor: caps the reaper role at its own policy (AWC-AREQ3)."
+  policy      = data.aws_iam_policy_document.reaper.minified_json
+  tags        = local.module_tags
+}
+
 resource "aws_iam_role" "reaper" {
-  name               = local.names.reaper
-  path               = var.iam_path
-  description        = "Agent Harbor: the reaper deletes expired ah-managed resources (AWC-AREQ5 L3)."
-  assume_role_policy = data.aws_iam_policy_document.lambda_trust.minified_json
-  tags               = local.module_tags
+  name                 = local.names.reaper
+  path                 = var.iam_path
+  description          = "Agent Harbor: the reaper deletes expired ah-managed resources (AWC-AREQ5 L3)."
+  assume_role_policy   = data.aws_iam_policy_document.lambda_trust.minified_json
+  permissions_boundary = aws_iam_policy.reaper_boundary.arn
+  tags                 = local.module_tags
 }
 
 resource "aws_iam_role_policy" "reaper" {

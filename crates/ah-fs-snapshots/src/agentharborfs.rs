@@ -679,9 +679,13 @@ fn try_snapshot_via_fuse_env(
     };
 
     // Branch id is set by the outer sandbox launcher when it bound the
-    // session to a specific branch.  When absent, snapshot the default
-    // branch — same fallback the launcher uses.
-    let branch_id = std::env::var("AGENTHARBORFS_BRANCH_ID").ok();
+    // session to a specific branch. When absent, snapshot the branch whose
+    // directory holds the workspace (`<mount>/branches/<id>/…`, the path a
+    // snapshot of a recorded branch names), else the default branch — same
+    // fallback the launcher uses.
+    let branch_id = std::env::var("AGENTHARBORFS_BRANCH_ID")
+        .ok()
+        .or_else(|| enclosing_branch_of_workspace(&mount_root, exec_path));
 
     let snapshot = control
         .snapshot_create(label, branch_id.as_deref())
@@ -692,6 +696,7 @@ fn try_snapshot_via_fuse_env(
         meta.insert(META_BRANCH_ID.into(), b.into());
     }
     meta.insert(META_MOUNT_ROOT.into(), mount_root.display().to_string());
+    meta.insert(META_WORKSPACE_PATH.into(), exec_path.display().to_string());
     meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
 
     Ok(Some(SnapshotRef {
@@ -1271,11 +1276,18 @@ impl AgentHarborFsProvider {
             );
             (existing_branch_id.to_string(), None)
         } else {
-            // Create a new snapshot of the current (default) branch state, then
-            // create a CoW branch from it. This gives the workspace write
-            // isolation: reads fall through to the lower layer while writes go
-            // to the branch overlay.
-            let snapshot = control.snapshot_create(None, None)?;
+            // Create a new snapshot of the current state of the branch the
+            // workspace is in (the default branch for a workspace outside
+            // every branch directory, the enclosing branch for one inside
+            // `branches/<id>/`), then create a CoW branch from it. This gives
+            // the workspace write isolation: reads fall through to the lower
+            // layer while writes go to the branch overlay.
+            let enclosing = (!on_demand)
+                .then(|| {
+                    enclosing_branch_of_workspace(&workspace.mount_root, &workspace.workspace_path)
+                })
+                .flatten();
+            let snapshot = control.snapshot_create(None, enclosing.as_deref())?;
             let branch_name = format!("branch-{}", generate_unique_id());
             let branch = control.branch_create(&snapshot.id, Some(&branch_name))?;
             (branch.id, Some(snapshot.id))
@@ -2498,6 +2510,37 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
     ) -> Result<PreparedWorkspace> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            // A snapshot taken through a FUSE mount's control file by another
+            // process (`ah snapshot create`, an in-sandbox `ah agent fs
+            // snapshot`) names the mount, not a session of this process:
+            // branch it through that mount's control file.
+            if !snap.meta.contains_key(META_SESSION_TOKEN) {
+                if let Some(mount_root) = snap.meta.get(META_MOUNT_ROOT).map(PathBuf::from) {
+                    let requested_mode = match mode {
+                        WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay => {
+                            WorkingCopyMode::CowOverlay
+                        }
+                        other => return Self::unsupported_mode(other),
+                    };
+                    let snapshot_id =
+                        snap.meta.get(META_SNAPSHOT_ID).cloned().unwrap_or_else(|| snap.id.clone());
+                    let workspace_path = snap
+                        .meta
+                        .get(META_WORKSPACE_PATH)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| mount_root.clone());
+                    let control = fuse::ControlClient::new(
+                        mount_root.join(".agentharborfs").join("control"),
+                    )?;
+                    return self.create_fuse_branch(
+                        &snapshot_id,
+                        requested_mode,
+                        control,
+                        workspace_path,
+                        mount_root,
+                    );
+                }
+            }
             let session_token = snap.meta.get(META_SESSION_TOKEN).ok_or_else(|| {
                 Error::provider("AgentHarborFS snapshot missing session metadata")
             })?;
@@ -4700,16 +4743,13 @@ fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id:
     let relative_path = workspace_path
         .strip_prefix(&branches_prefix)
         .ok()
-        .and_then(|p| {
-            // p is `<old_branch_id>/subpath/...`, skip the branch ID component
+        .map(|p| {
+            // p is `<old_branch_id>/subpath/...`, skip the branch ID component.
+            // An empty remainder is the old branch's root, which re-parents
+            // to the new branch's root.
             let mut comps = p.components();
             comps.next(); // skip the old branch ID
-            let remainder = comps.as_path();
-            if remainder.as_os_str().is_empty() {
-                None
-            } else {
-                Some(remainder.to_path_buf())
-            }
+            comps.as_path().to_path_buf()
         })
         .or_else(|| {
             // Path is at the mount root level: relative to mount root
@@ -4732,6 +4772,23 @@ fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id:
         });
 
     mount_root.join("branches").join(branch_id).join(&relative_path)
+}
+
+/// The branch whose directory holds `workspace_path` in the mount at
+/// `mount_root` (`<mount>/branches/<id>/…`), or `None` for a workspace at the
+/// mount's root level or outside it.
+///
+/// A workspace inside a branch directory is that branch's working copy, so a
+/// new branch of it must be made from a snapshot of that branch, not of the
+/// mount's default branch (`specs/CLI/snapshot.md` § `ah branch create`,
+/// "Parent"; `specs/AgentHarborFS/Branch-Directory-Architecture.md`).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn enclosing_branch_of_workspace(mount_root: &Path, workspace_path: &Path) -> Option<String> {
+    let inside = workspace_path.strip_prefix(mount_root.join("branches")).ok()?;
+    match inside.components().next()? {
+        std::path::Component::Normal(id) => Some(id.to_string_lossy().into_owned()),
+        _ => None,
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -4782,6 +4839,7 @@ fn drive_relative_components(path: &Path) -> PathBuf {
 mod compute_branch_exec_path_tests {
     use super::{
         compute_branch_exec_path, compute_branch_root_exec_path, drive_relative_components,
+        enclosing_branch_of_workspace,
     };
     use std::path::{Path, PathBuf};
 
@@ -4820,6 +4878,44 @@ mod compute_branch_exec_path_tests {
             out,
             PathBuf::from("/tmp/agentharborfs-fuse/mount/branches/newbr/project")
         );
+    }
+
+    /// A workspace that is an existing branch's root (the provider path of
+    /// the enclosing branch a nested `ah branch create` snapshots) re-parents
+    /// to the new branch's root, not to `branches/<new>/branches/<old>`.
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn workspace_at_an_existing_branch_root() {
+        let mount = Path::new("/tmp/agentharborfs-fuse/mount");
+        let ws = Path::new("/tmp/agentharborfs-fuse/mount/branches/old");
+        let out = compute_branch_exec_path(mount, ws, "newbr");
+        assert_eq!(
+            out,
+            PathBuf::from("/tmp/agentharborfs-fuse/mount/branches/newbr")
+        );
+    }
+
+    /// The branch a workspace inside a mount's branch directory lives in;
+    /// none for a workspace at the mount root level or outside the mount.
+    #[test]
+    fn the_enclosing_branch_of_a_workspace_is_read_from_its_path() {
+        let mount = Path::new("/tmp/agentharborfs-fuse/mount");
+        for (ws, expected) in [
+            ("/tmp/agentharborfs-fuse/mount/branches/old", Some("old")),
+            (
+                "/tmp/agentharborfs-fuse/mount/branches/old/project/src",
+                Some("old"),
+            ),
+            ("/tmp/agentharborfs-fuse/mount/branches", None),
+            ("/tmp/agentharborfs-fuse/mount/project", None),
+            ("/elsewhere/project", None),
+        ] {
+            assert_eq!(
+                enclosing_branch_of_workspace(mount, Path::new(ws)).as_deref(),
+                expected,
+                "{ws}"
+            );
+        }
     }
 
     #[test]

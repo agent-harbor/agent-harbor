@@ -491,7 +491,10 @@ async fn test_accept_remote_tasks_off_suppresses_auto_rows() -> Result<()> {
             .create_first_device("correct-horse-battery-staple", "fleet-reconcile-test-host")
             .expect("initialize vault");
     }
-    let sync = ah_cli::daemon::vault_sync_startup::start_if_enrolled(credentials_dir, &platform);
+    let sync = ah_cli::daemon::vault_sync_startup::start_if_enrolled(
+        credentials_dir,
+        &ah_cli::daemon::vault_sync_startup::SyncTarget::new(platform.clone(), None),
+    );
     assert!(
         sync.is_some(),
         "credential sync must still run with accept-remote-tasks off; {}",

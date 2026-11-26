@@ -1140,7 +1140,23 @@ pub(crate) fn resolve_sync_target(
     server_arg: Option<&str>,
     config: &ConfigResult,
 ) -> Result<(String, Option<String>)> {
-    let catalog = crate::server_catalog::load_user_catalog(&config.paths.user).unwrap_or_default();
+    resolve_sync_target_with(
+        server_arg,
+        config,
+        crate::server_catalog::CatalogRead::MigrateInlineKeys,
+    )
+}
+
+/// [`resolve_sync_target`], reading the catalog as `read` says. The daemon
+/// resolves the same target with [`crate::server_catalog::CatalogRead::ReadOnly`]:
+/// it never migrates an inline key or writes the user configuration.
+pub(crate) fn resolve_sync_target_with(
+    server_arg: Option<&str>,
+    config: &ConfigResult,
+    read: crate::server_catalog::CatalogRead,
+) -> Result<(String, Option<String>)> {
+    let catalog =
+        crate::server_catalog::load_user_catalog_with(&config.paths.user, read).unwrap_or_default();
     if let Some(name) = server_arg {
         if let Some(entry) = catalog.get(name) {
             // `api_key_file` (preferred) then inline `api_key`; other modes
@@ -1160,7 +1176,14 @@ pub(crate) fn resolve_sync_target(
             return Ok((entry.url.clone(), api_key));
         }
     }
-    let url = crate::login::resolve_server(server_arg, config)?;
+    let url = match read {
+        crate::server_catalog::CatalogRead::MigrateInlineKeys => {
+            crate::login::resolve_server(server_arg, config)?
+        }
+        crate::server_catalog::CatalogRead::ReadOnly => {
+            crate::login::resolve_server_read_only(server_arg, config)?
+        }
+    };
     if let Some((catalog_name, entry)) = catalog
         .iter()
         .find(|(_, entry)| entry.url.trim_end_matches('/') == url.trim_end_matches('/'))

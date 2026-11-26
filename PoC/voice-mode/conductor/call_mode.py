@@ -1,0 +1,340 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Call mode: the conductor running one prepared call (VUC-D1.2).
+
+The conductor (conductor.py) runs an open-ended conversation from the local
+microphone. A prepared call (specs/Voice-Channel.md, "The Prepared Call")
+adds, and this module implements:
+
+- **Answering is the consent.** Until `answer()`, no frame reaches the turn
+  detector, the talker or STT; they are counted (`refused_frames`) and
+  dropped. After the call ends, the same.
+- **The brief before the first response.** The brief's summary goes to the
+  talker as a system conversation item while the user is silent
+  ("Live Responder Prompt Contract": as conversation items, not in the
+  instructions), with `BRIEF_ITEM` from talker_prompts.py.
+- **The talker speaks first.** An urgent call's first reply states why now in
+  one sentence and offers to decline ("If this can wait, say later"); an
+  accepted call request's states the situation and asks the brief's first
+  question (gap G1 of the VUC-D1 proposal).
+- **An explicit end** (Persistent Voice Call Contract, step 6): an end phrase
+  in the user's transcribed words ends the call once the talker's reply to it
+  has been heard (`user_requested`); the page's Hang up or a closed
+  connection (`client_closed`); the maximum duration (`max_duration`); the
+  talker's connection closing (`transport_lost`). `agent_completed` is the
+  caller's, through `end()`. A call ends once; later ends change nothing.
+- **Events for the page**, through `emit(dict)`: the call state (the
+  WebUI's call states: connected, listening, user-speaking, thinking,
+  assistant-speaking, interrupted, ended), the user's and the talker's words,
+  the thinking assistant's findings, the decisions the user confirmed
+  (`decision`, from the brain's DECISION: line), and the end with its
+  reason. They are
+  taken from the conductor's own stage log (`Conductor.mark`), so the page
+  shows exactly what the latency report records.
+
+`WsOutput` is the page's speaker: it takes 20 ms of the player's 24 kHz PCM
+at real-time pace and hands it to a sender (the WebSocket), as ClockOutput
+does for file mode and DeviceOutput for PortAudio. Pacing matters: the
+barge-in "heard" estimate and the note scheduler's quiet time are computed
+from what the player has released (audio_io.Player).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import re
+import time
+
+from audio_io import OUT_RATE
+from conductor import Conductor
+from screen import stt_prompt
+from talker_prompts import brief_item, talker_instructions
+
+KINDS = ("urgent", "call_request")
+
+# The terminal reasons of Voice-Channel.md, Persistent Voice Call Contract,
+# step 6 (and its "later" transport_lost; max_duration from the call's
+# maximum-duration policy).
+END_REASONS = ("user_requested", "agent_completed", "client_closed", "max_duration", "transport_lost")
+
+# Voice-Channel.md, Persistent Voice Call Contract: "the call ends on an end
+# phrase ("end call", "hang up", "goodbye", "that's all")". Matched as whole
+# phrases at the end of an utterance or standing alone in it, so "say
+# goodbye to the old branch?" is a question, not a hang-up.
+_END = re.compile(
+    r"(?:^|[.!?,;]\s*|\b(?:ok(?:ay)?|right|thanks|thank you|well)\s*,?\s*)"
+    r"(?:end (?:the )?call|hang up|good ?bye|bye(?: bye)?|that'?s all|that is all)"
+    r"(?:\s*(?:please|now|then|for now|thanks|thank you))?\s*(?:[.!?,;]|$)",
+    re.IGNORECASE,
+)
+
+# How long the talker's reply to an end phrase may take to be heard before
+# the call ends anyway.
+END_REPLY_GRACE_SECS = 10.0
+DEFAULT_MAX_DURATION_SECS = 600.0
+
+_OPENING_URGENT = (
+    "[call opens] The user has just answered this urgent call. Speak first. In one sentence, say why "
+    "this call cannot wait, from the brief's Why now; then ask the brief's first question in one short "
+    "sentence, and end with: \"If this can wait, say later.\""
+)
+_OPENING_REQUEST = (
+    "[call opens] The user has just accepted this call request. Speak first. In one sentence, state the "
+    "brief's Situation; then ask the brief's first question in one short sentence."
+)
+
+
+# The decision contract (Voice-Channel.md, Live Responder Prompt Contract):
+# "when the user decides one of the brief's questions, or anything that
+# changes work, the live responder asks for the read-back and records the
+# decision only after the user's OK". Appended to the C9 brief prompt
+# (talker_prompts.TALKER_INSTRUCTIONS_WITH_BRIEF), which stays as
+# pre-registered for VUC-C9 and is not edited here.
+DECISION_CLAUSE = (
+    "\n\nWhen the user decides one of the brief's questions, read the decision back in one short sentence "
+    "and ask for an OK, for example: \"So: [the option the user chose]. OK?\" Treat it as decided only after "
+    "the user says OK or yes; if the user corrects it, read back the corrected decision. When the user wants "
+    "to end the call, say a short goodbye."
+)
+
+
+def call_talker_instructions(name: str) -> str:
+    """The talker's instructions on a prepared call: the brief prompt plus the decision contract."""
+    return talker_instructions(name, persona=DECISION_CLAUSE, brief=True)
+
+
+def opening_text(kind: str) -> str:
+    """The system item that makes the talker speak first when the call opens."""
+    if kind == "urgent":
+        return _OPENING_URGENT
+    if kind == "call_request":
+        return _OPENING_REQUEST
+    raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
+
+
+def wants_to_end(text: str) -> bool:
+    """Whether the user's words end the call (an end phrase, as a phrase of its own)."""
+    return bool(text) and _END.search(text.strip()) is not None
+
+
+def talker_is_shared(talker) -> bool:
+    """Whether another client already shares the talker's model.
+
+    The GPU talker reports its connected clients as `x_clients` in its
+    session (../talker/server.py); a second live conversation on it would
+    queue behind this one and swap its KV cache, so a call refuses to run.
+    """
+    try:
+        return int((getattr(talker, "session", None) or {}).get("x_clients", 1)) > 1
+    except (TypeError, ValueError):
+        return False
+
+
+class CallConductor(Conductor):
+    """A Conductor that runs one prepared call and reports it as page events."""
+
+    def __init__(self, args, talker, stt, brain, timeline, detector, *, kind, summary, emit,
+                 max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), record=None, screen_sources=None):
+        if kind not in KINDS:
+            raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
+        if not summary or not summary.strip():
+            raise ValueError("a prepared call needs its brief's summary")
+        # Set before Conductor.__init__, whose set-up may already mark stages.
+        # Every page event also goes to the call record (call_record.py), if any.
+        self.record = record
+        self._page_emit = emit
+        self.answered_at = None
+        self.kind = kind
+        self.summary = summary
+        self.max_duration = max_duration
+        # "The brief's identifiers are the ASR prompt for the call"
+        # (Voice-Channel.md, The call brief; Voice-Transcription.md).
+        self.stt_ids = list(stt_ids)
+        self.answered = False
+        self.ended = None  # one of END_REASONS once the call has ended
+        self.ended_at = None
+        self.ended_event = asyncio.Event()
+        self.refused_frames = 0
+        self.decisions: list[dict] = []  # confirmed decisions, in order: {"turn", "text", "t"}
+        self.end_turn = None  # the turn whose words were an end phrase
+        self._timers: list[asyncio.Task] = []
+        self.state = None
+        super().__init__(args, talker, stt, brain, timeline, detector, screen_sources=screen_sources)
+
+    def stt_prompt(self):
+        """The STT prompt: the brief's identifiers, else the conductor's own (screen) prompt."""
+        if self.stt_ids:
+            return stt_prompt(self.stt_ids)
+        return super().stt_prompt()
+
+    def emit(self, event):
+        if self.record is not None:
+            self.record.event(event)
+        self._page_emit(event)
+
+    async def _transcribe(self, n, pcm):
+        # The operator's turn as STT gets it, kept in the call record (Q6 (b)).
+        if self.record is not None and pcm:
+            try:
+                self.record.add_turn_audio(n, pcm)
+            except OSError as e:  # the record must never break the call
+                self.tl.event(f"call record: turn {n} audio not written: {e}")
+        await super()._transcribe(n, pcm)
+
+    # -- lifecycle ------------------------------------------------------------
+    async def answer(self):
+        """The user answered: open the call. Sends the brief, then the opening."""
+        if self.answered or self.ended:
+            return
+        self.answered = True
+        self.answered_at = time.time()
+        self._set_state("connected")
+        await self.talker.inject_text(brief_item(self.summary), role="system", respond=False)
+        self.requests.append({"kind": "opening", "turn": 0})
+        await self.talker.inject_text(opening_text(self.kind), role="system", respond=True)
+        if self.max_duration:
+            self._timers.append(asyncio.create_task(self._end_after(self.max_duration, "max_duration")))
+
+    async def end(self, reason: str):
+        """End the call with `reason`; a call ends once."""
+        if reason not in END_REASONS:
+            raise ValueError(f"end reason {reason!r} is not one of {', '.join(END_REASONS)}")
+        if self.ended:
+            return
+        self.ended = reason
+        self.ended_at = time.time()
+        self.mark("call_ended", self.ended_at, reason=reason)
+        self._set_state("ended")
+        self.emit({"type": "ended", "reason": reason})
+        self.ended_event.set()
+
+    async def close(self):
+        """Stop the call's own timers (the caller closes the talker, STT and brain)."""
+        for task in self._timers:
+            task.cancel()
+        self._timers.clear()
+
+    async def _end_after(self, secs, reason):
+        await asyncio.sleep(secs)
+        await self.end(reason)
+
+    # -- frames -------------------------------------------------------------
+    async def on_frame(self, frame: bytes):
+        if not self.answered or self.ended:
+            self.refused_frames += 1
+            return
+        await super().on_frame(frame)
+
+    async def talker_loop(self):
+        await super().talker_loop()
+        if self.answered and not self.ended:
+            await self.end("transport_lost")
+
+    # -- events for the page --------------------------------------------------
+    def _set_state(self, state):
+        if state != self.state:
+            self.state = state
+            self.emit({"type": "state", "state": state})
+
+    def mark(self, stage, t=None, turn=None, **data):
+        event = super().mark(stage, t, turn, **data)
+        if self.answered and not self.ended:
+            self._forward(stage, event)
+        return event
+
+    def _forward(self, stage, event):
+        if stage == "vad_speech_start":
+            self._set_state("user-speaking")
+        elif stage in ("turn_complete", "turn_confirmed"):
+            self._set_state("thinking")
+        elif stage == "turn_retracted":
+            self._set_state("user-speaking")
+        elif stage == "barge_in_stop":
+            self._set_state("interrupted")
+        elif stage == "playback_start":
+            self._set_state("assistant-speaking")
+        elif stage == "stt_result":
+            text = (event.get("text") or "").strip()
+            if text:
+                self.emit({"type": "transcript", "role": "user", "turn": event.get("turn"), "text": text})
+            if wants_to_end(text) and self.end_turn is None:
+                self.end_turn = event.get("turn")
+                self._timers.append(asyncio.create_task(
+                    self._end_after(END_REPLY_GRACE_SECS, "user_requested")))
+                self._maybe_end_after_reply()
+        elif stage == "talker_response_done":
+            text = (event.get("text") or "").strip()
+            if text:
+                self.emit({"type": "transcript", "role": "assistant", "turn": event.get("turn"),
+                           "kind": event.get("kind"), "text": text, "interrupted": bool(event.get("cut"))})
+        elif stage == "talker_audible_playback":
+            # Per-turn latency (what the demo is for: the pace of the conversation):
+            # end of speech (the VAD's) -> the first audible sample of the reply or the finding.
+            turn, kind = event.get("turn"), event.get("kind")
+            if kind == "opening" and self.answered_at:
+                self.emit({"type": "timing", "turn": 0, "what": "opening", "secs": round(event["t"] - self.answered_at, 3)})
+            elif kind in ("reply", "note"):
+                eos = (self.turns.get(turn) or {}).get("eos")
+                if eos:
+                    self.emit({"type": "timing", "turn": turn, "what": "reply" if kind == "reply" else "finding",
+                               "secs": round(event["t"] - eos, 3)})
+        elif stage == "note_injected":
+            self.emit({"type": "finding", "turn": event.get("turn"), "text": event.get("text")})
+        elif stage == "brain_done" and event.get("decision"):
+            # The decision contract: the brain reports a decision only after
+            # the user's OK to its read-back (../brain/brain.py, CALL_BRIEF).
+            decision = {"turn": event.get("turn"), "text": event["decision"], "t": event["t"]}
+            self.decisions.append(decision)
+            self.emit({"type": "decision", "turn": decision["turn"], "text": decision["text"]})
+
+    def _on_play_drained(self, tag, now):
+        super()._on_play_drained(tag, now)
+        resp = self.responses.get(tag)
+        if resp is not None and resp.get("done") and self.answered and not self.ended:
+            self._set_state("listening")
+            self._maybe_end_after_reply()
+
+    def _maybe_end_after_reply(self):
+        """After an end phrase: end once the talker's reply to it has been heard."""
+        if self.end_turn is None or self.ended:
+            return
+        replies = [r for r in self.responses.values() if r["kind"] == "reply" and r["turn"] == self.end_turn]
+        if replies and all(r.get("done") for r in replies) and not self.player.playing:
+            asyncio.get_running_loop().create_task(self.end("user_requested"))
+
+
+class WsOutput:
+    """The page's speaker: 20 ms of the player's 24 kHz PCM16 at real-time pace.
+
+    `send(pcm)` may return an awaitable (a WebSocket's send); frames are sent
+    in order, one at a time. Nothing is sent while the player is silent: the
+    page plays silence on its own.
+    """
+
+    FRAME = OUT_RATE // 50 * 2  # 20 ms of 24 kHz PCM16
+
+    def __init__(self, player, send):
+        self.player = player
+        self.send = send
+        self.task = None
+
+    def start(self):
+        self.task = asyncio.create_task(self._run())
+
+    async def _run(self):
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        n = 0
+        while True:
+            if self.player.playing:
+                result = self.send(self.player.take(self.FRAME))
+                if inspect.isawaitable(result):
+                    await result
+            n += 1
+            # Scheduled against the start, so a late frame does not delay the rest.
+            await asyncio.sleep(max(0.0, t0 + n * 0.02 - loop.time()))
+
+    def stop(self):
+        if self.task:
+            self.task.cancel()

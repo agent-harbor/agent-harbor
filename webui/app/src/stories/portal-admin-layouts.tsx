@@ -24,10 +24,11 @@ import { AdminApiProvider } from '../services/admin/context';
 import { PortalApiProvider } from '../services/portal/context';
 import { createStandInAdminApi } from '../stand-ins/admin';
 import { HOSTED_CAPABILITIES } from '../stand-ins/capabilities';
-import { createStandInPortalApi } from '../stand-ins/portal';
+import { createStandInPortalApi, type StandInPortalOptions } from '../stand-ins/portal';
 
 function SectionPageLayout(props: {
   label: string;
+  portal?: StandInPortalOptions;
   sections: NavSection[];
   activeNav: string;
   children: JSX.Element;
@@ -36,7 +37,7 @@ function SectionPageLayout(props: {
     <StorybookProviders>
       <FixedPlatformProvider capabilities={HOSTED_CAPABILITIES}>
         <AdminApiProvider api={createStandInAdminApi()}>
-          <PortalApiProvider api={createStandInPortalApi()}>
+          <PortalApiProvider api={createStandInPortalApi(props.portal)}>
             <AppPageFrame title={props.activeNav}>
               <SectionTabsPage
                 label={props.label}
@@ -65,8 +66,14 @@ export const AdminPageLayout = (props: { children: JSX.Element; activeNav?: stri
 );
 
 /** routes/portal.tsx in a story. */
-export const PortalPageLayout = (props: { children: JSX.Element; activeNav?: string }) => (
+export const PortalPageLayout = (props: {
+  children: JSX.Element;
+  activeNav?: string;
+  /** The stand-in portal API's options (the API keys page's states). */
+  portal?: StandInPortalOptions;
+}) => (
   <SectionPageLayout
+    {...(props.portal ? { portal: props.portal } : {})}
     label="Portal"
     sections={getPortalNavSections(HOSTED_CAPABILITIES)}
     activeNav={props.activeNav ?? 'Dashboard'}

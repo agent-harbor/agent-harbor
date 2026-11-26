@@ -1612,8 +1612,36 @@ fn remove_unparsed_shield_secrets_file(args: impl IntoIterator<Item = std::ffi::
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Runtime workers for `raw-tls-mitm-launch`, the per-session capture
+/// wrapper. A host runs one per session, tens to a hundred of them, and each
+/// relays one agent's traffic: two workers carry that, while one per CPU
+/// gave every idle session's wrapper 32+ parked threads that inflate the
+/// host's thread count for everything that walks `/proc` (AD-AREQ9, finding
+/// R7; `specs/Auto-Daemonization.md` § Work that runs once per host).
+const RAW_MITM_LAUNCH_WORKER_THREADS: usize = 2;
+
+/// Overrides the runtime's worker count (a positive integer) for every
+/// subcommand: the fallback that restores a worker per CPU on a host where
+/// [`RAW_MITM_LAUNCH_WORKER_THREADS`] proves too few, without a new build.
+const WORKER_THREADS_ENV: &str = "AH_LLM_API_PROXY_WORKER_THREADS";
+
+/// The runtime's worker count for `command`: `None` is tokio's default of
+/// one per CPU, which the long-lived `proxy` and `serve-remote` servers
+/// keep, since they serve many sessions. A `WORKER_THREADS_ENV` value that
+/// is not a positive integer is ignored, with a warning.
+fn runtime_worker_threads(command: &Commands, env_value: Option<&str>) -> Option<usize> {
+    if let Some(value) = env_value {
+        match value.trim().parse::<usize>() {
+            Ok(workers) if workers > 0 => return Some(workers),
+            _ => say_before_the_agent_starts(&format!(
+                "ignoring {WORKER_THREADS_ENV}={value:?}: not a positive integer"
+            )),
+        }
+    }
+    matches!(command, Commands::RawTlsMitmLaunch { .. }).then_some(RAW_MITM_LAUNCH_WORKER_THREADS)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
@@ -1624,6 +1652,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             error.exit();
         }
     };
+    let env_workers = std::env::var(WORKER_THREADS_ENV).ok();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all();
+    if let Some(workers) = runtime_worker_threads(&cli.command, env_workers.as_deref()) {
+        runtime.worker_threads(workers);
+    }
+    runtime.build()?.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Kept alive until the process ends; the launches below drop it before
     // `process::exit`, which runs no destructor, so the file gets their last
     // records.
@@ -2796,7 +2834,7 @@ fn say_before_the_agent_starts(line: &str) {
 /// Handle exposed by [`NotificationSocketServer`] for graceful shutdown
 /// from outside the task that owns `server.run()`.
 struct NotificationSocketServerShutdown {
-    shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shutdown: tokio_util::sync::CancellationToken,
     client_tracker: TaskTracker,
 }
 
@@ -4006,7 +4044,7 @@ async fn run_raw_tls_mitm_launch(
         }
         let event_tx = server.event_sender();
         let shutdown_handle = NotificationSocketServerShutdown {
-            shutdown_flag: server.shutdown_flag(),
+            shutdown: server.shutdown_token(),
             client_tracker: server.client_tracker(),
         };
         let join = tokio::spawn(async move {
@@ -4563,7 +4601,7 @@ async fn run_raw_tls_mitm_launch(
         }
     }
     if let Some((shutdown_handle, server_join)) = notification_server_handle {
-        shutdown_handle.shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        shutdown_handle.shutdown.cancel();
         shutdown_handle.client_tracker.close();
         if let Err(error) = tokio::time::timeout(
             RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT,
@@ -13165,6 +13203,43 @@ timeline:
             0,
             "timed-out capture task must be aborted"
         );
+    }
+
+    /// AD-AREQ9 (R7): the per-session capture wrapper runs two runtime
+    /// workers, the long-lived servers keep one per CPU, and the override
+    /// applies to every subcommand when it is a positive integer.
+    #[test]
+    fn the_capture_launch_runs_two_workers_unless_overridden() {
+        let launch = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--",
+            "true",
+        ])
+        .expect("parse raw-tls-mitm-launch")
+        .command;
+        let server = Cli::try_parse_from(["llm-api-proxy", "proxy"]).expect("parse proxy").command;
+
+        assert_eq!(runtime_worker_threads(&launch, None), Some(2));
+        assert_eq!(runtime_worker_threads(&server, None), None);
+        assert_eq!(runtime_worker_threads(&launch, Some("32")), Some(32));
+        assert_eq!(runtime_worker_threads(&server, Some(" 4 ")), Some(4));
+        for ignored in ["0", "-1", "many", ""] {
+            assert_eq!(
+                runtime_worker_threads(&launch, Some(ignored)),
+                Some(2),
+                "{ignored:?}"
+            );
+            assert_eq!(
+                runtime_worker_threads(&server, Some(ignored)),
+                None,
+                "{ignored:?}"
+            );
+        }
     }
 
     /// RAR1: the account cache-affinity flags parse, build a rewriter and a

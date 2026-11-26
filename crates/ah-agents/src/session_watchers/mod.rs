@@ -107,6 +107,7 @@ pub mod rendered;
 pub mod session_attribution;
 pub mod store_layout;
 pub mod store_records;
+pub mod tail_wake;
 pub mod zcode;
 pub mod zed;
 
@@ -149,6 +150,7 @@ pub use store_layout::{
     GrokSessionSummary, GrokTranscriptlessSession, NonSessionStoreFile,
     grok_sessions_without_transcript, non_session_store_file, read_grok_session_summary,
 };
+pub use tail_wake::{TailNudger, TailWake};
 pub use zcode::{is_zcode_session_store, zcode_session_watcher, zcode_session_watcher_pinned};
 pub use zed::ZedSessionWatcher;
 
@@ -681,6 +683,14 @@ pub trait SessionFileWatcher: Send + Sync {
     /// Watchers whose live behaviour is already right for a complete file keep
     /// the default, which does nothing. Live tailing never calls this.
     fn prepare_complete_read(&mut self) {}
+
+    /// Set, before [`Self::start`], how the watcher waits at the end of its
+    /// source for more to be written ([`TailWake`]). A recording that
+    /// watches the source's directory nudges the watcher on each change
+    /// instead of letting it poll. Watchers that do not tail one file by
+    /// waiting at its end keep the default, which ignores the wake and goes
+    /// on polling.
+    fn set_tail_wake(&mut self, _wake: TailWake) {}
 
     /// Whether the watcher has read the whole source once: every byte (or
     /// row) the source held has gone through the parser, although records the

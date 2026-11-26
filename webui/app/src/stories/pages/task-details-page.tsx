@@ -19,11 +19,14 @@ import {
   type TaskDetailsFixture,
 } from '../../stand-ins/task-details';
 import { standInServices } from '../../stand-ins';
+import type { StandInInboxOptions } from '../../stand-ins/inbox';
 
 /** What a story may change about the page's surroundings (not the page itself). */
 export interface TaskDetailsStoryFrame {
   /** The stand-in inbox's items (the status bar's bell, ‹ Prev / Next ›); absent: its default items. */
   inboxItems?: InboxItem[];
+  /** How the stand-in inbox's read goes (loading, failed, a server not read). */
+  inbox?: StandInInboxOptions;
   /** Changes one stand-in service, as a failing search, before the ViewModel is built. */
   services?: (services: TaskDetailsServices) => TaskDetailsServices;
 }
@@ -38,7 +41,11 @@ export function page(
   return (
     <StorybookProviders>
       {/* The top bar's inbox (‹ Prev, bell, Next ›) and the priority light's level. */}
-      <AppPageFrame navbar={false} {...(frame.inboxItems ? { inboxItems: frame.inboxItems } : {})}>
+      <AppPageFrame
+        navbar={false}
+        {...(frame.inboxItems ? { inboxItems: frame.inboxItems } : {})}
+        {...(frame.inbox ? { inbox: frame.inbox } : {})}
+      >
         <TaskDetailsPageView
           vm={createTaskDetailsPageVM(
             standInServices(frame.services ? frame.services(services) : services),

@@ -196,6 +196,50 @@ fn refresh_projected_session_events(
     }
 }
 
+/// How a session's topic is numbered (HHP-M4): by its uploading daemon for a
+/// direct session, by the store otherwise. A direct session is the one kind
+/// whose row withholds fields: only a direct registration's runtime config
+/// sets `withheld` (`handlers::direct_sessions::runtime_config`).
+pub(crate) fn topic_numbering(session: &Session) -> crate::active_session::Numbering {
+    if session.withheld.is_empty() {
+        crate::active_session::Numbering::Store
+    } else {
+        crate::active_session::Numbering::Producer
+    }
+}
+
+/// The key under which a stored payload of the hub's own event on a
+/// producer-numbered session keeps the producer sequence number it follows,
+/// the `p` of its `p.k` id (HHP-M4). `SessionEvent` decoding ignores it.
+pub(crate) const STREAM_ANCHOR_KEY: &str = "stream_anchor";
+
+/// `payload` (a stored event's JSON object) with its stream anchor added.
+pub(crate) fn with_stream_anchor(payload: String, anchor: u64) -> String {
+    match payload.strip_prefix('{') {
+        Some(rest) if rest.trim_start().starts_with('}') => {
+            format!("{{\"{STREAM_ANCHOR_KEY}\":{anchor}}}")
+        }
+        Some(rest) => format!("{{\"{STREAM_ANCHOR_KEY}\":{anchor},{rest}"),
+        None => payload,
+    }
+}
+
+/// The stream anchor a stored payload keeps, if any. (Read by the history
+/// reader of HHP-M4's SSE resume, next; until then only by the tests.)
+#[cfg(test)]
+pub(crate) fn stream_anchor_of(payload: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(payload)
+        .ok()?
+        .get(STREAM_ANCHOR_KEY)?
+        .as_u64()
+}
+
+/// The JSON length of `event`, the size it is accounted for in a topic's
+/// ring when no stored size is at hand.
+fn encoded_len(event: &SessionEvent) -> usize {
+    serde_json::to_vec(event).map(|bytes| bytes.len()).unwrap_or(0)
+}
+
 fn session_status_counts(events: &[SessionEvent]) -> Vec<(SessionStatus, usize)> {
     let mut counts = Vec::new();
     for event in events {
@@ -1663,6 +1707,19 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         None
     }
 
+    /// Stored rows for the roster of active sessions ([`crate::roster`],
+    /// HHP-M3), in the single-user server's organization: the rows of
+    /// `session_ids` (those that exist), or with `None` every row whose
+    /// status is active (the roster's startup seed, read through the
+    /// `(org_id, status)` index). The default: none (a store without a
+    /// roster).
+    async fn roster_rows(
+        &self,
+        _session_ids: Option<&[String]>,
+    ) -> anyhow::Result<Vec<crate::roster::RosterRowRecord>> {
+        Ok(Vec::new())
+    }
+
     /// Optional subscription for live session events (used by mock implementations).
     async fn subscribe_session_events(
         &self,
@@ -2865,7 +2922,7 @@ impl DatabaseSessionStore {
     }
 
     fn new_with_access(db: Arc<Database>, database_access: SessionDatabaseAccess) -> Self {
-        Self {
+        let store = Self {
             db,
             database_access,
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2892,7 +2949,11 @@ impl DatabaseSessionStore {
             session_credentials: None,
             #[cfg(feature = "test-support")]
             insert_probe: None,
-        }
+        };
+        // The roster of active sessions (HHP-M3) hears every write the
+        // journal is told of.
+        store.lifecycle.feed_roster(Arc::clone(&store.active_sessions));
+        store
     }
 
     /// Construct the explicitly broad background-worker variant. This is never
@@ -2927,7 +2988,7 @@ impl DatabaseSessionStore {
         database_access: SessionDatabaseAccess,
     ) -> Self {
         let event_storage_policy = ahr_event_writers.policy();
-        Self {
+        let store = Self {
             db,
             database_access,
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2954,7 +3015,11 @@ impl DatabaseSessionStore {
             session_credentials: None,
             #[cfg(feature = "test-support")]
             insert_probe: None,
-        }
+        };
+        // The roster of active sessions (HHP-M3) hears every write the
+        // journal is told of.
+        store.lifecycle.feed_roster(Arc::clone(&store.active_sessions));
+        store
     }
 
     /// Build a store for another database principal while retaining the same
@@ -3866,7 +3931,7 @@ impl DatabaseSessionStore {
         self.sessions.read().await.clone()
     }
 
-    fn apply_session_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
+    pub(crate) fn apply_session_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
         if let Some(status_filter) = &filters.status {
             sessions
                 .retain(|session| session.status.to_string().eq_ignore_ascii_case(status_filter));
@@ -4054,24 +4119,70 @@ impl DatabaseSessionStore {
         event: &SessionEvent,
         size_hint: Option<usize>,
     ) {
-        use crate::active_session::{ActiveSessionMeta, SEQ_UNKNOWN};
+        let Some(topic) = self.session_topic_inline(session_id, Some(seq.saturating_sub(1))).await
+        else {
+            return;
+        };
+        let size_hint = size_hint.unwrap_or_else(|| encoded_len(event));
+        topic.publish_as(seq as u64, event.clone(), size_hint);
+    }
+
+    /// The topic of `session_id`, entered from its cached row if it has none
+    /// (a session this store holds no row for has none), with its numbering
+    /// fixed from the row ([`topic_numbering`]). A producer-numbered topic
+    /// entered without its count (after a restart) is numbered from the
+    /// durable log first: the recording's acknowledged producer sequence and
+    /// `store_events`, the store's events before the one being published.
+    /// An upload passes `None`: its first event numbers the topic itself
+    /// ([`crate::active_session::ActiveSession::publish_producer`]), and the
+    /// acknowledged mark may already count it.
+    async fn session_topic(
+        &self,
+        session_id: &str,
+        store_events: Option<usize>,
+    ) -> Option<Arc<crate::active_session::ActiveSession>> {
+        Box::pin(self.session_topic_inline(session_id, store_events)).await
+    }
+
+    async fn session_topic_inline(
+        &self,
+        session_id: &str,
+        store_events: Option<usize>,
+    ) -> Option<Arc<crate::active_session::ActiveSession>> {
+        use crate::active_session::{ActiveSessionMeta, Numbering, SEQ_UNKNOWN};
         let topic = match self.active_sessions.get(session_id) {
             Some(topic) => topic,
             None => {
-                let Some(session) =
-                    self.sessions.read().await.get(session_id).map(|cached| cached.session.clone())
-                else {
-                    return;
-                };
-                // Unsequenced: `publish_as` sequences it from `seq`.
+                let session = self
+                    .sessions
+                    .read()
+                    .await
+                    .get(session_id)
+                    .map(|cached| cached.session.clone())?;
+                // Unsequenced: the first publish sequences it.
                 self.active_sessions.get_or_enter(session_id, || {
                     (ActiveSessionMeta::new(session), SEQ_UNKNOWN)
                 })
             }
         };
-        let size_hint = size_hint
-            .unwrap_or_else(|| serde_json::to_vec(event).map(|bytes| bytes.len()).unwrap_or(0));
-        topic.publish_as(seq as u64, event.clone(), size_hint);
+        let numbering = topic.fix_numbering(topic_numbering(&topic.meta().session));
+        if let (Numbering::Producer, false, Some(store_events)) =
+            (numbering, topic.is_sequenced(), store_events)
+        {
+            let acknowledged = match RecordingsIndexStore::new(self.db.pool()).get(session_id).await
+            {
+                Ok(record) => record.map_or(0, |record| record.acknowledged_seq.max(0) as u64),
+                Err(error) => {
+                    warn!(
+                        session_id,
+                        "reading a direct session's upload mark for its topic: {error:#}"
+                    );
+                    0
+                }
+            };
+            topic.sequence_producer_from(acknowledged, store_events as u64);
+        }
+        Some(topic)
     }
 
     /// [`Self::publish_to_topic`] for the events a new session's row is
@@ -4138,12 +4249,29 @@ impl DatabaseSessionStore {
             }
         }
 
-        let stored_size = self.persist_event_to_sqlite(session_id, &event).await?;
+        // On a producer-numbered topic (a direct session) the hub's own event
+        // is published first, so its `p.k` id is fixed before the event is
+        // stored with its anchor `p` (HHP-M4); on a store-numbered topic it is
+        // published after it is stored, at its `session_events.seq`.
+        let seq = event_idx as usize + 1;
+        let topic = self.session_topic(session_id, Some(event_idx as usize)).await;
+        let anchor = match &topic {
+            Some(topic)
+                if topic.numbering() == Some(crate::active_session::Numbering::Producer) =>
+            {
+                Some(topic.publish_as(seq as u64, event.clone(), encoded_len(&event)).id().seq)
+            }
+            _ => None,
+        };
+
+        let stored_size = self.persist_event_to_sqlite_anchored(session_id, &event, anchor).await?;
 
         self.write_event_to_ahr_and_index(session_id, &event, event_idx).await;
 
-        self.publish_to_topic(session_id, event_idx as usize + 1, &event, stored_size)
-            .await;
+        if let (Some(topic), None) = (&topic, anchor) {
+            let size_hint = stored_size.unwrap_or_else(|| encoded_len(&event));
+            topic.publish_as(seq as u64, event.clone(), size_hint);
+        }
 
         if let Some(sender) = self.broadcasters.read().await.get(session_id) {
             let receiver_count = sender.receiver_count();
@@ -4523,11 +4651,28 @@ impl DatabaseSessionStore {
         session_id: &str,
         event: &SessionEvent,
     ) -> anyhow::Result<Option<usize>> {
+        self.persist_event_to_sqlite_anchored(session_id, event, None).await
+    }
+
+    /// [`Self::persist_event_to_sqlite`] for the hub's own event on a
+    /// producer-numbered session: `anchor` is the producer sequence number it
+    /// follows (its id is `anchor.seq`), kept in the stored payload
+    /// ([`with_stream_anchor`]) so a history read gives it the same id.
+    async fn persist_event_to_sqlite_anchored(
+        &self,
+        session_id: &str,
+        event: &SessionEvent,
+        anchor: Option<u64>,
+    ) -> anyhow::Result<Option<usize>> {
         if !self.event_storage_policy.writes_to_sqlite() {
             return Ok(None);
         }
 
         let (kind, payload) = durable_session_event_kind(event)?;
+        let payload = match anchor {
+            Some(anchor) => with_stream_anchor(payload, anchor),
+            None => payload,
+        };
         let stored_size = payload.len();
         match self.database_access {
             // Request traffic appends in the session organization's signed
@@ -5065,6 +5210,55 @@ impl SessionStore for DatabaseSessionStore {
 
     fn active_sessions(&self) -> Option<Arc<crate::active_session::ActiveSessions>> {
         Some(Arc::clone(&self.active_sessions))
+    }
+
+    async fn roster_rows(
+        &self,
+        session_ids: Option<&[String]>,
+    ) -> anyhow::Result<Vec<crate::roster::RosterRowRecord>> {
+        let org_id = ah_local_db::DEFAULT_TENANT_ID;
+        let tenant = Self::tenant_context(org_id)?;
+        let session_store = self.db_session_store(&tenant);
+        let records = match session_ids {
+            Some([]) => return Ok(Vec::new()),
+            Some(session_ids) => session_store.list_by_ids(session_ids).await?,
+            None => {
+                let mut records = Vec::new();
+                for status in crate::roster::active_statuses() {
+                    records.extend(session_store.list_by_status(&status.to_string()).await?);
+                }
+                records
+            }
+        };
+        let agent_configs = records
+            .iter()
+            .map(|record| {
+                let state = PersistedAgentConfigState::from_raw(record.agent_config.as_deref());
+                state.report_if_invalid(&record.id);
+                (record.id.clone(), state)
+            })
+            .collect::<HashMap<_, _>>();
+        let task_store = self.db_task_store(&tenant);
+        let sessions = self
+            .merge_persisted_records_over_cache(records, &task_store, Some(org_id))
+            .await?;
+        let mut rows = Vec::with_capacity(sessions.len());
+        for (session_id, session) in sessions {
+            let cached_team = self.session_team_ids.read().await.get(&session_id).cloned();
+            let team = match cached_team {
+                Some(team) => Some(team),
+                None => session_store.team_scope(&session_id).await?,
+            };
+            rows.push(crate::roster::RosterRowRecord {
+                agent_config: agent_configs
+                    .get(&session_id)
+                    .copied()
+                    .unwrap_or(PersistedAgentConfigState::Missing),
+                session,
+                team,
+            });
+        }
+        Ok(rows)
     }
 
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
@@ -5708,6 +5902,9 @@ impl SessionStore for DatabaseSessionStore {
                 None => false,
             }
         };
+        // The only session write that bypasses `update_session` and the
+        // lifecycle journal: the roster's copy of the row is told here.
+        crate::roster::priority_changed(&self.active_sessions, session_id, priority);
         if !persisted && !cached {
             // Resolved by `get_session` but held by neither: nothing exists
             // that could carry the new level, and saying it changed would be
@@ -6388,6 +6585,24 @@ impl SessionStore for DatabaseSessionStore {
         }
 
         Ok(())
+    }
+
+    /// HHP-M4: an uploaded event goes to its session's producer-numbered
+    /// topic at `seq` (the uploaded AgentEvent's `event_idx`), then to the
+    /// live broadcasters and parents as [`Self::publish_session_event`]
+    /// sends it. A gap or a store-numbered topic turns the topic history-only
+    /// ([`crate::active_session::HistoryOnlyReason`]); the event still
+    /// reaches the broadcasters.
+    async fn publish_session_event_at(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: SessionEvent,
+    ) -> anyhow::Result<()> {
+        if let Some(topic) = self.session_topic(session_id, None).await {
+            topic.publish_producer(seq, event.clone(), encoded_len(&event));
+        }
+        self.publish_session_event(session_id, event).await
     }
 
     async fn project_persisted_delivery_event(
@@ -7388,6 +7603,112 @@ mod tests {
             EventStoragePolicy::AhrOnly,
         ));
         Ok(DatabaseSessionStore::with_ahr_writers(db, writers))
+    }
+
+    /// HHP-M4: mark `session_id` direct (its row withholds fields, as a
+    /// direct registration's does) and drop its topic, so its next publish
+    /// enters a producer-numbered topic.
+    async fn as_direct_session(store: &DatabaseSessionStore, session_id: &str) {
+        store.active_sessions.remove(session_id);
+        let mut sessions = store.sessions.write().await;
+        let cached = sessions.get_mut(session_id).expect("the session is cached");
+        cached.session.withheld =
+            vec![ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE.to_string()];
+    }
+
+    /// HHP-M4: a direct session's topic is numbered by its uploads; the hub's
+    /// own event on it gets `p.k` (the upload it follows, its store number)
+    /// and is stored with that anchor, so a history read rebuilds its id.
+    #[tokio::test]
+    async fn uploads_number_a_direct_sessions_topic_and_hub_events_get_p_dot_k()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store =
+            recording_store_with_policy(Arc::clone(&db), tmp.path(), EventStoragePolicy::default())
+                .await;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let topics = store.active_sessions().expect("the database store has topics");
+        assert_eq!(
+            topics.get(&session_id).expect("topic").numbering(),
+            Some(crate::active_session::Numbering::Store),
+            "a session the hub drives is numbered by the store"
+        );
+        as_direct_session(&store, &session_id).await;
+
+        let upload =
+            |n: u64| SessionEvent::log(SessionLogLevel::Info, format!("upload {n}"), None, n);
+        store.publish_session_event_at(&session_id, 1, upload(1)).await?;
+        store.publish_session_event_at(&session_id, 2, upload(2)).await?;
+        let hub_event = SessionEvent::log(SessionLogLevel::Info, "from the hub".into(), None, 50);
+        store.push_event(&session_id, hub_event.clone()).await?;
+        store.publish_session_event_at(&session_id, 3, upload(3)).await?;
+
+        let topic = topics.get(&session_id).expect("topic");
+        assert_eq!(
+            topic.numbering(),
+            Some(crate::active_session::Numbering::Producer)
+        );
+        let ids: Vec<String> =
+            topic.subscribe(None).backlog.iter().map(|e| e.id().to_string()).collect();
+        // The hub's event is the store's second (after the creation status).
+        assert_eq!(ids, ["1", "2", "2.2", "3"]);
+
+        let rows = SessionEventStore::new(db.pool()).read_after(&session_id, 0).await?;
+        let stored = rows.last().and_then(|row| row.payload.clone()).expect("the hub event's row");
+        assert_eq!(stream_anchor_of(&stored), Some(2));
+        assert_eq!(serde_json::from_str::<SessionEvent>(&stored)?, hub_event);
+        assert_eq!(
+            stream_anchor_of(rows[0].payload.as_deref().expect("payload")),
+            None
+        );
+        Ok(())
+    }
+
+    /// HHP-M4: an upload that skips a number turns the direct session's topic
+    /// history-only; the event still reaches the live broadcaster.
+    #[tokio::test]
+    async fn a_gap_in_a_direct_sessions_uploads_turns_its_topic_history_only() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        as_direct_session(&store, &session_id).await;
+        let mut live = store
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("a live session's events");
+        let upload =
+            |n: u64| SessionEvent::log(SessionLogLevel::Info, format!("upload {n}"), None, n);
+        store.publish_session_event_at(&session_id, 1, upload(1)).await?;
+        store.publish_session_event_at(&session_id, 3, upload(3)).await?;
+        let topic = store.active_sessions().and_then(|t| t.get(&session_id)).expect("topic");
+        assert_eq!(
+            topic.history_only(),
+            Some(crate::active_session::HistoryOnlyReason::Gap)
+        );
+        for n in [1, 3] {
+            let received =
+                tokio::time::timeout(std::time::Duration::from_secs(5), live.recv()).await??;
+            assert_eq!(received, upload(n));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stream_anchor_rides_in_the_payload_and_decoding_ignores_it() {
+        let event = SessionEvent::log(SessionLogLevel::Info, "x".into(), None, 1);
+        let (_, payload) = durable_session_event_kind(&event).expect("kind");
+        let anchored = with_stream_anchor(payload.clone(), 41);
+        assert_eq!(stream_anchor_of(&anchored), Some(41));
+        assert_eq!(stream_anchor_of(&payload), None);
+        assert_eq!(
+            serde_json::from_str::<SessionEvent>(&anchored).expect("decode"),
+            event
+        );
+        assert_eq!(with_stream_anchor("{}".into(), 3), "{\"stream_anchor\":3}");
     }
 
     /// An uploaded event published at its producer's number reaches the

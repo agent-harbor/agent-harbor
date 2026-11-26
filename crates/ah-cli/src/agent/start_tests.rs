@@ -408,6 +408,10 @@ fn eg3_acp_launch_allowlists_the_adapters_own_provider() {
         egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/agy acp --flag")),
         AgentSoftware::AntiGravity
     );
+    assert_eq!(
+        egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/mcode acp")),
+        AgentSoftware::MinimaxCode
+    );
     // A native launch and an unknown adapter are unchanged.
     assert_eq!(
         egress_agent_software(AgentSoftware::Claude, Some("codex-acp")),

@@ -400,7 +400,7 @@ fn branch_listing_json(listing: &BranchListing) -> serde_json::Value {
 /// branch context (`AH_BRANCH_ID` and its paths) and the claim is confirmed
 /// here (`crate::branch_context::claim_presence`). An unconfirmed claim is no
 /// enclosing branch: it proves nothing about where the process is.
-fn enclosing_branch_id() -> Option<String> {
+pub(crate) fn enclosing_branch_id() -> Option<String> {
     let id = std::env::var(crate::branch_context::ENV_BRANCH_ID)
         .ok()
         .filter(|id| !id.trim().is_empty())?;
@@ -835,6 +835,7 @@ async fn reap_ledger_branch(branch_id: &str, json_output: bool) -> Result<()> {
     let db = crate::agent::branch::open_branch_intent_db().await?;
     let store = ResourceIntentStore::new(db.pool());
     let mut executed = cleanup_durable_zfs_branch(branch_id, &store).await?;
+    executed.extend(cleanup_agentharborfs_ledger_branch(branch_id, &store).await?);
     let providers: Vec<_> = local_resource_providers()
         .into_iter()
         .filter(|provider| provider.kind() != ResourceProviderKind::Zfs)
@@ -991,6 +992,64 @@ async fn cleanup_durable_zfs_branch(
             identity,
             outcome: DestroyOutcome::Destroyed,
         }));
+    }
+    Ok(executed)
+}
+
+/// Discharge the AgentHarborFS obligations of `branch_id`: each live
+/// `agentharborfs-branch` ledger row whose identity is the branch's cleanup
+/// token is torn down through that token (which deletes the AgentHarborFS
+/// branch over its mount's control file, `snapshot.md` § `delete`) and then
+/// closed.
+///
+/// The shared closure reaper cannot do this: it inventories AgentHarborFS
+/// branches only through a control transport injected for one mount
+/// ([`ah_fs_snapshots::resource_provider::local_resource_providers_with_branch_control`]),
+/// while a branch made by `ah branch create` lives on the on-demand mount of
+/// its own workspace. Without this, `ah branch delete` of such a branch
+/// reported "No resources found", deleted nothing and left the row
+/// `running`, so the branch stayed listed and its children never showed
+/// their parent as deleted.
+async fn cleanup_agentharborfs_ledger_branch(
+    branch_id: &str,
+    store: &ResourceIntentStore,
+) -> Result<Vec<CleanupExecution>> {
+    let mut executed = Vec::new();
+    for intent in store.list_for_branch(branch_id).await? {
+        if intent.provider != LedgerProvider::AgentHarborFsBranch
+            || !matches!(
+                intent.state,
+                ResourceIntentState::Running | ResourceIntentState::Terminating
+            )
+        {
+            continue;
+        }
+        let Some(token) = intent
+            .resource_identity
+            .clone()
+            .filter(|identity| identity.starts_with("agentharborfs:"))
+        else {
+            continue;
+        };
+        if intent.state == ResourceIntentState::Running {
+            store.mark_terminating(&intent.id).await?;
+        }
+        WorkspaceCleanupArgs {
+            cleanup_token: token.clone(),
+            exec_path: PathBuf::from("."),
+        }
+        .run(None)
+        .await
+        .with_context(|| format!("Failed to delete the AgentHarborFS branch of {branch_id}"))?;
+        // The teardown deletes the branch over the control file and fails
+        // unless the daemon answered; its success is the observation that it
+        // is gone.
+        store.mark_terminated(&intent.id, true).await?;
+        executed.push(CleanupExecution {
+            provider: ResourceProviderKind::AgentHarborFsBranch,
+            identity: token,
+            outcome: DestroyOutcome::Destroyed,
+        });
     }
     Ok(executed)
 }
@@ -1306,20 +1365,36 @@ impl RestBranchCreateArgs {
         let session_owned = std::env::var_os("AH_BRANCH_EPHEMERAL_OWNER").is_some();
         // The branch's genesis parent (`specs/CLI/snapshot.md` § `ah branch
         // create`, "Parent"): the confirmed enclosing branch when it branches
-        // that branch's current state. A `--from-snapshot` branch's parent is
-        // the branch the snapshot was taken of, which the local snapshot
-        // records do not carry yet (G1-4), so it is recorded as a root.
-        let parent_branch_id = if self.from_snapshot.is_none() {
-            enclosing_branch_id()
-        } else {
-            None
+        // that branch's current state; for a `--from-snapshot` branch, the
+        // branch the snapshot was taken of (recorded with a local snapshot,
+        // `ah snapshot create`), or none for one taken of a plain directory.
+        let parent_branch_id = match self.from_snapshot.as_deref() {
+            None => enclosing_branch_id(),
+            Some(selector) => {
+                crate::agent::workspace::resolve_starting_point_record(selector, &source_dir)
+                    .await?
+                    .as_ref()
+                    .and_then(crate::snapshot_cmd::local::source_branch)
+            }
         };
         let created_by_session = creating_session_id();
+        // What the provider snapshots. A branch made inside branch `B` holds
+        // `B`'s current state ("Parent"), but inside a branch bound over its
+        // source the source path is `B` only in this process's mount
+        // namespace: the Btrfs daemon, outside it, and AgentHarborFS, whose
+        // branches are directories of one mount, would capture the source
+        // `B` was made from. So they are given `B`'s provider path. The
+        // branch is still recorded at the visible `source_dir`, where
+        // `exec`/`enter` bind it.
+        let snapshot_source = parent_branch_id
+            .as_ref()
+            .and_then(|_| crate::branch_context::enclosing_provider_path(&source_dir))
+            .unwrap_or_else(|| source_dir.clone());
 
         let prepare_args = WorkspacePrepareArgs {
             working_copy,
             fs_snapshots,
-            cwd: Some(source_dir.clone()),
+            cwd: Some(snapshot_source),
             from_snapshot: self.from_snapshot.clone(),
             json: false,
             task_id: self.task_id.clone(),

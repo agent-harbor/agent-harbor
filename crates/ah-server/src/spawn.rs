@@ -692,6 +692,33 @@ fn stop_user_unit_with(systemctl: &OsStr, unit: &str) {
         .status();
 }
 
+/// A unit `systemd-run` started whose program had already ended by the time
+/// its main process was asked for: it started, and it ended at once. For a
+/// daemon that is a death during initialisation like any other, which its
+/// spawner respawns (`crate::daemon_placement`); other callers report it as
+/// they report any failed start.
+#[derive(Debug)]
+pub struct UnitEndedAtStart {
+    /// The unit's name, without `.service`.
+    pub unit: String,
+    /// Where its output went.
+    pub log: std::path::PathBuf,
+}
+
+impl std::fmt::Display for UnitEndedAtStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the unit `{}` has no main process (it ended as it started); it was stopped, and \
+             its output is in {}",
+            self.unit,
+            self.log.display()
+        )
+    }
+}
+
+impl std::error::Error for UnitEndedAtStart {}
+
 /// Off Unix no unit is ever started.
 #[cfg(not(unix))]
 pub fn stop_user_unit(_unit: &str) {}
@@ -770,7 +797,13 @@ fn start_user_unit_with(spawn: &UserUnitSpawn<'_>, tools: &UnitTools<'_>) -> Res
                     shown.status,
                     String::from_utf8_lossy(&shown.stderr).trim()
                 ),
-                Ok(_) => "it ended as it started".to_string(),
+                Ok(_) => {
+                    return Err(UnitEndedAtStart {
+                        unit: spawn.unit.to_string(),
+                        log: spawn.log.to_path_buf(),
+                    }
+                    .into());
+                }
             };
             anyhow::bail!(
                 "the unit `{}` has no main process ({why}); it was stopped, and its output is in {}",

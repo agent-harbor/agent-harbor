@@ -280,9 +280,13 @@ fn main() -> Result<()> {
     let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
         // Named workers (`ah-worker-N`) and blocking threads (`ah-blocking-N`),
         // and a bounded blocking pool (HHP-M1, audit X4).
-        let runtime = ah_hub_metrics::runtime::multi_thread_builder(None)
-            .build()
-            .map_err(|error| anyhow::anyhow!("build the ah tokio runtime: {error}"))?;
+        // Sized by the command (RA-M8, `ah_cli::RuntimeSize`): one worker per
+        // CPU only for the daemon; `TOKIO_WORKER_THREADS` overrides.
+        let runtime = ah_hub_metrics::runtime::multi_thread_builder(
+            ah_cli::preparsed_runtime_size().workers(),
+        )
+        .build()
+        .map_err(|error| anyhow::anyhow!("build the ah tokio runtime: {error}"))?;
         let result = runtime.block_on(async_main());
         // Join normal runtime shutdown before exposing a private workload's full
         // Windows exit status. Stable ExitCode accepts only u8; truncating a crash
@@ -762,7 +766,6 @@ async fn run() -> Result<()> {
             TuiArgs::get_headless_record_dependencies(
                 cli.repo.clone(),
                 cli.experimental_features.clone(),
-                config.repositories().cloned(),
                 config.tui().clone(),
             )
             .await
@@ -1222,7 +1225,7 @@ async fn run() -> Result<()> {
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),
             AgentCommands::StaticHybrid(ref args) => args.clone().run(),
         },
-        Some(Commands::Bundle(args)) => args.run(&config_result.config).await,
+        Some(Commands::Bundle(args)) => args.run(&config_result.config, cli.repo.as_deref()).await,
         Some(Commands::Ask(mut args)) => {
             // Apply the global `--non-interactive` flag so a headless caller
             // never diverts into an interactive login surface.

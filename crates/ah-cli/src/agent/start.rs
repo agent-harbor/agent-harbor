@@ -11161,6 +11161,23 @@ impl AgentStartArgs {
                     launcher_config =
                         launcher_config.deny_read(path.to_string_lossy().into_owned());
                 }
+                // The daemon's control and ACP sockets as its PID file
+                // publishes them, wherever they are: the state set names
+                // their default names in each state root, and a daemon
+                // started with other sockets publishes those. A hidden path
+                // refuses a connect in either network posture (SDS1, note of
+                // 2026-11-25; `ah_sandbox_macos::hidden_unix_socket_deny_rules`).
+                for socket in &daemon_private_sockets {
+                    if !socket.is_absolute() {
+                        continue;
+                    }
+                    for form in crate::sandbox::seatbelt_path_forms(socket) {
+                        if !hidden_state_paths.contains(&form) {
+                            launcher_config =
+                                launcher_config.deny_read(form.to_string_lossy().into_owned());
+                        }
+                    }
+                }
                 for dir in &endpoint_dirs_read_only {
                     launcher_config =
                         launcher_config.deny_write(dir.to_string_lossy().into_owned());

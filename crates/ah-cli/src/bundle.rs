@@ -98,13 +98,29 @@ pub struct BundleArgs {
 
 impl BundleArgs {
     /// Execute the `ah bundle` command.
-    pub async fn run(self, config: &Config) -> Result<()> {
-        let repo_root = std::env::current_dir().context("cannot determine current directory")?;
+    ///
+    /// `repo` is the global `--repo` flag. The bundle's `include` and `primer`
+    /// patterns are relative to the repository its configuration is read
+    /// from: `--repo` when given, otherwise the nearest version-control root
+    /// at or above the working directory (`specs/Configuration.md`
+    /// § "Repository discovery"), never the working directory itself.
+    pub async fn run(self, config: &Config, repo: Option<&str>) -> Result<()> {
         let bundles = config.bundles().cloned().unwrap_or_default();
 
         if self.list {
             return self.run_list(&bundles);
         }
+
+        // The one discovery rule every repository-scoped command shares
+        // (`config_core::paths::discover_repo_root` behind it), so the bundle
+        // is packed from the repository whose `.agents/` declared it.
+        let repo_root = crate::config_commands::config_repo_root(repo).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the working directory is in no version-control repository, and `ah bundle` \
+                 resolves its patterns against one; run it inside a repository or pass \
+                 `--repo <path>`"
+            )
+        })?;
 
         let name_glob = self
             .name
@@ -623,6 +639,125 @@ max-tokens = 50000
             selected["billing"].header.as_deref(),
             Some("Billing — user scope"),
             "user-scope override wins"
+        );
+    }
+
+    /// A `Config` holding only `[bundles.*]`, deserialized the way the loader
+    /// builds it from the merged JSON of every configuration layer.
+    fn config_with_bundles(bundles: serde_json::Value) -> Config {
+        serde_json::from_value(serde_json::json!({ "bundles": bundles }))
+            .expect("a config holding only bundles deserializes")
+    }
+
+    /// `ah bundle <name> --out <out>`, as clap would parse it.
+    fn bundle_args(name: &str, out: &Path) -> BundleArgs {
+        BundleArgs {
+            name: Some(name.to_string()),
+            list: false,
+            out: Some(out.to_path_buf()),
+            out_dir: None,
+            stdout: false,
+            format: None,
+            max_tokens: None,
+        }
+    }
+
+    // ── ah --repo <path> bundle packs the files of <path> ───────────────
+    // Regression for
+    // issues/2026-11-25-ah-bundle-resolves-its-patterns-against-the-current-directory-and-ignores-repo.org:
+    // `run` expanded every pattern against the process working directory, so
+    // `ah --repo <path> bundle <name>` run anywhere else packed an empty bundle
+    // and exited 0. The working directory of this test (the crate directory)
+    // holds none of the fixture's files, so only patterns resolved against
+    // `--repo` find them (specs/Configuration.md § "Repository discovery").
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn bundle_packs_the_files_of_the_repository_named_by_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join("docs")).unwrap();
+        std::fs::write(
+            repo.path().join("docs/bundle-repo-primer.md"),
+            "PRIMER-FROM-THE-REPO-FIXTURE\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.path().join("docs/bundle-repo-doc.md"),
+            "DOC-FROM-THE-REPO-FIXTURE\n",
+        )
+        .unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert!(
+            !cwd.join("docs/bundle-repo-doc.md").exists(),
+            "precondition: the working directory {} must not hold the fixture's files",
+            cwd.display()
+        );
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out = out_dir.path().join("probe.md");
+        let config = config_with_bundles(serde_json::json!({
+            "probe": {
+                "primer": ["docs/bundle-repo-primer.md"],
+                "include": ["docs/bundle-repo-doc.md"],
+            }
+        }));
+
+        bundle_args("probe", &out)
+            .run(&config, Some(repo.path().to_str().unwrap()))
+            .await
+            .expect("packing a bundle whose files exist under --repo succeeds");
+
+        let packed = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            packed.contains("PRIMER-FROM-THE-REPO-FIXTURE"),
+            "the primer under --repo is packed; got:\n{packed}"
+        );
+        assert!(
+            packed.contains("DOC-FROM-THE-REPO-FIXTURE"),
+            "the include under --repo is packed; got:\n{packed}"
+        );
+    }
+
+    // ── without --repo, ah bundle packs from the nearest VCS root ───────
+    // The other half of the same issue: with no `--repo` the repository is the
+    // nearest version-control root at or above the working directory, not the
+    // working directory itself. Tests run in the crate directory, two levels
+    // below the checkout's root, so a pattern written relative to that root
+    // matches only when the root is discovered.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn bundle_without_repo_packs_from_the_nearest_vcs_root() {
+        let cwd = std::env::current_dir().unwrap();
+        let root = config_core::paths::discover_repo_root_from_cwd().unwrap_or_else(|| {
+            panic!(
+                "precondition: the tests run inside a version-controlled checkout; {} is in none",
+                cwd.display()
+            )
+        });
+        let pattern = "crates/ah-cli/src/bundle.rs";
+        assert!(
+            root.join(pattern).is_file() && !cwd.join(pattern).exists(),
+            "precondition: {pattern} exists under the root {} and not under the working \
+             directory {}",
+            root.display(),
+            cwd.display()
+        );
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out = out_dir.path().join("self.md");
+        let config = config_with_bundles(serde_json::json!({
+            "self": { "include": [pattern] }
+        }));
+
+        bundle_args("self", &out)
+            .run(&config, None)
+            .await
+            .expect("packing a bundle whose files exist under the discovered root succeeds");
+
+        let packed = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            packed.contains("pub fn unmatched_patterns"),
+            "{pattern} of the discovered root is packed; got {} bytes",
+            packed.len()
         );
     }
 }
