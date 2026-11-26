@@ -65,7 +65,14 @@ def record():
         "decisions": [{"type": "decision", "turn": 3, "text": "Wait for the PR."}],
         "audio": {"player": {"underruns": 3, "underrun_secs": 0.21, "context_rate": 48000,
                              "base_latency": 0.01, "samples": [{"rel": 7.7, "buffered_secs": 0.0}]},
-                  "talker_chunks": {"count": 40, "gaps_over_100ms": 2, "max_gap_secs": 0.31}},
+                  "talker_chunks": {"count": 40, "bytes": 960000, "gaps_over_100ms": 2, "max_gap_secs": 0.31,
+                                    "realtime_ratio": 0.83,
+                                    "responses": [{"response_id": "r1", "kind": "reply", "turn": 1, "chunks": 9,
+                                                   "audio_secs": 4.3, "realtime_ratio": 0.8, "late_chunks": 2,
+                                                   "max_late_secs": 0.31, "stalls": 2, "stall_secs": 0.5}]},
+                  "server_player": {"underruns": 2, "underrun_secs": 0.5},
+                  "ws": {"rtt_ms": {"median": 2.0, "p90": 4.0, "max": 9.0, "n": 30},
+                         "jitter_ms": {"p90": 12.0, "max": 85.0, "n": 900}}},
         "host_load": [{"rel": 0.0, "host": "m1-mini", "load1": 6.5}, {"rel": 15.0, "host": "m1-mini", "load1": 9.1},
                       {"rel": 0.0, "host": "gpu-server-002", "load1": 1.2}],
     }
@@ -102,7 +109,10 @@ def test_the_report_has_every_part(tmp_path):
     (call / "call.json").write_text(json.dumps(record()))
     (call / "verdict.md").write_text("# Verdict\n\nDecision: Wait for the PR.\n")
     text = ca.report(call)
-    for part in ("## Turns", "## Playback", "underruns: 3", "## Thinking assistant", "## Facts against the brief",
+    for part in ("## Turns", "## Playback", "underruns: 3", "talker pace 0.83x real time",
+                 "server player stalls: 2, 0.50 s", "turn 1 reply: 9 chunks, 0.80x, 2 late (max 0.31 s), 2 stalls",
+                 "round trip median 2.0 ms, p90 4.0 ms, max 9.0 ms", "frame jitter p90 12.0 ms, max 85.0 ms",
+                 "## Thinking assistant", "## Facts against the brief",
                  "4242", "## Hosts", "m1-mini", "## Verdict", "matches a recorded decision"):
         assert part in text, part
 

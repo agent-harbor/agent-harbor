@@ -445,3 +445,61 @@ async def test_vuc_d1_the_thinking_assistants_activity_reaches_the_page(reply, o
     assert done["state"] == outcome and done["turn"] == 1 and done["secs"] >= 0
     if reply:
         assert done["text"] == reply
+
+
+async def _slow_talker_call(tmp_path, name, rebuffer_secs):
+    """A call whose opening comes from a talker that sends MiniCPM-o's whole 0.48 s
+    chunks at 0.8x real time (README.md: gpu-server-002 "streams slower than real time")."""
+    import json as _json
+
+    from call_record import CallRecord
+
+    async with Server("subset", canned="one two three four five six seven eight nine ten") as server:
+        server.args.speed = 0.8
+        server.args.chunk_secs = 0.48
+        record = CallRecord(tmp_path, name, kind="urgent", talker="minicpm", brief_title="Fixture")
+        talker = RealtimeTalker(server.url, instructions="x")
+        await talker.connect()
+        events = []
+        args = parse_args(["--input-wav", "x.wav", "--note-grace", "0.3", "--rebuffer-secs", str(rebuffer_secs)])
+        c = CallConductor(args, talker, FakeSTT(["Tell me."]), None, Timeline(out=io.StringIO()),
+                          ScriptedDetector({0: "start", 20: "end"}), kind="urgent", summary=SUMMARY,
+                          emit=events.append, record=record)
+        out = WsOutput(c.player, lambda pcm: None)
+        out.start()
+        tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker())]
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening ends", timeout=30)
+        for _ in range(30):  # the user's turn: the talker answers with its canned ten words
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: any(r["kind"] == "reply" and r.get("done") for r in c.responses.values())
+                    and not c.player.playing, "the reply is played out", timeout=30)
+        await c.end("client_closed")
+        record.close(c)
+        await stop(c, talker, out, tasks)
+    return _json.loads((tmp_path / name / "call.json").read_text())
+
+
+async def test_vuc_d1_a_talker_behind_real_time_is_measured_in_the_record(tmp_path):
+    """Window 2's MiniCPM-o blips: the record says how the talker's audio arrived
+    (chunks, pace, late chunks) and how often playback ran dry mid-reply."""
+    data = await _slow_talker_call(tmp_path, "call-slow", 0.0)
+    chunks = data["audio"]["talker_chunks"]
+    assert chunks["count"] >= 4 and chunks["bytes"] > 0
+    assert 0.6 < chunks["realtime_ratio"] < 0.95  # 0.8x real time, measured
+    assert chunks["gaps_over_100ms"] >= 2 and chunks["max_gap_secs"] > 0.1
+    reply = next(r for r in chunks["responses"] if r["kind"] == "reply")
+    assert reply["chunks"] >= 6 and reply["late_chunks"] >= 2 and reply["stalls"] >= 2
+    stalls = data["audio"]["server_player"]
+    assert stalls["underruns"] >= 2 and stalls["underrun_secs"] > 0.1
+    assert any(e["stage"] == "playback_stall" for e in data["trace"])
+
+
+async def test_vuc_d1_rebuffering_turns_stutter_into_fewer_pauses(tmp_path):
+    """The same slow talker with --rebuffer-secs 0.6 (more than one 0.48 s chunk):
+    fewer stalls than resuming at every chunk, and nothing of the reply lost."""
+    stutter = await _slow_talker_call(tmp_path, "call-a", 0.0)
+    rebuffered = await _slow_talker_call(tmp_path, "call-b", 0.6)
+    assert rebuffered["audio"]["server_player"]["underruns"] < stutter["audio"]["server_player"]["underruns"]
+    assert rebuffered["audio"]["talker_chunks"]["bytes"] == stutter["audio"]["talker_chunks"]["bytes"]

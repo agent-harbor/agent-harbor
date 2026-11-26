@@ -93,10 +93,34 @@ class CallRecord:
             self.data["ended"] = event.get("reason")
             self.data["ended_at"] = stamped["t"]
 
+    def page_stats(self, message: dict):
+        """The page's playback and connection (call_server.py's player_stats): the
+        latest counters, and every buffer sample, stamped on the call's clock."""
+        audio = self.data.setdefault("audio", {})
+        now_rel = time.time() - self.data["clock"]["wall0"]
+        player = message.get("player")
+        if isinstance(player, dict):
+            samples = audio.get("player", {}).get("samples", [])
+            for sample in message.get("samples") or []:
+                if isinstance(sample, dict):
+                    try:
+                        age = float(sample.get("age_ms") or 0) / 1000
+                    except (TypeError, ValueError):
+                        continue
+                    samples.append({"rel": round(max(0.0, now_rel - age), 3),
+                                    "buffered_secs": sample.get("buffered_secs")})
+            audio["player"] = {**{k: v for k, v in player.items() if k != "samples"}, "samples": samples}
+        if isinstance(message.get("ws"), dict):
+            audio["ws"] = message["ws"]
+
     def close(self, conductor=None):
         """Write call.json (again, if called twice: the last state wins)."""
         if conductor is not None:
             self.data["refused_frames"] = getattr(conductor, "refused_frames", None)
+            stats = getattr(conductor, "audio_stats", None)
+            if stats is not None:
+                # Beside what the page reported (player, ws: call_server.py), never over it.
+                self.data.setdefault("audio", {}).update(stats())
         with _open_private(self.dir / "call.json") as f:
             f.write(json.dumps(self.data, indent=1, default=str).encode())
         return self.dir

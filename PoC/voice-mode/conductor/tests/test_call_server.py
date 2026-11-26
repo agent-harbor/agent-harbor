@@ -15,6 +15,7 @@ is played and no microphone is opened.
 """
 
 import asyncio
+import contextlib
 import io
 
 from aiohttp import ClientSession, WSMsgType
@@ -287,6 +288,49 @@ async def test_vuc_d1_the_talker_is_chosen_per_call_and_the_record_is_written(tm
         data = _json.loads((call_dir / "call.json").read_text())
         assert data["talker"] == "cascade" and data["kind"] == "urgent" and data["ended"] == "client_closed"
         await page.close()
+
+
+async def test_vuc_d1_the_answering_page_measures_its_playback_and_the_connection(tmp_path):
+    """The page's player underruns and the WebSocket's round trip reach the call
+    record (window 2's blips). Only the page that answered is heard."""
+    import json as _json
+
+    async with Server("subset") as talker, Harness(talker, records=tmp_path / "rec") as h:
+        other, page = await h.page(), await h.page()
+        await page.send_json({"type": "stage", "kind": "urgent"})
+        ring = await next_json(page, "ring")
+        await page.send_json({"type": "answer", "call_id": ring["call_id"]})
+        await next_json(page, "state")
+        await page.send_json({"type": "ping", "id": 7, "t": 123.5})
+        assert await next_json(page, "pong") == {"type": "pong", "id": 7, "t": 123.5}
+        await other.send_json({"type": "ping", "id": 8, "t": 1.0})  # not in the call: ignored
+        await other.send_json({"type": "player_stats", "player": {"underruns": 99}})
+        stats = {"type": "player_stats",
+                 "player": {"underruns": 2, "underrun_secs": 0.09, "context_rate": 24000, "base_latency": 0.005,
+                            "output_latency": 0.02, "lead_secs": 0.16},
+                 "samples": [{"age_ms": 500, "buffered_secs": 0.12}, {"age_ms": 0, "buffered_secs": 0.0}],
+                 "ws": {"rtt_ms": {"median": 2.0, "p90": 5.0, "max": 9.0, "n": 4},
+                        "jitter_ms": {"p90": 30.0, "max": 120.0, "n": 50}}}
+        await page.send_json(stats)
+        await page.send_json(dict(stats, samples=[{"age_ms": 0, "buffered_secs": 0.2}],
+                                  player=dict(stats["player"], underruns=3)))
+        await page.send_json({"type": "hangup"})
+        await next_json(page, "ended")
+        path = tmp_path / "rec" / ring["call_id"] / "call.json"
+        async with asyncio.timeout(10):
+            while not path.exists():
+                await asyncio.sleep(0.05)
+        audio = _json.loads(path.read_text())["audio"]
+        assert audio["player"]["underruns"] == 3 and audio["player"]["context_rate"] == 24000  # the latest
+        assert [s["buffered_secs"] for s in audio["player"]["samples"]] == [0.12, 0.0, 0.2]  # all, in order
+        assert all(s["rel"] >= 0 for s in audio["player"]["samples"])
+        assert audio["ws"]["rtt_ms"]["p90"] == 5.0 and audio["ws"]["jitter_ms"]["max"] == 120.0
+        assert "talker_chunks" in audio and "server_player" in audio  # the server's own, beside the page's
+        with contextlib.suppress(Exception):
+            msg = await other.receive_json(timeout=0.3)
+            assert msg.get("type") != "pong"
+        await page.close()
+        await other.close()
 
 
 async def test_vuc_d1_a_declined_call_leaves_no_record(tmp_path):

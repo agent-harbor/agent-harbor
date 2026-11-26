@@ -17,13 +17,22 @@ Page protocol. Text messages are JSON; binary messages are audio.
       {"type": "answer", "call_id": ...}
       {"type": "decline"|"later"|"text_me", "call_id": ...}
       {"type": "hangup"}
+      {"type": "ping", "id", "t"}               the page's round-trip probe, answered with a pong
+      {"type": "player_stats", "player": {...}, "samples": [{"age_ms", "buffered_secs"}], "ws": {...}}
+                                                the page's playback and connection, every 2 s and at the end:
+                                                player = {underruns, underrun_secs, context_rate, base_latency,
+                                                output_latency, lead_secs}; samples = its buffer level, age_ms
+                                                before this message; ws = {rtt_ms, jitter_ms}
+                                                (both kept in the call record's "audio")
       binary: microphone PCM16 mono at 16 kHz, any whole number of samples;
               accepted only during the call this page answered
+      (ping and player_stats are heard only from the page in the call; others are ignored)
     server -> page
       {"type": "hello", "kinds": [...]}
       {"type": "ring", "call_id", "kind", "talker", "title", "situation", "why_now"?, "questions", "brief"}
       {"type": "ring_ended", "call_id", "outcome": "declined"|"later"|"text_me"|"answered_elsewhere"}
       {"type": "state"|"transcript"|"finding"|"timing"|"decision"|"ended", ...}   (call_mode.CallConductor events)
+      {"type": "pong", "id", "t"}                the ping's id and t, unchanged
       {"type": "error", "message"}
       binary: the talker's audio, PCM16 mono at 24 kHz, 20 ms per message, at real-time pace
 
@@ -273,6 +282,14 @@ class CallServer:
         elif kind == "hangup":
             if self.ring is not None and self.ring.answered_by is ws:
                 await self._finish("client_closed")
+        elif kind in ("ping", "player_stats"):
+            ring = self.ring
+            if ring is None or ring.answered_by is not ws or ring.conductor is None:
+                return  # only the page in the call is measured
+            if kind == "ping":
+                await ws.send_json({"type": "pong", "id": m.get("id"), "t": m.get("t")})
+            elif ring.record is not None:
+                ring.record.page_stats(m)
         else:
             await ws.send_json({"type": "error", "message": f"unknown message type {kind!r}"})
 
@@ -418,7 +435,7 @@ def real_parts_factory(opts):
 
     async def make(kind, _brief, choice):
         args = parse_args(["--note-grace", str(opts.note_grace), "--vad-stop-secs", str(opts.vad_stop_secs),
-                           "--smart-turn", opts.smart_turn, "--quiet"])
+                           "--smart-turn", opts.smart_turn, "--rebuffer-secs", str(opts.rebuffer_secs), "--quiet"])
         if choice == "cascade":
             from cascade import CascadedTalker
 
@@ -470,6 +487,11 @@ def main(argv=None):
     ap.add_argument("--name", default="Harbor", help="the Manager's name")
     ap.add_argument("--max-duration", type=float, default=600.0, metavar="SECS")
     ap.add_argument("--note-grace", type=float, default=0.6)
+    # Window 2's MiniCPM-o blips: the talker sends whole 0.48 s chunks (12 speech tokens of
+    # 40 ms) and can fall behind real time, so playback ran dry between chunks and resumed
+    # at every one. A stalled reply resumes with more than one chunk in hand: fewer, longer
+    # pauses instead of a stutter (audio_io.Player; tests/test_call_mode.py). 0: at once.
+    ap.add_argument("--rebuffer-secs", type=float, default=0.6)
     # The turn end chosen for production: VAD stop 0.6 s, Smart Turn as a
     # veto (Voice-Channel.md, Persistent Voice Call Contract, step 3).
     ap.add_argument("--vad-stop-secs", type=float, default=0.6)

@@ -118,6 +118,55 @@ def wants_to_end(text: str) -> bool:
     return bool(text) and _END.search(text.strip()) is not None
 
 
+LATE_SECS = 0.1  # a chunk counts as late when it comes more than this after the audio before it ran out
+
+
+def talker_audio_stats(responses: dict) -> dict:
+    """How the talker's audio arrived and how often playback ran dry, for the call record.
+
+    talker_chunks: per response and overall, the chunks (count, bytes), the pace
+    (`realtime_ratio`: seconds of audio received after the first chunk per second
+    of wall time from the first chunk to the last; below 1 the talker falls behind
+    real time), and the late chunks: a chunk's lateness is the time since the
+    previous chunk arrived minus that chunk's own duration (how long playback had
+    to wait for it, had it started at once); `gaps_over_100ms` counts chunks
+    later than LATE_SECS, `max_gap_secs` is the latest.
+    server_player: the stalls (the player ran dry mid-reply and resumed) and
+    their total silence, from the conductor's own count (conductor._on_play_start).
+    """
+    per, total_count, total_bytes, late, max_late = [], 0, 0, 0, 0.0
+    audio_after_first, wall = 0.0, 0.0
+    stalls, stall_secs = 0, 0.0
+    for rid, resp in responses.items():
+        log = resp.get("chunk_log") or []
+        stalls += resp.get("stalls", 0)
+        stall_secs += resp.get("gaps", 0.0)
+        if not log:
+            continue
+        secs = [n / 2 / OUT_RATE for _t, n in log]
+        lateness = [log[i][0] - log[i - 1][0] - secs[i - 1] for i in range(1, len(log))]
+        span = log[-1][0] - log[0][0]
+        after = sum(secs[1:])
+        per.append({"response_id": rid, "kind": resp.get("kind"), "turn": resp.get("turn"), "chunks": len(log),
+                    "audio_secs": round(sum(secs), 3),
+                    "realtime_ratio": round(after / span, 3) if span > 0 else None,
+                    "late_chunks": sum(1 for x in lateness if x > LATE_SECS),
+                    "max_late_secs": round(max(lateness, default=0.0), 3),
+                    "stalls": resp.get("stalls", 0), "stall_secs": round(resp.get("gaps", 0.0), 3)})
+        total_count += len(log)
+        total_bytes += sum(n for _t, n in log)
+        late += per[-1]["late_chunks"]
+        max_late = max(max_late, per[-1]["max_late_secs"])
+        if span > 0:
+            audio_after_first += after
+            wall += span
+    return {"talker_chunks": {"count": total_count, "bytes": total_bytes, "gaps_over_100ms": late,
+                              "max_gap_secs": round(max_late, 3),
+                              "realtime_ratio": round(audio_after_first / wall, 3) if wall > 0 else None,
+                              "responses": per},
+            "server_player": {"underruns": stalls, "underrun_secs": round(stall_secs, 3)}}
+
+
 def talker_is_shared(talker) -> bool:
     """Whether another client already shares the talker's model.
 
@@ -161,6 +210,10 @@ class CallConductor(Conductor):
         self._timers: list[asyncio.Task] = []
         self.state = None
         super().__init__(args, talker, stt, brain, timeline, detector, screen_sources=screen_sources)
+
+    def audio_stats(self) -> dict:
+        """The talker's audio arrival and the playback's stalls (talker_audio_stats)."""
+        return talker_audio_stats(self.responses)
 
     def stt_prompt(self):
         """The STT prompt: the brief's identifiers, else the conductor's own (screen) prompt."""

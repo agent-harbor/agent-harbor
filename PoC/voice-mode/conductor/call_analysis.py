@@ -11,8 +11,9 @@ From call.json (call_record.py) and, when present, verdict.md:
 - Turns: per user turn, where the time from the end of speech to the first
   audible reply went: turn detection (VAD pause and Smart Turn), the commit
   to the talker, the talker's first audio, and the pacing to audible.
-- Playback: the page player's underruns and the gaps between the talker's
-  audio chunks (the blips).
+- Playback (the blips): the talker's pace and late chunks, the server
+  player's stalls mid-reply, the page player's underruns and lead, and the
+  WebSocket's round trip and frame jitter.
 - Thinking assistant: each request, how long it took, a finding or
   nothing, and how long a finding waited to be spoken.
 - Facts against the brief: numbers and identifiers the agent said that
@@ -155,8 +156,30 @@ def report(call_dir) -> str:
                      f"silent; AudioContext {player.get('context_rate')} Hz, base latency "
                      f"{_secs(player.get('base_latency'))} s")
     if chunks:
-        lines.append(f"- talker chunks: {chunks.get('count')}, gaps over 100 ms: {chunks.get('gaps_over_100ms')}, "
-                     f"longest gap {_secs(chunks.get('max_gap_secs'))} s")
+        ratio = chunks.get("realtime_ratio")
+        lines.append(f"- talker chunks: {chunks.get('count')}, late (over 100 ms): {chunks.get('gaps_over_100ms')}, "
+                     f"latest {_secs(chunks.get('max_gap_secs'))} s; talker pace "
+                     + (f"{ratio:.2f}x real time" if ratio is not None else "unknown")
+                     + (" (below 1: it falls behind, and playback must wait)" if ratio is not None and ratio < 1
+                        else ""))
+        for r in chunks.get("responses") or []:
+            pace = r.get("realtime_ratio")
+            lines.append(f"  - turn {r.get('turn')} {r.get('kind')}: {r.get('chunks')} chunks, "
+                         + (f"{pace:.2f}x" if pace is not None else "pace unknown")
+                         + f", {r.get('late_chunks')} late (max {_secs(r.get('max_late_secs'))} s), "
+                         f"{r.get('stalls')} stalls ({_secs(r.get('stall_secs'))} s)")
+    server = audio.get("server_player")
+    if server:
+        lines.append(f"- server player stalls: {server.get('underruns')}, {_secs(server.get('underrun_secs'))} s "
+                     "of silence mid-reply (the talker behind real time)")
+    ws = audio.get("ws")
+    if ws:
+        rtt, jitter = ws.get("rtt_ms") or {}, ws.get("jitter_ms") or {}
+        lines.append(f"- WebSocket: round trip median {rtt.get('median')} ms, p90 {rtt.get('p90')} ms, "
+                     f"max {rtt.get('max')} ms; frame jitter p90 {jitter.get('p90')} ms, max {jitter.get('max')} ms "
+                     "(against the 20 ms pace)")
+    if player and player.get("lead_secs") is not None:
+        lines.append(f"- page lead at the end: {_secs(player.get('lead_secs'))} s")
     if not audio:
         lines.append("(no playback counters in this record)")
     lines.append("")
