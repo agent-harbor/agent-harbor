@@ -1,0 +1,64 @@
+{
+ "schema": "voice-poc.latency.talker-cpushares-ab-prereg.v1",
+ "plan": "~/.local/state/voice-mgr/vuc-minicpm-speed-2026-11-26.md, section Measurement plan, runs A and B; operator's answers 2026-11-26 (vuc-first-wave-answers-2026-11-25-addendum.md: CPU weight yes, turbo stays off)",
+ "approved": "2026-11-26 by Zahary Karadjov (the A/B as planned; C excluded, turbo stays off; D only if B leaves p10 RTF below 1.2 under load, then reported, not built)",
+ "registered": "2026-11-26, committed before any measured reply of talker_cpushares_ab.py",
+ "talker": {
+  "url": "ws://gpu-server-002.home.arpa:8770/v1/realtime",
+  "health": "http://gpu-server-002.home.arpa:8770/health",
+  "host": "gpu-server-002",
+  "container": "voice-talker",
+  "sources": {"server.py": "c7db7e8a3247", "onset.py": "6f1693215755", "minicpm.py": "f959b4a9962c"},
+  "env": "TALKER_PROFILE=1 (the driver's redeploy), TALKER_NICE=-20",
+  "decoding": "the talker's default text decoding (sample), as VMP-M1 measured; the bench never sends x_text_decoding"
+ },
+ "prompts": {
+  "source": "PoC/voice-mode/latency/first_audio.py PROMPTS and INSTRUCTIONS (the checker reads both from that file and compares)",
+  "count": 10,
+  "warmup": "Hello!",
+  "warmup_note": "each block opens its own connection, sends session.update with first_audio.INSTRUCTIONS and turn_detection null, and asks the warm-up prompt unmeasured, so every block's measured replies follow the same context"
+ },
+ "arms": {
+  "A": {"cpu_shares": 1024, "what": "Docker's default CPU weight (cgroup v2 cpu.weight 100, the same as each CI runner service)"},
+  "B": {"cpu_shares": 8192, "what": "the weight voice-stt and voice-tts run with"}
+ },
+ "change": "between blocks only: ssh gpu-server-002 docker update --cpu-shares <N> voice-talker (no restart); verified by docker inspect HostConfig.CpuShares and the scope's cpu.weight before the block's first reply",
+ "order": {
+  "blocks": ["A", "B", "A", "B", "A", "B", "A", "B"],
+  "replies_per_block": 5,
+  "prompt_indices": [[0, 1, 2, 3, 4], [0, 1, 2, 3, 4], [5, 6, 7, 8, 9], [5, 6, 7, 8, 9], [0, 1, 2, 3, 4], [0, 1, 2, 3, 4], [5, 6, 7, 8, 9], [5, 6, 7, 8, 9]],
+  "replies_per_arm": 20,
+  "note": "each arm asks every prompt twice; block pair k (blocks 2k-1, 2k) asks the same five prompts in both arms, back to back"
+ },
+ "metrics": {
+  "rtf": "per reply, from the talker's own log line 'response <id> <status>: ... first audio F, done D, audio S': S / (D - F), the speech's seconds per wall second from the first audio to the end of the reply. Primary metric. Undefined (excluded and counted) when D - F <= 0",
+  "rtf_client": "per reply, from the client: audio seconds received / (response.done arrival - first response.audio.delta arrival); reported beside rtf as a cross-check, not judged",
+  "first_audio": "per reply, the talker log's first audio (seconds from response.create's start of generation); also the client's first delta",
+  "stalls": "per reply, the client count of first_audio.py: a player that starts at the first audio delta stalls when a delta arrives more than 0.02 s after everything before it has played",
+  "stage_split": "per reply, the talker log's TALKER_PROFILE lines before its response line: 'profile: llm Xs/n, tts Ys/m, token2wav Zs/k' (whole reply) and 'profile, first chunk: ...' (up to the first token2wav call)",
+  "load1": "per block, gpu-server-002 /proc/loadavg's 1-minute load sampled every 5 s over ssh (read-only) while the block runs; reported as median, p10, p90, min, max",
+  "psi": "per block, the deltas of the talker scope's cpu.pressure 'some' and 'full' total (microseconds) and cpu.stat usage_usec between the block's start and end, read-only; also the ratio some/usage",
+  "statistics": "median, p10 and p90 by linear interpolation between order statistics (numpy's default, Hyndman-Fan type 7)"
+ },
+ "pass_bar": {
+  "text": "B has a p10 real-time factor (rtf) of at least 1.0 and zero stalls over its 20 replies, at the load the run records; every one of B's 20 replies completed",
+  "rtf_p10_min": 1.0,
+  "stalls_max": 0,
+  "source": "the plan's Pass line"
+ },
+ "comparison": {
+  "text": "A against B: the difference of the arms' median rtf (B - A) and of their p10 rtf, each with a 95 % percentile bootstrap CI (10000 resamples of each arm's 20 replies, with replacement, independently per arm, Python random.Random(1234)); and the block-pair differences of mean rtf (B - A, 4 pairs)",
+  "resamples": 10000,
+  "seed": 1234
+ },
+ "follow_up_d": {
+  "text": "D (the chunk schedule, proposal 4) is indicated when B's p10 rtf is below 1.2; it is reported, not built",
+  "rtf_p10_below": 1.2
+ },
+ "validity": [
+  "the driver holds ~/vuc-work.noindex/gpu2-lock (its owner line starts 'voice-campaign' and says 'driver holds'), checked before every block; the bench never takes, writes or releases it",
+  "GET /health reports clients 0 and the registered sources before every block, and the bench's connection sees at most 1 client during it; otherwise the run stops and is reported, not repeated",
+  "the container is the one inspected at the start (same Id, no restart) through the whole run",
+  "the bench leaves --cpu-shares at 8192 when it ends, also on error, and records the final value"
+ ]
+}

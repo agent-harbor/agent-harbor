@@ -3462,6 +3462,15 @@ pub struct SessionActivity {
     // runner's frames"), § Display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_upgrade_failed: Option<String>,
+    /// The session is `running`, and these servers (catalog names, sorted)
+    /// have not yet accepted its registration from this host's daemon: a
+    /// reference to the session there answers `404` until they do. The
+    /// daemon keeps registering it. Clients show it as
+    /// `unregistered (<servers>)`. Set only by the daemon of the session's
+    /// own host; empty otherwise and from servers that predate it.
+    // specs/Auto-Daemonization.md AD-AREQ2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unregistered_with: Vec<String>,
 }
 
 /// The state of a session's prompt-cache warmth estimate.

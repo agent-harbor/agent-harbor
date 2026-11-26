@@ -447,6 +447,11 @@ impl ViewerContextBreakdown {
         };
         self.widgets.pump(now, open_panel);
         view_model.set_contributed_widgets(self.widgets.widgets().clone());
+        // A widget's refused intent is said in the relay notice's place
+        // (INT-AREQ7).
+        for notice in self.widgets.take_notices() {
+            view_model.status_template().announce_widget(notice, now);
+        }
         self.last_template = Some(
             view_model
                 .status_template()
