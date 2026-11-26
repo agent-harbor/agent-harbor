@@ -72,9 +72,18 @@ export interface CallDemoBrainActivity {
   status?: string;
 }
 
+/** The staged call's parts being prepared while it rings (the cold-start guard). */
+export interface CallDemoWarming {
+  state: 'preparing' | 'ready' | 'failed';
+  talker: CallDemoTalker;
+  secs?: number;
+  error?: string;
+}
+
 export type CallDemoEvent =
   | { type: 'hello'; kinds: CallDemoKind[]; pages?: number }
   | { type: 'pages'; count: number }
+  | ({ type: 'warming' } & CallDemoWarming)
   | ({ type: 'ring' } & CallDemoRing)
   | { type: 'ring_ended'; call_id: string; outcome: string }
   | { type: 'state'; state: string }

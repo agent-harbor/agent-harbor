@@ -229,6 +229,27 @@ async def test_vuc_d1_the_opening_is_timed_from_the_answer_even_while_warming_fi
             await page.close()
 
 
+async def test_vuc_d1_every_page_sees_the_call_being_prepared():
+    # The operator's plan for the next window: a cold-start guard, with the warming
+    # state shown on the page, so an answer before the call is ready is not a surprise.
+    async with Server("subset") as talker:
+        async with Harness(talker) as h:
+            original = h.parts
+
+            async def slow(kind, b, choice):
+                await asyncio.sleep(0.3)
+                return await original(kind, b, choice)
+
+            h.call_server.parts_factory = slow
+            page = await h.page()
+            await page.send_json({"type": "stage", "kind": "urgent"})
+            first = await next_json(page, "warming")
+            assert first["state"] == "preparing" and first["talker"] == "minicpm"
+            ready = await next_json(page, "warming")
+            assert ready["state"] == "ready" and ready["secs"] >= 0.25
+            await page.close()
+
+
 async def test_vuc_d1_a_declined_ring_releases_the_warmed_talker():
     async with Server("subset") as talker, Harness(talker) as h:
         page = await h.page()
