@@ -1265,9 +1265,30 @@ impl ActiveSessions {
     }
 
     pub fn evict_ended(&self, now: Instant) -> usize {
-        let before = self.topics.len();
-        self.topics.retain(|_, topic| !topic.expired(now));
-        before.saturating_sub(self.topics.len())
+        // Dropped here, after every shard lock is released.
+        self.take_ended(now).len()
+    }
+
+    /// Remove the topics that have lingered past their end and hand them to
+    /// the caller. The map holds no shard lock while a topic is freed: the
+    /// last reference to its ring (up to [`ActiveSessionConfig::ring_max_bytes`])
+    /// is dropped by the caller, not inside `retain`, where a lookup of any
+    /// session on the same shard would wait behind the free (HHP-M4 2c.1).
+    /// Each removal re-checks the topic under its shard's lock, so a topic
+    /// whose session resumed after the scan stays.
+    pub(crate) fn take_ended(&self, now: Instant) -> Vec<Arc<ActiveSession>> {
+        let ended: Vec<Arc<str>> = self
+            .topics
+            .iter()
+            .filter(|entry| entry.value().expired(now))
+            .map(|entry| Arc::clone(entry.key()))
+            .collect();
+        ended
+            .iter()
+            .filter_map(|id| {
+                self.topics.remove_if(id, |_, topic| topic.expired(now)).map(|(_, topic)| topic)
+            })
+            .collect()
     }
 }
 

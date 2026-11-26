@@ -392,6 +392,55 @@ fn event_is_serialized_once_for_many_subscribers() {
     assert_eq!(encodes.load(Ordering::SeqCst), 2);
 }
 
+/// HHP-M4 2c.1: the sweep frees an evicted topic's ring outside the map's
+/// locks. The map gives the caller the last reference to each topic it
+/// evicts (so the ring is freed when the caller drops it, with no shard
+/// locked), and lookups of the other sessions answer meanwhile, including
+/// one on the same shard.
+#[test]
+fn an_evicted_topic_is_freed_outside_the_maps_locks() {
+    let map = ActiveSessions::new(ActiveSessionConfig {
+        linger_after_end: Duration::ZERO,
+        ..Default::default()
+    });
+    let enter = |id: &str, status| {
+        map.get_or_enter(id, || (ActiveSessionMeta::new(session(id, status)), 0))
+    };
+    let ending = enter("full", SessionStatus::Running);
+    // A full ring: the default bound, 4096 events.
+    for n in 1..=4096 {
+        ending.publish(event(n), 1024);
+    }
+    ending.set_session(session("full", SessionStatus::Completed));
+    // Sessions that stay, one of them on the evicted topic's shard: found
+    // as a key that cannot be read while that shard is write-locked.
+    let neighbour = {
+        let _shard = map.topics.get_mut("full").unwrap();
+        (0..)
+            .map(|n| format!("stay-{n}"))
+            .find(|id| map.topics.try_get(id.as_str()).is_locked())
+            .unwrap()
+    };
+    let staying = enter(&neighbour, SessionStatus::Running);
+    enter("other", SessionStatus::Running);
+    drop(ending);
+
+    let evicted = map.take_ended(Instant::now());
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(
+        Arc::strong_count(&evicted[0]),
+        1,
+        "the caller holds the last reference: the ring is freed outside the map"
+    );
+    assert_eq!(evicted[0].subscribe(None).backlog.len(), 4096);
+    // No shard is locked while the caller holds the evicted ring.
+    assert!(map.topics.try_get(neighbour.as_str()).is_present());
+    assert!(Arc::ptr_eq(&map.get(&neighbour).unwrap(), &staying));
+    assert!(map.get("other").is_some() && map.get("full").is_none());
+    drop(evicted);
+    assert_eq!(map.len(), 2);
+}
+
 #[test]
 fn ended_topics_are_evicted_after_they_linger() {
     let map = ActiveSessions::new(ActiveSessionConfig {
