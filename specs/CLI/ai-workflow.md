@@ -1016,7 +1016,9 @@ sent, so a failure there means an answer came back and is not returned; the
 "nothing is sent" guarantee covers only the checks made before the send (the
 size and digest check and each attachment showing in the composer). On success
 `ah ask` prints one line per file to stderr
-(`Attached [gemini]: a.md (1234 bytes, sha256 9f86d0…)`), and adds
+(`Attached [gemini]: a.md (4 bytes, sha256
+9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08)` for a file
+holding `test`; the digest is always the full 64 hex digits), and adds
 `"attachments": [{"name", "bytes", "sha256"}]` to each successful result in
 `--json` (the key is absent from failed results and from runs without
 `--upload`). A reviewer's answer can then be tied to exactly what it was given.
