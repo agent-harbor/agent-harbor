@@ -62,6 +62,18 @@ submits anything online.
 | Which hosts can run browser reviews                                                                           | M3/M4, decision D4 | `experiment/review-hosts.md`                                                                                            |
 | File the defects the clustering pass found, in the repositories that own them (a live use of the draft guide) | M2/M7 input        | issues in the owning repositories; friction entries appended to `friction-log.md`                                       |
 
+## Landing through the queue
+
+The agent-harbor fix branches land through the `agents` landing queue (decision
+S11). Register a branch with
+`python3 scripts/land_queue.py register --store <workspace>/.repro/records --repo agent-harbor --branch <branch> --session <host>:<window>@spec-review --manager m4:spec-review --host <host> --unverified`
+(the hub could not verify tmux handles on 2026-11-26), after cloning
+`https://github.com/agent-harbor/agent-harbor-manifests.git` (branch `latest`)
+into `<workspace>/.repro/records`. Registered so far: `bundle-fixes`. Never
+register `feat/ask-real-attachments`: every push of a registered branch is a
+landing request. Check state with `python3 scripts/land_queue.py status | grep <branch>`;
+close with `land_queue.py close` when the session ends.
+
 ## Contents
 
 | Path              | What                                                                                                                                                                                                                                                     |

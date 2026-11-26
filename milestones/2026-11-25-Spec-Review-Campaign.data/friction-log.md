@@ -345,3 +345,12 @@ Entry format:
 - Category: tool-defect
 - Project-agnostic? yes
 - Follow-up: worked around by writing `EXIT $?` into a log and waiting on it.
+
+## 2026-11-26 Landing through the queue needs three things the launcher does not do
+
+- Where: `fleet-campaign launch` / `repro branch` for an agent workspace versus `policies/agents-landing-queue.md` §1 ("a branch is marked agentic when its coding session starts, by whatever starts the session")
+- What happened: the operator approved the queue after two small `bundle.rs` fixes had cost about 3.5 hours of one session in lost races against the 6 to 25 minute gate. Registering needed manual steps: (1) the session's workspace had no `.repro/records` checkout, so the push hook could not read the registry and would fall back to the full gate; (2) `land_queue.py register` verifies handles against the hub, and the hub (macbook-2012) neither knew the tmux handle `nixos-ci-bare-002:fix-ah-bundle@spec-review` nor answered a session query within 150 s, so the branch was registered `--unverified` and notices reach the session only through `fleet-campaign send`; (3) the session had to be told to stop merging `agents` by hand and to push the registered branch
+- Expected: a launcher that starts a registered-queue session registers the branch, clones the record store, and says so in the brief
+- Category: tool-gap (`fleet-campaign launch` does not register), guide-gap (the fix-session brief template says "push to agents")
+- Project-agnostic? yes: a team that adopts a merge queue needs the session launcher, the hook and the brief to agree on who merges
+- Follow-up: M7 candidate; the campaign's fix briefs now say "push your registered branch"
