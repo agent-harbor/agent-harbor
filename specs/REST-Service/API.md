@@ -3099,7 +3099,8 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   held call needs one capability, which the server selects from the rule in its
   own Extension store and the trusted option values (a `capability` in the
   request is ignored). The server resolves the call's effect for its capability
-  and tier: `denied` is `403` `capability-denied` and holds nothing;
+  and tier: `denied` is `403` `capability-denied` and holds nothing (its
+  `errors` name `capability`, `key` and `policy_revision`);
   `unattended` within the entry's limits settles the proposal by the policy
   (`decision.kind = policy`); `approval` holds it for a person or a covering
   session grant. The route also accepts a read-tier tool whose effect is
