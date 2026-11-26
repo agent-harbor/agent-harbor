@@ -10,7 +10,9 @@
 //!   this server knows, in the workspace it recorded for that session (the
 //!   caller names no workspace; `session_workspace`): it re-evaluates the
 //!   connector's `[connector_policy]` itself (the request only names the
-//!   connector and the tool), writes the Markdown artifact, records the proposal
+//!   connector and the tool), refuses the call when the capability policy
+//!   denies it (`403` `capability-denied`,
+//!   [`refuse_a_denied_call`]), writes the Markdown artifact, records the proposal
 //!   in the server's database ([`crate::proposal_store`]), and publishes a
 //!   `DraftApproval` notification to the escalation chain. The external API is
 //!   not called.
@@ -78,6 +80,9 @@ use std::path::{Path as FsPath, PathBuf};
 
 use ah_extensions::approved_call::{self, ApprovedCallPlan, ApprovedCallSandbox};
 use ah_extensions::builtin::InstalledWithBuiltins;
+use ah_extensions::capability::{
+    ConnectorToolDecision, evaluate_connector_tool, select_capability,
+};
 use ah_extensions::proposal::{
     self, Approver, ApproverCredentialDir, CredentialDirError, DecisionError, DraftApprovalNotice,
     ExecutionClaimError, ExecutionReceipt, ExecutionState, HoldContext, HoldRequest,
@@ -732,6 +737,137 @@ fn proposal_error(error: ProposalError) -> ServerError {
     }
 }
 
+/// The capabilities one write-gated call of `rule` with `arguments` may run
+/// under, given the option values the server resolved from scopes the agent
+/// cannot write (`None`: it resolved none).
+///
+/// - **Trusted options:** the one capability [`select_capability`] selects,
+///   as decision O specifies ("The server selects").
+/// - **No trusted options** (always, today: this server resolves no `json`
+///   option of a connector from a trusted scope; `ExtraManifest::resolve_options`
+///   leaves every `json` option to the consumer that declared it, and none
+///   reads one): the server cannot tell whether an `escalate` condition
+///   really matches, so the call is judged under **every** capability it
+///   could be selected under: the rule's own, then each condition's, in
+///   order and without repeats. The caller takes the strictest effect among
+///   them ([`refuse_a_denied_call`]).
+///
+/// Selecting the condition's capability alone would not be fail-closed. A
+/// condition's capability refines the rule's, but a refinement inherits the
+/// stricter effect of what it refines only when the admin wrote no entry for
+/// the refinement itself (APR-AREQ7), and an organization cap on a capability
+/// matches it by its exact name only. So `{"docs.suggest": denied,
+/// "docs.suggest.legal": approval}`, or an org cap `docs.suggest = denied`,
+/// leave the refinement looser than the rule's own capability.
+fn candidate_capabilities<'r>(
+    rule: &'r ah_extensions::WriteGatedToolRule,
+    arguments: &Value,
+    trusted_options: Option<&std::collections::BTreeMap<String, Value>>,
+) -> Vec<&'r str> {
+    if let Some(options) = trusted_options {
+        return vec![select_capability(rule, arguments, options).capability];
+    }
+    let mut candidates = vec![rule.capability.as_str()];
+    for condition in &rule.escalate {
+        if !candidates.contains(&condition.capability.as_str()) {
+            candidates.push(condition.capability.as_str());
+        }
+    }
+    candidates
+}
+
+/// Refuse a write-gated call of `rule` with `arguments`, made by session
+/// `session_id`, when the capability policy denies it
+/// (`specs/Department-SaaS-Connectors.md` § "What each effect does to a
+/// connector call": "`denied`: refused with `403` `capability-denied`, and no
+/// proposal is held [...] this is the server's own check").
+///
+/// The rule is the one in this server's own Extension store (the request
+/// names only the connector and the tool), and the capability is never taken
+/// from the request ("The server selects"). Each candidate capability
+/// ([`candidate_capabilities`]) is resolved as the operation
+/// `(capability, write_gated)` in the `session` context by the server's
+/// resolution, with its registry, the session's workspace policy and the caps
+/// ([`crate::handlers::capability_policy::connector_operation_effect`]), and
+/// the call takes the strictest effect: `denied` over `approval` over
+/// `unattended` (the first candidate wins a tie, so the rule's own capability
+/// is named when it is as strict as any). The refusal names the capability
+/// and the key that produced `denied`.
+///
+/// **Only `denied` changes anything here.** `approval` and `unattended` alike
+/// are held for a person, exactly as before: settling an `unattended` write
+/// by the policy (`decision.kind = policy`, its limits and cancel window,
+/// APR-AREQ9 and APR-AREQ10) is not built, so an `unattended` write still
+/// waits for a person.
+async fn refuse_a_denied_call(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+    rule: &ah_extensions::WriteGatedToolRule,
+    arguments: &Value,
+) -> ServerResult<()> {
+    // No option value is resolved from a trusted scope yet (see
+    // `candidate_capabilities`), so the call is judged under every candidate.
+    let trusted_options = None;
+    let candidates = candidate_capabilities(rule, arguments, trusted_options);
+    let mut strictest: Option<(
+        &str,
+        crate::handlers::capability_policy::ConnectorOperationEffect,
+    )> = None;
+    for capability in candidates.iter().copied() {
+        let decided = crate::handlers::capability_policy::connector_operation_effect(
+            state,
+            tenant,
+            session_id,
+            capability,
+            ah_extensions::connector_capability::ConnectorTier::WriteGated.token(),
+        )
+        .await?;
+        if strictest.as_ref().is_none_or(|(_, held)| decided.effect > held.effect) {
+            strictest = Some((capability, decided));
+        }
+    }
+    let Some((capability, decided)) = strictest else {
+        return Ok(());
+    };
+    if decided.effect != ah_rest_api_contract::Effect::Denied {
+        return Ok(());
+    }
+    let key = decided.key();
+    let escalated = if capability == rule.capability {
+        String::new()
+    } else {
+        format!(
+            " (a capability an escalate condition of the rule selects; the server holds no \
+             trusted option values to tell whether the condition matches, so the call is judged \
+             under the strictest of {})",
+            candidates.join(", ")
+        )
+    };
+    tracing::info!(
+        target: "ah_audit",
+        event = "connector_call_denied",
+        session = %session_id,
+        tool = %rule.tool,
+        capability = %capability,
+        key = %key,
+        policy_revision = decided.revision,
+        "a write-gated connector call was refused by the capability policy; nothing was held"
+    );
+    Err(ServerError::ConnectorCapabilityDenied {
+        detail: format!(
+            "{tool} was not held: the capability '{capability}'{escalated} is denied by \
+             workspace policy revision {revision} (key {key}); no proposal was held, and only a \
+             change of the policy lets this call through",
+            tool = rule.tool,
+            revision = decided.revision,
+        ),
+        capability: capability.to_string(),
+        key,
+        policy_revision: decided.revision,
+    })
+}
+
 /// Hold a write-gated tool call as an approval proposal.
 #[utoipa::path(
     post,
@@ -740,7 +876,7 @@ fn proposal_error(error: ProposalError) -> ServerError {
     responses(
         (status = 201, description = "The call was held; the external API was not called", body = CreateProposalResponse),
         (status = 400, description = "No session_id, invalid arguments, a missing or malformed amount, or an unsafe path"),
-        (status = 403, description = "The session is unknown to this server or has ended"),
+        (status = 403, description = "The session is unknown to this server or has ended, or the capability policy denies the call (problem type `capability-denied`, naming the capability, the key and the policy revision in `errors`); nothing was held"),
         (status = 404, description = "No such connector, or the server is multi-tenant"),
         (status = 422, description = "The tool is not a write-gated tool of the connector, the session records no workspace, or its organization configuration does not resolve"),
         (status = 500, description = "The proposal could not be recorded")
@@ -759,6 +895,19 @@ pub async fn create_proposal(
     // caller cannot name a workspace.
     let workspace = session_workspace(&state, &tenant_ctx, &request.session_id).await?;
     let policy = connector_policy(&request.extension)?;
+    // The server's own capability check, before anything is held (a tool
+    // that is not write-gated is refused by the hold below, `422`).
+    if let ConnectorToolDecision::WriteGated(rule) = evaluate_connector_tool(&policy, &request.tool)
+    {
+        Box::pin(refuse_a_denied_call(
+            &state,
+            &tenant_ctx,
+            request.session_id.trim(),
+            rule,
+            &request.arguments,
+        ))
+        .await?;
+    }
     let org = org_context(&state, &tenant_ctx, &workspace).await.map_err(|err| match err {
         ServerError::Forbidden(message) => ServerError::UnprocessableEntity(message),
         other => other,

@@ -44,7 +44,9 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_cli::extras::gateway::{Interceptor, ProposalSink, load_connector_policy, run_proxy};
+use ah_cli::extras::gateway::{
+    HoldRefusal, Interceptor, ProposalSink, hold_refusal, load_connector_policy, run_proxy,
+};
 use ah_cli::extras::gateway_policy::PolicySource;
 use ah_mcp_connector::test_support::{InterceptingProxy, TestCa};
 use ah_rest_api_contract::{CreateProposalRequest, CreateProposalResponse};
@@ -67,8 +69,14 @@ struct ServerSink {
 }
 
 impl ProposalSink for ServerSink {
-    async fn hold(&self, request: CreateProposalRequest) -> Result<CreateProposalResponse, String> {
-        self.client.create_proposal(&request).await.map_err(|error| error.to_string())
+    async fn hold(
+        &self,
+        request: CreateProposalRequest,
+    ) -> Result<CreateProposalResponse, HoldRefusal> {
+        self.client
+            .create_proposal(&request)
+            .await
+            .map_err(|error| hold_refusal(&error))
     }
 }
 

@@ -280,6 +280,76 @@ def test_vuc_d1_talker_instructions_add_the_decision_contract_to_the_c9_prompt()
     assert "goodbye" in tail
 
 
+def test_vuc_d1_the_talker_speaks_plainly_as_one_mind():
+    """Window 2 (2026-11-26): the operator found PR numbers and the like
+    meaningless on a voice channel. Question 5 (S3, the operator, 2026-11-26):
+    the caller is one mind; the talker never mentions a thinking assistant or
+    handing anything on, and says "Let me check" or "Let me think about this"."""
+    tail = call_talker_instructions("Harbor")[len(talker_instructions("Harbor", brief=True)):]
+    assert "plain words" in tail and "why the decision matters" in tail
+    # Identifiers stay out of speech unless the user asks for them.
+    for kind in ("pull request", "issue numbers", "commit hashes", "file names", "ids"):
+        assert kind in tail, kind
+    assert "unless the user asks" in tail
+    # One mind: no second agent in speech, and the single-voice phrases.
+    assert "one mind" in tail and "Never mention" in tail
+    assert '"Let me check."' in tail and '"Let me think about this."' in tail
+    assert "cannot check" not in tail and "pass it to the thinking assistant" not in tail
+
+
+@pytest.mark.parametrize("reply,follow_up", [(None, True), ("It merged at noon.", False)])
+async def test_vuc_d1_every_let_me_check_is_kept(reply, follow_up, tmp_path):
+    """S3 (ii) as the operator redirected it: "let me check" is a promise the
+    call keeps. When the thinking assistant has nothing for that turn, the
+    talker says so in its own voice ("I couldn't find that just now; let me
+    come back to it after the call") and the question is recorded as open."""
+    from brain_client import FakeBrainClient
+    from call_record import CallRecord
+
+    async with Server("subset", canned="Let me check.") as server:
+        server.args.speed = 20.0
+        talker = RealtimeTalker(server.url, instructions="x")
+        await talker.connect()
+        events = []
+        record = CallRecord(tmp_path, "call-9", kind="urgent", talker="minicpm", brief_title="Fixture")
+        args = parse_args(["--input-wav", "x.wav", "--note-grace", "0.3"])
+        c = CallConductor(args, talker, FakeSTT(["Has it merged?"]), FakeBrainClient([reply], delay=0.1),
+                          Timeline(out=io.StringIO()), ScriptedDetector({0: "start", 20: "end"}), kind="urgent",
+                          summary=SUMMARY, emit=events.append, record=record)
+        out = WsOutput(c.player, lambda pcm: None)
+        out.start()
+        tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker()),
+                 asyncio.create_task(c.brain_loop())]
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        for _ in range(30):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: any(e["type"] == "brain" and e["state"] != "asked" for e in events), "the brain answers")
+        for _ in range(500):  # the follow-up or the finding is spoken once the talker is quiet
+            if any(e["type"] == "finding" for e in events):
+                break
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await c.end("client_closed")
+        await stop(c, talker, out, tasks)
+    injected = [i[2] for i in server.sessions[0].items if i[0] == "text" and "[from the agent]" in i[2]]
+    opens = [e for e in events if e["type"] == "open"]
+    if follow_up:
+        assert any("couldn't find that just now" in t and "after the call" in t for t in injected), injected
+        assert opens == [{"type": "open", "turn": 1, "question": "Has it merged?"}]
+        assert c.open_items == [{"turn": 1, "question": "Has it merged?"}]
+        assert [o["question"] for o in record.data["open"]] == ["Has it merged?"]
+    else:
+        assert any("It merged at noon." in t for t in injected) and opens == [] and c.open_items == []
+
+
+def test_vuc_d1_the_openings_speak_from_the_plain_words():
+    for kind in ("urgent", "call_request"):
+        text = opening_text(kind)
+        assert "plain words" in text and "identifier" in text
+
+
 async def test_vuc_d1_the_briefs_identifiers_are_the_stt_prompt():
     class PromptedSTT:
         def __init__(self):
@@ -376,3 +446,130 @@ async def test_vuc_d1_timings_reach_the_page():
         # From the turn's end of speech (the VAD's) to the reply's first audible sample.
         assert reply["turn"] == 1 and 0 < reply["secs"] < 10
         await stop(c, talker, out, tasks)
+
+
+async def test_vuc_d1_the_call_record_keeps_the_whole_trace_on_one_clock(tmp_path):
+    """Every stage the conductor marks (VAD, Smart Turn, STT, talker, brain) is
+    kept in call.json's trace, each stamped with seconds since the record opened."""
+    import json as _json
+
+    from call_record import CallRecord
+
+    async with Server("subset", canned="Merge matrices is still running.") as server:
+        server.args.speed = 20.0
+        record = CallRecord(tmp_path, "call-8", kind="urgent", talker="minicpm", brief_title="Fixture")
+        c, talker, events, out, tasks = await make_call(server, script={0: "start", 20: "end"},
+                                                        stt_texts=["Which job?"], record=record)
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        for _ in range(30):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: any(e["type"] == "timing" and e["what"] == "reply" for e in events), "a reply is timed")
+        await c.end("client_closed")
+        record.close(c)
+        await stop(c, talker, out, tasks)
+    data = _json.loads((tmp_path / "call-8" / "call.json").read_text())
+    assert data["clock"]["unit"] == "s" and data["clock"]["wall0"] > 0
+    stages = [e["stage"] for e in data["trace"]]
+    for stage in ("stt_request", "stt_result", "talker_response_created", "talker_first_audio_chunk",
+                  "talker_response_done", "call_ended"):
+        assert stage in stages, stage
+    assert all(e["rel"] >= 0 for e in data["trace"])
+    assert next(e for e in data["trace"] if e["stage"] == "stt_result")["text"] == "Which job?"
+
+
+@pytest.mark.parametrize("reply,outcome", [("It merged at noon.", "finding"), (None, "nothing")])
+async def test_vuc_d1_the_thinking_assistants_activity_reaches_the_page(reply, outcome):
+    """Window 2: the operator could not tell whether the thinking assistant did
+    anything. Each time it is asked, the page hears it, and hears its outcome:
+    a finding, or nothing to add."""
+    from brain_client import FakeBrainClient
+
+    async with Server("subset", canned="Let me check.") as server:
+        server.args.speed = 20.0
+        talker = RealtimeTalker(server.url, instructions="x")
+        await talker.connect()
+        events = []
+        args = parse_args(["--input-wav", "x.wav", "--note-grace", "0.3"])
+        brain = FakeBrainClient([reply], delay=0.1)
+        c = CallConductor(args, talker, FakeSTT(["Has it merged?"]), brain, Timeline(out=io.StringIO()),
+                          ScriptedDetector({0: "start", 20: "end"}), kind="urgent", summary=SUMMARY,
+                          emit=events.append)
+        out = WsOutput(c.player, lambda pcm: None)
+        out.start()
+        tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker()),
+                 asyncio.create_task(c.brain_loop())]
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        for _ in range(30):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: any(e["type"] == "brain" and e["state"] != "asked" for e in events),
+                    "the brain's outcome reaches the page")
+        await c.end("client_closed")
+        await stop(c, talker, out, tasks)
+    brain_events = [e for e in events if e["type"] == "brain"]
+    assert brain_events[0] == {"type": "brain", "turn": 1, "state": "asked", "question": "Has it merged?"}
+    done = brain_events[-1]
+    assert done["state"] == outcome and done["turn"] == 1 and done["secs"] >= 0
+    if reply:
+        assert done["text"] == reply
+
+
+async def _slow_talker_call(tmp_path, name, rebuffer_secs):
+    """A call whose opening comes from a talker that sends MiniCPM-o's whole 0.48 s
+    chunks at 0.8x real time (README.md: gpu-server-002 "streams slower than real time")."""
+    import json as _json
+
+    from call_record import CallRecord
+
+    async with Server("subset", canned="one two three four five six seven eight nine ten") as server:
+        server.args.speed = 0.8
+        server.args.chunk_secs = 0.48
+        record = CallRecord(tmp_path, name, kind="urgent", talker="minicpm", brief_title="Fixture")
+        talker = RealtimeTalker(server.url, instructions="x")
+        await talker.connect()
+        events = []
+        args = parse_args(["--input-wav", "x.wav", "--note-grace", "0.3", "--rebuffer-secs", str(rebuffer_secs)])
+        c = CallConductor(args, talker, FakeSTT(["Tell me."]), None, Timeline(out=io.StringIO()),
+                          ScriptedDetector({0: "start", 20: "end"}), kind="urgent", summary=SUMMARY,
+                          emit=events.append, record=record)
+        out = WsOutput(c.player, lambda pcm: None)
+        out.start()
+        tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker())]
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening ends", timeout=30)
+        for _ in range(30):  # the user's turn: the talker answers with its canned ten words
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: any(r["kind"] == "reply" and r.get("done") for r in c.responses.values())
+                    and not c.player.playing, "the reply is played out", timeout=30)
+        await c.end("client_closed")
+        record.close(c)
+        await stop(c, talker, out, tasks)
+    return _json.loads((tmp_path / name / "call.json").read_text())
+
+
+async def test_vuc_d1_a_talker_behind_real_time_is_measured_in_the_record(tmp_path):
+    """Window 2's MiniCPM-o blips: the record says how the talker's audio arrived
+    (chunks, pace, late chunks) and how often playback ran dry mid-reply."""
+    data = await _slow_talker_call(tmp_path, "call-slow", 0.0)
+    chunks = data["audio"]["talker_chunks"]
+    assert chunks["count"] >= 4 and chunks["bytes"] > 0
+    assert 0.6 < chunks["realtime_ratio"] < 0.95  # 0.8x real time, measured
+    assert chunks["gaps_over_100ms"] >= 2 and chunks["max_gap_secs"] > 0.1
+    reply = next(r for r in chunks["responses"] if r["kind"] == "reply")
+    assert reply["chunks"] >= 6 and reply["late_chunks"] >= 2 and reply["stalls"] >= 2
+    stalls = data["audio"]["server_player"]
+    assert stalls["underruns"] >= 2 and stalls["underrun_secs"] > 0.1
+    assert any(e["stage"] == "playback_stall" for e in data["trace"])
+
+
+async def test_vuc_d1_rebuffering_turns_stutter_into_fewer_pauses(tmp_path):
+    """The same slow talker with --rebuffer-secs 0.6 (more than one 0.48 s chunk):
+    fewer stalls than resuming at every chunk, and nothing of the reply lost."""
+    stutter = await _slow_talker_call(tmp_path, "call-a", 0.0)
+    rebuffered = await _slow_talker_call(tmp_path, "call-b", 0.6)
+    assert rebuffered["audio"]["server_player"]["underruns"] < stutter["audio"]["server_player"]["underruns"]
+    assert rebuffered["audio"]["talker_chunks"]["bytes"] == stutter["audio"]["talker_chunks"]["bytes"]

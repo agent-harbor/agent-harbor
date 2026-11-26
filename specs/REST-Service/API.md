@@ -301,8 +301,9 @@ worker busy period, as JSON and as a table. A request is measured by its
 start; one still open when the run's drain ends counts as incomplete. The full
 run is made on reference-class hardware before a change to a hot path lands.
 
-A scaled-down run (factor 0.05) is part of CI, gated against the stored
-baseline of the CI host. A path regresses when its p99 rises more than 25 %
+A scaled-down run (factor 0.05, with a fleet daemon's upload shape) is part of
+CI, gated against the stored baseline of the CI host; a run is compared only
+with a baseline of the same workload. A path regresses when its p99 rises more than 25 %
 over the baseline's, or when the requests it leaves incomplete, or that hit the load
 generator's client timeout (`timed_out`, counted apart from errors), rise per
 run by more than max(1, 10 %) over the baseline's (the counts jitter between
@@ -3201,7 +3202,8 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   held call needs one capability, which the server selects from the rule in its
   own Extension store and the trusted option values (a `capability` in the
   request is ignored). The server resolves the call's effect for its capability
-  and tier: `denied` is `403` `capability-denied` and holds nothing;
+  and tier: `denied` is `403` `capability-denied` and holds nothing (its
+  `errors` name `capability`, `key` and `policy_revision`);
   `unattended` within the entry's limits settles the proposal by the policy
   (`decision.kind = policy`); `approval` holds it for a person or a covering
   session grant. The route also accepts a read-tier tool whose effect is

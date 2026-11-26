@@ -107,7 +107,9 @@ pub use agentharborfs::{AgentHarborFsMode, AgentHarborFsProvider};
 #[cfg(target_os = "windows")]
 pub use agentharborfs::{ENV_INTERPOSE_SAFETY_NET, windows_interpose_safety_net_enabled};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use agentharborfs::{delete_interpose_branch, interpose_branch_is_served};
+pub use agentharborfs::{
+    delete_interpose_branch, interpose_branch_is_served, release_interpose_session_if_empty,
+};
 
 #[cfg(all(feature = "zfs", unix))]
 pub use zfs::{
@@ -164,19 +166,15 @@ where
     Ok(())
 }
 
-/// Probe every provider compiled into this build, in selection order.
+/// Probe every provider compiled into this build, in selection order, with
+/// the platform's `auto` policy applied ([`apply_auto_policy`]).
 ///
 /// Selection order matters: [`provider_for`] keeps the first provider on a
-/// score tie, so this list defines the tie-break precedence
-/// (AgentHarborFS, ZFS, Btrfs, Git).
+/// score tie, so this list is the tie-break precedence of
+/// `specs/CLI-FS-Snapshot-Provider-Selection.md` § Selection: ZFS, then
+/// Btrfs, then AgentHarborFS, then Git (WA3b Q3).
 fn probe_providers(path: &Path) -> Vec<(Box<dyn FsSnapshotProvider>, ProviderCapabilities)> {
     let mut probed: Vec<(Box<dyn FsSnapshotProvider>, ProviderCapabilities)> = Vec::new();
-
-    {
-        let provider = AgentHarborFsProvider::new();
-        let capabilities = provider.detect_capabilities(path);
-        probed.push((Box::new(provider), capabilities));
-    }
 
     #[cfg(feature = "zfs")]
     {
@@ -192,6 +190,12 @@ fn probe_providers(path: &Path) -> Vec<(Box<dyn FsSnapshotProvider>, ProviderCap
         probed.push((Box::new(provider), capabilities));
     }
 
+    {
+        let provider = AgentHarborFsProvider::new();
+        let capabilities = provider.detect_capabilities(path);
+        probed.push((Box::new(provider), capabilities));
+    }
+
     // Git is the portability fallback and is always available.
     {
         let provider = GitProvider::new();
@@ -199,7 +203,53 @@ fn probe_providers(path: &Path) -> Vec<(Box<dyn FsSnapshotProvider>, ProviderCap
         probed.push((Box::new(provider), capabilities));
     }
 
+    let mut capabilities: Vec<ProviderCapabilities> =
+        probed.iter().map(|(_, caps)| caps.clone()).collect();
+    apply_auto_policy(AutoPolicyPlatform::current(), &mut capabilities);
+    for ((_, caps), adjusted) in probed.iter_mut().zip(capabilities) {
+        *caps = adjusted;
+    }
     probed
+}
+
+/// The platform whose `auto` policy [`apply_auto_policy`] applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoPolicyPlatform {
+    /// macOS.
+    MacOs,
+    /// Every other platform.
+    Other,
+}
+
+impl AutoPolicyPlatform {
+    /// The platform this build runs on.
+    pub fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The note on a macOS ZFS probe that `auto` passes over.
+const MACOS_ZFS_OPT_IN_NOTE: &str =
+    "ZFS on macOS is used only when named (--fs-snapshots zfs); auto never selects it";
+
+/// Apply the platform's `auto` policy to the probed `capabilities`: on
+/// macOS ZFS is used only by explicit opt-in, so `auto` scores it 0 there
+/// and says why (WA3b Q2, `specs/Workspace-Repositories.md` § Providers by
+/// platform). Explicit selection (`provider_for_kind`) is unaffected.
+pub fn apply_auto_policy(platform: AutoPolicyPlatform, capabilities: &mut [ProviderCapabilities]) {
+    if platform != AutoPolicyPlatform::MacOs {
+        return;
+    }
+    for caps in capabilities.iter_mut().filter(|caps| caps.kind == SnapshotProviderKind::Zfs) {
+        if caps.score > 0 {
+            caps.score = 0;
+            caps.notes.push(MACOS_ZFS_OPT_IN_NOTE.to_string());
+        }
+    }
 }
 
 /// Report the capabilities of every provider compiled into this build.
@@ -491,7 +541,7 @@ mod tests {
     }
 
     /// A tie keeps the earlier provider, so the probe order is the documented
-    /// tie-break precedence (AgentHarborFS, ZFS, Btrfs, Git).
+    /// tie-break precedence (ZFS, Btrfs, AgentHarborFS, Git).
     #[test]
     fn selection_keeps_the_earlier_provider_on_a_tie() {
         let probed = vec![
@@ -499,6 +549,84 @@ mod tests {
             caps(SnapshotProviderKind::Zfs, 80),
         ];
         assert_eq!(select_best_index(&probed), Some(0));
+    }
+
+    /// WA3b Q3: the probe order is the spec's tie order, ZFS, then Btrfs,
+    /// then AgentHarborFS, then Git (`specs/CLI-FS-Snapshot-Provider-Selection.md`
+    /// § Selection), restricted to the providers this build compiles in, and
+    /// a tie keeps the earlier one: with Btrfs and AgentHarborFS both at 80,
+    /// Btrfs wins. Red before: AgentHarborFS was probed first.
+    #[test]
+    fn wa3b_provider_probe_order_is_zfs_btrfs_agentharborfs_git() {
+        let dir = tempfile::tempdir().expect("probe directory");
+        let kinds: Vec<SnapshotProviderKind> = probe_all_providers(dir.path())
+            .expect("probe a temporary directory")
+            .into_iter()
+            .map(|caps| caps.kind)
+            .collect();
+        let mut expected = Vec::new();
+        if cfg!(feature = "zfs") {
+            expected.push(SnapshotProviderKind::Zfs);
+        }
+        if cfg!(feature = "btrfs") {
+            expected.push(SnapshotProviderKind::Btrfs);
+        }
+        expected.push(SnapshotProviderKind::AgentHarborFs);
+        expected.push(SnapshotProviderKind::Git);
+        assert_eq!(kinds, expected, "probe order");
+
+        let tie = vec![
+            caps(SnapshotProviderKind::Btrfs, 80),
+            caps(SnapshotProviderKind::AgentHarborFs, 80),
+        ];
+        assert_eq!(
+            select_best_provider_index(&tie),
+            Some(0),
+            "Btrfs keeps the tie"
+        );
+    }
+
+    /// WA3b Q2: on macOS ZFS is used only when named. `auto` never selects
+    /// it, even where it scores highest, and the report says why; on other
+    /// platforms the score stands. `provider_for_kind(Zfs)` never applies
+    /// the policy. Red before: nothing lowered ZFS's score on macOS.
+    #[test]
+    fn wa3b_macos_auto_never_selects_zfs() {
+        let probed = || {
+            vec![
+                caps(SnapshotProviderKind::Zfs, 90),
+                caps(SnapshotProviderKind::AgentHarborFs, 80),
+                caps(SnapshotProviderKind::Git, 10),
+            ]
+        };
+        let mut on_macos = probed();
+        apply_auto_policy(AutoPolicyPlatform::MacOs, &mut on_macos);
+        assert_eq!(on_macos[0].score, 0, "ZFS is unusable for auto on macOS");
+        assert!(
+            on_macos[0].notes.iter().any(|note| note.contains("--fs-snapshots zfs")),
+            "the report names the opt-in: {:?}",
+            on_macos[0].notes
+        );
+        assert_eq!(select_best_index(&on_macos), Some(1), "AgentHarborFS wins");
+
+        let mut elsewhere = probed();
+        apply_auto_policy(AutoPolicyPlatform::Other, &mut elsewhere);
+        assert_eq!(select_best_index(&elsewhere), Some(0), "ZFS wins elsewhere");
+
+        // Named, ZFS is never refused by the `auto` policy: the provider is
+        // returned, or refused for its own reason (no dataset, no daemon
+        // on this host), never for being opted out of.
+        #[cfg(feature = "zfs")]
+        {
+            let dir = tempfile::tempdir().expect("probe directory");
+            match provider_for_kind(dir.path(), SnapshotProviderKind::Zfs) {
+                Ok(provider) => assert_eq!(provider.kind(), SnapshotProviderKind::Zfs),
+                Err(err) => assert!(
+                    !err.to_string().contains(MACOS_ZFS_OPT_IN_NOTE),
+                    "named ZFS refused by the auto policy: {err}"
+                ),
+            }
+        }
     }
 
     /// A usable provider wins even when it is probed after unusable ones.

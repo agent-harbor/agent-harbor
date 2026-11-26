@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -206,6 +209,37 @@ class MainTests(unittest.TestCase):
             self.assertEqual(stored["paths"]["inbox"]["incomplete_per_run"], 0.0)
 
 
+class WorkloadTests(unittest.TestCase):
+    def run_gate(self, directory: Path, rep: dict, *extra: str) -> int:
+        path = directory / f"report-{len(list(directory.glob('report-*')))}.json"
+        path.write_text(json.dumps(rep))
+        return ci_gate.main(
+            ["--baseline-dir", str(directory / "b"), "--host", "h", "--mode", "enforce", *extra, str(path)]
+        )
+
+    def shaped(self, shape: str, p99: float) -> dict:
+        rep = report(inbox=(p99, 500))
+        rep["workload"] = {"scale": 0.05, "upload_shape": shape}
+        return rep
+
+    def test_a_run_of_another_workload_is_not_gated_nor_stored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.assertEqual(self.run_gate(d, self.shaped("in-vm", 10.0)), 0)
+            # A daemon-shaped run at 3x the in-vm p99 is not a regression of it.
+            self.assertEqual(self.run_gate(d, self.shaped("daemon", 30.0)), 0)
+            stored = json.loads((d / "b" / "h.json").read_text())
+            self.assertEqual(stored["workload"]["upload_shape"], "in-vm", "not stored without --update")
+            self.assertEqual(self.run_gate(d, self.shaped("daemon", 30.0), "--update"), 0)
+            self.assertEqual(self.run_gate(d, self.shaped("daemon", 90.0)), 1, "gated again on the new baseline")
+
+    def test_workload_changes_name_each_key(self) -> None:
+        changes = ci_gate.workload_changes({"workload": {"scale": 0.05}}, {"scale": 0.05, "upload_shape": "daemon"})
+        self.assertEqual(changes, ["upload_shape: - -> daemon"])
+        self.assertEqual(ci_gate.workload_changes(None, {"scale": 0.05}), [])
+        self.assertEqual(ci_gate.workload_changes({"workload": {"scale": 0.05}}, {"scale": 0.05}), [])
+
+
 class ReportOnlyTests(unittest.TestCase):
     def gate(self, directory: Path, rep: dict, *extra: str) -> int:
         path = directory / f"report-{len(list(directory.glob('report-*')))}.json"
@@ -239,6 +273,79 @@ class ReportOnlyTests(unittest.TestCase):
             self.gate(d, report(inbox=(10.0, 500, 0, 4)))
             self.gate(d, report(inbox=(10.0, 500, 0, 1)), "--summary", str(summary))
             self.assertIn("| inbox | 10.00 ms | 10.00 ms | 1.00 | 1 (was 4) | 0 | improved |", summary.read_text())
+
+
+SLOT_SCRIPT = Path(__file__).resolve().parent / "bench-slot.sh"
+
+
+class BenchSlotTests(unittest.TestCase):
+    """bench-slot.sh: the shared hub-bench lock and slot (/run/hub-perf-bench)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        (self.dir / "bench.lock").touch()
+        (self.dir / "slot").touch()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def run_slot(self, *args: str, command: str = "cat slot > seen", timeout: float = 30) -> subprocess.CompletedProcess:
+        env = dict(os.environ, AH_HUB_PERF_BENCH_DIR=str(self.dir))
+        return subprocess.run(
+            ["bash", str(SLOT_SCRIPT), "--owner", "ci:test", "--what", "gate", *args, "--", "bash", "-c", command],
+            cwd=self.dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def test_claims_the_empty_slot_and_empties_it_after(self) -> None:
+        result = self.run_slot()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.dir / "seen").read_text().startswith("owner=ci:test start="))
+        self.assertIn("what=gate", (self.dir / "seen").read_text())
+        self.assertEqual((self.dir / "slot").read_text(), "", "released at the end")
+
+    def test_holds_the_lock_exclusive_while_it_runs(self) -> None:
+        probe = (
+            "python3 -c 'import fcntl,sys; f=open(\"bench.lock\"); "
+            "fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)' 2>/dev/null && echo free > seen || echo held > seen"
+        )
+        self.assertEqual(self.run_slot(command=probe).returncode, 0)
+        self.assertEqual((self.dir / "seen").read_text().strip(), "held")
+
+    def test_gives_up_on_a_foreign_claim_and_leaves_it(self) -> None:
+        claim = "owner=hand@xps start=x expected_end=y what=bench\n"
+        (self.dir / "slot").write_text(claim)
+        result = self.run_slot("--wait-secs", "5")
+        self.assertEqual(result.returncode, 75)
+        self.assertIn("owner=hand@xps", result.stderr)
+        self.assertFalse((self.dir / "seen").exists(), "the command never ran")
+        self.assertEqual((self.dir / "slot").read_text(), claim, "another owner's claim is left alone")
+
+    def test_runs_when_the_slot_is_already_its_own(self) -> None:
+        (self.dir / "slot").write_text("owner=ci:test start=x expected_end=y what=gate\n")
+        self.assertEqual(self.run_slot("--wait-secs", "5").returncode, 0)
+
+    def test_waits_for_another_measurement_holding_the_lock(self) -> None:
+        with open(self.dir / "bench.lock") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            result = self.run_slot("--wait-secs", "2")
+        self.assertEqual(result.returncode, 75)
+        self.assertFalse((self.dir / "seen").exists())
+        self.assertEqual((self.dir / "slot").read_text(), "", "its claim is released when it gives up")
+
+    def test_a_shared_holder_claims_no_slot(self) -> None:
+        result = self.run_slot("--shared", command="cat slot > seen")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual((self.dir / "seen").read_text(), "")
+
+    def test_without_the_lock_file_the_command_just_runs(self) -> None:
+        (self.dir / "bench.lock").unlink()
+        self.assertEqual(self.run_slot(command="echo ran > seen").returncode, 0)
+        self.assertEqual((self.dir / "seen").read_text().strip(), "ran")
 
 
 if __name__ == "__main__":
