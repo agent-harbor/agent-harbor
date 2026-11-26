@@ -1,5 +1,5 @@
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore chatgpt incognito argv tokeniser unscored -->
+<!-- cspell:ignore chatgpt incognito argv tokeniser unscored ahlog -->
 
 # Start here: from today to the first submission
 
@@ -28,7 +28,8 @@ Verified by running on 2026-11-26 (host m4):
 
 **Not verified:** no real submission has happened, so no real `-v` line, refusal text, login or limit message, or
 completion line has been seen. The delivery-line formats in `run_cell.py` come from the unmerged branch
-`feat/ask-real-attachments` (D10, D14). Whether a chosen profile is entitled to ChatGPT Pro Extended or Gemini Deep Think,
+`feat/ask-real-attachments` (D10, D14); `ah` writes them to a log file, which `run` points at `answers/raw/<cell>.ahlog`
+(`tools/RUN-CELL.md`). Whether a chosen profile is entitled to ChatGPT Pro Extended or Gemini Deep Think,
 whether ChatGPT accepts attachments in a temporary chat with Pro Extended, and the Gemini settings wording are unknown.
 
 ## The checklist
@@ -246,7 +247,7 @@ run; `RS-P-GM-r1` in R3 is that submission. Next steps outside the subset are in
    that should log delivery, is a finding to record in `preflight.md` and the friction log, not something to work around.
 2. `python3 -I tools/run_cell.py status` for counts per service and the budget used.
 3. Read one `.stderr` for page content before anything is pushed (protocol section 6).
-4. The manager commits path-limited: the log line, the raw answer and its four sidecars. The next attempt is `--attempt N+1`
+4. The manager commits path-limited: the log line, the raw answer and its five sidecars. The next attempt is `--attempt N+1`
    and `run` refuses it until attempt N has been checked.
 
 **Stop conditions** (the full table is protocol section 8). In every case: log it, do not retry with a different driver or a

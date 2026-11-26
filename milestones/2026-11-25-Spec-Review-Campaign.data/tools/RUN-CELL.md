@@ -1,5 +1,5 @@
 <!-- markdownlint-disable MD013 -->
-<!-- cspell:ignore chatgpt incognito argv sha256sum stdin killpg flock -->
+<!-- cspell:ignore chatgpt incognito argv sha256sum stdin killpg flock ahlog -->
 
 # `run_cell.py`: running one review cell
 
@@ -8,7 +8,7 @@ Runs one cell of the [protocol](../experiment/protocol.md) matrix, ladder or pro
 reports progress. Standard library only; run it with `python3 -I` from the campaign data directory
 (`milestones/2026-11-25-Spec-Review-Campaign.data`). It only ever builds `ah ask --deep-think` and
 contacts a service only when every guard below holds. Tests: `python3 -I tools/test_run_cell.py`
-(98 tests; they use a local fake `ah`, nothing goes online).
+(118 tests; they use a local fake `ah`, nothing goes online).
 
 The operator's step-by-step checklist is [`../experiment/START-HERE.md`](../experiment/START-HERE.md); the
 file layout and the dry-run of all 43 cells are in [`INTEGRATION.md`](INTEGRATION.md); open protocol points are in
@@ -31,15 +31,15 @@ found a problem), 2 an error (a file is missing or malformed), 3 `run` refused.
 
 ## Where everything is (`layout.py` is the one source)
 
-| What                  | Path (relative to `experiment/` unless noted)                                                             |
-| --------------------- | --------------------------------------------------------------------------------------------------------- |
-| Prompt of one cell    | `inputs/<cell>/prompt.txt` (43 committed copies; the file the typed message is read from)                 |
-| Shape P, F, Z         | `<bulk>/<cluster>/packed.md`, `<bulk>/<cluster>/files/<flat name>`, `<bulk>/<cluster>/archive.zip`        |
-| Manifest              | `<bulk>/<cluster>/files/MANIFEST.md`, else `<bulk>/<cluster>/MANIFEST.md` (ladder rungs)                  |
-| Probe canaries        | `<bulk>/PR-F13/canaries.tsv`, `<bulk>/PR-Z/canaries.tsv` (`name<TAB>token`; read by `check`)              |
-| Answer, attempt 1     | `answers/raw/<cell>.md` with `.stderr`, `.delivery`, `.meta.json`, `.check.json`                          |
-| Answer, attempt N >=2 | `answers/raw/<cell>.a<N>.md` with `.a<N>.stderr`, `.a<N>.delivery`, `.a<N>.meta.json`, `.a<N>.check.json` |
-| Submission log        | `submission-log.tsv` (21 columns of protocol section 6, header written with the first line)               |
+| What                  | Path (relative to `experiment/` unless noted)                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Prompt of one cell    | `inputs/<cell>/prompt.txt` (43 committed copies; the file the typed message is read from)                                |
+| Shape P, F, Z         | `<bulk>/<cluster>/packed.md`, `<bulk>/<cluster>/files/<flat name>`, `<bulk>/<cluster>/archive.zip`                       |
+| Manifest              | `<bulk>/<cluster>/files/MANIFEST.md`, else `<bulk>/<cluster>/MANIFEST.md` (ladder rungs)                                 |
+| Probe canaries        | `<bulk>/PR-F13/canaries.tsv`, `<bulk>/PR-Z/canaries.tsv` (`name<TAB>token`; read by `check`)                             |
+| Answer, attempt 1     | `answers/raw/<cell>.md` with `.stderr`, `.ahlog`, `.delivery`, `.meta.json`, `.check.json`                               |
+| Answer, attempt N >=2 | `answers/raw/<cell>.a<N>.md` with `.a<N>.stderr`, `.a<N>.ahlog`, `.a<N>.delivery`, `.a<N>.meta.json`, `.a<N>.check.json` |
+| Submission log        | `submission-log.tsv` (21 columns of protocol section 6, header written with the first line)                              |
 
 `<bulk>` (the large inputs, which hold private specifications and are not committed) is the first of:
 `--inputs-dir` or the config key `inputs_dir`, the environment variable `SPEC_REVIEW_INPUTS_DIR`, the one line
@@ -87,8 +87,8 @@ D12)`); `run` refuses on the same condition.
    attempt is `ok` (never run twice), or the retry cap is reached: two attempts with a `failed:*` verdict (probes
    and the marker test: one). `rejected:*` and `blocked:*` attempts do not count toward the cap.
 
-Then it claims `answers/raw/<cell>[.a<N>].md` and `.stderr` with `O_EXCL`, executes the argv with stdin closed and
-a hard wall-clock limit of `--timeout` (3600) plus `grace_s` (default 120), kills the whole process group at the
+Then it claims `answers/raw/<cell>[.a<N>].md`, `.stderr` and `.ahlog` with `O_EXCL`, executes the argv with stdin closed,
+`AH_LOG_FILE` set to that `.ahlog` and `NO_COLOR=1`, and a hard wall-clock limit of `--timeout` (3600) plus `grace_s` (default 120), kills the whole process group at the
 limit, writes the answer and `.stderr`, writes `.meta.json` (`O_EXCL`), then appends one line to
 `submission-log.tsv` in a single locked write. Nothing is overwritten. The log line's `status` is provisional, set
 from the process alone, before the answer is read (below); `check` classifies. `run` exits 0 only when `ah`
@@ -114,8 +114,7 @@ completion line in the `-v` log).
 
 Delivery passes when: the delivered attachment names equal the expected set (P: `packed.md`; F: the flat files with
 `MANIFEST.md`; Z: `archive.zip`), no attachment is `review.md` or `Pasted text` and no line says the prompt was
-pasted or sent as a file, there is exactly one typed-message line whose length and sha256 equal the prompt file's
-(or its trailing-whitespace-trimmed form; the notes say which), and a `whole prompt typed; nothing pasted` line is
+pasted or sent as a file, there is exactly one typed-message line whose length and sha256 equal the trimmed prompt's, and a `whole prompt typed; nothing pasted` line is
 present. Delivery-looking `-v` lines it cannot classify are listed in `delivery.unclassified_lines`, never guessed.
 
 ## Failure vocabulary
@@ -142,7 +141,18 @@ and their verdicts (`unchecked` until `check` has run). It writes nothing.
 ## The `-v` lines it understands
 
 Written for the D10 prototype on `feat/ask-real-attachments` (spec amendment `Proposed`, decisions D10 and D14).
-A tracing prefix is allowed. The formats, with `<s>` the service name:
+`ah ask` writes these lines to a **log file**, not to stderr, even with `-v`: by default
+`$HOME/.local/share/agent-harbor/agent-harbor.log`, shared and appended by every `ah` run, or the file named by `AH_LOG_FILE`
+(`ah --log-file`). `run` therefore gives every attempt its own `AH_LOG_FILE` (`<stem>.ahlog`, never the shared default) and
+`NO_COLOR=1` (otherwise the file holds ANSI colour escapes). `check` looks for the lines on stderr first, then in the
+`.ahlog` (a build may write them to both), after stripping ANSI escapes and the prefix
+`<UTC timestamp> INFO ah_cli::cloud_coding:` (a debug build adds `crates/ah-cli/src/cloud_coding.rs:<line>:`). The source
+that supplied them is in `delivery.source` (`stderr`, `log` or `none`) and at the end of the `.delivery` line. When both
+hold lines and they differ, or a source holds more than one `submitting: prompt` line (lines of an earlier run), the
+delivery check fails; it does not guess. The prompt digest and the `typed message` length in the log are those of the
+**trimmed** prompt text (`str.strip()`), counted in code points, so `check` compares them with the trimmed text of
+`prompt.txt` (`prompt_sha256_trimmed`, `prompt_chars_trimmed` in `.meta.json`); `prompt_sha256`, the hash of the file's
+bytes, stays the one in `inputs-manifest.md`. The formats, with `<s>` the service name:
 
 - `ask [<s>] submitting: prompt <n> chars, sha256 <hex>`
 - `ask [<s>] submitting: upload <name> (<n> bytes, sha256 <hex>)`
@@ -152,13 +162,13 @@ A tracing prefix is allowed. The formats, with `<s>` the service name:
 - the failure forms `delivered: PASTED prompt text as a "Pasted text" attachment, ...`, `delivered: prompt text SENT AS review.md, ...` and `delivered: nothing reported before the failure`
 - `Attached [<s>]: <name> (<n> bytes, sha256 <hex>)` and `Conversation id [<s>]: <id>`
 
-**None of these formats has been seen from a real run.** A build without them fails every cell as
+**None of these formats has been seen from a real run** (they were verified by running the branch against a stand-in host). A build without them fails every cell as
 `rejected:delivery`, which is the intended behaviour (protocol C6). The installed `ah 0.6.17-dev` has no
 `--upload` and prints no such lines.
 
 ## What is verified and what is not
 
-Verified by running on 2026-11-26: the 98 tests; `run --dry-run` of all 43 cells exits 0; `run` without the
+Verified by running on 2026-11-26: the 118 tests; `run --dry-run` of all 43 cells exits 0; `run` without the
 approval file, the profile or the Gemini record refuses and writes nothing; with a fake `ah` in a scratch tree, a
 `PR-M-GM` run writes the answer, `.stderr`, `.meta.json` and a log line, a second `check` after the marker changed
 is refused, and a build that prints no delivery lines gets `rejected:delivery`. Not verified: any run against a

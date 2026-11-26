@@ -3,7 +3,7 @@
 
 # cspell:ignore incognito chatgpt argv flock fsync PLUM unclassified killpg devnull
 # cspell:ignore chatgpt argv flock fsync tmpdir
-# cspell:ignore mkdtemp noext cannotopen reviewmd ptxt testhost nattach
+# cspell:ignore ahlog envdump mkdtemp noext cannotopen reviewmd ptxt testhost nattach
 """Tests for run_cell.py (stdlib unittest; run with `python3 -I`).
 
     python3 -I milestones/2026-11-25-Spec-Review-Campaign.data/tools/test_run_cell.py
@@ -27,7 +27,15 @@ any attempt to start something other than the fake (in particular a real `ah`)
 fails the test, and replaces ``socket.socket.connect`` so the test process
 itself cannot open a connection. ``unshare -rn`` is not available on macOS, so
 the fake's own source is also checked to import nothing but ``sys, os, json,
-time, hashlib``.
+time, hashlib, datetime``.
+
+The fake writes the delivery lines where the real command does and in the formats
+verified against a stand-in host (``experiment/attachments-verification-2.md``,
+section 2): into the file named by ``AH_LOG_FILE`` (the real default; ANSI colour
+unless ``NO_COLOR=1``; prefix ``<UTC timestamp>  INFO ah_cli::cloud_coding: `` and,
+in a debug build, ``crates/ah-cli/src/cloud_coding.rs:<line>: ``), or, as the
+variant the branch author is asked to add, to stderr; the prompt digest and the
+character count are those of the TRIMMED prompt text, counted in code points.
 """
 
 import contextlib
@@ -53,7 +61,7 @@ import layout  # noqa: E402
 import run_cell as rc  # noqa: E402
 
 FAKE_AH = f"""#!{sys.executable}
-import hashlib, json, os, sys, time
+import datetime, hashlib, json, os, sys, time
 # A fake `ah ask`: no network, stdlib only (see the test file header).
 sc = json.load(open(os.environ["FAKE_AH_SCENARIO"]))
 argv = sys.argv[1:]
@@ -69,10 +77,38 @@ def digest(b):
 err = sys.stderr.write
 def pfx():
     return sc.get("prefix", "")
-err(f"{{pfx()}}ask [{{svc}}] submitting: prompt {{len(ptxt)}} chars, sha256 {{digest(prompt)}}\\n")
+# Verified formats of the real command (attachments-verification-2.md): the digest and the
+# char count of the prompt lines are those of the TRIMMED text (str.strip), counted in
+# code points.
+trimmed = ptxt.strip()
+tb = trimmed.encode("utf-8")
+sink = sc.get("sink", "stderr")  # stderr | file | both | both_differ | none
+if sc.get("envdump"):
+    json.dump({{k: os.environ.get(k) for k in ("AH_LOG_FILE", "NO_COLOR")}}, open(sc["envdump"], "w"))
+def logfile(text, colour):
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    where = "crates/ah-cli/src/cloud_coding.rs:1234: " if sc.get("debug_build") else ""
+    if colour:  # tracing's default ANSI layout when NO_COLOR is not set
+        head = f"\\x1b[2m{{ts}}\\x1b[0m \\x1b[32m INFO\\x1b[0m \\x1b[2mah_cli::cloud_coding\\x1b[0m\\x1b[2m:\\x1b[0m "
+        return f"{{head}}\\x1b[2m{{where}}\\x1b[0m{{text}}\\n"
+    return f"{{ts}}  INFO ah_cli::cloud_coding: {{where}}{{text}}\\n"
+def emit(text):
+    if sink in ("stderr", "both", "both_differ"):
+        err(pfx() + text + "\\n")
+    if sink in ("file", "both", "both_differ"):
+        t = text
+        if sink == "both_differ" and "typed message" in t:
+            t = t.replace("sha256 ", "sha256 00")
+        colour = os.environ.get("NO_COLOR") != "1"
+        with open(os.environ["AH_LOG_FILE"], "a", encoding="utf-8") as f:
+            if sc.get("earlier_run") and not os.path.getsize(os.environ["AH_LOG_FILE"]):
+                f.write(logfile(f"ask [{{svc}}] submitting: prompt 9 chars, sha256 {{'ab' * 32}}", colour))
+            f.write("2026-11-26T09:00:00.000000Z DEBUG ah_cli::cloud_coding: provider selection\\n")
+            f.write(logfile(t, colour))
+emit(f"ask [{{svc}}] submitting: prompt {{len(trimmed)}} chars, sha256 {{digest(tb)}}")
 for u in uploads:
     b = open(u, "rb").read()
-    err(f"{{pfx()}}ask [{{svc}}] submitting: upload {{os.path.basename(u)}} ({{len(b)}} bytes, sha256 {{digest(b)}})\\n")
+    emit(f"ask [{{svc}}] submitting: upload {{os.path.basename(u)}} ({{len(b)}} bytes, sha256 {{digest(b)}})")
 if mode == "hang_before_delivery":
     time.sleep(60)  # a hang on the upload chip: killed with no delivery record
 if mode == "login":
@@ -94,27 +130,27 @@ if mode == "paste":
 for u in names:
     path = [x for x in uploads if os.path.basename(x) == u]
     b = open(path[0], "rb").read() if path else b"x"
-    err(f"{{pfx()}}ask [{{svc}}] delivered: attachment {{u}} ({{len(b)}} bytes, sha256 {{digest(b)}})\\n")
-typed = prompt
+    emit(f"ask [{{svc}}] delivered: attachment {{u}} ({{len(b)}} bytes, sha256 {{digest(b)}})")
+typed = tb
 if mode == "typed_wrong":
-    typed = prompt + b"extra"
-if mode == "trimmed":
-    typed = prompt.rstrip()
+    typed = tb + b"extra"
+if mode == "typed_raw":  # the untrimmed text, which the real command never reports
+    typed = prompt
 if mode != "no_typed":
     t = typed.decode("utf-8")
-    err(f"{{pfx()}}ask [{{svc}}] delivered: typed message {{len(t)}} chars, sha256 {{digest(typed)}}\\n")
+    emit(f"ask [{{svc}}] delivered: typed message {{len(t)}} chars, sha256 {{digest(typed)}}")
 if mode == "paste":
-    err(f'{{pfx()}}ask [{{svc}}] delivered: PASTED prompt text as a "Pasted text" attachment, 20000 chars, sha256 ab\\n')
+    emit(f'ask [{{svc}}] delivered: PASTED prompt text as a "Pasted text" attachment, 20000 chars, sha256 ab')
 elif mode == "reviewmd":
-    err(f"{{pfx()}}ask [{{svc}}] delivered: prompt text SENT AS review.md, 20000 chars, sha256 ab\\n")
+    emit(f"ask [{{svc}}] delivered: prompt text SENT AS review.md, 20000 chars, sha256 ab")
 elif mode == "nobody":
     pass
 elif mode == "none":
-    err(f"{{pfx()}}ask [{{svc}}] delivered: nothing reported before the failure (the message was not sent)\\n")
+    emit(f"ask [{{svc}}] delivered: nothing reported before the failure (the message was not sent)")
 else:
-    err(f"{{pfx()}}ask [{{svc}}] delivered: whole prompt typed; nothing pasted\\n")
+    emit(f"ask [{{svc}}] delivered: whole prompt typed; nothing pasted")
 if mode == "weird":
-    err(f"ask [{{svc}}] delivered: something new the prototype never printed\\n")
+    emit(f"ask [{{svc}}] delivered: something new the prototype never printed")
 for u in uploads:
     b = open(u, "rb").read()
     err(f"Attached [{{svc}}]: {{os.path.basename(u)}} ({{len(b)}} bytes, sha256 {{digest(b)}})\\n")
@@ -651,10 +687,12 @@ class Idempotence(Base):
 
 def stderr_for(plan_cell="RQ-P-CG-r1", uploads=("packed.md",), prompt=b"P\n", svc="chatgpt",
                typed=None, body="whole prompt typed; nothing pasted", prefix="", extra=()):
-    typed = prompt if typed is None else typed
-    lines = [f"ask [{svc}] submitting: prompt {len(prompt)} chars, sha256 {sha(prompt)}"]
+    """Delivery lines as the real command reports them: digest and length of the TRIMMED text."""
+    trimmed = prompt.strip()
+    typed = trimmed if typed is None else typed
+    lines = [f"ask [{svc}] submitting: prompt {len(trimmed.decode())} chars, sha256 {sha(trimmed)}"]
     lines += [f"ask [{svc}] delivered: attachment {u} (3 bytes, sha256 ab)" for u in uploads]
-    lines += [f"ask [{svc}] delivered: typed message {len(typed)} chars, sha256 {sha(typed)}"]
+    lines += [f"ask [{svc}] delivered: typed message {len(typed.decode())} chars, sha256 {sha(typed)}"]
     if body:
         lines.append(f"ask [{svc}] delivered: {body}")
     lines += list(extra)
@@ -663,7 +701,7 @@ def stderr_for(plan_cell="RQ-P-CG-r1", uploads=("packed.md",), prompt=b"P\n", sv
 
 class DeliveryCheck(unittest.TestCase):
     PROMPT = b"P\n"
-    DIG = [(2, hashlib.sha256(b"P\n").hexdigest())]
+    DIG = [(1, hashlib.sha256(b"P").hexdigest())]
 
     def dc(self, stderr, expected=("packed.md",), **kw):
         return rc.delivery_check(stderr, list(expected), kw.pop("digests", self.DIG),
@@ -708,12 +746,6 @@ class DeliveryCheck(unittest.TestCase):
         self.assertFalse(r["pass"])
         self.assertTrue(any("is not the prompt" in x for x in r["reasons"]))
 
-    def test_trimmed_typed_message_accepted_with_note(self):
-        dig = [(2, sha(b"P\n")), (1, sha(b"P"))]
-        r = self.dc(stderr_for(typed=b"P"), digests=dig)
-        self.assertTrue(r["pass"])
-        self.assertTrue(any("trailing whitespace" in n for n in r["notes"]))
-
     def test_no_typed_line_and_no_body_line(self):
         s = stderr_for().replace("typed message", "typed-msg")
         self.assertFalse(self.dc(s)["pass"])
@@ -744,6 +776,201 @@ class DeliveryCheck(unittest.TestCase):
         self.assertFalse(r["pass"])
 
 
+ANSI_INFO = "\x1b[2m2026-11-26T10:00:00.123456Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mah_cli::cloud_coding\x1b[0m\x1b[2m:\x1b[0m "
+DEBUG_BUILD = "crates/ah-cli/src/cloud_coding.rs:321: "
+PLAIN_INFO = "2026-11-26T10:00:00.123456Z  INFO ah_cli::cloud_coding: "
+
+
+def ahlog_for(prefix=PLAIN_INFO, noise=True, **kw) -> str:
+    """A per-attempt log file: DEBUG noise of a debug build plus the INFO delivery lines."""
+    body = "".join(f"{prefix}{ln}\n" for ln in stderr_for(**kw).splitlines())
+    noise_lines = ("2026-11-26T09:59:59.000000Z DEBUG ah_cli::provider: provider selection\n"
+                   "2026-11-26T09:59:59.100000Z DEBUG ah_cli::provider: Electron RPC server is ready\n")
+    return (noise_lines if noise else "") + body
+
+
+class DeliverySources(unittest.TestCase):
+    """Unit tests of where the delivery lines come from (stderr first, then the log file)."""
+
+    DIG = [(1, sha(b"P"))]
+    NO_LINES = "Attached [chatgpt]: packed.md (3 bytes, sha256 ab)\nConversation id [chatgpt]: c1\n"
+
+    def dc(self, stderr, ahlog=None, **kw):
+        return rc.delivery_check(stderr, ["packed.md"], self.DIG, "chatgpt", ahlog=ahlog, **kw)
+
+    def test_log_file_only_is_the_source_and_noise_is_ignored(self):
+        r = self.dc(self.NO_LINES, ahlog_for())
+        self.assertTrue(r["pass"], r["reasons"])
+        self.assertEqual(r["source"], "log")
+        self.assertEqual(r["unclassified_lines"], [])
+
+    def test_ansi_colour_and_the_debug_build_prefix_are_stripped(self):
+        for prefix in (ANSI_INFO, PLAIN_INFO + DEBUG_BUILD, ANSI_INFO + DEBUG_BUILD,
+                       ANSI_INFO + "\x1b[2m" + DEBUG_BUILD + "\x1b[0m"):
+            with self.subTest(prefix=prefix):
+                r = self.dc(self.NO_LINES, ahlog_for(prefix))
+                self.assertTrue(r["pass"], r["reasons"])
+                self.assertEqual(r["source"], "log")
+
+    def test_stderr_first_and_agreeing_log_is_recorded(self):
+        r = self.dc(stderr_for(), ahlog_for())
+        self.assertTrue(r["pass"], r["reasons"])
+        self.assertEqual(r["source"], "stderr")
+        self.assertTrue(r["sources_agree"])
+
+    def test_stderr_only_and_neither(self):
+        self.assertEqual(self.dc(stderr_for())["source"], "stderr")
+        r = self.dc(self.NO_LINES, "DEBUG noise only\n")
+        self.assertFalse(r["pass"])
+        self.assertEqual(r["source"], "none")
+        self.assertTrue(any("no delivery record" in x for x in r["reasons"]))
+
+    def test_disagreement_is_a_failure_not_a_guess(self):
+        other = ahlog_for().replace("typed message 1 chars, sha256 ", "typed message 1 chars, sha256 00")
+        r = self.dc(stderr_for(), other)
+        self.assertFalse(r["pass"])
+        self.assertFalse(r["sources_agree"])
+        self.assertTrue(any("disagree" in x for x in r["reasons"]), r["reasons"])
+
+    def test_more_than_one_run_in_the_log_is_a_failure(self):
+        r = self.dc(self.NO_LINES, ahlog_for() + ahlog_for())
+        self.assertFalse(r["pass"])
+        self.assertTrue(any("submitting: prompt" in x and "2" in x for x in r["reasons"]), r["reasons"])
+        r = self.dc(stderr_for() + stderr_for())
+        self.assertFalse(r["pass"])
+
+    def test_nothing_reported_record_in_the_log_file(self):
+        log = ahlog_for(body=None).replace(
+            f"{PLAIN_INFO}ask [chatgpt] delivered: attachment packed.md (3 bytes, sha256 ab)\n", "")
+        log += (f"{PLAIN_INFO}ask [chatgpt] delivered: nothing reported before the failure "
+                "(the message was not sent) service=chatgpt\n")
+        r = self.dc(self.NO_LINES, log)
+        self.assertFalse(r["pass"])
+        self.assertTrue(any("nothing reported before the failure" in x for x in r["reasons"]))
+
+    def test_the_prompt_length_is_counted_in_code_points(self):
+        text = "Review \U0001F600\U0001F600 now"  # 2 emoji: 2 code points, 4 UTF-16 units
+        prompt = text.encode() + b"\n"
+        self.assertEqual(len(text.encode("utf-16-le")) // 2, len(text) + 2)
+        ok = rc.delivery_check(stderr_for(prompt=prompt), ["packed.md"],
+                               [(len(text), sha(text.encode()))], "chatgpt")
+        self.assertTrue(ok["pass"], ok["reasons"])
+        units = rc.delivery_check(stderr_for(prompt=prompt), ["packed.md"],
+                                  [(len(text) + 2, sha(text.encode()))], "chatgpt")
+        self.assertFalse(units["pass"])
+
+
+class RunSources(Base):
+    """Whole runs through the fake: the command is given a per-attempt log file."""
+
+    def paths(self, cell="RQ-P-CG-r1", attempt=1):
+        return rc.attempt_paths(self.root, cell, attempt)
+
+    def set_prompt(self, cell, text):
+        self.prompt_path(cell).write_bytes(text.encode("utf-8"))
+        self.record_hashes()
+
+    def test_the_command_gets_its_own_log_file_and_no_colour(self):
+        dump = self.tmp / "env.json"
+        with mock.patch.dict(os.environ, {"AH_LOG_FILE": "/shared/default.log", "NO_COLOR": "0"}):
+            res = self.ran(sink="file", envdump=str(dump))
+        got = json.loads(dump.read_text())
+        self.assertEqual(got, {"AH_LOG_FILE": str(self.paths()["ahlog"]), "NO_COLOR": "1"})
+        self.assertTrue(self.paths()["ahlog"].is_file())
+        self.assertEqual(json.loads(self.paths()["meta"].read_text())["ah_log_file"], got["AH_LOG_FILE"])
+        self.assertTrue(res["delivery"]["pass"], res["delivery"])
+
+    def test_lines_in_the_log_file_only_pass_and_the_source_is_recorded(self):
+        for cell, extra in (("RQ-P-CG-r1", {}), ("RQ-P-CG-r2", {"debug_build": True})):
+            with self.subTest(extra):
+                res = self.ran(cell, sink="file", **extra)
+                self.assertEqual(res["verdict"], "ok", res["delivery"])
+                self.assertEqual(res["delivery"]["source"], "log")
+                self.assertNotIn("submitting:", self.paths(cell)["stderr"].read_text())
+                self.assertIn("source: log", self.paths(cell)["delivery"].read_text())
+
+    def test_lines_on_stderr_pass_and_the_source_is_recorded(self):
+        res = self.ran(sink="stderr")
+        self.assertEqual((res["verdict"], res["delivery"]["source"]), ("ok", "stderr"))
+        self.assertIn("source: stderr", self.paths()["delivery"].read_text())
+        self.assertEqual(self.paths()["ahlog"].read_bytes(), b"")
+
+    def test_both_sinks_agreeing_pass_and_disagreeing_fail(self):
+        res = self.ran(sink="both")
+        self.assertEqual((res["verdict"], res["delivery"]["source"]), ("ok", "stderr"))
+        res = self.ran("RQ-P-CG-r2", sink="both_differ")
+        self.assertEqual(res["verdict"], "rejected:delivery")
+        self.assertTrue(any("disagree" in x for x in res["delivery"]["reasons"]))
+
+    def test_neither_sink_is_rejected_delivery(self):
+        res = self.ran(sink="none")
+        self.assertEqual((res["verdict"], res["delivery"]["source"]), ("rejected:delivery", "none"))
+
+    def test_a_log_with_an_earlier_run_is_a_failure(self):
+        res = self.ran(sink="file", earlier_run=True)
+        self.assertEqual(res["verdict"], "rejected:delivery")
+        self.assertTrue(any("submitting: prompt" in x for x in res["delivery"]["reasons"]))
+
+    def test_a_prompt_with_surrounding_whitespace_is_compared_trimmed(self):
+        raw = "  Review the files.  \n\n"
+        for cell, sink in (("RQ-P-CG-r1", "file"), ("RQ-P-CG-r2", "stderr")):
+            self.set_prompt(cell, raw)
+            res = self.ran(cell, sink=sink)
+            self.assertEqual(res["verdict"], "ok", (sink, res["delivery"]))
+            meta = json.loads(self.paths(cell)["meta"].read_text())
+            self.assertEqual(meta["prompt_sha256"], sha(raw.encode()))  # the raw file hash
+            self.assertEqual(meta["prompt_sha256_trimmed"], sha(raw.strip().encode()))
+            self.assertEqual(meta["prompt_chars_trimmed"], len(raw.strip()))
+            self.assertNotEqual(meta["prompt_sha256"], meta["prompt_sha256_trimmed"])
+
+    def test_the_untrimmed_text_is_not_what_the_log_reports(self):
+        self.set_prompt("RQ-P-CG-r1", "  Review the files.  \n\n")
+        res = self.ran(sink="file", mode="typed_raw")
+        self.assertEqual(res["verdict"], "rejected:delivery")
+
+    def test_an_emoji_prompt_counts_code_points(self):
+        raw = "Review \U0001F600\U0001F600\U0001F600 files \u00e9\n"
+        self.set_prompt("RQ-P-CG-r1", raw)
+        res = self.ran(sink="file")
+        self.assertEqual(res["verdict"], "ok", res["delivery"])
+        meta = json.loads(self.paths()["meta"].read_text())
+        self.assertEqual(meta["prompt_chars_trimmed"], len(raw.strip()))
+        self.assertIn(f"typed message {len(raw.strip())} chars", self.paths()["ahlog"].read_text())
+        self.assertNotEqual(len(raw.strip()), len(raw.strip().encode("utf-16-le")) // 2)
+
+    def test_nothing_reported_before_the_failure_through_the_log_file(self):
+        self.scenario_set({"answer": GOOD_ANSWER, "mode": "none", "sink": "file"})
+        self.run_it()
+        res = self.check()
+        self.assertEqual(res["verdict"], "rejected:delivery")
+        self.assertTrue(any("nothing reported" in x for x in res["delivery"]["reasons"]))
+
+    def test_timeout_keeps_the_lines_written_before_the_kill(self):
+        self.scenario_set({"mode": "hang_before_delivery", "sink": "file"})
+        res = self.run_it(wall_limit_s=1)
+        self.assertTrue(res.killed)
+        self.assertIn("submitting: prompt", self.paths()["ahlog"].read_text())
+        out = self.check()
+        self.assertEqual((out["verdict"], out["is_answer"], out["delivery"]["source"]),
+                         ("rejected:delivery", False, "log"))
+        self.scenario_set({"mode": "sleep", "answer": GOOD_ANSWER, "sink": "file"})
+        self.run_it("RQ-P-CG-r2", wall_limit_s=1)
+        out = self.check("RQ-P-CG-r2")
+        self.assertEqual((out["verdict"], out["delivery"]["pass"]), ("failed:cut", True))
+
+    def test_an_existing_ahlog_blocks_the_run(self):
+        self.paths()["ahlog"].parent.mkdir(parents=True, exist_ok=True)
+        self.paths()["ahlog"].write_text("old\n")
+        self.assertTrue(any("already exists" in x for x in self.refused()))
+        self.assertFalse(self.paths()["answer"].exists())
+
+    def test_a_check_of_an_attempt_without_an_ahlog_still_works(self):
+        self.ran(sink="stderr")
+        for k in ("ahlog", "check", "delivery"):
+            self.paths()[k].unlink()
+        self.assertEqual(self.check()["verdict"], "ok")
+
+
 class HardChecks(Base):
     def test_good_answer_passes(self):
         res = self.ran()
@@ -768,7 +995,7 @@ class HardChecks(Base):
                         .startswith("FAIL"))
 
     def test_each_delivery_failure_class_through_the_fake(self):
-        for mode in ("reviewmd", "dropped", "extra", "typed_wrong", "no_typed", "nobody", "none"):
+        for mode in ("reviewmd", "dropped", "extra", "typed_wrong", "typed_raw", "no_typed", "nobody", "none"):
             with self.subTest(mode):
                 res = self._one(mode)
                 self.assertEqual(res["verdict"], "rejected:delivery", res["delivery"]["reasons"])
@@ -1017,6 +1244,8 @@ class LayoutPaths(Base):
         self.assertEqual(p1["answer"], self.root / "answers/raw/RQ-P-CG-r1.md")
         self.assertEqual(p1["stderr"], self.root / "answers/raw/RQ-P-CG-r1.stderr")
         self.assertEqual(p1["delivery"], self.root / "answers/raw/RQ-P-CG-r1.delivery")
+        self.assertEqual(p1["ahlog"], self.root / "answers/raw/RQ-P-CG-r1.ahlog")
+        self.assertEqual(p2["ahlog"], self.root / "answers/raw/RQ-P-CG-r1.a2.ahlog")
         self.assertEqual(p2["answer"], self.root / "answers/raw/RQ-P-CG-r1.a2.md")
         self.assertEqual(p2["stderr"], self.root / "answers/raw/RQ-P-CG-r1.a2.stderr")
         self.assertEqual(p2["check"], self.root / "answers/raw/RQ-P-CG-r1.a2.check.json")
@@ -1039,7 +1268,7 @@ class LayoutPaths(Base):
         self.run_it()
         self.check()
         names = sorted(p.name for p in (self.root / "answers/raw").iterdir())
-        self.assertEqual(names, ["RQ-P-CG-r1.check.json", "RQ-P-CG-r1.delivery", "RQ-P-CG-r1.md",
+        self.assertEqual(names, ["RQ-P-CG-r1.ahlog", "RQ-P-CG-r1.check.json", "RQ-P-CG-r1.delivery", "RQ-P-CG-r1.md",
                                  "RQ-P-CG-r1.meta.json", "RQ-P-CG-r1.stderr"])
         self.assertFalse((self.root / "answers/RQ-P-CG-r1").exists())
 

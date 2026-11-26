@@ -2,7 +2,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# cspell:ignore incognito PLUM argv fsync flock killpg mkdir stdin devnull
+# cspell:ignore incognito PLUM argv fsync flock killpg mkdir stdin devnull ahlog
 # cspell:ignore chatgpt canonicalise tracebacks unclassified strerror fdir adir mpath mkey nbytes refus normalise
 """Run ONE review cell of the spec-review experiment (protocol sections 2, 5.2, 6, 7).
 
@@ -653,7 +653,8 @@ def guard(root: Path, plan: Plan, attempt: int, config: Config) -> list[str]:
 def _attempt_problems(root: Path, cell: Cell, attempt: int) -> list[str]:
     bad: list[str] = []
     verdicts = attempt_verdicts(root, cell.cell)
-    if attempt in verdicts or attempt_paths(root, cell.cell, attempt)["answer"].exists():
+    stale = [k for k in ("answer", "ahlog") if attempt_paths(root, cell.cell, attempt)[k].exists()]
+    if attempt in verdicts or stale:
         bad.append(f"attempt {attempt} of {cell.cell} already exists")
     earlier = {n: v for n, v in verdicts.items() if n < attempt}
     for n in range(1, attempt):
@@ -704,13 +705,16 @@ class RunResult:
     answer_bytes: int
 
 
-def execute(argv: list[str], wall_limit_s: float) -> tuple[int, bytes, bytes, bool, float]:
-    """Run ``argv`` with stdin closed and a hard wall-clock limit; kill its whole
-    process group at the limit. Returns (exit, stdout, stderr, killed, seconds)."""
+def execute(argv: list[str], wall_limit_s: float,
+            env: dict[str, str] | None = None) -> tuple[int, bytes, bytes, bool, float]:
+    """Run ``argv`` (with ``env`` added to the inherited environment) with stdin closed
+    and a hard wall-clock limit; kill its whole process group at the limit. Returns
+    (exit, stdout, stderr, killed, seconds)."""
     t0 = time.monotonic()
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, start_new_session=True)
+                                stderr=subprocess.PIPE, start_new_session=True,
+                                env={**os.environ, **(env or {})})
     except OSError as e:
         raise RunCellError(f"cannot start {argv[0]}: {e.strerror or e}") from e
     killed = False
@@ -774,9 +778,19 @@ def run_cell(root: Path, cell_name: str, attempt: int, config: Config, ah: str =
     except BaseException:
         os.close(fd_answer)
         raise
+    # ``ah ask`` writes its -v delivery lines to a LOG FILE, by default the one shared by
+    # every ``ah`` run (another run would contaminate it), so each attempt gets its own
+    # file, claimed here like the other attempt files, and plain text (no ANSI colour).
+    try:
+        os.close(open_exclusive(paths["ahlog"]))
+    except BaseException:
+        os.close(fd_answer)
+        os.close(fd_err)
+        raise
     limit = float(wall_limit_s) if wall_limit_s is not None else TIMEOUT_S + config.grace_s
     start = utc_now()
-    code, out, err, killed, wall = execute(plan.exec_argv(ah), limit)
+    code, out, err, killed, wall = execute(
+        plan.exec_argv(ah), limit, env={"AH_LOG_FILE": str(paths["ahlog"]), "NO_COLOR": "1"})
     end = utc_now()
     write_all(fd_answer, out)
     write_all(fd_err, err)
@@ -786,8 +800,10 @@ def run_cell(root: Path, cell_name: str, attempt: int, config: Config, ah: str =
         "utc_start": start, "utc_end": end, "exit_code": code, "killed": killed,
         "wall_seconds": round(wall, 3), "timeout_s": TIMEOUT_S, "wall_limit_s": limit,
         "prompt_sha256": plan.prompt_sha256, "prompt_chars": len(plan.prompt_text),
-        "prompt_sha256_trimmed": sha256_text(plan.prompt_text.rstrip()),
-        "prompt_chars_trimmed": len(plan.prompt_text.rstrip()),
+        # `ah` logs the digest and the code-point count of the TRIMMED text (str.strip).
+        "prompt_sha256_trimmed": sha256_text(plan.prompt_text.strip()),
+        "prompt_chars_trimmed": len(plan.prompt_text.strip()),
+        "ah_log_file": str(paths["ahlog"]),
         "expected_uploads": plan.expected_uploads, "input_sha256": plan.input_sha256,
         "service": plan.cell.service, "format": plan.cell.fmt, "kind": plan.cell.kind,
         "answer_bytes": len(out),
@@ -840,11 +856,25 @@ _LINE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = tuple(
 _DELIVERY_LOOKING = re.compile(r"\bsubmitting:|\bdelivered:|\bAttached \[")
 
 
+# ANSI escape sequences (CSI, OSC, two-character): the log file has them unless NO_COLOR=1.
+_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+# `<UTC timestamp> INFO ah_cli::cloud_coding: ` and, in a debug build only,
+# `crates/ah-cli/src/cloud_coding.rs:<line>: ` (experiment/attachments-verification-2.md, section 2).
+_LOG_PREFIX = re.compile(r"^\s*\d{4}-\d{2}-\d{2}[T ][0-9:.]+Z?\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+"
+                         r"[\w:]+:\s+(?:[\w./-]+\.rs:\d+:\s+)?")
+_SUBMIT_PROMPT = re.compile(r"\bsubmitting: prompt\b")
+
+
+def plain_lines(text: str) -> list[str]:
+    """The lines of ``text`` without ANSI escapes and without a tracing prefix."""
+    return [_LOG_PREFIX.sub("", _ANSI.sub("", ln)).rstrip() for ln in text.splitlines()]
+
+
 def classify_lines(stderr: str) -> tuple[list[tuple[str, dict]], list[str], int]:
     """(classified [(kind, groups)], unclassified delivery-looking lines, other-line count).
     A tracing prefix (timestamp, level, target) before the text is allowed."""
     known, unknown, other = [], [], 0
-    for line in stderr.splitlines():
+    for line in plain_lines(stderr):
         for name, rx in _LINE_PATTERNS:
             m = rx.search(line)
             if m:
@@ -858,15 +888,48 @@ def classify_lines(stderr: str) -> tuple[list[tuple[str, dict]], list[str], int]
     return known, unknown, other
 
 
-def delivery_check(stderr: str, expected_uploads: list[str], prompt_digests: list[tuple[int, str]],
-                   service: str, allow_paste: bool = False) -> dict:
-    """The section 5.2 item 1 verdict from the `-v` log.
+def _is_ask_line(line: str) -> bool:
+    return bool(re.search(r"\bsubmitting:|\bdelivered:", line))
 
-    ``prompt_digests`` lists the acceptable (chars, sha256) of the typed message
-    (the prompt file's bytes, and the same with trailing whitespace trimmed).
+
+def _message(line: str) -> str:
+    """The message part of a delivery line (from ``ask [`` on, whatever the prefix)."""
+    i = line.find("ask [")
+    return line[i:] if i >= 0 else line
+
+
+def delivery_check(stderr: str, expected_uploads: list[str], prompt_digests: list[tuple[int, str]],
+                   service: str, allow_paste: bool = False, ahlog: str | None = None) -> dict:
+    """The section 5.2 item 1 verdict from the `-v` delivery lines.
+
+    ``ah ask`` writes them to the file named by AH_LOG_FILE (a build may also write them
+    to stderr). They are looked for on stderr first, then in ``ahlog`` (this attempt's
+    own log file); when both hold them and they differ, that is a failure, never a
+    guess. More than one ``submitting: prompt`` line in a source means lines of an
+    earlier run: a failure too. ``source`` of the result says which one supplied them.
+
+    ``prompt_digests`` lists the acceptable (chars, sha256) of the typed message: the
+    sha256 and the code-point count of the TRIMMED prompt text (what `ah` logs).
     """
-    known, unknown, other = classify_lines(stderr)
+    err_lines = plain_lines(stderr)
+    log_lines = plain_lines(ahlog or "")
+    err_ask = [_message(ln) for ln in err_lines if _is_ask_line(ln)]
+    log_ask = [_message(ln) for ln in log_lines if _is_ask_line(ln)]
     reasons: list[str] = []
+    for name, ask in (("stderr", err_ask), ("log file", log_ask)):
+        n = sum(1 for ln in ask if _SUBMIT_PROMPT.search(ln))
+        if n > 1:
+            reasons.append(f"{n} 'submitting: prompt' lines in the {name}: it holds more than one "
+                           "run (a per-attempt log must hold exactly one)")
+    agree = True
+    if err_ask and log_ask and err_ask != log_ask:
+        agree = False
+        reasons.append("the delivery lines on stderr and in the log file disagree")
+    source = "stderr" if err_ask else "log" if log_ask else "none"
+    # The delivery lines of the chosen source, plus the rest of stderr (Attached, Conversation id).
+    chosen = (err_ask or log_ask) + [ln for ln in err_lines if not _is_ask_line(ln)]
+    stderr = "\n".join(chosen)
+    known, unknown, other = classify_lines(stderr)
     notes: list[str] = []
     of = lambda kind: [g for k, g in known if k == kind]  # noqa: E731
     for k, g in known:
@@ -904,8 +967,6 @@ def delivery_check(stderr: str, expected_uploads: list[str], prompt_digests: lis
         if not match:
             reasons.append(f"typed message {got[0]} chars sha256 {got[1]} is not the prompt "
                            f"({prompt_digests[0][0]} chars sha256 {prompt_digests[0][1]})")
-        elif match[0] != prompt_digests[0]:
-            notes.append("typed message equals the prompt with trailing whitespace trimmed")
     sub = of("submitting-prompt")
     if sub and (int(sub[0]["chars"]), sub[0]["sha"].lower()) not in [
             (c[0], c[1].lower()) for c in prompt_digests]:
@@ -917,7 +978,7 @@ def delivery_check(stderr: str, expected_uploads: list[str], prompt_digests: lis
         reasons.append("no 'whole prompt typed; nothing pasted' line")
     return {"pass": not reasons, "reasons": reasons, "notes": notes, "uploaded": delivered,
             "expected": sorted(expected_uploads), "unclassified_lines": unknown,
-            "other_line_count": other}
+            "other_line_count": other, "source": source, "sources_agree": agree}
 
 
 # --------------------------------------------------------------------------
@@ -967,7 +1028,7 @@ def location_resolution(answer: str, manifest: "blind.Manifest") -> tuple[int, i
 
 def check_answer(*, cell: Cell, answer: str, stderr: str, meta: dict, config: Config | None = None,
                  manifest: "blind.Manifest | None" = None, canaries: dict | None = None,
-                 marker: str | None = None) -> dict:
+                 marker: str | None = None, ahlog: str | None = None) -> dict:
     """The section 5.2 hard checks on one saved attempt; pure (no file access)."""
     config = config or Config()
     notes: list[str] = []
@@ -975,11 +1036,11 @@ def check_answer(*, cell: Cell, answer: str, stderr: str, meta: dict, config: Co
     wall = float(meta.get("wall_seconds", 0.0))
     timeout = float(meta.get("timeout_s", TIMEOUT_S))
     timed_out = killed or wall >= timeout - CUT_MARGIN_S
-    digests = [(int(meta["prompt_chars"]), meta["prompt_sha256"])]
-    if meta.get("prompt_sha256_trimmed") != meta["prompt_sha256"]:
-        digests.append((int(meta["prompt_chars_trimmed"]), meta["prompt_sha256_trimmed"]))
+    # The log shows the digest and code-point count of the TRIMMED prompt text; the raw
+    # file hash (meta["prompt_sha256"]) stays the manifest's and is not compared here.
+    digests = [(int(meta["prompt_chars_trimmed"]), meta["prompt_sha256_trimmed"])]
     delivery = delivery_check(stderr, list(meta.get("expected_uploads", [])), digests,
-                              cell.service)
+                              cell.service, ahlog=ahlog)
     code = int(meta.get("exit_code", 0))
     failure: str | None = None
     verdict = "ok"
@@ -1103,6 +1164,9 @@ def check_attempt(root: Path, cell_name: str, attempt: int, config: Config | Non
     meta = read_json(paths["meta"])
     answer = paths["answer"].read_bytes().decode("utf-8", "replace")
     stderr = paths["stderr"].read_bytes().decode("utf-8", "replace")
+    # Attempts run before the per-attempt log file existed have none: stderr only.
+    ahlog = (paths["ahlog"].read_bytes().decode("utf-8", "replace")
+             if paths["ahlog"].is_file() else None)
     mpath = manifest_path(L, cell) if cell.kind in ("matrix", "ladder") else None
     manifest = None
     if mpath is not None:
@@ -1111,12 +1175,12 @@ def check_attempt(root: Path, cell_name: str, attempt: int, config: Config | Non
         except (blind.BlindError, OSError):
             manifest = None
     result = check_answer(cell=cell, answer=answer, stderr=stderr, meta=meta, config=config,
-                          manifest=manifest, canaries=load_canaries(L, cell),
+                          ahlog=ahlog, manifest=manifest, canaries=load_canaries(L, cell),
                           marker=read_marker(root) if cell.kind == "marker" else None)
     if save:
         d = result["delivery"]
         line = ("PASS " if d["pass"] else "FAIL ") + "; ".join(
-            d["reasons"] or [f"uploaded {d['uploaded']}"]) + "\n"
+            d["reasons"] or [f"uploaded {d['uploaded']}"]) + f" [source: {d['source']}]\n"
         for key, text in (("check", json.dumps(result, indent=2, sort_keys=True) + "\n"),
                           ("delivery", line)):
             _save_derived(paths[key], text.encode())

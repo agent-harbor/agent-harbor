@@ -2,7 +2,7 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# cspell:ignore runquota sha256sum
+# cspell:ignore runquota sha256sum ahlog
 # cspell:ignore fdir regenerable strerror
 """The ONE file layout of the spec-review experiment (protocol 3.3, 6, 7).
 
@@ -26,6 +26,7 @@ Everything is relative to ``root`` (the ``experiment/`` directory)::
     answers/raw/<cell>.a<N>.md         stdout of attempt N >= 2 (protocol: ``.a2.md``)
     answers/raw/<stem>.stderr          the ``-v`` log
     answers/raw/<stem>.delivery        the section 5.2 item 1 line
+    answers/raw/<stem>.ahlog           the per-attempt AH_LOG_FILE of `ah` (its -v delivery lines)
     answers/raw/<stem>.meta.json       argv, timings, prompt digests (tool sidecar)
     answers/raw/<stem>.check.json      the section 5.2 hard checks (tool sidecar)
     submission-log.tsv                 section 6, 21 columns, append-only
@@ -312,6 +313,7 @@ class Layout:
         return {"answer": base.with_name(base.name + ".md"),
                 "stderr": base.with_name(base.name + ".stderr"),
                 "delivery": base.with_name(base.name + ".delivery"),
+                "ahlog": base.with_name(base.name + ".ahlog"),
                 "meta": base.with_name(base.name + ".meta.json"),
                 "check": base.with_name(base.name + ".check.json")}
 
