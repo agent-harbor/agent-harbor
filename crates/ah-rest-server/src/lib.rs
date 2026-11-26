@@ -95,6 +95,7 @@ pub mod extras_entitlement;
 pub mod feedback_channels;
 pub mod feedback_relay;
 pub mod fleet_assignment;
+pub mod fleet_balance;
 pub mod fleet_feed;
 pub mod fleet_upstream;
 pub mod gateway_event_ingest;

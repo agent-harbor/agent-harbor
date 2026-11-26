@@ -40,6 +40,7 @@
 //! and every caller stay as they are.
 
 mod adapter_store;
+pub(crate) mod fts_lookup;
 pub(crate) mod fts_segments;
 pub(crate) mod fts_session_index;
 pub(crate) mod fts_sessions;

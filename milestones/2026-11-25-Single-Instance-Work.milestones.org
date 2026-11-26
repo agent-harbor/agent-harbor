@@ -214,29 +214,73 @@
 
 ** RA-M1b: Only the daemon writes daemon.sqlite
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The wrapper registers and updates its session through the daemon's socket. Its own pool (=run_sessions.rs:363=, up to 10 connections, plus =state.db=) is opened only when the daemon cannot be reached, with 1 connection, and is closed when idle.
-    - [ ] The proxy's account-limit observations go to the daemon (=llm-api-proxy/src/account_limits.rs:141-190=). The daemon de-duplicates them per account and window.
-    - [ ] The proxy's other writes go to the daemon too: the session account ledger (=SessionAccountLedger::open=, =llm-api-proxy/src/rate_limit_wait.rs:258=, a full writable pool today). The proxy runs no migrations: =NotificationStore::open_at_url= (=notification_injection/mod.rs:477=) migrates idempotently from the proxy today. (The audit missed both; ra-db-routing found them, 2026-11-25.)
-    - [ ] What the proxy still reads (the cached windows behind =exhausted_window=, =DaemonDatabaseSink::latest_windows=; =MonitorPresence::open_read_only=, =monitor_bootstrap.rs:569=) is read through one read-only connection (=SQLITE_OPEN_READONLY=, a pool of 1), not the sink's writable pool. No daemon read route for the windows is planned in this milestone; RA-M7 removes these reads.
-    - [ ] With no foreign writer left, =account_limit_changes.rs= is notified by the daemon's own writes, and its 1 s =data_version= poll is removed.
-    - [ ] The monitor's presence (=agent_session_presence.rs:64=) is sent to the daemon, which keeps it in memory and persists it on change.
+    Landed in four slices on 2026-11-26 (=ra-db-routing@agent-upgrades=): S1 6abd9f470491, S2 d0b674f8f7e0,
+    S3 3f9ff0ba2dc7, S3b 7a6d7a7a4255, S4 (S4a, S4b, S4c) 73d4702ccb4a. Every route keeps its fallback: the
+    wrapper, the proxy and the commands write the file themselves only when no daemon performs the write (none
+    runs, an older one that cannot decode the request, one for another database).
+    - [X] The wrapper registers and updates its session through the daemon's socket (S2: =ControlRequest::SessionWrite=,
+      =daemon/session_writer.rs=, =session_write.rs=; S1: the notification channel opens nothing until it writes,
+      =NotificationStore::lazy_at_url=). Its own pool is opened only when the daemon cannot be reached, with at most
+      two connections (the held-name check holds one while it reads on another, not the one of the brief), none kept
+      idle (5 s). The launch's account-affinity pool keeps none either (=LaunchAccountAffinity::open=), which
+      =descriptors.sh= found.
+    - [X] The proxy's account-limit observations go to the daemon (S3: a host launch mints the limit-ingest capability,
+      =AccountLimitsSink::HostViaDaemon=, =DaemonIngestSink=; no capability, the previous direct sink). The store
+      de-duplicates them per account and window (=record_observation=: equal values within the reset tolerance and
+      =HISTORY_DEDUP_PERIOD_MS=), so ten proxies' identical readings are one history row. AL22 breakage reporting
+      works on both routes.
+    - [X] The proxy's session account ledger goes through the daemon (S3b: =session_ledger_wire.rs=; the same
+      =SessionWrite= request, a =ledger_version= payload) and opens its own pool only on a first direct write.
+    - [X] What the proxy still reads (the cached windows behind =exhausted_window=, =latest_windows=) is read through
+      one read-only connection, a pool of 1 (S3: =open_sqlite_read_only_with_max=).
+    - [X] With no foreign writer left, the account-limits watcher's 1 s =data_version= poll is removed on SQLite (S4b:
+      the daemon's ingest and its commands announce through a notifying store; the PostgreSQL watcher stays for hub
+      mode, where other processes write the tables). The foreign writers that were left are routed (S4c: =ah credentials
+      usage refresh= and =verify= record through the daemon).
+    - [X] (Added) A gate refusal is a denial, not a fallback (S4a): the control socket's refusal of a sandboxed peer's
+      =QueueWrite=, =SessionWrite= or ledger write is a typed failure no client answers by writing the file. The
+      direct writes that remain while a daemon answers are version skew (=wrong_database=, =unsupported_version=,
+      =unsupported=, =not_admitted=) and =unavailable=; RA-M7's timed poll covers them
+      (=specs/Agent-Notification-Channel.md=). The sandbox half, a path that did not exist when a Linux sandbox started
+      cannot be hidden, is recorded in
+      =issues/2026-11-26-a-sandboxed-peer-the-control-socket-gate-refuses-writes-the-queue-and-session-registry-itself.org=
+      (owner: the Linux sandbox profile).
+    - [ ] Moved to RA-M7b (ra-db-routing): the proxy runs no migrations (=NotificationStore::open_at_url=,
+      =notification_injection/mod.rs:477=, and the ledger's first direct open still migrate), and
+      =MonitorPresence::open_read_only= / the injection queue read through one read-only connection. Also RA-M7b:
+      the reads the wrapper still makes (the rate-limit wait gate's read of the durable log, the queue's own reads
+      such as =publish_finished='s retraction lookup) open the file when a notification that needs them is
+      published; reads have no daemon route yet.
+    - [ ] Moved to RA-M7a (ra-cli-start): the monitor's presence (=agent_session_presence.rs:64=) is the open connection.
 
 *** Verification
     - test_name: a_session_holds_no_daemon_db_connection_while_the_daemon_runs
-      description: With the daemon up, an `ah claude` session (stand-in agent) has no file descriptor on daemon.sqlite or its WAL in the outer wrapper, the inner wrapper or the supervisor, and its proxy has none opened for writing (the access mode in /proc/<pid>/fdinfo is O_RDONLY). RA-M7 extends this to no descriptor in the proxy.
-      status: pending
+      description: With the daemon up, an `ah claude` session (stand-in agent) has no file descriptor on daemon.sqlite or its WAL in the outer wrapper, the inner wrapper or the supervisor (=bench/idle-sessions/descriptors.sh=; the daemon and the proxy are excluded). The proxy's own descriptors are RA-M7b's: it still opens the file for its notification cursor until then, and the check is extended to it there.
+      status: passed
+      note: nixos-ci-bare-002, 2026-11-26, a build of S2: "ok: 3 wrapper process(es) hold no descriptor on daemon.sqlite". It failed first on the inner wrapper (the launch's affinity pool, since fixed). The launch that starts the daemon registers before it answers and writes directly (the fallback), so the script starts the daemon first.
     - test_name: a_session_registers_when_the_daemon_is_down
       description: With no daemon, a session registers through the fallback pool, and the daemon adopts it on start.
-      status: pending
+      status: passed
+      note: the =run_sessions= tests write the registry directly (no daemon in them); =session_progress::lazy_open_tests::a_channel_with_no_daemon_migrates_and_writes_the_file_itself=; =limit_write::with_no_daemon_the_command_records_the_file_itself=; the daemon adopts the rows at its start by its startup reconciliation, not tested here.
     - test_name: account_limit_observations_of_one_account_are_one_write
       description: 10 proxies report the same account's windows; the daemon commits each distinct window once.
+      status: passed
+      note: =ah-local-db/tests/account_limit_changes.rs= (the daemon's store: ten identical readings with ten observation ids are one history row and one latest row).
+    - test_name: a_gate_refusal_does_not_reach_the_file
+      description: A real sandboxed peer's =QueueWrite= and =SessionWrite= never reach the daemon's writers, and the reply is not one a client answers by writing the file.
+      status: passed
+      note: =ah-server/tests/control_plane_write_gate.rs=, =control_plane_steering_gate.rs=; =ah-notification-routing/tests/queue_forward.rs= (=a_failed_daemon_write_is_not_retried_directly=).
+
+    - test_name: the_idle_bench_and_descriptors_on_a_pin_with_s2_to_s4
+      description: the wrappers' and the proxies' descriptors, wakeups and CPU at 1, 10 and 50 idle sessions and with =LOAD=1=, before (35c3558425 / fe5e577700) and after, and =bench/idle-sessions/descriptors.sh= with the bench daemon up, on a pin that contains S2 to S4 (73d4702ccb4a), on xps-nixos; then on a real host after the deploy.
       status: pending
+      note: =ah-redundancy-audit= builds ah-release at 73d4702ccb4a (2026-11-26) and sends the tables.
 
 ** RA-M2: A short-lived =ah= costs only what it does
    :PROPERTIES:

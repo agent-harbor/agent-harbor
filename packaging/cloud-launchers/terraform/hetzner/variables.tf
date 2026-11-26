@@ -142,7 +142,7 @@ variable "custom_key_file" {
 variable "database_backend" {
   type        = string
   default     = "sqlite"
-  description = "AH_DATABASE_BACKEND: the hub's database, sqlite or postgresql, written to /etc/ah/hub-launcher.env at first boot. PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance PostgreSQL and the hub fail to start."
+  description = "AH_DATABASE_BACKEND: the hub's database, sqlite or postgresql, written to /etc/ah/hub-launcher.env at first boot. PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance the boot-time selection refuses PostgreSQL and the hub does not start (the refusal is on the serial console)."
   validation {
     condition     = contains(["sqlite", "postgresql"], var.database_backend)
     error_message = "database_backend is sqlite or postgresql."

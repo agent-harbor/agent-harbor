@@ -48,7 +48,7 @@ ah-local-db = { workspace = true }
 ah-named-starting-points = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
-ah-session-view = { workspace = true }
+ah-session-subset = { workspace = true }
 # NSP4: contracted images are built by the local image adapter.
 ah-starting-point = { workspace = true }
 # Locates `ah-materializer-conformance`, the suite's runner built by

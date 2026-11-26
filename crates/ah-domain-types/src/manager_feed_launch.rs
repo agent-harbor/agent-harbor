@@ -42,6 +42,12 @@ use serde_json::Value;
 /// The `settings` key the Manager host names a baseline launch with.
 pub const SETTING_MANAGER_FEED: &str = "managerFeed";
 
+/// The variable every process of a seeded Manager learns its part from:
+/// `baseline` for S, `event` for a fork the host starts at an event,
+/// `operator` for the fork the terminal is attached to
+/// (`specs/Manager-Agent.md` § "The seed script").
+pub const MANAGER_FORK_ROLE_ENV: &str = "AH_MANAGER_FORK_ROLE";
+
 /// Which process of a baseline conversation a launch is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagerFeedLaunchKind {
@@ -126,7 +132,12 @@ fn is_env_name(name: &str) -> bool {
 }
 
 impl ManagerLaunchConfig {
-    fn from_value(value: &Value) -> Result<Self, ManagerFeedLaunchError> {
+    /// The configuration from its JSON form (`launchConfig`), validated.
+    ///
+    /// # Errors
+    ///
+    /// The part that is not usable ([`ManagerFeedLaunchError::InvalidLaunchConfig`]).
+    pub fn from_value(value: &Value) -> Result<Self, ManagerFeedLaunchError> {
         let bad = |what: &'static str| ManagerFeedLaunchError::InvalidLaunchConfig(what);
         let object = value.as_object().ok_or(bad("must be an object"))?;
         for key in object.keys() {
@@ -184,7 +195,8 @@ impl ManagerLaunchConfig {
         })
     }
 
-    fn to_value(&self) -> Value {
+    /// Its JSON form (`launchConfig`).
+    pub fn to_value(&self) -> Value {
         let mut value = serde_json::json!({});
         if let Some(workdir) = &self.workdir {
             value["workdir"] = Value::String(workdir.to_string_lossy().into_owned());

@@ -2718,6 +2718,33 @@ retention_hours = 24
 max_total_size = "1GB"
 ```
 
+**Redirect log retention:**
+
+Until `output_dir`, `retention_hours` and `max_total_size` are honoured (M23; see "Not honoured
+yet" under the configuration reference), the guard writes each redirect log as
+`output-guard-<pid>-<millis>.log` in `/tmp`. `<pid>` is the process that wrote it, the log's
+_writer_: the `ah` process hosting the agent. Unbounded, these logs filled hosts' disks: a single
+live log reached 9.3 GB, and one host held 92 GB of logs whose writers were gone
+(`issues/2026-11-20-output-guard-redirect-files-grow-without-limit-in-a-hard-coded-tmp-and-are-never-removed.org`).
+Three rules bound them (`ah_output_guard::retention`):
+
+1. **Each log is capped**, at 64 MiB by default (`max_redirect_file_bytes`). The log is written in
+   two halves: when the current half is full it moves to `<log>.1`, discarding the half before it,
+   and a new half starts with a marker line saying so. The log therefore always ends with the
+   command's latest output; the summary's head lines keep its start.
+2. **A writer that exits normally removes its logs** (an exit handler: returning from `main` or
+   calling `exit`). A log must outlive its command, since the agent is told to read it, but
+   nothing reads it once its writer is gone.
+3. **A dead writer's logs are swept** by the next guard that starts a log in the same directory. A
+   writer is dead when its pid no longer exists (`kill(pid, 0)` fails with `ESRCH`; another
+   user's live process answers `EPERM` and counts as live). Of each dead writer's logs, the sweep
+   keeps the newest, for diagnosing the death, until it is a day old by its last write, and
+   removes the others at once. Logs of live writers are never touched.
+
+A writer that aborts or is killed runs no exit handler, so its last log is what remains for
+diagnosis, within the cap. A dead writer whose pid was reused looks live until that process ends
+too. Where neither `kill(pid, 0)` nor `atexit` exists (Windows), only the cap applies.
+
 ### Agent Loop Detector
 
 Beyond OS-level hangs, agents can get stuck in **behavioral loops**: repeatedly trying the same failing approach, reading the same files, or running the same tests.
@@ -3777,7 +3804,8 @@ silently accepted:
 - `[anti_halting.output_guard]` `enabled`, `output_dir`, `warn_patterns`,
   `immediate_redirect_patterns`, `retention_hours`, `max_total_size`: the output guard's
   redirection and retention, `milestones/Agent-Anti-Halting.status.md` M23 — the live monitor only
-  observes output;
+  observes output, and its redirect logs follow the fixed rules of § "Output Guard" → "Redirect
+  log retention";
 - `[anti_halting.diagnostics] freeze_before_capture`: a Linux cgroup v2 operation, Agent
   Notification Channel M13; it does not apply on macOS (logged at debug level there);
 - `[anti_halting.diagnostic_agent]`: no milestone implements the diagnostic agent yet
