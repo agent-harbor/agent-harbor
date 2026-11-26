@@ -229,7 +229,7 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
   width.
 - **DASH-36** Maximizing animates the width in ≤ 150 ms and the reflow
   produces no intermediate frame with overlapping cards; the URL is unchanged
-  (WHOME-AREQ3). Under `prefers-reduced-motion` the change is instant.
+  (WHOME-AREQ3). With motion off (Design-System.md § Motion) the change is instant.
 - **DASH-37** The selected (route's) session card shows the selected style of
   DASH-24 in the grid as well; the nested-selected case highlights the
   ancestor card and expands it to show the row.
@@ -378,7 +378,7 @@ Implements [Adaptive Card Sizing](../../WebUI-PRD.md#adaptive-card-sizing),
 - **DASH-64** Motion: running dots pulse at the slower period of
   [WHOME-AREQ8](../../WebUI-PRD.md#whome-areq8-a-sidebar-row-is-a-pie-a-title-and-a-sub-session-count);
   activity rows scroll up in ≤ 200 ms; at most one pulsing element per card;
-  under `prefers-reduced-motion` nothing pulses, shimmers or slides.
+  with motion off (Design-System.md § Motion) nothing pulses, shimmers or slides.
 
 ## 7. Themes
 

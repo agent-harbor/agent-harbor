@@ -581,7 +581,11 @@ impl ManagerRunArgs {
     /// How the Manager launches under the workspace's repository LLM policy
     /// (`RAR-AREQ5`): on the workspace, or in manifest-only triage.
     async fn resolve_launch(&self, work_dir: &Path) -> anyhow::Result<ManagerLaunch> {
-        let credentials_config = crate::agent::repo_llm_policy::process_credentials_config()?;
+        let mut credentials_config = crate::agent::repo_llm_policy::process_credentials_config()?;
+        // A manifest-only triage binds the Manager's account here, through the
+        // launcher's selection, so it reads the operator's
+        // `[credentials.selection]` as a launch does (`MAS-INV7`).
+        credentials_config.selection = crate::agent::credential_selection::configured_selection();
         crate::agent::repo_llm_policy::resolve_manager_launch(
             work_dir,
             &credentials_config,
@@ -595,7 +599,9 @@ impl ManagerRunArgs {
     ///
     /// In manifest-only triage the Manager runs in place in a fresh directory
     /// holding only the workspace manifest — no member working tree — on the
-    /// account `[manager_agent.llm-policy]` permits.
+    /// account `[manager_agent.llm-policy]` permits that
+    /// [`crate::agent::repo_llm_policy::resolve_manager_launch`] chose under
+    /// the concurrency bound and the admission gate.
     pub(crate) fn manager_agent_command(
         &self,
         prompt: &str,

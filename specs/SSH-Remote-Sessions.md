@@ -77,18 +77,21 @@ cells and the claude marker cell exercised, 9 real-agent cells returning
 with their tracked skip). The macOS cursor, goose, codex and grok ACP cells
 pass with the connect-log check too (m3, 2026-11-18;
 `e2e_grok_question_round_trip` took its own tracked skip on the ACP client
-watchdog, as before). Not yet done: the refusal for processes outside both
-shims (the static grok, which stays gated on Linux, and images that drop the
-preload, such as SIP-protected macOS binaries), qwen on Linux (outside the
-external sandbox its cell failed twice on 2026-11-25 on refused connects to
-the second address of a DashScope host the launch-time resolution had not
-seen; the native shim now also redirects every address a routed host
-resolves to in the agent's own process (host rules,
-[LLM-Request-Capture.md](LLM-Request-Capture.md) § Transparent
-interpose/MITM path), and with it the cell, gate opened locally, passed
-three runs out of three outside the sandbox and one inside it, with both
-DashScope addresses redirected; its gate is not yet opened in the tree), and
-the per-agent runs for the other agents and for claude on macOS; the issue
+watchdog, as before). On Linux the gate is also open for the qwen ACP
+launch (`nixos-ci-bare-001`, 2026-11-25): outside the external sandbox its
+marker cell had failed twice on refused connects to the second address of a
+DashScope host the launch-time resolution had not seen; the native shim now
+also redirects every address a routed host resolves to in the agent's own
+process (host rules, [LLM-Request-Capture.md](LLM-Request-Capture.md)
+§ Transparent interpose/MITM path), and with it the cell passed three runs
+out of three outside the sandbox and three out of three inside it, the
+sandbox's hosts file naming both DashScope addresses (their order swapped on
+one run), with every DashScope connect redirected and none refused;
+`e2e_qwen_question_round_trip` ran inside it with every connect redirected
+and took its tracked skip on a question-registry refusal the issue records. Not yet done: the
+refusal for processes outside both shims (the static grok, which stays gated
+on Linux, and images that drop the preload, such as SIP-protected macOS
+binaries), and the per-agent runs for the other agents and for claude on macOS; the issue
 records each reason. Each `remote_agent_matrix` cell that runs a real
 third-party agent reaches the scripted model backend through the production
 transparent request capture: the capture wrapper's connect redirect and its

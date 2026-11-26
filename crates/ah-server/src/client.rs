@@ -417,6 +417,20 @@ pub fn production_spawn(
         spawn_env: prepared.env,
         ..opts.clone()
     };
+    // On Linux the daemon runs in a user unit of its own, which carries its
+    // memory limit, rather than in this process's cgroup (PMB-AREQ4,
+    // `crate::daemon_placement`). Readiness is then observed by PID-file
+    // polling: the readiness pipe does not cross `systemd-run`.
+    if crate::daemon_placement::start(&crate::daemon_placement::DaemonSpawn {
+        pid_file: &opts.pid_file_path,
+        args: &opts.spawn_args,
+        env: &opts.spawn_env,
+        exact_env: prepared.exact_env,
+    })?
+    .is_some()
+    {
+        return Ok(None);
+    }
     // Establish a readiness channel and hand its token to the daemon via the
     // environment. Best-effort: if channel creation fails, spawn without it
     // and let the caller fall back to PID-file polling.

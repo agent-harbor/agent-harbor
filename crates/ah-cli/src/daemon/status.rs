@@ -115,6 +115,12 @@ pub enum StatusOutcome {
         fleet: Option<RestEndpoint>,
         acp_sock: Option<PathBuf>,
         task_manager_sock: Option<PathBuf>,
+        /// An `AH_HOME` daemon's `run/task-manager/` socket, which a current
+        /// client tries first (`specs/Auto-Daemonization.md` AD-AREQ10).
+        task_manager_run_sock: Option<PathBuf>,
+        /// Why such a daemon serves no `run/task-manager/` socket: its
+        /// directory was refused (AD-AREQ10).
+        task_manager_run_sock_problem: Option<String>,
         uptime_ms: u128,
         /// Which build the daemon is and where it logs ([`DaemonFacts`]).
         daemon: Box<DaemonFacts>,
@@ -232,6 +238,8 @@ pub fn compute_status(path: &Path) -> StatusOutcome {
         fleet: parsed.fleet,
         acp_sock: parsed.acp_sock,
         task_manager_sock: parsed.task_manager_sock,
+        task_manager_run_sock: parsed.task_manager_run_sock,
+        task_manager_run_sock_problem: parsed.task_manager_run_sock_problem,
         uptime_ms,
         daemon: Box::new(DaemonFacts {
             version: parsed.version,
@@ -262,11 +270,13 @@ pub fn render_status(outcome: &StatusOutcome) -> (String, i32) {
             fleet,
             acp_sock,
             task_manager_sock,
+            task_manager_run_sock,
+            task_manager_run_sock_problem,
             uptime_ms,
             daemon,
         } => {
             let s = format!(
-                "running\npid={pid}\ncontrol_sock={}\nrest={}\nfleet={}\nacp_sock={}\ntask_manager_sock={}\nuptime={uptime_ms}\nversion={}\ncommit={}\nlog_file={}\n",
+                "running\npid={pid}\ncontrol_sock={}\nrest={}\nfleet={}\nacp_sock={}\ntask_manager_sock={}\ntask_manager_run_sock={}\ntask_manager_run_sock_problem={}\nuptime={uptime_ms}\nversion={}\ncommit={}\nlog_file={}\n",
                 control_sock.display(),
                 render_endpoint(rest),
                 render_endpoint(fleet),
@@ -275,6 +285,11 @@ pub fn render_status(outcome: &StatusOutcome) -> (String, i32) {
                     .as_ref()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default(),
+                task_manager_run_sock
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+                task_manager_run_sock_problem.as_deref().unwrap_or_default(),
                 daemon.version,
                 daemon.commit.as_deref().unwrap_or(NOT_REPORTED),
                 daemon.log_file.as_ref().map_or_else(
@@ -306,6 +321,8 @@ pub fn render_status_json_with(
             fleet,
             acp_sock,
             task_manager_sock,
+            task_manager_run_sock,
+            task_manager_run_sock_problem,
             uptime_ms,
             daemon,
         } => (
@@ -317,6 +334,8 @@ pub fn render_status_json_with(
                 "fleet": fleet,
                 "acp_sock": acp_sock,
                 "task_manager_sock": task_manager_sock,
+                "task_manager_run_sock": task_manager_run_sock,
+                "task_manager_run_sock_problem": task_manager_run_sock_problem,
                 "uptime_ms": uptime_ms,
                 "version": daemon.version,
                 "commit": daemon.commit,
@@ -451,6 +470,7 @@ mod tests {
             }),
             acp_sock: Some(PathBuf::from("/tmp/acp.sock")),
             task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
+            task_manager_run_sock: Some(PathBuf::from("/tmp/run/task-manager/task-manager.sock")),
             ..Default::default()
         };
         write_pid_file_atomic(&path, &contents).unwrap();
@@ -472,6 +492,9 @@ mod tests {
         assert!(text.contains("fleet=127.0.0.1:4433"));
         assert!(text.contains("acp_sock=/tmp/acp.sock"));
         assert!(text.contains("task_manager_sock=/tmp/task-manager.sock"));
+        // AD-AREQ10: an `AH_HOME` daemon's `run/task-manager/` socket, which a
+        // current client tries first, is shown beside the transition path.
+        assert!(text.contains("task_manager_run_sock=/tmp/run/task-manager/task-manager.sock\n"));
         assert!(text.contains("uptime="));
         assert_eq!(exit, 0);
 
@@ -481,6 +504,77 @@ mod tests {
         assert_eq!(parsed["status"], "running");
         assert_eq!(parsed["rest"]["port"], 3001);
         assert_eq!(parsed["fleet"]["port"], 4433);
+        assert_eq!(parsed["task_manager_sock"], "/tmp/task-manager.sock");
+        assert_eq!(
+            parsed["task_manager_run_sock"],
+            "/tmp/run/task-manager/task-manager.sock"
+        );
+    }
+
+    /// A daemon that predates AD-AREQ10, or one without its own `AH_HOME`,
+    /// names one task-manager socket: `task_manager_run_sock` prints empty and
+    /// is `null` in JSON, the way the other optional sockets are.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn status_of_a_daemon_without_a_run_socket_leaves_the_field_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alive.pid");
+        let contents = DaemonPidFile {
+            task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
+            ..pid_doc(std::process::id())
+        };
+        write_pid_file_atomic(&path, &contents).unwrap();
+        let outcome = compute_status(&path);
+        let (text, exit) = render_status(&outcome);
+        assert_eq!(exit, 0);
+        assert!(text.contains("task_manager_run_sock=\n"), "{text}");
+        let (json, _) = render_status_json(&outcome).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed["task_manager_run_sock"].is_null(), "{json}");
+    }
+
+    /// AD-AREQ10, the manager's ruling of 2026-11-25: a daemon whose
+    /// `run/task-manager/` directory was refused serves the transition path
+    /// alone and says why; `status` prints the reason after the run socket
+    /// (empty, and `null` in JSON, when there is none).
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn status_reports_why_a_daemon_serves_no_run_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alive.pid");
+        let reason = "refusing the task-manager socket directory /h/run/task-manager: its mode is 755, not 700";
+        let contents = DaemonPidFile {
+            task_manager_sock: Some(PathBuf::from("/h/task-manager.sock")),
+            task_manager_run_sock_problem: Some(reason.to_string()),
+            ..pid_doc(std::process::id())
+        };
+        write_pid_file_atomic(&path, &contents).unwrap();
+        let outcome = compute_status(&path);
+        let (text, exit) = render_status(&outcome);
+        assert_eq!(exit, 0);
+        assert!(
+            text.contains(&format!(
+                "task_manager_run_sock=\ntask_manager_run_sock_problem={reason}\n"
+            )),
+            "{text}"
+        );
+        let (json, _) = render_status_json(&outcome).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["task_manager_run_sock_problem"], reason, "{json}");
+
+        let fine = DaemonPidFile {
+            task_manager_sock: Some(PathBuf::from("/h/task-manager.sock")),
+            ..pid_doc(std::process::id())
+        };
+        write_pid_file_atomic(&path, &fine).unwrap();
+        let outcome = compute_status(&path);
+        let (text, _) = render_status(&outcome);
+        assert!(text.contains("task_manager_run_sock_problem=\n"), "{text}");
+        let (json, _) = render_status_json(&outcome).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed["task_manager_run_sock_problem"].is_null(), "{json}");
     }
 
     /// A PID file document for the fallback tests.

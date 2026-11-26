@@ -78,11 +78,56 @@ struct Daemon {
     child: Child,
     socket: PathBuf,
     lower: PathBuf,
+    /// The `Persistent` backstore root, for a daemon that keeps its store.
+    backstore: Option<PathBuf>,
+    restarts: u32,
     _dir: tempfile::TempDir,
+}
+
+/// Start `agentharborfs-daemon` serving `socket` over `lower`, persistent on
+/// `backstore` when one is given, and wait for its socket.
+fn spawn_daemon(
+    dir: &Path,
+    socket: &Path,
+    lower: &Path,
+    backstore: Option<&Path>,
+    generation: u32,
+) -> Child {
+    let log = fs::File::create(dir.join(format!("daemon-{generation}.log"))).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentharborfs-daemon"));
+    command.arg(socket).arg("--lower-dir").arg(lower);
+    if let Some(backstore) = backstore {
+        command
+            .arg("--backstore-mode")
+            .arg("Persistent")
+            .arg("--backstore-root")
+            .arg(backstore);
+    }
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .spawn()
+        .expect("spawn agentharborfs-daemon");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the daemon did not create its socket"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child
 }
 
 impl Daemon {
     fn start(tag: &str) -> Self {
+        Self::start_with(tag, false)
+    }
+
+    /// Start a daemon; with `persistent`, on a `Persistent` backstore under
+    /// the test's directory, so [`Daemon::restart`] reopens the same store.
+    fn start_with(tag: &str, persistent: bool) -> Self {
         let dir = tempfile::Builder::new()
             .prefix(&format!("agentharborfs-a2-{tag}-"))
             .tempdir()
@@ -90,33 +135,42 @@ impl Daemon {
         let lower = dir.path().join("workspace");
         fs::create_dir(&lower).unwrap();
         fs::write(lower.join("base.txt"), "baseline\n").unwrap();
+        let backstore = persistent.then(|| {
+            let backstore = dir.path().join("backstore");
+            fs::create_dir(&backstore).unwrap();
+            backstore
+        });
         let socket = dir.path().join("agentharborfs.sock");
-        let log = fs::File::create(dir.path().join("daemon.log")).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_agentharborfs-daemon"))
-            .arg(&socket)
-            .arg("--lower-dir")
-            .arg(&lower)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .expect("spawn agentharborfs-daemon");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !socket.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "the daemon did not create its socket"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let child = spawn_daemon(dir.path(), &socket, &lower, backstore.as_deref(), 0);
         // The canonical path: the daemon resolves request paths against it.
         let lower = fs::canonicalize(&lower).unwrap();
         Daemon {
             child,
             socket,
             lower,
+            backstore,
+            restarts: 0,
             _dir: dir,
         }
+    }
+
+    /// Stop this daemon and start a new one on the same lower directory
+    /// and backstore, serving a new socket. Only a persistent daemon keeps
+    /// its branches across this.
+    fn restart(&mut self) {
+        // Only the daemon this test started.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.restarts += 1;
+        let dir = self._dir.path().to_path_buf();
+        self.socket = dir.join(format!("agentharborfs-{}.sock", self.restarts));
+        self.child = spawn_daemon(
+            &dir,
+            &self.socket,
+            &self.lower,
+            self.backstore.as_deref(),
+            self.restarts,
+        );
     }
 
     fn connect(&self) -> AgentHarborFsClient {
@@ -490,6 +544,9 @@ fn a2_a_parent_may_delete_its_child_but_not_the_reverse() {
         "C's child D stays after C is deleted: {listed:?}"
     );
     assert!(!listed.contains(c), "C is deleted: {listed:?}");
+    // D1: D keeps C as its recorded parent after C is gone.
+    let d_record = launcher.branch_list().unwrap().into_iter().find(|x| &x.id == d).unwrap();
+    assert_eq!(d_record.parent_branch.as_deref(), Some(c.as_str()));
 }
 
 /// The uid and gid that decide permissions and ownership come from the
@@ -513,6 +570,130 @@ fn a2_permission_identity_comes_from_the_kernel() {
         report.get("gid").map(String::as_str),
         Some(me.gid.to_string().as_str()),
         "a created file is owned by the kernel's gid, not the claimed one"
+    );
+}
+
+/// The scope of a bound channel survives a daemon restart: the server
+/// records which bound channel created each branch and snapshot
+/// (`created_within`, `AgentHarborFS-Control-Messages.md` § Bound control
+/// channels) in the persistent store with the object itself
+/// (`AgentHarborFS-Persistence.md`). After a restart, a process the launcher
+/// binds to `B` again still reaches the child `C` and the snapshot `S` a
+/// process bound to `B` created before, and still not a sibling. Red before:
+/// the daemon kept those records in memory only, so after a restart `C` and
+/// `S` were outside `B`'s scope.
+#[test]
+fn a2_scope_survives_a_daemon_restart() {
+    let mut daemon = Daemon::start_with("restart-scope", true);
+    let mut launcher = daemon.connect();
+    let b = launcher.branch_create_blank(Some("b".into())).unwrap();
+    let sibling = launcher.branch_create_blank(Some("sibling".into())).unwrap();
+    let session = Session::spawn(&daemon, "create-child", &[]);
+    launcher.branch_bind(&b.id, Some(session.pid())).unwrap();
+    let report = session.go();
+    let c = report.get("c").cloned().expect("the helper reports C");
+    let s = report.get("s").cloned().expect("the helper reports S");
+    drop(launcher);
+
+    daemon.restart();
+    let mut launcher = daemon.connect();
+    let listed: Vec<String> = launcher.branch_list().unwrap().into_iter().map(|x| x.id).collect();
+    assert!(
+        listed.contains(&c) && listed.contains(&b.id),
+        "the persistent store keeps B and C: {listed:?}"
+    );
+    let session = Session::spawn(
+        &daemon,
+        "reach-child-after-restart",
+        &[("c", &c), ("s", &s), ("sibling", &sibling.id)],
+    );
+    launcher.branch_bind(&b.id, Some(session.pid())).unwrap();
+    session.go();
+}
+
+/// `branch.list` and `snapshot.list` answer at the version they were asked
+/// (`AgentHarborFS-Control-Messages.md` § Versioning): version 1 in the
+/// layout every older client decodes, version 2 with the genesis facts, an
+/// unknown version with an error. A snapshot whose source branch was
+/// deleted is listed as an orphan: the one a live branch was made from,
+/// and the one no branch was made from, which stays as an explicit
+/// snapshot (`AgentHarborFS-Snapshots-and-Branching.md`, Branch
+/// Identification). Red before: one layout for every version, which an
+/// older client could not decode, and no orphan flag on the wire.
+#[test]
+fn wa3b_lists_answer_at_the_version_asked() {
+    let daemon = Daemon::start("list-versions");
+    let mut launcher = daemon.connect();
+    let b = launcher.branch_create_blank(Some("b".into())).unwrap();
+    let s1 = launcher.snapshot_create(Some("s1".into()), Some(b.id.clone())).unwrap();
+    let s2 = launcher.snapshot_create(Some("s2".into()), Some(b.id.clone())).unwrap();
+    let c = launcher.branch_create(&s1.id, Some("c".into())).unwrap();
+
+    // Version 1: the original layout, no genesis facts.
+    match launcher.send_request(Request::branch_list()).unwrap() {
+        Response::BranchList(list) => assert!(
+            list.branches.iter().any(|x| x.id == c.id.as_bytes()),
+            "a v1 list lists C"
+        ),
+        other => panic!("branch.list v1 must answer BranchList, got {other:?}"),
+    }
+    match launcher.send_request(Request::snapshot_list()).unwrap() {
+        Response::SnapshotList(list) => assert_eq!(list.snapshots.len(), 2),
+        other => panic!("snapshot.list v1 must answer SnapshotList, got {other:?}"),
+    }
+    // An unknown version is refused, not answered in some layout.
+    for request in [
+        Request::BranchList(b"3".to_vec()),
+        Request::SnapshotList(b"3".to_vec()),
+    ] {
+        match launcher.send_request(request).unwrap() {
+            Response::Error(err) => assert!(
+                String::from_utf8_lossy(&err.error).contains("version"),
+                "the refusal names the version"
+            ),
+            other => panic!("an unknown version must be refused, got {other:?}"),
+        }
+    }
+
+    // Version 2 (what the client asks): C's parent is B.
+    let c_record = launcher.branch_list().unwrap().into_iter().find(|x| x.id == c.id).unwrap();
+    assert!(c_record.genesis_reported);
+    assert_eq!(c_record.parent_branch.as_deref(), Some(b.id.as_str()));
+    let snapshots = launcher.snapshot_list().unwrap();
+    for snapshot in &snapshots {
+        assert!(snapshot.genesis_reported);
+        assert_eq!(snapshot.source_branch.as_deref(), Some(b.id.as_str()));
+        assert!(!snapshot.orphaned, "B is live: {snapshot:?}");
+    }
+
+    // Deleting B leaves both snapshots, as orphans: s1 for C, s2 because
+    // nothing deletes an explicit snapshot but `snapshot.delete`.
+    launcher.branch_delete(&b.id, false).unwrap();
+    let snapshots = launcher.snapshot_list().unwrap();
+    for id in [&s1.id, &s2.id] {
+        let snapshot = snapshots
+            .iter()
+            .find(|x| &x.id == id)
+            .unwrap_or_else(|| panic!("snapshot {id} stays after its branch is deleted"));
+        assert!(
+            snapshot.orphaned,
+            "its source branch is deleted: {snapshot:?}"
+        );
+        assert_eq!(snapshot.source_branch.as_deref(), Some(b.id.as_str()));
+    }
+    let c_record = launcher.branch_list().unwrap().into_iter().find(|x| x.id == c.id).unwrap();
+    assert_eq!(c_record.parent_branch.as_deref(), Some(b.id.as_str()));
+
+    // C was the last branch made from s1: deleting it releases s1; s2 stays.
+    launcher.branch_delete(&c.id, false).unwrap();
+    let ids: Vec<String> = launcher.snapshot_list().unwrap().into_iter().map(|x| x.id).collect();
+    assert!(
+        !ids.contains(&s1.id),
+        "s1 goes with its last dependent: {ids:?}"
+    );
+    assert!(
+        ids.contains(&s2.id),
+        "s2 stays as an explicit snapshot: {ids:?}"
     );
 }
 
@@ -964,6 +1145,36 @@ fn a2_helper_process() {
                 "own_branch_immutable",
             );
             report("d", &d.id);
+        }
+        "create-child" => {
+            let mut client = connect(&socket, None);
+            let s = client.snapshot_create(Some("s".into()), None).expect("snapshot B");
+            let c = client.branch_create(&s.id, Some("c".into())).expect("create C");
+            report("c", &c.id);
+            report("s", &s.id);
+        }
+        "reach-child-after-restart" => {
+            let mut client = connect(&socket, None);
+            let branches: Vec<String> =
+                client.branch_list().unwrap().into_iter().map(|b| b.id).collect();
+            assert!(
+                branches.contains(&arg("c")),
+                "C, created within B, is in B's scope after the restart: {branches:?}"
+            );
+            assert!(
+                !branches.contains(&arg("sibling")),
+                "the sibling is not: {branches:?}"
+            );
+            let snapshots: Vec<String> =
+                client.snapshot_list().unwrap().into_iter().map(|s| s.id).collect();
+            assert!(
+                snapshots.contains(&arg("s")),
+                "S, taken within B, is in B's scope after the restart: {snapshots:?}"
+            );
+            client
+                .branch_create(&arg("s"), None)
+                .expect("B still branches its own snapshot");
+            client.branch_delete(&arg("c"), false).expect("B still deletes its child C");
         }
         "claim-another-uid" => {
             let me = ProcessConfig::current_process().unwrap();
