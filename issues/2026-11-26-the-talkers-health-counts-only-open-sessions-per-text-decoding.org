@@ -1,0 +1,28 @@
+#+TITLE: The talker's =/health= counts only open sessions per text decoding, so it cannot show afterwards that greedy sessions ran
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =agents=, =PoC/voice-mode/talker/server.py= (=/health= =text_decoding.sessions=)
+  :area: PoC/voice-mode/talker/server.py
+  :END:
+
+* Observed
+
+  =/health='s =text_decoding.sessions= counts the sessions open right now, per
+  decoding. Read between sessions it always shows 0 for each. The only record
+  that a session ran greedy is its own =session.updated= echo, which the
+  client must capture.
+
+* Expected
+
+  =/health= also reports a running count of sessions served per decoding since
+  the server started, so an operator or a checker can confirm from the server
+  that the greedy sessions it expected actually ran.
+
+* Evidence
+
+  - The C9 nudging study's M12 cell (2026-11-26) read =/health= before each
+    session and saw =greedy: 0= every time. Only the =session.updated= echoes
+    show that all 24 sessions ran greedy.
