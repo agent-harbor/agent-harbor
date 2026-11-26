@@ -152,3 +152,14 @@ def test_vuc_d1_a_verdict_before_any_update_still_carries_the_brief(tmp_path):
         assert BRIEF.strip() in prompt and prompt.index(BRIEF.strip()) < prompt.index("final verdict")
     finally:
         brain.stop()
+
+
+def test_vuc_d1_the_brain_keeps_the_voices_promise_and_the_verdict_lists_what_stayed_open():
+    """Question 5, S3 (ii) (the operator, 2026-11-26): a "let me check" is a
+    promise the thinking assistant keeps; what it could not find is open."""
+    assert "Let me check" in brain_py.CALL_BRIEF and "must answer" in brain_py.CALL_BRIEF
+    prompt = brain_py.verdict_prompt([{"role": "user", "turn": 1, "text": "Has it merged?"}], [],
+                                     [{"turn": 1, "question": "Has it merged?"}])
+    assert "Promised on the call and not answered" in prompt and "turn 1: Has it merged?" in prompt
+    # Without open items the prompt says so.
+    assert "(none)" in brain_py.verdict_prompt([], [], [])

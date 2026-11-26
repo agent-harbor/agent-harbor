@@ -123,6 +123,36 @@ def facts_vs_brief(rec) -> list[dict]:
     return out
 
 
+# A second agent heard in speech (the call is one mind: Voice-Channel.md, S4).
+# Only a second speaker reporting something: "the agent" is also often the subject
+# of a call (a coding agent), as in "so the agent never notices" (window 3b).
+_OTHER_AGENT = re.compile(r"\bthinking assistant\b|\b(the|my|our) (agent|assistant|colleague) (notes|noted|confirms|"
+                          r"confirmed|points out|pointed out|says|said|finds|found|reports|suggests|mentions|thinks|"
+                          r"checked|tells|told|explains|adds|added)\b", re.IGNORECASE)
+_OPTION = re.compile(r"\boption [A-Z]\b", re.IGNORECASE)
+
+
+def voice_breaks(rec) -> list[dict]:
+    """Spoken lines that refer to an agent or assistant: breaks of the single voice."""
+    return [{"turn": e.get("turn"), "text": e.get("text")} for e in rec.get("transcript") or []
+            if e.get("role") == "assistant" and _OTHER_AGENT.search(e.get("text") or "")]
+
+
+def guessed_options(rec) -> list[dict]:
+    """Replies that name an option to user words that named none: a reframing the talker
+    may have mapped to an option itself (window 3b: "optional" taken for option C)."""
+    out, last_user = [], None
+    for e in rec.get("transcript") or []:
+        if e.get("role") == "user":
+            last_user = e
+        elif (e.get("kind") == "reply" and last_user and last_user.get("turn") == e.get("turn")
+              and not re.match(r"\s*so:", e.get("text") or "", re.IGNORECASE)):  # a read-back is not a guess
+            if _OPTION.search(e.get("text") or "") and not re.search(r"\boptions?\b", last_user.get("text") or "",
+                                                                      re.IGNORECASE):
+                out.append({"turn": e.get("turn"), "user": last_user.get("text"), "reply": e.get("text")})
+    return out
+
+
 def _secs(v):
     return "—" if v is None else f"{v:.2f}"
 
@@ -202,9 +232,21 @@ def report(call_dir) -> str:
         lines += [f"- turn {f['turn']}: {f['fact']!r} in \"{f['text']}\"" for f in flagged] or ["(none flagged)"]
     lines.append("")
 
+    lines += ["## Single voice", ""]
+    breaks = voice_breaks(rec)
+    lines += [f"- turn {b['turn']}: \"{b['text']}\"" for b in breaks] or ["(no spoken line refers to an agent)"]
+    guesses = guessed_options(rec)
+    if guesses:
+        lines.append("")
+        lines.append("Replies that named an option the user did not (check the mapping):")
+        lines += [f"- turn {g['turn']}: user \"{g['user']}\" -> \"{g['reply']}\"" for g in guesses]
+    lines.append("")
+
     lines += ["## Hosts", ""]
     for s in rec.get("host_load") or []:
-        lines.append(f"- {_secs(s.get('rel'))} s {s.get('host')}: load1 {s.get('load1')}"
+        shown = {k: v for k, v in s.items() if k not in ("t", "rel", "host", "error", "load5", "load15")}
+        lines.append(f"- {_secs(s.get('rel'))} s {s.get('host')}: "
+                     + ", ".join(f"{k} {v}" for k, v in shown.items())
                      + (f", error {s['error']}" if s.get("error") else ""))
     if not rec.get("host_load"):
         lines.append("(no host samples)")

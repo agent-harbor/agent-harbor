@@ -134,7 +134,7 @@ def test_the_situation_record_is_the_sessions_question_with_its_context(tmp_path
     root = snapshot(tmp_path)
     session = bfs.find_session(bfs.parse_harvest(HARVEST), "host-a:ai:23")
     snap = bfs.Snapshot(root=root, repo="agent-harbor", revision="1541b88988d0", taken_at="2026-11-26T10:30:21Z",
-                        workspace="/home/u/ws")
+                        workspace="/home/u/ws", branch="llm-ha")
     record = bfs.situation(session, session.questions[0], snap, kind="call_request")
     assert record["kind"] == "call_request" and record["urgency_reason"] is None
     inp = record["input"]
@@ -143,7 +143,8 @@ def test_the_situation_record_is_the_sessions_question_with_its_context(tmp_path
     assert inp["options"][0]["description"].startswith("Second login per account: The standby holds")
     assert inp["recommendation"]["option"] == "A"
     assert inp["sessions"][0]["state"] == "waiting on question FX-Q1"
-    assert inp["repos"] == [{"name": "agent-harbor", "head": "1541b88988d0",
+    # The branch is given, so the writer never has to guess it (window 3a: it wrote "main").
+    assert inp["repos"] == [{"name": "agent-harbor", "branch": "llm-ha", "head": "1541b88988d0",
                              "note": "read-only snapshot of /home/u/ws, taken 2026-11-26T10:30:21Z"}]
     assert any(log["source"] == "specs/Proxy.md, FX-Q1: standby logins" for log in inp["logs"])
     # The other question the session waits on is context, not this call's decision.
@@ -160,7 +161,7 @@ def test_the_brief_is_written_with_plain_words_first_and_a_summary_that_leads_wi
     from llm import Client
 
     replies = [
-        json.dumps({"title": "Standby logins", "situation": "FX-Q1 asks how the standby proxy gets logins.",
+        json.dumps({"title": "Call Brief: Standby logins", "situation": "FX-Q1 asks how the standby proxy gets logins.",
                     "questions": [{"question": "How should the standby get logins?",
                                    "options": [{"label": "A", "description": "Second login per account."},
                                                {"label": "B", "description": "Shadow copy."}],
@@ -188,6 +189,8 @@ def test_the_brief_is_written_with_plain_words_first_and_a_summary_that_leads_wi
     record = bfs.situation(session, session.questions[0], snap)
     written = bfs.write(Client(transport=transport), record, "call_request", count=lambda s: len(s.split()))
     assert len(sent) == 3 and replies == []
+    # Window 3a: the model's title began "Call Brief:", and the template adds its own.
+    assert written.markdown.startswith("# Call brief: Standby logins\n")
     assert written.markdown.index("## In plain words") < written.markdown.index("## Situation")
     assert written.summary.index("main login proxy") < written.summary.index("This call is about")
     assert written.within_limit

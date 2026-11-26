@@ -1,0 +1,178 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use ah_config_types::manager::ManagerSeedWatch;
+use ah_domain_types::manager_seed::{SeedCall, SeedHandoff, SeedScript, SeedStep};
+
+const S: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+const F: &str = "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa";
+
+fn seed(watches: bool) -> SeedAssembly {
+    SeedAssembly {
+        script: SeedScript {
+            version: 1,
+            agent: "claude".into(),
+            steps: vec![SeedStep {
+                text: None,
+                calls: vec![SeedCall {
+                    name: "Read".into(),
+                    input: serde_json::json!({"file_path": "/w/AGENTS.md"}),
+                }],
+            }],
+            handoff: SeedHandoff {
+                text: "Seeded.".into(),
+            },
+            watches: vec![],
+        },
+        system_prompt: "ROLE".into(),
+        allowed_tools: vec!["Read".into()],
+        watches: if watches {
+            vec![ManagerSeedWatch {
+                name: "fleet-events".into(),
+                command: "ah agent monitor".into(),
+                description: None,
+            }]
+        } else {
+            vec![]
+        },
+        env: BTreeMap::from([("PATH".into(), "/tools/bin".into())]),
+        operator_env: BTreeMap::from([("TMUX".into(), "/tmp/tmux-1/default,1,0".into())]),
+    }
+}
+
+fn resume(conversation: &str) -> Result<Vec<String>> {
+    Ok(vec!["--resume".into(), conversation.into()])
+}
+
+fn spec_of(args: &[String]) -> serde_json::Value {
+    let at = args.iter().position(|a| a == "--manager-feed").expect("a feed spec");
+    serde_json::from_str(&args[at + 1]).unwrap()
+}
+
+/// S starts non-interactively under its own id with the seed in its spec, the
+/// fixed first turn, the system prompt file and the git-status switch; the
+/// operator's variables are taken out of its environment.
+#[test]
+fn the_baseline_plays_the_seed_under_its_own_id() {
+    let plan = plan(
+        &seed(false),
+        Path::new("/home/op/dotfiles"),
+        Path::new("/state"),
+        S,
+        F,
+        &resume,
+    )
+    .unwrap();
+    let args = &plan.baseline.args;
+    assert_eq!(args[0], "claude");
+    assert!(args.contains(&"--non-interactive".to_string()));
+    let spec = spec_of(args);
+    assert_eq!(spec["role"], "baseline");
+    assert_eq!(spec["baseline_conversation"], S);
+    assert_eq!(spec["seed"]["steps"][0]["calls"][0]["name"], "Read");
+    let tail: Vec<&str> = args.iter().skip_while(|a| *a != "--").map(String::as_str).collect();
+    assert_eq!(
+        tail,
+        vec![
+            "--",
+            "--session-id",
+            S,
+            "--append-system-prompt-file",
+            "/state/manager-seed/4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f/system-prompt.md"
+        ]
+    );
+    assert!(args.contains(&SEED_START_PROMPT.to_string()));
+    assert_eq!(
+        plan.baseline.env_set["CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS"],
+        "1"
+    );
+    assert_eq!(plan.baseline.env_set[FORK_ROLE_ENV], "baseline");
+    assert_eq!(plan.baseline.env_remove, vec!["TMUX".to_string()]);
+    assert!(plan.baseline_ledger.ends_with("capture/baseline/synthesized-turns.jsonl"));
+}
+
+/// The operator's fork forks S under its own id, carries no seed, keeps the
+/// operator's variables and its role, and shares S's launch configuration.
+#[test]
+fn the_operator_fork_forks_the_seeded_baseline() {
+    let plan = plan(
+        &seed(false),
+        Path::new("/home/op/dotfiles"),
+        Path::new("/state"),
+        S,
+        F,
+        &resume,
+    )
+    .unwrap();
+    let args = &plan.fork.args;
+    assert!(!args.contains(&"--non-interactive".to_string()));
+    let spec = spec_of(args);
+    assert_eq!(spec["role"], "fork");
+    assert_eq!(spec["fork_conversation"], F);
+    assert!(spec.get("seed").is_none() || spec["seed"].is_null());
+    let tail: Vec<&str> = args.iter().skip_while(|a| *a != "--").map(String::as_str).collect();
+    assert_eq!(
+        &tail[..6],
+        &["--", "--resume", S, "--fork-session", "--session-id", F]
+    );
+    assert_eq!(plan.fork.env_set["TMUX"], "/tmp/tmux-1/default,1,0");
+    assert_eq!(plan.fork.env_set[FORK_ROLE_ENV], "operator");
+    assert_eq!(plan.fork.env_set["PATH"], "/tools/bin");
+    let cwd_at = args.iter().position(|a| a == "--cwd").unwrap();
+    assert_eq!(args[cwd_at + 1], "/home/op/dotfiles");
+}
+
+/// With watches, the fork's first message names each and says to re-arm it;
+/// without, the fork waits for the operator.
+#[test]
+fn watches_are_armed_through_the_forks_first_message() {
+    let with = plan(
+        &seed(true),
+        Path::new("/w"),
+        Path::new("/state"),
+        S,
+        F,
+        &resume,
+    )
+    .unwrap();
+    let message = watches_message(&seed(true)).unwrap();
+    assert!(message.contains("`ah agent monitor`") && message.contains("re-arm"));
+    assert!(with.fork.args.contains(&message));
+    let without = plan(
+        &seed(false),
+        Path::new("/w"),
+        Path::new("/state"),
+        S,
+        F,
+        &resume,
+    )
+    .unwrap();
+    assert!(watches_message(&seed(false)).is_none());
+    assert!(!without.fork.args.iter().any(|a| a.contains("Monitor")));
+}
+
+/// The ledger decides: a hand-off for S, a failure with its reason, or
+/// neither; records of other conversations are ignored.
+#[test]
+fn the_ledger_says_whether_the_seed_handed_off() {
+    let turn = format!(r#"{{"kind":"manager_seed_turn","conversation":"{S}","step":1}}"#);
+    let handoff = format!(r#"{{"kind":"manager_seed_handoff","conversation":"{S}","steps":1}}"#);
+    let failed = format!(
+        r#"{{"kind":"manager_seed_failed","conversation":"{S}","step":1,"call":1,"tool":"Read","reason":"tool_error","error":"File does not exist."}}"#
+    );
+    let other = format!(r#"{{"kind":"manager_seed_handoff","conversation":"{F}"}}"#);
+    assert_eq!(
+        seed_outcome(&format!("{turn}\n{handoff}\n"), S),
+        SeedOutcome::HandedOff
+    );
+    assert_eq!(
+        seed_outcome(&format!("{turn}\n{failed}\n"), S),
+        SeedOutcome::Failed("step 1 call 1 (Read): tool_error: File does not exist.".into())
+    );
+    assert_eq!(
+        seed_outcome(&format!("{turn}\n{other}\n"), S),
+        SeedOutcome::Unfinished
+    );
+    assert_eq!(seed_outcome("", S), SeedOutcome::Unfinished);
+}
