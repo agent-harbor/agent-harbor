@@ -1,117 +1,139 @@
-<!-- cspell:ignore runquota kappa uncited unscored -->
+<!-- cspell:ignore runquota kappa uncited unscored tokeniser -->
 <!-- markdownlint-disable MD013 -->
 
 # Scoring sheet (template)
 
 Fill-in template for [`protocol.md`](protocol.md) §5 (revised after
-[`protocol-review.md`](protocol-review.md)). **Do not fill in this file.** Copy the
-per-cell block (Part 2) into `scoring-results.md` once per cell, and the aggregate
-tables (Part 3) into `analysis.md` (M5). Every number cites its source: a blind
-answer id, a judge output, or a submission-log line.
+[`protocol-review.md`](protocol-review.md) and
+[`protocol-review-2.md`](protocol-review-2.md)). **Do not fill in this file.** The
+definitions of failure, cell failure and "unsupported" are protocol §5.2 items 2 to
+5, and nowhere else. Three places receive filled blocks, so that no judge sees a
+cell id beside a blind id (protocol §6):
+
+- `hard-checks.md`: Part 2a, once per cell, **by cell id**; judges never read it.
+- `scoring-results.md`: Part 2b, once per scored answer, **by blind id only**.
+- `analysis.md` (M5): the aggregate tables (Part 3), after a script has joined the
+  two through the private `answers/key.tsv` (cell to blind id).
+
+Every number cites its source: a blind answer id, a judge output, or a
+submission-log line.
 
 Codes: clusters `RQ` runquota-observation-store, `RS` rb-store-and-local-caching,
 `BP` bod-partner-finance, `LD2` and `LD3` the ladder rungs; formats `P` packed, `F`
 files, `Z` zip; services `CG` ChatGPT Pro Extended, `GM` Gemini Deep Think; reps
-`r1`, `r2`. A **block** is one cluster on one service (3 per service).
+`r1`, `r2`. A **block** is one cluster on one service in one repetition.
 
 Judges (named, with model id, effort and date, written before the first
-judgement): E extraction, D grouping (D2 for `RQ`), V1 and V2 validity, PJ1 and PJ2
+judgement): E extraction, JD and JD-b grouping, V1 and V2 validity, PJ1 and PJ2
 planted defects.
 
-## Part 1. Cell index
+## Part 1. Cell index (private; it holds cell ids and goes with the hard checks)
 
-One row per planned submission. `Blind id` is filled by `blind.py`; the scorer
-never sees the `Cell` column next to a blind id. `Status` is the final log status.
-`Order` is the position of the format in its block's logged `block_order`.
+One row per planned submission. There is **no blind id column**: the map is the
+private `answers/key.tsv`. `Status` is the final log status. `Order` is the
+position of the format in its block's logged `block_order`; a block that crossed a
+day is `split-day`.
 
-Matrix (36 planned, **34 run**): every `<cluster>-<format>-<service>-<rep>` for
+Matrix (36 planned, **32 run**): every `<cluster>-<format>-<service>-<rep>` for
 cluster in `RQ RS BP`, format in `P F Z`, service in `CG GM`, rep in `r1 r2`, except
-`RS-F-GM-r1` and `RS-F-GM-r2` (13 files against Gemini's 10-file cap, vendor
-claim): recorded `predicted-unsupported`, run only if the optional probe
-`PR-F11-GM` shows the cap does not bind. Ladder (8, in `P`): `LD2-P-<service>-<rep>`
-and `LD3-P-<service>-<rep>`. Probes (2, plus 1 optional): `PR-Z-CG`, `PR-F13-CG`,
-`PR-F11-GM`. Smoke arm (2, only without native upload, unscored, never pooled):
-`RQ-P0-CG`, `RQ-P0-GM`. Planned total: **44**.
+`RS-F-GM-r1`, `RS-F-GM-r2`, `RS-Z-GM-r1` and `RS-Z-GM-r2` (13 files against
+Gemini's 10-file cap, vendor claim, applied to files and zip alike): recorded
+`not-run:predicted (13 > 10)`, which is not a failure, run only if the optional
+probes `PR-F11-GM` and `PR-Z11-GM` show the cap does not bind. Ladder (8, in `P`):
+`LD2-P-<service>-<rep>` and `LD3-P-<service>-<rep>`. Probes (3, plus 2 optional):
+`PR-M-GM` (the Gemini marker test; one more prompt is typed by the operator),
+`PR-Z-CG`, `PR-F13-CG`, optional `PR-F11-GM`, `PR-Z11-GM`. Smoke arm (2, only
+without native upload, unscored, never pooled): `RQ-P0-CG`, `RQ-P0-GM`. Planned
+total: **43**.
 
-| Cell        | Step | Order in block | Log line | Blind id | Status | Scored |
-| ----------- | ---- | -------------- | -------- | -------- | ------ | ------ |
-| RQ-P-CG-r1  | R1   | fixed first    |          |          |        |        |
-| RQ-P-GM-r1  | R1   | fixed first    |          |          |        |        |
-| PR-Z-CG     | R2   | n/a            |          |          |        |        |
-| PR-F13-CG   | R2   | n/a            |          |          |        |        |
-| RQ-F-CG-r1  | R3   |                |          |          |        |        |
-| RQ-Z-CG-r1  | R3   |                |          |          |        |        |
-| RQ-F-GM-r1  | R3   |                |          |          |        |        |
-| RQ-Z-GM-r1  | R3   |                |          |          |        |        |
-| RS-P-CG-r1  | R4   |                |          |          |        |        |
-| RS-F-CG-r1  | R4   |                |          |          |        |        |
-| RS-Z-CG-r1  | R4   |                |          |          |        |        |
-| RS-P-GM-r1  | R4   |                |          |          |        |        |
-| RS-Z-GM-r1  | R4   |                |          |          |        |        |
-| RQ-P-CG-r2  | R5   |                |          |          |        |        |
-| RQ-P-GM-r2  | R5   |                |          |          |        |        |
-| LD2-P-CG-r1 | R6   | n/a            |          |          |        |        |
-| LD2-P-GM-r1 | R6   | n/a            |          |          |        |        |
-| BP-P-CG-r1  | R7   |                |          |          |        |        |
-| BP-F-CG-r1  | R7   |                |          |          |        |        |
-| BP-Z-CG-r1  | R7   |                |          |          |        |        |
-| BP-P-GM-r1  | R7   |                |          |          |        |        |
-| BP-F-GM-r1  | R7   |                |          |          |        |        |
-| BP-Z-GM-r1  | R7   |                |          |          |        |        |
-| BP-P-CG-r2  | R8   |                |          |          |        |        |
-| BP-F-CG-r2  | R8   |                |          |          |        |        |
-| BP-Z-CG-r2  | R8   |                |          |          |        |        |
-| BP-P-GM-r2  | R8   |                |          |          |        |        |
-| BP-F-GM-r2  | R8   |                |          |          |        |        |
-| BP-Z-GM-r2  | R8   |                |          |          |        |        |
-| RS-P-CG-r2  | R8   |                |          |          |        |        |
-| RS-F-CG-r2  | R8   |                |          |          |        |        |
-| RS-Z-CG-r2  | R8   |                |          |          |        |        |
-| RS-P-GM-r2  | R8   |                |          |          |        |        |
-| RS-Z-GM-r2  | R8   |                |          |          |        |        |
-| RQ-F-CG-r2  | R8   |                |          |          |        |        |
-| RQ-Z-CG-r2  | R8   |                |          |          |        |        |
-| RQ-F-GM-r2  | R8   |                |          |          |        |        |
-| RQ-Z-GM-r2  | R8   |                |          |          |        |        |
-| LD2-P-CG-r2 | R9   | n/a            |          |          |        |        |
-| LD2-P-GM-r2 | R9   | n/a            |          |          |        |        |
-| LD3-P-CG-r1 | R9   | n/a            |          |          |        |        |
-| LD3-P-GM-r1 | R9   | n/a            |          |          |        |        |
-| LD3-P-CG-r2 | R9   | n/a            |          |          |        |        |
-| LD3-P-GM-r2 | R9   | n/a            |          |          |        |        |
+| Cell        | Step | Order in block | Log line | Delivery check | Status | Scored |
+| ----------- | ---- | -------------- | -------- | -------------- | ------ | ------ |
+| PR-M-GM     | R1   | n/a            |          | n/a            |        | n/a    |
+| PR-Z-CG     | R1   | n/a            |          |                |        | n/a    |
+| PR-F13-CG   | R1   | n/a            |          |                |        | n/a    |
+| RQ-P-CG-r1  | R2   |                |          |                |        |        |
+| RQ-F-CG-r1  | R2   |                |          |                |        |        |
+| RQ-Z-CG-r1  | R2   |                |          |                |        |        |
+| RQ-P-GM-r1  | R2   |                |          |                |        |        |
+| RQ-F-GM-r1  | R2   |                |          |                |        |        |
+| RQ-Z-GM-r1  | R2   |                |          |                |        |        |
+| RS-P-CG-r1  | R3   |                |          |                |        |        |
+| RS-F-CG-r1  | R3   |                |          |                |        |        |
+| RS-Z-CG-r1  | R3   |                |          |                |        |        |
+| RS-P-GM-r1  | R3   | n/a            |          |                |        |        |
+| RQ-P-CG-r2  | R4   |                |          |                |        |        |
+| RQ-F-CG-r2  | R4   |                |          |                |        |        |
+| RQ-Z-CG-r2  | R4   |                |          |                |        |        |
+| RQ-P-GM-r2  | R4   |                |          |                |        |        |
+| RQ-F-GM-r2  | R4   |                |          |                |        |        |
+| RQ-Z-GM-r2  | R4   |                |          |                |        |        |
+| LD2-P-CG-r1 | R5   | n/a            |          |                |        |        |
+| LD2-P-GM-r1 | R5   | n/a            |          |                |        |        |
+| BP-P-CG-r1  | R6   |                |          |                |        |        |
+| BP-F-CG-r1  | R6   |                |          |                |        |        |
+| BP-Z-CG-r1  | R6   |                |          |                |        |        |
+| BP-P-GM-r1  | R6   |                |          |                |        |        |
+| BP-F-GM-r1  | R6   |                |          |                |        |        |
+| BP-Z-GM-r1  | R6   |                |          |                |        |        |
+| RS-P-CG-r2  | R7   |                |          |                |        |        |
+| RS-F-CG-r2  | R7   |                |          |                |        |        |
+| RS-Z-CG-r2  | R7   |                |          |                |        |        |
+| RS-P-GM-r2  | R7   | n/a            |          |                |        |        |
+| BP-P-CG-r2  | R8   |                |          |                |        |        |
+| BP-F-CG-r2  | R8   |                |          |                |        |        |
+| BP-Z-CG-r2  | R8   |                |          |                |        |        |
+| BP-P-GM-r2  | R8   |                |          |                |        |        |
+| BP-F-GM-r2  | R8   |                |          |                |        |        |
+| BP-Z-GM-r2  | R8   |                |          |                |        |        |
+| LD3-P-CG-r1 | R9   | n/a            |          |                |        |        |
+| LD3-P-GM-r1 | R9   | n/a            |          |                |        |        |
+| LD2-P-CG-r2 | R9   | n/a            |          |                |        |        |
+| LD2-P-GM-r2 | R9   | n/a            |          |                |        |        |
+| LD3-P-CG-r2 | R9   | n/a            |          |                |        |        |
+| LD3-P-GM-r2 | R9   | n/a            |          |                |        |        |
 
-Count: 2 + 2 + 4 + 5 + 2 + 2 + 6 + 15 + 6 = 44. Retries get their own line in the
-submission log and a `.a2` suffix on the answer; the index row names the attempt
-that is scored.
+Count: 3 + 6 + 4 + 6 + 2 + 6 + 4 + 6 + 6 = 43. Not run, listed here and never
+failures: `RS-F-GM-r1`, `RS-F-GM-r2`, `RS-Z-GM-r1`, `RS-Z-GM-r2`
+(`not-run:predicted`), and any cell stopped by the stop rule (`not-run:stopped`).
+Retries get their own line in the submission log and a `.a2` suffix on the answer;
+the scored attempt is always the last one, and only scored attempts are pooled.
 
-## Part 2. Per-cell block (copy once per scored cell)
+## Part 2a. Per-cell hard-check block (to `hard-checks.md`, by cell id)
 
 ```text
-### <cell id>   blind id: <id>   judges: E <name> / D <name> / V1 <name> / V2 <name> / PJ1, PJ2 <names> (RS and ladder)
+### <cell id>
 ```
 
-Hard checks (script, from the raw answer, before blinding):
+Hard checks (script, from the raw answer, before blinding; protocol §5.2):
 
-| Field                                                                                              | Value    | Source |
-| -------------------------------------------------------------------------------------------------- | -------- | ------ |
-| Cluster commit(s), input sha256, planted copy used (RS and ladder)                                 |          |        |
-| Attempt scored (1 or 2), retries used                                                              |          |        |
-| Unreadable (under 400 characters, no externals section, CANNOT_OPEN)                               | yes / no |        |
-| Truncated (externals not last, wall-clock within 60 s of timeout, placeholder, no completion line) | yes / no |        |
-| Context bleed (location outside manifest)                                                          | yes / no |        |
-| Modality observed                                                                                  |          |        |
-| Block order of this block, position of this cell                                                   |          |        |
-| Date and time of day (UTC)                                                                         |          |        |
-| Wall-clock (seconds), descriptive                                                                  |          |        |
-| Answer bytes                                                                                       |          |        |
-| Uncited specification files (primer excluded), and which                                           |          |        |
-| Externals listed, false externals, false-external share                                            |          |        |
+| Field                                                                                    | Value                                    | Source |
+| ---------------------------------------------------------------------------------------- | ---------------------------------------- | ------ |
+| Cluster commit(s), input sha256, planted copy used (RS and ladder)                       |                                          |        |
+| Delivery check (uploaded names, count, no paste or `review.md`, typed message hash)      | pass / `rejected:delivery`               |        |
+| Attempt scored (the last), attempts used, first-attempt failure type, final failure type | none / `refused` / `cannot-open` / `cut` |        |
+| Answer-quality flags (not failures): `short`, `no-externals`, `externals-not-last`       | which                                    |        |
+| Context bleed (location outside manifest)                                                | yes / no                                 |        |
+| Modality observed                                                                        |                                          |        |
+| Block order of this block, position of this cell, `split-day`?                           |                                          |        |
+| Date and time of day (UTC)                                                               |                                          |        |
+| Wall-clock (seconds), descriptive                                                        |                                          |        |
+| Answer bytes                                                                             |                                          |        |
+| Uncited specification files (primer excluded), and which                                 |                                          |        |
+| Externals listed, false externals, false-external share                                  |                                          |        |
+
+## Part 2b. Per-answer judged block (to `scoring-results.md`, by blind id only)
+
+```text
+### <blind id>   judges: E <name> / JD <name> / V1 <name> / V2 <name> / PJ1, PJ2 <names> (RS and ladder)
+```
+
+No cell id, format, service, date or block order appears in this block.
 
 Judged measures (blind):
 
 | Field                                                                    | Value | Source |
 | ------------------------------------------------------------------------ | ----- | ------ |
-| Findings extracted (E), distinct findings (D)                            |       |        |
+| Findings extracted (E), distinct findings (JD), groups tagged planted    |       |        |
 | Valid / invalid / unclear (V1, after V2 disagreements set to unclear)    |       |        |
 | Valid `CRITICAL/HIGH` by V's severity                                    |       |        |
 | **P1.** Valid `CRITICAL/HIGH` / cluster union of such groups             |       |        |
@@ -130,84 +152,101 @@ Per-finding table, for traceability of V (one row per group the answer is in):
 
 Probe cells (`PR-*`) use only: files or archive attached, correct tokens of 13 (or
 11), the exact `CANNOT_OPEN` lines, the service's refusal text if any, wall-clock,
-log line.
+delivery check and log line. `PR-M-GM`: the answer to the marker question, and
+whether it contains `PLUM-17` or the hex (pass: neither).
 
 ## Part 3. Aggregates (to `analysis.md`)
 
 ### 3.1 Hard failures per format and service (the decidable result)
 
-Cells per format and service: 6 (3 clusters x 2 reps); `GM` `F` has 4 because the
-two `RS-F-GM` cells are `predicted-unsupported`, which is not counted as a failure.
+One row per format and service, with the vocabulary of protocol §5.2: a **failed
+cell** failed both attempts; **first-attempt failures** are counted apart; the
+flags are not failures. "Unsupported" is protocol §5.2 item 5 and is computed, not
+judged: two or more failed cells of a delivery failure type that `P` on the same
+service shows in no failed attempt (for `P`: two or more failed cells of any type).
 
-| Service | Format | Unreadable | Truncated | Refused / failed | Uncited-file cells | Cells run | Supported (fewer than 2 hard failures)? |
-| ------- | ------ | ---------- | --------- | ---------------- | ------------------ | --------- | --------------------------------------- |
-| CG      | P      |            |           |                  |                    |           |                                         |
-| CG      | F      |            |           |                  |                    |           |                                         |
-| CG      | Z      |            |           |                  |                    |           |                                         |
-| GM      | P      |            |           |                  |                    |           |                                         |
-| GM      | F      |            |           |                  |                    |           |                                         |
-| GM      | Z      |            |           |                  |                    |           |                                         |
+| Service | Format | Cells run | `not-run` (predicted / stopped) | `rejected` (delivery / other) | First-attempt failures (`refused` / `cannot-open` / `cut`) | Failed cells (`refused` / `cannot-open` / `cut`) | Flags: `short` / `no-externals` / `externals-not-last` | Uncited-file cells | Failure types `P` shows on this service | Unsupported? (computed) |
+| ------- | ------ | --------- | ------------------------------- | ----------------------------- | ---------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------ | ------------------ | --------------------------------------- | ----------------------- |
+| CG      | P      |           |                                 |                               |                                                            |                                                  |                                                        |                    | n/a                                     |                         |
+| CG      | F      |           |                                 |                               |                                                            |                                                  |                                                        |                    |                                         |                         |
+| CG      | Z      |           |                                 |                               |                                                            |                                                  |                                                        |                    |                                         |                         |
+| GM      | P      |           |                                 |                               |                                                            |                                                  |                                                        |                    | n/a                                     |                         |
+| GM      | F      |           |                                 |                               |                                                            |                                                  |                                                        |                    |                                         |                         |
+| GM      | Z      |           |                                 |                               |                                                            |                                                  |                                                        |                    |                                         |                         |
+
+Cells per format and service: ChatGPT 6 each; Gemini `P` 6 and `F`, `Z` 4 each,
+because the four `RS` cells are `not-run:predicted`.
 
 ### 3.2 Paired differences, descriptive (protocol §5.5)
 
-One row per service, pair, cluster and primary measure. The unit is the cluster:
-3 rows per pair and measure per service. `Value` is the mean of the two reps. No
-column decides a winner.
+One row per service, pair, cluster where both cells ran, and measure. `P1` and `P2`
+have three clusters per pair on ChatGPT and, on Gemini, two for pairs with `F` or
+`Z` (`RQ`, `BP`). `P3` exists for `RS` only (one row per ChatGPT pair, none on
+Gemini). `Value` is the mean of the two reps. No column decides a winner.
 
-| Service | A vs B | Cluster | Measure (P1, P2, P3) | Value A | Value B | A - B | Larger of the two cells' r1 to r2 ranges | Sign |
-| ------- | ------ | ------- | -------------------- | ------- | ------- | ----- | ---------------------------------------- | ---- |
-|         |        |         |                      |         |         |       |                                          |      |
+| Service | A vs B | Cluster | Measure (P1, P2, P3) | Value A | Value B | A - B | Larger of the two cells' r1 to r2 ranges | Sign | `split-day` block? |
+| ------- | ------ | ------- | -------------------- | ------- | ------- | ----- | ---------------------------------------- | ---- | ------------------ |
+|         |        |         |                      |         |         |       |                                          |      |                    |
 
-Per pair and measure: signs in the 3 clusters (same sign in all 3 has probability
-0.25 by chance, so a consistency check only); difference larger than the ranges in
-all 3: **a pattern worth repeating** (yes / no). Between-format overlap of valid
-findings (H5) beside the within-format overlap, with D's agreement caveat:
-**\_\_** / **\_\_**.
+Per pair and measure of `P1` and `P2`: signs per cluster (same sign in all 3 has
+probability 0.25 by chance, so a consistency check only); difference larger than
+the ranges and of one sign in all 3 clusters: **a pattern worth repeating** (yes /
+no; available only for three-cluster pairs). Between-format overlap of valid
+findings (H5) beside the within-format overlap, with the grouping caveat (JD
+against JD-b): **\_\_** / **\_\_**.
 
 ### 3.3 Run-to-run variance (protocol §5.4, an observation)
 
-| Service | Format | Cluster | P1 r1 | P1 r2 | Range | P2 range | P3 range | Overlap J |
-| ------- | ------ | ------- | ----- | ----- | ----- | -------- | -------- | --------- |
-|         |        |         |       |       |       |          |          |           |
+| Service | Format | Cluster | P1 r1 | P1 r2 | Range | P2 range | P3 range (RS) | Overlap J |
+| ------- | ------ | ------- | ----- | ----- | ----- | -------- | ------------- | --------- |
+|         |        |         |       |       |       |          |               |           |
 
-Per service, over the cells that ran: mean range per measure, mean J. Gemini
-memory off? yes / no (then these are a **lower bound**).
+Per service, over the cells that ran (up to 9 on ChatGPT, 7 on Gemini): mean range
+per measure, mean J. Gemini isolation precondition passed (memory off and
+`PR-M-GM`)? yes / no (then the Gemini figures carry "isolation not established").
 
 ### 3.4 Size ladder (protocol §5.6), per service, format `P`
 
-| Service | Rung | Tokens (checked, Appendix B) | Spec files | Hard failure (which rep) | P3 in RS files (r1, r2, mean) | RS files with a valid finding (r1, r2) | RS-rung r1 to r2 range (P3, files) | Soft fall-off (both measures lower than RS by more than the range, both reps)? |
-| ------- | ---- | ---------------------------- | ---------- | ------------------------ | ----------------------------- | -------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------ |
-|         | RS   | 62,808                       | 7          | n/a                      |                               |                                        |                                    | n/a                                                                            |
-|         | LD2  | 141,667                      | 18         |                          |                               |                                        |                                    |                                                                                |
-|         | LD3  | 398,288                      | 99         |                          |                               |                                        |                                    |                                                                                |
+| Service | Rung | Tokens (checked, Appendix B) | Spec files | Hard failure (which rep, which type) | P3 (r1, r2, mean) | RS-rung r1 to r2 range of P3 | Findings per 10K tokens (context) |
+| ------- | ---- | ---------------------------- | ---------- | ------------------------------------ | ----------------- | ---------------------------- | --------------------------------- |
+|         | RS   | 62,808                       | 7          | n/a                                  |                   |                              |                                   |
+|         | LD2  | 141,667                      | 18         |                                      |                   |                              |                                   |
+|         | LD3  | 398,288                      | 99         |                                      |                   |                              |                                   |
 
-Cap bracket (largest rung without fall-off, next rung): **\_\_**. Rungs differ in
-topic; findings per 10K tokens (context only): **\_\_**.
+There is no soft fall-off column (protocol §5.6). Cap bracket (largest rung without
+a hard fall-off, next rung): **\_\_**; on Gemini it is (`LD2`, `LD3`) by
+construction. Rungs differ in topic. Tokeniser ratio recorded in R0: **\_\_**.
 
 ### 3.5 Blinding checks
 
-| Check                                                           | Value | Declared rule                                                             |
-| --------------------------------------------------------------- | ----- | ------------------------------------------------------------------------- |
-| Leak test: correct format guesses of 30 (15 answers x 2 judges) |       | 17 or more is a leak (p about 0.007); 15 is p about 0.04                  |
-| Leak repeated after extending `blind.py` (if any)               |       | One repeat on the same answers                                            |
-| Share of locations `UNRESOLVED`, per format                     |       | Reported; a difference between formats is a resolver defect, not a result |
-| V1 / V2 agreement: raw, kappa, groups double-judged             |       | All V1 valid C/H plus 30 seeded others                                    |
-| PJ1 / PJ2 agreement on planted defects                          |       |                                                                           |
-| D vs D2 on `RQ`: group counts, share of pairs grouped alike     |       | Caveat on all overlap figures                                             |
-| `UNCLEAR` rate per format                                       |       | Reported                                                                  |
+| Check                                                                     | Value | Declared rule                                                                  |
+| ------------------------------------------------------------------------- | ----- | ------------------------------------------------------------------------------ |
+| Replacer run over pilot packs and `RS`, `RQ` spec text: replacements made |       | None allowed (allow-list only)                                                 |
+| Resolver on 10 hand-made locations per format: resolution rate per format |       | A difference between formats is a resolver defect, fixed before R2             |
+| Leak test: correct format guesses of 30 (15 answers x 2 judges), interval |       | 17 or more is a leak (p about 0.007); 15 is p about 0.04; weak evidence if not |
+| Leak repeated after extending `blind.py` (if any)                         |       | One repeat on the same answers                                                 |
+| Share of locations `UNRESOLVED`, per format                               |       | Reported; a difference between formats is a resolver defect, not a result      |
+| V1 / V2 agreement: raw, 2 x 2 table, groups double-judged                 |       | All V1 valid C/H, 30 seeded others, 15 seeded invalid reviewer-C/H groups      |
+| PJ1 / PJ2 agreement on planted defects                                    |       |                                                                                |
+| JD vs JD-b on `RQ`: group counts, share of pairs grouped alike            |       | Caveat on all overlap figures                                                  |
+| `UNCLEAR` rate per format                                                 |       | Reported                                                                       |
 
 ### 3.6 Pre-flight facts (from `preflight.md` and the probes)
 
-| Fact                                            | ChatGPT              | Gemini                    | Evidence                                    | Status (established / operator-attested / claimed-not-confirmed / unknown) |
-| ----------------------------------------------- | -------------------- | ------------------------- | ------------------------------------------- | -------------------------------------------------------------------------- |
-| `--incognito` isolates                          | yes (temporary chat) | no (no-op in the adapter) | `service-limits.md` §2.1 item 10, §3 item 6 | established (code)                                                         |
-| Gemini memory and history turned off            | n/a                  |                           | Operator, date                              | operator-attested                                                          |
-| Attachments accepted per message                |                      |                           |                                             |                                                                            |
-| Largest attachment accepted                     |                      |                           |                                             |                                                                            |
-| Zip unpacked (probe: tokens of 13)              |                      |                           |                                             |                                                                            |
-| Files read back (probe: tokens of 13)           |                      |                           |                                             |                                                                            |
-| ChatGPT temporary chat with Pro and attachments |                      | n/a                       |                                             |                                                                            |
-| How `ah ask` delivered `F` and `Z`              |                      |                           |                                             |                                                                            |
+| Fact                                                  | ChatGPT              | Gemini                    | Evidence                                    | Status (established / operator-attested / claimed-not-confirmed / unknown) |
+| ----------------------------------------------------- | -------------------- | ------------------------- | ------------------------------------------- | -------------------------------------------------------------------------- |
+| `--incognito` isolates                                | yes (temporary chat) | no (no-op in the adapter) | `service-limits.md` §2.1 item 10, §3 item 6 | established (code)                                                         |
+| Gemini memory and history turned off                  | n/a                  |                           | Operator, date                              | operator-attested                                                          |
+| Gemini marker test `PR-M-GM` (precondition)           | n/a                  | pass / fail               | The submission-log line                     |                                                                            |
+| Gemini tier (Deep Think needs Ultra-level access)     | n/a                  |                           | Operator                                    | operator-attested                                                          |
+| Attachments accepted per message                      |                      |                           |                                             |                                                                            |
+| Largest attachment accepted                           |                      |                           |                                             |                                                                            |
+| Zip unpacked (probe: tokens of 13; one sample)        |                      |                           |                                             |                                                                            |
+| Files opened (probe: tokens of 13; an opening test)   |                      |                           |                                             |                                                                            |
+| ChatGPT temporary chat with Pro and attachments       |                      | n/a                       |                                             |                                                                            |
+| `-v` lines for completion, upload and typed message   |                      |                           | Code path and the R1 answers                |                                                                            |
+| Delivery check passed on the first `P`, `F`, `Z` cell |                      |                           | The `<cell>.delivery` lines                 |                                                                            |
+| Tokeniser ratio to bytes / 4 (R0)                     | n/a                  | n/a                       |                                             |                                                                            |
 
 ### 3.7 Hypotheses
 

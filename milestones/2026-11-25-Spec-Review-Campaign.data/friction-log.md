@@ -233,3 +233,12 @@ Entry format:
 - Category: tool-defect (harness), prompt-gap (the brief did not mention the exit-130 convention)
 - Project-agnostic? yes: any agent brief for a long build should say what a backgrounded command looks like and how to wait for it
 - Follow-up: the monitor now flags a pane that ends with "Interrupted · What should Claude do instead?" as needing steering; the brief template for fix sessions should carry the sentence. Candidate for the guide in M7
+
+## 2026-11-26 The commit hook stashes the whole worktree's unstaged files while other agents may be writing
+
+- Where: the repository's pre-commit framework (prek): "Unstaged changes detected, stashing unstaged changes to ~/.cache/prek/patches/..." then "Restored working tree changes"
+- What happened: every path-limited commit made while sub-agents were writing other files in the same worktree stashed and restored those files. It restored cleanly each time, but a write during the stash window would be lost or conflict. The manager now commits when no writer is active (after the agents report) or accepts the race and verifies afterwards
+- Expected: a path-limited commit leaves other files alone
+- Category: tool-defect (hook configuration); environment
+- Project-agnostic? yes: parallel agents sharing one worktree and a stashing hook do not mix
+- Follow-up: use one worktree per writing agent for larger parallel jobs
