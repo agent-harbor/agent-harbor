@@ -14,14 +14,27 @@ use std::fmt;
 
 use crate::AgentSoftware;
 
+mod authorization;
+mod recovery_attempt;
 mod recovery_evidence;
 mod recovery_instruction;
+
+pub use authorization::{
+    AgentRequestCapability, ApprovalRule, AuthorityDimension, AuthorizationDecision,
+    AuthorizationOutcome, AuthorizationRefusal, ContinuationApprovalPolicy,
+    ContinuationAuthorizationRequest, ProfileAuthority, RequestAuthority, authorize_continuation,
+};
+pub use recovery_attempt::{
+    DeliveryHistorySource, DeliveryTransitionError, InstructionDeliveryEvidence,
+    InstructionDeliveryState, RecoveryAttemptState,
+};
 
 pub use recovery_evidence::{
     AmbiguityKind, CrashEvidence, JobObjectMemoryLimit, OomAttributionError, OomEvidenceSource,
     PanicEvidence, ProcessTermination, RecoveryEvidence, RecoveryEvidenceClass,
     RecoveryEvidenceError, RecoveryEvidenceRecord, SYSTEMD_OOM_KILL_RESULT, TerminalObservation,
-    TerminationObservation, TerminationSignal, classify_termination,
+    TerminationObservation, TerminationSignal, ZERO_EXIT_WITHOUT_PROOF_REASON,
+    ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST, classify_termination,
 };
 pub use recovery_instruction::{
     InstructionAttribution, RECOVERY_INSTRUCTION_TEMPLATE_VERSION,
@@ -593,10 +606,16 @@ pub enum BlockedRecoveryKind {
     ExecutorUnavailable,
     ProviderUnavailable,
     PolicyDenied,
+    /// An earlier recovery generation's instruction was consumed and its
+    /// delivery reconciled as ambiguous: whether the agent received it is not
+    /// known. The next generation is blocked until someone resolves the
+    /// ambiguity (Agent Session Supervision SS-12, operator decision
+    /// 2026-11-23); no automatic retry resolves it.
+    AmbiguousInstructionDelivery,
 }
 
 impl BlockedRecoveryKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::CapabilityUnproven,
         Self::VersionMismatch,
         Self::MissingApproval,
@@ -608,6 +627,7 @@ impl BlockedRecoveryKind {
         Self::ExecutorUnavailable,
         Self::ProviderUnavailable,
         Self::PolicyDenied,
+        Self::AmbiguousInstructionDelivery,
     ];
 }
 

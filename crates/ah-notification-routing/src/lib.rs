@@ -54,6 +54,7 @@ pub mod request_attention;
 pub mod resolver;
 pub mod router;
 pub mod session_handoff;
+pub mod session_reader;
 pub mod sink;
 pub mod sinks;
 pub mod state_machine;
@@ -73,7 +74,7 @@ pub use agent_event_queue::{
 };
 pub use agent_injection::{
     InjectionClaim, InjectionClaimer, InjectionReader, InjectionRoute, PeekFailure, PeekedBatch,
-    SessionQueueError, SessionQueueLookup, open_session_queue,
+    SessionQueueError, SessionQueueLookup, open_session_queue, resolve_session_queue_in,
 };
 pub use agent_session_anti_halting::{
     AntiHaltingChannel, BehaviourOutcome, EVIDENCE_SHOW_COMMAND, InvestigationVerdict,

@@ -319,7 +319,7 @@ impl Fixture {
             .into_iter()
             .filter_map(|frame| match frame {
                 InjectedFrame::Bytes(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-                InjectedFrame::Resize(..) => None,
+                InjectedFrame::Resize(..) | InjectedFrame::ManagerQuestionAnswer(_) => None,
             })
             .collect()
     }
@@ -617,6 +617,84 @@ async fn test_manager_request_survives_an_update_and_a_restart() {
     assert_eq!(stored.manager_request, Some(manager));
 }
 
+/// An interactive session carries the Manager's consent as a task does
+/// (`specs/Manager-Agent.md` FM-AREQ8, the operator's decision of
+/// 2026-11-24): `POST /api/v1/sessions` takes the task's `manager` block and
+/// stores it where the scheduler reads it, across a restart too.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_created_session_keeps_its_manager_consent_across_a_restart() {
+    use ah_domain_types::{AutoAnswerCategory, AutoAnswerTiming};
+    use ah_rest_api_contract::ManagerRequest;
+    use ah_rest_server::models::DatabaseSessionStore;
+
+    let mut log = TestLog::new("created-session-consent");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("state.sqlite").display());
+    let open = || async {
+        Arc::new(
+            ah_local_db::Database::open(&url, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("open db"),
+        )
+    };
+    let llm = continuing();
+    let fixture = Fixture::start_over(llm.clone(), llm, Some(open().await), None).await;
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1/sessions", fixture.harness.rest_url))
+        .json(&serde_json::json!({
+            "prompt": "fix the parser",
+            "manager": {
+                "autoAnswer": ["questions", "permissions"],
+                "autoAnswerTiming": "cache-deadline",
+            },
+        }))
+        .send()
+        .await
+        .expect("POST /api/v1/sessions");
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.expect("a JSON answer");
+    log.record(format!("POST /api/v1/sessions: {status} {body}"));
+    assert!(
+        status.is_success(),
+        "the session is created: {status} {body}"
+    );
+    let session_id = body["session_id"].as_str().expect("a session id").to_owned();
+
+    let expected = ManagerRequest {
+        auto_answer: vec![
+            AutoAnswerCategory::Questions,
+            AutoAnswerCategory::Permissions,
+        ],
+        question_automation: None,
+        auto_answer_timing: Some(AutoAnswerTiming::CacheDeadline),
+    };
+    let live = fixture
+        .harness
+        .session_store
+        .get_session(&session_id)
+        .await
+        .expect("read")
+        .expect("stored");
+    assert_eq!(
+        live.manager_request,
+        Some(expected.clone()),
+        "the live server holds it"
+    );
+    fixture.harness.shutdown();
+
+    let reopened = DatabaseSessionStore::new(open().await);
+    let stored = reopened.get_session(&session_id).await.expect("read").expect("stored");
+    log.record(format!("after the restart: {:?}", stored.manager_request));
+    assert_eq!(
+        stored.manager_request,
+        Some(expected),
+        "a restarted server reads it back"
+    );
+}
+
 /// A Claude API request the proxy captured for the session at `at`: it wrote
 /// a 150,000-token prefix with the API's 5-minute cache, so the server's
 /// estimate is exact, warm, and its stake is well above the boost threshold.
@@ -792,6 +870,217 @@ async fn e2e_scheduler_answers_a_permission_gate_under_permissions() {
         Some(ah_local_db::FeedbackStatus::Answered),
         "permissions answers the gate"
     );
+}
+
+/// A native TUI session's recorder parks its agent's question under the
+/// agent's own id for it (a tool-use id), not a feedback request's. Under
+/// `questions`, the Manager's answer goes to that recorder's question pipe
+/// (`DeliverManagerQuestionAnswer`), and nothing is typed into the terminal,
+/// where it would be taken as the question's reply.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Agent-Question-Automation.md#delivering-to-a-held-question
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_a_native_tui_question_through_its_recorder() {
+    use ah_domain_types::AutoAnswerCategory;
+    let mut log = TestLog::new("native-tui-question");
+    let fixture = Fixture::answering("JWT (Recommended)").await;
+    let frames = fixture
+        .native_question_frames(&[AutoAnswerCategory::Questions], &[], &mut log)
+        .await;
+    assert_eq!(
+        frames,
+        [InjectedFrame::ManagerQuestionAnswer(
+            b"JWT (Recommended)".to_vec()
+        )],
+        "the answer reaches the recorder's question pipe, and only there"
+    );
+}
+
+/// A tool-approval dialog a native TUI recorder parked is a permission gate
+/// (its options carry permission kinds), so `questions` alone does not let
+/// the Manager answer it: nothing reaches the recorder.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_never_answers_a_native_tui_gate_under_questions_alone() {
+    use ah_domain_types::AutoAnswerCategory;
+    let mut log = TestLog::new("native-tui-gate-under-questions");
+    let fixture = Fixture::answering("Yes, run it.").await;
+    let frames = fixture
+        .native_question_frames(
+            &[AutoAnswerCategory::Questions],
+            &native_gate_options(),
+            &mut log,
+        )
+        .await;
+    assert!(frames.is_empty(), "nothing reaches the gate: {frames:?}");
+}
+
+/// Under `permissions`, the Manager's approval of a native TUI gate is mapped
+/// onto the option it chooses, as an ACP gate's answer is: "Yes, run it."
+/// approves it once, so the recorder drives the allow-once option's label,
+/// never the allow-always one.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_a_native_tui_gate_under_permissions_with_its_allow_once_option() {
+    use ah_domain_types::AutoAnswerCategory;
+    let mut log = TestLog::new("native-tui-gate-under-permissions");
+    let fixture = Fixture::answering("Yes, run it.").await;
+    let frames = fixture
+        .native_question_frames(
+            &[AutoAnswerCategory::Permissions],
+            &native_gate_options(),
+            &mut log,
+        )
+        .await;
+    assert_eq!(
+        frames,
+        [InjectedFrame::ManagerQuestionAnswer(b"Allow once".to_vec())],
+        "the approval selects the allow-once option"
+    );
+}
+
+/// BRM6 (operator decision 2026-11-24, `specs/Manager-Agent.md` FM-AREQ8): a
+/// session launched with `ah <agent> --auto-answer questions` carries its
+/// consent on its row, where the launcher writes it (`manager_request` in
+/// the row's runtime configuration), not on a create request. The Manager
+/// answers that session's native-TUI question through its recorder, and
+/// answers nothing for a session launched without consent, though the
+/// server cached both before the row was written.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_only_the_session_whose_launch_consented() {
+    use ah_local_db::models::SessionStore as DbSessionStore;
+    let mut log = TestLog::new("launch-consent");
+    let database = Arc::new(ah_local_db::Database::open_in_memory().await.expect("open db"));
+    let llm = Arc::new(ScriptedManagerLlm::new().with(
+        ManagerSituation::AnswerImplementerQuestion,
+        r#"{"action":"answer_blocking_question","answer":"JWT (Recommended)"}"#.to_string(),
+    ));
+    let fixture = Fixture::start_over(llm.clone(), llm, Some(database.clone()), None).await;
+    let consenting = fixture.running_session().await;
+    let silent = fixture.running_session().await;
+
+    // What `ah claude --auto-answer questions` writes on its session's row
+    // (crates/ah-cli/src/run_sessions.rs, `run_runtime_config`).
+    let tenant = ah_local_db::TenantContext::default();
+    let rows = DbSessionStore::new(database.pool(), &tenant);
+    let mut record = rows.get(&consenting).await.expect("read row").expect("a row");
+    let mut config: serde_json::Value =
+        serde_json::from_str(record.runtime_config.as_deref().unwrap_or("{}")).expect("JSON");
+    config["manager_request"] = serde_json::json!({ "autoAnswer": ["questions"] });
+    record.runtime_config = Some(config.to_string());
+    rows.update(&record).await.expect("write row");
+    log.record(format!("consenting {consenting}, silent {silent}"));
+
+    let frames = fixture.native_question_frames_of(&consenting, &[], &mut log).await;
+    assert_eq!(
+        frames,
+        [InjectedFrame::ManagerQuestionAnswer(
+            b"JWT (Recommended)".to_vec()
+        )],
+        "the consenting session's question is answered through its recorder"
+    );
+    let frames = fixture.native_question_frames_of(&silent, &[], &mut log).await;
+    assert!(
+        frames.is_empty(),
+        "nothing reaches a session that did not consent: {frames:?}"
+    );
+}
+
+/// The options of a native tool-approval dialog as the recorder parks it:
+/// labels and permission kinds, no ids.
+fn native_gate_options() -> Vec<ah_rest_api_contract::SessionAgentQuestionOption> {
+    use ah_rest_api_contract::PermissionOptionKind;
+    [
+        ("Allow once", PermissionOptionKind::AllowOnce),
+        ("Allow always", PermissionOptionKind::AllowAlways),
+        ("Reject", PermissionOptionKind::RejectOnce),
+    ]
+    .into_iter()
+    .map(
+        |(label, kind)| ah_rest_api_contract::SessionAgentQuestionOption {
+            label: label.into(),
+            permission: Some(kind),
+            ..Default::default()
+        },
+    )
+    .collect()
+}
+
+impl Fixture {
+    /// A running session whose `--auto-answer` set is `categories`, held
+    /// since the fixture's now on a question a native TUI recorder parked
+    /// under a tool-use id, offering `options`. The clock is moved past its
+    /// acting point; returns what reached the session's controller within
+    /// [`DUE`], or as soon as something did.
+    async fn native_question_frames(
+        &self,
+        categories: &[ah_domain_types::AutoAnswerCategory],
+        options: &[ah_rest_api_contract::SessionAgentQuestionOption],
+        log: &mut TestLog,
+    ) -> Vec<InjectedFrame> {
+        use ah_rest_api_contract::ManagerRequest;
+        let mut request = RestHarness::sample_task_request();
+        request.manager = Some(ManagerRequest {
+            auto_answer: categories.to_vec(),
+            ..ManagerRequest::default()
+        });
+        let session_id = self.running_session_with(request).await;
+        self.native_question_frames_of(&session_id, options, log).await
+    }
+
+    /// [`Self::native_question_frames`] for the running session
+    /// `session_id`, whatever its consent.
+    async fn native_question_frames_of(
+        &self,
+        session_id: &str,
+        options: &[ah_rest_api_contract::SessionAgentQuestionOption],
+        log: &mut TestLog,
+    ) -> Vec<InjectedFrame> {
+        let session_id = session_id.to_string();
+        let at = millis(self.now);
+        let tool_use = "toolu_01NativeQuestion";
+        let kind = if options.is_empty() {
+            SessionAgentQuestionKind::SingleChoice
+        } else {
+            SessionAgentQuestionKind::Confirmation
+        };
+        self.event(
+            &session_id,
+            SessionEvent::agent_question(
+                tool_use,
+                kind,
+                "Which authentication method should I implement?",
+                options,
+                at,
+            ),
+        )
+        .await;
+        self.event(
+            &session_id,
+            SessionEvent::session_awaiting_input(tool_use, at),
+        )
+        .await;
+
+        self.at(ChronoDuration::hours(2));
+        let until = tokio::time::Instant::now() + DUE;
+        let frames = loop {
+            let frames = self.controller.injected_frames(&session_id).await;
+            if !frames.is_empty() || tokio::time::Instant::now() >= until {
+                break frames;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        log.record(format!("frames to {session_id}: {frames:?}"));
+        frames
+    }
 }
 
 impl Fixture {

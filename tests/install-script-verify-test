@@ -7,9 +7,10 @@
 # milestones/2026-11-19-Install-Script-and-Nix-Route; install-script-and-nix-route-draft.md
 # §0 A10 and A13, S4 step 6; issues/2026-11-19-the-installer-ignores-version-on-linux.org).
 #
-#   - Each variant's own commands are run after the install: `ah --version`
-#     and `oq --version`, or for agent-harbor-fs `agentharborfs-fuse --help`
-#     (never `ah`). A command that fails fails the install (exit 1).
+#   - Its commands are run after the install: `ah --version`, `oq --version`,
+#     `agentharborfs-fuse --help`, and a check that the Electron app's
+#     launcher exists (not on Alpine; BPP-M2p). A command that fails fails the
+#     install (exit 1).
 #   - The Linux repositories carry only the current release, so a --version
 #     (or VERSION) other than `latest` stops with exit status 2 before any
 #     command runs: no query, no download, no change. Before IS-M3 it was
@@ -66,22 +67,16 @@ clean_installed() { rm -f "${1:?}/ah" "${1:?}/oq" "${1:?}/agentharborfs-fuse"; }
 ubuntu="$(osr ubuntu ID=ubuntu ID_LIKE=debian)"
 apt_bin="$(bin_for apt apt-get dpkg-query)"
 
-# --- per-variant verification -----------------------------------------------
-ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes --variant agent-harbor-fs
-expect_rc "verify fs" 0
-expect_contains "verify fs" "$calls" "RUN agentharborfs-fuse --help"
-expect_lacks "verify fs" "$calls" "RUN ah "
-expect_lacks "verify fs" "$calls" "RUN oq "
+# --- verification: ah, oq, agentharborfs-fuse and the Electron app -----------
+# One package (BPP-M2p): every install verifies all of them; the Electron
+# launcher only exists (it is not started), and not on Alpine.
+ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes
+expect_rc "verify" 0
+expect_contains "verify" "$calls" "RUN ah --version"
+expect_contains "verify" "$calls" "RUN oq --version"
+expect_contains "verify" "$calls" "RUN agentharborfs-fuse --help"
+expect_contains "verify" "$out" "Verified: test -e"
 clean_installed "$apt_bin"
-
-for variant in agent-harbor agent-harbor-cli; do
-  ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes --variant "$variant"
-  expect_rc "verify ${variant}" 0
-  expect_contains "verify ${variant}" "$calls" "RUN ah --version"
-  expect_contains "verify ${variant}" "$calls" "RUN oq --version"
-  expect_lacks "verify ${variant}" "$calls" "RUN agentharborfs-fuse"
-  clean_installed "$apt_bin"
-done
 
 # A failing `oq --version` (installed, but broken) fails the install.
 ISH_ENV=(FAKE_BROKEN=oq)
@@ -91,7 +86,7 @@ expect_contains "oq fails" "$calls" "RUN oq --version"
 expect_contains "oq fails" "$out" "Verification failed: 'oq --version'"
 clean_installed "$apt_bin"
 ISH_ENV=(FAKE_BROKEN=agentharborfs-fuse)
-ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes --variant agent-harbor-fs
+ish_run "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --yes
 expect_rc "agentharborfs-fuse fails" 1
 expect_contains "agentharborfs-fuse fails" "$out" "Verification failed: 'agentharborfs-fuse --help'"
 clean_installed "$apt_bin"
@@ -113,7 +108,7 @@ refuse_version "--version apt dry-run" "$apt_bin" "$ubuntu" "stdin:dash" "$bundl
 refuse_version "--version dnf" "$(bin_for dnf dnf rpm)" "$(osr fedora ID=fedora)" "stdin:dash" "$bundle" --version 0.6.16 --yes
 refuse_version "--version pacman" "$(bin_for pacman pacman)" "$(osr arch ID=arch)" "stdin:dash" "$bundle" --version 0.6.16 --yes
 refuse_version "--version apk" "$(bin_for apk apk)" "$(osr alpine ID=alpine)" "stdin:dash" "$bundle" --version 0.6.16 --yes
-# An installed variant does not get past it either.
+# An installed agent-harbor does not get past it either.
 ISH_ENV=(FAKE_INSTALLED=agent-harbor)
 refuse_version "--version installed" "$apt_bin" "$ubuntu" "stdin:dash" "$bundle" --version 0.6.16 --yes
 # VERSION in the environment is the same option.
@@ -163,4 +158,4 @@ done
 ISH_ENV=()
 refuse_malformed "linux --version '../../evil'" "$apt_bin" "$ubuntu" "../../evil"
 
-ish_finish install-script-verify "each variant verifies its own commands and fails on a broken one; --version is refused on Linux before any command and selects the DMG on macOS"
+ish_finish install-script-verify "the install verifies ah, oq, agentharborfs-fuse and the Electron app and fails on a broken one; --version is refused on Linux before any command and selects the DMG on macOS"

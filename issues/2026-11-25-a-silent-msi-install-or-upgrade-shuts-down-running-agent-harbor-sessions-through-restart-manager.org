@@ -1,0 +1,114 @@
+#+TITLE: A silent MSI install or upgrade shuts down running Agent Harbor sessions through Restart Manager
+
+* Issue
+  :PROPERTIES:
+  :status: in-progress (the fix is approved and specified, not implemented: Packaging.md § "Windows Updates" and § "Package Script Rules", approved by Zahary Karadjov 2026-11-25 as UPD2 (b) and UPD3; implemented by BPP-M2u row (e))
+  :recorded: 2026-11-25
+  :observed_in: code reading on origin/agents 6d31d3b9cae (electron-app/electron-builder.yml =msi:=, electron-app/build-resources/msiWinFsp.cjs) and electron-builder 26.18.1's =templates/msi/template.xml= and =out/targets/MsiTarget.js= (the version =electron-app/package.json= pins); nothing was built or run on Windows
+  :area: =electron-app/build-resources/msiWinFsp.cjs= (the =msiProjectCreated= hook), =electron-app/electron-builder.yml= (=msi:=), =install/install.ps1= step 7
+  :related: [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ8 item 13, § "Packaged Component Upgrade Stance", § "Package Script Rules" (the Restart Manager bullet); [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]] § "Windows"; [[file:2026-11-25-the-nsis-installer-force-kills-every-process-running-from-the-install-directory-on-upgrade-and-uninstall.org][the NSIS force-kill issue]] (the same defect in the installer that no longer exists); the pending Windows updater design, UPD1/UPD2 (voice-mgr, =bpp-windows-updater-question.md=, 2026-11-25)
+  :END:
+
+* Observed
+
+  The MSI is now the only Windows installer (MSI1 (b), Zahary Karadjov,
+  2026-11-25). Every route that installs it unattended runs it at a silent
+  UI level: the install script's =msiexec /i … /qn= (step 7, also on its
+  upgrade re-run), Intune or SCCM pushes, winget, and any future updater.
+
+  Windows Installer documents that at that UI level it closes whatever holds
+  a file it replaces:
+
+  - "Silent UI level installations always shut down applications and
+    services" (on Windows Vista and later),
+    <https://learn.microsoft.com/en-us/windows/win32/msi/using-windows-installer-with-restart-manager>.
+  - The only package-side switch is the =MSIRESTARTMANAGERCONTROL= property
+    (=Disable= turns the Restart Manager interaction off; files in use are
+    then replaced at reboot),
+    <https://learn.microsoft.com/en-us/windows/win32/msi/msirestartmanagercontrol>.
+
+  Our package does not set it. Neither electron-builder 26.18.1's MSI
+  template nor =MsiTarget.js= mentions =MSIRESTARTMANAGERCONTROL= or
+  =MSIDISABLERMRESTART=, and the =msiProjectCreated= hook
+  (=msiWinFsp.cjs=) adds only the WinFsp check and the Path components:
+
+  #+begin_src sh
+  grep -c -i 'MSIRESTARTMANAGER\|MSIDISABLERM' \
+    node_modules/app-builder-lib/templates/msi/template.xml \
+    node_modules/app-builder-lib/out/targets/MsiTarget.js       # 0 and 0
+  git grep -n -i 'MSIRESTARTMANAGER' -- electron-app             # nothing
+  #+end_src
+
+  On Windows every long-lived Agent Harbor process runs from the install
+  directory today: the GUI, =resources\cli\ah-background.exe=, and the
+  daemon, session runners, =llm-api-proxy.exe= and
+  =agentharborfs-winfsp-host.exe= from =resources\cli\=, because the
+  activation store (IVA M5) is not built. A silent upgrade replaces those
+  files, so Restart Manager shuts every one of them down, live agent
+  sessions included, without a prompt.
+
+* Expected
+
+  - Packaging.md PKG-AREQ8 item 13 (operator decision 2026-11-24): a quit of
+    a GUI with live sessions is a force-quit, and a deploy with live sessions
+    leaves the running version alone and reports =pending restart=.
+  - § "Packaged Component Upgrade Stance": GUI processes "are not force-quit
+    to protect active sessions"; =ah-background= is "never force-quit by a
+    package upgrade"; long-running processes keep using the version they
+    started from.
+  - Daemon-Hot-Upgrades.md § "Windows": an MSI update activates the new
+    version directory and asks the old daemon to hot-upgrade; it does not
+    stop it.
+
+  § "Package Script Rules" also says "MSI packages must not rely on
+  disabling Restart Manager to protect active sessions". That bullet was
+  written for the activation-store design, where runners never execute from
+  installer-owned files. Until IVA M5 exists it leaves no compliant way to
+  install silently, so the fix below has to amend it (disabling Restart
+  Manager is then one half of the protection, the refusal the other), which
+  is a decision for the operator, not for this issue.
+
+* Suggested direction
+
+  Part of the Windows updater design awaiting approval
+  (=bpp-windows-updater-question.md=, UPD1 and UPD2, § "The package's
+  rule"). In short, in the =msiProjectCreated= hook:
+
+  1. =MSIRESTARTMANAGERCONTROL=Disable= in the Property table, so Windows
+     Installer never shuts an application down; a file still in use is
+     replaced at reboot (=3010=) rather than its process killed.
+  2. A deferred custom action that fails the install (=1603=, rolled back,
+     nothing killed) while any process runs from the installation
+     directory, with a message to quit Agent Harbor and finish or stop its
+     sessions. UPD2 asks whether uninstall refuses the same way.
+
+  Test-first: a hook contract test (on Linux, against a generated
+  =project.wxs=) that the property and the custom action are present and
+  sequenced before =RemoveExistingProducts=, and a Windows end-to-end test
+  that a =/qn= upgrade with a live session exits non-zero and leaves the
+  session's runner running.
+
+  Not fixed here: the fix is that design's deliverable, and the spec text
+  it amends needs the operator's approval first.
+
+* Decision (2026-11-25)
+
+  The operator approved the design (Zahary Karadjov, 2026-11-25,
+  =bpp-answers-2026-11-25.md= Part 8): UPD2 (b), =MSIRESTARTMANAGERCONTROL=Disable=
+  plus =AhRefuseWhileRunning= on install, upgrade and repair, *not* on
+  uninstall; UPD3, the spec text. It is now specified in
+  [[file:../specs/Packaging.md][Packaging.md]] § "Windows Updates" (the package refuses installs,
+  upgrades and repairs on every route; a final uninstall proceeds, kills
+  nothing and warns), and § "Package Script Rules" was amended so that
+  disabling Restart Manager is allowed for this purpose, with the refusal as
+  the protection. The stance and cleanup rows say the same. Implementation
+  and its tests are BPP-M2u row (e) and =windows_update_contracts= /
+  =windows_msi_update_e2e= in
+  [[file:../milestones/2026-11-02-Background-Process-Packaging.milestones.org][the BPP plan]].
+  This issue closes (is deleted) when row (e) lands.
+
+* Related
+
+  - [[file:2026-11-25-the-nsis-installer-force-kills-every-process-running-from-the-install-directory-on-upgrade-and-uninstall.org][The NSIS installer force-kills every process …]] (resolved by removing NSIS).
+  - [[file:../milestones/Installed-Version-Activation.milestones.org][Installed-Version-Activation]] M5, after which only the GUI and the
+    Background Process run from the install directory.

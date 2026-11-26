@@ -11,7 +11,10 @@
 import { For } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
-import { ProgressDot, type ProgressDotTone } from './ProgressDot';
+import {
+  ProgressDot,
+  type ProgressDotTone,
+} from '@agent-harbor/webui-shared/components/task-details/ProgressDot';
 
 const meta = {
   title: 'Components/TaskDetails/ProgressDot',
@@ -22,7 +25,17 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-const TONES: ProgressDotTone[] = ['running', 'waiting', 'failed', 'idle', 'done', 'starting'];
+const TONES: ProgressDotTone[] = [
+  'running',
+  'starting',
+  'waiting',
+  'stuck',
+  'failed',
+  'paused',
+  'idle',
+  'done',
+  'cancelled',
+];
 const FRACTIONS: (number | undefined)[] = [undefined, 0, 0.1, 0.25, 0.5, 0.6, 0.75, 0.9, 1];
 
 /** One dot, with the controls. */

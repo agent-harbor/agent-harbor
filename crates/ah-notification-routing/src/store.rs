@@ -587,11 +587,25 @@ pub type SqliteConnectHook = fn(&std::path::Path, SqliteConnectOptions) -> Sqlit
 static SQLITE_CONNECT_HOOK: std::sync::OnceLock<SqliteConnectHook> = std::sync::OnceLock::new();
 
 /// Install this process's [`SqliteConnectHook`], once; a second install is
-/// ignored. `ah` installs one at start that keys the daemon's encrypted
-/// `daemon.sqlite` when the process holds its key (SDS3 decision 3c,
-/// `ah_local_db::daemon_db_key`), so this crate needs no knowledge of keys.
+/// ignored. `ah` (and the standalone `llm-api-proxy`) installs one at start
+/// that keys the daemon's encrypted `daemon.sqlite` with the daemon key the
+/// process holds or loads (SDS3, `ah_local_db::daemon_db_key`), so this crate
+/// needs no knowledge of keys.
 pub fn install_sqlite_connect_hook(hook: SqliteConnectHook) {
     let _ = SQLITE_CONNECT_HOOK.set(hook);
+}
+
+/// `options` for the SQLite file `file`, adjusted by the process's
+/// [`SqliteConnectHook`] when one is installed: every pool this crate opens
+/// on a file goes through it.
+pub(crate) fn apply_sqlite_connect_hook(
+    file: &std::path::Path,
+    options: SqliteConnectOptions,
+) -> SqliteConnectOptions {
+    match SQLITE_CONNECT_HOOK.get() {
+        Some(hook) => hook(file, options),
+        None => options,
+    }
 }
 
 /// sqlx-backed CRUD store for notification routes (and stubs for
@@ -744,13 +758,8 @@ impl NotificationStore {
             .map_err(|e| StoreError::Blob(format!("invalid sqlite URL: {e}")))?
             .create_if_missing(true)
             .busy_timeout(Duration::from_secs(5));
-        let options = match SQLITE_CONNECT_HOOK.get() {
-            Some(hook) => {
-                let file = options.get_filename().to_path_buf();
-                hook(&file, options)
-            }
-            None => options,
-        };
+        let file = options.get_filename().to_path_buf();
+        let options = apply_sqlite_connect_hook(&file, options);
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
             .max_connections(4)
@@ -761,6 +770,72 @@ impl NotificationStore {
         let store = Self::new(pool);
         store.run_migrations().await?;
         Ok(store)
+    }
+
+    /// A store over `url` that opens **nothing** until it is used (RA-M1b,
+    /// `specs/Auto-Daemonization.md` § "Work that runs once per host"): no
+    /// connection, no WAL assignment, no migration. The pool connects on its
+    /// first use.
+    ///
+    /// For a process that hands its writes to the daemon, which owns the file
+    /// and its schema, and so should hold no descriptor on it while the daemon
+    /// answers. The first thing that does connect (a read the queue makes
+    /// itself, or a write the daemon declined) first brings the file to the
+    /// state [`Self::open_at_url`] leaves it in ([`Self::prepare`]): the
+    /// preparation runs once, on a connection of its own, before that
+    /// connection is handed out.
+    ///
+    /// The process's [`install_sqlite_connect_hook`] applies, as for
+    /// [`Self::open_at_url`].
+    pub fn lazy_at_url(url: &str) -> Result<Self, StoreError> {
+        let sqlite_url = if url.starts_with("sqlite:") {
+            url.to_string()
+        } else {
+            format!("sqlite:{url}")
+        };
+        let options = SqliteConnectOptions::from_str(&sqlite_url)
+            .map_err(|e| StoreError::Blob(format!("invalid sqlite URL: {e}")))?
+            .create_if_missing(true)
+            .busy_timeout(Duration::from_secs(5));
+        let file = options.get_filename().to_path_buf();
+        let options = apply_sqlite_connect_hook(&file, options);
+        let prepared = std::sync::Arc::new(tokio::sync::OnceCell::<()>::new());
+        let prepare_options = options.clone();
+        let pool = SqlitePoolOptions::new()
+            .min_connections(0)
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(10))
+            .after_connect(move |_connection, _metadata| {
+                let prepared = prepared.clone();
+                let options = prepare_options.clone();
+                Box::pin(async move {
+                    // A failed preparation is not remembered: the next
+                    // connection tries again.
+                    prepared
+                        .get_or_try_init(|| async move {
+                            let pool = SqlitePoolOptions::new()
+                                .max_connections(1)
+                                .acquire_timeout(Duration::from_secs(10))
+                                .connect_with(options)
+                                .await?;
+                            let result = Self::new(pool.clone()).prepare().await;
+                            pool.close().await;
+                            result.map_err(|e| sqlx::Error::Protocol(e.to_string()))
+                        })
+                        .await
+                        .map(|_| ())
+                })
+            })
+            .connect_lazy_with(options);
+        Ok(Self::new(pool))
+    }
+
+    /// Bring the file to the state [`Self::open_at_url`] leaves it in: WAL
+    /// journal mode and the current schema. Idempotent, and takes no write
+    /// lock on a file that is already current ([`Self::run_migrations`]).
+    pub async fn prepare(&self) -> Result<(), StoreError> {
+        ensure_wal(&self.pool).await?;
+        self.run_migrations().await
     }
 
     /// Borrow the underlying pool — useful for tests + the rest-server

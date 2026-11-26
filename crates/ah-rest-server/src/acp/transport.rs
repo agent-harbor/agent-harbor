@@ -2896,6 +2896,7 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::SessionEventSeq(_)
         | TaskManagerMessage::SendPrompt(_)
         | TaskManagerMessage::DeliverQuestionAnswer(_)
+        | TaskManagerMessage::DeliverManagerQuestionAnswer(_)
         | TaskManagerMessage::BacklogFloor(_)
         | TaskManagerMessage::RegisterPromptSubscriber(_)
         | TaskManagerMessage::SendPromptOperation(_)
@@ -2910,7 +2911,12 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::RunnerReplacing(_)
         | TaskManagerMessage::UpgradePrepared(_)
         | TaskManagerMessage::RunnerReplacingAborted(_)
-        | TaskManagerMessage::PtyExitSignal(_) => false,
+        | TaskManagerMessage::PtyExitSignal(_)
+        | TaskManagerMessage::SessionControlAckRequest(_)
+        | TaskManagerMessage::SessionControlAck(_)
+        | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
+        | TaskManagerMessage::NativeWatchVerdict(_)
+        | TaskManagerMessage::NativeFilesChanged(_) => false,
     }
 }
 
@@ -2961,6 +2967,7 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::SessionEventSeq(_)
         | TaskManagerMessage::SendPrompt(_)
         | TaskManagerMessage::DeliverQuestionAnswer(_)
+        | TaskManagerMessage::DeliverManagerQuestionAnswer(_)
         | TaskManagerMessage::BacklogFloor(_)
         | TaskManagerMessage::RegisterPromptSubscriber(_)
         | TaskManagerMessage::SendPromptOperation(_)
@@ -2975,7 +2982,12 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::RunnerReplacing(_)
         | TaskManagerMessage::UpgradePrepared(_)
         | TaskManagerMessage::RunnerReplacingAborted(_)
-        | TaskManagerMessage::PtyExitSignal(_) => json!({}),
+        | TaskManagerMessage::PtyExitSignal(_)
+        | TaskManagerMessage::SessionControlAckRequest(_)
+        | TaskManagerMessage::SessionControlAck(_)
+        | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
+        | TaskManagerMessage::NativeWatchVerdict(_)
+        | TaskManagerMessage::NativeFilesChanged(_) => json!({}),
     }
 }
 

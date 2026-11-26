@@ -99,6 +99,10 @@ pub struct SessionWaitStateRecord {
     pub entered_at: Option<String>,
     pub question: Option<String>,
     pub request_id: Option<String>,
+    /// The wait's source, shown as `awaiting_input_source`: the request of
+    /// its latest park that names one. `None` for a row written before the
+    /// column existed, whose readers fall back to [`Self::request_id`].
+    pub wait_source: Option<String>,
     /// JSON `BudgetPauseState` of a budget pause.
     pub budget: Option<String>,
     /// JSON of the last published state's counts.
@@ -139,7 +143,7 @@ pub struct SessionWaitStateRecord {
 const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_since, \
     needs_input, kind, entered_at, question, request_id, budget, counts, unobservable, \
     sources, status, fold, fold_version, origin, store_seq, recording_seq, route, alive, \
-    runner_lease_until, manager_due_at, version, updated_at";
+    runner_lease_until, manager_due_at, wait_source, version, updated_at";
 
 /// How many ids one `IN (…)` lists: well under SQLite's default bound of 999
 /// parameters (<https://www.sqlite.org/limits.html#max_variable_number>).
@@ -163,6 +167,7 @@ impl SessionWaitStateStore {
             entered_at: row.try_get("entered_at")?,
             question: row.try_get("question")?,
             request_id: row.try_get("request_id")?,
+            wait_source: row.try_get("wait_source")?,
             budget: row.try_get("budget")?,
             counts: row.try_get("counts")?,
             unobservable: row.try_get("unobservable")?,
@@ -275,6 +280,7 @@ impl SessionWaitStateStore {
             .bind(record.alive.map(i64::from))
             .bind(&record.runner_lease_until)
             .bind(&record.manager_due_at)
+            .bind(&record.wait_source)
             .bind(now_micros)
             .bind(&now)
             .execute(&mut *conn)
@@ -419,6 +425,36 @@ impl SessionWaitStateStore {
             }
         };
         rows.iter().map(Self::map).collect()
+    }
+
+    /// The rows that need input of `org_id`, and with `with_unscoped` also
+    /// those recorded without an organization (a single-user server's
+    /// sessions recorded without a tenant), oldest wait first. Each part is a
+    /// range of the `(org_id, needs_input, entered_at)` index, so the read
+    /// costs the waiting rows and never the table: [`Self::waiting`] without
+    /// an organization cannot use that index and reads every session's row
+    /// (Hub Hot-Path Performance HHP-M3, L6).
+    pub async fn waiting_in_scope(
+        pool: &AnyPool,
+        org_id: &str,
+        with_unscoped: bool,
+    ) -> crate::Result<Vec<SessionWaitStateRecord>> {
+        let mut records = Self::waiting(pool, Some(org_id)).await?;
+        if with_unscoped {
+            let sql = portable(
+                pool,
+                &format!(
+                    "SELECT {COLUMNS} FROM session_wait_state \
+                     WHERE org_id IS NULL AND needs_input = 1 ORDER BY entered_at"
+                ),
+            )
+            .await?;
+            for row in sqlx::query(&sql).fetch_all(pool).await? {
+                records.push(Self::map(&row)?);
+            }
+            records.sort_by(|a, b| a.entered_at.cmp(&b.entered_at));
+        }
+        Ok(records)
     }
 
     /// The backfill's next batch: up to `limit` ids of sessions of the
@@ -651,6 +687,7 @@ mod tests {
                 entered_at: None,
                 question: None,
                 request_id: None,
+                wait_source: None,
                 budget: None,
                 counts: None,
                 unobservable: None,

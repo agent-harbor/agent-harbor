@@ -30,8 +30,10 @@ pub mod attach_screen;
 pub mod auto_answer;
 pub mod auto_answer_timing;
 pub mod autocomplete;
+pub mod badges_config;
 pub mod branch;
 pub mod branch_context;
+pub mod branch_interpose;
 pub mod breakage_reports_cmd;
 pub mod browser;
 pub mod browser_captcha;
@@ -45,13 +47,16 @@ pub mod browser_real_sites;
 pub mod browser_real_sites_schedule;
 pub mod browser_session;
 pub(crate) mod browser_site_pack;
+pub mod browser_site_pack_health;
 pub mod bundle;
 pub mod bundled_oq;
+pub mod capabilities_cmd;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_staleness;
 pub(crate) mod chat_history_status;
 pub(crate) mod chat_history_sync;
+pub mod cloud;
 pub mod cloud_coding;
 pub mod code;
 pub mod common_agent_flags;
@@ -68,6 +73,7 @@ pub mod data_access_cmd;
 pub mod design_cmd;
 pub mod detach;
 pub(crate) mod display_session;
+pub mod drive_join_confirm;
 pub mod editor;
 pub mod editor_mux;
 pub mod email_threads_cmd;
@@ -86,6 +92,8 @@ pub mod grants;
 pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
+pub mod hook_fast_path;
+pub mod host_section_config;
 pub mod implement;
 pub mod inbox_cmd;
 pub mod layered_setting;
@@ -101,7 +109,9 @@ pub mod login;
 pub mod login_acquisition;
 pub mod logout;
 pub mod manager;
+pub mod manager_seed_assembly;
 pub mod manager_session_agent;
+pub mod memory_guard;
 pub mod messages;
 pub mod milestone;
 pub(crate) mod mount_info;
@@ -122,6 +132,7 @@ pub mod queue_forwarder;
 pub mod record_snapshot_cmd;
 pub mod remote;
 pub mod repo;
+pub mod repository_fetcher_config;
 pub mod research_cmd;
 pub mod rest_branch_cmd;
 pub mod rest_cli;
@@ -165,6 +176,7 @@ pub mod session_search_cmd;
 pub mod session_settle;
 pub mod session_traffic;
 pub mod session_watch;
+pub mod session_write;
 pub mod show_execution;
 pub mod snapshot_cmd;
 pub mod spec;
@@ -246,6 +258,58 @@ where
     use clap::Parser as _;
     let argv: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
     on_ah_main_stack(move || Cli::try_parse_from(argv))
+}
+
+/// The command line `main` parsed before the async runtime started, for
+/// [`take_preparsed_matches`].
+static PREPARSED_MATCHES: std::sync::Mutex<Option<clap::ArgMatches>> = std::sync::Mutex::new(None);
+
+/// Parse `arguments` while `main` still has a single thread (the parse itself
+/// runs on [`on_ah_main_stack`]'s thread, joined before this returns), keep the
+/// result for [`take_preparsed_matches`], and say whether the command runs the
+/// daemon ([`runs_the_daemon`]).
+///
+/// A daemon takes its secrets out of its environment right after this
+/// (`ah_proc_contain::server_secrets::take_at_server_start`), so the parse that
+/// reads the clap `env` attributes (`AH_GATEWAY_DATABASE_URL`,
+/// `AH_FLEET_CONNECT_TOKEN`, ...) has to happen first, and `run` uses its
+/// result instead of parsing again. A command line that does not parse keeps
+/// nothing and is no daemon: `run` parses it again and reports the error as it
+/// always did.
+pub fn preparse_command_line(arguments: &[std::ffi::OsString]) -> bool {
+    use clap::{CommandFactory as _, FromArgMatches as _};
+    let argv = arguments.to_vec();
+    let parsed = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-parse", move || {
+        let matches = Cli::command().try_get_matches_from(argv).ok()?;
+        let command = Cli::from_arg_matches(&matches).ok()?.command;
+        Some((matches, runs_the_daemon(&command), runtime_size(&command)))
+    });
+    let Ok(Some((matches, runs, size))) = parsed else {
+        *PREPARSED_RUNTIME_SIZE.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+        return false;
+    };
+    *PREPARSED_MATCHES.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(matches);
+    *PREPARSED_RUNTIME_SIZE.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(size);
+    runs
+}
+
+/// The [`RuntimeSize`] of the command [`preparse_command_line`] parsed.
+static PREPARSED_RUNTIME_SIZE: std::sync::Mutex<Option<RuntimeSize>> = std::sync::Mutex::new(None);
+
+/// The [`RuntimeSize`] `main` builds its runtime with: the parsed command's,
+/// or [`RuntimeSize::Small`] for a command line that did not parse (`run`
+/// parses it again only to report the error or print the help).
+#[must_use]
+pub fn preparsed_runtime_size() -> RuntimeSize {
+    PREPARSED_RUNTIME_SIZE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .unwrap_or(RuntimeSize::Small)
+}
+
+/// The matches [`preparse_command_line`] kept, once.
+pub fn take_preparsed_matches() -> Option<clap::ArgMatches> {
+    PREPARSED_MATCHES.lock().unwrap_or_else(|poison| poison.into_inner()).take()
 }
 
 pub trait SubcommandOverrides {
@@ -603,6 +667,16 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: inbox_cmd::InboxCommands,
     },
+    /// Claude Code for web cloud sessions: list, status, log and send
+    ///
+    /// Reads and drives the sessions of a claude.ai account through the
+    /// cloud-session API, and records each session read in the session
+    /// registry. `specs/3rd-Party-Agents/Claude-Code-Web.md` § Commands is the
+    /// reference, including the exit codes.
+    Cloud {
+        #[command(subcommand)]
+        subcommand: cloud::commands::CloudCommands,
+    },
     /// Inspect and act on write-gated SaaS tool calls held for approval
     ///
     /// A department connector's write tools (refunds, journal entries, posts,
@@ -637,6 +711,12 @@ pub enum Commands {
     /// consented to them; `ah grants revoke` closes the site's relay sockets,
     /// terminates its in-flight tool calls, and stops it reconnecting.
     Grants(grants::GrantsArgs),
+    /// The capability registry, the capability policy and who settled each
+    /// approval request (`specs/Interactive-Login-Requests.md` APR-AREQ7 to
+    /// APR-AREQ11). Read only: `ah capabilities list`, `ah capabilities policy
+    /// show` and `ah capabilities requests`; a policy is changed in the WebUI
+    /// (Settings → Capability policy), which asks for the person credential.
+    Capabilities(capabilities_cmd::CapabilitiesArgs),
     /// Your public profile: `ah profile badge` configures your public
     /// telemetry badge, prints its README embed snippet and exports a static
     /// copy (`specs/Public-Telemetry-Badges.md`, `specs/CLI/profile.md`).
@@ -674,6 +754,12 @@ pub enum Commands {
     /// Launch Muse Code agent
     #[command(name = "muse")]
     MuseAgent(agent_launchers::MuseArgs),
+    /// Launch ZCode (Z.ai) agent
+    #[command(name = "zcode")]
+    ZcodeAgent(agent_launchers::ZcodeArgs),
+    /// Launch MiniMax Code agent
+    #[command(name = "minimax-code", alias = "mcode")]
+    MinimaxCodeAgent(agent_launchers::MinimaxCodeArgs),
     /// Launch Sourcegraph Amp agent
     #[command(name = "amp")]
     AmpAgent(agent_launchers::AmpArgs),
@@ -1090,12 +1176,14 @@ impl Cli {
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
             Some(Commands::Inbox { .. }) => {}
+            Some(Commands::Cloud { .. }) => {}
             Some(Commands::Proposals { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::ForeignHelper(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
             Some(Commands::Grants(_)) => {}
+            Some(Commands::Capabilities(_)) => {}
             Some(Commands::Profile(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}
@@ -1109,6 +1197,8 @@ impl Cli {
             Some(Commands::GooseAgent(_)) => {}
             Some(Commands::GrokAgent(_)) => {}
             Some(Commands::MuseAgent(_)) => {}
+            Some(Commands::ZcodeAgent(_)) => {}
+            Some(Commands::MinimaxCodeAgent(_)) => {}
             Some(Commands::AmpAgent(_)) => {}
             Some(Commands::Cursor(_)) => {}
             Some(Commands::CursorAgent(_)) => {}
@@ -1194,10 +1284,208 @@ pub fn runs_the_daemon(command: &Option<Commands>) -> bool {
         )
 }
 
+/// How many async workers an `ah` process's Tokio runtime gets
+/// (`specs/Auto-Daemonization.md` § "Work that runs once per host", R5 and
+/// R10; RA-M8). A runtime used to get one worker per CPU in every `ah`
+/// process, whatever it ran: 32 threads in each short-lived command and in
+/// each of a session's processes on a 32-core host, every one of them in each
+/// per-thread `/proc` walk. Only the daemon, which serves every session of the
+/// host, is sized by the host; the rest are sized by what they run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeSize {
+    /// The default: a command that does its work and ends, or waits on a
+    /// socket. Two workers, so one blocked in `block_in_place` leaves one for
+    /// everything else.
+    Small,
+    /// A long-lived command that drives an agent, a terminal, a browser or a
+    /// UI: the agent launchers and the recorder, the TUI, the workflow and
+    /// browser-automation commands.
+    Session,
+    /// The daemon ([`runs_the_daemon`]): one worker per CPU, as before.
+    Host,
+}
+
+impl RuntimeSize {
+    /// The workers of a [`Self::Small`] runtime.
+    pub const SMALL_WORKERS: usize = 2;
+    /// The workers of a [`Self::Session`] runtime.
+    pub const SESSION_WORKERS: usize = 4;
+
+    /// The worker count to build the runtime with: `None` means one per CPU.
+    /// `TOKIO_WORKER_THREADS` still overrides every size
+    /// (`ah_hub_metrics::runtime::multi_thread_builder`), which is the
+    /// fallback for a command that turns out to need more.
+    #[must_use]
+    pub fn workers(self) -> Option<usize> {
+        match self {
+            Self::Small => Some(Self::SMALL_WORKERS),
+            Self::Session => Some(Self::SESSION_WORKERS),
+            Self::Host => None,
+        }
+    }
+}
+
+/// The [`RuntimeSize`] `command` runs with. [`RuntimeSize::Small`] unless the
+/// command is listed here: a command that needs more workers says so by
+/// being added to [`RuntimeSize::Session`] (or, if it serves the host, to
+/// [`runs_the_daemon`]).
+#[must_use]
+pub fn runtime_size(command: &Option<Commands>) -> RuntimeSize {
+    if runs_the_daemon(command) {
+        return RuntimeSize::Host;
+    }
+    let session = match command {
+        // A bare `ah` opens the TUI.
+        None => true,
+        Some(command) => match command {
+            Commands::Tui(_)
+            | Commands::Task { .. }
+            | Commands::Acp(_)
+            | Commands::Exec(_)
+            | Commands::Ask(_)
+            | Commands::Threads(_)
+            | Commands::Research(_)
+            | Commands::Spec(_)
+            | Commands::Plan(_)
+            | Commands::Design(_)
+            | Commands::Sandbox(_)
+            | Commands::Browser(_)
+            | Commands::Webui(_)
+            | Commands::Editor(_)
+            | Commands::EditorMux(_)
+            | Commands::Desktop(_)
+            | Commands::Vm(_)
+            | Commands::Ssh(_)
+            | Commands::Winrm(_)
+            | Commands::Voice(_)
+            | Commands::Claude(_)
+            | Commands::Codex(_)
+            | Commands::Copilot(_)
+            | Commands::GeminiAgent(_)
+            | Commands::GooseAgent(_)
+            | Commands::GrokAgent(_)
+            | Commands::MuseAgent(_)
+            | Commands::ZcodeAgent(_)
+            | Commands::MinimaxCodeAgent(_)
+            | Commands::AmpAgent(_)
+            | Commands::Cursor(_)
+            | Commands::CursorAgent(_)
+            | Commands::CursorGui(_)
+            | Commands::AntigravityGui(_)
+            | Commands::OpencodeAgent(_)
+            | Commands::QwenAgent(_)
+            | Commands::AgyAgent(_)
+            | Commands::Code(_)
+            | Commands::Review(_)
+            | Commands::Implement(_) => true,
+            // The ones that attach to, follow or start a session; the rest
+            // ask the server one question.
+            Commands::Session { subcommand } => matches!(
+                subcommand,
+                session_cmd::SessionCommands::New { .. }
+                    | session_cmd::SessionCommands::Watch { .. }
+                    | session_cmd::SessionCommands::Tail { .. }
+                    | session_cmd::SessionCommands::View { .. }
+                    | session_cmd::SessionCommands::Join { .. }
+                    | session_cmd::SessionCommands::Attach { .. }
+                    | session_cmd::SessionCommands::Resume { .. }
+                    | session_cmd::SessionCommands::ResumeAhr { .. }
+                    | session_cmd::SessionCommands::Migrate { .. }
+            ),
+            Commands::Agent { subcommand } => matches!(
+                subcommand.as_ref(),
+                AgentCommands::Start(_)
+                    | AgentCommands::Record(_)
+                    | AgentCommands::Replay(_)
+                    | AgentCommands::StaticSupervise(_)
+                    | AgentCommands::StaticHybrid(_)
+                    | AgentCommands::AskExpert(_)
+                    | AgentCommands::FollowCloudTask(_)
+            ),
+            _ => false,
+        },
+    };
+    if session {
+        RuntimeSize::Session
+    } else {
+        RuntimeSize::Small
+    }
+}
+
 pub use clap::Parser;
 
 #[cfg(test)]
 mod ca_trust_tests;
+
+#[cfg(test)]
+mod runtime_size_tests {
+    use super::RuntimeSize;
+
+    /// The runtime of each kind of command line (RA-M8): the daemon keeps one
+    /// worker per CPU; what drives an agent, a terminal, a browser or a UI
+    /// gets a session-sized runtime; everything else, the default, a small
+    /// one. The argv goes through the real `Cli` grammar.
+    #[test]
+    fn each_command_line_gets_the_runtime_its_command_needs() {
+        let size = |argv: &[&str]| {
+            let cli = crate::try_parse_on_ah_main_stack(argv)
+                .unwrap_or_else(|error| panic!("{argv:?} did not parse: {error}"));
+            super::runtime_size(&cli.command)
+        };
+        let cases: [(&[&str], RuntimeSize); 15] = [
+            (&["ah", "server", "start"], RuntimeSize::Host),
+            (&["ah", "daemon", "serve"], RuntimeSize::Host),
+            (&["ah", "agent", "access-point"], RuntimeSize::Host),
+            (&["ah"], RuntimeSize::Session),
+            (&["ah", "tui"], RuntimeSize::Session),
+            (&["ah", "claude"], RuntimeSize::Session),
+            (&["ah", "agent", "start"], RuntimeSize::Session),
+            (&["ah", "session", "attach", "s1"], RuntimeSize::Session),
+            (&["ah", "session", "list"], RuntimeSize::Small),
+            (&["ah", "daemon", "status"], RuntimeSize::Small),
+            (
+                &["ah", "agent", "notification-hook", "--format", "codex"],
+                RuntimeSize::Small,
+            ),
+            (&["ah", "agent", "monitor"], RuntimeSize::Small),
+            (&["ah", "config", "show"], RuntimeSize::Small),
+            (&["ah", "lint"], RuntimeSize::Small),
+            (&["ah", "health"], RuntimeSize::Small),
+        ];
+        for (argv, expected) in cases {
+            assert_eq!(size(argv), expected, "{argv:?}");
+        }
+        assert_eq!(RuntimeSize::Host.workers(), None, "one worker per CPU");
+        assert_eq!(
+            RuntimeSize::Small.workers(),
+            Some(RuntimeSize::SMALL_WORKERS)
+        );
+        assert_eq!(
+            RuntimeSize::Session.workers(),
+            Some(RuntimeSize::SESSION_WORKERS)
+        );
+    }
+
+    /// `main` builds its runtime with the size of the command line it parsed
+    /// before the runtime, and a small one for a line that does not parse.
+    #[test]
+    fn the_parse_before_the_runtime_keeps_the_commands_size() {
+        let preparsed = |argv: &[&str]| {
+            let argv: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+            super::preparse_command_line(&argv);
+            super::preparsed_runtime_size()
+        };
+        assert_eq!(preparsed(&["ah", "daemon", "serve"]), RuntimeSize::Host);
+        assert_eq!(preparsed(&["ah", "claude"]), RuntimeSize::Session);
+        assert_eq!(preparsed(&["ah", "config", "show"]), RuntimeSize::Small);
+        assert_eq!(preparsed(&["ah", "claude"]), RuntimeSize::Session);
+        assert_eq!(
+            preparsed(&["ah", "--no-such-flag-anywhere"]),
+            RuntimeSize::Small,
+            "a line that does not parse leaves no size behind"
+        );
+    }
+}
 
 #[cfg(test)]
 mod daemon_entry_point_tests {
@@ -1236,5 +1524,23 @@ mod daemon_entry_point_tests {
         for argv in ordinary {
             assert!(!runs_the_daemon(argv), "{argv:?} does not run the daemon");
         }
+    }
+
+    /// `main`'s parse before the runtime (`preparse_command_line`) decides
+    /// whether this process takes its secrets out of its environment: it says
+    /// so for a daemon's command line only, and keeps the parse for `run`. A
+    /// command line that does not parse keeps nothing, so `run` reports it.
+    #[test]
+    fn the_parse_before_the_runtime_names_the_daemon_and_keeps_its_matches() {
+        let preparse = |argv: &[&str]| {
+            let argv: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+            let runs = super::preparse_command_line(&argv);
+            (runs, super::take_preparsed_matches().is_some())
+        };
+        assert_eq!(preparse(&["ah", "daemon", "serve"]), (true, true));
+        assert_eq!(preparse(&["ah", "server", "start"]), (true, true));
+        assert_eq!(preparse(&["ah", "tui"]), (false, true));
+        assert_eq!(preparse(&["ah", "--no-such-flag-anywhere"]), (false, false));
+        assert!(super::take_preparsed_matches().is_none(), "kept once");
     }
 }

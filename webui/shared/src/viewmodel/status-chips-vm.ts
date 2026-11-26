@@ -37,10 +37,14 @@ import type {
 import { modelLabel, modelTooltip } from '../lib/model-display-name.js';
 
 import {
+  API_EQUIVALENT_LABEL,
+  API_EQUIVALENT_TOOLTIP,
   APPROXIMATE_MARK,
+  REAL_COST_TOOLTIP,
   formatMicroUsd,
   formatTokenCount,
   formatWindow,
+  labelledFigure,
   selectedFigure,
   type CostFigure,
 } from './cost-figures';
@@ -62,11 +66,22 @@ export interface StatusChip {
   text: string;
   /** The accessible name: what the chip shows and what a click opens. */
   ariaLabel: string;
+  /** The chip's tooltip: what an API-rate figure is (WUI-AREQ1), else none. */
+  title?: string | undefined;
   /** The context chip's part used, 0 to 1 (its pie). */
   fraction?: number;
 }
 
-export { APPROXIMATE_MARK, formatMicroUsd, formatTokenCount, formatWindow, selectedFigure };
+export {
+  API_EQUIVALENT_LABEL,
+  API_EQUIVALENT_TOOLTIP,
+  APPROXIMATE_MARK,
+  REAL_COST_TOOLTIP,
+  formatMicroUsd,
+  formatTokenCount,
+  formatWindow,
+  selectedFigure,
+};
 export type { CostFigure };
 
 /**
@@ -118,15 +133,24 @@ export function statusChips(
 ): StatusChip[] {
   if (!summary || !summary.usageSource) return [];
   const figure = selectedFigure(showRealCost);
-  const cost = costText(summary, figure);
-  const rate = rateText(summary, figure);
+  // An API-rate figure is labelled (`$0.61 API`, its tooltip) wherever it is
+  // shown (WUI-AREQ1); the real figure needs no label.
+  const cost = labelledFigure(costText(summary, figure), figure);
+  const rate = labelledFigure(rateText(summary, figure), figure);
+  const basis = figure === 'api-equivalent' ? ' (API-rate equivalent)' : '';
   const percent = summary.context?.percent ?? 0;
   return [
-    { id: 'cost', text: cost, ariaLabel: `Session cost ${cost}, open the cost breakdown` },
+    {
+      id: 'cost',
+      text: cost.text,
+      title: cost.title,
+      ariaLabel: `Session cost ${cost.text}${basis}, open the cost breakdown`,
+    },
     {
       id: 'rate',
-      text: rate,
-      ariaLabel: `Spending rate ${rate}, open the cost breakdown`,
+      text: rate.text,
+      title: rate.title,
+      ariaLabel: `Spending rate ${rate.text}${basis}, open the cost breakdown`,
     },
     {
       id: 'context',
@@ -146,6 +170,8 @@ export interface CostPopupFigure {
   figure: CostFigure;
   /** `Real cost` or `API-equivalent cost`. */
   name: string;
+  /** What the figure is: {@link REAL_COST_TOOLTIP} or {@link API_EQUIVALENT_TOOLTIP}. */
+  title: string;
   /** `$12.34` or `~$12.34`. */
   text: string;
   /** What the figure rests on, one line each. */
@@ -163,6 +189,8 @@ export interface PopupRow {
 /** A group of rows under a heading. */
 export interface PopupSection {
   heading: string;
+  /** The heading's tooltip: {@link API_EQUIVALENT_TOOLTIP} for a section in that figure. */
+  title?: string;
   rows: PopupRow[];
   /** Said in place of rows when the group is empty. */
   emptyNote?: string;
@@ -187,6 +215,13 @@ export interface CostPopup {
   lineage: PopupRow | null;
   /** A note under the lineage (`partial: ...`). */
   lineageNote: string | null;
+  /**
+   * What the session's subscriptions saved against API rates (WUI-AREQ1 item 3):
+   * the API-equivalent figure minus the real one, `Saved vs API rates`, or
+   * `Cost more than API rates` when it is negative; `null` when the two are equal
+   * (every request on an API key, or no request yet).
+   */
+  savings: PopupRow | null;
   rate: CostPopupRate;
   /** By model, role, token kind (API-equivalent) and account, in the shown figure. */
   breakdowns: PopupSection[];
@@ -205,12 +240,28 @@ export const BY_MODEL_HEADING = 'By model';
 export function withoutByModel(popup: CostPopup): CostPopup {
   return {
     ...popup,
-    breakdowns: popup.breakdowns.filter(section => section.heading !== BY_MODEL_HEADING),
+    breakdowns: popup.breakdowns.filter(
+      section =>
+        section.heading !== inFigure(BY_MODEL_HEADING, 'real') &&
+        section.heading !== inFigure(BY_MODEL_HEADING, 'api-equivalent'),
+    ),
   };
 }
 
 function figureName(figure: CostFigure): string {
-  return figure === 'real' ? 'Real cost' : 'API-equivalent cost';
+  return figure === 'real' ? 'Real cost' : `${API_EQUIVALENT_LABEL} cost`;
+}
+
+function figureTitle(figure: CostFigure): string {
+  return figure === 'real' ? REAL_COST_TOOLTIP : API_EQUIVALENT_TOOLTIP;
+}
+
+/**
+ * A breakdown's heading in `figure`: as is in the real figure, labelled
+ * `(API-equivalent)` in the other, so an API-rate figure is never unlabelled.
+ */
+function inFigure(heading: string, figure: CostFigure): string {
+  return figure === 'real' ? heading : `${heading} (${API_EQUIVALENT_LABEL})`;
 }
 
 /** How a role is named in the breakdown (§ Cost popup: main conversation, subagents, compaction, auxiliary calls). */
@@ -243,6 +294,11 @@ function basisLines(summary: SessionUsageSummary, figure: CostFigure): string[] 
     lines.push(`subscription: no plan cost yet (${requestsText(basis.planWithoutEstimate)})`);
   }
   if (basis.unknown > 0) lines.push(`account not known (${requestsText(basis.unknown)})`);
+  // Every request has one basis; the rest were served on a plan with a plan-cost estimate.
+  const planEstimate = summary.requests - basis.apiKey - basis.planWithoutEstimate - basis.unknown;
+  if (planEstimate > 0) {
+    lines.push(`subscription: share of the plan price (${requestsText(planEstimate)})`);
+  }
   if (basis.planWithoutEstimate > 0 || basis.unknown > 0) {
     lines.push(`${APPROXIMATE_MARK}: API-equivalent where no real cost is known`);
   }
@@ -258,7 +314,8 @@ function groupRows(
   title?: (key: string) => string | undefined,
 ): PopupSection {
   return {
-    heading,
+    heading: inFigure(heading, figure),
+    ...(figure === 'api-equivalent' ? { title: API_EQUIVALENT_TOOLTIP } : {}),
     rows: rows.map(row => {
       const tooltip = title?.(row.key);
       return {
@@ -284,6 +341,7 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
     (figure): CostPopupFigure => ({
       figure,
       name: figureName(figure),
+      title: figureTitle(figure),
       text: costText(summary, figure),
       basis: basisLines(summary, figure),
     }),
@@ -322,9 +380,22 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
   if (summary.partial) notes.push('Partial: some requests may be missing');
   if (summary.estimated) notes.push('Estimated: a response stream was cut');
 
+  // The saving is the real figure's: a `~` real figure makes it approximate too.
+  const savedMicroUsd = summary.cost.apiEquivalentMicroUsd - summary.cost.realMicroUsd;
+  const savings: PopupRow | null =
+    formatMicroUsd(Math.abs(savedMicroUsd)) === formatMicroUsd(0)
+      ? null
+      : {
+          label: savedMicroUsd > 0 ? 'Saved vs API rates' : 'Cost more than API rates',
+          value: `${mark(summary, 'real')}${formatMicroUsd(Math.abs(savedMicroUsd))}`,
+          title:
+            'The API-equivalent cost minus the real cost: what the subscriptions saved against API rates.',
+        };
+
   return {
     showRealCost,
     figures,
+    savings,
     lineage: lineage
       ? {
           label: `Lineage (${lineage.sessions} earlier session${lineage.sessions === 1 ? '' : 's'})`,
@@ -337,6 +408,7 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
       rows: [shown, other].map(figure => ({
         label: figureName(figure),
         value: rateText(summary, figure),
+        title: figureTitle(figure),
       })),
       history: [...history],
     },
@@ -345,7 +417,8 @@ export function costPopup(summary: SessionUsageSummary, showRealCost: boolean): 
       groupRows(BY_MODEL_HEADING, summary.cost.byModel, shown, summary, modelLabel, modelTooltip),
       groupRows('By role', summary.cost.byRole, shown, summary, roleLabel),
       {
-        heading: 'By token kind (API-equivalent)',
+        heading: inFigure('By token kind', 'api-equivalent'),
+        title: API_EQUIVALENT_TOOLTIP,
         // The provider's single-lifetime writes, the searches and the provider's
         // own dollars appear only when there are any.
         rows: kindRows

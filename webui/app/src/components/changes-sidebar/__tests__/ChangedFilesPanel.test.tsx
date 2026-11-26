@@ -7,8 +7,8 @@ import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { FilePreviewState } from '../../task-details/FileDiff';
-import type { ModifiedFile } from '../../task-details/file-types';
+import type { FilePreviewState } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
+import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 import { ChangedFilesPanel } from '../ChangedFilesPanel';
 
 const FILE: ModifiedFile = {

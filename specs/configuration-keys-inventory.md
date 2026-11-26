@@ -286,6 +286,18 @@ Precedence: for ordinary resolution the standard layer precedence applies (CLI/`
 
 **Subsystem Config Type**: `ExecutionProfileBody` (map entries of `[execution-profiles]`)
 
+### 4f. Intents (☐ not implemented yet; the plan's M9c)
+
+**Primary Crates**: `ah-config-types` and the intents resolver, read by `ah-url-handler`, `ah open` and the Electron app
+
+- `intents.from-links.session-popup` (string: `"open"` or `"ask"`, default `"open"`;
+  **security-critical**, `Ladder(["open", "ask"])`) - Whether a
+  `agent-harbor://session/<id>/popup/<popup>` link from the operating system's URL handler
+  or `ah open` asks before it opens the popup. Its layer is the user's own file; the system
+  and managed files may set or pin it; a lower-trust layer may only make it `"ask"`
+  - **CLI**: `ah config set intents.from-links.session-popup ask`
+  - **Sources**: Intents.md ("Open a session popup", INT-AREQ4)
+
 ### 5. Logging/Debug Configuration (ah-logging crate)
 
 **Primary Crate**: `ah-logging`
@@ -459,6 +471,33 @@ Configuration keys (re-read on every scheduler tick):
 
 **Subsystem Config Type**: `AccountLimitsConfig`
 
+### 6b-cloud. Cloud-Session Registry (ah-config-types, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`cloud::CloudConfig`); read by `ah-cli`'s
+`cloud::registry` (`configured_registry_server`, `configured_cloud_section`) and `cloud::watch`
+
+- `cloud.registry-server` (string, default empty) - The `[servers.<name>]` whose cloud-session
+  registry (`/api/v1/cloud-sessions`) this device shares its records with; empty is local only.
+  User configuration only; a catalog name, never a URL
+  - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
+    §"Registry (CLD-AREQ1)"
+- `cloud.events.silent-after` (duration, default `30m`) - How long a running cloud session may show
+  no new event before `ah cloud watch` publishes `cloud.silent`. User configuration only
+- `cloud.events.coordinator-command` (array of strings, default `ai --record-event …` when `ai` is
+  on `PATH`; `[]` is off) - The coordinator sink: run once per watcher event with no shell, the
+  event JSON on stdin. User configuration only
+- `cloud.events.attention-log` (string path, default none) - The fleet-attention sink: an
+  `events.log` the watcher appends routed events to. User configuration only
+- `cloud.events.limit-follow-up` (boolean, default `true`) - Whether a `waiting-limit` session gets
+  the follow-up message once its reset time passed
+- `cloud.approval.rules` (array of tables `{repo, tools, commands, auto}`, default none) - The
+  repository policy of `ah cloud approve` and of the watcher's automatic answers. User
+  configuration only
+  - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
+    §"Design: events and waiting states (CLD-M4)"
+
+**Subsystem Config Type**: `CloudConfig`
+
 ### 6c. Breakage Reports (ah-config-types, ah-breakage-report crates)
 
 **Primary Crate**: `ah-config-types` (`BreakageReportsConfig`, `resolve_breakage_reports`);
@@ -607,6 +646,78 @@ resolves and floors them and passes them to the recorder, which owns the launch:
 
 **Subsystem Config Type**: `ProxySilenceSettings` and `InvestigatorSettings` (inside
 `AntiHaltingSettings`)
+
+### 6g. Repository State Fetcher (ah-config-types, ah-repository-fetcher, ah-rest-server, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`RepositoryFetcherConfig`, its `validate`, and
+`resolve_repository_fetcher`); applied to `ah_repository_fetcher::FetcherConfig` by
+`ah_rest_server::repository_fetcher::apply_repository_fetcher_settings`, which both the REST
+server's TOML file (`[repository-fetcher]`, unknown keys refused) and the daemon's own
+configuration (`ah-cli` `repository_fetcher_config`) go through (milestone RSF-M1 stage 4)
+
+Configuration keys (all security-critical, `TrustedScopesOnly`: a repository's or an
+un-enrolled workspace file's value is ignored and reported by `ah config --explain-security`;
+the daemon reads the section only from the system, managed and user files). Durations are
+strings in the configuration duration syntax and must be positive:
+
+- `repository-fetcher.enabled` (boolean, default `true`) - Background fetching; off, the
+  model keeps its last state and `ah workspace repos` marks it as not being refreshed
+- `repository-fetcher.interval` (duration, default `5m` daemon, `1m` server) - Round interval
+  of an active remote
+- `repository-fetcher.dormant-interval` (duration, default `1h`) - Round interval of a dormant
+  remote
+- `repository-fetcher.active-window` (duration, default `7d`) - How recently a checkout must
+  have been used for its remotes to be active
+- `repository-fetcher.max-concurrent` (integer ≥ 1, default `4`) - Rounds at once
+- `repository-fetcher.max-per-host` (integer ≥ 1, default `2`) - Rounds at once against one
+  host
+- `repository-fetcher.probe-timeout` (duration, default `60s`) - Probe limit; also the longest
+  wait for a Reprobuild pool's lock
+- `repository-fetcher.fetch-timeout` (duration, default `10m`) - Fetch limit
+- `repository-fetcher.max-backoff` (duration, default `1h`) - Longest wait after failures
+- `repository-fetcher.filter` (`blob:none` | `none`, default `blob:none` daemon, `none`
+  server) - Partial-clone filter of daemon-owned mirrors
+- `repository-fetcher.exclude` (array of globs, default empty) - Remotes (canonical form) or
+  local paths never fetched; each glob is compiled when the section is read
+- `repository-fetcher.mirror-retention` (duration, default `30d`) - When an unused mirror, or
+  the fetcher's refs in a Reprobuild pool, is deleted
+- `repository-fetcher.mirror-location` (`daemon` | `reprobuild-clones`, default `daemon`) -
+  Where remotes are fetched; a multi-tenant server refuses to start with `reprobuild-clones`
+- `repository-fetcher.reprobuild-clones-root` (absolute path, default Reprobuild's cache-root
+  resolution) - The `…/reprobuild/clones` directory
+  - **Sources** (every key): Configuration.md §"`[repository-fetcher]` Section",
+    Repository-State-Fetcher.md §"Configuration", §"Reprobuild clone-cache mode"
+
+A malformed or out-of-range value stops the REST server; in the daemon it turns the fetcher
+off (logged with the key) and the rest of the daemon runs.
+
+**Subsystem Config Type**: `RepositoryFetcherConfig` → `RepositoryFetcherSettings` →
+`ah_repository_fetcher::FetcherConfig` (`ServerConfig::repository_fetcher`)
+
+### 6h. Periodic badge merge detector (ah-config-types, ah-rest-server, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`BadgesConfig`, its `validate`, `resolve_badges`, over the
+shared machine-wide reader `host_section`); applied to
+`ah_rest_server::badge_periodic_merge::DetectorSettings` by `with_badges_settings`, which the REST
+server's TOML file (`[badges]`, unknown keys refused) and the daemon's own configuration
+(`ah-cli` `badges_config`) both use (badge milestone M6, D7; approval pending)
+
+Configuration keys (both security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
+proposal; the daemon and `ah server start` read the section only from the system, managed and user
+files):
+
+- `badges.merge-detector-interval` (duration, default `1m`, at least `10s`) - Cadence of the
+  detector's full pass, candidate refresh and delivery retries
+- `badges.merge-detector-lookback` (duration, default `90d`, positive, at most `90d`) - The oldest
+  request watched, by when a session first opened it
+  - **Sources** (both keys): Configuration.md §"`[badges]` Section", Public-Telemetry-Badges.md §1
+    item 5 "Periodic detection"
+
+A malformed or out-of-range value stops the standalone REST server; in the daemon and `ah server
+start` it turns only the detector off (logged with the key).
+
+**Subsystem Config Type**: `BadgesConfig` → `BadgesSettings` → `DetectorSettings`
+(`ServerConfig::badge_merge_detector`)
 
 ### Fleet Configuration
 

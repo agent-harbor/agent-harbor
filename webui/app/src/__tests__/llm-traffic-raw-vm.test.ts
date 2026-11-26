@@ -2,8 +2,8 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The RAW LLM view's pure functions (specs/LLM-Traffic-Visualizer.md
- * § "WebUI redesign: the RAW LLM view", "Observed by"): `turnDelta`,
+ * The LLM view's pure functions (specs/LLM-Traffic-Visualizer.md
+ * § "WebUI redesign: the LLM view", "Observed by"): `turnDelta`,
  * `messageDiff`, `sseEvents`, `visibleTotals`, `promptTokens` and the
  * traffic filter spec, over provider-shaped wire data.
  */
@@ -458,6 +458,10 @@ describe('the traffic filter spec', () => {
     expect(toggleTerm('#main !error', '!error')).toBe('#main');
     expect(hasTerm('#main !error', '!error')).toBe(true);
     expect(hasTerm('#main', '!error')).toBe(false);
+    // A list that names the chip's value holds it; off drops just that value.
+    expect(hasTerm('!error,partial', '!error')).toBe(true);
+    expect(toggleTerm('#main !error,partial', '!error')).toBe('#main !partial');
+    expect(hasTerm('!partial', '!error')).toBe(false);
     expect(cycleThread('', THREADS)).toBe('thread:main');
     expect(cycleThread('thread:main', THREADS)).toBe('thread:sub-agent-1');
     expect(cycleThread('!error thread:sub-agent-1', THREADS)).toBe('!error');

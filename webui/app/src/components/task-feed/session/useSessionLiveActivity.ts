@@ -14,7 +14,7 @@ import {
   formatActivityRow,
   initialActivityFromRecentEvents,
   isActiveStatus,
-} from '../../../state/types/index.js';
+} from '@agent-harbor/webui-shared/state/types/index';
 
 export const useSessionLiveActivity = (session: () => Session) => {
   // The page's event subscription (its services), or the app's.

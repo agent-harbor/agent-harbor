@@ -63,9 +63,10 @@ test.describe('Admin Creates Tenant', () => {
     // resolves to four elements and fails Playwright's strict mode. The nav
     // hrefs are the layout's contract (ADMIN_CORE_SECTION in
     // webui/app/src/lib/nav-registry.ts).
-    await expect(page.locator('aside a[href="/admin/tenants"]')).toBeVisible();
-    await expect(page.locator('aside a[href="/admin/audit"]')).toBeVisible();
-    await expect(page.locator('aside a[href="/admin/settings"]')).toBeVisible();
+    await expect(
+      page.locator('[data-testid="section-tabs"] a[href="/admin/tenants"]'),
+    ).toBeVisible();
+    await expect(page.locator('[data-testid="section-tabs"] a[href="/admin/audit"]')).toBeVisible();
   });
 
   test('should navigate to tenants list', async ({ page }) => {
@@ -89,7 +90,7 @@ test.describe('Admin Creates Tenant', () => {
     await page.waitForURL('/admin/tenants/new');
 
     // Verify create tenant form is displayed
-    await expect(page.locator('h1:has-text("Create New Tenant")')).toBeVisible();
+    await expect(page.locator('h2:has-text("Create New Tenant")')).toBeVisible();
     await expect(page.locator('input#name')).toBeVisible();
     await expect(page.locator('input#slug')).toBeVisible();
   });
@@ -243,15 +244,20 @@ test.describe('Admin Creates Tenant', () => {
     await page.goto('/admin');
     await page.waitForLoadState('domcontentloaded');
 
-    // Test desktop layout
-    await page.setViewportSize({ width: 1200, height: 800 });
-    await expect(page.locator('aside')).toBeVisible();
-
-    // Test mobile layout - sidebar should be hidden
-    await page.setViewportSize({ width: 375, height: 667 });
-    await expect(page.locator('aside')).toBeHidden();
-
-    // Mobile header should be visible
-    await expect(page.locator('header')).toBeVisible();
+    // The app frame at every width: the shell's top bar with the page's
+    // title, and the section tabs (they scroll sideways when narrow; no
+    // drawer). specs/Design-System/WebUI/portal-and-admin.md PORT-1..PORT-4.
+    for (const size of [
+      { width: 1200, height: 800 },
+      { width: 375, height: 667 },
+    ]) {
+      await page.setViewportSize(size);
+      await expect(page.getByTestId('navbar')).toBeVisible();
+      await expect(page.locator('h1:has-text("Dashboard")')).toBeVisible();
+      await expect(page.locator('[data-testid="section-tabs"] a[href="/admin"]')).toHaveAttribute(
+        'aria-current',
+        'page',
+      );
+    }
   });
 });

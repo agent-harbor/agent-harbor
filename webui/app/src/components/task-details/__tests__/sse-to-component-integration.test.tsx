@@ -118,8 +118,8 @@ import {
   convertSessionEventToCard,
   convertEventsToCards,
   createTimelineFromEvents,
-} from '~/hooks/useActivityTimeline';
-import { ActivityTimelineVM } from '~/viewmodel/activity-timeline-vm';
+} from '@agent-harbor/webui-shared/hooks/useActivityTimeline';
+import { ActivityTimelineVM } from '@agent-harbor/webui-shared/viewmodel/activity-timeline-vm';
 
 // =============================================================================
 // Test Fixtures

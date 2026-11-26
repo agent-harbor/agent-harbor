@@ -11,11 +11,17 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
+import { expect, userEvent, within } from 'storybook/test';
 import type { JSX } from 'solid-js';
 
 import { ChangesSidebar } from './ChangesSidebar';
 import type { ChangesScope } from './changes-api';
-import { createMockChangesApi } from './changes-mock';
+import {
+  createMockChangesApi,
+  createMockFixture,
+  type MockChangesFixture,
+} from '../../stand-ins/changes';
+import { emptyReviewRecord } from './changes-api';
 import type { SidebarTabId } from './changes-vm';
 
 const meta = {
@@ -47,9 +53,20 @@ function Frame(props: { width: number; children: JSX.Element }): JSX.Element {
 function sidebar(
   width: number,
   scope: ChangesScope,
-  opts: { tab?: SidebarTabId; undelivered?: boolean; filter?: string } = {},
+  opts: {
+    tab?: SidebarTabId;
+    undelivered?: boolean;
+    filter?: string;
+    /** The stand-in's ledger (default: its full fixture). */
+    fixture?: MockChangesFixture;
+    /** The changes service never answers. */
+    pending?: boolean;
+  } = {},
 ): JSX.Element {
-  const api = createMockChangesApi();
+  const api = createMockChangesApi({
+    ...(opts.fixture ? { fixture: opts.fixture } : {}),
+    ...(opts.pending ? { pending: true } : {}),
+  });
   return (
     <Frame width={width}>
       <ChangesSidebar
@@ -124,7 +141,36 @@ export const ManagerFilterShortcuts: Story = {
   render: () => sidebar(640, MANAGER, { filter: '!proposed' }),
 };
 
+/** `?` typed in the filter box: the menu of the filter language's keys. */
+export const FilterKeyMenuOpen: Story = {
+  render: () => sidebar(640, MANAGER),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.type(await canvas.findByTestId('changes-filter-input'), '?');
+    await expect(await canvas.findByTestId('history-completion-popup')).toBeVisible();
+  },
+};
+
 /** A branch session's Specs: the spec diff and the wide-blast-radius files. */
 export const BranchSpecMedium: Story = {
   render: () => sidebar(640, BRANCH, { tab: 'spec' }),
+};
+
+/** The changes service not answered yet (RSB-50). */
+export const Loading: Story = { render: () => sidebar(420, BRANCH, { pending: true }) };
+
+/** A branch with no changes in any tab (RSB-52): its record empty, no AREQ, no milestone. */
+export const EmptyScope: Story = {
+  render: () => {
+    const full = createMockFixture();
+    const branch = full.branches.find(b => b.sessionAlias === 'ux-changes') ?? full.branches[0]!;
+    return sidebar(420, BRANCH, {
+      fixture: {
+        areqs: [],
+        needsYou: [],
+        milestones: [],
+        branches: [{ ...branch, record: emptyReviewRecord(), byMilestone: [], byCommit: [] }],
+      },
+    });
+  },
 };

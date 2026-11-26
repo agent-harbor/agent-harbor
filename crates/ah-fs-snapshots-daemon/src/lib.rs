@@ -15,6 +15,8 @@ pub mod interpose_manager;
 #[cfg(unix)]
 pub mod operations;
 #[cfg(unix)]
+pub mod replacement;
+#[cfg(unix)]
 pub mod server;
 #[cfg(unix)]
 mod supervisor_process;

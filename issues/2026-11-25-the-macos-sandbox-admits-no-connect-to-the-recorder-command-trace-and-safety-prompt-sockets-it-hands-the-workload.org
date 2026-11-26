@@ -1,0 +1,64 @@
+#+TITLE: The macOS sandbox admits no connect to the recorder, command-trace and safety-prompt sockets it hands the workload
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =session-migration= after =fix(sandbox): admit the handed task-manager socket on macOS=, by reading the code (not reproduced)
+  :area: =crates/ah-cli/src/agent/start.rs= (the macOS sandbox arm's =unix_socket_allow=); =crates/ah-cli/src/sandbox.rs= (=AH_ENDPOINT_ENV_VARS=, Linux only; =configure_macos_launcher='s =unix_connect_paths=)
+  :spec: =specs/Sandboxing/Local-Sandboxing-on-macOS.md= §5.2; =specs/Agent-Safety-Prompts.md= § "The headless surface cannot be a server inside the sandbox"
+  :owner: session-migration (MACSB)
+  :related: =2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed= (resolved by AD-AREQ10 and removed)
+  :END:
+
+* Observed
+
+  With the network denied (the default), the Seatbelt profile of the macOS
+  sandbox admits a Unix-socket connect only to the exact paths the launch
+  names (=(allow network-outbound (remote unix-socket (path …)))=, from
+  =unix_socket_allow= through =configure_macos_launcher='s
+  =unix_connect_paths=). The macOS arm of =ah agent start= names the
+  capture wrapper's notification sink, the supervisor's endpoint, the
+  notification channel's drain endpoints and, since the fix above, the
+  task-manager sockets the workload is handed.
+
+  The workload inherits this process's environment on macOS (the Linux
+  arm's closed allowlist, =sandbox_parent_env_is_allowed=, is Linux only,
+  and =INTERNAL_ENV_VARS= does not scrub these), so it is also handed the
+  sockets the Linux arm carries through =AH_ENDPOINT_ENV_VARS=:
+
+  - =AH_RECORDER_IPC_SOCKET= (the recorder's session socket; read inside by
+    =crates/ah-agents/src/snapshot.rs=);
+  - =AH_CMDTRACE_SOCKET=, =AH_CMDTRACE_SESSION_SOCKET= and
+    =AH_CMDTRACE_PARENT_SOCKET= (the command-trace server's, which the
+    preloaded shim connects to);
+  - =AH_SAFETY_PROMPT_SOCKET= (the host-side headless safety-prompt gate,
+    which the relay Claude Code spawns inside the sandbox connects to,
+    =crates/ah-agents/src/claude.rs=).
+
+  None is in =unix_socket_allow=, so each connect from inside should be
+  refused with =EPERM=, as the task-manager socket's was before the fix
+  (measured on m3: =connect direct task-manager socket …: Operation not
+  permitted=). The safety-prompt relay's refusal is the sharper one: the
+  gate is meant to fail closed, so a refused relay denies every prompt
+  rather than parking it.
+
+* Expected
+
+  =specs/Sandboxing/Local-Sandboxing-on-macOS.md= §5.2 has the macOS arm
+  admit "a connect to exactly each socket" of the endpoints it hands the
+  workload and keep the workload from unlinking a socket and binding a
+  listener in its place. Each socket above should be admitted by its exact
+  path, as given and as resolved, and carried read-only (its directory, or
+  its own path where the directory holds a writable path, as the
+  task-manager socket is), or the variable should not be handed when the
+  socket is not admitted.
+
+* Evidence
+
+  - Code reading: =AH_ENDPOINT_ENV_VARS= and =ah_endpoint_dirs_from_env= in
+    =crates/ah-cli/src/sandbox.rs= are =#[cfg(target_os = "linux")]=; the
+    macOS arm in =crates/ah-cli/src/agent/start.rs= builds
+    =unix_socket_allow= from the sources listed above only.
+  - Not reproduced on macOS: no test runs a recorded or headless-gated
+    launch under the macOS sandbox and connects to these sockets.

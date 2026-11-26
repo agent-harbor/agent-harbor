@@ -45,7 +45,7 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
       <Show when={state().error}>
         <div
           data-testid="scheduled-task-detail-error"
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-3 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-3 text-sm text-status-error-text"
           role="alert"
         >
           {state().error}
@@ -61,7 +61,7 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
           <>
             <header class="flex items-baseline justify-between gap-4">
               <div>
-                <h1 class="text-2xl font-bold text-heading">{task().name}</h1>
+                <h1 class="text-xl font-semibold text-heading">{task().name}</h1>
                 <p class="text-sm text-secondary">
                   {describeScheduleSpec(task().schedule)} · {task().status}
                 </p>
@@ -98,7 +98,7 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
                 <button
                   type="button"
                   data-testid="scheduled-task-delete-action"
-                  class="rounded bg-surface-overlay px-3 py-1.5 text-sm text-red-400 hover:bg-surface-hover"
+                  class="rounded bg-surface-overlay px-3 py-1.5 text-sm text-status-error-text hover:bg-surface-hover"
                   onClick={() => void props.vm.delete()}
                 >
                   Delete
@@ -110,7 +110,7 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
               {owner => (
                 <section
                   data-testid="scheduled-task-managed"
-                  class="space-y-1 rounded-lg border border-blue-500/30 bg-blue-900/10 p-4 text-sm"
+                  class="space-y-1 rounded-lg border border-status-active/30 bg-status-active-bg p-4 text-sm"
                 >
                   <p class="font-medium text-heading">Managed by {managedByLabel(task())}</p>
                   <p class="text-secondary">
@@ -127,7 +127,11 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
                   </For>
                   <Show when={owner().error}>
                     {error => (
-                      <p data-testid="scheduled-task-owner-error" class="text-red-400" role="alert">
+                      <p
+                        data-testid="scheduled-task-owner-error"
+                        class="text-status-error-text"
+                        role="alert"
+                      >
                         {error()}
                       </p>
                     )}

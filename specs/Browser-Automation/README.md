@@ -469,7 +469,21 @@ strict Content-Security-Policy. Frames come from `Page.startScreencast`
 through Electron's `webContents.debugger`, with Electron's own capture as
 the fallback when no screencast frame arrives; clicks, keys and pasted
 text go back through `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`
-and `Input.insertText`. The view lives exactly as long as the handoff.
+and `Input.insertText`. A typed character is replayed as its key's press
+carrying the text (`Input.dispatchKeyEvent` key down with `text`, then key
+up), so the page sees the keydown, keypress, input and keyup a person's
+typing produces; a character composed with Option (macOS) or AltGr types
+like any other, and a key that types nothing (Enter, Tab, Backspace, a
+shortcut) carries its modifiers. The control page leaves the paste
+shortcut (Cmd+V, Ctrl+V, Shift+Insert) to the viewer's own browser and
+sends the text of the resulting `paste` event, whole and in order, which
+reaches the page's focused field through `Input.insertText`; input is
+relayed one message at a time in the order it arrived. A password
+manager's autofill cannot reach the view: the page is a picture on a
+`<canvas>`, with no form field for it to recognise or fill. That is
+inherent in a remote view; the supported route for a stored password is to
+copy it from the password manager and paste it into the view. The view
+lives exactly as long as the handoff.
 The person reaches it from another machine through the daemon's proxy,
 `/api/v1/notifications/{id}/remote-view` and its `/ws`, behind the person's
 UI credential (the desktop app's token or the signed-in WebUI's cookie),

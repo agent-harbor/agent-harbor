@@ -225,6 +225,34 @@ pub const MODES: &[AgentModeDescriptor] = &[
             transports: &[QuestionTransport::Native, QuestionTransport::Acp],
         },
     },
+    // ---- MiniMax Code: default mode with `ask_user`; Plan Mode entered with
+    // `/plan on` (measured, 0.7.6; see `resolve_plan_mode`).
+    AgentModeDescriptor {
+        agent: QuestionAgent::MinimaxCode,
+        versions: VersionScope::Any,
+        mode_id: DEFAULT_MODE,
+        native_name: "default",
+        entry: None,
+        facets: ModeFacets {
+            question_available: true,
+            tools: &["ask_user", "update_goal", "get_goal"],
+            approval: ApprovalBehavior::PromptsForApproval,
+            transports: &[QuestionTransport::Native],
+        },
+    },
+    AgentModeDescriptor {
+        agent: QuestionAgent::MinimaxCode,
+        versions: VersionScope::Any,
+        mode_id: PLAN_MODE,
+        native_name: "Plan Mode",
+        entry: Some(ModeEntryMechanism::SlashCommand("/plan on")),
+        facets: ModeFacets {
+            question_available: true,
+            tools: &["ask_user"],
+            approval: ApprovalBehavior::PlanningReadOnly,
+            transports: &[QuestionTransport::Native],
+        },
+    },
     // ---- Goose: single default mode; elicitation surface (no named tool).
     AgentModeDescriptor {
         agent: QuestionAgent::Goose,
@@ -290,6 +318,37 @@ pub const MODES: &[AgentModeDescriptor] = &[
             question_available: false,
             tools: &[],
             approval: ApprovalBehavior::PromptsForApproval,
+            transports: &[QuestionTransport::Native],
+        },
+    }, // ---- ZCode: `--mode build|edit|plan|yolo|guarded` (`zcode --help`,
+    // 0.18.0). The TUI starts in `build`, which asks before tools run; Agent
+    // Harbor's unrestricted launch passes `--mode yolo`. AskUserQuestion is
+    // declared in every mode. Plan mode is entered at launch with `--mode plan`
+    // (in session: `/mode plan`, or the model's `EnterPlanMode` tool) and left
+    // through `ExitPlanMode`. `/goal` sets a session goal.
+    AgentModeDescriptor {
+        agent: QuestionAgent::Zcode,
+        versions: VersionScope::Any,
+        mode_id: DEFAULT_MODE,
+        native_name: "build",
+        entry: None,
+        facets: ModeFacets {
+            question_available: true,
+            tools: &["AskUserQuestion", "EnterPlanMode", "goal"],
+            approval: ApprovalBehavior::PromptsForApproval,
+            transports: &[QuestionTransport::Native],
+        },
+    },
+    AgentModeDescriptor {
+        agent: QuestionAgent::Zcode,
+        versions: VersionScope::Any,
+        mode_id: PLAN_MODE,
+        native_name: "plan",
+        entry: Some(ModeEntryMechanism::LaunchFlag("--mode plan")),
+        facets: ModeFacets {
+            question_available: true,
+            tools: &["AskUserQuestion", "ExitPlanMode"],
+            approval: ApprovalBehavior::PlanningReadOnly,
             transports: &[QuestionTransport::Native],
         },
     },

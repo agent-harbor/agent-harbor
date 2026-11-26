@@ -25,6 +25,9 @@ use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
+use ah_local_db::TenantContext;
+use ah_rest_api_contract::FeedbackListResponse;
+
 use crate::data_auth::DataPrincipal;
 use crate::error::{ServerError, ServerResult};
 use crate::manager_conversations::ListFilter;
@@ -40,6 +43,14 @@ enum Caller {
     Operator,
     /// A session of the workspace's Manager (its task carries `ah.manager.role`).
     Manager { session_id: String },
+}
+
+/// The tenant of the request: the caller's organization, or the default
+/// tenant when the server is single-user and no tenant context is attached.
+fn tenant_of(tenant: Option<Extension<TenantContext>>) -> String {
+    tenant
+        .map(|Extension(ctx)| ctx.org_id().as_str().to_string())
+        .unwrap_or_else(|| TenantContext::default().org_id().as_str().to_string())
 }
 
 async fn caller(state: &AppState, principal: Option<&DataPrincipal>) -> ServerResult<Caller> {
@@ -95,6 +106,7 @@ pub struct ListQuery {
 /// `GET /api/v1/manager/conversations`
 pub async fn list_conversations(
     State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
     Query(query): Query<ListQuery>,
 ) -> ServerResult<Json<ConversationListResponse>> {
     let filter = match query.state.as_deref() {
@@ -111,9 +123,10 @@ pub async fn list_conversations(
     };
     let waiting = proposals_by_conversation(&state).await;
     let count = waiting_count(&waiting);
+    let tenant = tenant_of(tenant);
     let store = &state.config.manager_conversations;
     Ok(Json(ConversationListResponse {
-        items: store.list(filter, &count, Utc::now()),
+        items: store.list(Some(&tenant), filter, &count, Utc::now()),
         hide_settled_after_secs: store.hide_settled_after().as_secs(),
     }))
 }
@@ -123,6 +136,7 @@ pub async fn list_conversations(
 /// (`ah agent conversation start`), and its message is a Manager turn.
 pub async fn create_conversation(
     State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
     principal: Option<Extension<DataPrincipal>>,
     Json(mut request): Json<CreateConversationRequest>,
 ) -> ServerResult<(StatusCode, Json<Conversation>)> {
@@ -144,30 +158,107 @@ pub async fn create_conversation(
             TurnAuthor::Manager
         }
     };
-    let conversation = state.config.manager_conversations.create(request, author, Utc::now())?;
+    let tenant = tenant_of(tenant);
+    let conversation =
+        state
+            .config
+            .manager_conversations
+            .create(&tenant, request, author, Utc::now())?;
     // The operator's first message is answered by a Manager fork (FM-AREQ47);
     // a conversation the Manager started waits for the operator.
     if author == TurnAuthor::Operator {
         crate::manager_conversation_reply::spawn_reply(
             state.clone(),
+            tenant,
             conversation.summary.id.clone(),
         );
     }
     Ok((StatusCode::CREATED, Json(conversation)))
 }
 
+/// The sessions that served a conversation: its turns' event forks, in turn
+/// order, each once.
+fn fork_sessions(conversation: &Conversation) -> Vec<String> {
+    let mut forks: Vec<String> = Vec::new();
+    for fork in conversation.turns.iter().filter_map(|t| t.fork_session_id.as_ref()) {
+        if !forks.contains(fork) {
+            forks.push(fork.clone());
+        }
+    }
+    forks
+}
+
 /// `GET /api/v1/manager/conversations/{id}`
 pub async fn get_conversation(
     State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<Conversation>> {
     let waiting = proposals_by_conversation(&state).await;
     let count = waiting_count(&waiting);
-    Ok(Json(state.config.manager_conversations.get(
+    let mut conversation = state.config.manager_conversations.get(
+        Some(&tenant_of(tenant.clone())),
         &id,
         &count,
         Utc::now(),
-    )?))
+    )?;
+    // The badge counts the forks' open questions (FB-8); an unreadable
+    // feedback table leaves it at 0 rather than failing the conversation.
+    if let Some(Extension(tenant_ctx)) = tenant {
+        let forks = fork_sessions(&conversation);
+        if !forks.is_empty() {
+            match crate::handlers::feedback::feedback_of_sessions(
+                &state,
+                &tenant_ctx,
+                &forks,
+                Some("pending"),
+            )
+            .await
+            {
+                Ok(open) => conversation.summary.waiting.feedback_requests = open.len() as u64,
+                Err(error) => {
+                    tracing::warn!(%error, conversation = %id, "count the forks' questions")
+                }
+            }
+        }
+    }
+    Ok(Json(conversation))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConversationFeedbackQuery {
+    pub status: Option<String>,
+}
+
+/// `GET /api/v1/manager/conversations/{id}/feedback?status=pending`: the
+/// conversation's questions, the feedback requests its forks raised (FB-8,
+/// HOME-21). Each item keeps its own `taskId`; it is answered through
+/// `POST /tasks/{taskId}/feedback/{fid}/respond`.
+pub async fn list_conversation_feedback(
+    State(state): State<AppState>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Path(id): Path<String>,
+    Query(query): Query<ConversationFeedbackQuery>,
+) -> ServerResult<Json<FeedbackListResponse>> {
+    let conversation = state.config.manager_conversations.get(
+        Some(tenant_ctx.org_id().as_str()),
+        &id,
+        &|_| 0,
+        Utc::now(),
+    )?;
+    let forks = fork_sessions(&conversation);
+    let items = crate::handlers::feedback::feedback_of_sessions(
+        &state,
+        &tenant_ctx,
+        &forks,
+        query.status.as_deref(),
+    )
+    .await?;
+    Ok(Json(FeedbackListResponse {
+        task_id: String::new(),
+        total: items.len() as i64,
+        items,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,24 +272,33 @@ pub struct TurnsQuery {
 /// `GET /api/v1/manager/conversations/{id}/turns`
 pub async fn list_turns(
     State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
     Path(id): Path<String>,
     Query(query): Query<TurnsQuery>,
 ) -> ServerResult<Json<ConversationTurnsResponse>> {
-    let items =
-        state
-            .config
-            .manager_conversations
-            .turns(&id, query.last, query.since, query.after_seq)?;
+    let items = state.config.manager_conversations.turns(
+        Some(&tenant_of(tenant)),
+        &id,
+        query.last,
+        query.since,
+        query.after_seq,
+    )?;
     Ok(Json(ConversationTurnsResponse { items }))
 }
 
 /// `POST /api/v1/manager/conversations/{id}/turns`
 pub async fn post_turn(
     State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
     principal: Option<Extension<DataPrincipal>>,
     Path(id): Path<String>,
     Json(request): Json<PostTurnRequest>,
 ) -> ServerResult<(StatusCode, Json<ConversationTurn>)> {
+    let tenant = tenant_of(tenant);
+    // Another tenant's conversation is a 404 before anything else is said.
+    if !state.config.manager_conversations.exists(Some(&tenant), &id) {
+        return Err(ServerError::NotFound(format!("no conversation `{id}`")));
+    }
     // The body's `author` may only confirm what the credential says.
     let (author, fork_session_id) = match caller(&state, principal.as_deref()).await? {
         Caller::Operator => match request.author {
@@ -219,6 +319,7 @@ pub async fn post_turn(
         },
     };
     let turn = state.config.manager_conversations.post_turn(
+        Some(&tenant),
         &id,
         author,
         &request.text,
@@ -228,16 +329,24 @@ pub async fn post_turn(
     // An operator's turn is answered by a Manager fork, in the background:
     // the reply arrives as a later `manager` turn (FM-AREQ47).
     if author == TurnAuthor::Operator {
-        crate::manager_conversation_reply::spawn_reply(state.clone(), id.clone());
+        crate::manager_conversation_reply::spawn_reply(state.clone(), tenant, id.clone());
     }
     Ok((StatusCode::CREATED, Json(turn)))
 }
 
-async fn summary_of(state: &AppState, id: &str) -> ServerResult<Json<ConversationSummary>> {
+async fn summary_of(
+    state: &AppState,
+    tenant: &str,
+    id: &str,
+) -> ServerResult<Json<ConversationSummary>> {
     let waiting = proposals_by_conversation(state).await;
     let count = waiting_count(&waiting);
     Ok(Json(
-        state.config.manager_conversations.get(id, &count, Utc::now())?.summary,
+        state
+            .config
+            .manager_conversations
+            .get(Some(tenant), id, &count, Utc::now())?
+            .summary,
     ))
 }
 
@@ -245,47 +354,60 @@ async fn summary_of(state: &AppState, id: &str) -> ServerResult<Json<Conversatio
 /// proposed AREQ of the conversation waits on the operator.
 pub async fn settle_conversation(
     State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> ServerResult<Json<ConversationSummary>> {
+    let tenant = tenant_of(tenant);
     let request: SettleConversationRequest = optional_body(&body)?;
     let waiting = proposals_by_conversation(&state).await;
     let blocking = waiting.get(&id).cloned().unwrap_or_default();
-    state
-        .config
-        .manager_conversations
-        .settle(&id, request.note, &blocking, Utc::now())?;
-    summary_of(&state, &id).await
+    state.config.manager_conversations.settle(
+        Some(&tenant),
+        &id,
+        request.note,
+        &blocking,
+        Utc::now(),
+    )?;
+    summary_of(&state, &tenant, &id).await
 }
 
 /// `POST /api/v1/manager/conversations/{id}/reopen`
 pub async fn reopen_conversation(
     State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<ConversationSummary>> {
-    state.config.manager_conversations.reopen(&id)?;
-    summary_of(&state, &id).await
+    let tenant = tenant_of(tenant);
+    state.config.manager_conversations.reopen(Some(&tenant), &id)?;
+    summary_of(&state, &tenant, &id).await
 }
 
 /// `POST /api/v1/manager/conversations/{id}/read`
 pub async fn mark_read(
     State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> ServerResult<StatusCode> {
     let request: MarkConversationReadRequest = optional_body(&body)?;
-    state.config.manager_conversations.mark_read(&id, request.seq)?;
+    state
+        .config
+        .manager_conversations
+        .mark_read(Some(&tenant_of(tenant)), &id, request.seq)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `PATCH /api/v1/manager/conversations/{id}`
 pub async fn rename_conversation(
     State(state): State<AppState>,
+    tenant: Option<Extension<TenantContext>>,
     Path(id): Path<String>,
     Json(request): Json<RenameConversationRequest>,
 ) -> ServerResult<Json<ConversationSummary>> {
-    state.config.manager_conversations.rename(&id, &request.title)?;
-    summary_of(&state, &id).await
+    let tenant = tenant_of(tenant);
+    state.config.manager_conversations.rename(Some(&tenant), &id, &request.title)?;
+    summary_of(&state, &tenant, &id).await
 }
 
 fn optional_body<T: serde::de::DeserializeOwned + Default>(body: &Bytes) -> ServerResult<T> {

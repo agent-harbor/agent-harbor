@@ -1,0 +1,46 @@
+#+TITLE: The voice prototypes' LLM client times only the last attempt of a retried call, so a latency measured through it hides retries
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =agents= =82b166ac34f=, =PoC/voice-mode/brief/llm.py=
+  :area: PoC/voice-mode/brief/llm.py (Client.chat, Reply)
+  :END:
+
+* Observed
+
+  =Client.chat= retries a connection failure or a 5xx answer =retries= times
+  (default 2), sleeping 5 s between attempts. It resets =t0= at the start of
+  each attempt, so =Reply.secs= is the duration of the last attempt only. The
+  =Reply= records neither how many attempts were made nor llama.cpp's own
+  =timings= block (=prompt_n=, =cache_n=, =prompt_ms=, =predicted_ms=).
+
+  A call that failed once and then succeeded reports, for example, 0.9 s
+  when the caller waited about 0.9 + 5 + the failed attempt's time.
+
+* Expected
+
+  A latency measured through the client is the time the caller waited. The
+  voice measurements' thresholds are on that time (Voice-Read-Back.md
+  § Measurements; Voice-Transcription.md § Measurements, "the added
+  latency"), and the milestones pre-register them on it. So either:
+  - =secs= covers the whole call, retries and sleeps included, and =Reply=
+    records the attempt count; or
+  - a measuring caller can turn retries off, and gets the server's
+    =timings= so the time can be broken down.
+
+* Evidence
+
+  - =PoC/voice-mode/brief/llm.py= =Client.chat=: =t0 = time.monotonic()=
+    inside =for attempt in range(self.retries + 1)=; =time.sleep(5)= between
+    attempts; =Reply(text=..., finish_reason=..., usage=..., secs=...)= with
+    no attempt count or =timings=.
+  - VUC-R4 (2026-11-25) avoided the client for its measured run: it uses
+    its own no-retry transport in =PoC/voice-mode/readback/fallback.py= and
+    stores llama.cpp's =timings= per call.
+  - Callers whose latencies went through this client include VUC-C1's and
+    VUC-C9's text runs and VUC-T5's contextual pass
+    (=PoC/voice-mode/correction/contextual_pass.py=). Whether any of their
+    calls was retried is not recorded, so their latencies cannot be checked
+    for this.

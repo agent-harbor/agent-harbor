@@ -16,6 +16,13 @@ export default defineConfig(
     // repo ROOT by accident in 779fb0c1b and are machine-generated, so they
     // are neither ours to lint nor part of any tsconfig project.
     'extract_files.js',
+    // Site-pack scripts (`[[site_packs.scripts]]` of an Extension,
+    // specs/Extensions.md "The [[site_packs]] piece") are not modules: the
+    // browser host runs each as the body of an async function, so they use
+    // top-level `await` and `return`, which no ESLint source type accepts
+    // together. They are exercised by the site-pack e2e tests
+    // (crates/ah-cli/tests/browser_bundled_site_packs.rs).
+    'ah-lib/extensions/*/scripts/**',
     'languageServer.js',
     'main.js',
     'paths.js',
@@ -60,7 +67,6 @@ export default defineConfig(
           // tsconfig.test.json via project references in webui/app/tsconfig.json.
           // See: https://typescript-eslint.io/blog/project-service/
           allowDefaultProject: [
-            '.commitlintrc.mjs',
             'eslint.config.mjs',
             'packages/*/tests/*.ts',
             'packages/*/vitest.config.ts',

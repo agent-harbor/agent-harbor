@@ -1,7 +1,7 @@
 ---
 title: Voice Dictation Intents
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-24
 ---
 
 # Voice Dictation Intents
@@ -42,7 +42,12 @@ _Approved 2026-11-21 by Zahary Karadjov. Intent Parsing moved here from
 | `project_draft` | a project draft             | — (parsed)                                                                                                                                          | "Create a project draft: <title>"                                                            | a draft only                                                                                                          |
 | `spec_draft`    | a spec draft                | — (parsed)                                                                                                                                          | "Create a spec draft: <title>"                                                               | a draft only, never marked approved ([Spec-Writing.md](Spec-Writing.md))                                              |
 | `question`      | the Manager Agent           | — (parsed)                                                                                                                                          | "Ask the Manager: …"                                                                         | a request to the Manager                                                                                              |
-| `memo`          | channel routing             | a voice memo, a channel voice message                                                                                                               | "Route this memo: …"                                                                         | routed as [Communication Channels](Communication-Channels.md#voice-channel) specifies                                 |
+
+A voice memo or a channel voice message fixes no intent. It is parsed into one of the rows above,
+and its read-back goes back through the same channel
+([Communication Channels](Communication-Channels.md#voice-channel)).
+
+_Approved 2026-11-26 by Zahary Karadjov (S-1, G9; relayed by voice-mgr)._
 
 <a id="stage-3-intent-parsing"></a>
 
@@ -52,12 +57,12 @@ After correction, the transcript is parsed into a structured intent:
 
 ```typescript
 type VoiceIntent =
-  | { type: 'task_submission'; prompt: string; references: string[] }
-  | { type: 'feedback_response'; task_id: string; response: string }
+  | { type: 'feedback'; task_id: string; response: string }
+  | { type: 'task'; prompt: string; references: string[] }
+  | { type: 'project_draft'; title: string; text: string }
+  | { type: 'spec_draft'; title: string; text: string }
   | { type: 'question'; query: string }
-  | { type: 'memory_note'; content: string; memory_type: MemoryType }
-  | { type: 'command'; action: string; args: Record<string, string> }
-  | { type: 'conversation'; text: string }; // fallback for real-time mode
+  | { type: 'conversation'; text: string }; // a call's utterance; fixed, never parsed
 ```
 
 Intent parsing can use a lightweight LLM call or rule-based patterns for common intents.
@@ -66,23 +71,32 @@ Where the surface fixes the intent it is not parsed: a waiting session's compose
 call's utterance is conversation. Parsing runs for dictation, memos, channel messages and
 always-on wakes.
 
+A parsed utterance is `feedback` only when it names or plainly refers to a session waiting for
+input. Otherwise it is parsed as another intent. The read-back names the session, so a wrong one
+is corrected there.
+
+_Approved 2026-11-26 by Zahary Karadjov (S-1, G8, G10; relayed by voice-mgr)._
+
 ## Anchoring Feedback
 
 Each feedback item is anchored to what the user was looking at when it was said: a file and line
-range in a diff, a hunk, a spec section or a paragraph of a report. The anchor's source is, in
-order of preference: gaze ([Eye Tracking](Eye-Tracking.md)), the selection, the cursor, the
-viewport. The read-back shows each anchor and its source. An anchored item is sent as
+range in a diff, a hunk, a spec section or a paragraph of a report. The anchor is the best-scoring
+object of the item's moment ([Eye Tracking → Consumers](Eye-Tracking.md#consumers)), from gaze,
+the selection, the cursor and the viewport. The read-back shows each anchor and its source. An anchored item is sent as
 `Regarding "<anchor>": <text>`, the form the review sidebar's Comment uses
 ([Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md), RS-AREQ11).
 
 ```typescript
 interface Anchor {
   item: number;
+  span: [number, number]; // the item's text in the read-back's corrected text, [start, end)
   ref: string; // file:line-range, hunk id, spec section or resource URI
   source: 'gaze' | 'selection' | 'cursor' | 'viewport';
   gaze_quality?: number; // [0, 1], from the gaze record (Eye-Tracking.md)
 }
 ```
+
+_Approved 2026-11-26 by Zahary Karadjov (S-1, G14; relayed by voice-mgr)._
 
 ## Structuring
 
@@ -91,6 +105,22 @@ Only a project, a spec or a long dictation is structured before its read-back. T
 ([Voice Backend System](Voice-Backend-System.md)) — structures the text into a `TaskDraft`:
 requirements, constraints, repository target, branch target, desired agents, model preferences,
 and risk notes.
+
+```typescript
+interface TaskDraft {
+  requirements: string[]; // one item per thing asked for, in the user's words
+  constraints: string[];
+  repository: string | null; // one of the workspace's
+  branch: string | null; // as named; may be new
+  agents: string[]; // workspace names
+  models: string[]; // workspace names
+  risk_notes: string[];
+}
+```
+
+A field the user did not speak to is empty or null; it is never filled in.
+
+_Approved 2026-11-26 by Zahary Karadjov (S-1, G12; relayed by voice-mgr)._
 
 ## Spoken Task Specification Flow
 
@@ -119,15 +149,21 @@ commands or launch agents without Agent Harbor's confirmation gate.
 | `task`                        | the task launched where the read-back says "launch", otherwise a saved task draft; in the WebUI composer OK fills the composer and its launch options, and Go still launches | the task's or the draft's id |
 | `project_draft`, `spec_draft` | a draft file; never marked approved                                                                                                                                          | the draft's id               |
 | `question`                    | a request to the Manager Agent                                                                                                                                               | the Manager message's id     |
-| `memo`                        | routed per [Communication Channels](Communication-Channels.md#voice-channel)                                                                                                 | the routed message's id      |
+
+A task parsed from a memo, a channel message or a wake is saved as a draft. Those surfaces carry
+no launch options, so their read-back never says "launch". _Approved 2026-11-26 by Zahary Karadjov (S-1, G11; relayed by voice-mgr)._
+
+A dictation reaches its destination on the user's OK, or at once when it goes ahead
+([Voice Read-Back → Going Ahead or Waiting for OK](Voice-Read-Back.md#going-ahead-or-waiting-for-ok));
+a project or spec draft is never approved by either. _Approved 2026-11-24 by Zahary Karadjov._
 
 The id is what `POST /api/v1/voice/readbacks/{readBackId}/confirm` returns
 ([REST-Service/API.md](REST-Service/API.md) § Voice Input, TTS, and Calls).
 
 ## Measurements
 
-- Intent accuracy per surface, on a fixture of feedback, task, project, spec and question
-  utterances.
+- Intent accuracy over all parsed surfaces together, also reported per surface, on a fixture of
+  feedback, task, project, spec and question utterances. _Approved 2026-11-26 by Zahary Karadjov (S-1, G13; relayed by voice-mgr)._
 - `TaskDraft` field accuracy against a key, and the structuring latency.
 - Anchoring accuracy, per anchor source, with and without gaze.
 

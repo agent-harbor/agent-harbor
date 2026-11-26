@@ -16,7 +16,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { SaveStatus } from './SaveStatus';
+import { SaveStatus } from '@agent-harbor/webui-shared/components/task-feed/draft/SaveStatus';
 
 export default {
   title: 'Components/TaskFeed/Draft/SaveStatus',

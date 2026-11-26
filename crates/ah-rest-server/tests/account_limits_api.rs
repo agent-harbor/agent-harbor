@@ -250,8 +250,13 @@ fn window_observation(spec: &WindowSpec<'_>) -> WindowObservation {
     }
 }
 
+/// Through `db`'s announcing store: on the server's own handle the write is
+/// announced to its readers (the list's in-memory view, the change stream),
+/// as the daemon's own writes are; on the "proxy process" handle the
+/// announcement reaches only that handle, and the server sees the write
+/// through its watcher.
 async fn record(db: &Database, spec: WindowSpec<'_>) {
-    AccountLimitStore::new(db.pool())
+    AccountLimitStore::for_database(db)
         .record_observation(
             DEFAULT_TENANT_ID,
             &window_observation(&spec),
@@ -2451,6 +2456,7 @@ fn batch(
         facts: Vec::new(),
         roster: None,
         device_status: None,
+        bindings: Vec::new(),
     }
 }
 
@@ -4869,7 +4875,7 @@ async fn record_five_hour_marker(
         PROXY_DEVICE,
         observed_at_ms,
     );
-    AccountLimitStore::new(db.pool())
+    AccountLimitStore::for_database(db)
         .record_observation(DEFAULT_TENANT_ID, &marker, None, now_ms())
         .await
         .expect("record the marker from the proxy connection");
@@ -4910,9 +4916,13 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
     let snapshot = events.next_event(Duration::from_secs(5)).await.expect("the snapshot");
     assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
 
-    // The usage API says the 5-hour limit is gone.
+    // The usage API says the 5-hour limit is gone. Written through the
+    // server's own handle from here on, as a daemon's own collector writes:
+    // announced, so the next list read sees it (the list is served from an
+    // in-memory view, Hub Hot-Path Performance R4, which sees another
+    // process's write only within its 10 s safety net).
     let observed = now_ms();
-    record_five_hour_marker(&server.proxy_db, "claude:work-a", "absent", observed).await;
+    record_five_hour_marker(&server.server_db, "claude:work-a", "absent", observed).await;
     let update = loop {
         let frame = events
             .next_event(Duration::from_secs(5))
@@ -4984,7 +4994,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
         observed_at_ms,
     };
     record(
-        &server.proxy_db,
+        &server.server_db,
         five_hour(10.0, WindowStatus::Ok, observed + 1_000),
     )
     .await;
@@ -5005,7 +5015,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
     let mut meter = window_observation(&five_hour(12.0, WindowStatus::Ok, observed + 2_000));
     meter.values.source = LimitSource::BrowserPage;
     meter.values.source_detail = Some("claude.ai/settings/usage".into());
-    AccountLimitStore::new(server.proxy_db.pool())
+    AccountLimitStore::for_database(&server.server_db)
         .record_observation(DEFAULT_TENANT_ID, &meter, None, now_ms())
         .await
         .expect("record the page's 5-hour meter");
@@ -5022,7 +5032,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
     // Absent again, then a header reading that the 5-hour window is
     // limited: a limit that refuses requests exists, so present.
     record_five_hour_marker(
-        &server.proxy_db,
+        &server.server_db,
         "claude:work-a",
         "absent",
         observed + 3_000,
@@ -5034,7 +5044,7 @@ async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
         "absent"
     );
     record(
-        &server.proxy_db,
+        &server.server_db,
         five_hour(100.0, WindowStatus::Limited, observed + 4_000),
     )
     .await;

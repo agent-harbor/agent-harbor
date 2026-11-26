@@ -72,6 +72,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
+# The cloud launcher workflow also builds release-channel outputs (the OSS Hub
+# appliance images), so it carries the same ancestry guard.
+LAUNCHER_WORKFLOW = ROOT / ".github" / "workflows" / "cloud-launcher-release.yml"
 SCRIPT_PATH = "scripts/check-release-ref-ancestry.sh"
 # Run by the check job right after its checkout: it removes the submodule
 # worktrees an earlier job left in a reused workspace.
@@ -794,6 +797,61 @@ def stale_submodule_mutations(workflow_text: str, script_text: str, normalise_te
     return len(cases)
 
 
+def launcher_workflow_guards_release_builds(workflow_text: str) -> None:
+    """cloud-launcher-release.yml: every job that sets AH_BUILD_CHANNEL needs
+    the secret-free `release-ref-check` job, whose checkout, ancestry step and
+    job graph meet the same rules as release.yml's."""
+    workflow = load(workflow_text)
+    ancestry_step_script(workflow)
+    check_job_steps(workflow)
+    jobs = workflow.get("jobs") or {}
+    require(
+        "secrets." not in str(jobs[CHECK_JOB]),
+        f"`{CHECK_JOB}` must hold no secrets: it runs before anything is trusted",
+    )
+    require(
+        CHANNEL_VARIABLE not in (workflow.get("env") or {}),
+        f"workflow-level `env:` must not set {CHANNEL_VARIABLE}",
+    )
+    builders = [n for n, j in jobs.items() if CHANNEL_VARIABLE in (j.get("env") or {})]
+    require(builders, f"no job of the launcher workflow sets {CHANNEL_VARIABLE}")
+    for name in builders:
+        job = jobs[name]
+        require(
+            CHECK_JOB in needs_of(job) and job["env"][CHANNEL_VARIABLE] == "release",
+            f"launcher workflow job `{name}` sets {CHANNEL_VARIABLE} without directly "
+            f"needing `{CHECK_JOB}`",
+        )
+        require(
+            job.get("if") == jobs[CHECK_JOB].get("if"),
+            f"`{name}` and `{CHECK_JOB}` must run under the same `if:`",
+        )
+
+
+def launcher_workflow_mutations(workflow_text: str) -> int:
+    def mutate(old: str, new: str) -> str:
+        require(old in workflow_text, f"mutation source missing: {old!r}")
+        return workflow_text.replace(old, new, 1)
+
+    cases = {
+        "image-job-without-check": mutate("    needs: release-ref-check\n", ""),
+        "check-without-full-history": mutate("          fetch-depth: 0\n", ""),
+        "check-with-secret": mutate(
+            "        run: scripts/deinit-unrequested-submodules.sh\n",
+            "        run: scripts/deinit-unrequested-submodules.sh\n        env:\n          T: ${{ secrets.ATTIC_TOKEN }}\n",
+        ),
+    }
+    survivors = []
+    for name, text in cases.items():
+        try:
+            launcher_workflow_guards_release_builds(text)
+        except ContractError:
+            continue
+        survivors.append(name)
+    require(not survivors, f"negative mutation(s) were accepted: {survivors}")
+    return len(cases)
+
+
 def main() -> int:
     require(shutil.which("git") is not None, "git is required")
     workflow_text = WORKFLOW.read_text(encoding="utf-8")
@@ -820,6 +878,13 @@ def main() -> int:
     rejected = no_range_step_mutations(workflow_text, workflows)
     print(
         "release_workflow_has_no_migration_range_step: passed; "
+        f"{rejected} negative mutations rejected"
+    )
+    launcher_text = LAUNCHER_WORKFLOW.read_text(encoding="utf-8")
+    launcher_workflow_guards_release_builds(launcher_text)
+    rejected = launcher_workflow_mutations(launcher_text)
+    print(
+        "launcher_workflow_guards_release_builds: passed; "
         f"{rejected} negative mutations rejected"
     )
     return 0

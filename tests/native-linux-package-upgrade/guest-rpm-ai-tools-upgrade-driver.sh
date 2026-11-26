@@ -241,7 +241,7 @@ dnf_install_version() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     dnf install -y \
     "$PACKAGES_DIR/$version"/agent-harbor-fs-*.rpm \
-    "$PACKAGES_DIR/$version"/agent-harbor-cli-*.rpm \
+    "$PACKAGES_DIR/$version"/agent-harbor-[0-9]*.rpm \
     "$PACKAGES_DIR/$version"/agent-harbor-ai-tools-*.rpm
 }
 

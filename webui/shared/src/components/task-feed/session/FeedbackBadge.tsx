@@ -8,10 +8,10 @@
  * human feedback. Shows "Needs Follow-up" for a single pending request
  * or "N pending" for multiple.
  *
- * **Design Guidelines**:
- * - Uses bg-brand-light background with text-brand-primary text
- * - Subtle pulse animation draws attention to pending requests
- * - Renders nothing when pendingCount is 0
+ * **Design**: the shared waiting chip (`.chip.chip-waiting`, AA in both
+ * themes, feedback.md FB-24), without the pulse and glow it had (no attention
+ * animation on an idle page, PLB-AREQ9). Renders nothing when pendingCount
+ * is 0.
  */
 
 import { Show, type JSX } from 'solid-js';
@@ -49,20 +49,12 @@ export function FeedbackBadge(props: FeedbackBadgeProps): JSX.Element {
   return (
     <Show when={props.pendingCount > 0}>
       <span
-        class={`
-          inline-flex items-center gap-1
-          px-1.5 py-0.5 rounded
-          text-[9px] font-bold
-          bg-cyan-500/15 text-cyan-300
-          border border-cyan-400/50
-          shadow-[0_0_8px_rgba(0,255,247,0.25)]
-          animate-pulse
-        `}
+        class="chip chip-waiting"
         data-testid="feedback-badge"
         aria-label={`${props.pendingCount} pending feedback request${props.pendingCount !== 1 ? 's' : ''}`}
       >
         <svg
-          class="w-2.5 h-2.5"
+          class="h-3 w-3"
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"

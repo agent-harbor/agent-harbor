@@ -11,7 +11,10 @@
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { createSignal } from 'solid-js';
 import { StorybookProviders } from '../../../stories/MockProviders';
-import { ArenaModePicker, ArenaModeBadge } from './ArenaModePicker';
+import {
+  ArenaModePicker,
+  ArenaModeBadge,
+} from '@agent-harbor/webui-shared/components/task-feed/draft/ArenaModePicker';
 import type { ArenaMode } from '@agent-harbor/rest-client';
 
 // =============================================================================
@@ -27,7 +30,7 @@ function ArenaPickerStoryView(props: ArenaPickerStoryProps) {
 
   return (
     <StorybookProviders>
-      <div class="w-80 rounded-lg border border-bdr bg-surface shadow-lg">
+      <div class="popup-surface w-80">
         {/* Arena mode picker section */}
         <ArenaModePicker
           selectedMode={selectedMode()}
@@ -36,21 +39,17 @@ function ArenaPickerStoryView(props: ArenaPickerStoryProps) {
         />
 
         {/* Simulated model list below */}
-        <div class="px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted">
-          Models
-        </div>
-        <div class="space-y-1 px-3 pb-3">
+        <div class="popup-list pt-0">
+          <div class="popup-section-label">Models</div>
           {['Claude Opus 4.6', 'GPT-5.2', 'Gemini Ultra 2.0', 'Grok 3'].map(name => (
-            <div class="flex items-center gap-2 rounded px-2 py-1.5 text-sm text-primary hover:bg-surface-elevated">
-              <span>{name}</span>
-            </div>
+            <div class="popup-item">{name}</div>
           ))}
         </div>
 
         {/* Show badge when mode selected */}
         {selectedMode() && (
-          <div class="border-t border-bdr px-3 py-3">
-            <p class="mb-2 text-xs text-muted">Selected badge:</p>
+          <div class="border-t border-bdr-subtle px-3 py-3">
+            <p class="mb-2 text-xs text-secondary">Selected badge:</p>
             <ArenaModeBadge mode={selectedMode()!} onClear={() => setSelectedMode(null)} />
           </div>
         )}

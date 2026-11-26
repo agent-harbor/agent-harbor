@@ -17,10 +17,11 @@
 //! * a daemon signed by a team (a release build) requires
 //!   `anchor apple generic and certificate leaf[subject.OU] = "<team>"`;
 //! * an unsigned or ad-hoc-signed daemon (a developer build, or the Nix-built
-//!   app) has no team, so it requires a validly signed peer whose main
-//!   executable is the daemon's own executable file, or the CLI built from the
-//!   same revision that the daemon's [same-build CLI record](same_build_cli)
-//!   names by exact path and code-directory hash.
+//!   app) has no team, so it requires a validly signed peer that runs the
+//!   daemon's own code (the same code-directory hash, however either path is
+//!   spelled), or the CLI built from the same revision that the daemon's
+//!   [same-build CLI record](same_build_cli) names by exact path and
+//!   code-directory hash.
 
 pub mod same_build_cli;
 pub use same_build_cli::{SameBuildCli, attest_unsigned_peer};
@@ -305,6 +306,17 @@ pub(crate) mod macos {
         Ok(bytes)
     }
 
+    /// The code-directory hash of this process's own running code, read
+    /// only after `SecCodeCheckValidity` accepted it, so a daemon whose
+    /// executable was replaced on disk after it started
+    /// (`errSecCSStaticCodeChanged`) compares nothing instead of comparing
+    /// its peers against a file it does not run.
+    fn own_cdhash(own: &Owned) -> Result<Vec<u8>, String> {
+        check_validity(own, None)
+            .map_err(|reason| format!("this process's own code is not valid: {reason}"))?;
+        cdhash(own).map_err(|reason| format!("this process's own code: {reason}"))
+    }
+
     fn executable_path(code: &Owned) -> Result<std::path::PathBuf, String> {
         let mut url: CFTypeRef = std::ptr::null();
         // SAFETY: as for the signing information above.
@@ -394,15 +406,20 @@ pub(crate) mod macos {
             }
             Ok(None) => {
                 // A developer build or the Nix-built app: no team to compare,
-                // so the peer must be validly signed (ad hoc is enough) and be
-                // this executable or the recorded same-build CLI.
+                // so the peer must be validly signed (ad hoc is enough) and run
+                // this process's own code (equal cdhashes, whatever its path)
+                // or be the recorded same-build CLI.
                 if let Err(reason) = check_validity(&guest, None) {
                     return CodeSignatureAttestation::Mismatch(reason);
                 }
                 match (executable_path(&own), executable_path(&guest)) {
-                    (Ok(own_path), Ok(peer_path)) => {
-                        attest_unsigned_peer(&own_path, &peer_path, load_record, || cdhash(&guest))
-                    }
+                    (Ok(own_path), Ok(peer_path)) => attest_unsigned_peer(
+                        &own_path,
+                        &peer_path,
+                        || own_cdhash(&own),
+                        load_record,
+                        || cdhash(&guest),
+                    ),
                     (Err(reason), _) | (_, Err(reason)) => {
                         CodeSignatureAttestation::Unknown(reason)
                     }

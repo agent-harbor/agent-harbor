@@ -22,14 +22,19 @@ NO_COLOR="${NO_COLOR:-false}"
 # Install options shared by the dispatcher (install/install.sh, which sets them
 # from its command line) and the backends. Each defaults from the environment.
 VERSION="${VERSION:-latest}"
-PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
 NO_CONFIRM="${NO_CONFIRM:-false}"
 # --dry-run: print every command that would change the system, change nothing.
 DRY_RUN="${DRY_RUN:-false}"
 
-# The package variants the repositories publish (packaging/nfpm/*.yaml).
-# shellcheck disable=SC2034 # read by install/install.sh
-PACKAGE_VARIANTS="agent-harbor agent-harbor-cli agent-harbor-fs"
+# The one package the script installs: Agent Harbor is one package, the CLI
+# core and the Electron app (operator decision 2026-11-21, BPP-M2p;
+# specs/Packaging.md § Package Hierarchy). The former --variant is retired.
+PACKAGE="agent-harbor"
+
+# The activated payload the packages' postinstall points at (specs/Packaging.md
+# § Installed Version Activation Model). Overridden only by the tests, as the
+# repository URLs are.
+ACTIVATED_ROOT="${AH_ACTIVATED_ROOT:-/var/lib/agent-harbor/current}"
 
 # os-release(5) of the host. The tests point it at a fixture; nothing else
 # should set it.
@@ -636,90 +641,49 @@ missing_prerequisites() {
   printf '%s' "$missing"
 }
 
-# conflicting_variants PM: the installed packages that PACKAGE_VARIANT's
-# package declares a conflict with, space-separated, so that the plan replaces
-# them. agent-harbor and agent-harbor-cli conflict in every format; Arch's
-# agent-harbor also conflicts with agent-harbor-fs, because pacman has no file
-# takeover (packaging/nfpm/agent-harbor{,-cli}.yaml `overrides:`). APT needs
-# no removal (the .debs also declare Replaces:, so `apt-get install -y`
-# switches), but DNF, pacman --noconfirm and apk refuse the requested variant
-# while one of these is installed. A read-only query.
-conflicting_variants() {
-  local pm="$1" candidates="" name found=""
-  case "$PACKAGE_VARIANT" in
-  agent-harbor)
-    candidates="agent-harbor-cli"
-    [[ "$pm" == "pacman" ]] && candidates="$candidates agent-harbor-fs"
-    ;;
-  agent-harbor-cli) candidates="agent-harbor" ;;
-  esac
-  [[ "$pm" == "apt" ]] && candidates=""
-  for name in $candidates; do
-    package_installed "$pm" "$name" && found="${found:+$found }$name"
-  done
-  printf '%s' "$found"
-}
-
-# plan_replace_conflicting_variants PM: the plan step that removes the
-# installed variants the requested one conflicts with (conflicting_variants),
-# run after the repository is set up and before the install. Nothing when
-# there are none.
-#   DNF/YUM: `swap`, which removes one package and installs the other in one
-#     transaction (dnf(8), "Swap Command"; yum(8));
-#   pacman: `-R --noconfirm` first: pacman's own "Remove <pkg>? [y/N]" for a
-#     conflict defaults to no, which --noconfirm takes (pacman(8));
-#   apk: `del` first: apk refuses to add a package that conflicts with an
-#     installed one (apk-add(8)).
-plan_replace_conflicting_variants() {
-  local pm="$1" conflicting
-  conflicting="$(conflicting_variants "$pm")"
-  [[ -n "$conflicting" ]] || return 0
-  # shellcheck disable=SC2086 # the package names are separate words
-  case "$pm" in
-  dnf | yum) as_root "$pm" swap -y $conflicting "$PACKAGE_VARIANT" ;;
-  pacman) as_root pacman -R --noconfirm $conflicting ;;
-  apk) as_root apk del $conflicting ;;
-  esac
-}
-
 # ============================================================================
 # Verification and unsupported hosts
 # ============================================================================
 
-# verify_commands FAMILY VARIANT: one command per line that proves the
-# installed variant works. The macOS app bundle links only `ah` onto PATH.
+# verify_commands FAMILY: one command per line that proves the installed
+# package works. The macOS app bundle links only `ah` onto PATH. On Linux,
+# agent-harbor brings `ah` and `oq`, and agentharborfs-fuse through its
+# agent-harbor-fs dependency, and the Electron app's launcher must exist in
+# the activated payload; it is not started. The bundled Electron is a glibc
+# build that does not run on musl, so Alpine has no app check
+# (specs/Packaging.md § Native Installation Flow, step 6).
 verify_commands() {
   if [[ "$1" == "darwin" ]]; then
     echo "ah --version"
     return 0
   fi
-  case "$2" in
-  agent-harbor-fs) echo "agentharborfs-fuse --help" ;;
-  *) printf '%s\n' "ah --version" "oq --version" ;;
-  esac
+  printf '%s\n' "ah --version" "oq --version" "agentharborfs-fuse --help"
+  if [[ "$1" != "alpine" ]]; then
+    echo "test -e ${ACTIVATED_ROOT}/opt/agent-harbor/electron/agent-harbor-gui"
+  fi
 }
 
-# verify_variant FAMILY: run the variant's verify_commands; a failure fails the
+# verify_installation FAMILY: run verify_commands; a failure fails the
 # installation. --dry-run prints them. Verification is never skipped: the
 # former --skip-verify was dropped (operator decision 2026-11-20).
-verify_variant() {
+verify_installation() {
   local family="$1" cmd
   if [[ "$DRY_RUN" == "true" ]]; then
     step "Dry run: verification would run"
-    verify_commands "$family" "$PACKAGE_VARIANT"
+    verify_commands "$family"
     return 0
   fi
-  step "Verifying ${PACKAGE_VARIANT}"
+  step "Verifying ${PACKAGE}"
   # Each command's stdin is /dev/null, not the list this loop reads.
   while IFS= read -r cmd; do
-    # shellcheck disable=SC2086 # each line is a command and its flag
+    # shellcheck disable=SC2086 # each line is a command and its arguments
     if ! $cmd </dev/null >/dev/null 2>&1; then
-      error "Verification failed: '${cmd}' did not run."
-      error "If it is not on PATH yet, start a new shell and run it again."
+      error "Verification failed: '${cmd}' did not succeed."
+      error "If a command is not on PATH yet, start a new shell and run it again."
       return 1
     fi
     info "Verified: ${cmd}"
-  done < <(verify_commands "$family" "$PACKAGE_VARIANT")
+  done < <(verify_commands "$family")
 }
 
 # print_unsupported_routes REASON: stop, before any change, on a host the
@@ -770,8 +734,9 @@ $cmd"
 # Existing installation
 # ============================================================================
 
-# check_existing_installation: when the selected variant is installed (on
-# Linux its package, per variant; on macOS the app's `ah` on PATH), say so and
+# check_existing_installation: when Agent Harbor is installed (on Linux the
+# agent-harbor package; an agent-harbor-fs alone does not count; on macOS the
+# app's `ah` on PATH), say so and
 # offer the upgrade: "Agent Harbor <version> is installed. Upgrade? [y/N]"
 # (draft §0 A11). --yes upgrades; with no terminal and no --yes, the
 # installation is left as it is. Returns 0 to go on (nothing installed, the
@@ -788,11 +753,11 @@ check_existing_installation() {
     [[ "$version" =~ ^[A-Za-z0-9.:+~_-]+$ ]] || version=""
   else
     pm="$(detect_package_manager "$family")"
-    package_installed "$pm" "$PACKAGE_VARIANT" || return 0
-    version="$(installed_package_version "$pm" "$PACKAGE_VARIANT")"
+    package_installed "$pm" "$PACKAGE" || return 0
+    version="$(installed_package_version "$pm" "$PACKAGE")"
   fi
   what="Agent Harbor${version:+ ${version}} is installed"
-  info "Installed: ${PACKAGE_VARIANT}${version:+ ${version}}"
+  info "Installed: ${PACKAGE}${version:+ ${version}}"
   if [[ "$DRY_RUN" == "true" ]]; then
     info "${what}; the commands below would upgrade it."
     return 0

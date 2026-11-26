@@ -1,0 +1,130 @@
+#+TITLE: The stand-in agent harness spawns =/bin/bash=, so three of the four takeover shapes cannot run on NixOS
+
+* Issue
+  :PROPERTIES:
+  :status: filed, unowned
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =af2fbf81b2b5= (origin/agents); hosts gpu-server-001 and nixos-ci-bare-004 (both NixOS, Linux 6.18.55)
+  :area: tests/anti-halting-recorded-harness/src/lib.rs
+  :END:
+
+* Observed
+
+  Running the =ah-cli= takeover tests from a clean clone of =af2fbf81b2b5= on
+  =nixos-ci-bare-004=:
+
+  | test                                                      | result                            |
+  |-----------------------------------------------------------+-----------------------------------|
+  | =test_a_claude_code_bash_tool_call_is_released_by_the_takeover= | FAIL at =live_anti_halting_record.rs:2313= |
+  | =test_a_codex_unified_exec_call_is_released_by_the_takeover=    | FAIL at the same line             |
+  | =test_a_gemini_cli_child_process_call_is_released_by_the_takeover= | FAIL at the same line          |
+  | =test_a_relayed_sessions_ordinary_commands_are_unchanged=        | FAIL at =:2672=, same cause       |
+  | =test_ah_agent_background_cli_commands_interact_with_backgrounded_process= | FAIL, =shape: claude=   |
+
+  Of the six =ah-cli= tests run, only
+  =test_an_opencode_shell_call_is_released_by_the_takeover= passed, and it is
+  the only one whose harness does not name =/bin/bash= outright.
+
+  The first three fail identically — one per hardcoded spawn:
+
+  #+begin_example
+  the claude tool call must complete once its command is taken over
+    (No such file or directory (os error 2)):
+    log=.../ah-cli-test-logs/takeover_claude-277781-....log (0 bytes)
+  #+end_example
+
+  The recorder's own log shows the harness spawned and then exited at once:
+
+  #+begin_example
+  Recorded command is a launcher shim; spawning its node entry directly
+    command=.../harness.js program=node
+  Command spawned, starting capture
+  Process exited code=Some(1) signaled=false        # 0.4 s later
+  #+end_example
+
+  The test polls for the result file the harness writes when its tool call
+  completes. The harness died before writing it, so the read is =ENOENT= and
+  the assertion reports the tool call as incomplete.
+
+* Root cause
+
+  =write_harness= generates a Node program that spawns the command's shell by
+  absolute path:
+
+  #+begin_src js
+  spawn('/bin/bash', ['-c', '-l', ...])          // claude  (line 373)
+  spawn('/bin/bash', ['-lc', spec.command])      // codex   (line 387)
+  spawn('/bin/bash', ['-c', '( ... )\nexit $?']) // gemini  (line 404)
+  spawn(process.env.SHELL || '/bin/bash', ...)   // opencode (line 413)
+  #+end_src
+
+  And again in the *probe* harness, which lives in the test file rather than
+  the harness crate (=crates/ah-cli/tests/live_anti_halting_record.rs=):
+
+  #+begin_src js
+  spawn('/bin/bash', ['-c', '-l', "eval '" + call.command + "' < /dev/null"])  // 2497
+  spawn('/bin/bash', ['-c', call.command])                                     // 2520
+  spawn('/bin/bash', ['-c', '-l', call.command])                               // 2532
+  #+end_src
+
+  Six spawn sites in all, and =background_proc_cli.rs= reaches the first group
+  by asking =write_harness= for ="shape": "claude"=.
+
+  *There is no =/bin/bash= on NixOS.* =/bin= holds one file, =sh=:
+
+  #+begin_example
+  gpu-server-001    /bin: sh -> /nix/store/...-bash-interactive-5.3p9/bin/sh
+  nixos-ci-bare-004 /bin: sh -> /nix/store/...-bash-interactive-5.3p9/bin/sh
+                          ollama -> //ollama
+  #+end_example
+
+  Node's =spawn= fails =ENOENT=, the harness exits 1, and the failure surfaces
+  far from its cause: as a tool call that "must complete once its command is
+  taken over".
+
+** Why only one shape was visibly affected before
+
+  The =opencode= shape prefers =process.env.SHELL=, which the test environment
+  sets to a real shell. That is why
+  =issues/2026-11-25-a-taken-over-commands-kept-tree-does-not-survive-the-relays-exit-on-gpu-server-001.org=
+  lists =test_an_opencode_shell_call_is_released_by_the_takeover= as its only
+  =ah-cli= test: the other three shapes never reach the liveness assertion
+  that issue is about, because their harness is dead long before it. Three of
+  the four takeover shapes have therefore been dark on every NixOS host,
+  including the ones the campaign runs on.
+
+* Expected
+
+  Each shape replicates one real agent's spawn, and the real agents do run
+  =bash=. The shape under test is *how* the harness spawns (session, stdio,
+  completion condition), not the absolute path it spawns from, so resolving
+  the shell per host changes nothing the tests mean to assert.
+
+* Fix sketch
+
+  The same helper the harness already uses for its own interpreter —
+  =tool_from_path("node")= for the shebang — resolves =bash= the same way:
+  first match on =PATH= outside the system directories, with a message naming
+  the development shell when there is none. Interpolate it into the three
+  hardcoded spawns, and use it as the =opencode= fallback in place of
+  =/bin/bash=.
+
+  A regression test belongs with it, in the same spirit as the one in
+  =crates/ah-test-process-tree/src/state.rs=: assert that the generated
+  harness names an interpreter and a shell that exist on this host, so the
+  next hardcoded =/bin= path fails in the harness's own test rather than as a
+  tool call that mysteriously never completes.
+
+* Related
+
+  - =issues/2026-11-25-a-taken-over-commands-kept-tree-does-not-survive-the-relays-exit-on-gpu-server-001.org=
+    — the same mistake, hardcoded =/bin/ps=, one layer down in the liveness
+    probe. Fixed in =4132383dea=, landed as =af2fbf81b2b5=. This issue was
+    found while verifying that fix.
+  - The =/bin/bash= spawns date from =cea110568a= (2026-10-20, M12); the
+    liveness-probe fix touches none of them.
+  - *This blocks verifying four assertions.* =live_anti_halting_record.rs:2404=
+    and =:2788=, and =background_proc_cli.rs:377= and =:390=, were passing
+    vacuously before =4132383dea= and are real now — but on a NixOS host their
+    tests die in the harness long before reaching them, so whether they hold
+    is still unknown. They are first exercised when this issue is fixed.

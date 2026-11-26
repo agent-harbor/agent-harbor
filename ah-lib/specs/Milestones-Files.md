@@ -371,7 +371,7 @@ Document-level properties are placed in a `* Document` section at the top of the
 | `:next_steps:`        | Yes      | Current actionable next steps (updated each session)                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `:current_milestone:` | Yes      | ID of milestone currently being worked on                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `:executive_summary:` | Yes      | One-line (~120 chars) high-level status for dashboard display. Updated by the Manager Agent. Includes any compromises or deviations                                                                                                                                                                                                                                                                                                                       |
+| `:executive_summary:` | Yes      | One-line (~120 chars) high-level status for dashboard display. Updated by the Manager Agent. Includes any compromises or deviations. ☐ A turn's executive summary may reuse it only when the turn ended because of the plan's progress ([Executive-Turn-Summary.md → ETS-AREQ11](../specs/Executive-Turn-Summary.md#ets-areq11-the-plan-summary-and-the-managers-say))                                                                                    |
 | `:manager:`           | No       | ☐ Alias of the campaign manager that drives this plan (`@<plan-slug>`), written when one is assigned ([Manager-Agent.md → The campaign manager](../specs/Manager-Agent.md#the-campaign-manager)). Empty or absent: no manager is assigned                                                                                                                                                                                                                 |
 | `:landing_branch:`    | No       | ☐ The **active branch** this plan's work lands on (operator, 2026-11-19; [Manager-Agent.md → FM-AREQ43](../specs/Manager-Agent.md#fm-areq43-who-works-on-each-areq-is-computed-and-the-manager-fills-the-gaps-in-its-journal)): a branch name shared by the workspace's repositories, such as one made with `repro branch` (not required). Plans naming the same branch are grouped under it. Absent: the plan lands on its repository's agentic mainline |
 
@@ -391,6 +391,7 @@ Document-level properties are placed in a `* Document` section at the top of the
 | `:prior_milestones:` | No       | Space- or comma-separated references to prior milestone campaigns or IDs that established relevant groundwork (orients cold-start agents)                                                                                 |
 | `:external_prereqs:` | No       | Space-separated references to external specs or initiatives that must already be green                                                                                                                                    |
 | `:complexity:`       | No       | One of `small`, `medium`, `large`. Optional hint that drives `ah implement --milestone-strategy auto` and, through an operator-configured mapping, the TIER the work is given (see below)                                 |
+| `:review:`           | No       | `passed <YYYY-MM-DD> by <who>`, written only by a passing `ah review milestone`. See [Review Record](#review-record)                                                                                                      |
 | `:requires:`         | No       | Space- or comma-separated executor capabilities the milestone's work needs (`os.windows`, `gpu.metal`, …). See [Platform requirements](#platform-requirements-requires)                                                   |
 
 The optional `:complexity:` property lets a plan author signal how much work a
@@ -844,6 +845,15 @@ what a campaign changed, in the order a reviewer cares about it:
 2. **Tests** — what was developed, which pass and which fail.
 3. **Implementation details** — the architecture of the change.
 4. **Code** — rarely read in full.
+
+**Whether the review passed** is the milestone's `:review:` property (operator
+decision, 2026-11-24): a passing `ah review milestone` writes
+`:review: passed <YYYY-MM-DD> by <who>` into the milestone's drawer beside
+`:status: completed`, and a later passing review rewrites it. Nothing else writes
+it: `ah milestone complete` closes a milestone without a review, and an agent
+does not hand-edit it. The AREQ ledger computes its `reviewed` stage from this
+line, separately from `:status: completed`
+([Manager-Agent.md → FM-AREQ42](../../specs/Manager-Agent.md#fm-areq42-the-areq-lifecycle)).
 
 Agents already maintain these facts as part of their work, so the record costs no
 extra tokens, and it outlives the sessions that wrote it as the long-term account of

@@ -20,15 +20,15 @@ import { breakerGauge, type GaugeTone } from '~/viewmodel/org-chart-vm';
 
 const BADGE_CLASS = {
   unlimited: 'bg-surface-hover text-secondary',
-  armed: 'bg-green-900/30 text-green-300',
-  tripped: 'bg-red-900/30 text-red-300',
-  unobserved: 'bg-amber-400/10 text-amber-400 border border-amber-400/30',
+  armed: 'chip-success',
+  tripped: 'chip-error',
+  unobserved: 'chip-warning',
 } as const;
 
 const FILL_CLASS: Record<GaugeTone, string> = {
-  ok: 'bg-green-500',
-  warn: 'bg-amber-400',
-  tripped: 'bg-red-500',
+  ok: 'bg-status-success',
+  warn: 'bg-status-waiting',
+  tripped: 'bg-status-error',
   unobserved: 'bg-transparent',
   'no-ceiling': 'bg-transparent',
 };
@@ -46,7 +46,7 @@ export const SpendBreakerGauge = (props: SpendBreakerGaugeProps) => {
           Spend &amp; circuit-breaker
         </h2>
         <span
-          class={`rounded px-2 py-0.5 font-mono text-xs font-semibold ${BADGE_CLASS[gauge().state]}`}
+          class={`chip ${BADGE_CLASS[gauge().state]}`}
           data-testid="breaker-state"
           data-state={gauge().state}
         >
@@ -56,8 +56,8 @@ export const SpendBreakerGauge = (props: SpendBreakerGaugeProps) => {
       <p
         class="text-sm"
         classList={{
-          'text-amber-400': gauge().state === 'unobserved',
-          'text-red-300': gauge().state === 'tripped',
+          'text-status-waiting-text': gauge().state === 'unobserved',
+          'text-status-error-text': gauge().state === 'tripped',
           'text-secondary': gauge().state !== 'unobserved' && gauge().state !== 'tripped',
         }}
         data-testid="breaker-explanation"
@@ -79,7 +79,7 @@ export const SpendBreakerGauge = (props: SpendBreakerGaugeProps) => {
                 <div
                   class="mt-1 h-2 overflow-hidden rounded bg-surface-hover"
                   classList={{
-                    'border border-dashed border-amber-400/50': window.tone === 'unobserved',
+                    'border border-dashed border-status-waiting/50': window.tone === 'unobserved',
                   }}
                   role={window.percent === undefined ? 'img' : 'progressbar'}
                   aria-label={`${window.window} spend`}

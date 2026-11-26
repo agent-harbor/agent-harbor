@@ -1,7 +1,7 @@
 ---
 title: Voice Activation
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-24
 ---
 
 # Voice Activation
@@ -49,7 +49,7 @@ for.
 
 | Mode                | Starts                                                        | Ends                                                                                                                                                        | Indicator                                                                         |
 | ------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| **Click-to-talk**   | a press of the surface's microphone control                   | a second press, or a spoken end phrase ("done")                                                                                                             | the control shows recording until the end                                         |
+| **Click-to-talk**   | a press of the surface's microphone control                   | a second press, or a spoken closing phrase ([Voice Read-Back → Closing phrases](Voice-Read-Back.md#closing-phrases))                                        | the control shows recording until the end                                         |
 | **Hold-to-talk**    | holding the control or the shortcut                           | its release                                                                                                                                                 | recording while held                                                              |
 | **Open microphone** | answering a call (calls only)                                 | the call's end; each turn ends by the call's VAD policy ([Voice Channel → Persistent Voice Call Contract](Voice-Channel.md#persistent-voice-call-contract)) | the call's recording state, always visible                                        |
 | **Always-on**       | the wake phrase ([Always-On Listening](#always-on-listening)) | the end of the utterance after it                                                                                                                           | the always-on indicator while listening; recording while an utterance is captured |

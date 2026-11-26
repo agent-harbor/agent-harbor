@@ -149,7 +149,13 @@ pub(crate) async fn detect_version_output_within(
     timeout: Duration,
 ) -> crate::traits::AgentResult<std::process::Output> {
     use crate::traits::AgentError;
-    bounded_probe_output(command, timeout).await.map_err(|error| match error {
+    // Once per binary in this process and on this host
+    // (`crate::version_probe_cache`, RA-M8).
+    let output = crate::version_probe_cache::cached_output(command, |command| {
+        bounded_probe_output(command, timeout)
+    })
+    .await;
+    output.map_err(|error| match error {
         BoundedOutputError::Spawn(source) if source.kind() == std::io::ErrorKind::NotFound => {
             AgentError::AgentNotFound(binary.to_string())
         }
@@ -163,6 +169,10 @@ pub(crate) async fn detect_version_output_within(
         BoundedOutputError::Wait(source) => AgentError::VersionDetectionFailed(format!(
             "failed to wait for `{binary} --version`: {source}"
         )),
+        // A version probe sets no output limit; answered all the same.
+        BoundedOutputError::OutputTooLarge(limit) => AgentError::VersionDetectionFailed(format!(
+            "`{binary} --version` printed more than {limit} bytes; the probe was ended"
+        )),
     })
 }
 
@@ -174,7 +184,11 @@ pub(crate) async fn detect_version_output_within(
 pub async fn version_of(binary: &Path, timeout: Duration) -> Result<String, VersionProbeError> {
     let mut command = crate::binary_resolver::agent_command(&binary.to_string_lossy());
     command.arg("--version");
-    let output = match bounded_probe_output(command, timeout).await {
+    let output = match crate::version_probe_cache::cached_output(command, |command| {
+        bounded_probe_output(command, timeout)
+    })
+    .await
+    {
         Ok(output) => output,
         Err(BoundedOutputError::Spawn(source) | BoundedOutputError::Wait(source)) => {
             return Err(VersionProbeError::Spawn {
@@ -186,6 +200,14 @@ pub async fn version_of(binary: &Path, timeout: Duration) -> Result<String, Vers
             return Err(VersionProbeError::TimedOut {
                 binary: binary.to_path_buf(),
                 timeout,
+            });
+        }
+        // A version probe sets no output limit; answered all the same.
+        Err(error @ BoundedOutputError::OutputTooLarge(_)) => {
+            return Err(VersionProbeError::Failed {
+                binary: binary.to_path_buf(),
+                status: error.to_string(),
+                output: String::new(),
             });
         }
     };

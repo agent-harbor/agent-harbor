@@ -1589,7 +1589,11 @@ direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the r
    is known to be at a limit and another account is free. On the remote proxy host the affinity
    record and the device's hint (steps 2 and 3 of
    [Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets))
-   follow the same rule.
+   follow the same rule. Like every implicit choice, none of them binds a new session to an account
+   at its concurrency bound or one the admission stage refused ([§ Five-hour admission](#mas-admission),
+   "Every binding path"): the launch then continues to the next step (a continuation to its fallback,
+   chosen through the admission stage). A continuation of a session still `Live` on its account binds
+   no new session and keeps it at any load (`MAS-INV5`).
 3. **Only `--account` overrides.** An account the user names for this launch is used even when it
    is known to be at a limit (the remote proxy's named account likewise, step 1), with a `warn`
    saying until when.
@@ -2153,10 +2157,21 @@ which is design and replaceable.
     the 5-hour limit for verified Ultra accounts is recorded by AL48
     ([Account-Limits-Dashboard.md § Accounts with no 5-hour limit](Account-Limits-Dashboard.md#accounts-with-no-5-hour-limit-al48-operator-2026-11-03),
     from the Anthropic announcement of 2026-10-30) and restated by the operator on 2026-11-17, and
-    which of the fleet's accounts are verified is not established here; proxy-hosted sessions only). In the replay of the recorded series
-    ten of 29 accounts have no usable 5-hour reading and are held at the shipped cap of 2, which is
-    the main cause of the misses of `MAS-AREQ7` measures (a), (b) and (d) at cap 25 with admission
-    on (EWS6, 2026-11-16).
+    which of the fleet's accounts are verified is not established here; proxy-hosted sessions only).
+    The baseline the measures compare with is the behavior before the weekly gate: the interim rule
+    of `OD-40`, which gave an account with no window of 24 hours or less and a fresh weekly reading
+    the configured cap with no weekly test, and the shipped cap of 2 otherwise. In the replay of the
+    recorded series (`X15`) ten of 29 accounts have no usable 5-hour reading (no `rolling_5h`
+    spending that the replay can fit a rate to; the series carries no 5-hour marker, so the replay
+    gives them no `rolling_5h` row, their derived 5-hour state is `unknown` and the weekly gate
+    decides them while their weekly reading is fresh). The replay measures the baseline through the
+    library as the weekly rule with no reserve (`R0` = 0 and no floor), which refuses only within
+    about one point of the weekly limit and reproduces the interim rule's `MAS-AREQ7` numbers of
+    EWS6 exactly; at the fleet's cap of 25 it interrupts 11.3 sessions per account-week of those
+    accounts and 96.8% of the sessions bound to them end before the weekly limit (EWS9 Notes of
+    2026-11-26). Before the interim rule these accounts were held at the shipped cap of 2, which
+    was the main cause of the misses of `MAS-AREQ7` measures (a), (b) and (d) at cap 25 with
+    admission on (EWS6, 2026-11-16).
   - _Rationale_: An account with no 5-hour limit can take far more concurrent sessions than one
     with it, so a cap of 2 starves it and the expiry ordering that depends on it; but its only
     binding limit is the weekly one, and a burst of sessions that exhausts the week before they
@@ -2173,23 +2188,23 @@ constraints force, stated so that they can be tested directly on any implementat
 (`SEL-P-*` and `SEL-T-*` ids are defined in the
 [test strategy](Account-Selection-Test-Strategy.md#sel-properties)).
 
-| ID          | Invariant                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Serves             |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| `MAS-INV1`  | **Lexicographic composition.** A launch is decided in this order: (1) hard exclusions, named account, affinity, repository policy and tenant scope; (2) 5-hour admission; (3) reserve tier; (4) score. A later stage only reorders what the earlier stages left; it never adds a candidate.                                                                                                                                                                                                                                                                                                                                                                                                  | CON3, AREQ2, AREQ4 |
-| `MAS-INV2`  | **The 5-hour constraint dominates every boost.** No score term, boost, hold release or concentrate-to-unlock can admit a candidate the admission stage rejected. The only exception is the explicit, reasoned fail-open of `MAS-INV6`.                                                                                                                                                                                                                                                                                                                                                                                                                                                       | CON3, AREQ2, AREQ3 |
-| `MAS-INV3`  | **New bindings only.** Admission, holds and boosts decide the account of a session being bound or re-bound; a bound session is never moved, evicted or re-scored by them.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | CON5               |
-| `MAS-INV4`  | **Fail open on missing information.** Missing, stale, unparsable, unauthorized or contradictory input makes a mechanism contribute its documented neutral value; it never refuses a launch by itself. With no usable 5-hour telemetry the per-account concurrency cap is the admission rule.                                                                                                                                                                                                                                                                                                                                                                                                 | AREQ4, AREQ2       |
-| `MAS-INV5`  | **Policy and operator choices are never overridden.** A named account, the affinity of a session still live on its account and the repository policy are outside every mechanism. A binding made without admission still counts as load for later launches. The one exception is a session-affinity binding to an account that cannot serve the need, which is re-bound with an explanation (OD-21). A hint that starts a new session (an affinity record of a session no longer live, the conversation record, the device's `associated_account`) is a preference: it never binds an account at its concurrency bound or one the admission stage refused (manager's direction, 2026-11-17). | AREQ4, CON5        |
-| `MAS-INV6`  | **Liveness shape.** An interactive launch is never refused: when no account passes admission the launcher shows the interactive gate (proceed on the least harmful account with a warning, wait until the eta, or exit; with no terminal the choice is asked through the client or a daemon notification and the launch proceeds with the warning only after a timeout; OD-25). A scheduled or automated launch is queued or moved, with a cause and an expected end, within a bound; after the bound it is launched with a flag, except an automated launch whose only candidates are entitlement-unknown, which stays deferred and reported (OD-19).                                       | AREQ4              |
-| `MAS-INV7`  | **One library, two sites, deterministic.** Admission, planning and ranking are pure functions of explicit inputs (including the gate-closed rows and the previous holder set) and an injected clock; the local launcher and the proxy host call the same entry points; the same inputs give a byte-identical decision and reason.                                                                                                                                                                                                                                                                                                                                                            | CON1               |
-| `MAS-INV8`  | **Every decision is explained and uses metadata only.** The decision names its reason, the plan epoch and the admission outcome; no input is content.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | CON2               |
-| `MAS-INV9`  | **Quota is counted once.** Reserved quota is subtracted from the discretionary view exactly once, and a reserve never exceeds the account's capacity or the configured share.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | AREQ1              |
-| `MAS-INV10` | **Bounded influence.** Every boost has a finite bound; one observation source, one session, or one tenant has a bounded influence on any decision; a fabricated observation cannot add an account to the permitted set.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | CON2, AREQ4        |
-| `MAS-INV11` | **Idempotent plan.** The same inputs produce the same plan; a change below the applied-change threshold is not applied.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | AREQ1              |
-| `MAS-INV12` | **Unreachable targets are reported, not chased.** A depletion target that the 5-hour constraint makes unreachable is reported with its attainable time and the mechanism follows the attainable schedule instead.                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | AREQ3              |
-| `MAS-INV13` | **Idempotent opening.** A launch or capture-session opening is idempotent on its AH session id: a repeat returns the existing binding and counts once as load; a denied or deferred attempt changes nothing except the gate row and the audit log. Locally, the admission test and the registration of the admitted session in the live set are one atomic step per account.                                                                                                                                                                                                                                                                                                                 | AREQ2, AREQ4       |
-| `MAS-INV14` | **Plan lineage is monotone.** A plan carries `(owner, term, epoch)`; a site applies a plan only if its `(term, epoch)` is greater than the one it applied from the same owner or its term is greater, never combines the holds of two owners, and ignores a plan from a superseded term.                                                                                                                                                                                                                                                                                                                                                                                                     | AREQ1, CON1        |
-| `MAS-INV15` | **Bounded state, bounded influence of removal.** The selector's state is O(accounts + live sessions + models + queued requests) with a configured queue depth; a removed, disabled or expired account leaves no hold, gate row, plan row or queue reservation after the next event.                                                                                                                                                                                                                                                                                                                                                                                                          | AREQ4              |
+| ID          | Invariant                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Serves             |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| `MAS-INV1`  | **Lexicographic composition.** A launch is decided in this order: (1) hard exclusions, named account, affinity, repository policy and tenant scope; (2) 5-hour admission; (3) reserve tier; (4) score. A later stage only reorders what the earlier stages left; it never adds a candidate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | CON3, AREQ2, AREQ4 |
+| `MAS-INV2`  | **The 5-hour constraint dominates every boost.** No score term, boost, hold release or concentrate-to-unlock can admit a candidate the admission stage rejected. The only exception is the explicit, reasoned fail-open of `MAS-INV6`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | CON3, AREQ2, AREQ3 |
+| `MAS-INV3`  | **New bindings only.** Admission, holds and boosts decide the account of a session being bound or re-bound; a bound session is never moved, evicted or re-scored by them.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | CON5               |
+| `MAS-INV4`  | **Fail open on missing information.** Missing, stale, unparsable, unauthorized or contradictory input makes a mechanism contribute its documented neutral value; it never refuses a launch by itself. With no usable 5-hour telemetry the per-account concurrency cap is the admission rule.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | AREQ4, AREQ2       |
+| `MAS-INV5`  | **Policy and operator choices are never overridden.** A named account, the affinity of a session still live on its account and the repository policy are outside every mechanism. A binding made without admission still counts as load for later launches. The one exception is a session-affinity binding to an account that cannot serve the need, which is re-bound with an explanation (OD-21). A hint that starts a new session (an affinity record of a session no longer live, the conversation record, the device's `associated_account`, and at the local launcher a task's account hint and the configured default account) is a preference: it never binds an account at its concurrency bound or one the admission stage refused (manager's direction, 2026-11-17). | AREQ4, CON5        |
+| `MAS-INV6`  | **Liveness shape.** An interactive launch is never refused: when no account passes admission the launcher shows the interactive gate (proceed on the least harmful account with a warning, wait until the eta, or exit; with no terminal the choice is asked through the client or a daemon notification and the launch proceeds with the warning only after a timeout; OD-25). A scheduled or automated launch is queued or moved, with a cause and an expected end, within a bound; after the bound it is launched with a flag, except an automated launch whose only candidates are entitlement-unknown, which stays deferred and reported (OD-19).                                                                                                                           | AREQ4              |
+| `MAS-INV7`  | **One library, two sites, deterministic.** Admission, planning and ranking are pure functions of explicit inputs (including the gate-closed rows and the previous holder set) and an injected clock; the local launcher and the proxy host call the same entry points; the same inputs give a byte-identical decision and reason.                                                                                                                                                                                                                                                                                                                                                                                                                                                | CON1               |
+| `MAS-INV8`  | **Every decision is explained and uses metadata only.** The decision names its reason, the plan epoch and the admission outcome; no input is content.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | CON2               |
+| `MAS-INV9`  | **Quota is counted once.** Reserved quota is subtracted from the discretionary view exactly once, and a reserve never exceeds the account's capacity or the configured share.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | AREQ1              |
+| `MAS-INV10` | **Bounded influence.** Every boost has a finite bound; one observation source, one session, or one tenant has a bounded influence on any decision; a fabricated observation cannot add an account to the permitted set.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | CON2, AREQ4        |
+| `MAS-INV11` | **Idempotent plan.** The same inputs produce the same plan; a change below the applied-change threshold is not applied.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | AREQ1              |
+| `MAS-INV12` | **Unreachable targets are reported, not chased.** A depletion target that the 5-hour constraint makes unreachable is reported with its attainable time and the mechanism follows the attainable schedule instead.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | AREQ3              |
+| `MAS-INV13` | **Idempotent opening.** A launch or capture-session opening is idempotent on its AH session id: a repeat returns the existing binding and counts once as load; a denied or deferred attempt changes nothing except the gate row and the audit log. Locally, the admission test and the registration of the admitted session in the live set are one atomic step per account.                                                                                                                                                                                                                                                                                                                                                                                                     | AREQ2, AREQ4       |
+| `MAS-INV14` | **Plan lineage is monotone.** A plan carries `(owner, term, epoch)`; a site applies a plan only if its `(term, epoch)` is greater than the one it applied from the same owner or its term is greater, never combines the holds of two owners, and ignores a plan from a superseded term.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | AREQ1, CON1        |
+| `MAS-INV15` | **Bounded state, bounded influence of removal.** The selector's state is O(accounts + live sessions + models + queued requests) with a configured queue depth; a removed, disabled or expired account leaves no hold, gate row, plan row or queue reservation after the next event.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | AREQ4              |
 
 `MAS-INV4` (fail open on missing information) is refined, for entitlement only, by `MAS-INV17`
 ([Entitlement gating](#mas-entitlement)): an unknown entitlement for a need that requires a known
@@ -3725,31 +3740,81 @@ start a new session (a session-affinity record of an AH session no longer live o
 conversation record of `continues_native_session`, the device's `associated_account`), the proxy
 host's load fallback (step 5 of
 [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets))
-and every implicit choice of the local launcher. None of them binds an account at its bound, and none binds an
-account this stage refused (`MAS-INV2`, `MAS-INV32`); a hint that would is not honoured and the
-launch spills to the scored selection. An account held at a limit (FC10) is a fallback's last
+and every implicit choice of the local launcher: each selection strategy (`balanced`, `default`,
+`round-robin`, `highest-limit`) with its single-account shortcut, its fallbacks and its
+every-account-at-its-limit choice, and the account resolution ahead of them (the single-active-account
+shortcut, a task's account hint and the configured default account, which are preferences like the
+proxy's hints: § Accounts known to be at a limit, rule 2), a local continuation's re-binding of a
+session that is not `Live` (its persisted account, and its fallback inside the persisted policy), and
+the choice a local launch makes for the launches it starts (the `ah review codebase` fan-out's account
+for each reviewer, the account of the Manager's manifest-only triage launch). Such a choice is an
+implicit choice, not the person's named account, so it is bounded where it is made; and where the
+child binds later than the choice was made, it reaches the child as a preference the child re-checks
+at its own bind (`--account-hint`, as a task's account hint), never as a named `--account`. None of them binds an account at its bound,
+and none binds an account this stage refused (`MAS-INV2`, `MAS-INV32`); a hint, task hint or configured
+default that would is not honoured and the launch spills to the selection. A strategy other than
+`balanced` orders only the accounts with room; with none, the launch ends as the scored selection's
+does (the gate's override or wait, else the outcome below for every account at its bound). An account held at a limit (FC10) is a fallback's last
 resort only while no account that is not held is merely at its bound. The bound of each account is the one the selection library
 computes from the same gate decision the scored selection takes (`new_binding_bound`), at both sites
 (`MAS-INV7`). A session that is already live on an account is no new binding and is never refused by
 the bound: the affinity record of an AH session that still has a capture session live on its account
 (a relay reopening it, crash restore, `switch-os`), and a runtime switch, which moves a live session.
-A named account stays outside the bound (`MAS-INV5`). The only way past the bound for a new session is
-the reasoned interactive override below.
+The local launcher has no capture session to read, so there a continuation is live on its account
+while the session's row is `running` (`session_affinity::session_is_live`): its agent holds a slot.
+A row in any other status starts a new agent and is a new binding: a `Dormant` session (`paused`,
+`stopped`, or `interrupted` after a crash, whose process is gone), one `Session::deliver` has just
+reserved as `Resuming`, and a forked or provisioning row.
+A named account stays outside the bound (`MAS-INV5`), and so does the account the person picks at the
+interactive "Select account" prompt, which is their choice as `--account` is. The only way past the
+bound for a new session is the reasoned interactive override below.
 
 _Status:_ ✓ Implemented at the proxy host (every hint, the scored selection and step 5) and in the
-local launcher's scored strategy (`balanced`: its single-account shortcut, its most-recently-used
-fallback and its every-account-at-its-limit choice). 🚧 Not yet in the rest of the local launcher,
-which still binds a new session without the bound: the `default`, `round-robin` and `highest-limit`
-strategies (their single-account shortcut and every-account-at-its-limit choice included), and the
-account resolution ahead of every strategy (its single-active-account shortcut, the task-metadata
-account hint and the configured default account). Whether the task-metadata hint and the configured
-default account are operator choices outside the bound, as a named account is (`MAS-INV5`), is not
-yet decided
-([issue](../issues/2026-11-17-the-fail-safe-cap-of-25-is-not-enforced-on-the-proxys-own-binding-paths.org)).
+local launcher (every strategy, with its single-account shortcut, its fallbacks and its
+every-account-at-its-limit choice, and the account resolution's single-active-account shortcut, task
+hint and configured default account). The launcher's account resolution has no launch class and
+selects as an interactive launch, so there a lone account at its bound takes `cap_override` with its
+WARN and a hint or default at its bound spills; a scheduled caller that selects directly waits
+(`concurrency_cap`). Assumption pending approval (EWS9 S2b): the account the person picks at the
+interactive "Select account" prompt is their explicit choice and stays outside the bound, as
+`--account` does. Implemented at the local continuation's re-binding too
+(EWS9 S2c, `session_affinity::rebind_continuation`): a session that is not `Live` keeps its persisted
+account only below its bound when the gate does not refuse it; otherwise it chooses among the
+accounts its persisted policy permits through the admission-aware scored selection
+(`select_credential_with_admission`, `balanced`), the persisted account included, so an account with
+room is taken first and, with none, the gate's override or the logged `cap_override` applies, which
+may keep the persisted account. Assumptions pending approval (EWS9 S2c): the continuation selects as
+an interactive launch, as the launcher's account resolution does (it has no launch class, so a
+continuation never waits); and at the launcher only a `running` row is live, so a crash-restored
+session, whose row is `interrupted`, is a new binding there. Implemented at the two local paths that
+choose an account for a child launch too (EWS9 S3): the `ah review codebase` fan-out
+(`review::invocation::fan_out_accounts_via_policy`) plans through
+`credential_selection::select_credentials_for_slots` (the live sessions of this device and the load
+other devices report, the 5-hour and weekly gates, the configured cap and overdue boost; one slot per
+reviewer, each counting the ones placed before it). The plan is made once, before any reviewer starts,
+and the review loop starts reviewers in waves, so each reviewer's planned account reaches its launcher
+as `--account-hint` (the envelope slot's `accountHint`), which the launcher honours only if the account
+is still below its bound and not refused by the gate when that reviewer binds, and otherwise selects as
+without it; the operator's `--account` reaches every reviewer as named. The Manager's manifest-only triage launch
+(`repo_llm_policy::triage_account`) chooses through `select_credential_with_admission` among the
+launch-usable accounts of this host that `[manager_agent.llm-policy]` permits; with none (no permitted
+account is stored here, or it is a custom provider) the policy resolver's first permitted account
+stands, as there is no stored account to bound. The triage account is handed to the Manager's
+launch as `--account`: that launch starts at once, with no wave between the choice and the bind, and
+the triage root it runs in holds no member, so a launch left to select for itself could choose an
+account `[manager_agent.llm-policy]` does not permit. Assumption pending approval (EWS9 S3): both select
+as an interactive launch (`ah review codebase` and `ah manager run` are the operator's launches in a
+terminal, and no other class is defined for them), so a reviewer or a triage that no account can take
+within its bound takes `cap_override` with its WARN, or the gate's logged override when the gate
+refuses every account, and never waits. Every path that binds a new session is bounded.
 
 **Several slots.** `select_assignments` for $N$ slots (and concurrent openings, which the proxy
 serializes) places the slots one at a time; each admitted slot joins the live set at its
-predicted burn before the next is tested, so a burst cannot all pass on the same snapshot.
+predicted burn before the next is tested, so a burst cannot all pass on the same snapshot. The
+local launcher's fan-out (`ah review codebase`, one slot per reviewer) places its slots the same
+way; a slot the selection no longer places (every account it could take is at its bound, or every
+account is held at a limit) is chosen as one more launch of the same class with every slot before it
+counted live, so it ends as "When no account passes" below says.
 
 **When no account passes** (the eligible set after `MAS-INV1` stage 1 is nonempty but stage 2 is
 empty), by launch class:
@@ -4617,9 +4682,17 @@ of half a day is the grid point the operator chose from it on 2026-11-17 ([desig
 
 **Experiment `X15`** (same rules as [Experiments](#mas-experiments); for `MAS-AREQ9`): replay the
 recorded series through the simulator with the weekly gate for the accounts whose 5-hour state is
-`absent`, with the fail-safe cap for them at 25, 50 and 100 and the reserve `R` at 5%, 10% and 20%, and
+`absent`, with the fail-safe cap for them at 25, 50 and 100 and the reserve `R0` at 5%, 10% and 20%, and
 report the measures of `MAS-AREQ9`, the interrupted sessions per account-week at a weekly limit, and
-the measures (a), (b), (d) of `MAS-AREQ7`. The live evidence comes first: which accounts report no
+the measures (a), (b), (d) of `MAS-AREQ7`, against the baseline of `MAS-AREQ9` at the same cap. The
+recorded series carries no 5-hour marker, so the replay treats an account as having no 5-hour
+limit when it has no usable `rolling_5h` reading (the replay fits no 5-hour rate to it and gives
+it no `rolling_5h` row): its derived 5-hour state is then `unknown` with no window of 24 hours or
+less, which the weekly gate decides exactly as an `absent` one (`MAS-INV31`). The fail-safe cap is
+the agent's one configured `max-concurrent-per-account` (`OD-40`), so the 5-hour-limited accounts
+of the replay take it too. Measure (b) counts every new session bound to such an account, and a
+session still live when the series ends counts as ended before the limit; measure (c) is checked
+against the rule computed independently of the library from each candidate's reading. The live evidence comes first: which accounts report no
 5-hour window, since when, and how their live session count exceeds the configured cap of 25 (the
 proxy's Prometheus keeps 15 days).
 
@@ -4739,7 +4812,7 @@ measure numbers are proposals; `OD-37` and `OD-40` are decided (rows below).
 
 | Row   | Decision                                          | Recommended default (proposed — pending operator)                                                                                                                                                                                                                                                                                                                                                              | Why                                                                                                                                                                                                                                                                  |
 | ----- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| OD-36 | The measure numbers of `MAS-AREQ9`                | Interrupted sessions at most half the baseline per account-week; at least 95% of admitted sessions end before the weekly limit; zero refuse-all bindings with headroom                                                                                                                                                                                                                                         | The baseline is not measured yet; `X15` measures it before the numbers are fixed                                                                                                                                                                                     |
+| OD-36 | The measure numbers of `MAS-AREQ9`                | Interrupted sessions at most half the baseline per account-week; at least 95% of admitted sessions end before the weekly limit; zero refuse-all bindings with headroom                                                                                                                                                                                                                                         | `X15` measures the baseline (`MAS-AREQ9` _Baseline_) and the grid; the operator fixes the numbers on them                                                                                                                                                            |
 | OD-37 | The weekly reserve `R`                            | **Decided by the operator on 2026-11-17, as a rule.** `R(T_r) = R0 · taper(T_r)`, with `R0` = 10% of the weekly capacity; `taper` = 1 while more than 48 h remain to the weekly reset, falling linearly to 0 at 6 h before it, and 0 from then on. The floor of one hour of the account's observed live burn applies only while `R(T_r) > 0`, so it reaches 0 too. 48 h and 6 h are proposals, tuned by `X15`. | The reserve is a margin for estimator error and for sessions that run longer than expected, but the quota unspent at the weekly reset is the loss this campaign exists to remove, so the reserve must not be a reason to leave quota unspent near the reset (below). |
 | OD-38 | Does the gate also read the plan tier             | No: the 5-hour state read from the telemetry decides; the plan tier is shown, never decisive                                                                                                                                                                                                                                                                                                                   | The tier field can be wrong or stale (`MAS-AREQ6` reads it for entitlement); an absent 5-hour row is direct evidence                                                                                                                                                 |
 | OD-39 | What "complete a session" means for the estimator | A session completes when it ends before its account's weekly limit; its expected duration is the estimator's p80 for the agent and project, the campaign slot length when known                                                                                                                                                                                                                                | The operator's risk is that none completes before the weekly limit; a session that ends at the limit is interrupted                                                                                                                                                  |
@@ -5817,11 +5890,14 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
 - **Multi-slot wiring in `ah review codebase` (shipped)**: with
   `--accounts-strategy auto` (or `accounts.toml`'s
   `selection-strategy = "auto"`) and 2+ active accounts for the agent,
-  the per-reviewer launcher loop calls
-  `select_assignments(slots_needed = reviewer_count)` and forwards a
-  distinct `--account NAME` per reviewer (e.g. 6 reviewers × 3 accounts
-  → 2-2-2). Failures loading the registry are non-fatal and degrade
-  gracefully back to the per-launcher single-account resolver.
+  the per-reviewer launcher loop places one slot per reviewer through the
+  launcher's admission-aware selection (the live sessions per account, the
+  5-hour and weekly gates, the configured cap; § Five-hour admission, "Every
+  binding path") and forwards a distinct `--account-hint NAME` per reviewer,
+  which that reviewer's launcher re-checks at its own bind (e.g. 6 reviewers ×
+  3 idle accounts at a cap of 2 → 2-2-2). Failures loading the registry are
+  non-fatal and degrade gracefully back to the per-launcher single-account
+  resolver.
 
 - **`SelectionStrategy::Auto` activation defaults (partly shipped)**: `ah review codebase`
   defaults to `Auto` when no explicit `--account` or `--accounts-strategy` is supplied. Other
@@ -6394,9 +6470,12 @@ _Serves: `RAR-AREQ3`, `RAR-AREQ6`_
 > - **Resume (item 2).** `ah_local_db::resume_session_account_affinity` moves
 >   a `Dormant` session (`paused`, or `stopped` after a daemon/host crash) to
 >   `Resuming`, re-binds its persisted account whenever the registry still
->   holds it and the persisted policy permits it, and otherwise falls back
->   through `ah_credentials::select_permitted_fallback` strictly inside the
->   persisted policy, recording
+>   holds it and the persisted policy permits it (and, for a session that is
+>   not `Live`, it is below its concurrency bound and the admission stage
+>   does not refuse it), and otherwise falls back strictly inside the
+>   persisted policy (the launcher chooses through the admission-aware
+>   selection, `credential_selection::select_credential_with_admission`),
+>   recording
 >   `SessionAccountSwitched(reason = "resume_account_unavailable")`;
 >   `mark_resumed_session_live` completes `Resuming` → `Live`. `ah agent start`
 >   runs it for every continuation it launches (the REST resume of
@@ -6455,9 +6534,13 @@ The `associated_account` MUST be preserved across all three session-continuity o
      `SessionRecord.associated_account` and re-bind the resumed agent process and proxy session to
      that exact account.
    - It MUST NOT re-run `SelectionStrategy::Auto` or round-robin from scratch on resume. Only if the
-     persisted `associated_account` has been revoked/removed or is in a rate-limit window where the
-     5-hour wait-out rule (below) selects a switch may the resume path rotate to a policy-permitted
-     alternate and emit `SessionAccountSwitched`.
+     persisted `associated_account` has been revoked/removed, is in a rate-limit window where the
+     5-hour wait-out rule (below) selects a switch, or — for a session that is not `Live`, whose resume
+     is a new binding — is at its concurrency bound or refused by the admission stage
+     ([§ Five-hour admission](#mas-admission), "Every binding path") may the resume path rotate to a
+     policy-permitted alternate and emit `SessionAccountSwitched`. The alternate is chosen through the
+     admission stage; with none that has room, the outcome of `OD-25` applies and may keep the
+     persisted account.
 3. **Executor Migration (`ah agent command switch-os`)**:
    - When session leadership migrates to another executor
      ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)), the handoff metadata

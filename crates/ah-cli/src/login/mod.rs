@@ -817,7 +817,7 @@ fn read_passphrase_opt(file: Option<&std::path::Path>) -> Result<Option<String>>
             .with_context(|| format!("read --passphrase-file {}", path.display()))?;
         return Ok(Some(text.trim_end_matches(['\n', '\r']).to_string()));
     }
-    if let Ok(value) = std::env::var("AH_VAULT_PASSPHRASE") {
+    if let Ok(value) = ah_proc_contain::server_secrets::var("AH_VAULT_PASSPHRASE") {
         if !value.is_empty() {
             return Ok(Some(value));
         }

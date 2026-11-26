@@ -6,12 +6,17 @@
 //! (`ah_cli::extras::gateway::run_proxy`, with the policy loaded the way
 //! `ah extensions connector-gateway` loads it, from the built-in Extension)
 //! in front of the built `ah-mcp-connector cms-social --mode write-gated`
-//! binary. A read of the publishing queue passes through to WordPress.com, a
-//! forbidden post deletion is refused by the gateway without reaching
-//! anything, a live publication is held as a `publication.approve` proposal
-//! by a real REST server, with no request to WordPress.com, and a staging
-//! draft, which no tier names while operator decision P is open, is refused
-//! as unclassified.
+//! binary. An X read passes through to X with the session's X credential;
+//! a read of the WordPress.com publishing queue is held as a
+//! `publication.approve` proposal, because the session holds no WordPress.com
+//! credential and every WordPress.com call is an approved call (operator
+//! option 2, 2026-11-23; `specs/Department-SaaS-Connectors.md` § Marketing
+//! and CRM connector handlers, "WordPress.com: every call is an approved
+//! call"); a forbidden post deletion is refused by the gateway without
+//! reaching anything; a live publication is held as a `publication.approve`
+//! proposal by a real REST server; nothing reaches WordPress.com; and a
+//! staging draft, which no tier names while operator decision P is open, is
+//! refused as unclassified.
 //!
 //! This drives the gateway directly rather than through `ah <agent> --with
 //! cms-social-publisher`: a launch refuses this connector until credential
@@ -20,27 +25,32 @@
 //!
 //! What is a stand-in, and why:
 //!
-//! - **The WordPress.com API is a fixture replay** inside an
+//! - **The WordPress.com and X APIs are a fixture replay** inside an
 //!   `InterceptingProxy` (the framework's credential-free fixture mode:
 //!   `HTTPS_PROXY` and a per-test CA bundle reach `public-api.wordpress.com`
-//!   without a network or an account). Its answers are hand-authored from the
-//!   WordPress.com REST reference (`tests/fixtures/marketing/cms-social-reads.json`).
-//!   Only a recorder at the API can show that the publication never reached
-//!   it.
+//!   and `api.x.com` without a network or an account). Its answers are
+//!   hand-authored from the WordPress.com and X API references
+//!   (`tests/fixtures/marketing/cms-social-reads.json`); the replay could
+//!   answer the queue read. Only a recorder at the API can show that the
+//!   held read and the publication never reached WordPress.com.
 //! - **The REST server is the crate's `RestHarness`** over an in-memory
 //!   database with a stand-in task controller, exactly as the gateway's own
 //!   end-to-end tests (`crates/ah-cli/tests/connector_gateway_cli.rs`) hold
 //!   proposals; the session the proposal is bound to is inserted as a launch
 //!   registers one. The proposal store, routing and artifact are real.
-//! - **The credential is a broker placeholder**, the value a brokered session
-//!   holds.
+//! - **The X credential is a broker placeholder**, the value a brokered
+//!   session holds; there is no WordPress.com credential in the session's
+//!   environment at all.
 
 mod common;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_cli::extras::gateway::{Interceptor, ProposalSink, load_connector_policy, run_proxy};
+use ah_cli::extras::gateway::{
+    HoldRefusal, Interceptor, ProposalSink, hold_refusal, load_connector_policy, run_proxy,
+};
+use ah_cli::extras::gateway_policy::PolicySource;
 use ah_mcp_connector::test_support::{InterceptingProxy, TestCa};
 use ah_rest_api_contract::{CreateProposalRequest, CreateProposalResponse};
 use ah_rest_server::ServerConfig;
@@ -52,7 +62,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 const SESSION: &str = "session-marketing-m5";
-const TOKEN: &str = "ah_broker_ref:wordpress-com:wordpress-com-oauth";
+const X_TOKEN: &str = "ah_broker_ref:x:x-oauth";
 const SITE: &str = "example.wordpress.com";
 
 /// The gateway's `POST /api/v1/proposals` client, as `RestProposalSink` is in
@@ -63,13 +73,34 @@ struct ServerSink {
 }
 
 impl ProposalSink for ServerSink {
-    async fn hold(&self, request: CreateProposalRequest) -> Result<CreateProposalResponse, String> {
-        self.client.create_proposal(&request).await.map_err(|error| error.to_string())
+    async fn hold(
+        &self,
+        request: CreateProposalRequest,
+    ) -> Result<CreateProposalResponse, HoldRefusal> {
+        self.client
+            .create_proposal(&request)
+            .await
+            .map_err(|error| hold_refusal(&error))
+    }
+}
+
+/// The gateway's read of its session's effective capability policy
+/// (`GET /api/v1/sessions/{id}/capability-policy`), on the same client.
+impl PolicySource for ServerSink {
+    async fn effective_policy(
+        &self,
+        session_id: &str,
+    ) -> Result<ah_rest_api_contract::SessionEffectivePolicy, String> {
+        self.client
+            .session_capability_policy(session_id)
+            .await
+            .map_err(|error| error.to_string())
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publication() {
+    // WordPress.com reads are held (operator option 2); X's pass.
     let mut log = TestLog::new("marketing_gateway_policy", "cms_social");
     // nextest runs each test in its own process, so this process's
     // environment is the test's own: the Extension store (an empty `$AH_HOME`,
@@ -80,16 +111,17 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
     let ca = TestCa::generate().unwrap();
     let ca_path = home.path().join("session-ca.pem");
     std::fs::write(&ca_path, ca.certificate_pem()).unwrap();
-    let wordpress = InterceptingProxy::start(ca, marketing_fixtures("cms-social-reads.json"))
+    let providers = InterceptingProxy::start(ca, marketing_fixtures("cms-social-reads.json"))
         .await
         .unwrap();
     // SAFETY: set before any thread of this test reads the environment; the
     // test process runs this test alone.
     unsafe {
         std::env::set_var("AH_HOME", home.path());
-        std::env::set_var("HTTPS_PROXY", wordpress.proxy_url());
+        std::env::set_var("HTTPS_PROXY", providers.proxy_url());
         std::env::set_var("SSL_CERT_FILE", &ca_path);
-        std::env::set_var("WORDPRESS_COM_ACCESS_TOKEN", TOKEN);
+        std::env::set_var("X_ACCESS_TOKEN", X_TOKEN);
+        std::env::remove_var("WORDPRESS_COM_ACCESS_TOKEN");
     }
 
     // The policy, as `ah extensions connector-gateway --extension
@@ -101,8 +133,16 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
         .iter()
         .find(|rule| rule.tool == "wordpress.posts.publish")
         .expect("the packaged publication rule");
-    assert_eq!(publish_rule.approval_category, "publication.approve");
+    assert_eq!(publish_rule.capability, "cms.publish.public");
+    assert_eq!(
+        publish_rule.approval_category(),
+        Some("publication.approve")
+    );
     assert_eq!(publish_rule.amount_field, None);
+    assert!(
+        !policy.read_only_tool_names().any(|tool| tool == "wordpress.posts.list"),
+        "the WordPress.com read is not read-only"
+    );
 
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -157,6 +197,8 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
                    "arguments": {"site": SITE, "title": "Q4 launch recap", "content": "<p>What shipped.</p>"}}}),
             json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "wordpress.posts.create_draft",
                    "arguments": {"site": SITE, "title": "Q4 launch recap", "content": "<p>What shipped.</p>"}}}),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "x.posts.list",
+                   "arguments": {"user_id": "2244994945", "max_results": 5}}}),
         ] {
             transcript.push(format!(">> {message}"));
             agent_writes.write_all(format!("{message}\n").as_bytes()).await.unwrap();
@@ -185,10 +227,7 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
         agent
     );
     log.note(&transcript.join("\n"));
-    log.note(&format!(
-        "WordPress.com API saw: {:#?}",
-        wordpress.requests()
-    ));
+    log.note(&format!("The providers saw: {:#?}", providers.requests()));
     assert!(
         status.expect("the gateway ran").success(),
         "the connector exited cleanly"
@@ -202,15 +241,32 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    let mut expected: Vec<&str> = policy.read_only_tools.iter().map(String::as_str).collect();
+    let mut expected: Vec<&str> = policy.read_only_tool_names().collect();
     expected.extend(policy.write_gated_tools.iter().map(|rule| rule.tool.as_str()));
     assert_eq!(listed, expected);
 
-    // The read reached WordPress.com and came back normalised.
+    // The scheduled-queue read: held as a publication.approve proposal under
+    // the WordPress.com reads' inbox, not run.
     assert_eq!(replies[2]["result"]["isError"], false, "{}", replies[2]);
+    let held_read = &replies[2]["result"]["structuredContent"];
+    assert_eq!(held_read["status"], "proposal_queued", "{}", replies[2]);
+    assert_eq!(held_read["approval_category"], "publication.approve");
+    let read_artifact = held_read["artifact_path"].as_str().unwrap();
+    assert!(
+        read_artifact.starts_with("departments/marketing/inbox/wordpress/reads/"),
+        "{read_artifact}"
+    );
+    assert!(
+        workspace.path().join(read_artifact).is_file(),
+        "the read's proposal artifact is in the workspace"
+    );
+
+    // The X read reached X with the session's X credential, unattended, and
+    // came back normalised.
+    assert_eq!(replies[6]["result"]["isError"], false, "{}", replies[6]);
     assert_eq!(
-        replies[2]["result"]["structuredContent"]["records"][0]["title"],
-        "Q4 launch recap"
+        replies[6]["result"]["structuredContent"]["records"][0]["likes"],
+        120
     );
 
     // The forbidden deletion: refused by the gateway, never sent anywhere.
@@ -236,8 +292,22 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
     // The server's record: the publication under publication.approve, with
     // no amount, pending.
     let listed = sink.client.list_proposals(Some("marketing"), Some("pending")).await.unwrap();
-    assert_eq!(listed.proposals.len(), 1);
-    let proposal = &listed.proposals[0];
+    assert_eq!(listed.proposals.len(), 2, "{:#?}", listed.proposals);
+    let read = listed
+        .proposals
+        .iter()
+        .find(|proposal| proposal.tool == "wordpress.posts.list")
+        .expect("the held read");
+    assert_eq!(read.id, held_read["proposal_id"].as_str().unwrap());
+    assert_eq!(read.approval_category, "publication.approve");
+    assert_eq!(read.amount_usd, None);
+    assert_eq!(read.session_id.as_deref(), Some(SESSION));
+    assert_eq!(read.arguments["status"], "future");
+    let proposal = listed
+        .proposals
+        .iter()
+        .find(|proposal| proposal.tool == "wordpress.posts.publish")
+        .expect("the held publication");
     assert_eq!(proposal.id, held["proposal_id"].as_str().unwrap());
     assert_eq!(proposal.tool, "wordpress.posts.publish");
     assert_eq!(proposal.extension, "cms-social-publisher");
@@ -255,20 +325,23 @@ async fn the_packaged_cms_policy_passes_reads_refuses_deletion_and_holds_publica
     assert!(unlisted.contains("does not classify it"), "{unlisted}");
     assert!(!listed.proposals.iter().any(|p| p.tool == "wordpress.posts.create_draft"));
 
-    // Only the read reached WordPress.com, with the placeholder credential.
-    let requests = wordpress.requests();
+    // Only the X read reached a provider, with the placeholder credential;
+    // nothing reached WordPress.com, not even a tunnel.
+    let requests = providers.requests();
     assert_eq!(requests.len(), 1, "{requests:#?}");
     assert_eq!(
         requests[0].path,
-        "/wp/v2/sites/example.wordpress.com/posts?per_page=2&page=1&status=future"
+        "/2/users/2244994945/tweets?max_results=5&tweet.fields=created_at%2Cpublic_metrics"
     );
-    assert_eq!(
-        requests[0].tunnel.as_deref(),
-        Some("public-api.wordpress.com:443")
-    );
+    assert_eq!(requests[0].tunnel.as_deref(), Some("api.x.com:443"));
     assert_eq!(
         requests[0].header("authorization"),
-        Some(format!("Bearer {TOKEN}").as_str())
+        Some(format!("Bearer {X_TOKEN}").as_str())
+    );
+    assert!(
+        providers.connects().iter().all(|connect| !connect.contains("wordpress")),
+        "{:?}",
+        providers.connects()
     );
 
     harness.shutdown();

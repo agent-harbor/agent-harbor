@@ -215,6 +215,14 @@ impl RestHarness {
         ));
         let executor_router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
         let ui_auth: Arc<crate::data_auth::UiAuth> = Arc::default();
+        // The capability registry: the step capabilities and the connector
+        // capabilities, with the tiers the served connectors give them
+        // (Department-SaaS-Connectors.md § "The connector entries of the
+        // registry"). A failure stops the server rather than leaving it with
+        // the step capabilities alone.
+        let capability_registry = crate::handlers::connector_catalog::load_capability_registry()
+            .await
+            .expect("the capability registry");
 
         let db = match database {
             Some(database) => database,
@@ -309,6 +317,7 @@ impl RestHarness {
             account_switches: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
@@ -435,7 +444,7 @@ impl RestHarness {
             ),
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -450,6 +459,7 @@ impl RestHarness {
             grantee_resolver: std::sync::Arc::new(
                 crate::grantee_resolver::StubGranteeResolver::owner(),
             ),
+            capability_registry: std::sync::Arc::new(capability_registry),
             suggestion_notifier: None,
             share_meter: None,
             grantee_sso_gate: None,
@@ -458,6 +468,10 @@ impl RestHarness {
             session_presence: Default::default(),
         };
         crate::recording_summaries::start(&app_state);
+        // The roster of active sessions (HHP-M3), seeded before the first
+        // request as the server's start seeds it, here awaited so a test's
+        // first list already reads it.
+        Box::pin(crate::roster::seed(&app_state)).await;
 
         let server = Server::with_state(config, app_state).await.expect("server");
         let bound = server.bind().await.expect("server bind");

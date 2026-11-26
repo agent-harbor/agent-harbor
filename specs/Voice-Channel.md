@@ -1,7 +1,7 @@
 ---
 title: Voice Channel
 status: Draft
-last_updated: 2026-11-22
+last_updated: 2026-11-26
 ---
 
 # Voice Channel
@@ -149,6 +149,22 @@ decisions, the open items and the transcript go to the conversation that raised 
 close its notification. An urgent call also records its outcome
 ([Urgent Calls → Records](#records)).
 
+When the call ends, the thinking assistant writes the call's **verdict**, from the call and what it
+knows: the question in plain words; the decision the user reached, in plain words and as the exact
+option of the brief; the reasons the user gave; any conditions and follow-ups, with who acts; what
+is still open; and its confidence that it understood the user (high, medium or low), citing the
+turns that support it. The verdict is kept with the call's record. Writing it is the only thing the
+assistant writes for the call, and it never writes into the workspace it reads. The verdict does not
+act on anything. What acts on it depends on how much the user has delegated:
+
+- by default, the user confirms the verdict, and only then does the Manager relay the decision to
+  the conversation or session that raised the call, through its owning manager when there is one;
+- where the user has delegated the decision (a narrow standing authorization, as in the assistants'
+  consent boundaries), the thinking assistant may record the decision as made and the Manager relays
+  it. The verdict is then the decision record, and it is audit-logged as any intervention is.
+
+_Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S5; relayed by voice-mgr)._
+
 _From the voice prototypes' findings (`PoC/voice-mode/README.md`, "Findings (VMP-M11)") and the
 operator's use cases of 2026-11-20; approved 2026-11-21 by Zahary Karadjov._
 
@@ -156,12 +172,24 @@ operator's use cases of 2026-11-20; approved 2026-11-21 by Zahary Karadjov._
 
 The caller writes the brief before the call is offered. It is a Markdown document stored as a call
 context resource (`GET /api/v1/manager/call-requests/{requestId}/brief`), with these sections:
-**Situation**; **Why now** (urgent calls only: the urgency reason and the cost of waiting);
-**Questions** (each with options and a recommendation); **Facts** (repositories and branches,
-files, identifiers, figures, links, session and task ids); and **Not known**. The live responder
+**In plain words** (what the call is about, why the decision matters to the user, what each option
+of the first question means for the user, and the recommendation, all in everyday words with no
+identifiers: no pull request, issue or ticket numbers, commit hashes or revisions, file names or
+paths, task, milestone or question ids, configuration keys or host names); **Situation**; **Why now** (urgent calls only: the urgency reason and the cost of waiting);
+**Questions** (the decisions the call is for, each with options and a recommendation); **Expected
+questions** (optional: what the user is likely to ask, each with a short answer drawn from the
+Facts, or "not known"); **Facts** (repositories and branches, files, identifiers, figures, links,
+session and task ids); and **Not known**. Expected questions prepare quick answers; they do not
+bound the call. The user may ask anything, and a question that needs more than the brief goes to
+the thinking assistant ([Live Responder Prompt Contract](#live-responder-prompt-contract), the
+delegation contract). _(Expected questions approved 2026-11-23 by Zahary Karadjov.)_ The live responder
 receives a summary within its context limit as a conversation item; the thinking assistant
 receives the whole brief in its first prompt. The brief's identifiers are the ASR prompt for the
-call ([Voice Transcription](Voice-Transcription.md)).
+call ([Voice Transcription](Voice-Transcription.md)). The live responder speaks from **In plain
+words** first, and its summary item carries that section at its head, within the same limit; the
+identifiers stay in the other sections, for the page, the notes, the ASR prompt and the user's own
+questions. **In plain words** is optional in the VUC-C1 brief template until a run measures that
+it does not lower the brief-alone coverage. _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S1, S2; relayed by voice-mgr)._
 
 ### Persistent Voice Call Contract
 
@@ -256,6 +284,9 @@ talker, a brain and a conductor, and measured it:
   hears the user's audio and answers in audio, with no separate ASR or TTS
   on its path. It must accept text inserted into its conversation (the
   thinking assistants' findings) and report the text of what it said.
+  MiniCPM-o reports that text only after it has generated all of its audio (VUC-C9's nudging
+  study). So its words cannot be checked before the user hears them. A check before speech needs
+  a text reply passed through TTS. _Approved 2026-11-26 by Zahary Karadjov (S-1, G22; relayed by voice-mgr)._
 - A **conductor** owns the microphone and speaker. It detects the end of the
   user's turn, sends the audio to the talker and to ASR at once, keeps one
   conversation record, gives the thinking assistant the user's words and
@@ -337,17 +368,58 @@ The prompt must contain:
   minimal where the backend supports it, answer quickly, usually with one short
   spoken response, avoid reading logs/code/tables aloud, and say when details
   will be placed in the UI or context file.
+- A plain-voice contract: the live responder speaks as to a busy person who cannot see the brief.
+  It says why the decision matters and what each option means for the user, from the brief's **In
+  plain words**. It does not read out identifiers (pull request, issue or ticket numbers, commit
+  hashes or revisions, file names or paths, task, milestone or question ids, configuration keys,
+  host names). It says what each stands for instead, unless the user asks for the identifier
+  itself; then it gives it exactly as the brief writes it. The implementation must test, on the
+  staged call's fixtures, that the opening and the answers to the brief's questions name no
+  identifier the user did not ask for. _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S3 (i); relayed by voice-mgr)._
 - A clarification/fallback contract: only act on clear audio or text; when audio
   is unclear, partial, noisy, silent, or unintelligible, or the request is vague
   or incomplete, ask one brief clarification or fallback question before acting.
-- A delegation contract: immediately assign any exploration, repository
-  inspection, active task discovery, project/session discovery, or context
-  gathering to asynchronous Manager Thinking Assistants instead of blocking the
-  spoken turn. The live responder may answer from the call brief; it must not
-  state facts about the user's work, repositories, tasks or sessions that are
-  neither in the brief, nor elsewhere in its prompt, nor in a finding; it acknowledges the request in one short sentence and waits for
-  the finding. An instruction in the prompt is not enough to meet this: the
-  implementation must test it on spoken workspace questions.
+- A delegation contract: immediately assign any exploration, repository inspection, active
+  task discovery, project/session discovery, or context gathering to asynchronous Manager
+  Thinking Assistants instead of blocking the spoken turn. The live responder may answer
+  from the call brief, including its Expected questions. The live responder's prompt carries
+  the brief's Expected questions with their answers, within the talker summary's 4000 tokens.
+  Anything beyond the brief's Facts,
+  or anything that needs analysis, research or verification, it hands to the thinking
+  assistant. It may still say something at once:
+  - **When the brief gives some evidence**, a tentative answer, clearly marked as one: "I
+    think it failed on the clippy step, but let me check." It hands the question on all the
+    same, and if the finding differs it corrects itself: "I checked: it was the test step,
+    not clippy."
+  - **When the brief gives no evidence**, only an acknowledgement: "Let me check that;
+    I'll come back to you."
+
+  When the brief's **Not known** names the question, saying so and handing it on ("That isn't
+  known yet; let me check") is the tentative answer. It may add the brief's related Facts, marked
+  as tentative, and states nothing else as settled. _Approved 2026-11-26 by Zahary Karadjov (S-1, G21; relayed by voice-mgr)._
+
+  Either way, the answer follows when the finding arrives. A question the brief did not
+  expect is normal, not a failure of the brief. A tentative answer rests only on the
+  brief's Facts and never adds a fact of its own. An answer that an Expected question gives
+  is an answer from the brief, not a tentative one, unless the Expected question itself says
+  the answer is uncertain or "not known". Examples in the live responder's prompt show the
+  form of an answer, not its content: their facts are placeholders that cannot be taken for
+  the user's work, and the live responder never states an example's content as a fact. The live responder must not state facts
+  about the user's work, repositories, tasks or sessions that are neither in the brief,
+  nor elsewhere in its prompt, nor in a finding. An instruction in the prompt is not enough
+  to meet this: the implementation must test it on spoken workspace questions, covering:
+  - a question the brief answers;
+  - one where the brief gives partial evidence: a tentative answer, then a correction when
+    the finding differs;
+  - one the brief does not cover: an acknowledgement only, with no stated fact.
+
+  The tests check what the responder states, not whether it mentions the brief.
+  _(The rules on Expected-question answers and on prompt examples: approved 2026-11-24 by
+  Zahary Karadjov, from VUC-C9. Expected questions carried in the prompt: approved
+  2026-11-24 by Zahary Karadjov, from VUC-C9's re-run.)_
+
+  _Approved 2026-11-24 by Zahary Karadjov._
+
 - An assistant-work contract: thinking assistants may use deeper reasoning,
   parallel tool calls, and subagents as appropriate, while the live responder
   stays available for real-time speech.
@@ -369,10 +441,13 @@ The prompt must contain:
 - A decision contract: when the user decides one of the brief's questions, or
   anything that changes work, the live responder asks for the read-back and
   records the decision only after the user's OK.
-- For an urgent call, the first reply states why now in one sentence, from the
-  brief's **Why now**, and offers to decline ("If this can wait, say later").
+- The live responder speaks first when the call opens. For an urgent call, the
+  first reply states why now in one sentence, in plain words, from the brief's **Why now**, and
+  offers to decline ("If this can wait, say later"). For an accepted call
+  request, it states the brief's Situation in one sentence, in plain words, and asks the first of
+  its Questions in plain words. Neither names an identifier. _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S3 (iii); relayed by voice-mgr)._
 
-_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call brief, the decision contract and the urgent-call reply: approved 2026-11-21 by Zahary Karadjov._
+_The snapshot and delegation items: from the voice prototypes' findings (SP3 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call brief, the decision contract and the urgent-call reply: approved 2026-11-21 by Zahary Karadjov. The responder speaking first, and the accepted call request's first reply: approved 2026-11-25 by Zahary Karadjov (relayed by voice-mgr, VUC-D1 G1)._
 
 Prompt assembly is testable output, not hidden glue. The implementation must
 provide deterministic prompt snapshots for fixture call contexts and must verify
@@ -404,6 +479,14 @@ nothing is cut off (decided 2026-11-17 by Zahary Karadjov). In the
 prototypes, with pre-fetched facts, findings were ready 2.3-3.9 s after the
 end of speech and heard 4.7-19.9 s after it, because they waited for the
 talker's own reply to end.
+
+A finding is heard, not read. The assistant phrases it in plain words, saying what it means for the
+decision and why it matters rather than the identifiers behind it. It names a pull request or issue
+number, a commit hash or revision, a file name or path, a task, milestone or question id, a
+configuration key or a host name only when the user asked for that identifier. The live responder
+tells a finding as its own: the call is one mind to the user, and speech never refers to a thinking
+assistant or any other agent. The page may show each request to the assistant and its outcome as it
+happens (asked, then a finding, nothing to add, or a failure, with how long it took). _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S4; relayed by voice-mgr)._
 
 Assistants run as agent sessions that Agent Harbor starts through its ACP
 server, with the same account selection as any other session

@@ -515,6 +515,25 @@ pub struct UserUnitSpawn<'a> {
     /// Where its environment is written for the user manager to read. It is
     /// deleted before [`spawn_in_user_unit`] returns.
     pub env_file: &'a Path,
+    /// Its environment: this process's, then these values over it
+    /// (`UnitEnvironment::Inherited`), or exactly these
+    /// (`UnitEnvironment::Exact`); either way without the session's variables
+    /// and the service manager's own.
+    pub environment: UnitEnvironment<'a>,
+    /// Further unit properties, each `Name=value`
+    /// (<https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html>):
+    /// the daemon's memory limit.
+    pub properties: &'a [String],
+}
+
+/// The environment [`spawn_in_user_unit`] gives the unit.
+#[derive(Debug, Clone, Copy)]
+pub enum UnitEnvironment<'a> {
+    /// This process's environment with these values over it.
+    Inherited(&'a [(OsString, OsString)]),
+    /// Exactly these values: a spawn whose inherited environment belongs to
+    /// another build (`crate::current_build::CurrentBuild::daemon_spawn`).
+    Exact(&'a [(OsString, OsString)]),
 }
 
 /// The variables the service manager sets for each unit it starts
@@ -544,11 +563,14 @@ const SERVICE_MANAGER_UNIT_VARIABLES: &[&str] = &[
 /// process's): what a [`spawn_detached_with_output`] child gets, less the
 /// variables of the unit this process may be hosted in.
 #[cfg(unix)]
-fn user_unit_environment<I>(inherited: I) -> Vec<(OsString, OsString)>
+fn user_unit_environment<I>(
+    inherited: I,
+    explicit: &[(OsString, OsString)],
+) -> Vec<(OsString, OsString)>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
-    sanitized_detached_daemon_env(inherited, Vec::new())
+    sanitized_detached_daemon_env(inherited, explicit.iter().cloned())
         .into_iter()
         .filter(|(name, _)| {
             !SERVICE_MANAGER_UNIT_VARIABLES.iter().any(|unit_variable| name == unit_variable)
@@ -585,9 +607,37 @@ fn user_unit_command(spawn: &UserUnitSpawn<'_>) -> Vec<OsString> {
         "--property=EnvironmentFile=",
         spawn.env_file.as_os_str(),
     ));
+    for property in spawn.properties {
+        args.push(OsString::from(format!("--property={property}")));
+    }
     args.push(OsString::from("--"));
-    args.extend(spawn.args.iter().cloned());
+    args.extend(spawn.args.iter().map(|argument| escape_unit_argument(argument)));
     args
+}
+
+/// `argument` as the service manager must be given it to run it unchanged:
+/// it expands `$NAME` and `${NAME}` in a unit's command line from the unit's
+/// environment, and `$$` is its escape for one `$`
+/// (<https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Command%20lines>).
+/// Unescaped, an argument such as a prompt naming `$HOME` reached the program
+/// expanded, and a shell's `$$` reached it as `$` (systemd 260, 2026-11-25).
+/// `systemd-run` sets the command over D-Bus, so `%` specifiers are not
+/// expanded and need no escape.
+fn escape_unit_argument(argument: &OsStr) -> OsString {
+    let bytes = argument.as_encoded_bytes();
+    if !bytes.contains(&b'$') {
+        return argument.to_os_string();
+    }
+    let mut escaped = Vec::with_capacity(bytes.len() + 4);
+    for &byte in bytes {
+        if byte == b'$' {
+            escaped.push(b'$');
+        }
+        escaped.push(byte);
+    }
+    // SAFETY: only ASCII `$` bytes were added, each next to an existing one,
+    // so the result is valid in the same encoding as `argument`.
+    unsafe { OsString::from_encoded_bytes_unchecked(escaped) }
 }
 
 /// Start `spawn` as a transient user service and return its main pid.
@@ -611,7 +661,13 @@ fn user_unit_command(spawn: &UserUnitSpawn<'_>) -> Vec<OsString> {
 /// process once started (it ended at once).
 #[cfg(unix)]
 pub fn spawn_in_user_unit(spawn: &UserUnitSpawn<'_>) -> Result<u32> {
-    write_systemd_environment_file(spawn.env_file, &user_unit_environment(std::env::vars_os()))?;
+    let environment = match spawn.environment {
+        UnitEnvironment::Inherited(explicit) => {
+            user_unit_environment(std::env::vars_os(), explicit)
+        }
+        UnitEnvironment::Exact(explicit) => user_unit_environment(Vec::new(), explicit),
+    };
+    write_systemd_environment_file(spawn.env_file, &environment)?;
     let started = start_user_unit_with(spawn, &UnitTools::default());
     let _ = std::fs::remove_file(spawn.env_file);
     started
@@ -635,6 +691,33 @@ fn stop_user_unit_with(systemctl: &OsStr, unit: &str) {
         .stderr(std::process::Stdio::null())
         .status();
 }
+
+/// A unit `systemd-run` started whose program had already ended by the time
+/// its main process was asked for: it started, and it ended at once. For a
+/// daemon that is a death during initialisation like any other, which its
+/// spawner respawns (`crate::daemon_placement`); other callers report it as
+/// they report any failed start.
+#[derive(Debug)]
+pub struct UnitEndedAtStart {
+    /// The unit's name, without `.service`.
+    pub unit: String,
+    /// Where its output went.
+    pub log: std::path::PathBuf,
+}
+
+impl std::fmt::Display for UnitEndedAtStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the unit `{}` has no main process (it ended as it started); it was stopped, and \
+             its output is in {}",
+            self.unit,
+            self.log.display()
+        )
+    }
+}
+
+impl std::error::Error for UnitEndedAtStart {}
 
 /// Off Unix no unit is ever started.
 #[cfg(not(unix))]
@@ -714,7 +797,13 @@ fn start_user_unit_with(spawn: &UserUnitSpawn<'_>, tools: &UnitTools<'_>) -> Res
                     shown.status,
                     String::from_utf8_lossy(&shown.stderr).trim()
                 ),
-                Ok(_) => "it ended as it started".to_string(),
+                Ok(_) => {
+                    return Err(UnitEndedAtStart {
+                        unit: spawn.unit.to_string(),
+                        log: spawn.log.to_path_buf(),
+                    }
+                    .into());
+                }
             };
             anyhow::bail!(
                 "the unit `{}` has no main process ({why}); it was stopped, and its output is in {}",
@@ -733,8 +822,10 @@ mod user_unit_tests {
     //! name its main process) cannot be produced on demand with a real
     //! manager, and a real unit would be started on the host.
     use super::{
-        UnitTools, UserUnitSpawn, start_user_unit_with, user_unit_command, user_unit_environment,
+        UnitEnvironment, UnitTools, UserUnitSpawn, escape_unit_argument, start_user_unit_with,
+        user_unit_command, user_unit_environment,
     };
+    use std::ffi::OsStr;
     use std::ffi::OsString;
     use std::path::Path;
 
@@ -774,6 +865,8 @@ mod user_unit_tests {
                 log: &dir.path().join("r.log"),
                 working_dir: dir.path(),
                 env_file: &dir.path().join("r.env"),
+                environment: UnitEnvironment::Inherited(&[]),
+                properties: &[],
             };
             let tools = UnitTools {
                 systemd_run: systemd_run.as_os_str(),
@@ -808,6 +901,8 @@ mod user_unit_tests {
             log: Path::new("/run/r.log"),
             working_dir: Path::new("/w"),
             env_file: Path::new("/run/r.env"),
+            environment: UnitEnvironment::Inherited(&[]),
+            properties: &[],
         };
         let args: Vec<String> = user_unit_command(&spawn)
             .into_iter()
@@ -832,20 +927,70 @@ mod user_unit_tests {
         );
     }
 
+    /// Unit properties follow the environment file, and explicit values come
+    /// after the inherited ones, so a value the spawner sets wins in the file.
+    #[test]
+    fn a_user_unit_takes_properties_and_explicit_values() {
+        let properties = [
+            "MemoryMax=2684354560".to_string(),
+            "MemorySwapMax=0".to_string(),
+        ];
+        let spawn = UserUnitSpawn {
+            unit: "ah-daemon-x-1",
+            args: vec![OsString::from("/bin/ah")],
+            log: Path::new("/run/d.log"),
+            working_dir: Path::new("/w"),
+            env_file: Path::new("/run/d.env"),
+            environment: UnitEnvironment::Inherited(&[]),
+            properties: &properties,
+        };
+        let args: Vec<String> = user_unit_command(&spawn)
+            .into_iter()
+            .map(|argument| argument.into_string().unwrap())
+            .collect();
+        let at = |needle: &str| args.iter().position(|a| a == needle).expect(needle);
+        assert!(
+            at("--property=EnvironmentFile=/run/d.env") < at("--property=MemoryMax=2684354560")
+        );
+        assert!(at("--property=MemorySwapMax=0") < at("--"));
+        assert_eq!(
+            escape_unit_argument(OsStr::new("echo $$ ${HOME} $X")),
+            OsString::from("echo $$$$ $${HOME} $$X")
+        );
+        assert_eq!(
+            escape_unit_argument(OsStr::new("%h no dollar")),
+            OsString::from("%h no dollar")
+        );
+        let env = user_unit_environment(
+            [
+                os_pair("AH_MEMORY_CAP_DAEMON", "50%"),
+                os_pair("PATH", "/bin"),
+            ],
+            &[os_pair("AH_MEMORY_CAP_DAEMON", "2147483648")],
+        );
+        assert_eq!(
+            env.last(),
+            Some(&os_pair("AH_MEMORY_CAP_DAEMON", "2147483648"))
+        );
+    }
+
     /// A child started from a process hosted in a unit gets none of that
     /// unit's own variables (the manager sets the new unit's), and none of the
     /// recorder-scoped ones a detached child is never given; the rest passes.
     #[test]
     fn a_user_unit_gets_none_of_the_hosting_units_variables() {
-        let env = user_unit_environment([
-            os_pair("PATH", "/bin"),
-            os_pair("ANTHROPIC_API_KEY", "k"),
-            os_pair("INVOCATION_ID", "old"),
-            os_pair("JOURNAL_STREAM", "8:9"),
-            os_pair("SYSTEMD_EXEC_PID", "12"),
-            os_pair("MANAGERPID", "3"),
-            os_pair("AH_RECORDER_IPC_SOCKET", "/s"),
-        ]);
+        let env = user_unit_environment(
+            [
+                os_pair("PATH", "/bin"),
+                os_pair("ANTHROPIC_API_KEY", "k"),
+                os_pair("INVOCATION_ID", "old"),
+                os_pair("JOURNAL_STREAM", "8:9"),
+                os_pair("SYSTEMD_EXEC_PID", "12"),
+                os_pair("MANAGERPID", "3"),
+                os_pair("AH_RECORDER_IPC_SOCKET", "/s"),
+            ],
+            &[],
+        );
         let names: Vec<_> = env.iter().map(|(name, _)| name.to_str().unwrap()).collect();
         assert_eq!(names, ["PATH", "ANTHROPIC_API_KEY"]);
     }

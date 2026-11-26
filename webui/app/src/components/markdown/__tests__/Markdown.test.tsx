@@ -14,11 +14,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, fireEvent, waitFor } from '@solidjs/testing-library';
 
-import { renderMarkdownToSafeHtml } from '../render-markdown';
-import { classifyHref } from '../safe-url';
-import { normalizeCitations } from '../citations';
-import { Markdown } from '../Markdown';
-import { CitationChips } from '../CitationChips';
+import { renderMarkdownToSafeHtml } from '@agent-harbor/webui-shared/components/markdown/render-markdown';
+import { classifyHref } from '@agent-harbor/webui-shared/components/markdown/safe-url';
+import { normalizeCitations } from '@agent-harbor/webui-shared/components/markdown/citations';
+import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
+import { CitationChips } from '@agent-harbor/webui-shared/components/markdown/CitationChips';
 
 const { highlightCode } = vi.hoisted(() => ({
   highlightCode: vi.fn(
@@ -26,7 +26,7 @@ const { highlightCode } = vi.hoisted(() => ({
       `<pre class="shiki" style="--shiki-dark:#fff"><code><span class="line" onclick="alert(1)">${lang}:${code}</span><img src="https://evil.example/x.png"></code></pre>`,
   ),
 }));
-vi.mock('~/lib/syntax-highlighter', () => ({ highlightCode }));
+vi.mock('@agent-harbor/webui-shared/lib/syntax-highlighter', () => ({ highlightCode }));
 
 function toDom(markdown: string): HTMLElement {
   const host = document.createElement('div');

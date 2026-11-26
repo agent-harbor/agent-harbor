@@ -27,12 +27,12 @@ use ah_rest_api_contract::{
 use ah_rest_client::{RestClient, RestClientError, auth::AuthConfig};
 
 fn auth_from_env() -> AuthConfig {
-    if let Ok(token) = std::env::var("AH_REST_TOKEN") {
+    if let Ok(token) = ah_proc_contain::server_secrets::var("AH_REST_TOKEN") {
         if !token.is_empty() {
             return AuthConfig::with_api_key(token);
         }
     }
-    if let Ok(token) = std::env::var("AH_REST_BEARER") {
+    if let Ok(token) = ah_proc_contain::server_secrets::var("AH_REST_BEARER") {
         if !token.is_empty() {
             return AuthConfig::with_bearer(token);
         }
@@ -47,7 +47,12 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 const DEFAULT_BATCH_SIZE: usize = 32;
-const DEFAULT_BATCH_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a woken driver lingers before it flushes, to gather more frames
+/// (`AhrUploader::with_batch_params`). None by default: a frame queued to an
+/// idle uploader is sent at once, and frames that arrive while a send is in
+/// flight go together in the next one (HHP-M5; this was a 250 ms sleep before
+/// every flush, 0-250 ms on every live event).
+const DEFAULT_BATCH_INTERVAL: Duration = Duration::ZERO;
 
 /// Persisted sidecar marker recording the highest sequence number that
 /// the upstream server has acknowledged for the session.
@@ -82,6 +87,10 @@ struct SessionUploadState {
     backoff_step: usize,
     aborted: bool,
     upload_task: Option<JoinHandle<()>>,
+    /// Wakes the session's driver when frames are queued: one driver per
+    /// session, so `notify_one` keeps the wake for a driver that is not
+    /// waiting yet.
+    wake: Arc<tokio::sync::Notify>,
     /// Path to the sidecar `<events.ahr>.uploaded` file for this session.
     marker_path: PathBuf,
 }
@@ -105,6 +114,7 @@ struct UploaderInner {
     /// even when many tokio worker threads dispatch concurrently.
     senders: std::sync::Mutex<HashMap<String, mpsc::UnboundedSender<EncodedFrame>>>,
     batch_size: usize,
+    /// The linger before a flush ([`DEFAULT_BATCH_INTERVAL`]).
     batch_interval: Duration,
 }
 
@@ -155,7 +165,8 @@ impl AhrUploader {
         }
     }
 
-    /// Test/dev helper: override the batch knobs.
+    /// Test/dev helper: override the batch knobs: at most `size` frames per
+    /// append, and `interval` of linger before each flush (none by default).
     pub fn with_batch_params(mut self, size: usize, interval: Duration) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.batch_size = size;
@@ -189,19 +200,35 @@ impl AhrUploader {
         let _ = tx.send(frame);
     }
 
-    /// Spawn the per-session driver task. Each iteration: sleep up to
-    /// `batch_interval` (or until pending hits `batch_size`), then flush.
-    fn spawn_driver(&self, session_id: String) -> JoinHandle<()> {
+    /// Spawn the per-session driver task. Each iteration waits for frames
+    /// (`wake`, with no polling while the session is idle), lingers
+    /// `batch_interval` if one is set, and flushes up to `batch_size` of them.
+    /// Frames queued while that append is in flight wait for it and go in the
+    /// next one, so batches form only under load. A failed append's backoff
+    /// is waited out in [`Self::flush_session_once`].
+    fn spawn_driver(&self, session_id: String, wake: Arc<tokio::sync::Notify>) -> JoinHandle<()> {
         let this = self.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(this.inner.batch_interval).await;
+                if !this.has_pending(&session_id).await {
+                    wake.notified().await;
+                    continue;
+                }
+                if !this.inner.batch_interval.is_zero() {
+                    tokio::time::sleep(this.inner.batch_interval).await;
+                }
                 let cont = this.flush_session_once(&session_id).await;
                 if !cont {
                     break;
                 }
             }
         })
+    }
+
+    /// Whether `session_id` has frames waiting to be sent.
+    async fn has_pending(&self, session_id: &str) -> bool {
+        let guard = self.inner.state.lock().await;
+        guard.get(session_id).is_some_and(|entry| !entry.pending.is_empty())
     }
 
     /// Spawn the per-session ingest task that drains the producer
@@ -227,6 +254,7 @@ impl AhrUploader {
                         backoff_step: 0,
                         aborted: false,
                         upload_task: None,
+                        wake: Arc::new(tokio::sync::Notify::new()),
                         marker_path,
                     }
                 });
@@ -240,9 +268,10 @@ impl AhrUploader {
                     entry.pending.push_back(frame);
                 }
                 if entry.upload_task.is_none() {
-                    let driver = this.spawn_driver(session_id.clone());
+                    let driver = this.spawn_driver(session_id.clone(), Arc::clone(&entry.wake));
                     entry.upload_task = Some(driver);
                 }
+                entry.wake.notify_one();
             }
         });
     }
@@ -378,7 +407,7 @@ impl AhrUploader {
     ///
     /// This is the synchronous flush trigger used by
     /// `ah agent command switch-os` (Session-Leadership-Migration M0). Unlike
-    /// the background driver — which batches on an interval and tolerates
+    /// the background driver — which sends whenever frames are queued and tolerates
     /// transient failures indefinitely — this call:
     ///
     /// 1. Waits (up to `deadline`) for all frames already handed to
@@ -710,6 +739,17 @@ pub fn read_acknowledged_offset(recordings_dir: &std::path::Path, session_id: &s
     read_marker(&path).unwrap_or(0)
 }
 
+/// Whether the M10 upload server holds `session_id`: its upload marker
+/// exists, which the uploader writes when the server first acknowledges a
+/// batch of the session's records. The periodic badge detector delivers a
+/// request's merge observation to the `--remote-server` only when it holds
+/// one of the request's sessions (`specs/Public-Telemetry-Badges.md` §2
+/// item 2, D6).
+pub fn server_holds_session(recordings_dir: &std::path::Path, session_id: &str) -> bool {
+    ah_rest_server::ahr_events::is_safe_session_id_component(session_id)
+        && read_marker(&marker_path_for(recordings_dir, session_id)).is_some()
+}
+
 /// Initialize the uploader's per-session in-memory state from the
 /// on-disk `.uploaded` marker. The producer side calls this when
 /// adopting a partially-uploaded session after daemon restart.
@@ -728,6 +768,7 @@ pub async fn ensure_session_loaded(uploader: &AhrUploader, session_id: &str) {
             backoff_step: 0,
             aborted: false,
             upload_task: None,
+            wake: Arc::new(tokio::sync::Notify::new()),
             marker_path,
         },
     );

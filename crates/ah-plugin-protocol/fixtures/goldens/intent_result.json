@@ -1,0 +1,8 @@
+{
+  "method": "intent/result",
+  "params": {
+    "requestId": "ci-status:t1:1",
+    "plugin": "ci-status",
+    "ok": true
+  }
+}

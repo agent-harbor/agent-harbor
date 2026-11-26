@@ -573,7 +573,7 @@ pub(crate) async fn session_team_scope_middleware(
         // addressed session before handing off. The handler repeats this check
         // while deriving its redaction policy, keeping the authorization valid
         // across any intervening state change.
-        if let Err(error) = require_tenant_session(&state, &grant_tenant, &session_id).await {
+        if let Err(error) = require_tenant_session_row(&state, &grant_tenant, &session_id).await {
             return error.into_response();
         }
         return next.run(req).await;
@@ -1200,7 +1200,7 @@ pub(crate) async fn executor_held_snapshot(
     let Some(record) = record else {
         return Ok(None);
     };
-    require_tenant_session(state, tenant_ctx, &record.session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, &record.session_id).await?;
     Ok(parse_timeline_metadata(&record)
         .executor
         .map(|held| (record.session_id, held.snapshot)))
@@ -1238,7 +1238,7 @@ pub(crate) async fn list_executor_held_snapshots(
             Some(may_address) => *may_address,
             None => {
                 let may_address =
-                    match require_tenant_session(state, tenant_ctx, &record.session_id).await {
+                    match require_tenant_session_row(state, tenant_ctx, &record.session_id).await {
                         Ok(_) => true,
                         Err(ServerError::SessionNotFound(_) | ServerError::NotFound(_)) => false,
                         Err(err) => return Err(err),
@@ -1417,6 +1417,9 @@ struct TimelineData {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LoadedSessionEvents {
     pub(crate) events: Vec<SessionEvent>,
+    /// How many of `events` the session store holds (SQL and cache); the
+    /// rest are its recording's own (uploads the store does not number).
+    pub(crate) store_event_count: usize,
     pub(crate) ahr_event_count: usize,
     pub(crate) ahr_events_path: Option<PathBuf>,
 }
@@ -2083,27 +2086,10 @@ impl LegacySessionEventSummary {
         }
         // The wait and the state: the inbox's fold decides both (its module
         // docs state the park and release rules).
+        // What opened the wait (`awaiting_input_source`) is the fold's too,
+        // set by `observe`'s projection.
         self.wait.apply(event);
         match event {
-            // What opened the wait: the park's request, the question's or the
-            // login's. A refinement of an ended turn into a question names
-            // the question's.
-            SessionEvent::SessionAwaitingInput(wait) => {
-                self.activity.awaiting_input_source =
-                    Some(String::from_utf8_lossy(&wait.request).into_owned());
-            }
-            SessionEvent::AgentQuestion(question) => {
-                self.activity.awaiting_input_source =
-                    Some(String::from_utf8_lossy(&question.request).into_owned());
-            }
-            SessionEvent::LoginRequired(login) => {
-                self.activity.awaiting_input_source =
-                    Some(String::from_utf8_lossy(&login.request).into_owned());
-            }
-            SessionEvent::ApprovalRequired(approval) => {
-                self.activity.awaiting_input_source =
-                    Some(String::from_utf8_lossy(&approval.request).into_owned());
-            }
             SessionEvent::SessionActivityObservation(observation)
                 if observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()
                     && crate::inbox::PublishedState::parse(&observation.payload).is_none() =>
@@ -2536,7 +2522,7 @@ async fn require_tenant_parent_sessions(
     }
 
     for parent_session_id in unique_parent_ids {
-        require_tenant_session(state, tenant_ctx, parent_session_id).await?;
+        require_tenant_session_row(state, tenant_ctx, parent_session_id).await?;
     }
 
     Ok(())
@@ -2771,11 +2757,12 @@ fn reconcile_session_with_event_summary(
     summary: &LegacySessionEventSummary,
     agent_config_authority: AgentConfigAuthority,
 ) {
+    let recorders = recorder_processes_without_waiting();
     reconcile_session_with_event_summary_and_recorders(
         session,
         summary,
         agent_config_authority,
-        session_has_live_agent_record_process,
+        |session_id| recorders.has_live(session_id),
     );
 }
 
@@ -2969,7 +2956,7 @@ fn session_status_is_terminal(status: &SessionStatus) -> bool {
 
 fn reconcile_session_with_live_recorder_process(session: &mut Session, execution_ended: bool) {
     let live_recorder = session_status_is_terminal(&session.status)
-        && session_has_live_agent_record_process(&session.id);
+        && recorder_processes_without_waiting().has_live(&session.id);
     reconcile_session_with_live_recorder_flag(session, live_recorder, execution_ended);
 }
 
@@ -3015,81 +3002,217 @@ thread_local! {
     static PROCESS_TABLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Count one read of the process table (tests only).
-fn note_process_table_read() {
+/// One read of the process table: counted for tests, and timed into
+/// `ah_hub_process_walks_total` and `ah_hub_process_walk_duration_seconds`
+/// (HHP audit X2).
+fn process_table_read<T>(walk: impl FnOnce() -> T) -> T {
     #[cfg(test)]
     PROCESS_TABLE_READS.with(|reads| reads.set(reads.get() + 1));
+    let started = std::time::Instant::now();
+    let result = walk();
+    let metrics = ah_hub_metrics::hub();
+    metrics.process_walks_total.with(&[]).inc();
+    metrics
+        .process_walk_duration_seconds
+        .with(&[])
+        .observe_duration(started.elapsed());
+    result
 }
 
-fn session_has_live_agent_record_process(session_id: &str) -> bool {
-    if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
-        return false;
+/// How long one walk of the process table answers which recorders run
+/// (HHP-M2 X2, `milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`).
+const RECORDER_TABLE_MAX_AGE: Duration = Duration::from_secs(2);
+
+/// The `ah agent record` processes running on this host (process id and
+/// argv), from one walk of the process table shared by every reader for up to
+/// [`RECORDER_TABLE_MAX_AGE`] ([`recorder_processes`]).
+///
+/// Before, every reader walked the table itself: each list row, history load,
+/// session read and log read, on the async worker that served it. On Linux a
+/// walk reads `/proc/<pid>/comm` of every process (production read 347,000 of
+/// them a second, on one worker); on macOS it runs `ps` (about 40 ms each).
+#[derive(Debug, Default)]
+pub(crate) struct RecorderProcesses {
+    taken_at: Option<std::time::Instant>,
+    recorders: Vec<(u32, Vec<String>)>,
+}
+
+impl RecorderProcesses {
+    fn is_fresh(&self) -> bool {
+        self.taken_at
+            .is_some_and(|taken_at| taken_at.elapsed() < RECORDER_TABLE_MAX_AGE)
     }
 
-    note_process_table_read();
-    session_has_live_agent_record_process_impl(session_id)
-}
-
-fn live_agent_record_out_file(session_id: &str) -> Option<PathBuf> {
-    if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
-        return None;
+    /// Whether a recorder of `session_id` runs.
+    fn has_live(&self, session_id: &str) -> bool {
+        self.pid_of(session_id).is_some()
     }
 
-    note_process_table_read();
-    live_agent_record_out_file_impl(session_id)
-}
-
-fn live_agent_record_session_ids() -> HashSet<String> {
-    note_process_table_read();
-    live_agent_record_session_ids_impl()
-}
-
-fn live_codex_session_file_for_session(
-    session_id: &str,
-    workspace_path: &FsPath,
-) -> Option<PathBuf> {
-    if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
-        return None;
+    /// The process id of `session_id`'s recorder (0 where the table holds
+    /// no process ids: `ps` lists commands alone).
+    fn pid_of(&self, session_id: &str) -> Option<u32> {
+        if !recorder_lookup_id_is_valid(session_id) {
+            return None;
+        }
+        self.recorders.iter().find_map(|(pid, cmdline)| {
+            agent_record_cmdline_matches_session(cmdline, session_id).then_some(*pid)
+        })
     }
 
-    live_codex_session_file_for_session_impl(session_id, workspace_path)
+    /// The recording `session_id`'s recorder writes (its `--out-file`).
+    fn out_file(&self, session_id: &str) -> Option<PathBuf> {
+        if !recorder_lookup_id_is_valid(session_id) {
+            return None;
+        }
+        self.recorders
+            .iter()
+            .find_map(|(_, cmdline)| agent_record_out_file_for_session(cmdline, session_id))
+    }
+
+    /// The sessions whose recorders run.
+    fn session_ids(&self) -> HashSet<String> {
+        self.recorders
+            .iter()
+            .filter_map(|(_, cmdline)| agent_record_session_id_arg(cmdline))
+            .collect()
+    }
 }
 
-#[cfg(target_os = "linux")]
-fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
-    linux_process_cmdlines()
-        .into_iter()
-        .any(|(_, cmdline)| agent_record_cmdline_matches_session(&cmdline, session_id))
+fn recorder_lookup_id_is_valid(session_id: &str) -> bool {
+    !session_id.trim().is_empty() && !session_id.as_bytes().contains(&0)
 }
 
-#[cfg(target_os = "linux")]
-fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
-    for (_, cmdline) in linux_process_cmdlines() {
-        if let Some(out_file) = agent_record_out_file_for_session(&cmdline, session_id) {
-            return Some(out_file);
+static RECORDER_TABLE: std::sync::LazyLock<std::sync::RwLock<Arc<RecorderProcesses>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Held while the table is walked: the readers that find it stale meanwhile
+/// wait for that one walk instead of starting their own.
+static RECORDER_TABLE_REFRESH: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A background refresh is queued ([`recorder_processes_without_waiting`]).
+static RECORDER_TABLE_REFRESH_QUEUED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn latest_recorder_processes() -> Arc<RecorderProcesses> {
+    Arc::clone(&RECORDER_TABLE.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// The recorders running now, from a table at most
+/// [`RECORDER_TABLE_MAX_AGE`] old. A stale table is walked again on the
+/// blocking pool, once for all the readers that ask meanwhile; no reader
+/// walks the process table on an async worker.
+pub(crate) async fn recorder_processes() -> Arc<RecorderProcesses> {
+    let latest = latest_recorder_processes();
+    if latest.is_fresh() {
+        return latest;
+    }
+    let _walking = RECORDER_TABLE_REFRESH.lock().await;
+    let latest = latest_recorder_processes();
+    if latest.is_fresh() {
+        return latest;
+    }
+    let recorders =
+        match tokio::task::spawn_blocking(walk_recorder_processes_on_blocking_pool).await {
+            Ok(recorders) => recorders,
+            Err(error) => {
+                warn!(%error, "walking the process table for recorders did not finish");
+                latest.recorders.clone()
+            }
+        };
+    let table = Arc::new(RecorderProcesses {
+        taken_at: Some(std::time::Instant::now()),
+        recorders,
+    });
+    *RECORDER_TABLE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&table);
+    table
+}
+
+/// The latest table without waiting, for a synchronous reader. A stale one
+/// is refreshed in the background, for the next reader. The asynchronous
+/// readers that precede a synchronous one (the history loads before a
+/// session is reconciled with its recorder) keep it fresh.
+fn recorder_processes_without_waiting() -> Arc<RecorderProcesses> {
+    let latest = latest_recorder_processes();
+    if latest.is_fresh() {
+        return latest;
+    }
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        if !RECORDER_TABLE_REFRESH_QUEUED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            struct Unqueue;
+            impl Drop for Unqueue {
+                fn drop(&mut self) {
+                    RECORDER_TABLE_REFRESH_QUEUED.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let unqueue = Unqueue;
+            runtime.spawn(async move {
+                let _unqueue = unqueue;
+                recorder_processes().await;
+            });
         }
     }
+    latest
+}
 
-    None
+#[cfg(test)]
+thread_local! {
+    /// This thread walks the table for [`recorder_processes`], on the
+    /// blocking pool.
+    static WALKING_ON_BLOCKING_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Walks of the process table for recorders (tests only): all of them, and
+/// those made anywhere but the blocking pool.
+#[cfg(test)]
+static RECORDER_TABLE_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static RECORDER_TABLE_WALKS_OFF_BLOCKING_POOL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn walk_recorder_processes_on_blocking_pool() -> Vec<(u32, Vec<String>)> {
+    #[cfg(test)]
+    WALKING_ON_BLOCKING_POOL.with(|walking| walking.set(true));
+    let recorders = walk_recorder_processes();
+    #[cfg(test)]
+    WALKING_ON_BLOCKING_POOL.with(|walking| walking.set(false));
+    recorders
+}
+
+/// One walk of the process table, counted and timed by [`process_table_read`].
+fn walk_recorder_processes() -> Vec<(u32, Vec<String>)> {
+    #[cfg(test)]
+    {
+        RECORDER_TABLE_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !WALKING_ON_BLOCKING_POOL.with(std::cell::Cell::get) {
+            RECORDER_TABLE_WALKS_OFF_BLOCKING_POOL
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    process_table_read(walk_recorder_processes_impl)
+}
+
+/// Whether `args` runs `agent record` (the recorder's subcommand).
+fn cmdline_runs_agent_record(args: &[String]) -> bool {
+    args.windows(2).any(|pair| pair[0] == "agent" && pair[1] == "record")
 }
 
 #[cfg(target_os = "linux")]
-fn live_agent_record_session_ids_impl() -> HashSet<String> {
+fn walk_recorder_processes_impl() -> Vec<(u32, Vec<String>)> {
     linux_process_cmdlines()
         .into_iter()
-        .filter_map(|(_, cmdline)| agent_record_session_id_arg(&cmdline))
+        .filter(|(_, cmdline)| cmdline_runs_agent_record(cmdline))
         .collect()
 }
 
+/// The Codex session file a live Codex under the recorder `recorder_pid`
+/// writes in `workspace_path`. It walks the recorder's descendants, so it
+/// runs on the blocking pool.
 #[cfg(target_os = "linux")]
-fn live_codex_session_file_for_session_impl(
-    session_id: &str,
+fn live_codex_session_file_for_recorder(
+    recorder_pid: u32,
     workspace_path: &FsPath,
 ) -> Option<PathBuf> {
-    let recorder_pid = linux_process_cmdlines().into_iter().find_map(|(pid, cmdline)| {
-        agent_record_cmdline_matches_session(&cmdline, session_id).then_some(pid)
-    })?;
-
     let candidates =
         linux_descendant_pids_with_depth(recorder_pid)
             .into_iter()
@@ -3182,60 +3305,29 @@ fn agent_record_ps_command() -> std::process::Command {
     command
 }
 
+/// The recorders `ps` lists, without process ids (0): `ps -axo command=`
+/// prints commands alone, and only Linux reads a recorder's descendants.
 #[cfg(not(target_os = "linux"))]
-fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
+fn walk_recorder_processes_impl() -> Vec<(u32, Vec<String>)> {
     use ah_process_output::ReliableOutput;
     let Ok(output) = agent_record_ps_command().reliable_output() else {
-        return false;
+        return Vec::new();
     };
     if !output.status.success() {
-        return false;
-    }
-
-    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-        let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-        agent_record_cmdline_matches_session(&args, session_id)
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
-    use ah_process_output::ReliableOutput;
-    let Ok(output) = agent_record_ps_command().reliable_output() else {
-        return None;
-    };
-    if !output.status.success() {
-        return None;
-    }
-
-    String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
-        let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-        agent_record_out_file_for_session(&args, session_id)
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn live_agent_record_session_ids_impl() -> HashSet<String> {
-    use ah_process_output::ReliableOutput;
-    let Ok(output) = agent_record_ps_command().reliable_output() else {
-        return HashSet::new();
-    };
-    if !output.status.success() {
-        return HashSet::new();
+        return Vec::new();
     }
 
     String::from_utf8_lossy(&output.stdout)
         .lines()
-        .filter_map(|line| {
-            let args = line.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-            agent_record_session_id_arg(&args)
-        })
+        .map(|line| line.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        .filter(|args| cmdline_runs_agent_record(args))
+        .map(|args| (0, args))
         .collect()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn live_codex_session_file_for_session_impl(
-    _session_id: &str,
+fn live_codex_session_file_for_recorder(
+    _recorder_pid: u32,
     _workspace_path: &FsPath,
 ) -> Option<PathBuf> {
     None
@@ -3478,11 +3570,12 @@ fn legacy_internal_session_from_summary(
     session_id: &str,
     summary: LegacySessionEventSummary,
 ) -> InternalSession {
+    let recorders = recorder_processes_without_waiting();
     legacy_internal_session_from_summary_and_recorders(
         tenant_ctx,
         session_id,
         summary,
-        session_has_live_agent_record_process,
+        |session_id| recorders.has_live(session_id),
     )
 }
 
@@ -3648,6 +3741,7 @@ pub(crate) async fn load_session_events_batch(
             })?;
     let state = state.clone();
     let session_ids = session_ids.to_vec();
+    let recorders = recorder_processes().await;
     let ahr_events = tokio::task::spawn_blocking(move || -> ServerResult<_> {
         let mut events_by_session = HashMap::with_capacity(session_ids.len());
         for session_id in session_ids {
@@ -3657,7 +3751,7 @@ pub(crate) async fn load_session_events_batch(
                 )));
             }
             let events = match select_ahr_events_path(
-                live_agent_record_out_file(&session_id),
+                recorders.out_file(&session_id),
                 state.config.recordings_dir.as_deref(),
                 &session_id,
             ) {
@@ -3723,12 +3817,14 @@ async fn load_session_events_from(
     recordings_dir: Option<&FsPath>,
     session_id: &str,
 ) -> LoadedSessionEvents {
-    count_history_load();
+    count_history_load("session_events", session_id);
     let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
     let loaded_ahr = load_ahr_session_events(recordings_dir, session_id).await;
     let ahr_events = loaded_ahr.events;
     let ahr_event_count = ahr_events.len();
+    count_history_load_events(sql_events.len() + ahr_event_count);
     LoadedSessionEvents {
+        store_event_count: sql_events.len(),
         events: merge_session_event_sources(sql_events, ahr_events),
         ahr_event_count,
         ahr_events_path: loaded_ahr.path,
@@ -3747,9 +3843,49 @@ pub fn history_loads() -> u64 {
     HISTORY_LOADS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Count one read of a session's whole history ([`HISTORY_LOADS`]).
-pub(crate) fn count_history_load() {
+/// [`HISTORY_LOADS`] per session (tests only): a test that asserts one
+/// session's history was not read is not disturbed by tests running beside it.
+#[cfg(test)]
+static HISTORY_LOADS_BY_SESSION: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How many times `session_id`'s whole history was read so far (tests only).
+#[cfg(test)]
+pub(crate) fn history_loads_of(session_id: &str) -> u64 {
+    HISTORY_LOADS_BY_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(session_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Count one read of `session_id`'s whole history ([`HISTORY_LOADS`]), and
+/// export it as `ah_hub_history_loads_total{source}` (HHP audit X1).
+/// `source` names the reader: `session_events`, `wait_state`.
+pub(crate) fn count_history_load(source: &'static str, session_id: &str) {
     HISTORY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ah_hub_metrics::hub().history_loads_total.with(&[source]).inc();
+    #[cfg(test)]
+    {
+        *HISTORY_LOADS_BY_SESSION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(session_id.to_string())
+            .or_default() += 1;
+    }
+    #[cfg(not(test))]
+    let _ = session_id;
+}
+
+/// Count the events a whole-history read decoded
+/// (`ah_hub_history_load_events_total`).
+pub(crate) fn count_history_load_events(events: usize) {
+    ah_hub_metrics::hub()
+        .history_load_events_total
+        .with(&[])
+        .add(u64::try_from(events).unwrap_or(u64::MAX));
 }
 
 /// [`load_session_events_from`]'s events alone, for the cache-warmth
@@ -3768,12 +3904,23 @@ struct LoadedAhrEvents {
     path: Option<PathBuf>,
 }
 
+/// The path of `session_id`'s events recording (the running recorder's out
+/// file, else the recordings directory's), for HHP-M4's producer history
+/// reader ([`super::topic_event_stream`]).
+pub(crate) async fn session_ahr_events_path(state: &AppState, session_id: &str) -> Option<PathBuf> {
+    select_ahr_events_path(
+        recorder_processes().await.out_file(session_id),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    )
+}
+
 async fn load_ahr_session_events(
     recordings_dir: Option<&FsPath>,
     session_id: &str,
 ) -> LoadedAhrEvents {
     let Some(events_path) = select_ahr_events_path(
-        live_agent_record_out_file(session_id),
+        recorder_processes().await.out_file(session_id),
         recordings_dir,
         session_id,
     ) else {
@@ -4117,11 +4264,13 @@ async fn build_timeline_data(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<TimelineData> {
-    let internal_session = require_tenant_session(state, tenant_ctx, session_id).await?;
+    let mut internal_session = require_tenant_session(state, tenant_ctx, session_id).await?;
 
+    // The authorization above already rebuilt the session's history; it is
+    // the same merge `load_session_events` would read a second time.
     let events = with_live_native_log(
-        load_session_events(state, session_id).await,
-        load_live_native_session_log_events(session_id, &internal_session.session),
+        std::mem::take(&mut internal_session.events),
+        load_live_native_session_log_events(session_id, &internal_session.session).await,
     );
 
     let records = session_snapshot_records(state, tenant_ctx, session_id).await?;
@@ -4749,6 +4898,20 @@ pub async fn create_session(
                     json!(true),
                 );
             }
+            // The Manager's consent, under the key a task's is persisted
+            // under, so a restarted server reads it back the same way
+            // (Manager-Agent.md FM-AREQ8).
+            if let Some(manager) = request.manager.as_ref() {
+                let value = serde_json::to_value(manager).map_err(|err| {
+                    ServerError::Internal(format!(
+                        "failed to serialize the Manager settings of session {session_id}: {err}"
+                    ))
+                })?;
+                map.insert(
+                    crate::models::PERSISTED_MANAGER_REQUEST_KEY.to_string(),
+                    value,
+                );
+            }
         }
         Some(config.to_string())
     };
@@ -4887,7 +5050,8 @@ pub async fn create_session(
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
         extras_request: None,
-        manager_request: None,
+        // The consent the evaluation scheduler enforces, as for a task.
+        manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
             cost: None,
@@ -5045,7 +5209,7 @@ pub async fn list_sessions(
     extensions: axum::http::Extensions,
 ) -> ServerResult<Json<SessionListResponse>> {
     crate::session_list_filters::validate(&filters)?;
-    let live_recorder_session_ids = live_agent_record_session_ids();
+    let live_recorder_session_ids = recorder_processes().await.session_ids();
     let org_id = tenant_id_string(&tenant_ctx);
     let team = team_ctx.team().map(|team| team.as_str());
     let allow_unscoped = allow_unscoped_sessions(&state);
@@ -5060,8 +5224,33 @@ pub async fn list_sessions(
         status_requires_recording_reconciliation || agent_requires_recording_reconciliation;
     let prefix_limit =
         session_list_prefix_limit(&filters, filtered_list_requires_recording_reconciliation)?;
-    let legacy_candidates =
-        legacy_recording_candidates_for_list(&state, &tenant_ctx, &filters).await;
+    // Hub Hot-Path Performance HHP-M3: a list of the active sessions is
+    // answered from the roster of active sessions, already reconciled with
+    // their recordings and the recorders running now, without the store's
+    // scan of the history; `None` when the roster cannot answer it.
+    let roster_sessions = match Box::pin(crate::roster::list_active(
+        &state,
+        &org_id,
+        team,
+        &filters,
+        &live_recorder_session_ids,
+    ))
+    .await
+    {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            warn!(
+                "listing the active sessions from the roster failed; listing from the store: {error:#}"
+            );
+            None
+        }
+    };
+    let from_roster = roster_sessions.is_some();
+    let legacy_candidates = if from_roster {
+        Vec::new()
+    } else {
+        legacy_recording_candidates_for_list(&state, &tenant_ctx, &filters).await
+    };
     let mut store_filters = filters.clone();
     if status_requires_recording_reconciliation {
         // A recording can move a persisted row both into and out of the
@@ -5079,10 +5268,25 @@ pub async fn list_sessions(
         .session_store
         .existing_session_ids_for_team(&legacy_candidates, &org_id, team, allow_unscoped)
         .await?;
-    let snapshot = state
-        .session_store
-        .list_session_prefix_for_team(&store_filters, &org_id, team, allow_unscoped, prefix_limit)
-        .await?;
+    let snapshot = match roster_sessions {
+        Some(sessions) => crate::models::SessionListSnapshot {
+            total: sessions.len(),
+            sessions,
+            persisted_agent_config_states: HashMap::new(),
+        },
+        None => {
+            state
+                .session_store
+                .list_session_prefix_for_team(
+                    &store_filters,
+                    &org_id,
+                    team,
+                    allow_unscoped,
+                    prefix_limit,
+                )
+                .await?
+        }
+    };
 
     // Sessions are already filtered by the session store. In single-user local
     // mode, also surface daemon-recorded foreground sessions that only have
@@ -5093,7 +5297,9 @@ pub async fn list_sessions(
     let store_candidate_count = filtered_sessions.len();
     let full_reconciliation = session_list_requests_full_reconciliation(&filters)
         || filtered_list_requires_recording_reconciliation;
-    if full_reconciliation {
+    if from_roster {
+        // Reconciled by the roster.
+    } else if full_reconciliation {
         reconcile_listed_sessions_with_legacy_recordings(
             &state,
             &persisted_agent_config_states,
@@ -5226,6 +5432,9 @@ pub async fn list_sessions(
     // The `running` sessions whose recorder has not reconnected since this
     // daemon started (`specs/Live-Upgrades.md` OD-5).
     state.reconnect_window.attach(&mut filtered_sessions);
+    // Each running session's checkpoint report as its runner last repeated
+    // it: repetitions are noted in memory, not recorded (R1).
+    state.checkpoint_liveness.attach(&mut filtered_sessions);
     // The running sessions whose runner is on an older build than the
     // installed one, or with an agent upgrade pending
     // (`specs/Live-Upgrades.md` § Display).
@@ -5448,25 +5657,99 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
     let summaries = crate::recording_summaries::listed_summaries(state, &session_ids).await;
 
     for session in sessions {
-        let agent_config_authority =
-            listed_agent_config_authority(persisted_agent_config_states.get(&session.id).copied());
-        if let Some(summary) = summaries.get(&session.id) {
-            reconcile_session_with_event_summary_and_recorders(
+        match summaries.get(&session.id) {
+            Some(summary) => reconcile_listed_session_with_summary(
                 session,
                 summary,
-                agent_config_authority,
-                |id| live_recorder_session_ids.contains(id),
-            );
+                listed_agent_config_authority(
+                    persisted_agent_config_states.get(&session.id).copied(),
+                ),
+                live_recorder_session_ids,
+            ),
+            None => reconcile_with_live_recorder(session, live_recorder_session_ids, None),
         }
-        let execution_ended = summaries
-            .get(&session.id)
-            .is_some_and(LegacySessionEventSummary::recorder_ended_its_execution);
-        reconcile_session_with_live_recorder_flag(
-            session,
-            live_recorder_session_ids.contains(&session.id),
-            execution_ended,
-        );
     }
+}
+
+/// Reconcile one listed session with its recording's summary and the
+/// recorders running now: the rule the session list applies to each row of a
+/// single-user server's list ([`reconcile_listed_sessions_with_legacy_recordings`]),
+/// and the roster to each of its sessions ([`crate::roster`]).
+fn reconcile_listed_session_with_summary(
+    session: &mut Session,
+    summary: &LegacySessionEventSummary,
+    agent_config_authority: AgentConfigAuthority,
+    live_recorder_session_ids: &HashSet<String>,
+) {
+    reconcile_session_with_event_summary_and_recorders(
+        session,
+        summary,
+        agent_config_authority,
+        |id| live_recorder_session_ids.contains(id),
+    );
+    reconcile_with_live_recorder(session, live_recorder_session_ids, Some(summary));
+}
+
+/// [`reconcile_listed_session_with_summary`] for a row whose persisted agent
+/// configuration is in `agent_config` (the roster's sessions).
+pub(crate) fn reconcile_with_summary(
+    session: &mut Session,
+    summary: &LegacySessionEventSummary,
+    agent_config: PersistedAgentConfigState,
+    live_recorder_session_ids: &HashSet<String>,
+) {
+    reconcile_listed_session_with_summary(
+        session,
+        summary,
+        listed_agent_config_authority(Some(agent_config)),
+        live_recorder_session_ids,
+    );
+}
+
+/// Revive a listed session that a live recorder still runs, unless its
+/// recording (`summary`) says that recorder ended its execution.
+pub(crate) fn reconcile_with_live_recorder(
+    session: &mut Session,
+    live_recorder_session_ids: &HashSet<String>,
+    summary: Option<&LegacySessionEventSummary>,
+) {
+    reconcile_session_with_live_recorder_flag(
+        session,
+        live_recorder_session_ids.contains(&session.id),
+        summary.is_some_and(LegacySessionEventSummary::recorder_ended_its_execution),
+    );
+}
+
+/// The session a recording alone describes, reconciled with the recorders
+/// running now, before any status filter ([`recording_only_session`]).
+pub(crate) fn recording_only_projection(
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    summary: LegacySessionEventSummary,
+    live_recorder_session_ids: &HashSet<String>,
+) -> Session {
+    legacy_internal_session_from_summary_and_recorders(tenant_ctx, session_id, summary, |id| {
+        live_recorder_session_ids.contains(id)
+    })
+    .session
+}
+
+/// Whether this server lists sessions from their recordings too (a
+/// single-user server with a recordings directory), reconciling each listed
+/// row with its recording.
+pub(crate) fn lists_recordings(state: &AppState) -> bool {
+    allow_unscoped_sessions(state) && state.config.recordings_dir.is_some()
+}
+
+/// How recently a recording-only session's recording must have been written
+/// for a list under an active status filter to show it.
+pub(crate) fn active_recording_window() -> Duration {
+    ACTIVE_LEGACY_RECORDING_SCAN_WINDOW
+}
+
+/// [`recording_only_sessions_admitted`], for the roster.
+pub(crate) fn recording_only_admitted(filters: &FilterQuery, org_id: &str) -> bool {
+    recording_only_sessions_admitted(filters, org_id)
 }
 
 fn listed_agent_config_authority(state: Option<PersistedAgentConfigState>) -> AgentConfigAuthority {
@@ -5605,12 +5888,17 @@ pub(crate) async fn recording_only_inbox_sessions(
         TenantId::new(org_id)
             .map_err(|error| anyhow::anyhow!("the inbox's organization {org_id:?}: {error}"))?,
     );
-    let recorded_ids = crate::recording_summaries::listable_session_ids(state, None, None).await;
     let listed = listed.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
+    // Narrowed to `among`, the candidates are those ids, read by id below
+    // (`listed_summaries` keeps only the listable ones): never every
+    // recording summary, which grows with the history (HHP-M3, L6).
+    let recorded_ids = match among {
+        Some(among) => among.iter().map(|session_id| session_id.to_string()).collect(),
+        None => crate::recording_summaries::listable_session_ids(state, None, None).await,
+    };
     let unlisted = recorded_ids
         .into_iter()
         .filter(|session_id| !listed.contains(session_id.as_str()))
-        .filter(|session_id| among.is_none_or(|among| among.contains(session_id.as_str())))
         .collect::<Vec<_>>();
     if unlisted.is_empty() {
         return Ok(Vec::new());
@@ -5632,7 +5920,7 @@ pub(crate) async fn recording_only_inbox_sessions(
         .values()
         .any(|summary| summary.status.as_ref().is_none_or(SessionStatus::is_terminal));
     let live = if may_be_revived {
-        tokio::task::spawn_blocking(live_agent_record_session_ids).await?
+        recorder_processes().await.session_ids()
     } else {
         HashSet::new()
     };
@@ -5899,12 +6187,44 @@ pub async fn resolve_session_reference(
     Ok(Json(ResolvedSession { view, superseded }).into_response())
 }
 
+/// What a [`session_view`] computes besides the session's record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDetail {
+    /// Everything `GET /api/v1/sessions/{id}` answers, including the
+    /// prompt-cache warmth estimate, which reads the session's history the
+    /// first time the tracker sees the session.
+    Full,
+    /// The view without the estimate, so without reading the history: for a
+    /// caller that uses only the record's fields, such as the daemon's
+    /// upstream registering the session with a server on every upload pass
+    /// (`ah_server::direct_upstream`). Reading a recording of hundreds of
+    /// megabytes there decoded all of it, gigabytes in memory, each time
+    /// (AH-MEM-CAP, bare-001 2026-11-25, `specs/Process-Memory-Bounds.md`
+    /// PMB-AREQ1).
+    Registration,
+}
+
 /// Get a specific session
 pub async fn get_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionView>> {
+    session_view(&state, &tenant_ctx, &session_id, SessionDetail::Full)
+        .await
+        .map(Json)
+}
+
+/// The session `session_id` as [`get_session`] answers it, with `detail`.
+pub async fn session_view(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    detail: SessionDetail,
+) -> ServerResult<SessionView> {
+    let state = state.clone();
+    let tenant_ctx = tenant_ctx.clone();
+    let session_id = session_id.to_string();
     let mut internal_session = match require_tenant_session(&state, &tenant_ctx, &session_id).await
     {
         Ok(session) => session,
@@ -5915,7 +6235,7 @@ pub async fn get_session(
                 let session =
                     crate::handlers::fleet_sessions::fleet_session_view(upstream.as_ref(), &entry)
                         .await;
-                return Ok(Json(SessionView::new(session)));
+                return Ok(SessionView::new(session));
             }
             return Err(ServerError::SessionNotFound(missing));
         }
@@ -5947,17 +6267,24 @@ pub async fn get_session(
         .await;
     }
     // The session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
-    // § "Where it lives").
-    internal_session.session.activity.cache_warmth = state
-        .cache_warmth
-        .session_warmth(&internal_session.session, || async {
-            load_session_events_with_ahr(&state, &session_id).await.events
-        })
-        .await;
+    // § "Where it lives"); a registration view leaves it out rather than read
+    // the history for it.
+    if detail == SessionDetail::Full {
+        internal_session.session.activity.cache_warmth = state
+            .cache_warmth
+            .session_warmth(&internal_session.session, || async {
+                load_session_events_with_ahr(&state, &session_id).await.events
+            })
+            .await;
+    }
     // Whether its recorder has not reconnected since this daemon started
     // (`specs/Live-Upgrades.md` OD-5).
     state
         .reconnect_window
+        .attach(std::slice::from_mut(&mut internal_session.session));
+    // Its checkpoint report as its runner last repeated it (R1).
+    state
+        .checkpoint_liveness
         .attach(std::slice::from_mut(&mut internal_session.session));
     // Whether its runner is on an older build than the installed one, or an
     // agent upgrade is pending (`specs/Live-Upgrades.md` § Display).
@@ -6012,10 +6339,10 @@ pub async fn get_session(
         stored.as_ref().map(|stored| &stored.session.status),
     );
     let view = SessionView::new(internal_session.session).with_terminal_status_persisted(persisted);
-    Ok(Json(match origin {
+    Ok(match origin {
         Some(origin) => view.with_origin(origin),
         None => view,
-    }))
+    })
 }
 
 /// Whether the store (`stored`, the status its row holds) already holds the
@@ -7229,7 +7556,7 @@ pub async fn list_session_fs_snapshots(
     if let Some(direct) =
         crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
     {
-        require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+        require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
         let answer = state
             .daemon_channels
             .request_fs_snapshots(
@@ -7296,7 +7623,7 @@ pub async fn reclaim_session_fs_snapshots(
     Json(request): Json<ReclaimSessionFsSnapshotsRequest>,
 ) -> ServerResult<Json<ReclaimSessionFsSnapshotsResponse>> {
     // Authorize the session up-front.
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
 
     let before = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
     let snapshots_by_id: HashMap<String, SessionFsSnapshot> = before
@@ -7620,7 +7947,7 @@ pub async fn seek_session(
     Path(session_id): Path<String>,
     Json(request): Json<SessionSeekRequest>,
 ) -> ServerResult<Json<SessionSeekResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let (data, snapshot, seek_time) = resolve_timeline_snapshot(
         &state,
         &tenant_ctx,
@@ -7676,7 +8003,7 @@ pub async fn branch_session_from_moment(
     // Authorize first. A hosted parent's timeline is the registry of the
     // snapshots its executor holds, and its branch is forked there
     // (`create_hosted_session_branch`).
-    require_tenant_session(&state, &tenant_ctx, &parent_session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &parent_session_id).await?;
     let (data, snapshot, branch_from_ts) = resolve_timeline_snapshot(
         &state,
         &tenant_ctx,
@@ -7726,7 +8053,7 @@ pub async fn list_session_branches(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionBranchesResponse>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let sessions = state
         .session_store
         .list_sessions_for_tenant(
@@ -7849,6 +8176,36 @@ pub(crate) async fn require_tenant_session_row(
     } else {
         Err(ServerError::SessionNotFound(session_id.to_string()))
     }
+}
+
+/// `session_id`'s row as the tenant's store holds it, with the activity its
+/// persisted wait state projects (`awaiting_input` among it), and none of its
+/// history: `None` when the tenant has no row for it (a legacy recording,
+/// another tenant's session). Its status is the row's, not reconciled with the
+/// recording or a live recorder as [`require_tenant_session`]'s is.
+///
+/// For a reader that polls a session's status (the `/watch` card facts,
+/// HHP-M2 F8), where a history rebuild per read cost one full decode of the
+/// recording every 2 s per open card.
+pub(crate) async fn tenant_session_row_view(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<Option<Session>> {
+    let Some(internal) = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mut session = internal.session;
+    crate::wait_state::copy_rows_into(state, std::iter::once(&mut session)).await;
+    Ok(Some(session))
 }
 
 /// `GET /api/v1/sessions/{id}/recording?format=ahr`: the session's
@@ -8075,7 +8432,7 @@ async fn get_session_diff_scoped(
     session_id: String,
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
-    require_tenant_session(state, tenant_ctx, &session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, &session_id).await?;
 
     // Self-Hosted-Fleet M20: a direct session's workspace is on the machine
     // that registered it; that machine's daemon answers the diff over its
@@ -8538,7 +8895,7 @@ async fn list_session_files_scoped(
     query: ListSessionFilesQuery,
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
-    require_tenant_session(state, tenant_ctx, &session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, &session_id).await?;
 
     // Self-Hosted-Fleet M20: a direct session's workspace, and the Git launch
     // baseline its changes are measured from, are on the machine that
@@ -9092,7 +9449,7 @@ pub async fn get_session_file_metadata(
     Query(query): Query<SessionFileQuery>,
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
 
     // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
     // list is (`list_session_files_scoped`).
@@ -9285,7 +9642,7 @@ async fn read_session_file_content_scoped(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
-    require_tenant_session(state, tenant_ctx, &session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, &session_id).await?;
 
     // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
     // list is (`list_session_files_scoped`). The bytes cross the JSON reverse
@@ -9501,7 +9858,7 @@ async fn get_session_file_diff_scoped(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
-    require_tenant_session(state, tenant_ctx, &session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, &session_id).await?;
 
     // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
     // list is (`list_session_files_scoped`).
@@ -9658,7 +10015,7 @@ async fn resolve_session_file_context(
     session_id: &str,
     snapshot_id: Option<&str>,
 ) -> ServerResult<SessionFileContext> {
-    require_tenant_session(state, tenant_ctx, session_id).await?;
+    require_tenant_session_row(state, tenant_ctx, session_id).await?;
 
     let snapshots = state
         .agentharborfs_snapshots
@@ -10444,7 +10801,7 @@ pub async fn update_session(
 ) -> ServerResult<Json<SessionView>> {
     // Authorization first: a caller who may not see the session learns
     // nothing about which bodies it would have accepted.
-    let fleet = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+    let fleet = match require_tenant_session_row(&state, &tenant_ctx, &session_id).await {
         Ok(_) => None,
         // Self-Hosted-Fleet M15: a session of one of the daemon's connected
         // servers changes on that server (`specs/Inbox-Prioritization.md`
@@ -11392,7 +11749,7 @@ pub async fn get_session_delivery(
     Path((session_id, operation_id)): Path<(String, String)>,
 ) -> ServerResult<Json<SessionDeliveryOperationResponse>> {
     validate_delivery_operation_id(&operation_id)?;
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let store = state
         .session_store
         .session_delivery_store(tenant_ctx.org_id().as_str())
@@ -11580,7 +11937,7 @@ pub async fn session_participants(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Response> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     if let Some(direct) =
         crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
     {
@@ -11658,7 +12015,7 @@ pub async fn remove_session_participant(
     State(state): State<AppState>,
     Path((session_id, participant_id)): Path<(String, String)>,
 ) -> ServerResult<StatusCode> {
-    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let events = load_session_events(&state, &session_id).await;
     let roster = SessionRoster::from_events(&events);
     let entry = roster
@@ -11695,7 +12052,7 @@ pub async fn downgrade_session_participant(
     body: Option<Json<DowngradeParticipantRequest>>,
 ) -> ServerResult<Json<RosterEntry>> {
     let _req = body.map(|Json(b)| b).unwrap_or_default();
-    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let events = load_session_events(&state, &session_id).await;
     let roster = SessionRoster::from_events(&events);
     let entry = roster
@@ -11838,7 +12195,7 @@ pub async fn get_session_logs(
     let mut logs = merge_session_log_sources(stored_logs, event_logs);
     logs = merge_session_log_sources(
         logs,
-        load_live_native_session_log_entries(&session_id, &internal_session.session),
+        load_live_native_session_log_entries(&session_id, &internal_session.session).await,
     );
     if logs.is_empty() {
         logs = load_conversation_export_events(&state, &session_id)
@@ -11908,7 +12265,8 @@ fn direct_session_answer<T: serde::de::DeserializeOwned>(
 /// live recorder writes, else the `recording.ahr` held for it. Empty when
 /// neither holds output; an unreadable recording is logged and skipped.
 async fn load_terminal_log_entries(state: &AppState, session_id: &str) -> Vec<LogEntry> {
-    let mut candidates: Vec<PathBuf> = live_agent_record_out_file(session_id).into_iter().collect();
+    let mut candidates: Vec<PathBuf> =
+        recorder_processes().await.out_file(session_id).into_iter().collect();
     if let Ok(Some(path)) = session_recording_path(state, session_id) {
         if !candidates.contains(&path) {
             candidates.push(path);
@@ -12049,21 +12407,36 @@ fn executor_session_log_to_entry(
     session_event_log_entry(event)
 }
 
-fn load_live_native_session_log_entries(session_id: &str, session: &Session) -> Vec<LogEntry> {
+async fn load_live_native_session_log_entries(
+    session_id: &str,
+    session: &Session,
+) -> Vec<LogEntry> {
     if session.agent.agent.software != AgentSoftware::Codex {
         return Vec::new();
     }
+    let Some(recorder_pid) = recorder_processes().await.pid_of(session_id) else {
+        return Vec::new();
+    };
 
-    let workspace_path = FsPath::new(&session.workspace.mount_path);
-    live_codex_session_file_for_session(session_id, workspace_path)
-        .and_then(|path| codex_native_session_log_entries(&path).ok())
-        .unwrap_or_default()
+    // The recorder's descendants and the session file are read from /proc
+    // and the disk: blocking work, off the async workers.
+    let workspace_path = PathBuf::from(&session.workspace.mount_path);
+    tokio::task::spawn_blocking(move || {
+        live_codex_session_file_for_recorder(recorder_pid, &workspace_path)
+            .and_then(|path| codex_native_session_log_entries(&path).ok())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
-fn load_live_native_session_log_events(session_id: &str, session: &Session) -> Vec<SessionEvent> {
-    live_native_session_log_entries_to_events(load_live_native_session_log_entries(
-        session_id, session,
-    ))
+async fn load_live_native_session_log_events(
+    session_id: &str,
+    session: &Session,
+) -> Vec<SessionEvent> {
+    live_native_session_log_entries_to_events(
+        load_live_native_session_log_entries(session_id, session).await,
+    )
 }
 
 fn live_native_session_log_entries_to_events(logs: Vec<LogEntry>) -> Vec<SessionEvent> {
@@ -12266,6 +12639,7 @@ mod session_logs_tests {
             continues_from: None,
             name: None,
             replace: false,
+            manager: None,
         }
     }
 
@@ -13699,7 +14073,7 @@ pub async fn stream_session_events(
             _ => Err(ServerError::SessionNotFound(session_id)),
         };
     }
-    match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+    match require_tenant_session_row(&state, &tenant_ctx, &session_id).await {
         Ok(_) => {}
         // Self-Hosted-Fleet M15: a fleet session's status, from the daemon's
         // lifecycle index.
@@ -13720,7 +14094,7 @@ pub async fn stream_session_events(
         Err(error) => return Err(error),
     }
 
-    let after = session_event_resume_cursor(&query, &headers);
+    let cursor = session_event_resume_cursor(&query, &headers)?;
     // Session-Sharing M4: a shared/grantee view (`?view=shared`) has its content
     // scrubbed by the redaction filter; the owner view (no param) is untouched.
     // Session-Sharing M6 forces this scope server-side for a capability-token
@@ -13747,13 +14121,15 @@ pub async fn stream_session_events(
                 .map(|owner| owner.user_id.clone()),
         };
     let usage = match pinned {
-        Some(pinned) if matches!(policy, RedactionPolicy::None) => Some(ProxyUsageFrames {
-            announced: binding.as_ref().is_some_and(|owner| owner.user_id == pinned),
-            frames: proxy_usage_sse_frames(&state, &tenant_ctx, &session_id, pinned, false),
-        }),
+        Some(pinned) if matches!(policy, RedactionPolicy::None) && cursor.keeps_usage() => {
+            Some(ProxyUsageFrames {
+                announced: binding.as_ref().is_some_and(|owner| owner.user_id == pinned),
+                frames: proxy_usage_sse_frames(&state, &tenant_ctx, &session_id, pinned, false),
+            })
+        }
         _ => None,
     };
-    build_session_event_sse(&state, &session_id, after, policy, usage).await
+    build_session_event_sse(&state, &session_id, cursor, policy, usage).await
 }
 
 /// The remote proxy's usage records a session's owner stream merges
@@ -13815,20 +14191,23 @@ fn proxy_usage_only_sse(
     .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
 }
 
-/// Resolve the durable SSE cursor using the public contract's `from` query,
-/// the legacy `after` query, then the standard reconnect header. An explicit
-/// query cursor wins over a browser-provided header, including when malformed,
-/// so callers never resume from an unexpected position.
-fn session_event_resume_cursor(query: &HashMap<String, String>, headers: &HeaderMap) -> usize {
-    if let Some(value) = query.get("from").or_else(|| query.get("after")) {
-        return value.trim().parse::<usize>().unwrap_or(0);
-    }
-
-    headers
-        .get("last-event-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(0)
+/// Resolve the SSE cursor from the public contract's `from` query, the
+/// legacy `after` query, then the standard reconnect header (an explicit
+/// query cursor wins over a browser-provided header, including when
+/// malformed, so callers never resume from an unexpected position), and the
+/// `kinds` filter (HHP-M4, [`super::topic_event_stream`]). An unknown kind is
+/// a 400 naming the valid ones.
+pub(crate) fn session_event_resume_cursor(
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+) -> ServerResult<super::topic_event_stream::StreamCursor> {
+    super::topic_event_stream::parse_stream_cursor(
+        query.get("from").map(String::as_str),
+        query.get("after").map(String::as_str),
+        headers.get("last-event-id").and_then(|value| value.to_str().ok()),
+        query.get("kinds").map(String::as_str),
+    )
+    .map_err(ServerError::BadRequest)
 }
 
 /// Build the session-events SSE stream (history replay from the durable cursor
@@ -13843,10 +14222,38 @@ fn session_event_resume_cursor(query: &HashMap<String, String>, headers: &Header
 pub(crate) async fn build_session_event_sse(
     state: &AppState,
     session_id: &str,
-    after: usize,
+    cursor: super::topic_event_stream::StreamCursor,
     redact: RedactionPolicy,
     usage: Option<ProxyUsageFrames>,
 ) -> ServerResult<Sse<SessionSseStream>> {
+    // HHP-M4: a session with a topic is served from it (ids on every frame,
+    // the ring for recent history, one history read for the rest); the
+    // legacy stream below serves the rest.
+    if let Some(timeline) = Box::pin(super::topic_event_stream::topic_event_stream(
+        state,
+        session_id,
+        cursor.clone(),
+        redact,
+    ))
+    .await
+    {
+        let usage: SessionSseStream = match usage {
+            Some(usage) => usage.frames,
+            None => Box::pin(stream::pending()),
+        };
+        let warmth_stream = cache_warmth_sse_stream(state, session_id);
+        let timeline = timeline.map(Some).chain(stream::once(async { None }));
+        let merged: SessionSseStream = Box::pin(
+            stream::select(timeline, stream::select(warmth_stream, usage).map(Some))
+                .take_while(|item| futures::future::ready(item.is_some()))
+                .filter_map(|item| async move { item }),
+        );
+        return Ok(Sse::new(merged)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")));
+    }
+    let after = cursor.after.map_or(0, |id| usize::try_from(id.seq).unwrap_or(usize::MAX));
+    let keep = cursor.clone();
+    let keep_live = cursor.clone();
     // The remote proxy's usage records (LRC-AREQ1) merged into a stream that
     // follows the session live; the merged stream still ends when the
     // timeline does.
@@ -13869,6 +14276,7 @@ pub(crate) async fn build_session_event_sse(
         events: history,
         ahr_event_count,
         ahr_events_path,
+        ..
     } = load_session_events_with_ahr(state, session_id).await;
 
     let session_id = session_id.to_string();
@@ -13878,7 +14286,8 @@ pub(crate) async fn build_session_event_sse(
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
         move |(idx, event)| {
             let cursor = idx + 1;
-            (cursor > after).then_some(session_event_to_sse_with_id(cursor, event, redact))
+            (cursor > after && keep.keeps(&event))
+                .then_some(session_event_to_sse_with_id(cursor, event, redact))
         },
     ));
 
@@ -13900,9 +14309,11 @@ pub(crate) async fn build_session_event_sse(
                             event
                         );
                         None
-                    } else {
+                    } else if keep_live.keeps(&event) {
                         tracing::debug!("SSE: broadcasting live event: {:?}", event);
                         Some(session_event_to_sse(event, redact))
+                    } else {
+                        None
                     }
                 }
                 Err(_) => None,
@@ -13924,11 +14335,19 @@ pub(crate) async fn build_session_event_sse(
                 session_id = %session_id,
                 "SSE: no live broadcaster, tailing recording-backed AHR events"
             );
-            let tail_stream = legacy_ahr_tail_stream(
+            let tail_stream = legacy_ahr_tail_stream_kept(
                 ahr_events_path,
                 session_id.clone(),
                 ahr_event_count,
                 redact,
+                cursor.clone(),
+                // The session's topic tells the tail when the store recorded
+                // an event, so it need not wait for its poll (HHP-M4).
+                state
+                    .session_store
+                    .active_sessions()
+                    .and_then(|topics| topics.get(&session_id))
+                    .map(|topic| topic.watch_recorded()),
             );
             let timeline =
                 history_stream.chain(tail_stream).map(Some).chain(stream::once(async { None }));
@@ -15693,18 +16112,41 @@ const LEGACY_AHR_TAIL_POLL: Duration = Duration::from_millis(500);
 /// The SSE frames of the events appended to a session's `events.ahr` from
 /// the AHR event index `next_cursor` on, for a session the hub has no live
 /// broadcaster for. The stream ends after a terminal status event.
+#[cfg(test)]
 fn legacy_ahr_tail_stream(
     events_path: PathBuf,
     session_id: String,
     next_cursor: usize,
     redact: RedactionPolicy,
 ) -> SessionSseStream {
-    legacy_ahr_tail_stream_from(
+    legacy_ahr_tail_stream_kept(
+        events_path,
+        session_id,
+        next_cursor,
+        redact,
+        super::topic_event_stream::StreamCursor::default(),
+        None,
+    )
+}
+
+/// [`legacy_ahr_tail_stream`] keeping only the events `keep` passes
+/// (`?kinds=`); the skipped ones still advance the cursor.
+fn legacy_ahr_tail_stream_kept(
+    events_path: PathBuf,
+    session_id: String,
+    next_cursor: usize,
+    redact: RedactionPolicy,
+    keep: super::topic_event_stream::StreamCursor,
+    wake: Option<tokio::sync::watch::Receiver<u64>>,
+) -> SessionSseStream {
+    legacy_ahr_tail_stream_filtered(
         ahr_events::SessionEventsTail::new(events_path),
         session_id,
         next_cursor,
         redact,
         LEGACY_AHR_TAIL_POLL,
+        keep,
+        wake,
     )
 }
 
@@ -15714,6 +16156,7 @@ fn legacy_ahr_tail_stream(
 /// ([`ahr_events::SessionEventsTail`]), on the blocking pool so that a large
 /// recording never holds an async worker, and emits every new event it found
 /// (agent-harbor#667).
+#[cfg(test)]
 fn legacy_ahr_tail_stream_from(
     tail: ahr_events::SessionEventsTail,
     session_id: String,
@@ -15721,12 +16164,47 @@ fn legacy_ahr_tail_stream_from(
     redact: RedactionPolicy,
     poll: Duration,
 ) -> SessionSseStream {
-    let batches = stream::unfold(
-        Some((tail, session_id, next_cursor)),
-        move |state| async move {
-            let (mut tail, session_id, mut next_cursor) = state?;
+    legacy_ahr_tail_stream_filtered(
+        tail,
+        session_id,
+        next_cursor,
+        redact,
+        poll,
+        super::topic_event_stream::StreamCursor::default(),
+        None,
+    )
+}
+
+/// [`legacy_ahr_tail_stream_from`] keeping only the events `keep` passes.
+fn legacy_ahr_tail_stream_filtered(
+    tail: ahr_events::SessionEventsTail,
+    session_id: String,
+    next_cursor: usize,
+    redact: RedactionPolicy,
+    poll: Duration,
+    keep: super::topic_event_stream::StreamCursor,
+    wake: Option<tokio::sync::watch::Receiver<u64>>,
+) -> SessionSseStream {
+    let batches = stream::unfold(Some((tail, session_id, next_cursor, wake)), move |state| {
+        let keep = keep.clone();
+        async move {
+            let (mut tail, session_id, mut next_cursor, mut wake) = state?;
             loop {
-                tokio::time::sleep(poll).await;
+                // HHP-M4: read as soon as the store says an event reached the
+                // recording; the poll is the fallback (a writer outside the
+                // store, a session with no topic).
+                match wake.as_mut() {
+                    Some(recorded) => tokio::select! {
+                        changed = recorded.changed() => {
+                            if changed.is_err() {
+                                // The topic is gone (evicted): poll from now on.
+                                wake = None;
+                            }
+                        }
+                        () = tokio::time::sleep(poll) => {}
+                    },
+                    None => tokio::time::sleep(poll).await,
+                }
                 let read = match tokio::task::spawn_blocking(move || {
                     let read = tail.read_new();
                     (tail, read)
@@ -15756,13 +16234,22 @@ fn legacy_ahr_tail_stream_from(
                             }
                             next_cursor = index + 1;
                             terminal_seen = session_event_is_terminal(&event);
-                            frames.push(session_event_to_sse_with_id(next_cursor, event, redact));
+                            if keep.keeps(&event) {
+                                frames.push(session_event_to_sse_with_id(
+                                    next_cursor,
+                                    event,
+                                    redact,
+                                ));
+                            }
                             if terminal_seen {
                                 break;
                             }
                         }
-                        if !frames.is_empty() {
-                            let next = (!terminal_seen).then_some((tail, session_id, next_cursor));
+                        // A terminal event ends the stream even when the filter
+                        // kept none of the batch's events.
+                        if !frames.is_empty() || terminal_seen {
+                            let next =
+                                (!terminal_seen).then_some((tail, session_id, next_cursor, wake));
                             return Some((stream::iter(frames), next));
                         }
                     }
@@ -15775,8 +16262,8 @@ fn legacy_ahr_tail_stream_from(
                     }
                 }
             }
-        },
-    );
+        }
+    });
     Box::pin(batches.flatten())
 }
 
@@ -15951,7 +16438,7 @@ pub async fn get_session_events_history(
     Path(session_id): Path<String>,
     Query(query): Query<EventHistoryQuery>,
 ) -> ServerResult<Json<serde_json::Value>> {
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
     let limit = query.limit.min(200);
 
     let all_events = load_session_events(&state, &session_id).await;
@@ -18244,6 +18731,130 @@ mod tests {
         );
     }
 
+    /// HHP-M2 L1: a page's costs are read from the rows' usage folds, in one
+    /// read, and a row without one costs no history: GET /sessions over
+    /// sessions whose rows have no usage fold reads none of their histories,
+    /// shows no cost for them, and has their usage filled in the background,
+    /// one recording at a time, after which the page shows the usage
+    /// summary's figures.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn list_costs_without_a_usage_fold_read_no_history() {
+        use ah_rest_api_contract::{SessionLlmUsageEvent, TokenUsage};
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let config = crate::ServerConfig {
+            recordings_dir: Some(temp.path().join("recordings")),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let registry = state.ahr_event_writers.clone().expect("a writer registry");
+        let usage = |request_id: &str, input: u64| {
+            SessionEvent::LlmUsage(SessionLlmUsageEvent {
+                request_id: request_id.as_bytes().to_vec(),
+                role: b"main".to_vec(),
+                model: b"claude-opus-5-5".to_vec(),
+                source: b"local-proxy".to_vec(),
+                usage: Some(Arc::new(TokenUsage {
+                    input_tokens: Some(input),
+                    output_tokens: Some(10),
+                    ..TokenUsage::default()
+                })),
+                completed_at_ms: 1_786_000_000_000,
+                ..Default::default()
+            })
+        };
+        let ids: Vec<String> = (0..6).map(|index| format!("hhp-m2-l1-{index}")).collect();
+        for (index, id) in (1_u64..).zip(&ids) {
+            let events = [
+                SessionEvent::status(SessionStatus::Running, 1_786_000_000_000),
+                usage(&format!("{id}-req-1"), 1_000 * index),
+                usage(&format!("{id}-req-2"), 2_000 * index),
+            ];
+            for (event_idx, event) in (0_u32..).zip(&events) {
+                registry.write_event(id, event, event_idx).expect("write event");
+            }
+            registry.flush_session(id);
+        }
+        crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
+        // The rows as a build before HHP-M2 L1 left them (no usage fold),
+        // read by a server just started (nothing in memory).
+        sqlx::query("UPDATE recording_summaries SET usage_fold = NULL, usage_window = NULL")
+            .execute(state.db.pool())
+            .await
+            .expect("clear the usage folds");
+        registry.recording_summaries().expect("a maintainer").forget_usage_ledgers();
+
+        let start = Utc::now();
+        let page = || {
+            ids.iter()
+                .map(|id| test_session(id, SessionStatus::Running, start))
+                .collect::<Vec<_>>()
+        };
+        let loads_before = ids.iter().map(|id| history_loads_of(id)).collect::<Vec<_>>();
+        let mut sessions = page();
+        crate::handlers::usage_summary::attach_list_costs(
+            &state,
+            &TenantContext::default(),
+            &axum::http::Extensions::new(),
+            &mut sessions,
+        )
+        .await;
+        assert!(
+            sessions.iter().all(|session| session.cost.is_none()),
+            "no usage fold, no cost: {:?}",
+            sessions.iter().map(|session| &session.cost).collect::<Vec<_>>()
+        );
+
+        // The background fill makes them.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            sessions = page();
+            crate::handlers::usage_summary::attach_list_costs(
+                &state,
+                &TenantContext::default(),
+                &axum::http::Extensions::new(),
+                &mut sessions,
+            )
+            .await;
+            if sessions.iter().all(|session| session.cost.is_some()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the usage folds were not filled"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let table = crate::budget::price_table().expect("prices");
+        for ((index, id), session) in (1_u64..).zip(&ids).zip(&sessions) {
+            let mut summary = crate::usage_summary::UsageSummaryState::new();
+            summary.fold(&usage(&format!("{id}-req-1"), 1_000 * index));
+            summary.fold(&usage(&format!("{id}-req-2"), 2_000 * index));
+            assert_eq!(
+                session.cost,
+                crate::usage_summary::list_cost(&summary.summary(id, 0, table)),
+                "{id}: the usage summary's figure"
+            );
+        }
+        assert_eq!(
+            ids.iter().map(|id| history_loads_of(id)).collect::<Vec<_>>(),
+            loads_before,
+            "listing and filling read no session's history"
+        );
+        // The page was read many times while the fills ran (every 100 ms):
+        // each session's recording was filled once.
+        let maintainer = Arc::clone(registry.recording_summaries().expect("a maintainer"));
+        assert_eq!(
+            ids.iter().map(|id| maintainer.usage_fills_of(id)).collect::<Vec<_>>(),
+            vec![1; ids.len()],
+            "repeated pages over the same rows fill each one once"
+        );
+    }
+
     /// A listed page is reconciled with the recorders from the one snapshot
     /// the request took, not by reading the process table per session: on
     /// macOS each read runs `ps` (about 40 ms), and a 200-session list took 9 s.
@@ -18574,6 +19185,7 @@ mod tests {
             state.db.pool().clone(),
             recordings_dir.clone(),
             tokio::runtime::Handle::current(),
+            None,
         ));
         restarted.catch_up().await.expect("catch up");
         assert_eq!(
@@ -19799,6 +20411,59 @@ mod tests {
             item.is_some(),
             "recording-backed SSE tail should emit appended AHR events"
         );
+    }
+
+    /// HHP-M4: a follower on the legacy stream's recording tail gets an event
+    /// within 20 ms of the store recording it, not on its next poll: the
+    /// session's topic wakes the tail. The poll here is 10 s, so only the
+    /// wake can deliver in time.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_recording_tail_reads_an_event_within_20_ms_of_its_recording() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let session_id = "legacy-tail-wake";
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let running = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
+        registry.write_event(session_id, &running, 0).expect("seed the recording");
+
+        let topic = crate::active_session::ActiveSession::new(
+            crate::active_session::ActiveSessionMeta::new(crate::active_session::tests::session(
+                session_id,
+                SessionStatus::Running,
+            )),
+            1,
+            crate::active_session::ActiveSessionConfig::default(),
+        );
+        let events_path = crate::ahr_events::events_ahr_path(tmp.path(), session_id);
+        let mut tail = legacy_ahr_tail_stream_filtered(
+            ahr_events::SessionEventsTail::new(events_path),
+            session_id.to_string(),
+            1,
+            RedactionPolicy::None,
+            Duration::from_secs(10),
+            super::super::topic_event_stream::StreamCursor::default(),
+            Some(topic.watch_recorded()),
+        );
+        // Let the tail reach its wait, then record and wake it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let appended = SessionEvent::log(
+            SessionLogLevel::Info,
+            "hpb:wake".into(),
+            None,
+            1_700_000_001,
+        );
+        let started = std::time::Instant::now();
+        registry.write_event(session_id, &appended, 1).expect("append to the recording");
+        topic.notify_recorded();
+        let item = tokio::time::timeout(Duration::from_secs(2), tail.next())
+            .await
+            .expect("the tail reads the event long before its poll");
+        assert!(item.is_some());
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(20), "took {elapsed:?}");
     }
 
     /// The poll interval of the recording-backed tail in tests.
@@ -22688,6 +23353,16 @@ mod tests {
                 .await
                 .expect("the recording's index row");
         }
+        // The index store opens in the background; a search answers "still
+        // opening" after a short grace (`session_index::OPEN_GRACE`), which a
+        // fresh store's schema can exceed in a debug build on a loaded host.
+        // This test is about deletion, not the open, so it waits for it.
+        crate::session_index::index_store_when_ready(
+            &hub.state,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect("the session index opens");
         let search = |hub: &ChannelHub| {
             let tenant = hub.tenant.clone();
             let state = hub.state.clone();
@@ -22724,7 +23399,12 @@ mod tests {
             let state = hub.state.clone();
             let org = org.clone();
             async move {
-                let store = crate::session_index::index_store(&state).await.expect("index store");
+                let store = crate::session_index::index_store_when_ready(
+                    &state,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .expect("index store");
                 let mut tx = state.db.begin_tenant_tx(&org).await.expect("tx");
                 let entry = store.session_index_entry(tx.as_mut(), &org, id).await.expect("entry");
                 tx.commit().await.expect("commit");
@@ -22857,5 +23537,266 @@ mod agent_record_ps_tests {
         assert!(ah_core::server_secrets::command_is_scrubbed(
             &agent_record_ps_command()
         ));
+    }
+}
+
+/// HHP-M2 X1 (`milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`):
+/// authorizing a request against a session is a row check, not a rebuild of
+/// the session's history.
+#[cfg(test)]
+mod authorization_history_tests {
+    use super::*;
+    use ah_rest_api_contract::SessionStatus;
+
+    async fn two_org_state() -> (AppState, TenantContext, TenantContext) {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
+        state.config.deployment_mode = DeploymentMode::MultiTenant;
+        let org_a = TenantContext::new(
+            ah_local_db::TenantId::new("11111111-1111-4111-8111-111111111111").unwrap(),
+        );
+        let org_b = TenantContext::new(
+            ah_local_db::TenantId::new("22222222-2222-4222-8222-222222222222").unwrap(),
+        );
+        for (org, slug) in [(&org_a, "org-a"), (&org_b, "org-b")] {
+            sqlx::query(
+                "INSERT INTO orgs (id, name, slug, status) VALUES (?, ?, ?, 'active') \
+                 ON CONFLICT(id) DO NOTHING",
+            )
+            .bind(org.org_id().as_str())
+            .bind(slug)
+            .bind(slug)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        }
+        (state, org_a, org_b)
+    }
+
+    /// The session ids converted callers authorize: [`require_tenant_session_row`]
+    /// itself, and the usage-summary `authorize` that every list row
+    /// (`attach_list_costs`) and every `/watch` card open goes through.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag security
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn authorizing_a_session_request_loads_no_history() {
+        let (state, org_a, org_b) = two_org_state().await;
+        let session_id = "hhp-m2-x1-authorized-session";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            session_id,
+            org_a.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        for at in 1..=3 {
+            state
+                .session_store
+                .add_session_event(session_id, SessionEvent::status(SessionStatus::Running, at))
+                .await
+                .expect("an event");
+        }
+
+        let before = history_loads_of(session_id);
+        require_tenant_session_row(&state, &org_a, session_id)
+            .await
+            .expect("org A's own session is authorized");
+        crate::handlers::usage_summary::authorize(
+            &state,
+            &org_a,
+            session_id,
+            &HashMap::new(),
+            &axum::http::Extensions::new(),
+        )
+        .await
+        .expect("org A may read its session's usage");
+        assert_eq!(
+            history_loads_of(session_id),
+            before,
+            "authorizing read no history of the session"
+        );
+
+        // Still a boundary: another organization does not find the session.
+        let refused = require_tenant_session_row(&state, &org_b, session_id)
+            .await
+            .expect_err("org B must not be authorized for org A's session");
+        assert!(
+            matches!(&refused, ServerError::SessionNotFound(id) if id == session_id),
+            "refused as not found: {refused:?}"
+        );
+        let refused = crate::handlers::usage_summary::authorize(
+            &state,
+            &org_b,
+            session_id,
+            &HashMap::new(),
+            &axum::http::Extensions::new(),
+        )
+        .await
+        .err()
+        .expect("org B may not read org A's usage");
+        assert!(
+            matches!(&refused, ServerError::SessionNotFound(_)),
+            "refused as not found: {refused:?}"
+        );
+        assert_eq!(history_loads_of(session_id), before, "nor did refusing");
+
+        // The counter sees a load: the full reconstruction still reads it.
+        require_tenant_session(&state, &org_a, session_id).await.expect("the session");
+        assert_eq!(
+            history_loads_of(session_id),
+            before + 1,
+            "require_tenant_session rebuilds the history, which is what the row check avoids"
+        );
+    }
+}
+
+/// HHP-M2 X2 (`milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`):
+/// one table of the running recorders, walked on the blocking pool at most
+/// every [`RECORDER_TABLE_MAX_AGE`], read in memory by every reader.
+#[cfg(test)]
+mod recorder_table_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// The table answers the readers' three questions from the argv it holds.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[test]
+    fn the_recorder_table_answers_from_its_argv() {
+        let table = RecorderProcesses {
+            taken_at: Some(std::time::Instant::now()),
+            recorders: vec![
+                (
+                    41,
+                    args("ah agent record --session-id s-live --out-file /r/s-live.ahr -- claude"),
+                ),
+                (
+                    42,
+                    args("/usr/bin/ah agent record --session-id=s-other -- codex"),
+                ),
+            ],
+        };
+        assert!(table.is_fresh());
+        assert!(table.has_live("s-live"));
+        assert!(!table.has_live("s-gone"));
+        assert!(!table.has_live(""), "an empty id names no recorder");
+        assert_eq!(table.pid_of("s-other"), Some(42));
+        assert_eq!(
+            table.out_file("s-live"),
+            Some(PathBuf::from("/r/s-live.ahr"))
+        );
+        assert_eq!(table.out_file("s-other"), None, "no --out-file");
+        assert_eq!(
+            table.session_ids(),
+            HashSet::from(["s-live".to_string(), "s-other".to_string()])
+        );
+        let stale = RecorderProcesses {
+            taken_at: std::time::Instant::now().checked_sub(RECORDER_TABLE_MAX_AGE * 2),
+            recorders: Vec::new(),
+        };
+        assert!(!stale.is_fresh());
+        assert!(!RecorderProcesses::default().is_fresh(), "never walked");
+        assert!(cmdline_runs_agent_record(&args(
+            "ah agent record --session-id x"
+        )));
+        assert!(!cmdline_runs_agent_record(&args("ah agent list")));
+    }
+
+    /// Get, list and history loads, many at once on a multi-threaded
+    /// runtime, never walk the process table on a Tokio worker: every walk is
+    /// made on the blocking pool, and they share one walk per
+    /// [`RECORDER_TABLE_MAX_AGE`] instead of making one each.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::parallel(env)]
+    async fn no_process_walk_on_async_workers() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let ids: Vec<String> = (0..8).map(|index| format!("hhp-m2-x2-{index}")).collect();
+        for id in &ids {
+            writer
+                .write_event(
+                    id,
+                    &SessionEvent::status(SessionStatus::Completed, 1_786_000_000_000),
+                    0,
+                )
+                .expect("write recording event");
+            writer.flush_session(id);
+        }
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let tenant = TenantContext::default();
+
+        let walks_before = RECORDER_TABLE_WALKS.load(SeqCst);
+        let off_pool_before = RECORDER_TABLE_WALKS_OFF_BLOCKING_POOL.load(SeqCst);
+        let started = std::time::Instant::now();
+        let mut readers = tokio::task::JoinSet::new();
+        for round in 0..5 {
+            for id in &ids {
+                let state = state.clone();
+                let tenant = tenant.clone();
+                let id = id.clone();
+                readers.spawn(async move {
+                    match round % 3 {
+                        // A history load (cache warmth, inbox, budget, SSE).
+                        0 => drop(load_session_events(&state, &id).await),
+                        // GET /sessions/{id}: the history and the sync
+                        // reconcile with the recorder after it.
+                        1 => drop(require_tenant_session(&state, &tenant, &id).await),
+                        // GET /sessions: the live recorders of the page.
+                        _ => drop(recorder_processes().await.session_ids()),
+                    }
+                });
+            }
+        }
+        while let Some(joined) = readers.join_next().await {
+            joined.expect("a reader");
+        }
+        let batch = load_session_events_batch(&state, &ids).await.expect("a batch");
+        assert_eq!(batch.len(), ids.len());
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            RECORDER_TABLE_WALKS_OFF_BLOCKING_POOL.load(SeqCst) - off_pool_before,
+            0,
+            "a walk of the process table ran off the blocking pool"
+        );
+        let walks = RECORDER_TABLE_WALKS.load(SeqCst) - walks_before;
+        // One walk per window at most, process-wide (other tests' readers
+        // share the table), plus the window in progress at either end.
+        let windows = elapsed.as_millis() / RECORDER_TABLE_MAX_AGE.as_millis() + 2;
+        assert!(
+            u128::from(walks) <= windows,
+            "{walks} walks in {elapsed:?} for 41 readers: they must share one per window"
+        );
     }
 }

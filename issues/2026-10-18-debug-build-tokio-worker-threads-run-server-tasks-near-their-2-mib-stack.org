@@ -207,3 +207,17 @@
   fail the same way on branch =nsp3b= (the NSP3 maintenance trigger, which
   grows =ServerConfig= by one boxed field), so the overflow predates it. The
   set has grown from the two recorded on 2026-11-13.
+
+* Additional evidence, 2026-11-25 (=a3cdc50edb=, LSM2b review)
+
+  On nixos-ci-bare-003 (Linux x86_64, debug test profile), with
+  =just test-rust-package-focused ah-rest-server -E 'binary(account_limits_api)'=
+  and =-E 'binary(llm_proxy_tokens)'= on =a3cdc50edb= (=agents= =d82e7c71e3=
+  plus one docs-only commit), with no local change: 26 of the 33
+  =account_limits_api= tests and 12 of the 19 =llm_proxy_tokens= tests abort
+  with "has overflowed its stack" / "fatal runtime error: stack overflow"
+  (SIGABRT) on the test thread. The same 38 abort, and only they, with the
+  uncommitted LSM2b change (a data-auth branch for the history read), so the
+  overflow predates it. The =account_limits_api= set has grown from the one
+  test (=e2e_mock_account_limits_routes_are_absent_from_the_real_server=)
+  recorded on 2026-11-17 to 26.

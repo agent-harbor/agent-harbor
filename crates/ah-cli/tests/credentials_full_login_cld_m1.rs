@@ -73,6 +73,9 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -268,9 +271,9 @@ impl Env {
         cmd
     }
 
-    /// `ah credentials materialize <ACCOUNT> --claude-config-dir <dir>` on the
-    /// same decoy environment as [`Self::mint`].
-    fn materialize(&self, mock: &Mock, dir: &Path, extra: &[&str]) -> Command {
+    /// `ah credentials [--json] materialize <ACCOUNT> --claude-config-dir
+    /// <dir>` on the same decoy environment as [`Self::mint`].
+    fn materialize(&self, mock: &Mock, dir: &Path, json: bool) -> Command {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("ah"));
         cmd.env("HOME", self.decoy.path())
             .env("XDG_CONFIG_HOME", self.decoy.path().join(".config"))
@@ -282,9 +285,10 @@ impl Env {
             .env("AH_CLAUDE_OAUTH_PROFILE_URL", mock.profile_url())
             .env("AH_TEST_PROXY_OUTBOUND_LOOPBACK_ONLY", "1")
             .stdin(Stdio::null())
-            .args(["credentials", "materialize", ACCOUNT, "--claude-config-dir"])
-            .arg(dir)
-            .args(extra);
+            .arg("credentials")
+            .args(json.then_some("--json"))
+            .args(["materialize", ACCOUNT, "--claude-config-dir"])
+            .arg(dir);
         cmd
     }
 
@@ -375,6 +379,7 @@ fn vault_plaintext(creds_dir: &Path) -> (Vec<String>, String) {
 /// token is refreshed under the held lock before materializing (the held copy
 /// rotated, no journal left); a setup-token-shaped grant gets 403.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn full_login_from_vault_runs_cloud_api() {
     // Access tokens live 3 seconds at first, so the minted one expires.
     let mock = Mock::start(ClaudeOauthScript {
@@ -583,6 +588,7 @@ async fn full_login_from_vault_runs_cloud_api() {
 /// another account than `--expect-account-fingerprint` names `WrongAccount`;
 /// none stores anything or prints a token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn full_login_mint_fails_closed_without_storing_anything() {
     let other = ClaudeOauthAccount {
         account_uuid: "00000000-0000-4000-8000-000000000b0b".into(),
@@ -733,9 +739,17 @@ impl EmailSignIn for FormSignIn {
 /// CM5 driver, mints again (signed in), stores a re-authentication, and the
 /// materialized login lists sessions with HTTP 200.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn expired_session_relogs_through_email_channel() {
+    // This test sets process environment variables (below): it runs alone
+    // among the env-sensitive tests and restores them when it ends.
+    let _env = env_snapshot::EnvSnapshot::take();
+    // The minted access token lives a minute, inside the default 30-minute
+    // launch margin, so every launch must refresh it first and so meets the
+    // revoked family; the re-login's tokens live hours (the script below).
     let mock = Mock::start(ClaudeOauthScript {
         signed_in: Some(alice()),
+        access_ttl_secs: 60,
         ..ClaudeOauthScript::default()
     })
     .await;
@@ -766,7 +780,7 @@ async fn expired_session_relogs_through_email_channel() {
 
     // Without --relogin the launch refuses, names the fix and opens nothing.
     let config_dir = env.decoy.path().join("claude-config").join(ACCOUNT);
-    let output = run(env.materialize(&mock, &config_dir, &[])).await;
+    let output = run(env.materialize(&mock, &config_dir, false)).await;
     let text = all_output(&output);
     assert!(!output.status.success(), "{text}");
     assert!(text.contains("ah credentials relogin"), "{text}");
@@ -782,8 +796,8 @@ async fn expired_session_relogs_through_email_channel() {
     assert_eq!(account.status, ah_credentials::AccountStatus::Expired);
 
     // The re-login, in-process with the CLI's driver over the managed
-    // profile. The other tests pass these to child processes explicitly, so
-    // setting them in this process changes nothing for them.
+    // profile, which it resolves through the environment (restored by the
+    // snapshot taken above).
     std::env::set_var("AGENT_BROWSER_PROFILES_DIR", env.profiles.path());
     std::env::set_var("AH_MINT_BROWSER_ARGS", BROWSER_ARGS);
     let runs = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -859,7 +873,7 @@ async fn expired_session_relogs_through_email_channel() {
     );
 
     // The launch command now materializes without a browser.
-    let output = run(env.materialize(&mock, &config_dir, &["--json"])).await;
+    let output = run(env.materialize(&mock, &config_dir, true)).await;
     let text = all_output(&output);
     assert!(output.status.success(), "{text}");
     let answer: Value = serde_json::from_slice(&output.stdout).unwrap();

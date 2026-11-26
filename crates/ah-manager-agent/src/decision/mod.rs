@@ -101,7 +101,7 @@ pub use context::{
     DecisionContext, DecisionPoint, ImplementerState, OutstandingRequest, QuestionGate,
 };
 pub use framework::{DecisionError, DecisionFramework, DecisionOutcome};
-pub use llm::{HttpManagerLlm, ManagerLlm, ManagerLlmError, ScriptedManagerLlm};
+pub use llm::{ConversationReply, HttpManagerLlm, ManagerLlm, ManagerLlmError, ScriptedManagerLlm};
 pub use personal_assistant::{
     DmResolution, DmWorkspacePinStore, InMemoryDmWorkspacePinStore, InMemoryWorkspaceDirectory,
     PersonalAssistantError, PersonalAssistantRole, RecordingSubPromptDispatcher,

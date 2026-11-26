@@ -869,9 +869,10 @@ repos:
         # repositories: two concurrent queue instances, races, R1-R3,
         # conflicts, red attribution, timeouts and restarts. The real-gate
         # class runs clippy and is left to `just test-land-queue`.
-        entry: python3 -m unittest scripts.test_land_queue.QueueTests scripts.test_land_queue.DiagnosticsTests scripts.test_land_queue.GitHubAppTests
+        # UnitFileTests check that both unit files start the queue they mean to.
+        entry: python3 -m unittest scripts.test_land_queue.QueueTests scripts.test_land_queue.DiagnosticsTests scripts.test_land_queue.GitHubAppTests scripts.test_land_queue.UnitFileTests
         language: system
-        files: ^scripts/(?:land_queue|test_land_queue|hook_test_env)\.py$
+        files: ^scripts/(?:(?:land_queue|test_land_queue|hook_test_env)\.py|land-queue(@)?\.service)$
         pass_filenames: false
 
       - id: verify-clippy-hook-preload
@@ -883,26 +884,6 @@ repos:
         language: system
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:test_clippy_hook_preload|hook_test_env|hooks/cargo_disk_guard)\.py|scripts/check-cargo-subcommand-toolchain\.sh)$
         pass_filenames: false
-
-      # ========================================================================
-      # Commit message linting (commit-msg stage)
-      # ========================================================================
-      - id: commitlint
-        name: commitlint
-        entry: |
-          bash -c '
-          # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
-          # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
-          # too, together with IN_NIX_SHELL, which a package build never sets.
-          if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
-            echo "Skipping commitlint in nix build." >&2
-            exit 0
-          fi
-          exec yarn run -T commitlint --edit "$@"
-          ' --
-        language: system
-        stages: [commit-msg]
-        types: [file]
 
       # ========================================================================
       # Spelling

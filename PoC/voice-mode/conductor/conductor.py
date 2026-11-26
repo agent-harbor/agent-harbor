@@ -31,6 +31,7 @@ from brain_client import BrainClient
 from notes import NOTE_TEMPLATE
 from scheduler import Conditions, NoteScheduler
 from screen import HelperSources, ScreenContext, TokenCounter, capped_item, stt_prompt
+from talker_prompts import TALKER_INSTRUCTIONS
 from timeline import Timeline, short
 from transcripts import SAME, change as transcript_change, normalize, stable
 from turns import PROVISIONAL
@@ -38,12 +39,8 @@ from turns import PROVISIONAL
 STARTED = time.time()
 CACHE = Path(os.environ.get("CONDUCTOR_CACHE", Path.home() / ".cache/agent-harbor/voice-poc/conductor"))
 
-TALKER_INSTRUCTIONS = """You are {name}, the voice of the user's Agent Harbor manager, in a live spoken conversation. Everything you say is heard, so keep every reply short and natural: one or two spoken sentences, no lists, no Markdown.
-
-A silent assistant, the agent, follows the same conversation. It can read the user's workspace, code and repositories, look things up and do real work. You cannot. Never guess facts about the user's work, files, repositories, code, builds, tasks or schedule, or anything you are not sure of: for those, say briefly that you will check ("Let me check.", "One moment, I'll look.") and stop there; the agent's finding will reach you. Handle greetings, small talk and the conversation itself on your own.
-
-Messages that begin with "[from the agent]" are the agent's findings, not the user's words. When one arrives, tell the user the finding right away, briefly and in your own words, as if you had found it yourself. Do not add facts it does not contain.{persona}"""
-
+# TALKER_INSTRUCTIONS lives in talker_prompts.py (standard library only), with
+# the call-brief variant; conductor.TALKER_INSTRUCTIONS still names it.
 
 SCREEN_CONTEXT = ("\n\nWhat is on the user's screen right now (a summary; refer to it when the user asks "
                   "about what they are looking at):\n{text}")
@@ -128,6 +125,9 @@ def parse_args(argv=None):
     g.add_argument("--input-device", help="PortAudio input device (index or name)")
     g.add_argument("--output-device", help="PortAudio output device (index or name)")
     g.add_argument("--list-devices", action="store_true")
+    g.add_argument("--rebuffer-secs", type=float, default=0.0, metavar="SECS",
+                   help="once a reply's playback has stalled (the talker fell behind real time), resume it "
+                        "only with this much of it queued, or when it is complete (audio_io.Player); 0: at once")
     g.add_argument("--half-duplex", action="store_true",
                    help="ignore the microphone while the talker plays (speakers without headphones)")
     g = ap.add_argument_group("file mode (no devices)")
@@ -184,7 +184,7 @@ class Conductor:
         self.loop = asyncio.get_running_loop()
         self.recorder = Recorder() if args.input_wav else None
         self.player = Player(self.loop, on_start=self._on_play_start, on_drained=self._on_play_drained,
-                             recorder=self.recorder)
+                             recorder=self.recorder, rebuffer_secs=getattr(args, "rebuffer_secs", 0.0))
         self.scheduler = NoteScheduler(grace=args.note_grace)
         # talker
         self.requests = deque()  # responses asked for, not yet started: {"kind", "turn", ...}
@@ -721,6 +721,8 @@ class Conductor:
                                   f"reply){self._eos_offset(now, resp['turn'])}", now)
                     self.player.mark(rid, resp["audio_bytes"] + offset, self._on_audible_played)
                 resp["audio_bytes"] += len(ev.audio)
+                # Each chunk's arrival, for the talker's pace (call_mode.talker_audio_stats).
+                resp.setdefault("chunk_log", []).append((now, len(ev.audio)))
                 resp.setdefault("item_id", ev.item_id)
                 self.player.enqueue(ev.audio, rid)
             elif ev.kind == "transcript":
@@ -830,9 +832,11 @@ class Conductor:
         if resp is None or resp.get("done"):
             return
         resp["done"] = now
+        self.player.complete(rid)  # all of it has arrived: a held remainder plays now
         cut = rid in self.cancelled or status == "cancelled"
         self.mark("talker_response_done", now, resp["turn"], response_id=rid, kind=resp["kind"],
-                  status=status, cut=cut, audio_secs=resp["audio_bytes"] / 2 / OUT_RATE, text=resp["text"])
+                  status=status, cut=cut, audio_secs=resp["audio_bytes"] / 2 / OUT_RATE, text=resp["text"],
+                  stalls=resp.get("stalls", 0), stall_secs=round(resp.get("gaps", 0.0), 3))
         text = resp["text"].strip()
         if cut and not text:
             heard = ""
@@ -866,6 +870,7 @@ class Conductor:
             gap = now - resp.pop("ran_dry", now)
             resp["gaps"] = resp.get("gaps", 0) + gap
             resp["stalls"] = resp.get("stalls", 0) + 1
+            self.mark("playback_stall", now, resp["turn"], response_id=tag, kind=resp["kind"], secs=round(gap, 3))
             if resp["stalls"] == 1:
                 self.tl.event(f"talker audio resumes after a {gap:.2f}s gap (further stalls are summed up "
                               "at the end)", now)
@@ -992,7 +997,7 @@ class Conductor:
         request["note"] = body.get("note")
         request["server_elapsed"] = body.get("elapsed")
         self.mark("brain_done", request["done"], n, secs=elapsed, note=body.get("note"), request=rid,
-                  status=body.get("status"))
+                  status=body.get("status"), decision=body.get("decision"))
         for tn in user_turns:
             self.turns[tn]["brain_done"] = time.time()
         note = (body.get("note") or "").strip()

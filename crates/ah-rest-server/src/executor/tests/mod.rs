@@ -505,8 +505,8 @@ fn resumed_runtime_uses_exact_native_resume_args_without_nested_workspace_creati
 
 /// A dormant session resumes under the agent CLI it was launched with: the
 /// canonical software-to-type conversion and the relaunch's launcher word
-/// (the registry recipe's program) agree for every agent with a session
-/// writer.
+/// (the registry recipe's program, in its canonical spelling) agree for
+/// every agent with a session writer.
 #[test]
 #[serial_test::parallel(env)]
 fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
@@ -520,6 +520,8 @@ fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
         AgentSoftware::Qwen,
         AgentSoftware::Grok,
         AgentSoftware::AntiGravity,
+        // The recipe's program is `mcode`, the alias of `ah minimax-code`.
+        AgentSoftware::MinimaxCode,
     ] {
         let agent_type = AgentType::for_software(software);
         assert_eq!(
@@ -1627,6 +1629,7 @@ fn workspace_provisioning_retains_cleanup_ownership() -> anyhow::Result<()> {
         cleanup_token: Some("zfs:cow:zpool/test@ah_snapshot_1:zpool/test-ah_clone_1".to_string()),
         task_branch: None,
         branch_id: None,
+        interpose: None,
     };
 
     let cleanup = ProvisionedWorkspaceCleanup::from_output(&output)
@@ -4556,16 +4559,20 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
     }
 
     // No envelope: the relaunch is exactly what it always was, except that
-    // no session inherits the daemon's own telemetry variables.
+    // no session inherits the daemon's own telemetry variables, and the
+    // launcher inherits no brokered-connector list from this process: on
+    // every relaunch, as on the first launch, only the server names the
+    // connectors it brokers (Department-SaaS-Connectors.md M7d, "A task the
+    // REST server launches").
     let inputs = executor.resumed_launch_inputs(&plain_session, &config).await?;
     assert_eq!(
         inputs.extra_cli_args,
         resumed_agent_cli_args(&config).unwrap()
     );
-    assert_eq!(
-        inputs.env_remove,
-        ah_otel::LAUNCHER_SCOPED_VARIABLES.to_vec()
-    );
+    let mut expected_remove: Vec<String> =
+        ah_otel::LAUNCHER_SCOPED_VARIABLES.iter().map(|name| name.to_string()).collect();
+    expected_remove.push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+    assert_eq!(inputs.env_remove, expected_remove);
     Ok(())
 }
 
@@ -11274,7 +11281,7 @@ async fn test_launch_auto_selects_tracked_branch_image() -> anyhow::Result<()> {
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let err = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await
         .expect_err("local runtime must fail closed after selecting image artifact");
     let base_snapshot = internal
@@ -11367,7 +11374,7 @@ async fn test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_lo
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?;
     assert_eq!(
@@ -11441,6 +11448,103 @@ async fn test_launch_clean_devcontainer_selects_devcontainer_image_over_newer_lo
     Ok(())
 }
 
+/// NSP-AREQ12 (`specs/Named-Starting-Points.md` § "Eligibility at admission
+/// (NSP5)"): a session prepared from a named starting point works in its view.
+/// `provision_workspace` runs no starting-point selection for it: the
+/// automatic selection by its repository, which picks the recorded
+/// image-backed starting point for the same session otherwise (the control
+/// below), is not run and the image launcher is never called; and a session
+/// that still selects a starting point explicitly is refused.
+///
+/// The image launcher is `M64FakeImageLauncher`, as in the M64 tests above: a
+/// provider-native image launch would start a real container or VM, and what
+/// is under test is only whether the executor asks for one.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_named_starting_point_session_selects_no_other_starting_point() -> anyhow::Result<()> {
+    let repo_url = "https://example.test/nsp5-named-view.git";
+    let commit = "abc123nsp5namedview";
+    let tenant = TenantContext::default();
+    let source_dir = tempfile::tempdir()?;
+    let remote_workspace_root = tempfile::tempdir()?;
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    store
+        .record_layer4_branch_starting_point_artifact(&layer4_params_created_at_for_environment(
+            repo_url,
+            commit,
+            Some("refs/heads/main"),
+            "clean",
+            "mock/layer4:nsp5-named-view",
+            StartingPointExecutionEnvironment {
+                kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                name: "devcontainer".to_string(),
+            },
+            chrono::Utc::now(),
+        ))
+        .await?;
+    let launcher = M64FakeImageLauncher::remote_rest_access_point(
+        "http://127.0.0.1:65530".to_string(),
+        remote_workspace_root.path().join("remote").to_string_lossy().to_string(),
+    );
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None)
+        .with_provider_native_image_launcher(launcher.clone());
+    let session = |from_snapshot: Option<&str>| {
+        let mut request = m64_request_with_runtime(
+            repo_url,
+            "main",
+            commit,
+            from_snapshot.map(str::to_string),
+            RuntimeType::Devcontainer,
+        );
+        request.workspace_path = Some(source_dir.path().to_string_lossy().to_string());
+        request
+    };
+
+    // The automatic selection by repository: skipped for a named view.
+    let ids = session_store.create_session(&session(None)).await?;
+    let mut internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+    let outcome = executor.provision_workspace(&mut internal.session, true).await?;
+    assert_eq!(outcome, WorkspaceProvisioningOutcome::local(None));
+    assert!(internal.session.starting_point_selection.is_none());
+    assert!(
+        launcher.requests().await.is_empty(),
+        "no image launch for a named view"
+    );
+
+    // An explicit selection on a named view: refused, nothing launched.
+    let ids = session_store.create_session(&session(Some("clean"))).await?;
+    let mut internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+    let error = executor
+        .provision_workspace(&mut internal.session, true)
+        .await
+        .expect_err("a named view with another starting point is refused");
+    assert!(
+        format!("{error:#}").contains("prepared from a named starting point"),
+        "{error:#}"
+    );
+    assert!(
+        launcher.requests().await.is_empty(),
+        "no image launch for a named view"
+    );
+
+    // Control: the same session not prepared from a named starting point is
+    // launched from the recorded image by the automatic selection.
+    let ids = session_store.create_session(&session(None)).await?;
+    let mut internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+    let outcome = executor.provision_workspace(&mut internal.session, false).await?;
+    assert!(
+        matches!(
+            outcome,
+            WorkspaceProvisioningOutcome::RemoteRestExecution { .. }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(launcher.requests().await.len(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome() -> anyhow::Result<()>
@@ -11494,7 +11598,7 @@ async fn test_launch_clean_remote_rest_handoff_returns_typed_remote_outcome() ->
     let session_ids = session_store.create_session(&request).await?;
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-    let outcome = executor.provision_workspace(&mut internal.session).await?;
+    let outcome = executor.provision_workspace(&mut internal.session, false).await?;
 
     assert_eq!(
         outcome,
@@ -13041,7 +13145,7 @@ async fn test_launch_clean_builds_layer4_on_miss_and_fails_closed() -> anyhow::R
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let err = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await
         .expect_err("local runtime must fail closed after selecting built image artifact");
     let records = store.list_by_repo(repo_url).await?;
@@ -13139,7 +13243,7 @@ async fn test_launch_clean_same_key_build_requests_share_layer4_artifact() -> an
     let first_executor = Arc::clone(&executor);
     let first = tokio::spawn(async move {
         let err = first_executor
-            .provision_workspace(&mut first_internal.session)
+            .provision_workspace(&mut first_internal.session, false)
             .await
             .expect_err("first launch should fail closed after image selection");
         Ok::<_, anyhow::Error>((first_internal, err.to_string()))
@@ -13172,7 +13276,7 @@ async fn test_launch_clean_same_key_build_requests_share_layer4_artifact() -> an
     let second = tokio::spawn(async move {
         let _ = second_started_tx.send(());
         let err = second_executor
-            .provision_workspace(&mut second_internal.session)
+            .provision_workspace(&mut second_internal.session, false)
             .await
             .expect_err("second launch should fail closed after image selection");
         let _ = second_finished_tx.send(());
@@ -13301,7 +13405,7 @@ async fn test_launch_clean_build_failure_sets_explicit_fallback_without_image_me
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?;
     assert!(
@@ -13379,7 +13483,7 @@ async fn test_launch_clean_sets_fallback_reason_when_image_artifact_missing() ->
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?;
     assert!(
@@ -13462,7 +13566,7 @@ async fn test_launch_specific_image_backed_starting_point() -> anyhow::Result<()
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let err = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await
         .expect_err("local runtime must fail closed after selecting specific image artifact");
     let base_snapshot = internal
@@ -13542,7 +13646,7 @@ async fn test_launch_specific_image_backed_starting_point_rejects_runtime_mismat
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let err = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await
         .expect_err("runtime-incompatible exact image ID must fail closed");
     assert!(
@@ -13625,7 +13729,7 @@ async fn test_launch_specific_image_backed_starting_point_with_injected_launcher
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?;
     assert_eq!(
@@ -13768,7 +13872,7 @@ async fn test_launch_multi_agent_image_starting_point_uses_shared_artifact_with_
             .await?
             .expect("multi-agent session exists");
         let workspace = executor
-            .provision_workspace(&mut internal.session)
+            .provision_workspace(&mut internal.session, false)
             .await?
             .into_local_workspace()?
             .expect("provider-native image launcher should return a workspace path");
@@ -14082,7 +14186,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_success() -> anyh
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?
         .expect("cross-environment dirty launch should return a materialized workspace");
@@ -14310,7 +14414,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_uses_remote_rest_
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let workspace = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await?
         .into_local_workspace()?
         .expect("cross-environment dirty launch should return a materialized workspace");
@@ -14651,7 +14755,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed() ->
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
     let err = executor
-        .provision_workspace(&mut internal.session)
+        .provision_workspace(&mut internal.session, false)
         .await
         .expect_err("cross-environment dirty images must fail closed until delta launch is wired");
     let base_snapshot = internal
@@ -14728,7 +14832,7 @@ async fn test_launch_dirty_cross_environment_without_dirty_image_fails_closed() 
     let session_ids = session_store.create_session(&request).await?;
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-    let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+    let err = executor.provision_workspace(&mut internal.session, false).await.expect_err(
         "cross-environment dirty must not fall back to legacy filesystem dirty selector",
     );
 
@@ -14807,7 +14911,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_with
     let session_ids = session_store.create_session(&request).await?;
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-    let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+    let err = executor.provision_workspace(&mut internal.session, false).await.expect_err(
         "cross-environment dirty launch must fail closed without provider-native launcher",
     );
     let base_snapshot = internal
@@ -14897,7 +15001,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_with
     let session_ids = session_store.create_session(&request).await?;
     let mut internal = session_store.get_session(&session_ids[0]).await?.expect("session exists");
 
-    let err = executor.provision_workspace(&mut internal.session).await.expect_err(
+    let err = executor.provision_workspace(&mut internal.session, false).await.expect_err(
         "cross-environment dirty launch must fail closed without source-only delta applier",
     );
     let base_snapshot = internal
@@ -16215,9 +16319,12 @@ async fn test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach()
     let (executor, _store, session_id) =
         create_executor_session_with_status(SessionStatus::Running).await?;
     executor.stop_task(&session_id).await?;
-    let expired = tokio::time::Instant::now()
-        .checked_sub(UNDELIVERED_RECORDER_STOP_TTL + Duration::from_secs(1))
-        .expect("the host has been up longer than the bound");
+    let expired = KeptRecorderStop {
+        made_at: tokio::time::Instant::now()
+            .checked_sub(UNDELIVERED_RECORDER_STOP_TTL + Duration::from_secs(1))
+            .expect("the host has been up longer than the bound"),
+        made_at_ms: 0,
+    };
     executor
         .undelivered_recorder_stops
         .lock()
@@ -16244,6 +16351,187 @@ async fn test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach()
         !kept.contains_key("an-expired-session") && kept.contains_key(&session_id),
         "keeping a stop prunes the expired ones: {:?}",
         kept.keys().collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+/// A stop kept for a recorder that never attached reaches only the execution
+/// it was made for (`specs/Session-Activity-States.md` § "How an execution
+/// ends (operator decisions, 2026-11-12)").
+///
+/// The operator stops a session whose recorder has not attached; that
+/// recorder never does. Within the stop's bound a resume starts a new
+/// execution: it records its start in the session's log (the reservation's
+/// `resuming`, a delivery's `session_resumed`, a local fork's attempt-started
+/// marker) and its recorder attaches while the row still reads `stopped`, because
+/// the resume writes the row after that. The new recorder is not asked to
+/// stop. The row's status alone, which was the only check, let the stop
+/// through.
+///
+/// The stopped execution's own recorder still is asked when it attaches,
+/// even after appending its own `running` (a recorder's first connection
+/// sends its status), and when a local fork's attempt-launched marker for an
+/// attempt started before the stop follows the stop: neither is a resume's
+/// record of its start.
+///
+/// The store is the real `DatabaseSessionStore` on an in-memory database, and
+/// the recorder's sender is the channel the daemon's recording aggregator
+/// hands the executor (`attach_recorder_control`), as in
+/// `test_ni_m7_1_a_stop_before_the_recorder_attaches_reaches_it_on_attach`;
+/// no process is involved because the executor owns none for a CLI-launched
+/// session.
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_a_kept_stop_does_not_reach_a_resumed_execution_whose_recorder_attaches_first()
+-> anyhow::Result<()> {
+    let accepted = TaskManagerMessage::RecorderControlVerdict(
+        ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+    );
+    let stop = TaskManagerMessage::Signal(libc::SIGTERM as u32);
+    let now = || chrono::Utc::now().timestamp_millis() as u64;
+    // What a case appends to the log after the stop, at the given time.
+    type AppendedAt = fn(u64) -> Option<SessionEvent>;
+    // (case, what is appended after the stop, whether that is a resume)
+    let records: [(&str, AppendedAt, bool); 5] = [
+        (
+            "a reservation's resuming",
+            |at| Some(SessionEvent::status(SessionStatus::Resuming, at)),
+            true,
+        ),
+        (
+            "a delivery's session_resumed",
+            |at| {
+                Some(SessionEvent::session_resumed(
+                    ah_rest_api_contract::types::SessionDeliverer::System,
+                    at,
+                ))
+            },
+            true,
+        ),
+        (
+            "a local fork's attempt marker",
+            |at| {
+                Some(SessionEvent::orchestration(
+                    crate::session_delivery::RESUME_ATTEMPT_STARTED.to_string(),
+                    None,
+                    Some("generation-1".to_string()),
+                    None,
+                    at,
+                ))
+            },
+            true,
+        ),
+        // Not resumes: the stopped execution's recorder is still asked.
+        ("no resume", |_| None, false),
+        (
+            "the stopped execution's own running",
+            |at| Some(SessionEvent::status(SessionStatus::Running, at)),
+            false,
+        ),
+    ];
+    for (case, record, resumed) in records {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        executor.stop_task(&session_id).await?;
+        if let Some(event) = record(now()) {
+            store.add_session_event(&session_id, event).await?;
+        }
+        assert_eq!(
+            store.get_session(&session_id).await?.map(|session| session.session.status),
+            Some(SessionStatus::Stopped),
+            "vacuity: the row still holds the stop when the recorder attaches ({case})"
+        );
+
+        let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+        let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        executor
+            .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+            .await?;
+        assert_eq!(recorder.recv().await, Some(accepted.clone()), "{case}");
+        assert_eq!(
+            recorder.try_recv().ok(),
+            (!resumed).then(|| stop.clone()),
+            "the kept stop reaches the recorder only when no resume was recorded since ({case})"
+        );
+    }
+
+    // A resume recorded before the stop is an earlier execution's: the stop
+    // made after it is this execution's and is delivered.
+    let (executor, store, session_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::status(SessionStatus::Resuming, now().saturating_sub(5_000)),
+        )
+        .await?;
+    executor.stop_task(&session_id).await?;
+    let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+    let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+    executor
+        .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+        .await?;
+    assert_eq!(recorder.recv().await, Some(accepted.clone()));
+    assert_eq!(
+        recorder.try_recv().ok(),
+        Some(stop.clone()),
+        "a resume recorded before the stop does not keep it from its execution"
+    );
+
+    // A local fork's attempt-launched marker closes an attempt that started
+    // before the stop (its reservation and attempt-started marker precede
+    // it): appended when the launch returns, after a stop made while that
+    // execution was launching, it does not keep the stop from that
+    // execution's recorder.
+    let (executor, store, session_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    let started_at = now().saturating_sub(5_000);
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::status(SessionStatus::Resuming, started_at),
+        )
+        .await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::orchestration(
+                crate::session_delivery::RESUME_ATTEMPT_STARTED.to_string(),
+                None,
+                Some("generation-1".to_string()),
+                None,
+                started_at,
+            ),
+        )
+        .await?;
+    executor.stop_task(&session_id).await?;
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::orchestration(
+                crate::session_delivery::RESUME_ATTEMPT_LAUNCHED.to_string(),
+                None,
+                Some("generation-1".to_string()),
+                None,
+                now(),
+            ),
+        )
+        .await?;
+    let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+    let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+    executor
+        .attach_recorder_control(&test_claim(&session_id, &owner), sender, None)
+        .await?;
+    assert_eq!(recorder.recv().await, Some(accepted));
+    assert_eq!(
+        recorder.try_recv().ok(),
+        Some(stop),
+        "an attempt-launched marker after the stop is not a new execution's start"
     );
     Ok(())
 }

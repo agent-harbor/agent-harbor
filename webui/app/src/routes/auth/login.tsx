@@ -8,19 +8,23 @@
  * capability: in local/OSS mode it renders the UpgradeCTA, and in commercial
  * mode it renders the real `LoginPage` from the platform submodule (resolved via
  * the always-present `@agent-harbor/platform-contract/auth` seam). The shell
- * owns only the host wiring — it injects the cookie-session-aware `apiClient`,
- * the router `navigate`, and the query accessor; all form/state/transport logic
- * lives in the platform page + viewmodel.
+ * owns only the host wiring — the account calls (`useAuthPageServices`, the
+ * cookie-session-aware `apiClient` live), the router `navigate` and the query
+ * accessor; the page is pages/auth/AuthFormPageView, and all
+ * form/state/transport logic lives in the platform page + viewmodel. The
+ * platform submodule's stories import this module's default export.
  */
 
 import { Title } from '@solidjs/meta';
 import { useNavigate, useSearchParams } from '@solidjs/router';
-import { LoginPage } from '@agent-harbor/platform-contract/auth';
-import { apiClient } from '~/lib/api';
-import { PlatformOnly } from '~/components/platform/PlatformOnly';
-import { resolvePostLoginTarget } from '~/lib/auth-redirect';
 
-function LoginForm() {
+import { resyncAccountTheme } from '~/contexts/ThemeContext';
+import { resolvePostLoginTarget } from '~/lib/auth-redirect';
+import { AuthFormPageView } from '~/pages/auth/AuthFormPageView';
+import { createAuthFormPageVM } from '~/pages/auth/auth-form-page-vm';
+import { useAuthPageServices } from '~/pages/auth/services-context';
+
+export default function LoginRoute() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const getParam = (key: string) => {
@@ -32,18 +36,21 @@ function LoginForm() {
   // page's plain dashboard default (so the invite flow keeps priority) and only
   // when it names a same-document path (so `next` cannot become an open
   // redirect).
-  const navigateAfterLogin = (path: string, options?: { replace?: boolean }) =>
-    navigate(resolvePostLoginTarget(path, getParam('next')), options);
-  return <LoginPage api={apiClient} navigate={navigateAfterLogin} getParam={getParam} />;
-}
-
-export default function LoginRoute() {
+  const vm = createAuthFormPageVM(useAuthPageServices(), {
+    kind: 'login',
+    // Signing in is a navigation inside the app, not a load: read the account's
+    // theme again, so the one chosen on another surface is shown (Themes.md
+    // THM-8b).
+    navigate: (path, options) => {
+      void resyncAccountTheme();
+      navigate(resolvePostLoginTarget(path, getParam('next')), options);
+    },
+    getParam,
+  });
   return (
     <>
       <Title>Sign In - Agent Harbor</Title>
-      <PlatformOnly feature="auth" featureLabel="Authentication">
-        <LoginForm />
-      </PlatformOnly>
+      <AuthFormPageView vm={vm} />
     </>
   );
 }

@@ -444,9 +444,9 @@ class ProofValidator:
         }
 
     def validate_package_build_artifacts(self) -> None:
-        packages = ["agent-harbor-fs", "agent-harbor-cli"]
-        if self.spec.ai_tools:
-            packages.append("agent-harbor-ai-tools")
+        # agent-harbor depends on both components at its own version, so
+        # every harness builds the three (BPP-M2p, PKG-AREQ10).
+        packages = ["agent-harbor-fs", "agent-harbor-ai-tools", "agent-harbor"]
         for package in packages:
             for version in [self.version_n, self.version_n_plus_one]:
                 if version:
@@ -454,10 +454,10 @@ class ProofValidator:
                     self.require_file(f"{package}-{version}.nfpm.yaml", nonempty=True)
 
         if self.spec.family == "pacman":
-            self.require_file("agent-harbor-cli-n.INSTALL", nonempty=True)
-            self.require_file("agent-harbor-cli-n-plus-one.INSTALL", nonempty=True)
-            self.require_file("agent-harbor-cli-n.pkg-files.txt", nonempty=True)
-            self.require_file("agent-harbor-cli-n-plus-one.pkg-files.txt", nonempty=True)
+            self.require_file("agent-harbor-n.INSTALL", nonempty=True)
+            self.require_file("agent-harbor-n-plus-one.INSTALL", nonempty=True)
+            self.require_file("agent-harbor-n.pkg-files.txt", nonempty=True)
+            self.require_file("agent-harbor-n-plus-one.pkg-files.txt", nonempty=True)
             if self.spec.ai_tools:
                 self.require_file("agent-harbor-ai-tools-n.INSTALL", nonempty=True)
                 self.require_file("agent-harbor-ai-tools-n-plus-one.INSTALL", nonempty=True)

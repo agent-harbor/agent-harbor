@@ -26,7 +26,7 @@ import {
   type BackedOffPoll,
 } from '../lib/backed-off-poll';
 import { apiClient } from '~/lib/api';
-import { LoginRequestVM } from '~/viewmodel/login-request-vm';
+import { LoginRequestVM } from '@agent-harbor/webui-shared/viewmodel/login-request-vm';
 import type { LoginRequest, LoginStatus, TransitionLoginRequest } from '@agent-harbor/rest-client';
 
 export interface UseLoginRequestsOptions {

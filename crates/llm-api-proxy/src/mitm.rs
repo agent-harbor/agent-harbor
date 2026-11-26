@@ -548,6 +548,11 @@ pub struct MitmCapture {
     /// (LRC-AREQ1): the role hints and the request id, the usage windows.
     /// Empty where no live exchange was seen.
     pub usage_headers: UsageHeaders,
+    /// The answer was made by the proxy, not the upstream
+    /// ([`ReplayDecision::Answer`]): the usage metrics do not count it as an
+    /// upstream response (`specs/Remote-LLM-Proxy-Usage-Metrics.md`
+    /// RUM-AREQ2). Nothing else reads it.
+    pub local_answer: bool,
 }
 
 /// The headers of one exchange its usage record needs
@@ -1761,6 +1766,52 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
         _detour: Option<&str>,
     ) {
     }
+
+    /// The account an attempt is sent on (`detour`, else the connection's
+    /// own), read before [`UpstreamRequestHooks::replay_decision`] runs: a
+    /// decision can switch the connection to another account, and the fault
+    /// is still the attempt's. The default has none.
+    fn attempt_account(&self, _detour: Option<&str>) -> Option<AttemptAccount> {
+        None
+    }
+
+    /// Observe one inference fault answer that
+    /// [`UpstreamRequestHooks::replay_decision`] replayed, detoured or
+    /// answered locally, so never reached the agent: an upstream response
+    /// all the same, counted by the usage metrics under `attempt`, the
+    /// account it was sent on ([`UpstreamRequestHooks::attempt_account`],
+    /// `specs/Remote-LLM-Proxy-Usage-Metrics.md` RUM-AREQ2). Must not block.
+    /// The default records nothing.
+    fn record_replayed_fault(
+        &self,
+        _origin_host: &str,
+        _path: &str,
+        _status: u16,
+        _request_body: &[u8],
+        _attempt: Option<&AttemptAccount>,
+    ) {
+    }
+}
+
+/// The account one upstream attempt was sent on
+/// ([`UpstreamRequestHooks::attempt_account`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptAccount {
+    /// The account's agent (`cli_arg` spelling).
+    pub agent: String,
+    /// The account name.
+    pub account: String,
+}
+
+/// Marks a [`reqwest::Response`] made by [`LocalAnswer::into_response`], so
+/// the exchange's capture says it is not an upstream answer
+/// ([`MitmCapture::local_answer`]).
+#[derive(Debug, Clone, Copy)]
+struct LocalAnswerMark;
+
+/// Whether `response` is a local answer ([`LocalAnswerMark`]).
+fn is_local_answer(response: &reqwest::Response) -> bool {
+    response.extensions().get::<LocalAnswerMark>().is_some()
 }
 
 /// What one request's attempts so far did, for
@@ -1865,6 +1916,7 @@ impl LocalAnswer {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static(self.content_type),
         );
+        built.extensions_mut().insert(LocalAnswerMark);
         Ok(reqwest::Response::from(built))
     }
 }
@@ -1872,6 +1924,59 @@ impl LocalAnswer {
 #[cfg(test)]
 mod local_answer_tests {
     use super::*;
+
+    /// A local answer is marked as one, so its capture says it is not an
+    /// upstream response (RUM-AREQ2); an upstream-shaped response is not.
+    #[test]
+    fn a_local_answer_is_marked_and_an_upstream_one_is_not() {
+        let local = LocalAnswer {
+            status: 503,
+            content_type: "application/json",
+            body: b"{}".to_vec(),
+        }
+        .into_response()
+        .expect("response");
+        assert!(is_local_answer(&local));
+        let upstream = reqwest::Response::from(http::Response::new(reqwest::Body::from("{}")));
+        assert!(!is_local_answer(&upstream));
+    }
+
+    /// The usage feed reads `MitmCapture`, and `local_answer` must not move it
+    /// by a byte: the record it builds for an exchange is the same whether
+    /// the answer was local or not (EWS12; the field is the usage metrics').
+    #[test]
+    fn the_usage_feed_record_ignores_local_answer() {
+        let request = br#"{"model":"claude-sonnet-4-5","messages":[]}"#;
+        let response = br#"{"id":"msg_1","usage":{"input_tokens":12,"output_tokens":7}}"#;
+        let upstream = MitmCapture {
+            origin_host: "api.anthropic.com".to_string(),
+            upstream_url: "https://api.anthropic.com/v1/messages".to_string(),
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            status: 503,
+            request_body_bytes: request.len(),
+            response_body_bytes: response.len(),
+            timing: RequestTiming::default(),
+            usage_headers: UsageHeaders::default(),
+            local_answer: false,
+        };
+        let local = MitmCapture {
+            local_answer: true,
+            ..upstream.clone()
+        };
+        // The record's receipt time is the clock's, not the capture's.
+        let fed = |capture: &MitmCapture| LlmApiCallData {
+            received_at_ns: 0,
+            ..llm_api_call_data(capture, request, response)
+        };
+        assert_eq!(fed(&upstream), fed(&local));
+        // Vacuity guard: the record does read the capture.
+        let other_host = MitmCapture {
+            origin_host: "api.openai.com".to_string(),
+            ..upstream.clone()
+        };
+        assert_ne!(fed(&upstream), fed(&other_host));
+    }
 
     /// The M1 answer reaches the agent exactly: its status, its body and a
     /// JSON content type, and no `Retry-After` (the agent's own back-off
@@ -2033,6 +2138,7 @@ async fn send_upstream_with_replays(
         // answer that is replayed ever reaches the agent; an answer that is
         // not a fault (a streaming `200`) never gets here.
         let (response, body) = buffer_fault_body(response).await?;
+        let attempt = hooks.attempt_account(history.detour.as_deref());
         let decision = match &body {
             Some(body) => {
                 if history.request_fingerprint.is_none() {
@@ -2045,6 +2151,25 @@ async fn send_upstream_with_replays(
             }
             None => ReplayDecision::PassOn,
         };
+        // A fault that does not reach the agent (replayed, detoured, or
+        // answered locally) is still one upstream response of the attempt's
+        // account; an answer passed on is counted where it is relayed. Only
+        // inference requests, as there (`publish_usage`).
+        if matches!(
+            decision,
+            ReplayDecision::Replay { .. }
+                | ReplayDecision::Detour { .. }
+                | ReplayDecision::Answer(_)
+        ) && is_known_llm_inference_endpoint(origin_host, method, upstream_url.path())
+        {
+            hooks.record_replayed_fault(
+                origin_host,
+                upstream_url.path(),
+                status,
+                request_body,
+                attempt.as_ref(),
+            );
+        }
         let (after, detour) = match decision {
             ReplayDecision::Replay { after } => (after, None),
             ReplayDecision::Detour { account } => (std::time::Duration::ZERO, Some(account)),
@@ -3388,6 +3513,8 @@ where
             return Ok(());
         }
     };
+    // A proxy-made answer is not an upstream response (RUM-AREQ2).
+    let local_answer = is_local_answer(&response);
     let status = response.status();
     let headers = response.headers().clone();
     // Account Limits Dashboard AL2: the limit headers of every response,
@@ -3448,6 +3575,7 @@ where
             first_usage_at_ns,
         },
         usage_headers: UsageHeaders::keep(&request.headers, &owned_header_pairs(&headers)),
+        local_answer,
     };
     finish_mitm_llm_span(
         &context,
@@ -3855,6 +3983,8 @@ async fn handle_h2_request(
             return Ok(());
         }
     };
+    // A proxy-made answer is not an upstream response (RUM-AREQ2).
+    let local_answer = is_local_answer(&response);
     let status = response.status();
     let headers = response.headers().clone();
     // Account Limits Dashboard AL2: the limit headers of every response,
@@ -3920,6 +4050,7 @@ async fn handle_h2_request(
             first_usage_at_ns,
         },
         usage_headers: UsageHeaders::keep(&request_headers, &owned_header_pairs(&headers)),
+        local_answer,
     };
     finish_mitm_llm_span(
         &context,
@@ -4541,6 +4672,7 @@ where
                                     first_usage_at_ns: finished_at_ns,
                                 },
                                 usage_headers: ws_usage_headers.clone(),
+                                local_answer: false,
                             }
                         });
                         if let Some(capture) = &turn_capture {
@@ -4682,6 +4814,7 @@ where
         // window, so timing defaults to zero.
         timing: RequestTiming::default(),
         usage_headers: UsageHeaders::default(),
+        local_answer: false,
     };
     publish_capture(&context, &capture, None);
     Ok(())
@@ -5015,6 +5148,7 @@ fn emit_websocket_llm_api_call(
         // (the exchange is a long-lived stream), so timing defaults to zero.
         timing: RequestTiming::default(),
         usage_headers: UsageHeaders::default(),
+        local_answer: false,
     };
     let mut call =
         llm_api_call_data_with(&capture, request_summary, response_summary, cost_capture);
@@ -5408,6 +5542,15 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
     if grok_inference_host && grok_openai_compatible_inference_path(&path) {
         return true;
     }
+    // MiniMax's Anthropic-compatible API mounts the Messages route under
+    // `/anthropic` (base URL `https://api.minimax.io/anthropic`, China
+    // `https://api.minimaxi.com/anthropic`), so MiniMax Code's Token Plan turns
+    // POST `/anthropic/v1/messages`; its OpenAI-compatible `/v1` routes already
+    // match above. specs/3rd-Party-Agents/MiniMax-Code.md § Credential
+    // switching; https://platform.minimax.io/docs/token-plan/claude-code
+    if minimax_api_host(&host) && path == "/anthropic/v1/messages" {
+        return true;
+    }
     if host == "chatgpt.com" && path.contains("/backend-api/codex/responses") {
         return true;
     }
@@ -5437,6 +5580,12 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
         return path.starts_with("/aiserver.v1.") || path.starts_with("/agent.v1.");
     }
     false
+}
+
+/// MiniMax's model API hosts (global and China), the hosts MiniMax Code's
+/// provider table routes (`ah_domain_types` `AgentSoftware::provider_model`).
+fn minimax_api_host(host: &str) -> bool {
+    matches!(host, "api.minimax.io" | "api.minimaxi.com")
 }
 
 fn grok_openai_compatible_inference_path(path: &str) -> bool {
@@ -7257,6 +7406,7 @@ async fn warm_feed_turn(
             first_usage_at_ns: 0,
         },
         usage_headers: UsageHeaders::keep(&agent_headers, &owned_header_pairs(&answer_headers)),
+        local_answer: false,
     };
     publish_capture(context, &capture, detour.as_deref());
     publish_usage(context, true, &capture, &body, &answer, detour.as_deref());
@@ -7901,6 +8051,7 @@ pub(crate) fn llm_api_call_for_exchange(
         response_body_bytes: response_body.len(),
         timing: RequestTiming::default(),
         usage_headers: UsageHeaders::default(),
+        local_answer: false,
     };
     llm_api_call_data_with(&capture, request_body, response_body, None)
 }
@@ -11454,6 +11605,7 @@ mod tests {
             response_body_bytes: 0,
             timing: RequestTiming::default(),
             usage_headers: UsageHeaders::default(),
+            local_answer: false,
         }
     }
 
@@ -11477,6 +11629,7 @@ mod tests {
         ];
         let capture = MitmCapture {
             usage_headers: UsageHeaders::keep(&request_headers, &response_headers),
+            local_answer: false,
             ..test_capture()
         };
         assert_eq!(capture.usage_headers.request.len(), 1);
@@ -12056,6 +12209,40 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
             "cli-chat-proxy.grok.com",
             "GET",
             "/v1/models"
+        ));
+    }
+
+    #[test]
+    fn inference_classifier_recognizes_minimax_anthropic_endpoints() {
+        for host in ["api.minimax.io", "api.minimaxi.com"] {
+            for path in ["/anthropic/v1/messages", "/v1/chat/completions"] {
+                assert!(
+                    is_known_llm_inference_endpoint(host, "POST", path),
+                    "{host} {path} should be classified as MiniMax inference"
+                );
+            }
+            assert!(!is_known_llm_inference_endpoint(
+                host,
+                "GET",
+                "/anthropic/v1/messages"
+            ));
+            assert!(!is_known_llm_inference_endpoint(
+                host,
+                "POST",
+                "/anthropic/v1/models"
+            ));
+        }
+        // The `/anthropic` prefix is MiniMax's mount, not a generic one.
+        assert!(!is_known_llm_inference_endpoint(
+            "api.example.com",
+            "POST",
+            "/anthropic/v1/messages"
+        ));
+        // Account and agent-service hosts are forwarded, never inference.
+        assert!(!is_known_llm_inference_endpoint(
+            "account.minimax.io",
+            "POST",
+            "/anthropic/v1/messages"
         ));
     }
 

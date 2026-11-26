@@ -422,6 +422,7 @@ ah-activation-store = { workspace = true }
 # tool call's arguments (`ah_active_proxy::shield::contains_token`). Default
 # features only; `llm-api-proxy`, which ah-cli already links, links it too.
 ah-active-proxy = { workspace = true }
+ah-memory-guard = { workspace = true }
 
 # UI and TUI dependencies
 ah-agent-activity = { workspace = true }
@@ -451,6 +452,9 @@ ah-bot-manager = { workspace = true }
 # outbox and sender run the client runtime (`breakage_reports_cmd`).
 ah-breakage-report = { workspace = true, features = ["client"] }
 ah-browser-detect = { workspace = true }
+# `ah cloud list|status|log|send`: the cloud-session API client and state
+# mapping (specs/3rd-Party-Agents/Claude-Code-Web.md § Commands).
+ah-claude-cloud = { workspace = true }
 # BI2 — `ah server bootstrap-from-carrier` reads the canonical
 # `BootstrapPayload` shape and reuses the NoCloud ISO parser.
 ah-cloud-bootstrap = { workspace = true }
@@ -505,12 +509,17 @@ ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 # WA2: the plain Git project materializer `ah` serves as its built-in
 # `plain-git` (`ah __project-materializer plain-git`).
 ah-git-materializer = { workspace = true }
+# `ah workspace repos` shows remote URLs with their user info removed.
+ah-git-remote-identity = { workspace = true }
 # `ah agent evidence show` reads the Anti-Halting Monitor's persisted
 # `HangEvidenceBundle` (Agent Notification Channel M7, class 1).
 ah-hang-diag = { workspace = true }
 # SDS9: `ah history sync` reports and the Apple Messages store reader.
 ah-history-adapters = { workspace = true }
+# The runtime builder (named threads, bounded blocking pool; HHP-M1).
+ah-hub-metrics = { workspace = true }
 ah-identity-provider = { workspace = true, features = ["spiffe", "vault"] }
+ah-intents = { workspace = true }
 ah-ipc = { workspace = true }
 # SDS21: `ah health` reports the Tier-1 key-custody protection level and the
 # budget it tightens to (`health::key_custody`).
@@ -523,6 +532,8 @@ ah-llm-traffic = { workspace = true }
 ah-llm-usage = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+# BPP-M4 (c): `ah system check-macos-install`.
+ah-macos-install-check = { workspace = true }
 # Credential-Automation M23 part T2B: the setup agent's `LlmSetupPolicy` reads
 # chat-completions answers with the helper `HttpManagerLlm` uses
 # (`ah_manager_agent::openai_chat`); already linked through ah-rest-server.
@@ -557,6 +568,7 @@ ah-project-materializer = { workspace = true }
 # Session prompt assembly (base prompt, role prompt, `[[prompt_fragments]]`),
 # shared with the REST server (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }
+ah-unix-image = { workspace = true }
 
 # HTTP client
 ah-proxy-ca-custody = { workspace = true }
@@ -568,6 +580,10 @@ ah-remote-exec = { workspace = true }
 ah-remote-session = { workspace = true }
 ah-repo = { workspace = true }
 ah-repo-providers = { workspace = true }
+# RSF-M1 stage 4: `ah workspace repos` derives a checkout remote's identity as
+# the repository state fetcher does and reads its model; the daemon applies the
+# `[repository-fetcher]` section to the fetcher's typed configuration.
+ah-repository-fetcher = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-mock-client = { workspace = true }
@@ -583,6 +599,8 @@ ah-scheduled-tasks-runtime = { workspace = true }
 # SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
 # CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
 ah-screen-activity = { workspace = true }
+# CRED-AREQ11: every prompt that reads a secret (no echo on a terminal).
+ah-secret-prompt = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-server = { workspace = true }
 ah-snapshot-service = { workspace = true }

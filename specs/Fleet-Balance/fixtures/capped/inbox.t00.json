@@ -1,0 +1,39 @@
+{
+  "items": [
+    {
+      "id": "inbox-sim-0032",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0032",
+        "title": "Fix the flaky sync test",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 1,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:56:39Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0043",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0043",
+        "title": "Port the parser to the new API",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 2,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:59:30Z",
+      "question": "Which of the two approaches should I take?"
+    }
+  ],
+  "generatedAt": "2026-11-24T11:00:00Z"
+}

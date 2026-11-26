@@ -434,8 +434,9 @@ async fn session_channel(session_id: &str) -> Option<ProgressChannel> {
     .await
 }
 
-/// How long the sweep at `ah` startup may spend. Every `ah` invocation runs
-/// it, so it is bounded to what a user cannot notice.
+/// How long the sweep at `ah` startup may spend, when it is due
+/// ([`reap_orphaned_processes_if_due`]). A user may be waiting on the `ah`
+/// that runs it, so it is bounded to what a user cannot notice.
 ///
 /// This is a **wall-clock** bound, not a start-work one: the sweep clamps
 /// every wait inside it to what is left of the budget, so the worst case an
@@ -457,14 +458,80 @@ pub const SESSION_START_REAP_BUDGET: std::time::Duration =
 /// Reap the processes a crashed Agent Harbor left behind, spending at most
 /// `budget` (`ah_background_proc::reap_orphaned_leases`).
 ///
-/// Called at `ah` startup and at session initialization — the entry points
-/// `specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees" item 3 names,
-/// the third (daemon startup) being an `ah` invocation itself. It is safe to
+/// Called at session initialization, unconditionally; `ah` startup runs
+/// [`reap_orphaned_processes_if_due`] and the daemon
+/// [`spawn_daemon_lease_sweeper`] — the three entry points
+/// `specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees" item 3 names.
+/// It is safe to
 /// run concurrently from several `ah` processes: each lease is reaped under
 /// an exclusive lock, and one already held is left to whoever holds it.
 #[cfg(unix)]
 pub fn reap_orphaned_processes(budget: std::time::Duration) {
-    let report = ah_background_proc::reap_orphaned_leases(budget);
+    log_reap_report(&ah_background_proc::reap_orphaned_leases(budget));
+}
+
+/// The sweep at `ah` startup: [`reap_orphaned_processes`] with
+/// [`CLI_STARTUP_REAP_BUDGET`], but only when nothing swept the lease
+/// directory within [`ah_background_proc::SWEEP_INTERVAL`]
+/// (`ah_background_proc::reap_orphaned_leases_if_due`). The per-user daemon
+/// sweeps every [`ah_background_proc::DAEMON_SWEEP_PERIOD`]
+/// ([`spawn_daemon_lease_sweeper`]), so while it runs this costs one `stat`;
+/// without it, the processes of the host sweep at most once per interval
+/// between them (`specs/Auto-Daemonization.md` R5).
+#[cfg(unix)]
+pub fn reap_orphaned_processes_if_due() {
+    if let Some(report) = ah_background_proc::reap_orphaned_leases_if_due(
+        ah_background_proc::SWEEP_INTERVAL,
+        CLI_STARTUP_REAP_BUDGET,
+    ) {
+        log_reap_report(&report);
+    }
+}
+
+/// How long one of the daemon's periodic sweeps may spend. It runs on the
+/// daemon's blocking pool, where nobody waits on it, so it gets the
+/// session-start budget: a backlog of crashed sessions is cleared in one
+/// period rather than a quarter-second at a time.
+#[cfg(unix)]
+pub const DAEMON_REAP_BUDGET: std::time::Duration = ah_background_proc::SESSION_START_REAP_BUDGET;
+
+/// The daemon's crash-recovery sweep: one at once, then one every
+/// [`ah_background_proc::DAEMON_SWEEP_PERIOD`], each stamping the lease
+/// directory so that no short-lived `ah` sweeps it again
+/// ([`reap_orphaned_processes_if_due`]). The sweep is the spec's "daemon
+/// startup" entry point (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
+/// Guarantees" item 3), now also periodic. The daemon descends from no
+/// session, so it never has to leave a lease for another sweeper because
+/// the lease's tree is its own ancestry.
+#[cfg(unix)]
+pub fn spawn_daemon_lease_sweeper() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async {
+        let mut tick = tokio::time::interval(ah_background_proc::DAEMON_SWEEP_PERIOD);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            match tokio::task::spawn_blocking(|| {
+                ah_background_proc::reap_orphaned_leases_and_stamp(DAEMON_REAP_BUDGET)
+            })
+            .await
+            {
+                Ok(Some(report)) => log_reap_report(&report),
+                // Another process is sweeping (and stamps), or there is no
+                // lease directory yet.
+                Ok(None) => {}
+                Err(error) => warn!(
+                    component = "ah-cli",
+                    operation = "live_anti_halting",
+                    "the daemon's crash-recovery sweep did not finish: {error}"
+                ),
+            }
+        }
+    })
+}
+
+/// Log what a sweep did, when it did anything.
+#[cfg(unix)]
+fn log_reap_report(report: &ah_background_proc::ReapReport) {
     if report.reaped == 0
         && report.processes_terminated == 0
         && report.owners_unreadable == 0

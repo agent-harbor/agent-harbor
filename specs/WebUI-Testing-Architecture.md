@@ -1,5 +1,7 @@
 # WebUI Testing Architecture
 
+<!-- cspell:words lightbox -->
+
 ## Overview
 
 The Agent Harbor WebUI uses a multi-layered testing strategy with MVVM architecture, Effect.ts for side effects, a programmable mock server for E2E tests, and Storybook for component-level visual snapshot testing. This document describes the testing architecture, best practices, and how to write effective tests.
@@ -262,16 +264,69 @@ export const getSaveStatusDisplay = (status: SaveStatusType): SaveStatusDisplay 
 
 The `viewmodel/` directory already contains pure ViewModels following this pattern:
 
-| ViewModel                  | File                                       | Purpose                                             |
-| -------------------------- | ------------------------------------------ | --------------------------------------------------- |
-| `ContextWindowIndicatorVM` | `viewmodel/context-window-indicator-vm.ts` | Token usage percentage, usage level enum, cost data |
-| `MessageComposerVM`        | `viewmodel/message-composer-vm.ts`         | Message input validation, submit state              |
-| `ResponseStreamingVM`      | `viewmodel/response-streaming-vm.ts`       | Streaming response display state                    |
-| `FileContextSelectorVM`    | `viewmodel/file-context-selector-vm.ts`    | File attachment selection state                     |
-| `ToolConfigurationVM`      | `viewmodel/tool-configuration-vm.ts`       | Tool panel configuration state                      |
-| `DraftCardVM`              | `viewmodel/draft-card-vm.ts`               | Draft save status enum, validation, prompt state    |
+| ViewModel               | File                                    | Purpose                                          |
+| ----------------------- | --------------------------------------- | ------------------------------------------------ |
+| `AutocompleteVM`        | `viewmodel/autocomplete-vm.ts`          | The composer's completion by mode (WAC-AREQ1..8) |
+| `FileContextSelectorVM` | `viewmodel/file-context-selector-vm.ts` | File attachment selection state                  |
+| `ToolConfigurationVM`   | `viewmodel/tool-configuration-vm.ts`    | Tool panel configuration state                   |
+| `DraftCardVM`           | `viewmodel/draft-card-vm.ts`            | Draft save status enum, validation, prompt state |
 
 Each has unit tests in `viewmodel/__tests__/` that verify state transitions with no browser or DOM.
+(`ContextWindowIndicatorVM` and `ResponseStreamingVM` were removed on
+2026-11-24 with the components they served: the card's context pie and the
+activity feed replaced them.)
+
+The page ViewModels live with their page under `pages/`: the task details
+page (`createTaskDetailsPageVM`), home and conversation
+(`createHomePageVM`), dashboard (`createDashboardPageVM`), workspace index
+(`createWorkspaceIndexPageVM`), LLM traffic, arena (`createArenaPageVM`),
+leaderboard (`createLeaderboardPageVM`), Settings (`createSettingsPageVM`),
+`/changes` (`createChangesPageVM`), sign-out (`createSignOutPageVM`) and
+the hosted auth pages (`createDeviceVerificationPageVM`,
+`createInviteAcceptPageVM`, `createVerifyEmailPageVM`) and the admin
+dashboard (`createAdminDashboardPageVM`) and the global Analytics page
+(`createAnalyticsPageVM`, whose plugin panels take a stand-in plugin-host
+transport in stories, `stand-ins/plugins.ts`), the org chart (`OrgChartVM`,
+given its services through `useOrgChartPageServices`), Marketplace
+(`createMarketplacePageVM`, `stand-ins/marketplace.ts`), Plan
+(`createPlanPageVM`; its one service, task creation, comes through
+`usePlanTaskCreation`), Scheduled Tasks (`createScheduledTasksPageVM` for
+the list, `createScheduledTaskPageVM` for one task, over
+`stand-ins/scheduled-tasks.ts`), Session Analytics
+(`createSessionAnalyticsPageVM`, the scope tiers over
+`createStandInSessionAnalyticsServices` in `stand-ins/analytics.ts`), the
+data-source audit (`createDataSourceAuditPageVM`, over
+`stand-ins/data-source-audit.ts`), onboarding (`createOnboardingPageVM`:
+what the platform's wizard is handed, over `stand-ins/onboarding.ts`) and
+the read-only shared-session page
+(`createSharedSessionPageVM`: the session stream and the recording boundary,
+over `stand-ins/shared-session.ts`); each has a `services.ts`, a
+`live-services.ts` and a `services-context.tsx` through which a route gets
+its services, and its stand-in in `stand-ins/`. The other storied admin and portal pages
+(tenants, audit logs; the portal dashboard, API keys, documentation,
+support) are page Views over components that read the admin or portal API
+through `AdminApiProvider` / `PortalApiProvider` (`services/*/context.tsx`),
+which a story fills with `stand-ins/admin.ts` and `stand-ins/portal.ts`. The
+platform's admin pages (customers, a customer, the executor fleet, revenue)
+are page Views over the `@agent-harbor/platform-contract/admin` pages, given
+the admin calls through `useAdminPlatformApi`
+(`pages/admin/platform-services-context.tsx`); a story gives them
+`createStandInAdminPlatformApi` (`stand-ins/admin.ts`), and without the
+platform submodule they show the contract's notice. The portal's platform
+pages (billing and the other organization pages) are page Views over page
+ViewModels handed the platform-contract page's calls and the viewer's
+organization, through `usePortalPlatformServices`
+(`pages/portal/platform-services-context.tsx`, `stand-ins/portal-platform.ts`
+in stories); a viewer in no organization sees `NoOrganization`. The hosted account
+forms (sign-in, sign-up, password reset) are one page View,
+`AuthFormPageView` over `createAuthFormPageVM`, over the platform's forms
+behind the `@agent-harbor/platform-contract/auth` seam, given the account
+calls through the auth page services (`api`, `stand-ins/auth.ts` in
+stories). The hub's own sign-in pages (`/auth/password`, `/auth/passkey`)
+are `PasswordSignInPageView` and `PasskeySignInPageView` over their page
+ViewModels, given the hub's sign-in endpoints, WebAuthn and the page's
+address through `useSignInPageServices` (`stand-ins/sign-in.ts` in the
+`Pages/Sign In` stories).
 
 ### Components Needing ViewModel Extraction
 
@@ -335,17 +390,46 @@ ViewModel object, a layout or a variant of a component.
 - _Rationale:_ the operator's clarification above. A story that supplies its
   own ViewModel state or layout is a second implementation of the UI, the drift
   WTA-AREQ3 to WTA-AREQ7 exist to prevent.
-- _Design:_ for a page, the stand-in is the page's `mock-services.ts`
-  (WTA-AREQ3, WTA-AREQ5; today `stories/pages/task-details-mock-services.ts`
-  and `stories/pages/dashboard-mock-services.ts`), its parameters the page
-  fixture. For a component with a ViewModel, the story builds the production
+- _Design:_ the stand-ins live in one place, `webui/app/src/stand-ins/`, one
+  module per service domain (the task details page, the dashboard, the home
+  API, the sidebar, the changes sidebar, the workspace index, workspaces,
+  inbox, search, the LLM traffic scenarios, the platform capabilities); its
+  `index.ts` names them and `standInServices` puts a page's bundle under the
+  selected network profile (WTA-AREQ12). A page story frames its page with
+  `stories/app-page-frame.tsx` (`AppPageFrame`): the shell's View,
+  `AppShellView` (`components/layout/AppShell.tsx`), over the stand-in
+  workspace switcher, search, inbox, sidebar and executor summary (the one
+  service the bar's executor button and the sidebar's fleet pulse both
+  read, `stand-ins/executors.ts`), the very frame `AppShell` gives the live
+  routes over the live ones. The page-stories smoke test
+  (`stories/__tests__/page-stories-smoke.test.tsx`) fails a page story that
+  makes any request (fetch, EventSource or WebSocket), frame included. The bar stories (`Shell/Top bar`) are the task details and
+  home pages in one state of their bars, not bars assembled by the story. For a page, the stand-in is the
+  page's module (WTA-AREQ3, WTA-AREQ5; `stand-ins/task-details.ts`,
+  `stand-ins/dashboard.ts`), its parameters the page fixture. Recorded and
+  synthetic data stay in `webui/app/src/stories/fixtures/`. No route or entry
+  reaches a stand-in (`webui/app/src/architecture/stand-in-imports.test.ts`). For a component with a ViewModel, the story builds the production
   ViewModel over the component's stand-in services. The component stories that
   pass a ViewModel literal as `args.vm` (§ Writing Storybook Stories) predate
   this requirement and migrate to it.
 - _Observed:_ for pages, `webui/app/src/architecture/page-architecture.test.ts`
   (WTA-AREQ6 rule 3: a page story renders the production page View and defines
   no component of its own) and the parity tests of WTA-AREQ7. Component
-  stories are not checked yet.
+  stories: the same test's rule 6 (`checkComponentStory` in
+  `page-architecture-rules.ts`) flags a story file that hand-writes a
+  ViewModel (an object literal typed, cast or `satisfies` as a `*VM` /
+  `*ViewModel`, or a `vm` argument or prop given an object literal) or that
+  takes its data from neither a stand-in module (`stand-ins/`, or the story
+  frame over them) nor a production ViewModel factory (`create…VM`,
+  `build…VM`). A presentational component (its props its whole interface,
+  no ViewModel or service behind it: an icon, a tooltip, a toast, a chip;
+  `PRESENTATIONAL_COMPONENTS`) passes its props. The files that break it
+  today are the allowlist's `componentStory` entry, which only shrinks; a
+  file leaves it by building over the stand-ins, or is dropped when a page
+  story already shows its states (`Sign In/Password` became `Pages/Sign In`
+  states, `Onboarding/OnboardingThemeStep` became `Pages/Welcome`, and the progress
+  viewer's story became the `Pages/TaskDetails` stories Pie Popup and Pie
+  Popup Sessions).
 
 #### WTA-AREQ11: Every interaction on a story works as it does in the product
 
@@ -363,11 +447,29 @@ reads return), so a click or an edit behaves as it would in the product.
   reviewed.
 - _Design:_ a stand-in that rejects an operation as not provided is a defect to
   fix by implementing the operation, not an accepted gap. The rejection that
-  `stories/pages/task-details-mock-services.ts` raises for an unanswered call
+  `stand-ins/task-details.ts` raises for an unanswered call
   ("is not provided by this fixture") stays as the detector that makes such a
   defect loud.
+  ☐ Amended (operator, 2026-11-19): "More of the stand-in services should be
+  developed, so StoryBook can simulate every single interaction the user can
+  perform with the interface without ever injecting hard-coded content into the
+  production views or viewmodels." Production Views and ViewModels contain no
+  demo or sample content (no fixture text, no sample AREQs, no placeholder
+  branch names); everything a story shows comes from its stand-ins. The
+  interactions this covers on the home and task-details pages include, at
+  least: search completion, sub-tree collapse in the sidebar, the progress
+  popup's copy, answering a question (a feedback request; success and
+  failure), paging many questions, the full-screen view, the model dialog,
+  the halts and changes counts, the filters of each section, the inbox's Next
+  in inbox and Alt+[, every status-bar hint as a button,
+  a comment on a selection and an inline AREQ edit
+  ([WebUI-PRD.md → Home](WebUI-PRD.md#home-the-conversation-page),
+  [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md) TDP-AREQ18 to
+  TDP-AREQ25, [Task-Details-Review-Sidebar.md](Task-Details-Review-Sidebar.md)
+  RS-AREQ18 to RS-AREQ20).
+
 - _Observed:_ today only on load:
-  `webui/app/src/pages/__tests__/task-details-mock-services.test.tsx`
+  `webui/app/src/stand-ins/__tests__/task-details.test.tsx`
   (`wta_areq5_nothing_reaches_the_network_and_no_unprovided_call_is_made`)
   fails when the page's first render reaches an unprovided call. Not yet
   checked for interactions.
@@ -442,7 +544,7 @@ ViewModel and measured before the server side exists.
   instant responses of a stand-in hides the waterfalls and oversized payloads
   that the product will meet on a real network.
 - _Design:_ the profiles and the wrapper (`withNetwork`, `streamOf`) are in
-  `webui/app/src/stories/stand-in-network.ts`, with the precedence of a
+  `webui/app/src/stand-ins/network.ts`, with the precedence of a
   story's default over the toolbar (`createNetworkSelection`); the toolbar
   item and the decorator that applies it and publishes the selected profile
   to the wrapper in
@@ -452,6 +554,69 @@ ViewModel and measured before the server side exists.
   `just webui-measure-readiness`.
 - _Observed:_ unit tests of the wrapper and of the marks. No page records
   marks yet, so the harness reports none.
+
+#### WTA-AREQ13: The stand-ins of the GUI, TUI and LLM views replay real recordings
+
+☐ Proposed (operator, 2026-11-19).
+
+The stand-in services behind the task-details page's three center views (GUI,
+TUI and LLM,
+[WebUI-Task-Details-Page.md → TDP-AREQ24](WebUI-Task-Details-Page.md#tdp-areq24-the-instructions-cards-bottom-row-the-view-switch-the-indicator-group-and-the-composer-buttons))
+serve real recorded data, not hand-written fixtures: an AHR recording of a
+session ([ah-agent-record.md](ah-agent-record.md)) for the GUI feed and the
+TUI terminal, and the LLM proxy's traffic capture of the same run
+([LLM-Request-Capture.md](LLM-Request-Capture.md)) for LLM. The data is
+produced by running the repository's scenario files (`tests/scenarios/`)
+through the real recorder and proxy, and is not committed: it is generated
+from the scenario files and cached locally (the later amendment below), and
+regenerating it is one recipe (`just record-webui-fixtures <name>`), so a
+change to the recorder or the capture format is followed by regenerating, not
+by editing fixtures by hand. Every story of a page with the three views serves
+a recording in all three. The stand-ins stay parametric (WTA-AREQ10): a story chooses
+which recording to replay, and the network profile of WTA-AREQ12 applies to
+the replay.
+
+- _Rationale:_ hand-written feed, terminal and traffic fixtures drift from
+  what the product receives; replaying recordings shows the views exactly as
+  real sessions make them.
+- _Observed:_ a test that every recording names the scenario file that
+  produced it and that the stories of the three views load only such
+  recordings.
+- ☐ Amended (operator, 2026-11-19, later), after the default task-details
+  story showed nothing in TUI and LLM: every story of a page with the
+  three views serves a recording in all three, the default story included,
+  so switching views in any story shows real content. The recording is
+  converted to JSON by the existing CLI (`ah session-file inspect-ahr`,
+  `ah agent replay --print-llm-traffic`, `ah session traffic`) when the
+  fixtures are regenerated, never when a story renders, so moving between
+  stories runs nothing expensive. _Observed:_ a test that renders each such
+  story and finds content in GUI, TUI and LLM.
+- ☐ Amended (operator, 2026-11-19, later): "sometimes a story might want to
+  demonstrate a specific thing happening in a session, but then the right
+  design is to create a scenario file that demonstrates the thing and to wire
+  the story to use the json export. Ideally, the conversions to json won't
+  have to be committed as they just duplicate what's in the scenario file. A
+  local caching mechanism can ensure they are created once."
+  - A story that shows a particular thing happening in a session gets its own
+    scenario file under `tests/scenarios/webui-state/`. The story names the
+    scenario, never hand-written events.
+  - The JSON exports are not committed. A Vite plugin, shared by Storybook and
+    Vitest, resolves an import of a scenario's recording. On a cache miss it
+    runs the recorder pipeline once (`just record-webui-fixtures <name>`). The
+    result is cached under `target/webui-recordings/`, keyed by a hash of the
+    scenario file, the exporter and the versions of `ah` and the agent CLI.
+    Later renders and story switches only read the cache.
+  - Where the recorder's tools (`ah`, the agent CLI) are missing, the import
+    fails with a message naming the recipe and the missing tool. It never
+    falls back to stale or hand-written data.
+  - Page stories that show a whole session have a **scenario picker**, a
+    Storybook control listing the recordable scenarios (operator: "Having a
+    scenario picker in some stories is also a possibility"). Choosing one
+    re-renders the page from its recording. Picking one not yet recorded
+    shows a loading state while it records. Stories that demonstrate one
+    specific thing keep a fixed scenario.
+  - _Observed:_ a test that a second resolution of the same scenario runs
+    nothing, and that editing the scenario changes the cache key.
 
 ## Storybook Testing Layer
 
@@ -494,7 +659,7 @@ stand-in services instead:
 // Example: SessionCard with 3 activity rows (active state)
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { SessionCardView } from './SessionCardView';
-import type { SessionCardVM } from '~/viewmodel/session-card-vm';
+import type { SessionCardVM } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 
 export default {
   title: 'Components/SessionCard',
@@ -534,18 +699,16 @@ Each component that has visual output should have stories covering:
 
 Listed in order of visual complexity and user-facing importance:
 
-| Priority | Component                | Story Count (est.) | Notes                                            |
-| -------- | ------------------------ | ------------------ | ------------------------------------------------ |
-| P0       | `SessionCard`            | 17 (exists)        | Expand with ViewModel-based variants             |
-| P0       | `DraftTaskCard`          | ~10                | All draft states, validation errors, save status |
-| P0       | `AgentActivity`          | ~8                 | Row types, overflow, empty state                 |
-| P1       | `TaskFeed`               | ~6                 | Empty, single session, multiple sections         |
-| P1       | `DiffViewer`             | ~5                 | Single file, multi-file, large diffs             |
-| P1       | `Toast`                  | ~4                 | Error, success, info, queue overflow             |
-| P2       | `Navbar`                 | ~3                 | Default, with breadcrumbs, collapsed             |
-| P2       | `Footer`                 | ~2                 | Default, expanded status                         |
-| P2       | `ChatBox`                | ~5                 | Empty, with messages, streaming                  |
-| P2       | `ContextWindowIndicator` | ~4                 | Green/yellow/red, expanded tooltip               |
+| Priority | Component       | Story Count (est.) | Notes                                            |
+| -------- | --------------- | ------------------ | ------------------------------------------------ |
+| P0       | `SessionCard`   | 17 (exists)        | Expand with ViewModel-based variants             |
+| P0       | `DraftTaskCard` | ~10                | All draft states, validation errors, save status |
+| P0       | `AgentActivity` | ~8                 | Row types, overflow, empty state                 |
+| P1       | `TaskFeed`      | ~6                 | Empty, single session, multiple sections         |
+| P1       | `DiffViewer`    | ~5                 | Single file, multi-file, large diffs             |
+| P1       | `Toast`         | ~4                 | Error, success, info, queue overflow             |
+| P2       | `Navbar`        | ~3                 | Default, with breadcrumbs, collapsed             |
+| P2       | `Footer`        | ~2                 | Default, expanded status                         |
 
 ### Snapshot Testing with Storybook
 
@@ -724,14 +887,17 @@ Storybook mocks only the services the ViewModel uses.
 
 #### WTA-AREQ6: An enforcement check fails on a route or a story that diverges
 
-☐ Planned.
+✓ Implemented (`webui/app/src/architecture/page-architecture.test.ts`, with
+its rules in `page-architecture-rules.ts` and the allowlist in
+`page-architecture-allowlist.json`; a fourth rule checks page ViewModels, and
+`stand-in-imports.test.ts` checks that no route reaches a stand-in, WTA-AREQ10).
 
 A check in the unit-test suite fails when a route builds layout or reaches
 services, when a page View reaches services, or when a page story defines its
 own page or layout components.
 
 - _Rationale:_ the discrepancy went unnoticed because nothing checked it.
-- _Design:_ `webui/app/src/__tests__/page-architecture.test.ts` parses
+- _Design:_ `webui/app/src/architecture/page-architecture.test.ts` parses
   `routes/**/*.tsx`, `pages/**/*View.tsx` and `stories/**/*.stories.tsx` with
   the TypeScript compiler API (already a dependency; no new tool) and applies
   three rules. (1) A route module imports no `apiClient`, `lib/api`, `state/*`
@@ -741,12 +907,19 @@ own page or layout components.
   `EventSource` or `WebSocket`. (3) A story whose title starts with `Pages/`
   imports a `*PageView` from `pages/` and declares no module-level function or
   arrow component that returns JSX, except a `render` that only wraps the page
-  View in providers. The three rules ship with an allowlist of the files that
+  View in providers. (4) A page ViewModel imports no service module and
+  calls no router hook. (5) No story of any title declares a layout component
+  (one that draws a landmark, or is named `*Layout`, `*Shell` or `*Page`) or
+  assembles the app's frame or bars (`AppFrame`, `AppShell`, `Navbar`,
+  `PageTopBar`, `PageStatusBar`) itself; it frames a page with the story
+  frame (`stories/app-page-frame.tsx`) or a page View. The rules ship with an allowlist of the files that
   violate them today (55 page routes and 8 page stories on 2026-11-05, the
-  task details page and the dashboard among them); a second test fails when the allowlist grows
-  or names a file that no longer violates, so it only shrinks. Each page's
-  extraction removes its own entry; pages outside the task details page and the
-  dashboard migrate under their owners. A deliberately violating fixture proves
+  task details page and the dashboard among them; 50 routes and 6 page
+  stories on 2026-11-24, no page View or ViewModel; empty since 2026-11-24:
+  every route renders a page View and every page story a production page
+  View); a second test fails when the allowlist grows or names a file that
+  no longer violates, so it only shrinks, and with it empty any new
+  violation fails. A new page starts as a page View over a page ViewModel. A deliberately violating fixture proves
   each rule can fail.
 - _Observed:_ the test itself, including one failing fixture per rule.
 
@@ -783,8 +956,8 @@ stories use them; the story-local task details layouts are deleted.
 - _Design:_ the target is the `Pages.stories.tsx` `TaskDetailsPage`
   composition, moved into `TaskDetailsPageView` (header row, left sidebar,
   center, right files panel, footer). Sub-ViewModels: `TaskDetailsHeaderVM`
-  (breadcrumbs, live agents, priority, health chips, inbox indicator, search,
-  menu), `TaskDetailsSidebarVM` (session list store, focus from the route,
+  (breadcrumbs, live agents, priority, search, menu; the health chips and the
+  inbox moved to the Instructions Card and the status bar on 2026-11-18/19), `TaskDetailsSidebarVM` (session list store, focus from the route,
   history query), `TaskDetailsCenterVM` (activity and terminal views, the
   instructions card, the strip, warm items), `TaskDetailsFilesVM` (diff,
   files, context files). Services: `sessions`, `timeline`, `files`, `terminal`
@@ -821,7 +994,8 @@ the stories.
     (`FocusContext`, `SessionContext`, `DraftContext`) and `useNavigate`, and
     lays out its own header, drafts, tasks and sessions sections. The story
     renders `DashboardContent` (draft cards, the filter bar, the session
-    grid) over mock props. The operator prefers the story's look, so the View
+    grid; removed with its story once the page existed, 2026-11-24) over mock
+    props. The operator prefers the story's look, so the View
     adopts the `DashboardContent` composition and keeps the behaviour
     `TaskFeed` has that the story lacks (fleet launch notices, the tasks
     section, keyboard navigation and its announcements, the plugin inbox).
@@ -868,6 +1042,29 @@ the stories.
       box has none of them, and dropping them would remove features nobody
       asked to remove. They are restyled to the story's compact look.
 - _Observed:_ the parity test for the dashboard and the allowlist shrinking.
+
+#### WTA-AREQ14: A component no production screen reaches is deleted
+
+☐ Planned, not built yet (operator, 2026-11-24, verbatim: "It's time to also
+reduce code duplication and alternative implementations in StoryBook and end
+up with consistent use of the production viewmodels and views on all pages.
+Components that are not referenced in the production screens.").
+
+Every component in `webui/app/src` and `webui/shared/src` is reached from a
+production route (directly or through the modules it imports). A component
+that only stories or tests import is either deleted with its stories or
+promoted into a production screen; Storybook shows no component the product
+does not draw.
+
+- _Rationale:_ alternative implementations kept alive by their stories are
+  how the stories drifted from the product (WTA-AREQ5, FST-B-56).
+- _Design:_ a check beside `stand-in-imports.test.ts` walks the imports of
+  every route the same way, lists the component modules (`*.tsx` exporting a
+  component) reached only from `*.stories.tsx` or tests, and fails when the
+  list grows or names a file that is now reached (an allowlist that only
+  shrinks, as WTA-AREQ6's).
+- _Observed:_ the check itself, with a fixture of a story-only component that
+  it must flag.
 
 ## Programmable Mock Server
 

@@ -31,7 +31,20 @@ pub struct Milestone {
     pub status: String,
     /// The AREQ ids it plans.
     pub cites: BTreeSet<String>,
+    /// Its review passed: `:review: passed <date> by <who>`, which
+    /// `ah review milestone` writes into its properties (operator,
+    /// 2026-11-24; `specs/Manager-Agent.md` `FM-AREQ42`), separately from
+    /// `:status: completed`.
+    pub review_passed: bool,
+    /// The checkboxes of its `*** Deliverables` section that are ticked
+    /// (`- [x]`), and all of them (the home tree's progress pies, operator
+    /// 2026-11-24: "We can count the deliverables for the circles").
+    pub deliverables_done: u32,
+    pub deliverables_total: u32,
 }
+
+/// The first word of a passed review's `:review:` value.
+const REVIEW_PASSED: &str = "passed";
 
 impl Milestone {
     pub fn is_completed(&self) -> bool {
@@ -48,8 +61,10 @@ pub struct PlanDoc {
     /// The `* Document` `:status:`, when written.
     pub status: Option<String>,
     pub current_milestone: Option<String>,
-    /// The `* Document` `:initiative:`, grouping plans into one initiative.
-    pub initiative: Option<String>,
+    /// The `* Document` `:landing_branch:`: the active branch the plan's
+    /// work lands on (`specs/Milestones-Files.md` § `* Document`
+    /// properties); absent, it lands on its repository's agentic mainline.
+    pub landing_branch: Option<String>,
     /// The `* Document` `:manager:` (the campaign manager's alias).
     pub manager: Option<String>,
 }
@@ -82,7 +97,7 @@ pub fn parse_plan_doc(content: &str) -> PlanDoc {
         match name {
             "status" => doc.status = value,
             "current_milestone" => doc.current_milestone = value,
-            "initiative" => doc.initiative = value,
+            "landing_branch" => doc.landing_branch = value,
             "manager" => doc.manager = value,
             _ => {}
         }
@@ -95,6 +110,7 @@ pub fn parse_plan_doc(content: &str) -> PlanDoc {
 enum Part {
     Intro,
     Planning,
+    Deliverables,
     Other,
 }
 
@@ -132,6 +148,9 @@ pub fn parse_milestones(content: &str) -> Vec<Milestone> {
                             title: title.trim().to_string(),
                             status: "unknown".to_string(),
                             cites: BTreeSet::new(),
+                            review_passed: false,
+                            deliverables_done: 0,
+                            deliverables_total: 0,
                         },
                         String::new(),
                     ));
@@ -146,15 +165,37 @@ pub fn parse_milestones(content: &str) -> Vec<Milestone> {
         if let Some(sub) = line.strip_prefix("*** ") {
             part = if PLANNING_SECTIONS.contains(&sub.trim()) {
                 Part::Planning
+            } else if sub.trim().eq_ignore_ascii_case("Deliverables") {
+                Part::Deliverables
             } else {
                 Part::Other
             };
             continue;
         }
         let trimmed = line.trim();
+        if part == Part::Deliverables {
+            // `- [x]`/`- [X]` is done; `- [ ]` and `- [-]` (in progress) are not.
+            if let Some(rest) = trimmed.strip_prefix("- [").or_else(|| trimmed.strip_prefix("+ ["))
+            {
+                let mark = rest.chars().next();
+                if rest.chars().nth(1) == Some(']') {
+                    milestone.deliverables_total += 1;
+                    if matches!(mark, Some('x' | 'X')) {
+                        milestone.deliverables_done += 1;
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(status) = trimmed.strip_prefix(":status:") {
             if part == Part::Intro && milestone.status == "unknown" {
                 milestone.status = status.trim().to_string();
+            }
+            continue;
+        }
+        if let Some(review) = trimmed.strip_prefix(":review:") {
+            if part == Part::Intro {
+                milestone.review_passed = review.split_whitespace().next() == Some(REVIEW_PASSED);
             }
             continue;
         }
@@ -210,6 +251,51 @@ mod tests {
 ";
 
     #[test]
+    fn deliverables_count_ticked_and_all_checkboxes_of_the_section() {
+        let plan = "\
+* Milestones
+** M1: One
+   :PROPERTIES:
+   :status: active
+   :END:
+   - [x] not a deliverable (the intro)
+*** Deliverables
+    - [x] done
+    - [X] done too
+    - [ ] open
+    - [-] in progress
+    - plain line, no box
+*** Verification
+    - [x] not a deliverable either
+** M2: Two
+*** Deliverables
+    - [ ] open
+";
+        let milestones = parse_milestones(plan);
+        assert_eq!(
+            (
+                milestones[0].deliverables_done,
+                milestones[0].deliverables_total
+            ),
+            (2, 4)
+        );
+        assert_eq!(
+            (
+                milestones[1].deliverables_done,
+                milestones[1].deliverables_total
+            ),
+            (0, 1)
+        );
+        // The fixture above: one open deliverable in FM15, none in FM16.
+        let fixture = parse_milestones(PLAN);
+        assert_eq!(
+            (fixture[0].deliverables_done, fixture[0].deliverables_total),
+            (0, 1)
+        );
+        assert_eq!(fixture[1].deliverables_total, 0);
+    }
+
+    #[test]
     fn milestones_cite_from_intro_and_spec_changes_only() {
         let milestones = parse_milestones(PLAN);
         assert_eq!(milestones.len(), 2);
@@ -227,20 +313,28 @@ mod tests {
     }
 
     #[test]
+    fn a_passed_review_in_the_milestone_properties_is_read() {
+        let plan = "* Milestones\n** M1: A\n   :PROPERTIES:\n   :status: completed\n   :review: passed 2026-11-24 by zahary\n   :END:\n** M2: B\n   :PROPERTIES:\n   :status: completed\n   :review: changes-requested 2026-11-24 by zahary\n   :END:\n** M3: C\n   :PROPERTIES:\n   :status: completed\n   :END:\n*** Verification\n    :review: passed 2026-11-24 by someone\n";
+        let milestones = parse_milestones(plan);
+        let passed: Vec<bool> = milestones.iter().map(|m| m.review_passed).collect();
+        assert_eq!(passed, vec![true, false, false]);
+    }
+
+    #[test]
     fn verification_status_lines_do_not_override_the_milestone_status() {
         let milestones = parse_milestones(PLAN);
         assert_eq!(milestones[0].status, "planned");
     }
 
     #[test]
-    fn plan_documents_give_title_status_current_initiative_and_manager() {
+    fn plan_documents_give_title_status_current_landing_branch_and_manager() {
         let doc = parse_plan_doc(
-            "#+TITLE: Fleet Manager Milestones\n* Document\n  :PROPERTIES:\n  :current_milestone: FM1\n  :initiative: Manager UX\n  :manager: @fm-mgr\n  :END:\n* Milestones\n** M1: x\n   :status: completed\n",
+            "#+TITLE: Fleet Manager Milestones\n* Document\n  :PROPERTIES:\n  :current_milestone: FM1\n  :landing_branch: manager-ux\n  :manager: @fm-mgr\n  :END:\n* Milestones\n** M1: x\n   :status: completed\n",
         );
         assert_eq!(doc.title, "Fleet Manager");
         assert_eq!(doc.status, None);
         assert_eq!(doc.current_milestone.as_deref(), Some("FM1"));
-        assert_eq!(doc.initiative.as_deref(), Some("Manager UX"));
+        assert_eq!(doc.landing_branch.as_deref(), Some("manager-ux"));
         assert_eq!(doc.manager.as_deref(), Some("@fm-mgr"));
     }
 

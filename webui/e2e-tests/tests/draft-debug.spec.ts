@@ -28,7 +28,7 @@ test.describe('Draft Card Debug', () => {
       }
     });
 
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for page to load
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 15000 });

@@ -26,12 +26,29 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 ah-process-output = { workspace = true }
+# The start-up removal test's own `main` (see the test's header).
+libtest-mimic = { workspace = true }
 serde_json = { workspace = true }
 serial_test = { workspace = true }
+# `identity`'s Linux test compares its answer with sysinfo's.
+sysinfo = { workspace = true }
 tempfile = { workspace = true }
 # The `tokio` feature's code is also compiled for unit tests (`cfg(test)`), so
 # a plain `cargo test -p ah-proc-contain` covers it.
 tokio = { workspace = true }
+
+# A server's start-up removal of its secrets needs a process with one thread,
+# which a libtest test never is, so this target runs its trials from its own
+# `main` (libtest-mimic).
+[[test]]
+name = "t_no_process_the_server_starts_inherits_its_secrets"
+harness = false
+
+# `identity` keeps sysinfo's per-process check off Linux, where it reads only
+# the process it is asked for (RA-M6). The lock entry already lists sysinfo
+# (macOS containment), so no workspace that builds this crate gains an edge.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["process", "signal", "user"] }

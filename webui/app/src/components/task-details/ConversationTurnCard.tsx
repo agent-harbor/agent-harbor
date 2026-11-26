@@ -12,8 +12,8 @@ import { type JSX } from 'solid-js';
 
 import { ActivityCard } from '@agent-harbor/webui-shared/components/task-details/ActivityCard';
 
-import { CitationChips } from '../markdown/CitationChips';
-import { Markdown } from '../markdown/Markdown';
+import { CitationChips } from '@agent-harbor/webui-shared/components/markdown/CitationChips';
+import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
 
 export interface ConversationTurnCardProps {

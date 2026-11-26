@@ -24,6 +24,58 @@ The Semantic Index is the foundational knowledge retrieval layer for Agent Harbo
 - Storing experiential or accumulated knowledge — that is the domain of [Agent Memory](Agent-Memory.md).
 - Real-time streaming search (queries are request/response).
 
+## Authoritative Requirements: Search That Understands Concepts
+
+The index is used by agents and the Manager to find specs by concept. These requirements were approved by the operator on 2026-11-26. Delivery is planned in [the Semantic Index embeddings milestones](../milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org).
+
+### SI-AREQ1: Search ranks by meaning, and never silently drops to keywords
+
+**Outcome.** Where an embedding provider is configured, `ah search` fuses keyword and vector ranking. When it cannot (no provider, endpoint down, documents not yet embedded), the output says it is keyword-only and why.
+
+**Why.** A query phrased as a question ("how does the manager remember past decisions") should reach the spec that answers it. Today every query is keyword-only and nothing says so.
+
+**Observed by.** Retrieval evaluation ([SI-AREQ5](#si-areq5-retrieval-quality-is-measured-against-our-own-specs-statusproposed)) and a test that a provider outage prints the keyword-only notice.
+
+### SI-AREQ2: Embeddings can come from a self-hosted endpoint on a fleet GPU host
+
+**Outcome.** A workspace may point the index at an OpenAI-compatible embeddings endpoint that it hosts, such as a GPU server of the fleet. The local ONNX model remains the offline default. Each stored vector records the model and dimension that produced it, and a change of model re-embeds the affected documents.
+
+**Why.** A larger model on fleet hardware gives better retrieval than the small local one, without sending repository text to a third party.
+
+**Observed by.** An integration test against a real endpoint process, a re-embedding test on model change, and the evaluation of SI-AREQ5 run per model.
+
+### SI-AREQ3: Long documents are retrievable by section
+
+**Outcome.** A document is split into heading-aware chunks (`chunk_size` and `chunk_overlap` of the configuration below). A result names the document, the section and its anchor. A query for a term defined in the middle of a very long spec finds that section.
+
+**Why.** One vector for a 4,700-line spec cannot represent it, and keyword hits in a long document bury the defining section.
+
+**Observed by.** Evaluation queries whose target is a section deep inside the longest specs.
+
+### SI-AREQ4: A search covers the whole workspace once
+
+**Outcome.** One query fans out over every repository of the workspace, names the repository of each result, and lists a document once although a mirror (such as `specs/Public/`) exposes it twice.
+
+**Why.** Agents work across repositories, and duplicates fill the top results.
+
+**Observed by.** A multi-repository fixture test, and a check that no result path repeats under a mirror.
+
+### SI-AREQ5: Retrieval quality is measured against our own specs
+
+**Outcome.** A committed evaluation set of queries with known target sections, covering natural-language questions, identifiers (`FM-AREQ22`) and exact phrases, reports recall@5 and recall@10 per query class for a given configuration. The keyword-only result is the recorded baseline, and vector or hybrid search must not fall below it on any class. The margin it must exceed on natural-language queries is set from the first measurement and recorded here.
+
+**Why.** Vendor benchmarks do not transfer to this corpus. The choice of model and of the fusion weights needs a measure that the operator can read.
+
+**Observed by.** The evaluation's report, produced by a test target and compared across models.
+
+### SI-AREQ6: Document text goes only to endpoints a trusted configuration names
+
+**Outcome.** The embedding endpoint is set only by a trusted configuration layer, and a repository's own configuration cannot redirect its documents to another endpoint. The call is authenticated like other model access of the workspace.
+
+**Why.** Embedding sends repository text out of the process, which is the exposure that the repository LLM policy governs.
+
+**Observed by.** A configuration-layer test that a repository-level endpoint is refused.
+
 ## Architecture
 
 ```

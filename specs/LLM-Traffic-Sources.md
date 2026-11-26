@@ -256,6 +256,23 @@ Proxy-Authorization: <the device's credential: Bearer <device token>, or the rel
   served without its query, even when an older line held one.
 - The log is read off the proxy's async workers, and a line longer than
   64 KiB is skipped (it keeps its number) without being held in memory.
+- **One connection per reader.** A read that sends `Connection: keep-alive`
+  gets its `200` page with `connection: keep-alive` and a `content-length`,
+  and the connection then carries the reader's next request. The proxy closes
+  it when the next request has not arrived in full within 60 seconds of the
+  answer. It keeps at most 1024 such connections at once, over every device;
+  past that, a read is answered and closed as before, so a slow or stuck
+  client holds no more than one slot for 60 seconds. Each request on it is authenticated and
+  routed like a request on a new connection, so keeping it grants nothing a
+  new connection would not. Every other answer (a refusal, any other route, a
+  read without the header) closes the connection, as before. The relay
+  wrapper reads every 15 seconds, so it holds one connection for the whole
+  session instead of a TCP and TLS handshake per read, which cost each session
+  about 240 handshakes an hour on both ends
+  ([Auto-Daemonization.md § Work that runs once per host](Auto-Daemonization.md#work-that-runs-once-per-host), R7).
+  A wrapper whose kept connection was closed dials again on its next read, and
+  one talking to a proxy that predates this (`connection: close` answers)
+  dials per read as before.
 
 **Delivery.** The relay wrapper reads new records while the agent runs (every
 15 seconds), and once more after it exits. It sends each batch to the

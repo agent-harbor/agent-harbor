@@ -181,6 +181,9 @@ pub fn validate_sub_session_launch_envelope(
         if let Some(account) = assignment.account.as_deref() {
             validate_launch_value("slots.account", account)?;
         }
+        if let Some(hint) = assignment.account_hint.as_deref() {
+            validate_launch_value("slots.accountHint", hint)?;
+        }
         for file in &assignment.collect_output_files {
             validate_collect_output_file(slot, file)?;
         }
@@ -927,6 +930,7 @@ mod tests {
             continues_from: None,
             name: None,
             replace: false,
+            manager: None,
         };
 
         // Verify serialization includes taskExecutor

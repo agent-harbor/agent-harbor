@@ -375,6 +375,12 @@ device enroll`) does not scale with it, while the fingerprint check is what
   `ah credentials device approve <FP>` on a trusted device, the host is listed
   by `ah credentials device list` and launches a vault account, with no further
   step on it.
+- _Clarified 2026-11-22:_ "configured once" includes a host whose vault key
+  was deployed as a symlink into a secrets mount and whose deployment then
+  stopped deploying it, so the link dangles while the rest of the vault stays
+  on the host. Such a host joins on its own like any other; it is never stuck
+  on an error that only a shell on the host could clear (Design, "A vault
+  whose key is gone").
 
 ##### Design
 
@@ -437,9 +443,13 @@ schedule below. Passes never overlap. A pass calls the same functions
    Key, and its roster lists that device with those keys. Once a pass finds
    that, no further pass runs while the vault's membership files (below) are
    unchanged.
-2. A vault key file that exists but cannot be read (a dangling symlink into a
-   secrets mount that is not mounted yet, an unreadable or malformed file) is a
-   recorded error that changes nothing; the next pass tries again.
+2. A vault key file that exists but cannot be read (an unreadable or
+   malformed regular file, a link whose target exists but cannot be read, a
+   link loop) is a recorded error that changes nothing; the next pass tries
+   again. A key file that is a **dangling symlink** (the entry is a link and
+   following it finds nothing) is not such an error: it is a held vault whose
+   key is gone, and the pass goes on to rule 3 (below, "A vault whose key is
+   gone").
 3. Otherwise the pass posts the request, or resumes the one saved in
    `vault/pending-enrollment.json` (§3.6.1): the same passphrase and the same
    server are required, a resumed request is never posted again, and it keeps
@@ -506,6 +516,58 @@ treats it so:
   of `device enroll` always kept them (decision Q49). Files that are not the
   vault at all are not touched: the platform session store (`session.json`),
   the unlock marker and the join's status record.
+- **A vault whose key is gone.** `umk.json` is a dangling symlink, exactly:
+  `lstat` finds a link and `stat` fails with "not found" (any other failure
+  is rule 2's error). This is what a secrets manager leaves when it stops
+  deploying a linked vault key: `this-device.json`, `devices.json`, `objects/`
+  and `sync-state.toml` stay. Nothing opens without the key, so there is no
+  device vault to protect from a mistyped passphrase; the host joins like a
+  holder of a copy, under both the daemon and `ah credentials device enroll`,
+  and at the join the dangling link is moved aside with the other membership
+  files, renamed as the link, never followed (its missing target is never
+  created). The request changes nothing on the host before the approval, so
+  a link that dangles only because its mount is late costs at most a request
+  the operator does not approve; once the target appears the next pass reads
+  the fingerprint and pins a saved request to it as usual.
+  - _Pinning._ The vault fingerprint is a hash of the identity public keys,
+    which only `umk.json` records: `this-device.json` holds this device's own
+    keys, `sync-state.toml` and `objects/` hold versions and ciphertext. The
+    roster (`devices.json`) holds, for every device the vault invited, the
+    identity's Ed25519 signature over that device's keys. An Ed25519 public
+    key cannot be recovered from a signature, so no fingerprint is derived
+    from it; but the grant carries the identity's public key, and checking
+    that key against those signatures needs neither the UMK nor any unlocking.
+    The request is therefore saved pinned to the roster's invited devices
+    (`expect_vault_signed_devices` in `pending-enrollment.json`, kept like the
+    fingerprint pin so it survives the move and a restart), and a grant whose
+    identity did not sign **every** one of them is refused exactly as a grant
+    of another vault is: removed from the relay and the host, nothing moved or
+    written. Only a holder of the identity's private key can make those
+    signatures (and the identity keys never change; a UMK rotation re-wraps
+    them), so this pin defends against a relay that answers with a vault of
+    its own making as the fingerprint pin does. It trusts the roster on the
+    host exactly as far as the fingerprint pin trusts `umk.json`: both were
+    put there by the same deployment, and whoever can rewrite one can rewrite
+    the other.
+  - _When nothing pins it._ A roster that lists only a self-enrolled first
+    device (which no identity signed), or no roster, pins nothing: the request
+    is **not** pinned to a vault, as on an empty host, unless `vault_fingerprint`
+    is declared. The status record (`unpinned`), `ah login status` and the
+    daemon log (a warning, once per request) say so plainly, and once joined
+    the status line asks the operator to compare the joined vault's fingerprint
+    with `ah credentials device list` on a trusted device. A roster that exists
+    but cannot be read or parsed is rule 2's error, not "no pin": joining
+    unpinned over it would silently weaken the check. The vault's contents
+    (`objects/`, `sync-state.toml`, `teams/`) stay, as for every held vault;
+    they are kept on the assumption that the approving device is of the same
+    vault, which only the operator's fingerprint comparison confirms here.
+    Should it be another vault, they are the held vault's and do not open
+    under the joined one.
+  - `ah login status` shows the dangling link's path and the pin
+    (`held_key_dangling`, `pinned_to_held_roster` in the record).
+  - A host that was the vault's own device before its key went missing
+    joins as a new device; its earlier device record stays on the vault's
+    roster until it is revoked from a trusted device.
 - **A deployment stops deploying the copy.** A deployment that puts the copy
   back after the join (a secrets manager that re-creates the link at boot)
   makes the host a holder again; the next pass finds a vault that is not its
@@ -514,7 +576,10 @@ treats it so:
 
 `ah credentials device enroll` uses the same join, so a copy-holding host
 enrolled by hand also keeps its copy under `vault/displaced/`. It still refuses
-a host that is a device (it never treats a device vault as foreign). Both
+a host that is a device (it never treats a device vault as foreign), but a
+host whose key file is a dangling symlink is not one: it enrolls, says that
+the key link dangles and whether the join is pinned, and, when it was not,
+prints the joined vault's fingerprint to compare. Both
 check the host again when the grant arrives, before anything moves: a vault
 that became this device's own in the meantime (the other of the two finished
 first) is never moved aside.
@@ -1087,6 +1152,24 @@ pass instead of staying synced-but-absent. The registry
 the operator's act (`push`, or the seal `mint`/`add`/`import` perform), and the
 daemon never starts fanning out a login that the sync policy or a proxy's
 custody keeps local.
+
+**Which server and credential** (decision, 2026-10-31). The pass syncs with
+the server and presents the credential that `ah credentials pull` without
+`--server` would: the configured server (`--remote-server`, `remote-server`,
+`AH_REMOTE_SERVER`/`AH_REST_BASE_URL`, or the single enabled
+`[servers.<name>]` entry), authenticated by that catalog entry's API key
+(`Authorization: ApiKey`; `api_key_file`, else `api_key`) when it has one, and
+otherwise by the session `ah login` stored for the server
+(`Authorization: Bearer`). The daemon starts the pass on every vault device
+that holds either credential, so a self-hosted single-user `ah server`,
+registered with `ah servers add <name> <url> --api-key-file <file>` and never
+logged in to, is synced in the background like a platform. The pass needs no
+other credential: an LLM-proxy device token authenticates to the proxy only,
+and an executor's enrollment identity (SVID) to the fleet listener only;
+neither is accepted by the vault endpoints. A daemon that does not start the
+pass logs why once at startup — no server configured, no vault on this host,
+or a vault device with no credential for the server, the last naming
+`ah servers add … --api-key-file` and `ah login --server` as the remedies.
 
 #### 3.6.3 Deleting an account across devices (G9c)
 

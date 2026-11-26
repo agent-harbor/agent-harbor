@@ -88,6 +88,12 @@ pub enum NodejsInterpreterError {
     /// An I/O error occurred while validating the interpreter.
     #[error("I/O error while validating interpreter: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The Electron automation host cannot start: the app, one of its
+    /// libraries, or (on a host without a display) `sway` is missing
+    /// (specs/Packaging.md § Package Hierarchy; BPP-M2p).
+    #[error("{0}")]
+    AutomationHost(crate::automation_host::AutomationHostProblem),
 }
 
 /// Result type for Node.js interpreter operations.
@@ -460,21 +466,21 @@ fn probe_runtime_within(
 ///
 /// - macOS: the bundle is `<name>.app` and its `CFBundleExecutable` is
 ///   `Contents/MacOS/<name>`;
-/// - Windows: NSIS and MSI install into a directory called `<name>` (under
+/// - Windows: the MSI installs into a directory called `<name>` (under
 ///   Program Files for a per-machine install, under `%LOCALAPPDATA%\Programs`
 ///   for a per-user one), and the executable is `<name>.exe`.
 ///
 /// Both hold only while the builder config sets no `executableName` (which
 /// would rename the binaries) or `menuCategory` (which would add a directory
-/// level), while the `nsis` and `msi` sections each set `oneClick: false` or
+/// level), while the `msi` section sets `oneClick: false` or
 /// `perMachine: true`, and while the name stays within the characters the
-/// Windows targets accept as a directory name (without both of the last two,
-/// the installers use `package.json`'s `name` as the directory). A test reads the builder config and checks all of this, so the two
+/// Windows target accepts as a directory name (without both of the last two,
+/// the installer uses `package.json`'s `name` as the directory). A test reads the builder config and checks all of this, so the two
 /// cannot drift apart again; `nix/macos-app.nix` checks the same line.
 ///
 /// - https://www.electron.build/configuration#productName
 /// - https://www.electron.build/configuration#executableName
-/// - https://www.electron.build/nsis#how-do-i-customize-the-install-directory
+/// - https://www.electron.build/msi
 ///
 /// `AgentHarbor.app` (no space) is not this app: it is the native Swift host
 /// of the FSKit extension (`apps/macos/AgentHarbor`), whose executable cannot
@@ -491,7 +497,7 @@ pub fn macos_installed_electron_binary(applications_dir: &Path) -> PathBuf {
         .join(ELECTRON_APP_PRODUCT_NAME)
 }
 
-/// The Electron binary of an app installed by the NSIS or MSI installer into
+/// The Electron binary of an app installed by the MSI into
 /// `programs_dir` (Program Files, `%LOCALAPPDATA%\Programs`, or any directory
 /// a test lays out).
 pub fn windows_installed_electron_binary(programs_dir: &Path) -> PathBuf {
@@ -524,8 +530,8 @@ fn electron_binary_candidates() -> Vec<PathBuf> {
 fn electron_binary_candidates() -> Vec<PathBuf> {
     let mut programs_dirs = Vec::new();
 
-    // Per-machine install (the NSIS installer's only scope, since it sets
-    // `perMachine: true`, and the MSI's when the user picks it). A 64-bit
+    // Per-machine install (the MSI's when the user picks "everyone" or runs
+    // it with `ALLUSERS=1`, and the NSIS installer of earlier releases). A 64-bit
     // `ah.exe` sees the 64-bit Program Files here, which is where the x64 and
     // arm64 installers put the app.
     if let Ok(program_files) = std::env::var("PROGRAMFILES") {
@@ -707,12 +713,26 @@ pub fn find_electron_for_automation() -> Result<ElectronLaunchConfig> {
         return Err(NodejsInterpreterError::NotFound {
             message: format!(
                 "Resolved bare Electron binary at {}, but no built Agent Harbor Electron app was \
-                 found. Browser automation needs either an installed Agent Harbor GUI application \
-                 or a development checkout with electron-app/dist-electron/index.js. Run the \
-                 Electron app build before using browser automation from a checkout.",
+                 found. Browser automation needs either the Agent Harbor app of the installed \
+                 agent-harbor package or a development checkout with \
+                 electron-app/dist-electron/index.js. Run the Electron app build before using \
+                 browser automation from a checkout.",
                 binary_path.display()
             ),
         });
+    }
+
+    // The loader pre-check (BPP-M2p): the Electron runtime libraries are
+    // dependencies of the agent-harbor package, so name the one that is
+    // missing instead of letting Electron die at exec with a loader error.
+    let missing = crate::automation_host::missing_libraries(&binary_path);
+    if !missing.is_empty() {
+        return Err(NodejsInterpreterError::AutomationHost(
+            crate::automation_host::AutomationHostProblem::LibrariesMissing {
+                binary: binary_path,
+                sonames: missing,
+            },
+        ));
     }
 
     tracing::debug!(
@@ -759,34 +779,20 @@ fn resolve_electron_binary(dev_app_dir: &Option<PathBuf>) -> Result<PathBuf> {
         return Ok(path);
     }
 
-    // Build a helpful error message
+    // Name the package the app belongs to, then where it was looked for
+    // (BPP-M2p; specs/Packaging.md § Package Hierarchy).
     let dev_hint = if dev_app_dir.is_some() {
-        "Found electron-app/ but no usable Electron binary.\n\
-         - On NixOS: set AH_ELECTRON_PATH in the nix devshell\n\
-         - Otherwise: run `yarn install` to get node_modules/electron\n"
+        "  Found electron-app/ but no usable Electron binary: on NixOS set \
+         AH_ELECTRON_PATH in the nix devshell, otherwise run `yarn install` to get \
+         node_modules/electron.\n"
     } else {
-        "For development:\n\
-         - Run from the workspace root (containing electron-app/)\n\
-         - Ensure node_modules are installed: yarn install\n\
-         - Build the Electron app: cd electron-app && npm run build:dev\n"
+        ""
     };
-
-    Err(NodejsInterpreterError::NotFound {
-        message: format!(
-            "Could not find Electron for automation mode.\n\
-             \n\
-             {dev_hint}\
-             \n\
-             For production:\n\
-             - Install the Agent Harbor GUI application\n\
-             \n\
-             Or set AH_ELECTRON_PATH to point to a specific Electron binary.\n\
-             \n\
-             Checked installed locations:\n\
-             {}",
-            expected_electron_paths_help()
-        ),
-    })
+    Err(NodejsInterpreterError::AutomationHost(
+        crate::automation_host::AutomationHostProblem::AppMissing {
+            searched: format!("{dev_hint}{}", expected_electron_paths_help()),
+        },
+    ))
 }
 
 /// Find the dev `electron-app/` directory by walking up from exe and CWD.
@@ -1407,17 +1413,16 @@ mod tests {
             // (`oneClick: false`) or per-machine installer, and only when the
             // product name is within the character set below; otherwise it
             // uses `package.json`'s `name` (`agent-harbor-gui`).
-            for target in ["nsis", "msi"] {
-                let section = builder_config_section(target);
-                assert!(
-                    section
-                        .iter()
-                        .any(|line| line == "oneClick: false" || line == "perMachine: true"),
-                    "the `{target}` section of electron-app/electron-builder.yml sets neither \
-                     `oneClick: false` nor `perMachine: true`, so its installer would not use \
-                     {ELECTRON_APP_PRODUCT_NAME:?} as the install directory"
-                );
-            }
+            // The MSI is the only Windows installer.
+            let section = builder_config_section("msi");
+            assert!(
+                section
+                    .iter()
+                    .any(|line| line == "oneClick: false" || line == "perMachine: true"),
+                "the `msi` section of electron-app/electron-builder.yml sets neither \
+                 `oneClick: false` nor `perMachine: true`, so its installer would not use \
+                 {ELECTRON_APP_PRODUCT_NAME:?} as the install directory"
+            );
             assert!(
                 ELECTRON_APP_PRODUCT_NAME
                     .chars()
@@ -1953,6 +1958,118 @@ mod tests {
             config.pre_args,
             vec![temp_dir.path().join("electron-app").to_string_lossy()]
         );
+    }
+
+    // ------------------------------------------------------------------
+    // BPP-M2p: the automation host's errors name what is missing
+    // (specs/Packaging.md § Package Hierarchy, last paragraph).
+    // ------------------------------------------------------------------
+
+    /// Restores AH_ACTIVATION_STORE besides AH_ELECTRON_PATH and the cwd.
+    #[cfg(target_os = "linux")]
+    struct StoreGuard(Option<std::ffi::OsString>);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for StoreGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("AH_ACTIVATION_STORE", value),
+                None => std::env::remove_var("AH_ACTIVATION_STORE"),
+            }
+        }
+    }
+
+    /// An empty activation store, a cwd with no checkout and no override:
+    /// nothing to find unless this host has a system-wide install.
+    #[cfg(target_os = "linux")]
+    fn isolated_store(temp_dir: &TempDir) -> (PathBuf, StoreGuard) {
+        let guard = StoreGuard(std::env::var_os("AH_ACTIVATION_STORE"));
+        let store = temp_dir.path().join("store");
+        fs::create_dir_all(&store).unwrap();
+        std::env::set_var("AH_ACTIVATION_STORE", &store);
+        std::env::remove_var("AH_ELECTRON_PATH");
+        std::env::set_current_dir(temp_dir.path()).unwrap();
+        (store, guard)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn system_install_present() -> bool {
+        electron_binary_candidates().iter().skip(1).any(|candidate| candidate.is_file())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(env)]
+    fn automation_without_the_app_names_the_agent_harbor_package() {
+        let _lock = electron_resolution_lock();
+        let _guard = EnvCwdGuard::capture();
+        let temp_dir = TempDir::new().unwrap();
+        let (store, _store_guard) = isolated_store(&temp_dir);
+        assert!(
+            !system_install_present(),
+            "this host has a system-wide Agent Harbor app, which the test cannot hide"
+        );
+
+        match find_electron_for_automation() {
+            Err(NodejsInterpreterError::AutomationHost(
+                crate::automation_host::AutomationHostProblem::AppMissing { .. },
+            )) => {}
+            other => panic!("expected AutomationHost(AppMissing), got {other:?}"),
+        }
+        let text = find_electron_for_automation().unwrap_err().to_string();
+        assert!(text.contains("agent-harbor package"), "{text}");
+        assert!(
+            text.contains(
+                &store
+                    .join("current/opt/agent-harbor/electron/agent-harbor-gui")
+                    .display()
+                    .to_string()
+            ),
+            "the error should name the package's path: {text}"
+        );
+        assert!(!text.contains("No Node.js interpreter"), "{text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial(env)]
+    fn automation_with_a_missing_library_names_it() {
+        let patchelf = which("patchelf").expect("patchelf on PATH (the dev shell has it)");
+        let _lock = electron_resolution_lock();
+        let _guard = EnvCwdGuard::capture();
+        let temp_dir = TempDir::new().unwrap();
+        let (store, _store_guard) = isolated_store(&temp_dir);
+        // A real executable, given one NEEDED entry no host has, standing in
+        // for the package's Electron executable.
+        let app = store.join("current/opt/agent-harbor/electron/agent-harbor-gui");
+        fs::create_dir_all(app.parent().unwrap()).unwrap();
+        let ls = fs::canonicalize(which("ls").unwrap()).unwrap();
+        fs::copy(&ls, &app).unwrap();
+        // The store copy is read-only; patchelf rewrites the file in place.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let status = Command::new(patchelf)
+            .args(["--add-needed", "libah-test-missing.so.7"])
+            .arg(&app)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        match find_electron_for_automation() {
+            Err(NodejsInterpreterError::AutomationHost(
+                crate::automation_host::AutomationHostProblem::LibrariesMissing { binary, sonames },
+            )) => {
+                assert_eq!(binary, app);
+                assert_eq!(sonames, vec!["libah-test-missing.so.7".to_string()]);
+            }
+            other => panic!("expected AutomationHost(LibrariesMissing), got {other:?}"),
+        }
+
+        // Vacuity guard: the same app with its libraries resolves.
+        fs::copy(&ls, &app).unwrap();
+        assert_eq!(find_electron_for_automation().unwrap().binary_path, app);
     }
 
     /// Test explicit Path mode with valid interpreter.

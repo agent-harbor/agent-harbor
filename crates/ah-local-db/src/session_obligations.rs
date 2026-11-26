@@ -17,10 +17,14 @@ use ah_activation_store::{
     ActivationStore, AuthorizedSessionObligationPayloadRelease, PinnedPayloadReceipt,
     SessionObligationPayloadPinRequest,
 };
+use ah_domain_types::session_supervision::{
+    CompletionProof, InstructionAttribution, InstructionDeliveryEvidence, InstructionDeliveryState,
+    ProfileAuthority, RecoveryAttemptState, RecoveryInstruction, TerminalObservation,
+};
 pub use ah_domain_types::{ActivationPayloadIdentity, ActivationPayloadSource};
 use ah_domain_types::{
     AgentSoftware, BlockedRecovery, ContinuationOperationKind, ContinuationOperationState,
-    DesiredProgress, ExecutorSessionAssignment, ObservedExecution, RecoveryCause,
+    DesiredProgress, ExecutorSessionAssignment, InitiatorKind, ObservedExecution, RecoveryCause,
     SessionContinuationOperation, SessionObligationState, TerminalEvidence,
 };
 use async_trait::async_trait;
@@ -62,7 +66,9 @@ const SESSION_OBLIGATION_SELECT: &str = "obligation_id, CAST(org_id AS TEXT) AS 
 
 const RECOVERY_ATTEMPT_SELECT: &str = "recovery_attempt_id, session_id, execution_epoch, \
     attempt_number, cause, state, effect_idempotency_key, instruction_id, request_disposition, \
-    provider_response_identity, effect_identity_version, provider_effect_id";
+    provider_response_identity, effect_identity_version, provider_effect_id, instruction_json, \
+    instruction_delivery, instruction_delivery_evidence_json, replacement_fence_id, \
+    replacement_fenced_at";
 
 const CONTINUATION_SELECT: &str = "operation_json, approval_json, target_profile_generation, effect_identity_version, \
     root_idempotency_key, claim_owner_id, claim_epoch, claim_lease_deadline, attempt, \
@@ -936,6 +942,10 @@ impl RecoveryClaim {
 }
 
 /// One durable recovery side-effect attempt.
+///
+/// `attempt_number` is the recovery generation (Agent Session Supervision
+/// §5 SS-12): the obligation's recovery attempt counter, which a won claim
+/// advances together with the execution epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryAttempt {
     pub recovery_attempt_id: String,
@@ -943,7 +953,7 @@ pub struct RecoveryAttempt {
     pub execution_epoch: u64,
     pub attempt_number: u64,
     pub cause: RecoveryCause,
-    pub state: String,
+    pub state: RecoveryAttemptState,
     pub effect_idempotency_key: String,
     /// Provider-facing identity. The caller key above is only a tenant-local replay key.
     pub provider_effect_id: String,
@@ -951,6 +961,61 @@ pub struct RecoveryAttempt {
     pub instruction_id: Option<String>,
     pub request_disposition: Option<String>,
     pub provider_response_identity: Option<String>,
+    /// The generation's persisted, system-attributed recovery instruction
+    /// (SS-12). `None` for an attempt without one, and for a row an older
+    /// build wrote.
+    pub instruction: Option<RecoveryInstruction>,
+    pub instruction_delivery: Option<InstructionDeliveryState>,
+    /// The evidence that resolved a consumed instruction.
+    pub delivery_evidence: Option<InstructionDeliveryEvidence>,
+    /// The durable stop intent recorded for the replacement this attempt
+    /// launched (SS-14).
+    pub replacement_fence_id: Option<String>,
+    pub replacement_fenced_at: Option<String>,
+}
+
+/// The earliest recovery generation among `attempts` whose consumed
+/// instruction was reconciled as ambiguous, if any.
+///
+/// While there is one, the next generation is blocked (Agent Session
+/// Supervision SS-12, operator decision 2026-11-23): the store refuses to
+/// record its attempt, and the supervisor records `recovery_blocked` with the
+/// reason `ambiguous_instruction_delivery` (`BlockedRecoveryKind::
+/// AmbiguousInstructionDelivery`) through [`SessionObligationStore::
+/// update_recovery_status`], until someone resolves the ambiguity.
+pub fn ambiguous_instruction_generation(attempts: &[RecoveryAttempt]) -> Option<u64> {
+    attempts
+        .iter()
+        .filter(|attempt| {
+            attempt
+                .instruction_delivery
+                .is_some_and(InstructionDeliveryState::blocks_next_generation)
+        })
+        .map(|attempt| attempt.attempt_number)
+        .min()
+}
+
+/// The outcome of [`SessionObligationStore::begin_recovery_launch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryLaunch {
+    /// This call won the generation's one launch: the caller may spawn.
+    Granted(RecoveryAttempt),
+    /// The launch was begun before (a retry after a lost reply or a crash):
+    /// a replacement may already exist, so the caller must reconcile or
+    /// adopt it and must not spawn again.
+    AlreadyBegun(RecoveryAttempt),
+}
+
+/// The outcome of [`SessionObligationStore::consume_recovery_instruction`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstructionConsumption {
+    /// This call won the generation's one consumption: the caller may send
+    /// this instruction, once.
+    Granted(Box<RecoveryInstruction>),
+    /// The instruction was consumed, resolved or cancelled before; nothing
+    /// may be sent. A consumed instruction whose outcome is unknown is
+    /// reconciled through [`SessionObligationStore::record_instruction_delivery`].
+    NotGranted { delivery: InstructionDeliveryState },
 }
 
 /// Complete mutable recovery bookkeeping written under an obligation revision
@@ -2897,6 +2962,30 @@ impl SessionObligationStore {
 
     /// Terminal compare-and-swap. A stale recovery owner cannot publish over a
     /// newer claim, and a later claim cannot select the terminal row.
+    ///
+    /// Before the swap, in the same transaction that holds the obligation's
+    /// row lock (Agent Session Supervision §8, SS-14):
+    ///
+    /// - the terminal evidence is judged again against the capability
+    ///   revision the obligation recorded, whatever the caller's
+    ///   `capability_accepts_proof` says: a completion proof must be of a kind
+    ///   that revision accepts, the acceptance must name that revision, and
+    ///   the proof must name one of the identities the obligation recorded
+    ///   (so a source session's proof cannot close a fork child); an
+    ///   authorized terminal action closes under any revision (SS-2);
+    /// - an open in-place continuation operation that has fenced its source
+    ///   generation refuses the commit: a completion of that generation is
+    ///   stale, and terminal control of a transitioning session goes through
+    ///   the operation's own rollback (§7.8);
+    /// - every recovery replacement that may have launched must carry a
+    ///   recorded fence, and the current epoch's must carry the fence the
+    ///   terminal record names as its publisher-fencing decision.
+    ///
+    /// A refusal is [`Error::Conflict`]; a lost race is `Ok(false)`. When the
+    /// swap wins, the recovery attempts not yet launched (and their unconsumed
+    /// instructions) and the in-place continuation operations that have not
+    /// fenced their source are cancelled in the same transaction: the
+    /// terminal fact won the durable race before they launched.
     pub async fn commit_terminal(
         &self,
         terminal_state: &SessionObligationState,
@@ -2911,9 +3000,10 @@ impl SessionObligationStore {
         let evidence = terminal_state
             .terminal_evidence()
             .ok_or_else(|| Error::generic("terminal state has no evidence"))?;
+        let session_id = terminal_state.session_id();
         let (org_id, mut tx) = self
             .begin_lifecycle_operation(
-                terminal_state.session_id(),
+                session_id,
                 SessionObligationLifecycleOperation::CommitTerminal,
             )
             .await?;
@@ -2924,10 +3014,54 @@ impl SessionObligationStore {
         self.lock_payload_lifecycle(
             &org_id,
             &mut tx,
-            terminal_state.session_id(),
+            session_id,
             SessionObligationLifecycleOperation::CommitTerminal,
         )
         .await?;
+        let Some(current) = get_obligation_in_tx(&mut tx, org_id.as_str(), session_id).await?
+        else {
+            return Ok(false);
+        };
+        judge_terminal_evidence(&current, evidence)?;
+        let swap_may_apply = current.desired_progress() != DesiredProgress::Terminal
+            && current.execution_epoch == terminal_state.current_execution_epoch()
+            && current.claim_epoch == expected_claim_epoch;
+        let mut cancellable_operations = Vec::new();
+        if swap_may_apply {
+            for stored in
+                open_in_place_continuations_in_tx(&mut tx, org_id.as_str(), session_id).await?
+            {
+                if stored.operation.evidence().source_epoch_fenced {
+                    return Err(Error::Conflict(format!(
+                        "continuation operation '{}' fenced the source generation {}; its \
+                         completion is stale and terminal control goes through the operation",
+                        stored.operation.operation_id(),
+                        stored.operation.source_execution_epoch()
+                    )));
+                }
+                cancellable_operations.push(stored);
+            }
+            let fence_id = publisher_fencing_decision_id(evidence);
+            for attempt in list_recovery_attempts_in_tx(&mut tx, org_id.as_str(), session_id)
+                .await?
+                .iter()
+                .filter(|attempt| attempt.state.may_have_launched())
+            {
+                let fenced = match attempt.replacement_fence_id.as_deref() {
+                    None => false,
+                    Some(_) if attempt.execution_epoch != current.execution_epoch => true,
+                    Some(recorded) => recorded == fence_id,
+                };
+                if !fenced {
+                    return Err(Error::Conflict(format!(
+                        "the replacement of recovery generation {} may still publish: record its \
+                         fence as the terminal record's publisher-fencing decision '{fence_id}' \
+                         before publishing terminal state",
+                        attempt.attempt_number
+                    )));
+                }
+            }
+        }
         let now = db_now_conn(&mut tx).await?;
         let org_bind = uuid_bind(tx.as_mut());
         let sql = portable_conn(
@@ -2947,7 +3081,7 @@ impl SessionObligationStore {
             .bind(serde_json::to_string(evidence)?)
             .bind(&now)
             .bind(org_id.as_str())
-            .bind(terminal_state.session_id())
+            .bind(session_id)
             .bind(as_i64(
                 terminal_state.current_execution_epoch(),
                 "execution_epoch",
@@ -2956,20 +3090,47 @@ impl SessionObligationStore {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        if changed == 1 {
+            cancel_recovery_before_launch_in_tx(&mut tx, org_id.as_str(), session_id, &now).await?;
+            for stored in cancellable_operations {
+                cancel_continuation_before_launch_in_tx(&mut tx, org_id.as_str(), stored, &now)
+                    .await?;
+            }
+        }
         tx.commit().await?;
         Ok(changed == 1)
     }
 
-    /// Persist a recovery effect before request delivery.
+    /// Persist a recovery effect, and the generation's recovery instruction
+    /// if the decision selected one, before anything is launched or
+    /// delivered (Agent Session Supervision §5 SS-12).
+    ///
+    /// The instruction must be the claimed generation's: its identity is this
+    /// session and the claim's recovery attempt number, its cause is the
+    /// claimed cause, and it is attributed to the session supervisor. A retry
+    /// with the same effect key returns the stored attempt; a second attempt
+    /// or a different instruction for the same generation is refused. A new
+    /// instruction is refused while an earlier generation's instruction is
+    /// consumed and not yet reconciled: AH first reconstructs the earlier
+    /// request's outcome and does not send again blindly (§5). An attempt of
+    /// any kind, with or without an instruction, is refused while an earlier
+    /// generation's instruction is reconciled as ambiguous: that generation
+    /// is blocked until someone resolves the ambiguity (SS-12, operator
+    /// decision 2026-11-23; [`ambiguous_instruction_generation`]).
     pub async fn record_recovery_attempt(
         &self,
         session_id: &str,
         authority: &RecoveryClaimAuthority,
         cause: RecoveryCause,
         effect_idempotency_key: &str,
-        instruction_id: Option<&str>,
+        instruction: Option<&RecoveryInstruction>,
     ) -> Result<RecoveryAttempt> {
         require_non_empty("effect_idempotency_key", effect_idempotency_key)?;
+        if let Some(instruction) = instruction {
+            validate_instruction_for_claim(session_id, authority, cause, instruction)?;
+        }
+        let instruction_id = instruction.map(|value| value.identity().instruction_id());
+        let instruction_json = instruction.map(serde_json::to_string).transpose()?;
         let (org_id, mut tx) = self.begin_operation().await?;
         let now = db_now_conn(&mut tx).await?;
         let obligation = require_current_recovery_claim_in_tx(
@@ -2991,6 +3152,43 @@ impl SessionObligationStore {
             ));
         }
         let attempt_number = authority.recovery_attempt;
+        // The obligation row is locked by the claim check above, so no
+        // competing attempt of this session can commit in between.
+        let earlier_attempts: Vec<RecoveryAttempt> =
+            list_recovery_attempts_in_tx(&mut tx, org_id.as_str(), session_id)
+                .await?
+                .into_iter()
+                .filter(|earlier| earlier.effect_idempotency_key != effect_idempotency_key)
+                .collect();
+        if let Some(generation) = ambiguous_instruction_generation(&earlier_attempts) {
+            return Err(Error::Conflict(format!(
+                "recovery generation {attempt_number} of session '{session_id}' is blocked \
+                 (ambiguous_instruction_delivery): it is not known whether the instruction of \
+                 generation {generation} was delivered, and recovery waits until that is resolved"
+            )));
+        }
+        if let Some(instruction_id) = instruction_id.as_deref() {
+            for earlier in &earlier_attempts {
+                if earlier.instruction_id.as_deref() == Some(instruction_id) {
+                    return Err(Error::Conflict(format!(
+                        "recovery generation {attempt_number} of session '{session_id}' already \
+                         has its instruction"
+                    )));
+                }
+                if let Some(delivery) = earlier
+                    .instruction_delivery
+                    .filter(|delivery| delivery.holds_later_instructions())
+                {
+                    return Err(Error::Conflict(format!(
+                        "the instruction of recovery generation {} is {}: its delivery is not \
+                         proven, and no recovery instruction is sent while a request outcome is \
+                         ambiguous",
+                        earlier.attempt_number,
+                        delivery.as_str()
+                    )));
+                }
+            }
+        }
         let namespace = EffectNamespace::new(org_id.as_str())?;
         let attempt_id = namespace.derive(
             2,
@@ -3012,7 +3210,9 @@ impl SessionObligationStore {
             &format!(
                 "INSERT INTO session_recovery_attempts (recovery_attempt_id, org_id, session_id, \
              execution_epoch, attempt_number, cause, state, effect_idempotency_key, instruction_id, \
-             created_at, updated_at, effect_identity_version, provider_effect_id) VALUES (?, {org_bind}, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, 2, ?) \
+             created_at, updated_at, effect_identity_version, provider_effect_id, \
+             instruction_json, instruction_delivery) \
+             VALUES (?, {org_bind}, ?, ?, ?, ?, 'planned', ?, ?, ?, ?, 2, ?, ?, ?) \
              ON CONFLICT (org_id, effect_idempotency_key) DO NOTHING"
             ),
         );
@@ -3024,10 +3224,12 @@ impl SessionObligationStore {
             .bind(as_i64(attempt_number, "attempt_number")?)
             .bind(enum_tag(&cause)?)
             .bind(effect_idempotency_key)
-            .bind(instruction_id)
+            .bind(&instruction_id)
             .bind(&now)
             .bind(&now)
             .bind(&provider_effect_id)
+            .bind(&instruction_json)
+            .bind(instruction.map(|_| InstructionDeliveryState::Persisted.as_str()))
             .execute(&mut *tx)
             .await?;
         let stored = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
@@ -3037,12 +3239,350 @@ impl SessionObligationStore {
             || stored.execution_epoch != obligation.execution_epoch
             || stored.attempt_number != attempt_number
             || stored.cause != cause
-            || stored.instruction_id.as_deref() != instruction_id
+            || stored.instruction_id != instruction_id
+            || stored.instruction.as_ref() != instruction
         {
             return Err(Error::generic(
                 "recovery effect idempotency key is bound to a different attempt",
             ));
         }
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    /// Every recovery attempt of `session_id`, oldest generation first, with
+    /// its instruction, delivery state and replacement fence.
+    pub async fn list_recovery_attempts(&self, session_id: &str) -> Result<Vec<RecoveryAttempt>> {
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let attempts = list_recovery_attempts_in_tx(&mut tx, org_id.as_str(), session_id).await?;
+        tx.commit().await?;
+        Ok(attempts)
+    }
+
+    /// Begin the claimed generation's replacement launch, once (SS-12).
+    ///
+    /// The compare-and-swap moves the attempt from `planned` to
+    /// `requesting` and commits before the caller spawns, so a retry after a
+    /// lost reply or a crash finds [`RecoveryLaunch::AlreadyBegun`] and never
+    /// spawns a second replacement. It is refused when the claim is no longer
+    /// current (a terminal commit clears it, a newer claim supersedes it),
+    /// when the attempt was cancelled or fenced, and while an earlier
+    /// attempt's replacement may exist without a recorded fence (§4 step 6,
+    /// §14 invariant 4).
+    pub async fn begin_recovery_launch(
+        &self,
+        session_id: &str,
+        authority: &RecoveryClaimAuthority,
+        effect_idempotency_key: &str,
+    ) -> Result<RecoveryLaunch> {
+        require_non_empty("effect_idempotency_key", effect_idempotency_key)?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let now = db_now_conn(&mut tx).await?;
+        require_current_recovery_generation_in_tx(
+            &mut tx,
+            org_id.as_str(),
+            session_id,
+            authority,
+            &now,
+        )
+        .await?;
+        let attempt = claimed_generation_attempt_in_tx(
+            &mut tx,
+            &org_id,
+            session_id,
+            authority,
+            effect_idempotency_key,
+        )
+        .await?;
+        match attempt.state {
+            RecoveryAttemptState::Planned => {}
+            RecoveryAttemptState::Cancelled => {
+                return Err(Error::Conflict(format!(
+                    "recovery attempt '{effect_idempotency_key}' was cancelled before launch"
+                )));
+            }
+            _ => {
+                tx.commit().await?;
+                return Ok(RecoveryLaunch::AlreadyBegun(attempt));
+            }
+        }
+        if let Some(unfenced) = list_recovery_attempts_in_tx(&mut tx, org_id.as_str(), session_id)
+            .await?
+            .iter()
+            .find(|other| {
+                other.effect_idempotency_key != effect_idempotency_key
+                    && other.state.may_have_launched()
+                    && other.replacement_fence_id.is_none()
+            })
+        {
+            return Err(Error::Conflict(format!(
+                "the replacement of recovery generation {} may still run and has no recorded \
+                 fence; fence it before launching another",
+                unfenced.attempt_number
+            )));
+        }
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_recovery_attempts SET state = 'requesting', updated_at = ? \
+                 WHERE org_id = {org_bind} AND effect_idempotency_key = ? \
+                   AND state = 'planned' AND replacement_fence_id IS NULL"
+            ),
+        );
+        let changed = sqlx::query(&sql)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(effect_idempotency_key)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            return Err(cas_lost("begin recovery launch", session_id));
+        }
+        let stored = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
+            .await?
+            .ok_or_else(|| Error::generic("recovery attempt vanished after launch"))?;
+        tx.commit().await?;
+        Ok(RecoveryLaunch::Granted(stored))
+    }
+
+    /// Consume the claimed generation's recovery instruction, at most once
+    /// (SS-12).
+    ///
+    /// Only the call that moves the instruction from `persisted` to
+    /// `consumed` is [`InstructionConsumption::Granted`], and only its caller
+    /// sends. The launch must have begun (an argv transport consumes it just
+    /// before the spawn), the claim must be current, and the replacement must
+    /// not be fenced. Every later call, including one after a crash or a lost
+    /// reply, is [`InstructionConsumption::NotGranted`].
+    pub async fn consume_recovery_instruction(
+        &self,
+        session_id: &str,
+        authority: &RecoveryClaimAuthority,
+        effect_idempotency_key: &str,
+    ) -> Result<InstructionConsumption> {
+        require_non_empty("effect_idempotency_key", effect_idempotency_key)?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let now = db_now_conn(&mut tx).await?;
+        require_current_recovery_generation_in_tx(
+            &mut tx,
+            org_id.as_str(),
+            session_id,
+            authority,
+            &now,
+        )
+        .await?;
+        let attempt = claimed_generation_attempt_in_tx(
+            &mut tx,
+            &org_id,
+            session_id,
+            authority,
+            effect_idempotency_key,
+        )
+        .await?;
+        let (Some(instruction), Some(delivery)) =
+            (attempt.instruction.clone(), attempt.instruction_delivery)
+        else {
+            return Err(Error::Conflict(format!(
+                "recovery attempt '{effect_idempotency_key}' has no persisted instruction"
+            )));
+        };
+        if attempt.state == RecoveryAttemptState::Planned {
+            return Err(Error::Conflict(
+                "a recovery instruction is consumed only after its launch has begun".to_string(),
+            ));
+        }
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_recovery_attempts SET instruction_delivery = 'consumed', \
+                 request_disposition = 'consumed', updated_at = ? \
+                 WHERE org_id = {org_bind} AND effect_idempotency_key = ? \
+                   AND instruction_delivery = 'persisted' AND replacement_fence_id IS NULL \
+                   AND state IN ('requesting', 'accepted', 'acknowledged')"
+            ),
+        );
+        let changed = sqlx::query(&sql)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(effect_idempotency_key)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(if changed == 1 {
+            InstructionConsumption::Granted(Box::new(instruction))
+        } else {
+            InstructionConsumption::NotGranted { delivery }
+        })
+    }
+
+    /// Record what became of a consumed recovery instruction (SS-12): a
+    /// transport acceptance or a request-history record proves delivery,
+    /// and when nothing can tell, the instruction is recorded ambiguous.
+    ///
+    /// The caller holds the session's current claim, of this generation or a
+    /// later one (a successor reconciles its predecessor's request before it
+    /// persists a new instruction). A delivered instruction is never made
+    /// ambiguous again, and no evidence re-arms an instruction for a second
+    /// consumption.
+    pub async fn record_instruction_delivery(
+        &self,
+        session_id: &str,
+        authority: &RecoveryClaimAuthority,
+        effect_idempotency_key: &str,
+        evidence: &InstructionDeliveryEvidence,
+    ) -> Result<RecoveryAttempt> {
+        require_non_empty("effect_idempotency_key", effect_idempotency_key)?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        let now = db_now_conn(&mut tx).await?;
+        require_current_recovery_generation_in_tx(
+            &mut tx,
+            org_id.as_str(),
+            session_id,
+            authority,
+            &now,
+        )
+        .await?;
+        let attempt = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
+            .await?
+            .filter(|attempt| attempt.session_id == session_id)
+            .ok_or_else(|| {
+                Error::generic(format!(
+                    "recovery attempt '{effect_idempotency_key}' is not an attempt of session \
+                     '{session_id}'"
+                ))
+            })?;
+        if attempt.attempt_number > authority.recovery_attempt {
+            return Err(Error::generic(
+                "an instruction's delivery is recorded under its own or a later claim",
+            ));
+        }
+        let current = attempt.instruction_delivery.ok_or_else(|| {
+            Error::Conflict(format!(
+                "recovery attempt '{effect_idempotency_key}' has no persisted instruction"
+            ))
+        })?;
+        let next = current
+            .resolved_by(evidence)
+            .map_err(|error| Error::Conflict(error.to_string()))?;
+        if current == InstructionDeliveryState::Delivered {
+            // Positive evidence stands; a later report adds nothing.
+            tx.commit().await?;
+            return Ok(attempt);
+        }
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_recovery_attempts SET instruction_delivery = ?, \
+                 instruction_delivery_evidence_json = ?, request_disposition = ?, \
+                 provider_response_identity = COALESCE(?, provider_response_identity), \
+                 updated_at = ? \
+                 WHERE org_id = {org_bind} AND effect_idempotency_key = ? \
+                   AND instruction_delivery = ?"
+            ),
+        );
+        let changed = sqlx::query(&sql)
+            .bind(next.as_str())
+            .bind(serde_json::to_string(evidence)?)
+            .bind(next.as_str())
+            .bind(evidence.provider_response_identity())
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(effect_idempotency_key)
+            .bind(current.as_str())
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            return Err(cas_lost("record instruction delivery", session_id));
+        }
+        let stored = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
+            .await?
+            .ok_or_else(|| Error::generic("recovery attempt vanished after delivery record"))?;
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    /// Record the durable stop intent for a recovery attempt's replacement
+    /// (SS-14), before a terminal state is published over it.
+    ///
+    /// An attempt that never launched is cancelled. A launched one keeps its
+    /// state and gains the fence; from then on its instruction can no longer
+    /// be consumed, and a later launch is no longer held back by it. An
+    /// unconsumed instruction is cancelled. Fencing grants no authority, so
+    /// it needs no claim; a second fence with another id is refused, so a
+    /// terminal record can name the one fence it relied on.
+    pub async fn fence_recovery_replacement(
+        &self,
+        session_id: &str,
+        effect_idempotency_key: &str,
+        fence_id: &str,
+    ) -> Result<RecoveryAttempt> {
+        require_non_empty("effect_idempotency_key", effect_idempotency_key)?;
+        require_non_empty("replacement fence id", fence_id)?;
+        let (org_id, mut tx) = self.begin_operation().await?;
+        if !lock_obligation_in_tx(&mut tx, org_id.as_str(), session_id).await? {
+            return Err(Error::generic(format!(
+                "session obligation '{session_id}' does not exist"
+            )));
+        }
+        let now = db_now_conn(&mut tx).await?;
+        let attempt = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
+            .await?
+            .filter(|attempt| attempt.session_id == session_id)
+            .ok_or_else(|| {
+                Error::generic(format!(
+                    "recovery attempt '{effect_idempotency_key}' is not an attempt of session \
+                     '{session_id}'"
+                ))
+            })?;
+        match attempt.replacement_fence_id.as_deref() {
+            Some(existing) if existing == fence_id => {
+                tx.commit().await?;
+                return Ok(attempt);
+            }
+            Some(existing) => {
+                return Err(Error::Conflict(format!(
+                    "recovery attempt '{effect_idempotency_key}' is already fenced by '{existing}'"
+                )));
+            }
+            None => {}
+        }
+        let org_bind = uuid_bind(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_recovery_attempts SET replacement_fence_id = ?, \
+                 replacement_fenced_at = ?, \
+                 state = CASE WHEN state = 'planned' THEN 'cancelled' ELSE state END, \
+                 request_disposition = CASE WHEN state = 'planned' THEN 'fenced_before_launch' \
+                     ELSE request_disposition END, \
+                 instruction_delivery = CASE WHEN instruction_delivery = 'persisted' \
+                     THEN 'cancelled' ELSE instruction_delivery END, \
+                 updated_at = ? \
+                 WHERE org_id = {org_bind} AND effect_idempotency_key = ? \
+                   AND replacement_fence_id IS NULL"
+            ),
+        );
+        let changed = sqlx::query(&sql)
+            .bind(fence_id)
+            .bind(&now)
+            .bind(&now)
+            .bind(org_id.as_str())
+            .bind(effect_idempotency_key)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if changed != 1 {
+            return Err(cas_lost("fence recovery replacement", session_id));
+        }
+        let stored = get_recovery_attempt_in_tx(&mut tx, org_id.as_str(), effect_idempotency_key)
+            .await?
+            .ok_or_else(|| Error::generic("recovery attempt vanished after fencing"))?;
         tx.commit().await?;
         Ok(stored)
     }
@@ -3367,6 +3907,7 @@ impl SessionObligationStore {
         )
         .await?;
         validate_continuation_source_binding(admission, &source)?;
+        validate_agent_request_authority(&admission.operation, &source)?;
         if admission.operation.kind() == ContinuationOperationKind::InProcessModelSwitch {
             ensure_current_assignment_exists_in_tx(&mut tx, org_id.as_str(), &source).await?;
         }
@@ -3435,6 +3976,201 @@ impl SessionObligationStore {
     }
 }
 
+/// Judge terminal evidence again at the durable boundary, against the
+/// obligation as recorded (§8, SS-14): the caller's acceptance flags are
+/// not trusted.
+fn judge_terminal_evidence(
+    obligation: &SessionObligation,
+    evidence: &TerminalEvidence,
+) -> Result<()> {
+    let recorded_revision = obligation.capability_revision.as_deref().unwrap_or_default();
+    let observation = match evidence {
+        TerminalEvidence::Completion { acceptance } => {
+            if acceptance.capability_revision != recorded_revision {
+                return Err(Error::Conflict(format!(
+                    "the completion acceptance names capability revision '{}', but the \
+                     obligation recorded '{recorded_revision}'",
+                    acceptance.capability_revision
+                )));
+            }
+            if !proof_names_recorded_identity(&acceptance.proof, &obligation.native_identities) {
+                return Err(Error::Conflict(
+                    "the completion proof names no identity the obligation recorded".to_string(),
+                ));
+            }
+            TerminalObservation::CompletionProof {
+                proof: acceptance.proof.clone(),
+            }
+        }
+        TerminalEvidence::AuthorizedAction { acceptance } => {
+            TerminalObservation::AuthorizedTerminalAction {
+                action: acceptance.action.clone(),
+            }
+        }
+    };
+    let judged = ah_recovery_capability::judge_execution_end(
+        ah_recovery_capability::registry(),
+        recorded_revision,
+        observation,
+    );
+    if !judged.obligation_may_close() {
+        return Err(Error::Conflict(format!(
+            "the recorded capability revision refuses the terminal evidence: {:?}",
+            judged.verdict
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `proof` names one of the identities the obligation recorded
+/// (§8: the proof belongs to the same session). A protocol terminal event
+/// names the native, ACP, remote-thread or conversation id; a provider job
+/// state names the provider job or remote thread; a native final result
+/// names the native session or conversation id.
+fn proof_names_recorded_identity(
+    proof: &CompletionProof,
+    identities: &NativeSessionIdentities,
+) -> bool {
+    let (named, candidates) = match proof {
+        CompletionProof::ProtocolTerminal {
+            session_identity, ..
+        } => (
+            session_identity,
+            [
+                &identities.native_session_id,
+                &identities.acp_session_id,
+                &identities.remote_thread_id,
+                &identities.conversation_id,
+            ]
+            .to_vec(),
+        ),
+        CompletionProof::ProviderTerminalJob { job_identity, .. } => (
+            job_identity,
+            [&identities.provider_job_id, &identities.remote_thread_id].to_vec(),
+        ),
+        CompletionProof::NativeFinalResult {
+            native_identity, ..
+        } => (
+            native_identity,
+            [&identities.native_session_id, &identities.conversation_id].to_vec(),
+        ),
+    };
+    candidates.into_iter().flatten().any(|recorded| recorded == named)
+}
+
+fn publisher_fencing_decision_id(evidence: &TerminalEvidence) -> &str {
+    match evidence {
+        TerminalEvidence::Completion { acceptance } => &acceptance.publisher_fencing_decision_id,
+        TerminalEvidence::AuthorizedAction { acceptance } => {
+            &acceptance.publisher_fencing_decision_id
+        }
+    }
+}
+
+/// The open in-place (non-fork) continuation operations of a session. A
+/// fork's parent is unchanged by the fork, so a fork never races the
+/// parent's terminal commit (§7.8).
+async fn open_in_place_continuations_in_tx(
+    tx: &mut Transaction<'_, Any>,
+    org_id: &str,
+    session_id: &str,
+) -> Result<Vec<StoredContinuationOperation>> {
+    let org_bind = uuid_bind(tx.as_mut());
+    let sql = portable_conn(
+        tx.as_mut(),
+        &format!(
+            "SELECT {CONTINUATION_SELECT} FROM session_continuation_operations \
+             WHERE org_id = {org_bind} AND source_session_id = ? AND operation_kind <> 'fork' \
+               AND operation_state NOT IN ('committed', 'cancelled') ORDER BY operation_id"
+        ),
+    );
+    sqlx::query(&sql)
+        .bind(org_id)
+        .bind(session_id)
+        .fetch_all(&mut **tx)
+        .await?
+        .iter()
+        .map(row_to_continuation)
+        .collect()
+}
+
+/// A terminal commit won: the session's recovery attempts not yet launched are
+/// cancelled, with their unconsumed instructions (SS-14).
+async fn cancel_recovery_before_launch_in_tx(
+    tx: &mut Transaction<'_, Any>,
+    org_id: &str,
+    session_id: &str,
+    now: &str,
+) -> Result<()> {
+    let org_bind = uuid_bind(tx.as_mut());
+    let sql = portable_conn(
+        tx.as_mut(),
+        &format!(
+            "UPDATE session_recovery_attempts SET state = 'cancelled', \
+             request_disposition = 'superseded_by_terminal', \
+             instruction_delivery = CASE WHEN instruction_delivery = 'persisted' \
+                 THEN 'cancelled' ELSE instruction_delivery END, \
+             updated_at = ? \
+             WHERE org_id = {org_bind} AND session_id = ? AND state = 'planned'"
+        ),
+    );
+    sqlx::query(&sql)
+        .bind(now)
+        .bind(org_id)
+        .bind(session_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// A terminal commit won before an in-place continuation fenced its
+/// source: the operation is cancelled through its checked state machine
+/// (`cancelling`, then `cancelled`). Its committed assignment and resource
+/// intents stay, as cleanup obligations (§7.8).
+async fn cancel_continuation_before_launch_in_tx(
+    tx: &mut Transaction<'_, Any>,
+    org_id: &str,
+    stored: StoredContinuationOperation,
+    now: &str,
+) -> Result<()> {
+    let mut operation = stored.operation;
+    let evidence = operation.evidence().clone();
+    for next in [
+        ContinuationOperationState::Cancelling,
+        ContinuationOperationState::Cancelled,
+    ] {
+        operation
+            .transition_to(next, evidence.clone())
+            .map_err(|error| Error::generic(error.to_string()))?;
+    }
+    let org_bind = uuid_bind(tx.as_mut());
+    let sql = portable_conn(
+        tx.as_mut(),
+        &format!(
+            "UPDATE session_continuation_operations SET operation_state = ?, operation_json = ?, \
+             updated_at = ?, revision = revision + 1 \
+             WHERE org_id = {org_bind} AND operation_id = ? AND revision = ?"
+        ),
+    );
+    let changed = sqlx::query(&sql)
+        .bind(enum_tag(&operation.state())?)
+        .bind(serde_json::to_string(&operation)?)
+        .bind(now)
+        .bind(org_id)
+        .bind(operation.operation_id())
+        .bind(as_i64(stored.revision, "revision")?)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    if changed != 1 {
+        return Err(cas_lost(
+            "cancel continuation",
+            operation.source_session_id(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_recovery_authority(authority: &RecoveryClaimAuthority) -> Result<()> {
     require_non_empty("recovery claim owner", &authority.owner_id)?;
     require_non_empty("recovery claim lease deadline", &authority.lease_deadline)?;
@@ -3494,6 +4230,107 @@ async fn require_current_recovery_claim_in_tx(
     get_obligation_in_tx(tx, org_id, session_id)
         .await?
         .ok_or_else(|| Error::generic("claimed obligation vanished during recovery publication"))
+}
+
+/// The instruction a claim may persist (SS-10, SS-12): this session's, of
+/// the claimed generation, stating the claimed cause, attributed to the
+/// session supervisor.
+fn validate_instruction_for_claim(
+    session_id: &str,
+    authority: &RecoveryClaimAuthority,
+    cause: RecoveryCause,
+    instruction: &RecoveryInstruction,
+) -> Result<()> {
+    if instruction.identity().session_id != session_id {
+        return Err(Error::generic(
+            "the recovery instruction belongs to another session",
+        ));
+    }
+    if instruction.recovery_generation() != authority.recovery_attempt {
+        return Err(Error::generic(
+            "the recovery instruction is not the claimed generation's",
+        ));
+    }
+    if instruction.cause() != cause {
+        return Err(Error::generic(
+            "the recovery instruction does not state the claimed recovery cause",
+        ));
+    }
+    if instruction.attribution() != InstructionAttribution::SUPERVISOR {
+        return Err(Error::generic(
+            "a recovery instruction is attributed to the session supervisor",
+        ));
+    }
+    Ok(())
+}
+
+/// Lock the obligation row and check that `authority` is the session's
+/// current recovery generation: the obligation is open and progressing, and
+/// its epoch, claim epoch, owner, attempt number and unexpired lease are the
+/// claim's. Unlike [`require_current_recovery_claim_in_tx`], it admits a
+/// row whose revision moved on or whose replacement is already live, because
+/// launching and delivering happen after the claim's own status updates.
+async fn require_current_recovery_generation_in_tx(
+    tx: &mut Transaction<'_, Any>,
+    org_id: &str,
+    session_id: &str,
+    authority: &RecoveryClaimAuthority,
+    now: &str,
+) -> Result<()> {
+    validate_recovery_authority(authority)?;
+    let org_bind = uuid_bind(tx.as_mut());
+    let sql = portable_conn(
+        tx.as_mut(),
+        &format!(
+            "UPDATE session_obligations SET claim_owner_id = claim_owner_id \
+             WHERE org_id = {org_bind} AND session_id = ? AND management_mode = 'managed' \
+               AND desired_progress = 'progressing' \
+               AND execution_epoch = ? AND claim_epoch = ? AND claim_owner_id = ? \
+               AND claim_lease_deadline = ? AND claim_lease_deadline > ? \
+               AND recovery_attempt = ?"
+        ),
+    );
+    let changed = sqlx::query(&sql)
+        .bind(org_id)
+        .bind(session_id)
+        .bind(as_i64(authority.execution_epoch, "execution_epoch")?)
+        .bind(as_i64(authority.claim_epoch, "claim_epoch")?)
+        .bind(&authority.owner_id)
+        .bind(&authority.lease_deadline)
+        .bind(now)
+        .bind(as_i64(authority.recovery_attempt, "recovery_attempt")?)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    if changed != 1 {
+        return Err(cas_lost(
+            "act for the current recovery generation",
+            session_id,
+        ));
+    }
+    Ok(())
+}
+
+/// The attempt `effect_key` names, which must be the claimed generation's.
+async fn claimed_generation_attempt_in_tx(
+    tx: &mut Transaction<'_, Any>,
+    org_id: &str,
+    session_id: &str,
+    authority: &RecoveryClaimAuthority,
+    effect_key: &str,
+) -> Result<RecoveryAttempt> {
+    get_recovery_attempt_in_tx(tx, org_id, effect_key)
+        .await?
+        .filter(|attempt| {
+            attempt.session_id == session_id
+                && attempt.attempt_number == authority.recovery_attempt
+                && attempt.execution_epoch == authority.execution_epoch
+        })
+        .ok_or_else(|| {
+            Error::generic(format!(
+                "recovery attempt '{effect_key}' is not the claimed generation's attempt"
+            ))
+        })
 }
 
 fn require_non_empty(name: &str, value: &str) -> Result<()> {
@@ -4744,31 +5581,83 @@ async fn get_recovery_attempt_in_tx(
         .bind(effect_key)
         .fetch_optional(&mut **tx)
         .await?
-        .map(|row| {
-            Ok(RecoveryAttempt {
-                recovery_attempt_id: row.try_get("recovery_attempt_id")?,
-                session_id: row.try_get("session_id")?,
-                execution_epoch: as_u64(row.try_get("execution_epoch")?, "execution_epoch")?,
-                attempt_number: as_u64(row.try_get("attempt_number")?, "attempt_number")?,
-                cause: enum_from_tag(row.try_get("cause")?)?,
-                state: row.try_get("state")?,
-                effect_idempotency_key: row.try_get("effect_idempotency_key")?,
-                provider_effect_id: match row_effect_identity_version(&row)? {
-                    1 => row.try_get("effect_idempotency_key")?,
-                    _ => row
-                        .try_get::<Option<String>, _>("provider_effect_id")?
-                        .filter(|value| !value.is_empty())
-                        .ok_or_else(|| {
-                            Error::generic("v2 recovery attempt lacks provider effect identity")
-                        })?,
-                },
-                effect_identity_version: row_effect_identity_version(&row)?,
-                instruction_id: row.try_get("instruction_id")?,
-                request_disposition: row.try_get("request_disposition")?,
-                provider_response_identity: row.try_get("provider_response_identity")?,
+        .map(|row| row_to_recovery_attempt(&row))
+        .transpose()
+}
+
+/// Every recovery attempt of `session_id`, oldest generation first.
+async fn list_recovery_attempts_in_tx(
+    tx: &mut Transaction<'_, Any>,
+    org_id: &str,
+    session_id: &str,
+) -> Result<Vec<RecoveryAttempt>> {
+    let org_bind = uuid_bind(tx.as_mut());
+    let sql = portable_conn(
+        tx.as_mut(),
+        &format!(
+            "SELECT {RECOVERY_ATTEMPT_SELECT} FROM session_recovery_attempts \
+             WHERE org_id = {org_bind} AND session_id = ? \
+             ORDER BY attempt_number, execution_epoch, recovery_attempt_id"
+        ),
+    );
+    sqlx::query(&sql)
+        .bind(org_id)
+        .bind(session_id)
+        .fetch_all(&mut **tx)
+        .await?
+        .iter()
+        .map(row_to_recovery_attempt)
+        .collect()
+}
+
+fn row_to_recovery_attempt(row: &sqlx::any::AnyRow) -> Result<RecoveryAttempt> {
+    let state: String = row.try_get("state")?;
+    let delivery = row
+        .try_get::<Option<String>, _>("instruction_delivery")?
+        .map(|value| {
+            InstructionDeliveryState::parse(&value).ok_or_else(|| {
+                Error::generic(format!("unknown instruction delivery state '{value}'"))
             })
         })
-        .transpose()
+        .transpose()?;
+    // A stored instruction is validated again when it is read
+    // (`RecoveryInstruction`'s deserializer): a relabelled cause, an unknown
+    // template version or a foreign attribution is refused here.
+    let instruction = row
+        .try_get::<Option<String>, _>("instruction_json")?
+        .map(|json| serde_json::from_str::<RecoveryInstruction>(&json))
+        .transpose()?;
+    Ok(RecoveryAttempt {
+        recovery_attempt_id: row.try_get("recovery_attempt_id")?,
+        session_id: row.try_get("session_id")?,
+        execution_epoch: as_u64(row.try_get("execution_epoch")?, "execution_epoch")?,
+        attempt_number: as_u64(row.try_get("attempt_number")?, "attempt_number")?,
+        cause: enum_from_tag(row.try_get("cause")?)?,
+        state: RecoveryAttemptState::parse(&state)
+            .ok_or_else(|| Error::generic(format!("unknown recovery attempt state '{state}'")))?,
+        effect_idempotency_key: row.try_get("effect_idempotency_key")?,
+        provider_effect_id: match row_effect_identity_version(row)? {
+            1 => row.try_get("effect_idempotency_key")?,
+            _ => row
+                .try_get::<Option<String>, _>("provider_effect_id")?
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    Error::generic("v2 recovery attempt lacks provider effect identity")
+                })?,
+        },
+        effect_identity_version: row_effect_identity_version(row)?,
+        instruction_id: row.try_get("instruction_id")?,
+        request_disposition: row.try_get("request_disposition")?,
+        provider_response_identity: row.try_get("provider_response_identity")?,
+        instruction,
+        instruction_delivery: delivery,
+        delivery_evidence: row
+            .try_get::<Option<String>, _>("instruction_delivery_evidence_json")?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?,
+        replacement_fence_id: row.try_get("replacement_fence_id")?,
+        replacement_fenced_at: row.try_get("replacement_fenced_at")?,
+    })
 }
 
 async fn insert_continuation_in_tx(
@@ -4857,7 +5746,7 @@ fn ensure_continuation_insert_binding_matches(
     actual: &StoredContinuationOperation,
 ) -> Result<()> {
     if !continuation_immutable_binding_matches(expected, actual)
-        || expected.operation != actual.operation
+        || !admitted_operation_matches(&expected.operation, &actual.operation)
         || expected.approval != actual.approval
     {
         return Err(Error::generic(
@@ -4865,6 +5754,24 @@ fn ensure_continuation_insert_binding_matches(
         ));
     }
     Ok(())
+}
+
+/// Whether a stored operation is the admitted one: equal, or the same
+/// operation that a winning terminal commit has since cancelled before it
+/// launched (SS-14), so a replay of the admission returns it.
+fn admitted_operation_matches(
+    admitted: &SessionContinuationOperation,
+    stored: &SessionContinuationOperation,
+) -> bool {
+    admitted == stored
+        || (stored.state() == ContinuationOperationState::Cancelled
+            && admitted.operation_id() == stored.operation_id()
+            && admitted.source_session_id() == stored.source_session_id()
+            && admitted.source_execution_epoch() == stored.source_execution_epoch()
+            && admitted.kind() == stored.kind()
+            && admitted.initiator() == stored.initiator()
+            && admitted.target_profile() == stored.target_profile()
+            && admitted.evidence() == stored.evidence())
 }
 
 fn continuation_immutable_binding_matches(
@@ -5058,7 +5965,7 @@ async fn ensure_continuation_replay_matches(
     effects: &ContinuationEffectIds,
     existing: &StoredContinuationOperation,
 ) -> Result<()> {
-    if existing.operation != admission.operation
+    if !admitted_operation_matches(&admission.operation, &existing.operation)
         || existing.approval != admission.approval
         || existing.target_profile_generation != admission.target_profile_generation
     {
@@ -5420,6 +6327,47 @@ fn validate_continuation_source_binding(
             ));
         }
         None => {}
+    }
+    Ok(())
+}
+
+/// §7.2, SS-13 at the durable boundary: an agent-originated operation
+/// continues only the agent's own session, and its target changes no
+/// authority the source session's launch capsule granted. Whatever decided
+/// to admit the request, the store refuses an expansion.
+fn validate_agent_request_authority(
+    operation: &SessionContinuationOperation,
+    source: &SessionObligation,
+) -> Result<()> {
+    if operation.initiator().kind != InitiatorKind::Agent {
+        return Ok(());
+    }
+    if operation.initiator().session_id.as_deref() != Some(source.session_id.as_str()) {
+        return Err(Error::Conflict(
+            "an agent may request a continuation only of its own session".to_string(),
+        ));
+    }
+    let capsule = source.launch_capsule.as_ref().ok_or_else(|| {
+        Error::Conflict(
+            "the source session has no launch capsule, so an agent's granted authority is unknown"
+                .to_string(),
+        )
+    })?;
+    let granted = ProfileAuthority {
+        sandbox_policy_digest: capsule.sandbox_policy_digest.clone(),
+        approval_policy_digest: capsule.approval_policy_digest.clone(),
+        tool_policy_digest: capsule.tool_policy_digest.clone(),
+        network_policy_digest: capsule.network_policy_digest.clone(),
+        filesystem_policy_digest: capsule.filesystem_policy_digest.clone(),
+        secret_policy_digest: capsule.secret_policy_digest.clone(),
+        resource_policy_digest: capsule.resource_policy_digest.clone(),
+        provider_account_reference: capsule.provider_account_reference.clone(),
+    };
+    let changes = ProfileAuthority::of_target(operation.target_profile()).changes_from(&granted);
+    if !changes.is_empty() {
+        return Err(Error::Conflict(format!(
+            "an agent-originated continuation cannot expand its session's authority: {changes:?}"
+        )));
     }
     Ok(())
 }

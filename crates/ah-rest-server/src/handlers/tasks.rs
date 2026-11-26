@@ -357,9 +357,22 @@ fn task_session_record(
         // no column at all, and two spellings of one fact is how the
         // projection merge in `models.rs` came to compare the column
         // against a literal that had stopped matching.
-        parent_session_ids: ah_local_db::SpawnParentage::Detached.encode(),
+        //
+        // The task's `parentSessionId` is recorded here, in the first durable
+        // row, exactly as the session store records it (`models.rs`: the
+        // session's parent and the session it forks from): this row replaces
+        // the store's on conflict, and the lineage it carries is what a later
+        // launch from a named starting point inherits its history from
+        // (`specs/Named-Starting-Points.md` NSP-AREQ12). Written as `Detached`,
+        // the lineage was missing until the executor next persisted the
+        // session, so a launch under this session in that window read no
+        // history from its ancestors.
+        parent_session_ids: ah_local_db::SpawnParentage::from_ids(
+            &request.parent_session_id.iter().cloned().collect::<Vec<_>>(),
+        )
+        .encode(),
         continues_from: None,
-        forked_from_session_id: None,
+        forked_from_session_id: request.parent_session_id.clone(),
         forked_from_moment_id: None,
         forked_from_snapshot_id: None,
         agentharborfs_branch_id: None,

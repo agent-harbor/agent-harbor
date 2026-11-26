@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { formatLastActivity, sortByLastActivity } from './chat-history-time';
+import { formatLastActivity, formatRelativeAge, sortByLastActivity } from './chat-history-time';
 
 describe('sortByLastActivity', () => {
   it('orders newest first across offsets and precisions', () => {
@@ -48,5 +48,30 @@ describe('formatLastActivity', () => {
   it('returns an empty label for missing or invalid input', () => {
     expect(formatLastActivity(undefined, now)).toBe('');
     expect(formatLastActivity('garbage', now)).toBe('');
+  });
+});
+
+describe('formatRelativeAge', () => {
+  const now = new Date('2026-11-21T12:00:00Z');
+  const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
+  const MIN = 60_000;
+  const DAY = 24 * 60 * MIN;
+
+  it('names the age in its largest whole unit', () => {
+    expect(formatRelativeAge(ago(20_000), now)).toBe('now');
+    expect(formatRelativeAge(ago(5 * MIN), now)).toBe('5m');
+    expect(formatRelativeAge(ago(3 * 60 * MIN + 59 * MIN), now)).toBe('3h');
+    expect(formatRelativeAge(ago(3 * DAY), now)).toBe('3d');
+    expect(formatRelativeAge(ago(6 * DAY + 23 * 60 * MIN), now)).toBe('6d');
+    expect(formatRelativeAge(ago(14 * DAY), now)).toBe('2w');
+    expect(formatRelativeAge(ago(29 * DAY), now)).toBe('4w');
+    expect(formatRelativeAge(ago(125 * DAY), now)).toBe('4mo');
+    expect(formatRelativeAge(ago(400 * DAY), now)).toBe('1y');
+  });
+
+  it('reads a future time as now and an unreadable one as empty', () => {
+    expect(formatRelativeAge(new Date(now.getTime() + DAY).toISOString(), now)).toBe('now');
+    expect(formatRelativeAge(undefined, now)).toBe('');
+    expect(formatRelativeAge('garbage', now)).toBe('');
   });
 });

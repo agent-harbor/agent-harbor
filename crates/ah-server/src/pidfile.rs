@@ -33,8 +33,28 @@ pub struct DaemonPidFile {
     pub fleet: Option<RestEndpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_sock: Option<PathBuf>,
+    /// The task-manager socket every reader knows. A daemon with its own
+    /// `AH_HOME` names its transition path `$AH_HOME/task-manager.sock` here
+    /// while it also serves [`Self::task_manager_run_sock`]: older recorders
+    /// and older hot-upgrade successors read only this field
+    /// (`specs/Auto-Daemonization.md` AD-AREQ10). A current reader asks
+    /// [`Self::task_manager_socks`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_manager_sock: Option<PathBuf>,
+    /// The task-manager socket in the `AH_HOME` daemon's own directory,
+    /// `$AH_HOME/run/task-manager/task-manager.sock` (AD-AREQ10), which a current client
+    /// prefers and a sandboxed workload is handed. `None` for a daemon without
+    /// that layout and in a file an older daemon wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_manager_run_sock: Option<PathBuf>,
+    /// Why an `AH_HOME` daemon serves no `run/task-manager/` socket although
+    /// its layout has one: the leaf directory failed its owner or mode check
+    /// (`specs/Auto-Daemonization.md` AD-AREQ10), so the daemon serves the
+    /// transition path alone. The reason names the path. `ah daemon status`
+    /// prints it and the `daemon` health check reports it. `None` when there
+    /// is no problem, and in a file an older daemon wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_manager_run_sock_problem: Option<String>,
     /// The commit the daemon's binary was built from, when the build embeds
     /// one (`ah daemon status`, specs/Fleet-Observability.md § 4.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +114,28 @@ pub struct DaemonPidFile {
     /// reads this instead when that is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_env: Option<String>,
+}
+
+impl DaemonPidFile {
+    /// The task-manager sockets the daemon serves, in the order a current
+    /// client tries them: [`Self::task_manager_run_sock`], then
+    /// [`Self::task_manager_sock`] (AD-AREQ10). Empty for a daemon without
+    /// recording.
+    pub fn task_manager_socks(&self) -> Vec<PathBuf> {
+        let mut socks: Vec<PathBuf> = self.task_manager_run_sock.iter().cloned().collect();
+        if let Some(sock) = self.task_manager_sock.as_ref() {
+            if !socks.contains(sock) {
+                socks.push(sock.clone());
+            }
+        }
+        socks
+    }
+
+    /// The task-manager socket a current client prefers (the first of
+    /// [`Self::task_manager_socks`]).
+    pub fn preferred_task_manager_sock(&self) -> Option<&Path> {
+        self.task_manager_run_sock.as_deref().or(self.task_manager_sock.as_deref())
+    }
 }
 
 /// The identity of an executable file: the device and inode it lives at.
@@ -699,6 +741,62 @@ mod tests {
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
         assert_eq!(parsed, contents);
+    }
+
+    /// AD-AREQ10 transition: a daemon with both task-manager sockets keeps the
+    /// transition path in `task_manager_sock`, which an older reader (a reader
+    /// of the file as it was before `task_manager_run_sock`, decoded here with
+    /// that shape) still finds; a current reader prefers `run/`. A file an
+    /// older daemon wrote has no `task_manager_run_sock`, and a current reader
+    /// falls back to `task_manager_sock`.
+    ///
+    /// @spec specs/Auto-Daemonization.md#pid-file
+    #[test]
+    fn the_run_socket_is_a_new_field_and_older_readers_keep_the_transition_path() {
+        /// The PID file as readers before AD-AREQ10 decode it (its other
+        /// fields omitted: serde ignores what a struct does not name).
+        #[derive(Deserialize)]
+        struct PreRunReader {
+            task_manager_sock: Option<PathBuf>,
+        }
+        let both = DaemonPidFile {
+            pid: 1,
+            version: "0.0.0-test".into(),
+            started_at: "2026-11-25T00:00:00Z".into(),
+            control_sock: PathBuf::from("/h/ah-home/daemon.sock"),
+            task_manager_sock: Some(PathBuf::from("/h/ah-home/task-manager.sock")),
+            task_manager_run_sock: Some(PathBuf::from(
+                "/h/ah-home/run/task-manager/task-manager.sock",
+            )),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&both).unwrap();
+        let older: PreRunReader = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            older.task_manager_sock.as_deref(),
+            Some(Path::new("/h/ah-home/task-manager.sock")),
+            "an older reader finds the transition path"
+        );
+        assert_eq!(
+            both.task_manager_socks(),
+            vec![
+                PathBuf::from("/h/ah-home/run/task-manager/task-manager.sock"),
+                PathBuf::from("/h/ah-home/task-manager.sock"),
+            ],
+            "a current reader tries run/ first"
+        );
+        let older_daemon = DaemonPidFile {
+            task_manager_run_sock: None,
+            ..both
+        };
+        let reread: DaemonPidFile =
+            serde_json::from_str(&serde_json::to_string(&older_daemon).unwrap()).unwrap();
+        assert_eq!(reread.task_manager_run_sock, None);
+        assert_eq!(
+            reread.task_manager_socks(),
+            vec![PathBuf::from("/h/ah-home/task-manager.sock")],
+            "an older daemon's file: the one socket it names"
+        );
     }
 
     /// A PID file with `rest` and `acp_sock` but no `task_manager_sock`

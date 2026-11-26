@@ -37,7 +37,7 @@
 //! re-import can neither be indexed half-way nor be followed by an entry of
 //! the recording it removed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -93,6 +93,10 @@ const CATCH_UP_COUNT_LIMIT: usize = 1_000_000;
 /// append.
 const OPEN_RETRY_AFTER: Duration = Duration::from_secs(60);
 
+/// After the store failed to open for a reason other than a missing key, the
+/// next caller tries again after this long.
+const OPEN_OTHER_RETRY_AFTER: Duration = Duration::from_secs(5);
+
 /// The longest title taken from a message.
 const TITLE_CHARS: usize = 120;
 
@@ -100,7 +104,14 @@ const TITLE_CHARS: usize = 120;
 /// tenants whose backlog is being indexed in the background, and the turn to
 /// rebuild an entry.
 pub struct SessionIndexService {
+    /// The opened store. Held only to read or fill the slot, never across
+    /// the open itself ([`start_background_open`]): the open can run the SDS3
+    /// migration for hours.
     store: tokio::sync::Mutex<Option<IndexStore>>,
+    /// Whether the one background open is running.
+    opening: std::sync::atomic::AtomicBool,
+    /// The last open that failed, kept for [`OPEN_RETRY_AFTER`].
+    open_failure: Mutex<Option<OpenFailure>>,
     open_failed_at: Mutex<Option<Instant>>,
     background: Mutex<HashSet<String>>,
     /// The one rebuild that may run at a time ([`Self::rebuild_turn`]).
@@ -108,18 +119,32 @@ pub struct SessionIndexService {
     /// Sessions with a rebuild scheduled and not yet finished
     /// ([`schedule_rebuild`]): at most one each.
     rebuild_pending: Mutex<HashSet<String>>,
+    /// Frames of live appends waiting to be added to their session's entry
+    /// ([`queue_appended_frames`]). A session has an entry here exactly while
+    /// its one flusher is scheduled or running.
+    append_queue: Mutex<HashMap<String, QueuedAppend>>,
     #[cfg(feature = "test-support")]
     hooks: Mutex<test_hooks::Hooks>,
+}
+
+/// A session's live-append frames waiting for its flusher.
+struct QueuedAppend {
+    org_id: String,
+    frames: Vec<IndexedFrame>,
+    acknowledged_seq: u64,
 }
 
 impl Default for SessionIndexService {
     fn default() -> Self {
         Self {
             store: tokio::sync::Mutex::default(),
+            opening: std::sync::atomic::AtomicBool::new(false),
+            open_failure: Mutex::default(),
             open_failed_at: Mutex::default(),
             background: Mutex::default(),
             rebuilds: tokio::sync::Semaphore::new(MAX_CONCURRENT_REBUILDS),
             rebuild_pending: Mutex::default(),
+            append_queue: Mutex::default(),
             #[cfg(feature = "test-support")]
             hooks: Mutex::default(),
         }
@@ -150,6 +175,9 @@ mod test_hooks {
         pub(super) turn_waits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         pub(super) rebuild_scheduled: HashMap<String, usize>,
         pub(super) rebuild_done: HashMap<String, usize>,
+        /// Per session: the debounced index appends made, and the frames
+        /// they carried ([`super::queue_appended_frames`]).
+        pub(super) index_appends: HashMap<String, (usize, usize)>,
     }
 }
 
@@ -181,6 +209,29 @@ impl SessionIndexService {
             .ok()
             .and_then(|hooks| hooks.rebuild_done.get(session_id).copied())
             .unwrap_or(0)
+    }
+
+    /// How many debounced index appends `session_id` got, and how many
+    /// frames they carried in all ([`queue_appended_frames`]).
+    pub fn index_appends(&self, session_id: &str) -> (usize, usize) {
+        self.hooks
+            .lock()
+            .ok()
+            .and_then(|hooks| hooks.index_appends.get(session_id).copied())
+            .unwrap_or((0, 0))
+    }
+
+    /// Whether `session_id` has frames queued or a flusher running.
+    pub fn append_queued(&self, session_id: &str) -> bool {
+        self.append_queue.lock().is_ok_and(|queue| queue.contains_key(session_id))
+    }
+
+    fn count_index_append(&self, session_id: &str, frames: usize) {
+        if let Ok(mut hooks) = self.hooks.lock() {
+            let entry = hooks.index_appends.entry(session_id.to_string()).or_default();
+            entry.0 += 1;
+            entry.1 += frames;
+        }
     }
 
     fn count_rebuild_scheduled(&self, session_id: &str) {
@@ -216,6 +267,12 @@ pub enum SessionIndexError {
     /// No chat history master key (`503 history-unavailable`).
     #[error("{0}")]
     Unavailable(String),
+    /// The store is still opening, which on the first start after an upgrade
+    /// includes the SDS3 migration of the legacy history (`503`). Callers
+    /// defer their indexing: an entry that is missing or stale is indexed by
+    /// the next catch-up once the store is ready.
+    #[error("{0}")]
+    NotReady(String),
     #[error("{0}")]
     Store(#[from] ChatHistoryError),
     #[error("{0}")]
@@ -228,6 +285,7 @@ impl From<SessionIndexError> for crate::error::ServerError {
     fn from(error: SessionIndexError) -> Self {
         match error {
             SessionIndexError::Unavailable(reason) => Self::HistoryUnavailable(reason),
+            SessionIndexError::NotReady(reason) => Self::ServiceUnavailable(reason),
             other => Self::Internal(format!("session index: {other}")),
         }
     }
@@ -239,49 +297,225 @@ type IndexResult<T> = Result<T, SessionIndexError>;
 /// implement (`ah_local_db::history::SessionIndexStore`; SDS3 cutover).
 pub type IndexStore = Arc<dyn SessionIndexStore>;
 
-/// The index store of `state`, opened on first use.
+/// How long a caller waits for an open that is already running before it
+/// answers "not ready". It absorbs the open of a normal start (key
+/// derivation and schema), not a migration: no request waits for that.
+///
+/// Measured in a release build on gpu-server-002 (2026-11-26): restarting
+/// over a host-size store (2.4 GB, 2,451 sessions) opens the chat store and
+/// `history.sqlite` in 21-34 ms, but the first open of a fresh store, which
+/// creates the segment and FTS5 tables, takes 0.2-0.45 s, and longer in a
+/// debug build or on a loaded host. A bound of 2 s covers that first start
+/// and still answers "not ready" well before a client times out; a store
+/// that is migrating or rebuilding its segments (minutes on a large store)
+/// stays "not ready" for its whole run.
+const OPEN_GRACE: Duration = Duration::from_secs(2);
+
+/// An open that failed, as kept for the callers that follow it.
+#[derive(Debug, Clone)]
+struct OpenFailure {
+    at: Instant,
+    /// No master key (`503 history-unavailable`), as against any other error.
+    unavailable: bool,
+    message: String,
+}
+
+/// The index store of `state`.
+///
+/// The store is opened once, by a background task ([`start_background_open`]),
+/// because opening `history.sqlite` can run the SDS3 migration of the legacy
+/// history, which takes hours on a large database. This never waits for that:
+/// it returns the opened store, or [`SessionIndexError::NotReady`] while the
+/// open runs. The slot's lock is never held across the open, so no finalize,
+/// search or catch-up queues behind it.
 ///
 /// # Errors
 ///
-/// [`SessionIndexError::Unavailable`] without a master key.
+/// [`SessionIndexError::Unavailable`] without a master key;
+/// [`SessionIndexError::NotReady`] while the store is opening.
 pub async fn index_store(state: &AppState) -> IndexResult<IndexStore> {
-    let mut slot = state.session_index.store.lock().await;
-    if let Some(store) = slot.as_ref() {
-        return Ok(Arc::clone(store));
+    if let Some(store) = opened_store(state).await {
+        return Ok(store);
     }
     // On PostgreSQL the entries live on the history content store's
     // `conversations` (FSA12, `ah_local_db::history::PgSessionIndex`), which
-    // seals nothing, so no master key is needed there. On a SQLite file they
-    // live in `history.sqlite` (SDS3 cutover step 3).
+    // seals nothing, so no master key is needed there and there is no
+    // migration to wait for. On a SQLite file they live in `history.sqlite`
+    // (SDS3 cutover step 3).
     if state.db.backend() == DatabaseBackend::Postgres {
-        let store: IndexStore = Arc::new(ah_local_db::history::PgSessionIndex::new());
-        *slot = Some(Arc::clone(&store));
+        let store: IndexStore = Arc::new(ah_local_db::history::PgSessionIndex::with_features(
+            state.config.history_index_features.unwrap_or_default(),
+        ));
+        *state.session_index.store.lock().await = Some(Arc::clone(&store));
         return Ok(store);
     }
-    let opened = match EncryptedChatHistoryStore::open_for_session_index(
+    if let Some(failure) = recent_open_failure(state) {
+        return Err(failure.into_error());
+    }
+    start_background_open(state);
+    // A start's open is quick; give it a moment rather than answer "not
+    // ready" to the first request, but never wait for a migration.
+    let deadline = Instant::now() + OPEN_GRACE;
+    while Instant::now() < deadline {
+        if let Some(store) = opened_store(state).await {
+            return Ok(store);
+        }
+        if let Some(failure) = recent_open_failure(state) {
+            return Err(failure.into_error());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Err(SessionIndexError::NotReady(
+        "the session index is still opening (the history migration may be running); try again \
+         shortly"
+            .to_string(),
+    ))
+}
+
+/// [`index_store`], waiting up to `wait` for the store to be ready: for
+/// tests, and for a command that has nothing to do but wait for it.
+///
+/// # Errors
+///
+/// As [`index_store`], when the store is still not ready after `wait`.
+#[doc(hidden)]
+pub async fn index_store_when_ready(state: &AppState, wait: Duration) -> IndexResult<IndexStore> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match index_store(state).await {
+            Err(SessionIndexError::NotReady(_)) if Instant::now() < deadline => {}
+            other => return other,
+        }
+    }
+}
+
+impl OpenFailure {
+    /// A missing key is asked for again after [`OPEN_RETRY_AFTER`] (it asks
+    /// the key store); any other failure soon, since it may be transient.
+    fn retry_after(&self) -> Duration {
+        if self.unavailable {
+            OPEN_RETRY_AFTER
+        } else {
+            OPEN_OTHER_RETRY_AFTER
+        }
+    }
+
+    fn into_error(self) -> SessionIndexError {
+        if self.unavailable {
+            SessionIndexError::Unavailable(self.message)
+        } else {
+            SessionIndexError::Other(anyhow::anyhow!(self.message))
+        }
+    }
+}
+
+/// Whether the store is not open and a request must not open it itself: it is
+/// being opened right now (the first open after an upgrade, which can include
+/// the SDS3 migration), or its open failed moments ago and is backing off. A
+/// request that opened `history.sqlite` itself in the second case would re-run
+/// a failing multi-hour migration inside the request. Unlike [`index_store`]
+/// this starts nothing and asks nothing of the key store.
+pub(crate) async fn is_opening(state: &AppState) -> bool {
+    (state.session_index.opening.load(std::sync::atomic::Ordering::SeqCst)
+        || recent_open_failure(state).is_some())
+        && opened_store(state).await.is_none()
+}
+
+async fn opened_store(state: &AppState) -> Option<IndexStore> {
+    state.session_index.store.lock().await.as_ref().map(Arc::clone)
+}
+
+fn recent_open_failure(state: &AppState) -> Option<OpenFailure> {
+    state
+        .session_index
+        .open_failure
+        .lock()
+        .ok()
+        .and_then(|failure| failure.clone())
+        .filter(|failure| failure.at.elapsed() < failure.retry_after())
+}
+
+/// Open the index store in a background task, once. Idempotent: a second call
+/// while the open runs does nothing, and after a failure it tries again only
+/// when [`OPEN_RETRY_AFTER`] has passed (callers go through [`index_store`]).
+///
+/// The server calls this at startup, so the migration of the legacy history
+/// starts when the server does and no request has to be the one that pays
+/// for it.
+pub fn start_background_open(state: &AppState) {
+    // PostgreSQL has no history file to open or migrate; `index_store` makes
+    // its index on first use.
+    if state.db.backend() == DatabaseBackend::Postgres {
+        return;
+    }
+    if state.session_index.opening.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        // Clear the flag however the task ends, a panic included: otherwise
+        // every later caller would be told "not ready" for the life of the
+        // process.
+        let _opening = OpeningGuard(Arc::clone(&state.session_index));
+        let started = Instant::now();
+        match open_index_store(&state).await {
+            Ok(store) => {
+                *state.session_index.store.lock().await = Some(store);
+                if let Ok(mut failure) = state.session_index.open_failure.lock() {
+                    *failure = None;
+                }
+                info!(
+                    elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "session index: store ready"
+                );
+            }
+            Err(error) => {
+                let (unavailable, message) = match &error {
+                    ChatHistoryError::KeyUnavailable(reason) => (true, reason.clone()),
+                    other => (false, other.to_string()),
+                };
+                if unavailable {
+                    if let Ok(mut failed) = state.session_index.open_failed_at.lock() {
+                        *failed = Some(Instant::now());
+                    }
+                } else {
+                    warn!(error = %message, "session index: the store failed to open");
+                }
+                if let Ok(mut failure) = state.session_index.open_failure.lock() {
+                    *failure = Some(OpenFailure {
+                        at: Instant::now(),
+                        unavailable,
+                        message,
+                    });
+                }
+            }
+        }
+    });
+}
+
+/// Clears [`SessionIndexService::opening`] when the open task ends.
+struct OpeningGuard(Arc<SessionIndexService>);
+
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        self.0.opening.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Open the store (and, on the first open after an upgrade, migrate the
+/// legacy history into `history.sqlite`).
+async fn open_index_store(state: &AppState) -> Result<IndexStore, ChatHistoryError> {
+    let store = EncryptedChatHistoryStore::open_for_session_index(
         state.db.pool().clone(),
         state.chat_history_keys.clone(),
     )
-    .await
-    {
-        Ok(store) => ah_local_db::history::open_history_backend(store)
-            .await
-            .map(ah_local_db::history::HistoryBackend::into_index),
-        Err(error) => Err(error),
-    };
-    match opened {
-        Ok(store) => {
-            *slot = Some(Arc::clone(&store));
-            Ok(store)
-        }
-        Err(ChatHistoryError::KeyUnavailable(reason)) => {
-            if let Ok(mut failed) = state.session_index.open_failed_at.lock() {
-                *failed = Some(Instant::now());
-            }
-            Err(SessionIndexError::Unavailable(reason))
-        }
-        Err(other) => Err(other.into()),
-    }
+    .await?;
+    // On a SQLite file the entries live in `history.sqlite` (SDS3 cutover
+    // step 3); on PostgreSQL in its `chat_sessions`, as before.
+    let backend =
+        ah_local_db::history::open_history_backend_with(store, state.config.history_index_features)
+            .await?;
+    Ok(backend.into_index_with(state.config.history_index_features))
 }
 
 /// The store for eager indexing, or `None` when eager indexing is off or the
@@ -302,6 +536,12 @@ async fn eager_store(state: &AppState) -> Option<IndexStore> {
     }
     match index_store(state).await {
         Ok(store) => Some(store),
+        // Deferred, not lost: a session whose entry is missing or stale is
+        // indexed by the next catch-up once the store is ready.
+        Err(SessionIndexError::NotReady(_)) => {
+            debug!("session index: not ready; the upload is indexed by a later catch-up");
+            None
+        }
         Err(error) => {
             warn!(error = %error, "session index: not indexing uploads");
             None
@@ -784,6 +1024,151 @@ pub async fn index_session_full(
     Ok(())
 }
 
+/// How long a session's first queued live-append frames wait for more
+/// before they are added to its entry ([`queue_appended_frames`]).
+pub const APPEND_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Queue the frames a live session's recording append wrote for its entry,
+/// and return at once: the append does not wait for the index (Hub Hot-Path
+/// Performance HHP-M5, audit row I8).
+///
+/// Each session has at most one flusher. It waits [`APPEND_DEBOUNCE`] for
+/// more appends, then adds every frame queued meanwhile to the entry in one
+/// [`index_appended_frames`], and again while frames keep arriving. So a
+/// session appending many small batches costs one entry update per debounce
+/// window instead of one per append. The index is derived state: frames
+/// queued when the process stops are covered by the next search's catch-up,
+/// which rebuilds a missing or stale entry (§4 "When").
+///
+/// TODO(sds3-fix): this only debounces. Each update still decrypts, merges,
+/// reseals and re-tokenizes the whole entry
+/// (`ah_local_db::chat_history::session_index`, build_session_index_append)
+/// and that runs on an async worker. Append-only index rows, built on the
+/// blocking pool, are sds3-fix's change to the index format (HHP-M5 I8 is
+/// coordinated with home-pc:sds3-fix@agent-upgrades); once they land this
+/// queue stays as the batching in front of them.
+pub fn queue_appended_frames(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+    frames: Vec<IndexedFrame>,
+    acknowledged_seq: u64,
+) {
+    if !state.config.index_recordings_on_upload || frames.is_empty() {
+        return;
+    }
+    {
+        let Ok(mut queue) = state.session_index.append_queue.lock() else {
+            return;
+        };
+        if let Some(queued) = queue.get_mut(session_id) {
+            // Its flusher takes these with the rest.
+            queued.frames.extend(frames);
+            queued.acknowledged_seq = queued.acknowledged_seq.max(acknowledged_seq);
+            return;
+        }
+        queue.insert(
+            session_id.to_string(),
+            QueuedAppend {
+                org_id: org_id.to_string(),
+                frames,
+                acknowledged_seq,
+            },
+        );
+    }
+    let state = state.clone();
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        // Clears the session's queue entry if the flusher panics, so a later
+        // append starts a new one instead of queuing behind a dead flusher.
+        struct ClearOnPanic<'a>(&'a AppState, &'a str);
+        impl Drop for ClearOnPanic<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    if let Ok(mut queue) = self.0.session_index.append_queue.lock() {
+                        queue.remove(self.1);
+                    }
+                }
+            }
+        }
+        let _clear = ClearOnPanic(&state, &session_id);
+        loop {
+            tokio::time::sleep(APPEND_DEBOUNCE).await;
+            let taken = {
+                let Ok(mut queue) = state.session_index.append_queue.lock() else {
+                    return;
+                };
+                let Some(queued) = queue.get_mut(&session_id) else {
+                    return;
+                };
+                if queued.frames.is_empty() {
+                    // Nothing arrived while the last update ran: done. A later
+                    // append finds no entry and starts a new flusher.
+                    queue.remove(&session_id);
+                    return;
+                }
+                (
+                    queued.org_id.clone(),
+                    std::mem::take(&mut queued.frames),
+                    queued.acknowledged_seq,
+                )
+            };
+            let (org_id, frames, acknowledged_seq) = taken;
+            #[cfg(feature = "test-support")]
+            state.session_index.count_index_append(&session_id, frames.len());
+            index_appended_frames(&state, &org_id, &session_id, &frames, acknowledged_seq).await;
+        }
+    });
+}
+
+/// Add the live-append frames queued for `org_id`'s sessions (all of them,
+/// or only `only`) to their entries now, instead of when their debounced
+/// flushers wake ([`queue_appended_frames`]). A search and an excerpt run
+/// this before their catch-up, so a session's text is found as soon as its
+/// append is acknowledged (Fleet-Session-Archive.md §4: what was recorded
+/// is what is found), while appends with no reader waiting keep sharing one
+/// update per debounce window (HHP-M5, I8).
+///
+/// The frames are taken out of the queue; the session's flusher, which keeps
+/// its queue entry, finds nothing left and ends, or takes what arrives
+/// meanwhile. A flush racing the flusher's own update is safe: an append
+/// adds only events newer than the entry holds, and retries a lost
+/// compare-and-set.
+pub async fn flush_queued_appends(state: &AppState, org_id: &str, only: Option<&str>) {
+    let taken: Vec<(String, Vec<IndexedFrame>, u64)> = {
+        let Ok(mut queue) = state.session_index.append_queue.lock() else {
+            return;
+        };
+        queue
+            .iter_mut()
+            .filter(|(session_id, queued)| {
+                queued.org_id == org_id
+                    && !queued.frames.is_empty()
+                    && only.is_none_or(|only| only == session_id.as_str())
+            })
+            .map(|(session_id, queued)| {
+                (
+                    session_id.clone(),
+                    std::mem::take(&mut queued.frames),
+                    queued.acknowledged_seq,
+                )
+            })
+            .collect()
+    };
+    for (session_id, frames, acknowledged_seq) in taken {
+        #[cfg(feature = "test-support")]
+        state.session_index.count_index_append(&session_id, frames.len());
+        Box::pin(index_appended_frames(
+            state,
+            org_id,
+            &session_id,
+            &frames,
+            acknowledged_seq,
+        ))
+        .await;
+    }
+}
+
 /// Index the frames a live session's recording append wrote: add them to the
 /// session's entry, or build the entry whole when it has none.
 pub async fn index_appended_frames(
@@ -915,6 +1300,10 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
     if !tenant_transactions_available(state) {
         return Ok(());
     }
+    // Appends acknowledged but still queued for the index first, so the
+    // backlog judges the entries as the appends left them and the search
+    // finds what was recorded.
+    flush_queued_appends(state, org_id, None).await;
     let backlog = backlog(
         state,
         &store,
@@ -1091,12 +1480,16 @@ fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) 
                     break;
                 }
                 for item in pending {
-                    let result = index_session_full(
-                        &state,
-                        &store,
-                        &org_id,
-                        &item.session_id,
-                        item.has_session_row,
+                    // HHP-M1: each session indexed is timed as `session_index`.
+                    let result = ah_hub_metrics::time_job(
+                        ah_hub_metrics::Job::SessionIndex,
+                        index_session_full(
+                            &state,
+                            &store,
+                            &org_id,
+                            &item.session_id,
+                            item.has_session_row,
+                        ),
                     )
                     .await;
                     match result {
@@ -1148,6 +1541,7 @@ pub async fn refresh_session(
     session_id: &str,
     has_session_row: bool,
 ) -> IndexResult<()> {
+    flush_queued_appends(state, org_id, Some(session_id)).await;
     let acknowledged = RecordingsIndexStore::new(state.db.pool())
         .get(session_id)
         .await?
@@ -1177,6 +1571,19 @@ pub(crate) async fn delete_entry(
 ) -> Result<(), ChatHistoryError> {
     match index_store(state).await {
         Ok(store) => store.delete_session_index(conn, org_id, session_id).await,
+        // The store is still opening (the migration runs): the entry is in
+        // `history.sqlite`, which this cannot reach yet. Remove what the
+        // legacy table holds, if it still exists, and go on: a reimport must
+        // not fail for as long as a migration runs, and the entry left behind
+        // is older than the new recording, so the next catch-up rebuilds it.
+        Err(SessionIndexError::NotReady(_)) => {
+            if let Err(error) =
+                EncryptedChatHistoryStore::delete_session_index(conn, org_id, session_id).await
+            {
+                debug!(error = %error, "session index: no legacy entry to remove while opening");
+            }
+            Ok(())
+        }
         Err(_) => EncryptedChatHistoryStore::delete_session_index(conn, org_id, session_id).await,
     }
 }
@@ -1286,6 +1693,100 @@ mod tests {
                 ))
             }
         });
+    }
+
+    /// HHP-M5 (I8): a live session's appends do not each update its index
+    /// entry. 20 appends queued within the debounce window reach the store in
+    /// at most two updates (one, unless the window closes between two
+    /// queueings), carrying all 20 frames, and the queue drains.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn appends_within_the_debounce_window_share_one_index_update() {
+        let config = crate::ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            index_recordings_on_upload: true,
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.chat_history_keys = Arc::new(FixedKey);
+        let session_id = "7a0c5e1e-0000-4000-8000-0000000c0042";
+        sqlx::query("INSERT INTO sessions (id, status, started_at) VALUES (?, 'running', ?)")
+            .bind(session_id)
+            .bind("2026-11-24T20:00:00Z")
+            .execute(state.db.pool())
+            .await
+            .expect("session row");
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+
+        for seq in 1..=20_u32 {
+            let message = serde_json::to_value(SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Info,
+                format!("append {seq}"),
+                None,
+                u64::from(seq),
+            ))
+            .expect("encode the event");
+            queue_appended_frames(
+                &state,
+                &org,
+                session_id,
+                vec![frame(seq, message)],
+                u64::from(seq),
+            );
+        }
+        assert!(state.session_index.append_queued(session_id));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while state.session_index.append_queued(session_id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the queued frames were never flushed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (updates, frames) = state.session_index.index_appends(session_id);
+        assert_eq!(frames, 20, "every queued frame reached the store");
+        assert!(
+            (1..=2).contains(&updates),
+            "20 appends took {updates} index updates"
+        );
+    }
+
+    /// After a failed background open the store is still not open, and a
+    /// chat-history request must not open `history.sqlite` itself: that would
+    /// re-run a failing SDS3 migration inside the request. The gate stays
+    /// closed while the failure is recent and opens again once it ages out.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn a_recent_failed_open_keeps_requests_from_opening_the_store() {
+        let config = crate::ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.chat_history_keys = Arc::new(FixedKey);
+        assert!(!is_opening(&state).await, "nothing is opening yet");
+        *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
+            at: Instant::now(),
+            unavailable: false,
+            message: "disk full".to_string(),
+        });
+        assert!(is_opening(&state).await, "a fresh failure closes the gate");
+        *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
+            at: Instant::now() - OPEN_OTHER_RETRY_AFTER - Duration::from_secs(1),
+            unavailable: false,
+            message: "disk full".to_string(),
+        });
+        assert!(
+            !is_opening(&state).await,
+            "an aged failure lets the next open retry"
+        );
     }
 
     #[test]

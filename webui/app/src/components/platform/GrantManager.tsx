@@ -52,6 +52,7 @@
 
 import { For, Show, createMemo, createSignal, onMount, type JSX } from 'solid-js';
 import { PlatformOnly } from './PlatformOnly';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 /**
  * The six things a grant binds (spec line 261), by the stable ids the platform
@@ -178,7 +179,7 @@ export function GrantManager(props: GrantManagerProps): JSX.Element {
 
   return (
     <PlatformOnly feature="thirdPartyGrants" featureLabel="Third-party grants">
-      <section class="rounded-lg border border-bdr bg-surface-card p-4" data-testid="grant-manager">
+      <section class={`rounded-lg border ${SESSION_CARD_SURFACE} p-4`} data-testid="grant-manager">
         <h2 class="mb-1 text-sm font-semibold text-heading">Third-party access</h2>
         <p class="mb-4 text-xs text-muted">
           Sites you have allowed to run agents on your Agent Harbor account. You can revoke any of
@@ -214,7 +215,7 @@ export function GrantManager(props: GrantManagerProps): JSX.Element {
                   </div>
                   <button
                     type="button"
-                    class="rounded bg-brand px-2 py-1 text-xs font-medium text-white disabled:opacity-50"
+                    class="btn btn-danger btn-sm"
                     data-testid={`grant-revoke-${grant.grant_id}`}
                     disabled={revoking() === grant.grant_id || grant.status === 'revoked'}
                     onClick={() => void revoke(grant.grant_id)}

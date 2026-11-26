@@ -77,6 +77,9 @@ TOOLS: Sequence[tuple[str, str, str]] = (
     ("DIY_COPILOT_VERSIONS", "copilot", "copilot"),
     ("DIY_AMP_VERSIONS", "amp", "amp"),
     ("DIY_GROK_VERSIONS", "grok", "grok"),
+    # MiniMax Code has no Windows DIY install, so no env key matches; the
+    # window is nix/agent-versions.nix's alone (MiniMax Code campaign M21).
+    ("DIY_MINIMAX_CODE_VERSIONS", "minimax-code", "minimax-code"),
 )
 
 # Known gated slugs (for the NO-JUNK unknown-slug check).
@@ -120,6 +123,12 @@ ALLOWLIST_SLUGS: dict[str, set[str]] = {
     # Muse has no rolling window in nix/agent-versions.nix until that
     # campaign's M12; M12 moves `muse` into TOOLS and drops this entry.
     "muse": {"1.4.8"},
+    # ZCode 0.18.0 (tag v4.0.0): the capture of the real CLI's first
+    # /v1/messages request that the scenario tool profile's ZCODE_TOOLS is
+    # pinned to (milestones/2026-11-23-Zai-ZCode-Integration.milestones.org
+    # M6). ZCode has no rolling window in nix/agent-versions.nix until that
+    # campaign's M21; M21 moves `zcode` into TOOLS and drops this entry.
+    "zcode": {"0.18.0"},
 }
 
 # Agents intentionally EXEMPT from the archive gate entirely, with rationale.

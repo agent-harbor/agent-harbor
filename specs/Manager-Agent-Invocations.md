@@ -1,14 +1,14 @@
 ---
 title: Manager Agent Invocations & Prompts
 status: Draft
-last_updated: 2026-10-27
+last_updated: 2026-11-26
 ---
 
 # Manager Agent Invocations & Prompts
 
 ## Summary
 
-The Manager Agent is **relatively stateless** ([`Manager-Agent.md`](Manager-Agent.md)): it is
+The Manager Agent keeps its state in files ([`Manager-Agent.md` → Memory Layers](Manager-Agent.md#memory-layers)): it is
 woken in a specific situation, the system assembles the relevant context, and a **prompt
 template** tells it what to accomplish. This spec is the **specification** of that mechanism —
 it does not contain the prompts themselves. It enumerates every situation the Manager is
@@ -84,32 +84,33 @@ system fills with the situation's context. Conventions:
 
 ## Invocation Situations
 
-| Situation                           | Trigger                                                                                                                                   | Prompt template                                                                                               | Desired outcome                                                                                                                                                                                   |
-| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| New-task triage                     | A user creates a new task                                                                                                                 | `manager/New-Task-Triage.md` (with the existing `workflows/manager-{transparent,opaque}-mode.md` mode prompt) | Select an execution strategy and kick off the campaign                                                                                                                                            |
-| Heartbeat decision                  | Scheduled/triggered heartbeat over a running campaign                                                                                     | `manager/Heartbeat-Decision.md`                                                                               | Review the implementer and choose + carry out: continue, continue-while-asking-async, answer a blocked question, or make a product decision                                                       |
-| Answer implementer question         | A session parked on a feedback request (`SessionAwaitingInput`)                                                                           | `manager/Answer-Implementer-Question.md`                                                                      | Decide whether/what to answer within the autonomy/consent boundary; deliver it (or defer to the human)                                                                                            |
-| Workspace-pinned channel message    | An inbound message on a channel **pinned to one workspace** — a group/room chat, an issue-tracker/PR/MR thread, or an email thread        | `manager/Channel-Message.md` (parametric)                                                                     | Interpret intent and act: reply on-channel/thread, adjust the plan, and/or deliver an instruction to the relevant session(s)                                                                      |
-| Personal-assistant DM               | An inbound **private 1:1 DM** that is **not** pinned to a workspace (the user may reach several)                                          | `manager/Personal-Assistant-Message.md`                                                                       | Disambiguate which workspace/project (ask if needed), then act/dispatch into it                                                                                                                   |
-| Voice call turn                     | A spoken turn on a live voice call                                                                                                        | (voice live-responder prompt — see [`Voice-Channel.md`](Voice-Channel.md))                                    | Answer briefly in real time; delegate deeper work to background thinking assistants                                                                                                               |
-| Call request                        | The Manager (or a session) needs the user on one situation                                                                                | (Manager prompt — see [`Voice-Channel.md`](Voice-Channel.md) §The Prepared Call)                              | Write the call brief, publish the call request                                                                                                                                                    |
-| Urgent call decision                | An `UrgentCallProposal`, or the Manager's own finding of an urgent reason                                                                 | (Manager prompt — see [`Voice-Channel.md`](Voice-Channel.md) §Urgent Calls)                                   | Check the reason and the budget, write the brief with Why now, place the call or downgrade it to a request                                                                                        |
-| Feedback recommendation             | Recommendation due (immediately / on UI gesture / after elapsed time)                                                                     | `manager/Feedback-Recommendation.md`                                                                          | Conduct heavy web research and record a recommendation for an outstanding question (without acting unless configured)                                                                             |
-| ☐ Draft answer                      | A waiting item reaches `time-to-prepare-draft` with no answer ([answering timeline](Agent-Question-Automation.md#the-answering-timeline)) | `manager/Draft-Answer.md`                                                                                     | Record a draft answer on the item for the operator to send with one click; deliver nothing                                                                                                        |
-| ☐ Summary refresh                   | The operator is about to see an item whose session they have not recently interacted with, and its summary is stale                       | `manager/Refresh-Executive-Summary.md`                                                                        | Bring the plan's `:executive_summary:` (or the session's summary) up to date from the record                                                                                                      |
-| ☐ Initiative intake                 | The operator asks the fleet manager for new work                                                                                          | `manager/Initiative-Intake.md`                                                                                | Start the initiative pipeline: a spec-writing session on a branch, the approval request, later the plan and the campaign manager                                                                  |
-| ☐ Fleet wake                        | The fleet manager's unread feed events, capacity signals, account events or halts, batched ([Triggers](Manager-Agent.md#triggers))        | `manager/Fleet-Wake.md`                                                                                       | Act on what changed: interventions on conflicting work, fix tasks, more work where there is room, reassignments, a report to the operator                                                         |
-| ☐ Operator message distillation     | Immediately after any developer/operator message turn (`FM-AREQ28`)                                                                       | `manager/Distill-Operator-Message.md`                                                                         | Fork the Manager session to evaluate whether the message states durable `AREQs`, Manager behavior rules, or rare host-specific memory; edit the target files and notify the Manager               |
-| ☐ Conversation kick-off             | An operator message in a Manager conversation whose live fork cannot take it (`FM-AREQ27`, `FM-AREQ47`)                                   | `manager/Conversation-Kickoff.md`                                                                             | Continue the named conversation from the latest journal, reading its history as needed                                                                                                            |
-| ☐ Conversation summary              | A settled conversation is about to be hidden and `manager.conversation-summarize-on-expiry` is on (`FM-AREQ48`)                           | `manager/Summarize-Conversation.md`                                                                           | Write the conversation's summary and a journal entry pointing to it                                                                                                                               |
-| ☐ Stale conversation resumption     | The operator resumes a Manager conversation after the stickiness window or after a canonical Manager rollover (`FM-AREQ27`)               | `manager/Resume-Stale-Conversation.md` (or header prepended to the channel/chat template)                     | Fork the latest canonical Manager state with a reference and tail excerpt of the old conversation so the thread acts on current workspace state                                                   |
-| ☐ Executive / CEO trajectory review | A scheduled graph workflow or external signal batch wakes `@fleet-manager` in executive mode (`FM-AREQ31`)                                | `manager/Executive-Trajectory-Review.md`                                                                      | Judge external events (user feedback, issues, news) against internal development trajectory (Manager Journal, milestones); commit strategy/spec/milestone updates and rewind invalidated branches |
+| Situation                           | Trigger                                                                                                                                                                           | Prompt template                                                                                               | Desired outcome                                                                                                                                                                                   |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| New-task triage                     | A user creates a new task                                                                                                                                                         | `manager/New-Task-Triage.md` (with the existing `workflows/manager-{transparent,opaque}-mode.md` mode prompt) | Select an execution strategy and kick off the campaign                                                                                                                                            |
+| Heartbeat decision                  | Scheduled/triggered heartbeat over a running campaign                                                                                                                             | `manager/Heartbeat-Decision.md`                                                                               | Review the implementer and choose + carry out: continue, continue-while-asking-async, answer a blocked question, or make a product decision                                                       |
+| Answer implementer question         | A session parked on a feedback request (`SessionAwaitingInput`)                                                                                                                   | `manager/Answer-Implementer-Question.md`                                                                      | Decide whether/what to answer within the autonomy/consent boundary; deliver it (or defer to the human)                                                                                            |
+| Workspace-pinned channel message    | An inbound message on a channel **pinned to one workspace** — a group/room chat, an issue-tracker/PR/MR thread, or an email thread                                                | `manager/Channel-Message.md` (parametric)                                                                     | Interpret intent and act: reply on-channel/thread, adjust the plan, and/or deliver an instruction to the relevant session(s)                                                                      |
+| Personal-assistant DM               | An inbound **private 1:1 DM** that is **not** pinned to a workspace (the user may reach several)                                                                                  | `manager/Personal-Assistant-Message.md`                                                                       | Disambiguate which workspace/project (ask if needed), then act/dispatch into it                                                                                                                   |
+| Voice call turn                     | A spoken turn on a live voice call                                                                                                                                                | (voice live-responder prompt — see [`Voice-Channel.md`](Voice-Channel.md))                                    | Answer briefly in real time; delegate deeper work to background thinking assistants                                                                                                               |
+| Call request                        | The Manager (or a session) needs the user on one situation                                                                                                                        | (Manager prompt — see [`Voice-Channel.md`](Voice-Channel.md) §The Prepared Call)                              | Write the call brief, publish the call request                                                                                                                                                    |
+| Urgent call decision                | An `UrgentCallProposal`, or the Manager's own finding of an urgent reason                                                                                                         | (Manager prompt — see [`Voice-Channel.md`](Voice-Channel.md) §Urgent Calls)                                   | Check the reason and the budget, write the brief with Why now, place the call or downgrade it to a request                                                                                        |
+| Feedback recommendation             | Recommendation due (immediately / on UI gesture / after elapsed time)                                                                                                             | `manager/Feedback-Recommendation.md`                                                                          | Conduct heavy web research and record a recommendation for an outstanding question (without acting unless configured)                                                                             |
+| ☐ Draft answer                      | A waiting item reaches `time-to-prepare-draft` with no answer ([answering timeline](Agent-Question-Automation.md#the-answering-timeline))                                         | `manager/Draft-Answer.md`                                                                                     | Record a draft answer on the item for the operator to send with one click; deliver nothing                                                                                                        |
+| ☐ Summary refresh                   | The operator is about to see an item whose session they have not recently interacted with, and its summary is stale                                                               | `manager/Refresh-Executive-Summary.md`                                                                        | Bring the plan's `:executive_summary:` (or the session's summary) up to date from the record                                                                                                      |
+| ☐ Turn executive summary            | A turn that needs the user parks while the user's GUI style is Executive ([Executive-Turn-Summary.md → ETS-AREQ4](Executive-Turn-Summary.md#ets-areq4-when-the-manager-is-asked)) | `manager/Write-Executive-Turn-Summary.md`                                                                     | Publish a responsive HTML executive summary of the turn, written for the reader hints, and record whether the plan's `:executive_summary:` was reused                                             |
+| ☐ Initiative intake                 | The operator asks the fleet manager for new work                                                                                                                                  | `manager/Initiative-Intake.md`                                                                                | Start the initiative pipeline: a spec-writing session on a branch, the approval request, later the plan and the campaign manager                                                                  |
+| ☐ Fleet wake                        | The fleet manager's unread feed events, capacity signals, account events or halts, batched ([Triggers](Manager-Agent.md#triggers))                                                | `manager/Fleet-Wake.md`                                                                                       | Act on what changed: interventions on conflicting work, fix tasks, more work where there is room, reassignments, a report to the operator                                                         |
+| ☐ Operator message distillation     | Immediately after any developer/operator message turn (`FM-AREQ28`)                                                                                                               | `manager/Distill-Operator-Message.md`                                                                         | Fork the Manager session to evaluate whether the message states durable `AREQs`, Manager behavior rules, or rare host-specific memory; edit the target files and notify the Manager               |
+| ☐ Conversation kick-off             | An operator message in a Manager conversation whose live fork cannot take it (`FM-AREQ27`, `FM-AREQ47`)                                                                           | `manager/Conversation-Kickoff.md`                                                                             | Continue the named conversation from the latest journal, reading its history as needed                                                                                                            |
+| ☐ Conversation summary              | A settled conversation is about to be hidden and `manager.conversation-summarize-on-expiry` is on (`FM-AREQ48`)                                                                   | `manager/Summarize-Conversation.md`                                                                           | Write the conversation's summary and a journal entry pointing to it                                                                                                                               |
+| ☐ Stale conversation resumption     | The operator resumes a Manager conversation after the stickiness window or after a canonical Manager rollover (`FM-AREQ27`)                                                       | `manager/Resume-Stale-Conversation.md` (or header prepended to the channel/chat template)                     | Fork the latest canonical Manager state with a reference and tail excerpt of the old conversation so the thread acts on current workspace state                                                   |
+| ☐ Executive / CEO trajectory review | A scheduled graph workflow or external signal batch wakes `@fleet-manager` in executive mode (`FM-AREQ31`)                                                                        | `manager/Executive-Trajectory-Review.md`                                                                      | Judge external events (user feedback, issues, news) against internal development trajectory (Manager Journal, milestones); commit strategy/spec/milestone updates and rewind invalidated branches |
 
 ### New-task triage
 
 - **Injected context.** User prompt; workspace + project summary; user preferences;
-  the **authoritative requirements** (read from the project spec files via `{{SPEC_ROOT}}`); relevant specs/memory (Semantic
-  Index + Agent Memory); available strategies and CLI commands.
+  the **authoritative requirements** (read from the project spec files via `{{SPEC_ROOT}}`); relevant specs and journal entries (the seed's
+  Workspace Index and Manager Journal, with Semantic Index search on demand); available strategies and CLI commands.
 - **Desired outcome.** Choose ONE-OFF / PLANNING / RESEARCH / SPEC_WRITING / CUSTOM and launch
   it (the existing mode prompts encode the strategy menu).
 - **Context sufficiency.** Strategy choice needs the task text + project context + the
@@ -290,6 +291,34 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
 - **Context sufficiency.** The summary restates records; everything it needs is
   injected. ✔
 
+### ☐ Turn executive summary
+
+Specified in [Executive-Turn-Summary.md](Executive-Turn-Summary.md)
+(operator, 2026-11-23).
+
+- **Where it runs.** Owned by the main manager (the fleet manager); run in
+  a short-lived fork of the session's campaign manager when it has one,
+  else in a journal-seeded fork of the fleet manager (ETS-AREQ5). When a
+  Summary refresh or a Draft answer is due for the same item, they share
+  the fork.
+- **Injected context.** The turn's Compact rows and last agent message; the
+  inbox item's kind, question and options; `ah session status`; the plan
+  path, its `:executive_summary:` with the time it last changed and whether
+  it is stale; the current milestone; the operator's recent messages to the
+  session; `{{READER_HINTS}}` (ETS-AREQ6); the executive kit's reference and
+  templates (ETS-AREQ10); the size, cost and latency budgets (ETS-AREQ7,
+  ETS-AREQ12).
+- **Desired outcome.** One summary published with `ah agent
+executive-summary publish` after `ah agent executive-summary check`
+  passes, its template chosen by why the turn ended, and the plan-summary
+  decision (`reuse` | `adapt` | `context` | `ignored`) recorded with its
+  reason (ETS-AREQ11).
+- **Context sufficiency.** The lead needs why the turn ended and what is
+  needed, both injected; the evidence is in the turn's rows and is read
+  further with `ah session` commands; the reader's device and busyness are
+  in the hints, and a field the user model lacks is `unknown`, for which the
+  writer is told to write phone-first. ✔
+
 ### ☐ Initiative intake
 
 - **Injected context.** The operator's request; the workspaces and their plans with
@@ -310,14 +339,29 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
   concluded halts across campaigns; every campaign manager's alias with its plan and
   `ah session status`; the operator's open requests to the fleet manager; live
   operator-bandwidth telemetry (`{{OPERATOR_RESPONSE_LATENCY}}`,
-  `{{CONCURRENT_USER_SESSIONS}}`).
+  `{{CONCURRENT_USER_SESSIONS}}`); ☐ (proposed 2026-11-25) the
+  [`fleet.away_spare`](Fleet-Balance/Away-Hours.md#the-away-condition-fleetaway_spare)
+  event that woke it, if any, with the workspace's away-hours policy
+  (`.ah/manager/away-hours.md`) already in the behavior files; ☐ (proposed
+  2026-11-26) the
+  [`fleet.backlog_low`](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)
+  event that woke it, if any, with the hunting triggers it set up
+  (`.ah/manager/issue-hunting.md`).
 - **Desired outcome.** Run in a fork of `@fleet-manager` (`FM-AREQ25`). Read any relevant
   specs and referenced files from the Workspace Index and Manager Journal (`FM-AREQ26`), then
   for each change that calls for an action, take the action: a cited intervention between
   campaigns, a `ah session rewind` where a sibling change invalidated a premise (`FM-AREQ31`),
   a fix task for a fleet-wide problem and the notes to the campaigns it affects, more work
   started where there is room and ready work, a reassignment of campaigns between managers, an
-  ad-hoc oracle started or retired, or a question to the operator. Write 1–2 short,
+  ad-hoc oracle started or retired, or a question to the operator. On
+  `fleet.away_spare` `started`, the away-hours policy's work; on `cleared` with
+  `operator_returned`, draining it and the morning report
+  ([`ah-lib/guides/Away-Hours-Work.md`](../ah-lib/guides/Away-Hours-Work.md)).
+  On `fleet.backlog_low` `started`, one Manager conversation with the
+  operator (`originEvent.kind: "backlog-low"`) that proposes hunting
+  triggers, or changes to the existing ones, and activates none before the
+  operator agrees
+  ([`ah-lib/guides/Issue-Hunting-Triggers.md`](../ah-lib/guides/Issue-Hunting-Triggers.md)). Write 1–2 short,
   pointer-rich Manager Journal entries summarizing the actions taken, and acknowledge the events.
   No action is a valid outcome and costs one short turn.
 - **Context sufficiency.** Every input is a substrate record, present in the cached prefix,

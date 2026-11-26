@@ -373,6 +373,243 @@ recommendation).
   `incompatible` or `reconnecting` in `ah hubs status`, local sessions keep
   working, and the daemon's CPU stays under HCC-AREQ4's bound.
 
+### AD-AREQ9: Work every concurrent `ah` process would repeat is done once, by the daemon
+
+☐ Not met. Decided by the operator on 2026-11-25. Pin 25 had made every
+`ah` wrapper watch the whole `~/.claude/projects` tree, and on m4, with about
+116 wrappers, `fseventsd` ran at 137–196 % CPU and the load went from 17–36 to
+100–150. The operator's words:
+
+> We should work on a quick fix and land it through the fast lane. I think we
+> can land the latest agents in the process. The correct solution here seems
+> to be to move the monitoring to the single instance of the daemon. An audit
+> of the codebase can also look for other things that are potentially being
+> done redundantly by concurrent instances where the single daemon instance
+> can handle them.
+
+What is decided is the principle. When state is the same for every session of
+the user on this host, the per-user daemon observes or computes it once and
+the sessions subscribe to it or ask for it over the daemon's socket. Each
+session does not watch, walk, poll or cache it for itself. This covers file
+watches of shared roots, process-table snapshots, polls of the hub and the
+proxy, account and credential state, and caches and baselines derived from a
+shared workspace. A session's own work stays in the session: its terminal,
+its child's liveness and its own transcript. That work runs on events, not on
+timers.
+
+Two things are design, recorded in
+[§ Work that runs once per host](#work-that-runs-once-per-host):
+
+- **The fallback.** A session that cannot reach the daemon (a sandbox without
+  its socket, or no daemon running) does the work itself, as it does today.
+- **The order of work.** The daemon is made able to carry the load before
+  load moves to it.
+
+- _Rationale:_ the operator's decision. With N sessions, per-session
+  observation of shared state costs N times the work. When what is observed
+  is other sessions' writes, it costs N × M.
+- _Observed:_ the idle-session bench (`bench/idle-sessions/`) at 1, 10 and 50
+  sessions. An idle session's own cost does not grow with N, the daemon's
+  grows at most linearly, and the hub sees one connection per daemon, not
+  one per wrapper.
+
+### AD-AREQ10: An `AH_HOME` daemon's task-manager socket is in its own directory in `$AH_HOME/run/`, and older clients keep working during the transition
+
+☐ Not met. Decided by the operator on 2026-11-25, on the issue
+`2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed` (resolved by this requirement and removed with its implementation):
+
+> Move it to AH_HOME/run. Amend Auto-Daemonization.md, move the socket into
+> its own subdirectory and keep older clients working (look in both places
+> during a transition). Fixes both direct routes without loosening the
+> sandbox.
+
+The manager's rulings of 2026-11-25 settle the directory, the length rule, the
+creation rule, what a refused directory does and what a leaving daemon
+removes, below. `$AH_HOME/run/` itself is
+`ah_domain_types::ah_run_dir()` and already holds other runtime state (the
+crash-recovery leases `run/leases/` and the recorders' background-process
+control sockets `run/background/`), so the socket gets a leaf of its own in
+it.
+
+- A daemon with its own `AH_HOME` (and no `AH_SOCKET_DIR`) binds its
+  task-manager socket at `$AH_HOME/run/task-manager/task-manager.sock`.
+  `run/task-manager/` is an owner-only (`0700`) leaf that holds the
+  task-manager socket and nothing else: the control socket (`daemon.sock`),
+  the ACP socket (`acp.sock`) and the PID file (`server.pid`) stay where they
+  are and are never placed in it.
+- The daemon creates `run/task-manager/` with mode `0700` before it binds the
+  socket in it, whenever no `run/task-manager/` listener was passed to it:
+  on a fresh start, in an overlapping hand-over's successor, and in an image
+  an in-place exec started (none of which runs another step that creates the
+  directory when its predecessor never did). An existing entry is accepted
+  only as a real directory this user owns with mode exactly `0700`; anything
+  else (another user's directory, a wider mode, a symbolic link) is refused
+  and never tightened.
+- A refused directory does not fail the start, on a fresh start and in a
+  hand-over alike: the daemon binds nothing in it, serves the transition path
+  alone, and reports why. It logs a warning naming the path and the reason,
+  publishes the reason in its PID file's `task_manager_run_sock_problem`
+  (with no `task_manager_run_sock`), `ah daemon status` prints it
+  (`task_manager_run_sock_problem=`), and the `daemon` health check reports
+  it as the warning `daemon.task-manager-run-socket-refused`. Until the
+  directory is fixed and the daemon restarted, sandboxed launches on a direct
+  route cannot reach it.
+- A leaving daemon (one that stops, or a predecessor that hands over) never
+  removes `run/task-manager/`: it unlinks only its own socket, and only while
+  the path is still the inode it bound
+  ([Daemon-Hot-Upgrades.md § Phase 6](Daemon-Hot-Upgrades.md#phase-6-commit)),
+  so a successor's socket in the directory stays.
+- A Unix socket path must be shorter than `sun_path`: 104 bytes on macOS, 108
+  on Linux. Every socket the daemon binds is checked first, and one that does
+  not fit fails with an error naming the path and the limit; it is never
+  truncated. When `$AH_HOME/run/task-manager/task-manager.sock` does not fit
+  (a deep `AH_HOME`), there is no `run/` socket: the daemon serves the
+  transition path alone, as a daemon that predates the move does (or the
+  socket in `AH_SOCKET_DIR`, when that is set). A client applies the same
+  rule to the same `AH_HOME`, so it looks where the daemon bound.
+- During the transition the daemon also serves `$AH_HOME/task-manager.sock`,
+  the path older daemons bound and older clients compute, with a second
+  listener of its own. Its PID file keeps that path in `task_manager_sock`,
+  the field older readers read, and names the `run/task-manager/` socket in
+  a new field, `task_manager_run_sock` ([§ PID file](#pid-file)).
+- A current client tries the `run/task-manager/` socket first and then the
+  transition path, so it reaches a daemon that predates the move, which
+  serves only the transition path ([§ Sockets and ports](#sockets-and-ports)).
+- A hot-upgrade successor serves every task-manager path its predecessor
+  names, and adds the `run/task-manager/` socket; an in-place exec passes
+  both sockets, and each image adopts a passed socket only where the socket
+  itself says it is bound ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)).
+  The check reads `getsockname(2)`, which for every daemon socket reports
+  the staging path it was bound at (`ah_ipc::IpcListener::bind_owner_only`
+  binds at `<dir>/.<random>/s`, then links the socket to its final path in
+  `<dir>`), not the final path. So the check matches the directory the socket
+  was bound in. That still tells the two task-manager sockets apart, since
+  they are in different directories, and no two sockets of one role share a
+  directory. Comparing the full path made every image adopt nothing and
+  refuse its own passed sockets as served by another process.
+- A sandboxed workload on a direct route is handed the `run/task-manager/`
+  socket, so the Linux sandbox carries `$AH_HOME/run/task-manager/`
+  read-only, never `$AH_HOME/run/` or `$AH_HOME` (which holds the agents'
+  writable managed homes), and the macOS sandbox admits that socket by its
+  exact path
+  ([ACP.md § Which daemon a recorded launch reports to](ACP.md#which-daemon-a-recorded-launch-reports-to);
+  [Local-Sandboxing-on-Linux.md §5.4.1](Sandboxing/Local-Sandboxing-on-Linux.md);
+  [Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)).
+
+What is decided is the location, the transition, the length rule, the
+creation and refusal rules and what a leaving daemon removes. When the
+transition path is retired is not decided here. A known limit: a rollback to a
+build that predates the move serves only the transition path, so sandboxed
+launches on a direct route fail again until the next upgrade. Another: while
+a daemon that will refuse its leaf is still starting, a sandboxed launch can be
+handed the `run/task-manager/` socket that is never bound; it fails as soon as
+the PID file appears, rather than waiting out its connect budget.
+
+- _Rationale:_ the operator's decision. The Linux sandbox carries the
+  directory of each Agent Harbor socket the workload is handed, and refuses
+  to carry `$AH_HOME` because it contains the agent's writable home, so a
+  sandboxed Harbor ACP wrapper handed `$AH_HOME/task-manager.sock` waited its
+  whole connect budget and failed. A socket bound by its exact path was
+  considered and rejected: such a bind pins the inode at launch, so a
+  restarted or late daemon leaves the sandbox a dead socket, whereas a
+  carried directory shows the new socket. A leaf of its own keeps the carried
+  directory free of the other runtime state in `run/`.
+- _Observed:_ a sandboxed recorded ACP launch on Linux beside an `AH_HOME`
+  daemon completes and its model reaches the session over the direct route
+  (5.5 s on nixos-ci-bare-001, 2026-11-25, with the socket in
+  `run/task-manager/`), where the build before the move failed after 125.1 s.
+- _Verification:_
+  - the reproduction, end to end on Linux:
+    `test_a_sandboxed_recorded_acp_launch_reaches_an_ah_home_daemons_own_socket`
+    (`tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs`);
+  - the paths and the fallback order:
+    `ah_home_task_manager_sockets_put_run_first_then_the_transition_path`,
+    `a_daemon_given_either_ah_home_socket_binds_both`,
+    `a_client_falls_back_from_run_to_the_transition_path` (a client of a
+    daemon serving only the transition path, and a `run/` socket nobody
+    accepts on, skipped within the probe budget),
+    `task_manager_socket_path_follows_ah_home_unless_a_socket_dir_is_given`
+    and `only_the_run_socket_falls_back_to_the_transition_path`
+    (`crates/ah-core/src/task_manager_wire.rs`), and
+    `a_recorder_handed_run_registers_on_the_transition_path_of_an_older_daemon`
+    (`crates/ah-tui/src/recorder_control_link.rs`: the recorder's control
+    link, against a daemon without `run/` and an unaccepted `run/`);
+  - the length rule (AQ7 (a)):
+    `a_run_socket_path_too_long_for_sun_path_falls_back_to_the_transition_path`
+    (`crates/ah-core/src/task_manager_wire.rs`),
+    `a_socket_path_too_long_for_sun_path_is_refused_by_name`
+    (`crates/ah-server/src/lifecycle.rs`), and with the real daemon under a
+    deep "Library/Application Support"-like `AH_HOME`,
+    `an_ah_home_too_deep_for_the_run_socket_serves_the_transition_path_alone`
+    (`crates/ah-cli/tests/daemon_exec_in_place.rs`);
+  - the length rule with a macOS temporary `AH_HOME`
+    (`/var/folders/<xx>/<yy>/T/<random>/ah-home`; the real per-user
+    temporary directory on macOS, a scratch directory of the same depth
+    elsewhere): `a_var_folders_temporary_ah_home_binds_where_the_rule_says`
+    (`crates/ah-core/src/task_manager_wire.rs`: the rule's path really binds
+    and accepts a connection);
+  - the creation rule (AQ7 (b)):
+    `the_task_manager_socket_directory_is_created_private_and_a_loose_one_is_refused`
+    (`crates/ah-core/src/task_manager_wire.rs`: created `0700`; a `0755`
+    directory, a symbolic link and another user's directory refused); the
+    leaf created `0700` where the predecessor never made it, in an image an
+    in-place exec started,
+    `an_exec_of_a_build_that_predates_run_serves_both_paths_after`
+    (`crates/ah-server/tests/exec_handover.rs`), and in an overlapping
+    hand-over's successor,
+    `a_successor_handed_the_transition_path_serves_it_and_binds_run`
+    (`crates/ah-cli/tests/daemon_live_upgrade_m2.rs`);
+  - a refused directory serves the transition path and reports, on a fresh
+    start,
+    `an_ah_home_daemon_with_a_loose_run_directory_serves_the_transition_path_and_reports`
+    (`crates/ah-cli/tests/daemon_exec_in_place.rs`: the PID file,
+    `ah daemon status` and the log), in an in-place exec,
+    `an_exec_refuses_a_run_directory_that_is_not_private_and_serves_the_transition_path`
+    (`crates/ah-server/tests/exec_handover.rs`), and in an overlapping
+    hand-over's successor,
+    `a_successor_that_finds_a_loose_run_directory_serves_the_transition_path_and_reports`
+    (`crates/ah-cli/tests/daemon_live_upgrade_m2.rs`); the report in
+    `ah daemon status`, `status_reports_why_a_daemon_serves_no_run_socket`
+    (`crates/ah-cli/src/daemon/status.rs`), and in the health check,
+    `the_daemon_check_reports_a_refused_run_socket_directory`
+    (`crates/ah-cli/src/health/daemon_check.rs`);
+  - a leaving daemon keeps the directory:
+    `a_leaving_daemon_removes_its_socket_but_never_the_run_directory`
+    (`crates/ah-cli/tests/daemon_live_upgrade_m2.rs`: across an overlapping
+    hand-over and the successor's own exit);
+  - `ah daemon status` prints the run socket:
+    `status_running_payload_for_self_pid` and
+    `status_of_a_daemon_without_a_run_socket_leaves_the_field_empty`
+    (`crates/ah-cli/src/daemon/status.rs`);
+  - the PID file: `the_run_socket_is_a_new_field_and_older_readers_keep_the_transition_path`
+    (`crates/ah-server/src/pidfile.rs`);
+  - the direct route and the sandbox carry:
+    `an_ah_home_daemons_direct_route_hands_run_and_the_sandbox_carries_only_run`
+    (`crates/ah-cli/src/agent/start_tests.rs`);
+  - (a) the Linux overlapping hand-over, a successor given the transition
+    path serves both: `a_successor_handed_the_transition_path_serves_it_and_binds_run`
+    (`crates/ah-cli/tests/daemon_live_upgrade_m2.rs`);
+  - the in-place exec, keyed by role and bound directory:
+    `two_task_manager_sockets_are_both_kept_and_both_stop_accepting` (both
+    registered and both quiesced before the exec),
+    (b) `a_passed_listener_bound_elsewhere_is_not_adopted`,
+    `no_passed_listener_nothing_took_remains_after_ready`,
+    `a_socket_bound_through_a_staging_directory_is_adopted_at_its_final_path`,
+    and
+    `a_build_that_predates_run_decodes_the_state_and_finds_the_transition_path_first`
+    (`crates/ah-server/src/exec_handover.rs`);
+  - across an exec, with the `exec_handover_probe` daemon
+    (`crates/ah-server/tests/exec_handover.rs`):
+    `both_task_manager_sockets_cross_an_exec_and_both_answer` (both
+    descriptors adopted, both paths answer),
+    `an_exec_of_a_build_that_predates_run_serves_both_paths_after`,
+    (c) `a_fallback_with_two_task_manager_sockets_answers_on_both`, and
+    `a_fallback_to_a_build_that_predates_run_still_answers_within_the_bound`;
+  - with the real daemon (`crates/ah-cli/tests/daemon_exec_in_place.rs`):
+    `an_ah_home_daemon_keeps_both_task_manager_sockets_across_an_in_place_exec`
+    (also: `run/task-manager/` is `0700` and holds only the task-manager
+    socket) and `an_ah_home_daemons_fallback_keeps_both_task_manager_sockets`.
+
 ## Architecture
 
 ### Components
@@ -470,6 +707,27 @@ JSON contents extend the structure already used for `webui.pid`
   "path_env": "/home/user/.nix-profile/bin:/usr/bin"
 }
 ```
+
+An `AH_HOME` daemon (AD-AREQ10) also names its `run/task-manager/` socket,
+and keeps the transition path in `task_manager_sock`, the field every build
+reads:
+
+```json
+{
+  "task_manager_sock": "/home/user/ah-home/task-manager.sock",
+  "task_manager_run_sock": "/home/user/ah-home/run/task-manager/task-manager.sock"
+}
+```
+
+A current client tries `task_manager_run_sock` first and then
+`task_manager_sock` (`DaemonPidFile::task_manager_socks`); a file without
+`task_manager_run_sock` (any other daemon, or one that predates AD-AREQ10)
+names one socket. An `AH_HOME` daemon whose `run/task-manager/`
+directory was refused publishes no `task_manager_run_sock` and says why in
+`task_manager_run_sock_problem` (AD-AREQ10). `ah daemon status` prints both
+fields after `task_manager_sock`, as `task_manager_run_sock=` and
+`task_manager_run_sock_problem=` lines (empty when absent) and as JSON keys
+(`null` when absent).
 
 `executable` is the device and inode of the file the daemon runs
 (`/proc/self/exe` on Linux, `current_exe()` on other Unix systems; absent on
@@ -627,14 +885,55 @@ and its reports name it
   Foreground agent processes (recorders) write
   `TaskManagerMessage::SessionEvent`/`PtyData`/… here. When `AH_HOME` is
   set and `AH_SOCKET_DIR` is not, the default task-manager socket is
-  `$AH_HOME/task-manager.sock`, joined like `$AH_HOME/daemon.sock`,
-  matching the AH_HOME-scoped PID file and
-  control socket, so an AH_HOME-scoped daemon and the recorders started
-  in its environment never use the normal per-user daemon's socket.
-  `AH_SOCKET_DIR`, when set, still names the directory. (Until
-  2026-11-17 the default ignored `AH_HOME`; a recorder's auto-spawned
-  daemon then took over the per-user socket, issue
-  [2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub](../issues/2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub.org).)
+  `$AH_HOME/run/task-manager/task-manager.sock` (AD-AREQ10), below the
+  AH_HOME-scoped PID file and control socket, so an AH_HOME-scoped daemon
+  and the recorders started in its environment never use the normal
+  per-user daemon's socket. `run/task-manager/` is the socket's own leaf in
+  `$AH_HOME/run/` (`ah_run_dir`, which holds other runtime state): created
+  owner-only (`0700`) before the socket is bound in it, or refused when it
+  exists and is not a `0700` directory this user owns (the daemon then
+  serves the transition path alone and reports why), never removed by a
+  leaving daemon, and holding the task-manager socket only, so a sandbox can carry it without carrying
+  `$AH_HOME` or `run/`; the control socket, the ACP socket and the PID file
+  are never placed in it. When that path does not fit `sun_path` (shorter
+  than 104 bytes on macOS, 108 on Linux), the default is the transition path
+  below and there is no `run/` socket; every socket path the daemon binds is
+  checked, and one that does not fit fails naming the path and the limit,
+  never truncated. `AH_SOCKET_DIR`, when set, still names the directory, and a
+  daemon without `AH_HOME` is unchanged: its socket directory holds no
+  agent's home. (Until 2026-11-17 the default ignored `AH_HOME`; a
+  recorder's auto-spawned daemon then took over the per-user socket, issue
+  [2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub](../issues/2026-11-17-a-daemon-started-under-another-ah-home-takes-over-the-per-user-task-manager-socket-so-new-sessions-never-reach-the-hub.org).
+  From then until AD-AREQ10 it was `$AH_HOME/task-manager.sock`.)
+
+  _The transition (AD-AREQ10)._ An `AH_HOME` daemon configured with either
+  `$AH_HOME/run/task-manager/task-manager.sock` or the transition path
+  `$AH_HOME/task-manager.sock` (the path an older recorder spawns it with,
+  and the one a hot-upgrade successor inherits from a predecessor's PID file)
+  serves both, each with a listener of its own, and the same recording
+  aggregator behind both. It binds and registers the transition path first.
+  Both follow every rule below: each is checked for another process serving
+  it before the daemon unlinks it, and each is unlinked at shutdown only if
+  it is still the socket the daemon bound. A second listener was chosen over a
+  link in the file system: a symbolic link left by a daemon that crashed
+  blocks an older build's bind (it checks whether the path exists through
+  the link), and a hard link to the socket file cannot cross an in-place
+  exec from a build that bound the transition path, while a second listener
+  is a socket file every build already handles.
+
+  A client connects to the first of the daemon's task-manager sockets that
+  answers: the `run/task-manager/` socket first, then the transition path
+  (the PID file's
+  `task_manager_run_sock` then `task_manager_sock`, or, computing the path
+  without a PID file, `task_manager_socket_candidates()`). Each but the last
+  is probed before it is used: the client sends a `PassthroughPing` as the
+  opening frame and waits up to 1.5 s for any answer (a current daemon
+  answers with a pong, an older one closes the connection on a frame it does
+  not expect). A connect alone does not tell: a socket an in-place exec
+  passed to an image that did not take it completes the connect into its
+  listen queue and then never answers, until that image is ready and closes
+  it.
+
 - **ACP socket** (`acp_sock`): the existing
   `ah_acp_bridge::default_uds_path()` path. Reserved for ACP-aware
   IDEs/CLIs; behavior is unchanged from today's
@@ -667,6 +966,9 @@ and its reports name it
    clients such as the Electron GUI. That is the spelling the REST router
    actually serves — `/healthz` nested under `/api/v1`; there is no
    `/api/health` outside `webui/mock-server`.
+5. A recorder connects to the task-manager socket the PID file names:
+   task_manager_run_sock first, then task_manager_sock, each but the last
+   probed (AD-AREQ10, § Sockets and ports).
 ```
 
 This is the same probe→spawn→retry pattern implemented by
@@ -703,7 +1005,9 @@ task-manager socket is its own, under `ah-dev/<checkout>/`
 `AH_SOCKET_DIR` or `AH_HOME` places it; outside a git checkout dev mode has
 no `<checkout>` and uses the per-user path. A hot-upgrade successor keeps
 the task-manager socket its predecessor names, so a dev daemon of an older
-build keeps a per-user socket it holds until it is restarted. A `release`
+build keeps a per-user socket it holds until it is restarted; an `AH_HOME`
+successor handed the transition path also binds `run/task-manager/`
+(AD-AREQ10). A `release`
 build ignores `AH_DEV_MODE`, so a release daemon started from a dev shell is
 the user's own daemon and still reclaims its default paths.
 
@@ -747,7 +1051,12 @@ The new spawn path uses the same primitives. Differences:
   respawn would only recreate it for a daemon nobody runs there any more.
   The discovery then fails, naming the directory
   (`ensure_daemon_does_not_respawn_into_a_removed_home` in
-  `crates/ah-server/tests/readiness_handshake.rs`).
+  `crates/ah-server/tests/readiness_handshake.rs`). The same holds when the
+  home existed when the discovery began and is gone before a later attempt,
+  removed between one daemon's death and the next start, in the backoff
+  (AH-MEM-CAP MEM8: on nixos-ci-bare-003, 2026-11-26, such a respawn 0.3 s
+  after its test removed its root rebuilt it and came up on the test's
+  database path; `crates/ah-server/tests/daemon_placement.rs`).
 - On Windows, `setsid()` is not available; we use the same fallback
   used today by ACP — return a clear error and require manual
   start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands.
@@ -1074,6 +1383,42 @@ own passes: the daemon an `ah` command auto-starts logs to
 `$AH_HOME/daemon.log`
 ([Logging-Guidelines.md § Daemon log location](Logging-Guidelines.md#daemon-log-location)).
 
+**Never the real user's locations, namespaced or not.** The worktree-namespace
+exemption above holds only for a `HOME` that is not the real user's. Under the
+test harness a daemon also refuses to start when one of its state directories,
+its log file or the directory of the user configuration file it reads lies at
+or below one of the **real user's** own locations: the same resolvers asked
+with the real user's home instead of `HOME` (Linux also
+`~/.config/agent-harbor`, the default configuration directory), in a
+`{dirname}-{8 hex}` namespace or not. A namespace of the user's state root is
+not isolation from the user: the daemon reads the user's configuration beside
+it and connects to the `[servers.*]` it names, and on 2026-11-19 a test daemon
+in one replicated test sessions to the developer's hub (issue of
+2026-11-20, resolved).
+A test process gets no default state root at all
+([Local-State-Channels.md § Test processes](Local-State-Channels.md#test-processes),
+DBISO-AREQ4). The real user is never `HOME`, which a test may point anywhere:
+it is `ah_core::resolve_real_user_home` (the passwd entry, or the
+`_AH_TEST_HOME` stand-in a test supplies) and always the OS account's own home,
+which no variable moves. Outside the test harness the dev-mode namespace works
+as before.
+
+**A task window under the test harness gets the test's `HOME`.** A local
+task manager sets the `HOME` of each task window it opens
+(`GenericLocalTaskManager::build_pane_env_vars`). Outside the test harness
+that is the real user's home (the passwd entry, or `HOME` when there is
+none), so an agent launched from a sandboxed dashboard still finds the
+user's credentials. Under the test harness (the same markers as above,
+`ah_domain_types::test_harness::under_test_run_with`) it is the task
+manager's own `HOME`, and when that is unset or empty the window is not
+opened. The window runs `ah agent start`, which drops `AH_HOME` and
+`AH_DAEMON_*`, so a daemon started from it resolves its state from the
+window's `HOME`. With the real home that daemon ran in the developer's state
+root with the developer's configuration (issue of 2026-11-20, resolved), and
+the rule above now refuses it. The window is refused rather than opened
+without `HOME`, because it would then inherit the multiplexer server's
+`HOME`, which may be the real user's.
+
 Three rules keep the binding effective. A test that scrubs its child's
 environment of `AH_*` variables keeps `AH_TEST_SUITE_*`. And a daemon of the
 run that is still running when the suite command ends outlived its test while
@@ -1090,7 +1435,11 @@ run even when every test passed. A daemon of the run found on the user's own
 state or log (its `AH_HOME`; without `AH_HOME` outside dev mode, the default
 its own `HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and `AH_DAEMON_DB_PATH`
 resolve; or a log file in the user's log directory) fails the run too, even if it has ended by the end
-of the grace period: the check that the daemon's own refusal held. Before
+of the grace period: the check that the daemon's own refusal held. So does
+one on the real user's locations, namespaced or not (its `AH_HOME` or log
+file in one of them, or, without `AH_HOME` in dev mode or not, its default
+state, data or configuration directory), the real homes being the guard's
+`_AH_TEST_HOME` and the account's own home from the user database. Before
 2026-11-05 the guard read `/proc` only and passed silently on macOS.
 Separately, a daemon under the test harness
 runs no host-wide ZFS pass unless its test asks for one
@@ -1161,6 +1510,26 @@ A recorder's follower socket (the session socket, `AH_CMDTRACE_SESSION_SOCKET`)
 applies the first rule to steering: `InjectInput`, `Signal`, `PtyResize` and
 `DeliverQuestionAnswer` are obeyed only from a connection the kernel attests
 unsandboxed; a sandboxed connection may follow the output and nothing more.
+
+The recorder attests a connection when it accepts it, and on macOS the kernel
+reports a peer's pid only while the peer is connected (`LOCAL_PEEREPID` fails
+with `ENOTCONN` once it has closed). So a command-only client, one that
+connects to send such frames and go, keeps the connection until the recorder
+has answered for them: after its frames it sends `SessionControlAckRequest(id)`
+and reads, discarding any output, until `SessionControlAck` with that id. The
+answer is _applied_ (the connection may steer, and every frame since its
+previous request reached the session), _refused_ (it may not steer; its frames
+were dropped) or _not applied_ (a frame was not, with the reason). A
+connection that cannot be attested is still refused: holding the connection is
+what lets an unsandboxed client be attested, not a way around the
+attestation. The recorder sends the answer only to the connection that asked,
+and only when asked, so a follower that predates it never receives it.
+A recorder that predates the request cannot decode it. The PTY recorder then
+closes the connection, having obeyed the frames, and the passthrough recorder
+(which attests nothing) ignores it; the client sends a `PassthroughPing` just
+before the request, so that recorder's pong without an answer ends the wait.
+Every wait is bounded (5 s); a command nothing answered for is reported as
+unconfirmed, a refused one as an error.
 
 Terminal frames (`PtyData`, `PtyResize`, `PtyExit`) reach a session's followers
 only from its authorised control connection, never from an event producer's
@@ -1910,7 +2279,7 @@ are per-user registrations and configuration.
 | Mode                       | What it means                                                                                                                                                               | Default                                                        | Off behavior                                                                                       |
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | **On-demand**              | Any `ah` command spawns the daemon if it is not up                                                                                                                          | Always on; not a toggle                                        | n/a — this is the floor, and it is why a fresh install works with nothing enabled                  |
-| **Start at startup**       | `daemon.autostart` is on, so the startup services bring the daemon and the Tier-1 launcher / tray up without the user asking. One toggle covers both (operator, 2026-11-18) | **On** after onboarding                                        | On demand: appears when used; idles out unless enrolled                                            |
+| **Start at startup**       | `daemon.autostart` is on, so the startup services bring the daemon and the Tier-1 launcher / tray up without the user asking. One toggle covers both (operator, 2026-11-18) | **On** after onboarding                                        | No login registrations; on demand: appears when used; idles out unless enrolled                    |
 | **Accept remote tasks**    | The daemon keeps an automatic enrollment live with the server the user is signed in to, so work can be placed here                                                          | **On** after onboarding, when signed in                        | Signed in, fleet visible and reachable, but this machine contributes no capacity                   |
 | **Quick-launch shortcuts** | Global hotkeys for the coding-task and web-chat launchers                                                                                                                   | Per [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) | No global shortcuts are registered; launcher reachable from the tray and `ah server show-launcher` |
 | **Always-on voice**        | Leader-keyword listening                                                                                                                                                    | **Off** (explicit opt-in, with its own footprint gate)         | Hold-to-talk still available                                                                       |
@@ -2013,11 +2382,14 @@ CLI, and the change takes effect without reinstalling anything:
   AH registered), and starts the service now **unless a daemon is already
   running**, in which case that daemon keeps serving and the service starts
   at the next login.
-- `ah server autostart disable` sets `daemon.autostart = false`, registers the
-  service the same way if no registration exists yet, and leaves it
-  registered. It does not stop a running daemon, which idles out as any
-  on-demand daemon does; at the next login the service exits without starting
-  one.
+- `ah server autostart disable` sets `daemon.autostart = false` and removes the
+  login registrations, the daemon's and the Background Process's with it (the
+  one "Start at startup" toggle, operator, 2026-11-18, replacing the earlier
+  rule that the daemon's service stays registered and exits at login). It does
+  not stop a running daemon, which idles out as any on-demand daemon does, or
+  a running tray. `enable` writes both registrations again. The service still
+  reads the setting at start (`--at-startup`), which covers a registration an
+  installer owns and `disable` leaves in place.
 
 A registration whose environment names an installer
 (`AH_STARTUP_SERVICE_MANAGER`, [Packaging.md](Packaging.md)) belongs to that
@@ -2162,6 +2534,14 @@ Because a user can be connected to multiple independent servers simultaneously (
 - Older GUI clients reading only the top-level numbers continue to work without modification. Full shape details are in [`Agent-Harbor-GUI.md`](Agent-Harbor-GUI.md) §_Data source_.
 
 ## Memory footprint and idle strategy
+
+> **Memory bound.** Whatever its idle strategy, the daemon may not grow
+> without bound and may not take its host down
+> ([Process-Memory-Bounds.md](Process-Memory-Bounds.md), PMB-AREQ1 and
+> PMB-AREQ2, operator 2026-11-23): `ah daemon serve` runs a memory guard
+> that stops it cleanly (`SIGTERM`, the shutdown phases below) when it
+> stays over its cap (`AH_MEMORY_CAP`), and the next `ah` that needs a
+> daemon starts a fresh one.
 
 The 24 h idle-shutdown default above is borrowed from `ah acp` without
 empirical justification. The right policy depends on the daemon's
@@ -2363,9 +2743,12 @@ choice is locked in:
    ([global-hotkey PR #162](https://github.com/tauri-apps/global-hotkey/pulls))
    that works today on KDE Plasma 6 and Hyprland. The **GNOME
    fallback plan** must be documented up front: ship the same
-   binary, but instruct GNOME-Wayland users to bind the daemon's
-   show-overlay command (`ah server show-launcher`) to a custom
-   GNOME keybinding via `gsettings` until GNOME ships the portal.
+   binary, but instruct GNOME-Wayland users to bind
+   `ah server show-launcher` (the Background Process's show-launcher
+   command, which asks the running process to show its window) to a
+   custom GNOME keybinding via `gsettings` until GNOME ships the portal.
+   The `gsettings` commands are in [CLI/server.md](CLI/server.md)
+   § `ah server show-launcher`.
    This is a worse experience than KDE/Hyprland but is the same
    compromise every other launcher (Espanso, Walker, Ulauncher)
    currently makes.
@@ -2434,6 +2817,194 @@ they don't, the tier-1/tier-2 split here is the design we adopt.
 Either way, the _protocol_ surface (PID file, control socket,
 TaskManagerMessage IPC, REST contract) is unchanged — the split is a
 process-topology change, not an interface change.
+
+## Work that runs once per host
+
+This section serves [AD-AREQ9](#ad-areq9-work-every-concurrent-ah-process-would-repeat-is-done-once-by-the-daemon).
+It records the 2026-11-25 audit of `agents` at `705a90bf24`, which looked for
+work that every concurrent `ah` process does on its own. The plan that
+carries out the designs below is
+[`milestones/2026-11-25-Single-Instance-Work.milestones.org`](../milestones/2026-11-25-Single-Instance-Work.milestones.org).
+
+### What runs per session
+
+An interactive `ah claude` session is four Agent Harbor processes, besides
+the agent itself:
+
+1. **The outer `ah claude`**: the recorder and live viewer. It is in-process
+   on Linux (`agent_launchers.rs:3396`, `record.rs:10975`).
+2. **The `__ah-supervise-command-tree` supervisor.** On Linux it has no idle
+   wakeups; it blocks up to 86 400 s per pass (`command_supervisor.rs:587`).
+3. **An inner `ah claude --no-record`** that waits on its child instead of
+   exec'ing it. Request capture and the remote proxy keep it alive
+   (`start.rs:5855`, `:6512-6534`).
+4. **One `llm-api-proxy raw-tls-mitm-launch`.**
+
+Every hook and status-line run that Claude Code makes is a further
+short-lived `ah` process. The per-user daemon is shared by all sessions.
+
+A session's own LLM proxy stays per session. That is a decision of record:
+[Active-Proxy.md § V1 subprocess model](Active-Proxy.md) says "A pooled or
+shared proxy is a separate future topology decision".
+[Unified-Capture-Path.md](Unified-Capture-Path.md) UCP-Q3 keeps the device
+token in the capture listener's process. The isolation argument holds too: a
+shared proxy at the user's UID would expose every session's credentials and
+secret-shielding map to any one agent. The audit therefore makes the proxy
+quiet; it does not merge it.
+
+### Measurements
+
+**Production, nixos-ci-bare-002, 2026-11-25.** 32 cores, load 64. The sample
+covers 37 live sessions on mixed pins, many of them working, over 120 s, read
+from `/proc` (per-thread `stat` and `status`, and `io`); nothing was traced
+or signalled.
+
+| Process (count)        | CPU-s/min, median (sum) | Wakeups/s, median (sum) | Notes                                                                                                                                       |
+| ---------------------- | ----------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| daemon (1)             | 73.3                    | 10 124                  | 106 threads; 41 k read+write syscalls/s; `sqlx-sqlite` worker 23 % of its CPU; pool acquire waits > 2 s; slow `UPDATE agent_session_events` |
+| wrapper processes (74) | 0.08 (36.0)             | 21.6 (11 588)           | p90 0.76, max 6.4 CPU-s/min (the working sessions)                                                                                          |
+| proxy (37)             | 0.075 (3.1)             | 45.5 (1 802)            | 36 threads each                                                                                                                             |
+| supervisor (37)        | 0.00                    | 0.0                     |                                                                                                                                             |
+
+The 37 wrappers also held 70 TCP connections to the hub (`:39030`), besides
+the daemon's own: about two per wrapper (R4 below).
+
+**Idle sessions, xps-nixos, pin 25.** 12 cores; other users' work kept the
+load at about 1.5–2. The bench (`bench/idle-sessions/`) runs N real `ah
+claude` wrappers in an isolated home. Each wraps a stand-in agent that
+answers `--version` and otherwise waits on its input, so every session is
+idle. Each N is sampled for 120 s after a ten-minute settle; the first ten
+minutes are the start-up burst MEM3 owns. Values are per process.
+
+| Sessions sampled | Outer wrapper, CPU-s/min · wakeups/s | Proxy        | Inner + supervisor | Daemon, total | Per session, the daemon included |
+| ---------------- | ------------------------------------ | ------------ | ------------------ | ------------- | -------------------------------- |
+| 2                | 0.125 · 50.8                         | 0.030 · 44.6 | 0.000 · 0.1        | 0.26 · 146    | 0.29 · 169                       |
+| 11               | 0.110 · 50.5                         | 0.030 · 44.6 | 0.000 · 0.1        | 0.45 · 163    | 0.18 · 110                       |
+| 51               | 0.150 · 50.4                         | 0.040 · 44.7 | 0.000 · 0.1        | 2.00 · 516    | 0.23 · 105                       |
+
+Each N started one session more than intended: a stray first session from
+the bench's own trial run. The sampled counts are the real ones.
+
+The table reads as follows:
+
+- **An idle session's own cost is flat in N.** It is about 0.15–0.19
+  CPU-s/min and 95 wakeups/s, almost all of it in the outer wrapper (R3 and
+  R6 below) and the proxy (R7).
+- **The daemon's cost grows linearly with N, from a base.** From 11 to 51
+  sessions it is about 0.039 CPU-s/min and 9 wakeups/s per session (R1).
+- **The outer wrapper's CPU rose by a third from 11 to 51 sessions.** Its
+  wakeups did not. The cause is not yet explained.
+- **Scaled to 116 idle sessions,** that is about 0.45 of a core and 12 000
+  wakeups/s on Linux. That is before any transcript writes, before the agents
+  themselves, and before FSEvents on macOS.
+
+With the transcript writer running, the 51 sessions stayed idle while 20
+other transcripts under the shared `~/.claude/projects` were appended to:
+
+| Appends/s to other sessions' transcripts | Outer wrapper | Proxy        | Daemon     |
+| ---------------------------------------- | ------------- | ------------ | ---------- |
+| 0                                        | 0.150 · 50.4  | 0.040 · 44.7 | 2.00 · 516 |
+| 20                                       | 0.115 · 50.3  | 0.030 · 44.7 | 1.58 · 494 |
+| 100                                      | 0.180 · 50.3  | 0.045 · 44.7 | 2.25 · 514 |
+
+On Linux, pin 25's interest filter
+([AHR-Event-Fusion.md § Discovery wakeups](AHR-Event-Fusion.md)) keeps
+appends to another session's transcript from starting a pass. The wrappers'
+wakeups therefore do not grow with M here. Their CPU grows a little: at
+100 appends/s each wrapper still reads and matches every event, and that
+adds about 0.03–0.06 CPU-s/min per wrapper. The kernel still queues every
+event to every wrapper's inotify instance. On macOS that delivery is
+`fseventsd`'s work, so the filter cannot remove it, and that is the trigger
+this requirement answers.
+
+### Findings, ranked by cost × N
+
+The rank is the cost per instance times the number of instances on a host
+with N sessions. Where a cost could not be measured, it is computed from the
+code; the "Evidence" column says which.
+
+| #   | What is repeated                                                                                                                                                                                                                                                                                                                                                                                                                                           | Where                                                                                                                                                                                                                                                                          | Rate at idle                                                                | Scaling                                           | Evidence                                                                    | Single-instance design                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R1  | Every session writes the daemon's database itself, and every event becomes several separate durable commits: a checkpoint heartbeat every 15 s per recorder; `ensure_row` and `bump_acknowledged_seq` per append; one unbounded `tokio::spawn` per event; about 100 connections from other processes on one WAL (each wrapper's pool of up to 10, the proxy's account-limit sink, monitors), and a 1 s `data_version` watcher to notice the foreign writes | `ah-agent-activity/src/checkpoint_publisher.rs:26`; `ah-server/src/recorder.rs:257-262`, `:1776`, `:1881`, `:2213`; `ah-local-db/src/connection.rs:79-84`; `run_sessions.rs:363`; `llm-api-proxy/src/account_limits.rs:141-190`; `ah-local-db/src/account_limit_changes.rs:50` | 1/15 s per session, plus each event                                         | N × events; lock waits grow faster than N         | measured (production daemon above)                                          | The daemon is the only writer of `daemon.sqlite`. Each session's writes are batched into group commits under `synchronous=FULL`: the operator's rule for the hub, "let's try batching first and reassess", applies here too. The batching uses `ah-local-db`'s group committer from HHP-M5 (its grouped high-water-mark bump and its background WAL checkpoint). The daemon holds a session's liveness from its open link, persists a checkpoint only when it changes, and bounds its per-event work. Wrappers, monitors and the proxy send their writes to the daemon. |
+| R2  | Each session hashes its whole workspace at launch, and nothing is shared with sessions on the same repositories: up to 898 421 files, 1–13 minutes and 8 threads per wrapper. The stat cache is a per-process static that expires after 60 s                                                                                                                                                                                                               | `ah-rest-server/src/session_git.rs:518`, `:1165`, `:1620`; `run_sessions.rs:1345`                                                                                                                                                                                              | once per launch, for minutes                                                | N × workspace size                                | measured (production logs)                                                  | The daemon keeps one fingerprint table per repository, keyed by HEAD and the index's stamp, and every session seeds from it. Routed to EXIT2 and MEM3, which own this code.                                                                                                                                                                                                                                                                                                                                                                                             |
+| R3  | Each recorder polls each transcript it follows every 50 ms (four file operations on the blocking pool each tick), and polls a stop flag at 20 Hz                                                                                                                                                                                                                                                                                                           | `ah-agents/src/session_watchers/claude_code.rs:1240-1278`, `mod.rs:158`; `recorder_ingest.rs:6795`; the same loop for Codex, Gemini, Qwen, Grok, Copilot                                                                                                                       | 20 Hz + 20 Hz                                                               | N × followed files                                | measured (most of an idle wrapper's wakeups)                                | A change nudge on the daemon discovery channel ([AHR-Event-Fusion.md § Discovery wakeups](AHR-Event-Fusion.md)), or inotify on the one file, with a slow backstop. Owned by the discovery move (IDLE2b).                                                                                                                                                                                                                                                                                                                                                                |
+| R4  | In remote-proxy mode, each foreground wrapper polls the hub's account limits every 30 s. All of them get the same answer. Each wrapper also holds its own event stream from the hub, only for usage records. That stream sends no cursor, so every reconnect replays the session's whole history, and when the hub has no live broadcaster it ends and reconnects on back-off                                                                              | `ah-tui/src/view_model/account_popup.rs:47`, `:388`; `record.rs:13479`; `ah-cli/src/agent/remote_llm_proxy/usage_feed.rs:139-185`; hub: `handlers/account_limits.rs:1421`, `handlers/sessions.rs:13873`, `:14039`, `:14171`                                                    | 1/30 s per wrapper; a held stream, with replays at 250 ms → 5 min back-off  | N × hosts at the hub                              | measured (70 hub connections from 37 wrappers); request rates from the code | Wrappers subscribe to the daemon. Account limits come from the daemon's relay, which already shares one upstream stream per query (`ah-rest-server/src/account_limits/relay.rs:28`). Usage comes from one multiplexed daemon subscription that resumes from a cursor. The hub endpoint takes a cursor and a usage-only filter for the fallback.                                                                                                                                                                                                                         |
+| R5  | Each short-lived `ah` started by a Claude hook or status-line run pays a full start: a 293 MB binary through a shell wrapper, a tokio worker per CPU, config resolved twice, the config schema compiled, and `reap_orphaned_processes`, which reads every lease file (38 leases, 1.7 MB, 27 k members)                                                                                                                                                     | `ah-cli/src/main.rs:184-800`; `ah-cli/src/config.rs:698`, `:732`; `config-core/src/loader.rs:27-45`; `ah-background-proc/src/lease.rs:801`; hooks `ah-agents/src/claude.rs:1155-1180`, `:2274-2304`                                                                            | per Claude status update (≤ 1 per 300 ms) and per turn                      | N × activity × leases ≈ N²                        | code; the start floor measured (0.10–0.16 s, ≈ 60 ms CPU)                   | The daemon sweeps orphaned leases once per host, not each process at start. Commands that only talk to the recorder (`agent status-line`, `agent fs snapshot --activity/--subagent`, `agent turn-boundary`) dispatch before the runtime, the config and the sweep.                                                                                                                                                                                                                                                                                                      |
+| R6  | Every idle session keeps per-session timers: two vt100 parsers rebuilt and fed up to 32 KiB, twice a second; the screen classified every second; a relay heartbeat at 4 Hz and its watchdog thread at 4 Hz; the background-control accept loop at 4 Hz; anti-halting at 2 Hz; the fusion flush at 1 Hz                                                                                                                                                     | `ah-tui/src/native_tui_question_pipe.rs:416-431` → `ah-agents/src/native_tui_question.rs:110-147`; `record.rs:12953`, `:13441`, `:13446`, `:13473`; `live_relay.rs:42`, `:452`; `ah-background-proc/src/control.rs:599-608`; `live_anti_halting.rs:1341`                       | ≈ 66 timer wakeups/s per wrapper with R3                                    | N                                                 | measured                                                                    | Not shared state, but the per-session floor × N. Each check runs on the event that can change its answer (new PTY bytes, a command starting, the next deadline), not on a timer.                                                                                                                                                                                                                                                                                                                                                                                        |
+| R7  | Each proxy polls two shutdown flags (accept loop 100 ms, each client's writer 50 ms) and runs a tokio worker per CPU. In remote mode it also opens a new TCP+TLS connection to the remote proxy every 15 s to read capture records                                                                                                                                                                                                                         | `llm-api-proxy/src/notification_socket.rs:1176`, `:1218`, `:1326`; `main.rs:1615`; `remote/traffic_report.rs:51`, `:353`; `remote/relay.rs:1793`                                                                                                                               | 30 timer fires/s; 1 TLS handshake/15 s                                      | N                                                 | measured (45 wakeups/s per proxy)                                           | A cancellation token in the `select!`, so there are no idle wakeups; two workers for `raw-tls-mitm-launch`; the traffic report on a kept-alive connection, or carried by the daemon's link (R4).                                                                                                                                                                                                                                                                                                                                                                        |
+| R8  | Each wrapper builds an in-memory SQLite database and runs all 98 migrations on it, plus repository and workflow enumerators that a recording never reads. Each launch also probes `claude --version` three to five times                                                                                                                                                                                                                                   | `ah-cli/src/tui.rs:3025-3105` (from `agent_launchers.rs:4513`); `start.rs:220`, `agent_launchers.rs:741`, `remote_llm_proxy.rs:1456`, `ah-agents/src/claude.rs:2182`, `:732`                                                                                                   | per launch: 0.55–0.72 s for migrations; ≈ 140 ms wall / 40 ms CPU per probe | N launches                                        | measured (logs; the probe timed)                                            | Recording builds no catalogue it does not read. The version is probed once per launch and cached host-wide, keyed by the binary's path, inode and modification time; the daemon serves the cache.                                                                                                                                                                                                                                                                                                                                                                       |
+| R9  | When an agent runs `ah agent monitor`, the monitor polls the daemon's notification queue every 250 ms and sends a presence heartbeat every 5 s (two durable UPSERTs). The recorder's injection peek polls the same queue every 500 ms                                                                                                                                                                                                                      | `ah-cli/src/agent/monitor.rs:142`; `ah-notification-routing/src/agent_session_presence.rs:64`; `ah-tui/src/notification_inject.rs:113-115`                                                                                                                                     | 4 Hz + 1/5 s per monitor                                                    | N                                                 | code (no long-lived monitor was running on the sampled hosts)               | The daemon writes every queue row, so it pushes "queue S changed" on the monitor's one open connection. Presence is that connection being open.                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| R10 | `sysinfo`'s `refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]))` reads all of `/proc` and every task directory before filtering to the one pid (≈ 15 000 syscalls on a host with 1 560 processes and 9 300 threads). Callers assume it is cheap: the ZFS workspace owner heartbeat every 5 s, the ancestry checks in `detach.rs`, `rest_branch_cmd.rs`, `daemon/footprint.rs`                                                                    | `ah-cli/src/agent/workspace.rs:246-262`, `:561-575`; `detach.rs:218`, `:270-340`; `rest_branch_cmd.rs:1193-1214`; `daemon/footprint.rs:515-530`                                                                                                                                | 1/5 s per ZFS session; per call elsewhere                                   | N × (P + T): quadratic, since P and T grow with N | code (`sysinfo` 0.32.1 `unix/linux/process.rs:657`, `:722-800`)             | A pidfd and one `/proc/<pid>/stat` start-time read per check; no daemon is needed. The thread count T is itself inflated by a tokio worker per CPU in every `ah` process (R5, R7).                                                                                                                                                                                                                                                                                                                                                                                      |
+| R11 | Stall diagnosis rescans the whole process table once per tree level, three reads per process; a resume by id reads every descriptor of every process of the user                                                                                                                                                                                                                                                                                           | `ah-proc-inspect/src/linux/inspector.rs:230-275`; `ah-agents/src/session_watchers/native_session_owner.rs:151-166`, `:729-785`                                                                                                                                                 | per stall diagnosis; per resumed launch                                     | N × P under load; P × descriptors per launch      | code                                                                        | A descent through `/proc/<pid>/task/<tid>/children`. The resume ownership check is asked of the daemon's registry map (see the discovery move).                                                                                                                                                                                                                                                                                                                                                                                                                         |
+
+Not ranked, because nothing was measured and they carry risk rather than cost:
+
+- **Claude's OAuth refresh.** Every `claude` process of one account refreshes
+  the token in the shared projection home itself
+  (`start_host_home_projection.rs:16-21`). If Claude Code does not lock and
+  re-read the file before refreshing, refresh-token rotation can sign out its
+  siblings. A daemon-held refresh needs an external refresher in Claude Code,
+  or the remote proxy.
+- **The 401 per process per session-token expiry.** Each hub client takes one
+  401 per expiry before its locked refresh adopts the renewed token
+  (`login/renewal.rs:108-150`). This costs nothing else.
+
+### Already done once per host
+
+The audit checked these, and they need no change:
+
+- **Daemon background jobs:** the upgrade check (30 s), the session-list sync
+  with the hub, vault sync, the reconciler (60 s), the operations,
+  command-dispatch and prewarm workers, the leak sweeper and the recording
+  upload.
+- **On the remote proxy host, once per host:** the switch-queue poll, the
+  custody and CA watch, the context-ask poller and the refused-account
+  re-check (`serve-remote`).
+- **The daemon's recorder process table**, cached for 2 s
+  (`handlers/sessions.rs:3021`), which is the model R10 and R11 should follow.
+- **Wrapper config:** there is no hot reload and no watch in the wrapper.
+- **Git fetches:** none per session; the daemon's repository state fetcher
+  does them.
+- **No per-session work for:** model catalogues (static), Nix, repro and
+  devenv evaluations (none on the launch path), and tmux (one
+  `display-message` at launch).
+
+### Owned elsewhere
+
+These items are left out of this plan, because their owners hold them:
+
+- **Native-session discovery watching**
+  ([AHR-Event-Fusion.md § Discovery wakeups](AHR-Event-Fusion.md)), and what
+  its move to the daemon must also take:
+  - the full root walk on every pass;
+  - the 120 s safety rescan in every wrapper;
+  - the Claude registry re-read on every pass, which is O(N²) since each
+    wrapper checks every session;
+  - the 150 ms stop check;
+  - the shared SQLite stores of OpenCode, ZCode and Cursor, which every write
+    wakes in every wrapper, and whose watchers re-read the whole session
+    every 50 ms;
+  - R3.
+
+  This is IDLE2b of the idle-CPU campaign, owned by `ingest-watch`.
+
+- **R2:** owned by EXIT2 and MEM3.
+- **The PTY capture loop, the `/proc` containment walk, the OSC buffer and
+  the exit-path waits:** fixed. Their remainders are backlog item IDLE4(c):
+  - the full-table fallback on kernels without `PROC_CHILDREN`;
+  - the macOS supervisor's 250 ms tree walk;
+  - the PTY loop's 100 Hz sleep after a slave hangup.
+
+### Order of work
+
+The daemon at nixos-ci-bare-002 already spends 1.2 cores on 37 sessions, most
+of it waiting on its database (R1). Everything else this section moves to the
+daemon adds load to it, so R1 comes first. Its batching shares HHP-M5's
+committer in `ah-local-db`, which the hub's ingest uses, and it reaches its
+gain only when the other writers stop writing the file directly: that was
+HHP-M5's own measurement. The local items (R5 to R8, R10, R11) have no such
+dependency and run in parallel with it. R4 and R9 wait for R1, because both
+add subscriptions to the daemon.
 
 ## Effect on related specs
 

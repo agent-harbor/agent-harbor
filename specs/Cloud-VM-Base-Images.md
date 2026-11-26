@@ -186,27 +186,31 @@ Every AH base image — regardless of cloud — contains:
 | Execution-environment marker                         | image template                                    | `execution-environment = "vm-guest"` at system scope (enforced), and `AH_EXECUTION_ENVIRONMENT=vm-guest` in the environment of the bootstrap and enrollment services.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `ah-bootstrap` LaunchDaemon (macOS only)             | `scripts/install-macos-bootstrap-daemon.sh`       | Reads `bootstrap.json` from the `ah-bootstrap` virtio-fs share, unmounts the share, hands off to `ah-enroll`. The macOS counterpart to `ah-bootstrap.service` on Linux.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 
-No base image installs the agentic toolchain yet (`claude-code`, `codex`,
-`cursor-cli`, `gemini-cli`, `github-copilot-cli`, `goose`, `windsurf`, `amp`,
+Only the AWS session base image installs agent CLIs: pinned ones, starting
+with OpenCode ([§3.0, Agent CLIs](#agent-clis)). No other base image
+installs the agentic toolchain yet (`claude-code`, `codex`, `cursor-cli`,
+`gemini-cli`, `github-copilot-cli`, `goose`, `windsurf`, `amp`,
 `qwen-code`). Seeding a Nix profile at Packer time is proposed in
 layered-image-architecture.md §"What Layer 2 must add: third-party agentic
-toolchain" and not implemented; until it is, the templates install only the
-`ah` CLI, and the agent-harbor dev-VM recipe copies the host's `codex` into
-`/usr/local/bin` (`.ah/vm-recipe.toml`, stage SC6).
+toolchain" and not implemented; until it is, the other templates install
+only the `ah` CLI, and the agent-harbor dev-VM recipe copies the host's
+`codex` into `/usr/local/bin` (`.ah/vm-recipe.toml`, stage SC6).
 
 The macOS image additionally has the **two interactive steps**
 described in layered-image-architecture.md §"Headless dev-mode
 activation" pre-baked (Packer-side AppleScript provisioner clicks
-through the dev-mode dialog at build time). Whether that works on the
-SIP-enabled base the template forks is open (§3.2, P8).
+through the dev-mode dialog at build time). On the SIP-enabled base the
+template forks, FSKit is enabled by the per-user enabled-modules file instead
+(§3.2, P8, decided 2026-11-23).
 
 ### 3.0 The AWS session base image
 
 The AWS image is built by the Packer template
 `infra/packer/aws-session-base.pkr.hcl` (builder `amazon-ebs`) from
 Canonical's Ubuntu 24.04 LTS AMI. It carries the `ah` CLI
-(`/usr/bin/ah`), the bootstrap unit (`ah-bootstrap-from-carrier.service`)
-and the enrollment agent (`ah-server-enrollment-agent.service`), and the
+(`/usr/bin/ah`), the bootstrap unit (`ah-bootstrap-from-carrier.service`),
+the enrollment agent (`ah-server-enrollment-agent.service`) and the pinned
+agent CLIs ([Agent CLIs](#agent-clis), below), and the
 template applies these tags to the AMI and its snapshots, which the AWS
 launcher selects by:
 
@@ -218,6 +222,10 @@ launcher selects by:
 | `ah-channel` | `edge`, `stable` or `lts`            |
 | `ah-version` | `YYYY.MM.DD[.HHMM]`                  |
 
+The template's `extra_tags` variable adds further tags to everything the
+build creates (the builder instance, its volume, temporary key pair and
+security group, the AMI and its snapshots), so a build run for a test can
+be torn down by its own tag; it cannot replace `Name` or an `ah-*` tag.
 A new image is published to `edge`; `stable` and `lts` are promotions
 (§2.2). The template's provisioning steps are the scripts that provision
 every Ubuntu (Family B) session guest, so the AMI, the Family B OCI image
@@ -232,6 +240,67 @@ image, whose guest enrolls with a local server and runs a session
 (`tests/nsp10-session-guest/run.sh`). The other components of the table
 above (Nix toolchain closure, spire-agent, metadata shim, IMDS firewall)
 are not yet part of this image.
+
+#### Agent CLIs
+
+<!-- Operator decision of 2026-11-24, relayed by the NSP manager: bake the agent CLI into the session image (issues/2026-11-24-no-cloud-session-guest-has-an-agent-cli-and-no-spec-says-how-one-gets-there.org). Amendment written by the nixos-ci-bare-003 NSP driver; it awaits review. -->
+
+The session image carries the agent CLIs a session can run, installed by
+the image build. Each is pinned by version and by the SHA-256 of its
+release archive for each image architecture, and the build installs
+nothing else. The first and, today, only one is **OpenCode**:
+
+| Agent    | Version (pin) | Archive (x86_64 / aarch64)                                           | Installed as              |
+| -------- | ------------- | -------------------------------------------------------------------- | ------------------------- |
+| OpenCode | `1.18.31`     | `opencode-linux-x64-baseline.tar.gz` / `opencode-linux-arm64.tar.gz` | `/usr/local/bin/opencode` |
+
+- **Where the pins live.** They are variables of the template
+  (`opencode_version`, `opencode_sha256_x86_64`,
+  `opencode_sha256_aarch64`), beside its other build inputs, so a one-off
+  build can override them with `-var` without editing the template. Each
+  must equal the repository's own pin for that version: the
+  `opencode-sources` entry of `nix/agent-versions.nix`, whose archives the
+  development shell and its tests download. The x86_64 archive is the
+  AVX2-free `-baseline` build for that reason.
+  `tests/packer-session-image/test_packer_template_validates_offline.py`
+  fails when the template's pins differ from that entry.
+- **How the build installs them.** `infra/packer/scripts/install-agents.sh`
+  runs as root after the session services. For each agent it refuses a
+  version that is not a release version (`X.Y.Z`, never `latest`) and a
+  missing or malformed checksum for the machine's architecture before it
+  downloads anything. It downloads the release archive over HTTPS only
+  (redirects included) and checks its SHA-256 **before** unpacking it. It requires the archive to
+  hold exactly the agent's executable, and requires `<agent> --version`,
+  run from the staging directory with a throwaway home, to print the pinned
+  version. Only then does it install the binary as `/usr/local/bin/<agent>`,
+  `root:root` `0755`, through a temporary file renamed into place. Any
+  failure fails the image build and leaves nothing installed.
+  `tests/packer-session-image/test_install_agents.py`
+  (`just test-packer-install-agents`) runs the script against local release
+  archives: the pin installs, and a wrong checksum, a missing checksum, a
+  wrong version, a failed download and a URL that is not HTTPS each fail
+  with nothing installed.
+- **Why `/usr/local/bin`.** The in-guest executor runs
+  `/usr/local/bin/<agent>` when it exists and the session names that agent
+  (`resolve_agent_binary` in `crates/ah-cli/src/server/in_vm_local_services.rs`).
+  It is also on the enrollment agent's `PATH`
+  (`ah-server-enrollment-agent.service`) and in Ubuntu's `sudo`
+  `secure_path`, so the `agent` account that `ExecuteAgent` drops to through
+  the sudoers bridge runs the same binary.
+- **Changing a pin.** Bring the version into `nix/agent-versions.nix` first
+  if it is not there (`scripts/update-agent-versions.py` takes the checksums
+  from the vendor's release), copy its version and its `linux-x64` and
+  `linux-arm64` checksums into the three variables, run
+  `just test-packer-session-image` and `just test-packer-install-agents`,
+  and build a new image version (§2.1). An image keeps the agents it was
+  built with; a session gets a new pin only from an image built after it.
+  Adding an agent is the same: a pinned entry in `nix/agent-versions.nix`,
+  three variables for it and one `install_pinned_agent` call.
+
+The plain base image of the AWS fallback carries no agent CLI
+([Cloud VM Adapters, CVA-AREQ3](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3)):
+its provisioning runs `install-ah.sh` and the session services, not
+`install-agents.sh`.
 
 <!-- cspell:ignore buildx -->
 
@@ -276,7 +345,7 @@ A base image does **not** contain:
 <!-- provenance: developer -->
 
 Approved by Zahary Karadjov, 2026-11-21 (D10-a to D10-e, D12, D13, D14, the
-macOS guest change and P7 of the G6 v5 draft; P8 is open, below).
+macOS guest change and P7 of the G6 v5 draft; P8 decided 2026-11-23, below).
 
 A session in a VM guest takes its branches and snapshots with the guest OS's
 configured provider, which `auto` selects
@@ -358,17 +427,27 @@ the infrastructure repository, which must not carry WinFsp.
 - The image ships no OpenZFS. ZFS on macOS is experimental and hidden
   ([CLI-FS-Snapshot-Provider-Selection.md § Providers](CLI-FS-Snapshot-Provider-Selection.md#providers-supported)).
 
-**Open point (P8): activating FSKit with no person present.** The Tart
-template forks cirruslabs' SIP-enabled macOS base. Whether the FSKit extension
-can be activated there with no person at the guest is under investigation and
-not decided. The routes being examined are a configuration profile delivered
-as MDM would deliver it, a different SIP state, and a golden image baked after
-one consent. Until it is decided, the rule of
+**P8: activating FSKit with no person present.** Decided 2026-11-23 by
+Zahary Karadjov (P8-1): "O1 APPROVED (write the per-user enabled-modules file
+at image build), with the loud check that proves a real mount, snapshot and
+branch." The Tart template forks cirruslabs' SIP-enabled macOS base. SIP is
+not the obstacle: FSKit enablement is a per-user election, and no MDM or
+configuration-profile payload covers it. At image build, after installing the
+Developer ID-signed app, registering it and restarting `fskitd`, the build
+runs `ah system enable-extensions` as `agent`, which writes that user's
+enabled-modules file and signals `fskit_agent`. Apple calls the file an
+implementation detail, so this step bypasses the consent rather than
+performing it, and the rule of
 [Packaging.md § PKG-AREQ8](Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved)
-applies to the image build: a step that needs one-time consent is named, never
-silently skipped. A build that cannot complete the activation fails the build
-gate below and names that step. It does not publish an image whose FSKit
-extension is not enabled, and the guest does not fall back to interpose.
+applies: the build names the step, and a step that does not take fails the
+build. The loud check runs on every bake: the module is listed and enabled
+for `agent`, and a real AgentHarborFS mount, a write, a snapshot and a branch
+succeed under `/Users/agent` through `ah-fs-snapshots-daemon`. An image whose
+check fails is not published, and the guest does not fall back to interpose.
+A golden baked after one enablement, a scripted click of the System Settings
+toggle through the hypervisor's screen, and in-guest GUI automation are
+follow-ups, taken up only if this route's result calls for them (the
+Workspace and Execution Profiles plan, WA3i).
 
 #### The build gate (all three)
 

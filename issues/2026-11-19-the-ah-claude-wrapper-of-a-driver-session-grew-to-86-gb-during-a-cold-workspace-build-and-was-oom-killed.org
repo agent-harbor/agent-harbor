@@ -85,6 +85,19 @@
   scope limit set at launch can. Whether the cap belongs to the =ah claude= launch
   itself is for the specification of the supervisor's launch capsule.
 
+* Decision (2026-11-23): the memory cap is the RunQuota campaign's
+
+  Asked whether the launch itself should cap every agent session's memory, the
+  operator answered that the RunQuota campaign (=rq-reform-gmr=) is going to solve
+  this. So the supervision plan does not add a memory cap to the launch capsule or
+  to M4; its part stays the OOM evidence (M4, M4w, M4m: the cgroup memory events and
+  the kernel's kill record, read by =classify_termination=). The four kills
+  recorded above (2026-11-19 sup-core 86 GB; 2026-11-21 credacq-m11 76 GB,
+  passkey-importer-land and credacq-land2 about 63 GB) are the evidence to hand to
+  that campaign, together with the observation that the growth takes minutes and
+  that the only session that survived a recovery was the one whose scope was
+  capped by hand.
+
 * Expected
 
   The wrapper's memory is bounded by something that does not scale with the files a build
