@@ -53,3 +53,38 @@ async def test_it_samples_at_start_and_then_every_period():
     await asyncio.sleep(0.12)
     sampler.stop()
     assert 4 <= len(samples) <= 8  # 2 hosts at 0, 0.05, 0.10 (and perhaps 0.15)
+
+
+async def test_http_probes_record_the_gpu_services_state_without_ssh():
+    # Window 3a: m1-mini has no ssh key for the GPU servers; the services'
+    # own status endpoints are read instead (the talker's /health, llama.cpp's /slots).
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def health(_):
+        return web.json_response({"status": "ok", "clients": 1, "settings": {"x": 1},
+                                  "gpu_memory": {"allocated": 21.9e9, "reserved": 24.3e9}})
+
+    async def slots(_):
+        return web.json_response([{"id": 0, "is_processing": True, "params": {"seed": 1}},
+                                  {"id": 1, "is_processing": False}])
+
+    app = web.Application()
+    app.router.add_get("/health", health)
+    app.router.add_get("/slots", slots)
+    server = TestServer(app)
+    await server.start_server()
+    samples = []
+    try:
+        sampler = host_load.HostSampler([], sink=samples.append, local_name="here",
+                                        http={"talker": str(server.make_url("/health")),
+                                              "llm": str(server.make_url("/slots")),
+                                              "down": "http://127.0.0.1:9/health"})
+        await sampler.sample_once()
+    finally:
+        await server.close()
+    by = {s["host"]: s for s in samples}
+    assert by["talker"]["clients"] == 1 and by["talker"]["gpu_memory"]["allocated"] == 21.9e9
+    assert "settings" not in by["talker"]
+    assert by["llm"]["slots_busy"] == 1 and by["llm"]["slots"] == 2
+    assert "error" in by["down"]

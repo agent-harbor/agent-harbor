@@ -149,7 +149,7 @@ Nothing is ever typed into or sent to the session.
    is written on the session's host (never `git worktree add`, which writes
    into its `.git`):
    ```sh
-   ssh -o ControlPath=none HOST 'cd WS/agent-harbor && git rev-parse HEAD && date -u +%FT%TZ' > SNAPSHOT
+   ssh -o ControlPath=none HOST 'cd WS/agent-harbor && git rev-parse HEAD && git rev-parse --abbrev-ref HEAD && date -u +%FT%TZ' > SNAPSHOT
    ssh -o ControlPath=none HOST 'cd WS/agent-harbor && git archive --format=tar HEAD -- specs milestones issues' \
      | tar -x -C snap/agent-harbor
    ```
@@ -158,7 +158,7 @@ Nothing is ever typed into or sent to the session.
    then the writer (gpu-server-001's model: needs gpu1-lock):
    ```sh
    ./run.sh session-brief --harvest harvest.txt --session HOST:ai:N \
-     --snapshot snap/agent-harbor --repo agent-harbor --revision SHA --taken-at TIME \
+     --snapshot snap/agent-harbor --repo agent-harbor --revision SHA --branch BRANCH --taken-at TIME \
      --workspace WS --out brief-session/
    ```
    It writes `situation.json`, `brief.md` and `summary.txt` (0600).

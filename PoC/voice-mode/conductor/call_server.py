@@ -660,8 +660,11 @@ def main(argv=None):
     # veto (Voice-Channel.md, Persistent Voice Call Contract, step 3).
     ap.add_argument("--vad-stop-secs", type=float, default=0.6)
     ap.add_argument("--smart-turn", choices=["off", "gate", "veto"], default="veto")
-    ap.add_argument("--sample-hosts", default="gpu-server-001.home.arpa,gpu-server-002.home.arpa",
-                    help="hosts whose load is sampled read-only over ssh during a call (comma-separated; '' none)")
+    ap.add_argument("--sample-hosts", default="",
+                    help="hosts whose load is sampled read-only over ssh during a call (comma-separated)")
+    ap.add_argument("--sample-http", default="talker=http://gpu-server-002.home.arpa:8770/health,"
+                                             "llm=http://gpu-server-001.home.arpa:8080/slots",
+                    help="name=URL status endpoints sampled over HTTP during a call (comma-separated; '' none)")
     ap.add_argument("--sample-every", type=float, default=15.0, metavar="SECS")
     ap.add_argument("--no-warm", action="store_true",
                     help="prepare the talker at Answer, not while the call rings (for the before/after)")
@@ -680,8 +683,9 @@ def main(argv=None):
     server = CallServer(real_parts_factory(opts), briefs,
                         max_duration=opts.max_duration, records=None if opts.records == "none" else opts.records,
                         static_dir=opts.static, warm=not opts.no_warm,
-                        host_sampler=lambda sink: HostSampler([h for h in opts.sample_hosts.split(",") if h],
-                                                              every=opts.sample_every, sink=sink))
+                        host_sampler=lambda sink: HostSampler(
+                            [h for h in opts.sample_hosts.split(",") if h], every=opts.sample_every, sink=sink,
+                            http=dict(p.split("=", 1) for p in opts.sample_http.split(",") if "=" in p)))
     print(f"call-demo server on http://{opts.host}:{opts.port}/call-demo/ws (talker {opts.talker}, "
           f"STT {opts.stt}, brain {opts.brain})", flush=True)
     web.run_app(server.app(), host=opts.host, port=opts.port, print=None)
