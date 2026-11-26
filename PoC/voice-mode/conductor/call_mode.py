@@ -135,7 +135,8 @@ class CallConductor(Conductor):
     """A Conductor that runs one prepared call and reports it as page events."""
 
     def __init__(self, args, talker, stt, brain, timeline, detector, *, kind, summary, emit,
-                 max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), record=None, screen_sources=None):
+                 max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), record=None, screen_sources=None,
+                 primed=False):
         if kind not in KINDS:
             raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
         if not summary or not summary.strip():
@@ -143,6 +144,9 @@ class CallConductor(Conductor):
         # Set before Conductor.__init__, whose set-up may already mark stages.
         # Every page event also goes to the call record (call_record.py), if any.
         self.record = record
+        # The brief item is already in the talker's conversation (call_server.py
+        # prepared and warmed the talker while the call rang): Answer sends the opening only.
+        self.primed = primed
         self._page_emit = emit
         self.answered_at = None
         self.kind = kind
@@ -183,14 +187,19 @@ class CallConductor(Conductor):
         await super()._transcribe(n, pcm)
 
     # -- lifecycle ------------------------------------------------------------
-    async def answer(self):
-        """The user answered: open the call. Sends the brief, then the opening."""
+    async def answer(self, at=None):
+        """The user answered (at `at`, default now): open the call. Sends the brief, then the opening.
+
+        `at` is when the page's Answer arrived, which may be before the call's
+        parts were ready (call_server.py warms them while it rings): the
+        opening's time counts from it, as the user hears it."""
         if self.answered or self.ended:
             return
         self.answered = True
-        self.answered_at = time.time()
+        self.answered_at = time.time() if at is None else at
         self._set_state("connected")
-        await self.talker.inject_text(brief_item(self.summary), role="system", respond=False)
+        if not self.primed:
+            await self.talker.inject_text(brief_item(self.summary), role="system", respond=False)
         self.requests.append({"kind": "opening", "turn": 0})
         await self.talker.inject_text(opening_text(self.kind), role="system", respond=True)
         if self.max_duration:

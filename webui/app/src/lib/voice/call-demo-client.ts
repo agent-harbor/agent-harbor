@@ -63,7 +63,8 @@ export interface CallDemoBrainActivity {
 }
 
 export type CallDemoEvent =
-  | { type: 'hello'; kinds: CallDemoKind[] }
+  | { type: 'hello'; kinds: CallDemoKind[]; pages?: number }
+  | { type: 'pages'; count: number }
   | ({ type: 'ring' } & CallDemoRing)
   | { type: 'ring_ended'; call_id: string; outcome: string }
   | { type: 'state'; state: string }

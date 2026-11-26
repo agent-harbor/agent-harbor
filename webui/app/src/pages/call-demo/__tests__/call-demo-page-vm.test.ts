@@ -104,6 +104,15 @@ describe('createCallDemoPageVM', () => {
     ]);
   });
 
+  it('knows how many pages are open, so a second tab can say it rings too', () => {
+    const { vm, emit } = setup();
+    expect(vm.pagesOpen()).toBe(1);
+    emit({ type: 'hello', kinds: ['urgent', 'call_request'], pages: 2 });
+    expect(vm.pagesOpen()).toBe(2);
+    emit({ type: 'pages', count: 1 });
+    expect(vm.pagesOpen()).toBe(1);
+  });
+
   it('a new ring starts a clean call view', () => {
     const { vm, emit } = setup();
     emit({ type: 'transcript', role: 'user', turn: 1, text: 'old' });

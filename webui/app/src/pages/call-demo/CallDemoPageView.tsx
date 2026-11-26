@@ -81,6 +81,15 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
         </span>
       </section>
 
+      <Show when={vm.pagesOpen() > 1}>
+        <p
+          class="rounded-md border border-default p-2 text-sm text-secondary"
+          data-testid="call-demo-pages"
+        >
+          This page is open in {vm.pagesOpen()} tabs or windows, and every one rings. Answer in one;
+          close the others.
+        </p>
+      </Show>
       <Show when={vm.errors().length > 0}>
         <ul
           class="rounded-lg border border-status-error p-3 text-sm text-status-error"

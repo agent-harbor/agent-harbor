@@ -5,9 +5,13 @@
 A page (the WebUI's /labs/call-demo, D1.4) connects to `GET /call-demo/ws`
 and waits. A call is staged by the page itself or from a shell
 (`POST /call-demo/ring`, ../call-demo/ring.sh); every connected page rings.
-The page that answers owns the call: only then is a talker connected, a
-CallConductor (call_mode.py) made, and the page's microphone frames
-accepted. Decline, Later and "Text me instead" end the ring with nothing
+The page that answers owns the call: only then is a CallConductor
+(call_mode.py) made and the page's microphone frames accepted. While the
+call rings, its parts are prepared (warming, the operator's request of
+2026-11-26): the talker connects and prefills the brief, and a cascaded
+talker primes its chat model's prompt cache and TTS, so the opening is not
+cold. Nothing is captured while it rings; a ring that ends unanswered
+releases what was prepared. `warm=False` prepares at Answer instead. Decline, Later and "Text me instead" end the ring with nothing
 captured (specs/Voice-Channel.md, "WebUI And Desktop Voice Surfaces").
 
 Page protocol. Text messages are JSON; binary messages are audio.
@@ -20,7 +24,8 @@ Page protocol. Text messages are JSON; binary messages are audio.
       binary: microphone PCM16 mono at 16 kHz, any whole number of samples;
               accepted only during the call this page answered
     server -> page
-      {"type": "hello", "kinds": [...]}
+      {"type": "hello", "kinds": [...], "pages": n}     n: the pages connected, this one included
+      {"type": "pages", "count": n}               when a page connects or goes (window 2: two tabs rang)
       {"type": "ring", "call_id", "kind", "talker", "title", "situation", "why_now"?, "questions", "brief"}
       {"type": "ring_ended", "call_id", "outcome": "declined"|"later"|"text_me"|"answered_elsewhere"}
       {"type": "state"|"transcript"|"finding"|"timing"|"decision"|"ended", ...}   (call_mode.CallConductor events)
@@ -47,6 +52,7 @@ from aiohttp import WSMsgType, web
 
 from audio_io import FRAME_BYTES
 from call_mode import KINDS, CallConductor, WsOutput, talker_is_shared
+from talker_prompts import brief_item
 from call_record import CallRecord
 
 # The live responders the page can choose per call (answers of 2026-11-25,
@@ -107,7 +113,10 @@ class Ring:
     parts: Parts | None = None
     output: WsOutput | None = None
     tasks: list = field(default_factory=list)
+    prepared: asyncio.Task | None = None  # the parts, prepared while it rings (warming)
+    warm: dict | None = None  # what warming took: {"secs", "ok", "error"?, the talker's own parts}
     pending_audio: bytearray = field(default_factory=bytearray)
+    sampler: object = None  # host_load.HostSampler, while the call runs
 
 
 PartsFactory = Callable[[str, Brief, str], Awaitable[Parts]]
@@ -117,8 +126,12 @@ BriefProvider = Callable[[str], Brief]
 class CallServer:
     def __init__(self, parts_factory: PartsFactory, brief_provider: BriefProvider, *,
                  max_duration: float = 600.0, ring_timeout: float = RING_TIMEOUT_S, records=None, static_dir=None,
-                 log=print):
+                 log=print, warm: bool = True, host_sampler=None):
         self.parts_factory = parts_factory
+        self.warm = warm
+        # host_load.HostSampler factory taking the sink (a sample -> None), or None: no host samples.
+        self.host_sampler = host_sampler
+        self.warm_log: list[dict] = []  # each ring's warming, newest last
         self.brief_provider = brief_provider
         self.max_duration = max_duration
         self.ring_timeout = ring_timeout
@@ -197,21 +210,69 @@ class CallServer:
         return None
 
     async def _ring_after(self, kind, delay, talker):
-        await asyncio.sleep(delay)
         brief = self.brief_provider(kind)
         # Call ids are unique across restarts too, since each names a record directory.
-        self.ring = Ring(call_id=f"call-{time.strftime('%Y%m%d-%H%M%S')}-{next(self.ids)}", kind=kind, brief=brief,
-                         talker=talker)
-        self.calls.append({"call_id": self.ring.call_id, "kind": kind, "talker": talker, "rang": time.time()})
-        message = {"type": "ring", "call_id": self.ring.call_id, "kind": kind, "talker": talker, "title": brief.title,
+        ring = Ring(call_id=f"call-{time.strftime('%Y%m%d-%H%M%S')}-{next(self.ids)}", kind=kind, brief=brief,
+                    talker=talker)
+        if self.warm:
+            # Warming starts when the call is staged, so a ring delay is lead time too.
+            ring.prepared = asyncio.create_task(self._prepare(ring))
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            await self._release_prepared(ring)
+            raise
+        self.ring = ring
+        self.calls.append({"call_id": ring.call_id, "kind": kind, "talker": talker, "rang": time.time()})
+        message = {"type": "ring", "call_id": ring.call_id, "kind": kind, "talker": talker, "title": brief.title,
                    "situation": brief.situation, "questions": brief.questions, "brief": brief.markdown}
         if brief.why_now:
             message["why_now"] = brief.why_now
-        self.log(f"ringing {self.ring.call_id} ({kind}) on {len(self.pages)} page(s)")
+        self.log(f"ringing {ring.call_id} ({kind}) on {len(self.pages)} page(s)")
         await self._broadcast(message)
         # The unanswered ring ends on its own task: staging is over once it rings.
-        ring = self.ring
         ring.tasks.append(asyncio.create_task(self._unanswered_after(ring)))
+
+    async def _prepare(self, ring) -> Parts:
+        """The call's parts, made and warmed while it rings: the talker
+        connected with the brief prefilled (and, for a cascaded talker, its
+        model's prompt cache and TTS woken). Raises what the factory raises."""
+        t0 = time.monotonic()
+        warm = {"talker": ring.talker, "ok": False}
+        ring.warm = warm
+        self.warm_log.append(warm)
+        try:
+            parts = await self.parts_factory(ring.kind, ring.brief, ring.talker)
+            warm["connect_secs"] = round(time.monotonic() - t0, 3)
+            if talker_is_shared(parts.talker):
+                # Another client is on the talker: nothing goes into its model
+                # (a second conversation would swap its KV cache); Answer refuses the call.
+                warm["error"] = "the talker is in use by another client"
+                return parts
+            await parts.talker.inject_text(brief_item(ring.brief.summary), role="system", respond=False)
+            if hasattr(parts.talker, "warm"):
+                warm.update(await parts.talker.warm())
+            warm["ok"] = "error" not in warm
+            return parts
+        except Exception as e:
+            warm["error"] = f"{type(e).__name__}: {e}"[:300]
+            raise
+        finally:
+            warm["secs"] = round(time.monotonic() - t0, 3)
+
+    @staticmethod
+    async def _release_prepared(ring):
+        """A ring that ends unanswered: stop its preparation, close what it made."""
+        task, ring.prepared = ring.prepared, None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            parts = await task
+        except BaseException:  # noqa: BLE001 - cancelled or failed: nothing to close
+            return
+        await parts.close()
 
     async def _unanswered_after(self, ring):
         await asyncio.sleep(self.ring_timeout)
@@ -226,6 +287,7 @@ class CallServer:
             if task is not asyncio.current_task():
                 task.cancel()
         self._record(ring.call_id, outcome=outcome)
+        await self._release_prepared(ring)
         await self._broadcast({"type": "ring_ended", "call_id": ring.call_id, "outcome": outcome},
                               except_page=except_page)
 
@@ -239,7 +301,8 @@ class CallServer:
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 20)
         await ws.prepare(request)
         self.pages.add(ws)
-        await ws.send_json({"type": "hello", "kinds": list(KINDS)})
+        await ws.send_json({"type": "hello", "kinds": list(KINDS), "pages": len(self.pages)})
+        await self._broadcast({"type": "pages", "count": len(self.pages)}, except_page=ws)
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
@@ -250,6 +313,7 @@ class CallServer:
                     break
         finally:
             self.pages.discard(ws)
+            await self._broadcast({"type": "pages", "count": len(self.pages)})
             if self.ring is not None and self.ring.answered_by is ws:
                 await self._finish("client_closed")
         return ws
@@ -293,7 +357,8 @@ class CallServer:
             await ws.send_json({"type": "error", "message": "no such ringing call"})
             return
         ring.answered_by = ws
-        self._record(ring.call_id, answered=time.time())
+        answered_at = time.time()
+        self._record(ring.call_id, answered=answered_at)
         await self._broadcast({"type": "ring_ended", "call_id": ring.call_id, "outcome": "answered_elsewhere"},
                               except_page=ws)
 
@@ -303,8 +368,13 @@ class CallServer:
             if event.get("type") == "ended":
                 asyncio.get_running_loop().create_task(self._finish(event["reason"]))
 
+        primed = ring.prepared is not None
         try:
-            parts = await self.parts_factory(ring.kind, ring.brief, ring.talker)
+            if primed:
+                task, ring.prepared = ring.prepared, None
+                parts = await task
+            else:
+                parts = await self.parts_factory(ring.kind, ring.brief, ring.talker)
         except Exception as e:  # noqa: BLE001 - reported to the page, the call does not open
             self.log(f"{ring.call_id}: the call's parts did not start: {e}")
             await self._send_json(ws, {"type": "error", "message": f"the call could not start: {e}"})
@@ -329,14 +399,28 @@ class CallServer:
                 await self._send_json(ws, {"type": "error", "message": f"the call record could not be opened: {e}"})
         conductor = CallConductor(parts.args, parts.talker, parts.stt, parts.brain, parts.timeline, parts.detector,
                                   kind=ring.kind, summary=ring.brief.summary, emit=emit,
-                                  max_duration=self.max_duration, stt_ids=ring.brief.identifiers, record=ring.record)
+                                  max_duration=self.max_duration, stt_ids=ring.brief.identifiers, record=ring.record,
+                                  primed=primed)
+        if ring.record is not None:
+            ring.record.data["brief"] = ring.brief.markdown  # what the facts said are checked against
+            if ring.warm is not None:
+                ring.record.data["warm"] = ring.warm
+            if self.host_sampler is not None:
+                record = ring.record
+
+                def keep(sample, record=record):
+                    sample = dict(sample, rel=round(max(0.0, sample["t"] - record.data["clock"]["wall0"]), 3))
+                    record.data.setdefault("host_load", []).append(sample)
+
+                ring.sampler = self.host_sampler(keep)
+                ring.sampler.start()
         ring.conductor = conductor
         ring.output = WsOutput(conductor.player, lambda pcm: self._send_bytes(ws, pcm))
         ring.output.start()
         ring.tasks += [asyncio.create_task(conductor.talker_loop()), asyncio.create_task(conductor.ticker())]
         if parts.brain is not None:
             ring.tasks.append(asyncio.create_task(conductor.brain_loop()))
-        await conductor.answer()
+        await conductor.answer(at=answered_at)
 
     async def _finish(self, reason):
         """End the call (if any) and release everything it ran on."""
@@ -352,6 +436,8 @@ class CallServer:
             await ring.conductor.close()
         if ring.output is not None:
             ring.output.stop()
+        if ring.sampler is not None:
+            ring.sampler.stop()
         for task in ring.tasks:
             if task is not asyncio.current_task():
                 task.cancel()
@@ -402,6 +488,41 @@ def demo_brief_provider(call_demo_dir):
         return Brief(kind=kind, title=b.title, situation=b.situation.replace("`", ""), questions=questions,
                      markdown=demo_brief.markdown(kind), summary=demo_brief.talker_summary(kind),
                      why_now=why_now, identifiers=list(demo_brief.IDENTIFIERS))
+
+    return provide
+
+
+def dir_brief_provider(brief_dir):
+    """A brief written into a directory by ../call-demo/brief_from_session.py:
+    situation.json (the writer's record), brief.md and summary.txt."""
+    import re
+
+    brief_dir = Path(brief_dir)
+    record = json.loads((brief_dir / "situation.json").read_text())
+    markdown = (brief_dir / "brief.md").read_text()
+    summary = (brief_dir / "summary.txt").read_text().strip()
+    inp = record.get("input") or {}
+
+    def section(title):
+        m = re.search(rf"^## {re.escape(title)}\s*\n(.*?)(?=^## |\Z)", markdown, flags=re.M | re.S)
+        return m[1].strip() if m else ""
+
+    question = re.sub(r"^[A-Z][A-Z0-9]*-Q\d+:\s*", "", inp.get("what_happened", "")).strip()
+    rec = inp.get("recommendation") or {}
+    questions = [{"question": question,
+                  "options": [f"{o['id']}. {o['description']}" for o in inp.get("options", [])],
+                  "recommendation": rec.get("option"), "reason": rec.get("reason")}]
+    ids = re.findall(r"\b(?:[A-Z][A-Z0-9]*-)?(?:Q|M|AREQ)\d+\b", json.dumps(inp))
+    ids += [r.get("head") for r in inp.get("repos", []) if r.get("head")]
+
+    def provide(kind):
+        why_now = None
+        if kind == "urgent":
+            why_now = section("Why now") or ("An agent session has stopped on this question and does no work "
+                                             "until you answer it.")
+        return Brief(kind=kind, title=record.get("title") or record.get("id", "call"),
+                     situation=section("Situation") or inp.get("what_happened", ""), questions=questions,
+                     markdown=markdown, summary=summary, why_now=why_now, identifiers=list(dict.fromkeys(ids)))
 
     return provide
 
@@ -474,16 +595,28 @@ def main(argv=None):
     # veto (Voice-Channel.md, Persistent Voice Call Contract, step 3).
     ap.add_argument("--vad-stop-secs", type=float, default=0.6)
     ap.add_argument("--smart-turn", choices=["off", "gate", "veto"], default="veto")
+    ap.add_argument("--sample-hosts", default="gpu-server-001.home.arpa,gpu-server-002.home.arpa",
+                    help="hosts whose load is sampled read-only over ssh during a call (comma-separated; '' none)")
+    ap.add_argument("--sample-every", type=float, default=15.0, metavar="SECS")
+    ap.add_argument("--no-warm", action="store_true",
+                    help="prepare the talker at Answer, not while the call rings (for the before/after)")
+    ap.add_argument("--brief-dir", help="stage calls from a brief written by ../call-demo/brief_from_session.py "
+                                        "(situation.json, brief.md, summary.txt) instead of the demo brief")
     ap.add_argument("--call-demo-dir", default=str(here.parent / "call-demo"))
     opts = ap.parse_args(argv)
 
     from loguru import logger
 
+    from host_load import HostSampler
+
     logger.remove()  # pipecat's analyzers log at DEBUG through loguru
     logger.add(__import__("sys").stderr, level="WARNING")
-    server = CallServer(real_parts_factory(opts), demo_brief_provider(opts.call_demo_dir),
+    briefs = dir_brief_provider(opts.brief_dir) if opts.brief_dir else demo_brief_provider(opts.call_demo_dir)
+    server = CallServer(real_parts_factory(opts), briefs,
                         max_duration=opts.max_duration, records=None if opts.records == "none" else opts.records,
-                        static_dir=opts.static)
+                        static_dir=opts.static, warm=not opts.no_warm,
+                        host_sampler=lambda sink: HostSampler([h for h in opts.sample_hosts.split(",") if h],
+                                                              every=opts.sample_every, sink=sink))
     print(f"call-demo server on http://{opts.host}:{opts.port}/call-demo/ws (talker {opts.talker}, "
           f"STT {opts.stt}, brain {opts.brain})", flush=True)
     web.run_app(server.app(), host=opts.host, port=opts.port, print=None)

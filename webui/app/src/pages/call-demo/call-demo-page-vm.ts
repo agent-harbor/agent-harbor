@@ -33,6 +33,8 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
   const [decisions, setDecisions] = createSignal<{ turn: number; text: string }[]>([]);
   const [brief, setBrief] = createSignal('');
   const [endedReason, setEndedReason] = createSignal<string | undefined>(undefined);
+  // The pages connected to the call server, this one included: every one rings.
+  const [pagesOpen, setPagesOpen] = createSignal(1);
   const [errors, setErrors] = createSignal<string[]>([]);
   const [talkerInCall, setTalkerInCall] = createSignal<CallDemoTalker>('minicpm');
   const [kind, setKind] = createSignal<CallDemoKind>('urgent');
@@ -41,6 +43,12 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
 
   const onEvent = (event: CallDemoEvent) => {
     switch (event.type) {
+      case 'hello':
+        if (event.pages) setPagesOpen(event.pages);
+        break;
+      case 'pages':
+        setPagesOpen(event.count);
+        break;
       case 'phase':
         setPhase(event.phase);
         break;
@@ -116,6 +124,7 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
     brief,
     endedReason,
     errors,
+    pagesOpen,
     talkerInCall,
     kind,
     setKind,
