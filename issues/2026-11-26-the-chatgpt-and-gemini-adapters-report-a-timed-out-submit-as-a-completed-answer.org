@@ -1,0 +1,142 @@
+#+TITLE: The ChatGPT and Gemini adapters report a timed-out submit as a completed answer
+
+* Issue
+  :PROPERTIES:
+  :status: open (narrowed: an ah ask --timeout expiry is already an error; the adapter-level give-up is not)
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor @ c30a28382e
+  :area: electron-app/src/main/browser-automation/adapters/chatgpt/index.ts, electron-app/src/main/browser-automation/adapters/gemini/index.ts, electron-app/src/main/automation-rpc.ts
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign attachment research, 2026-11-26 (service-limits notes, section 3 item 5)
+  :narrowed: 2026-11-26
+  :END:
+
+* Observed
+
+  When ~ChatGptAdapter.submitPrompt~ or ~GeminiAdapter.submitPrompt~ stops
+  waiting because its deadline ran out, it still yields a ~completed~ event.
+  That event carries whatever text had rendered so far, or an empty string. It
+  never yields a ~failed~ event or throws a ~Timeout~ error. The adversarial
+  test (see ~* Confirmation~) fails three times for this reason:
+
+  #+begin_example
+  ChatGPT: an answer still generating at the deadline is not returned as completed
+    Error: a timed-out submit was reported as completed, with content "Partial findings so far."
+  Gemini: an answer still streaming at the deadline is not returned as completed
+    Error: a timed-out submit was reported as completed, with content "Partial findings one two three"
+  Gemini: no answer by the deadline is not returned as an empty completed answer
+    Error: a timed-out submit was reported as completed, with content ""
+  #+end_example
+
+  Both controls pass: on the same pages, an answer that settles before the
+  deadline completes with the whole answer.
+
+  In both adapters, the polling loop ~while (Date.now() - startTime < timeout)~
+  simply falls through when the deadline passes. The same happens when the
+  no-response window ~maxWaitForResponseMs~ elapses: the loop ~break~s. After
+  the loop, both adapters unconditionally ~yield { event: 'completed', durationMs, content: ... }~.
+  The window is ~Math.min(timeout, 30000)~ in non-reasoning modes, and the whole
+  ~timeout~ for ~deep-think~ and deep research. The consumer,
+  ~AutomationRpcServer.handleSubmitResearchBrief~ in ~automation-rpc.ts~, then
+  sets ~session.state = 'ready'~ ("Session completed successfully") and returns
+  the content as the result.
+
+  *Narrowed.* The claim as first reported was "a timed-out ~ah ask~ returns
+  whatever text had rendered as if it were a complete answer". That does not
+  hold when ~ah ask --timeout~ itself expires, judging by the code (this part
+  was read, not run). The deadline of the adapter's loop is the last of three
+  equal deadlines to start:
+
+  - the CLI's (~ElectronRpcClient::call_submit_research_brief~ in
+    ~crates/ah-cli/src/cloud_coding.rs~, ~deadline = Instant::now() + timeout~,
+    message "Timeout waiting for response from chat service");
+  - the RPC session timer (~handleSubmitResearchBrief~ ->
+    ~handleResearchTimeout~, which sends ~researchBriefTimeout~; the CLI turns
+    that into ~Research brief timed out in Electron~);
+  - the adapter loop's, which starts only after navigation, the login check and
+    mode selection.
+
+  So the two outer deadlines fire first, and ~ah ask~ exits non-zero. A
+  ~--deep-think~ run that hits ~--timeout~ therefore fails loudly today. The
+  defect is reachable through ~ah ask~ by the no-response window (inferred
+  reach, not run): in a non-reasoning mode, an answer that has not begun after
+  30 s, with ~--timeout~ above 30 s, is returned as an empty "completed" answer.
+  That holds on Gemini always, and on ChatGPT when no streaming signal is
+  visible. In this case ~ah ask~ prints nothing and exits 0. It is also
+  reachable by any other consumer of ~submitPrompt~ whose own deadline is not
+  shorter than the adapter's.
+
+* Expected
+
+  The adapter's documented contract says ~completed~ means success.
+  ~StreamCompletedEvent~ in
+  ~electron-app/src/main/browser-automation/adapters/types.ts~ is documented as
+  the "Event emitted when streaming completes successfully". The adapter design
+  in
+  ~electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md~,
+  § "7. ChatServiceAdapter - Combined Base Class" (~waitForStreamingComplete~), ends the wait
+  with ~throw new ChatError('Timeout', 'Streaming did not complete in time');~.
+  The ~ChatError~ example in ~adapters/errors.ts~ gives the same throw. A wait
+  that runs out must therefore end in a ~failed~ event with
+  ~errorCode: 'Timeout'~, or a thrown ~ChatError~ with code ~Timeout~, never in
+  ~completed~.
+
+  ~specs/CLI/ai-workflow.md~ § "ah ask" says the answer "is the service's
+  reply". It says nothing about what a timeout prints or which exit code it
+  sets. For the CLI surface: Not specified. Proposed: a run whose answer did
+  not settle exits non-zero and says it timed out. It never prints a partial or
+  empty answer as the answer. Any text it does keep is marked as partial (in
+  ~--json~, a field such as ~"complete": false~).
+
+* Evidence
+
+  - Test: ~electron-app/src/main/browser-automation/adapters/__tests__/submit-timeout-outcome.test.ts~
+    on branch ~provisional/submit-timeout-is-reported~, commit ~09936b3b8b~,
+    which is one commit on top of ~origin/agents~ ~c30a28382e~.
+  - Command (Linux, inside ~nix develop~, Playwright 1.59.1, headless
+    Chromium):
+    ~cd electron-app && node ../node_modules/playwright/cli.js test --project=unit src/main/browser-automation/adapters/__tests__/submit-timeout-outcome.test.ts --reporter=line~.
+    Result: 3 failed, 2 passed, the failures as quoted under ~* Observed~.
+    Each failure was reproduced on both Playwright retries.
+  - The pages are synthetic: the existing ChatGPT conversation fixture
+    (~interactiveChatPage~ with ~streamMs~ longer than the deadline), and an
+    inline Gemini page shaped like the mock server of ~gemini-adapter.test.ts~.
+    No live service was contacted.
+  - The narrowing (the outer deadlines win) comes from reading
+    ~crates/ah-cli/src/cloud_coding.rs~ (~query_chat_service_once~,
+    ~call_submit_research_brief~) and ~automation-rpc.ts~
+    (~handleSubmitResearchBrief~, ~handleResearchTimeout~) at ~c30a28382e~. It
+    was not run. The exit-0 empty answer through the 30 s window is inferred
+    from the same reading and from ~AskArgs::output_single~ in
+    ~crates/ah-cli/src/ask.rs~, which bails only on ~result.error~.
+
+* Suggested direction
+
+  Have both adapters remember why the loop ended. When the deadline passed, or
+  the no-response window elapsed, before the answer settled, yield
+  ~{ event: 'failed', errorCode: 'Timeout', recoverable: true }~ (or throw
+  ~ChatError.timeout(...)~) instead of ~completed~. Any partial text can travel
+  in the error's details for a caller that wants it. ~handleSubmitResearchBrief~
+  already maps ~failed~ to an RPC error, so ~ah ask~ then exits non-zero with no
+  change on the Rust side. The trade-off: a caller that relied on getting the
+  partial text back as an answer now gets an error. That is the point of the
+  change, and the partial text stays available in the error.
+
+* Related
+
+  - ~issues/2026-11-26-ah-ask-incognito-on-gemini-answers-from-the-ordinary-chat-and-reports-success.org~,
+    filed with this one from the same research.
+  - ~specs/CLI/ai-workflow.md~ § "ah ask" (~--timeout~, default 120 s;
+    ~--deep-think~ does not raise it).
+
+* Confirmation
+
+  Confirmed 2026-11-26 by the test on ~provisional/submit-timeout-is-reported~
+  (~09936b3b8b~), at ~c30a28382e~ on Linux. The details are under
+  ~* Evidence~. The test asserts, for each adapter, that a submit whose deadline
+  runs out yields no ~completed~ event and reports ~Timeout~. Controls on the
+  same pages complete normally. The test does not cover the ~deep-think~ or
+  deep-research branches of the loop (they differ only in the window lengths),
+  ChatGPT's deep-research path, or the CLI's exit code. The CLI behaviour above
+  was read, not run.
