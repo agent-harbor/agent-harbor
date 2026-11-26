@@ -468,6 +468,10 @@ impl RestHarness {
             session_presence: Default::default(),
         };
         crate::recording_summaries::start(&app_state);
+        // The roster of active sessions (HHP-M3), seeded before the first
+        // request as the server's start seeds it, here awaited so a test's
+        // first list already reads it.
+        Box::pin(crate::roster::seed(&app_state)).await;
 
         let server = Server::with_state(config, app_state).await.expect("server");
         let bound = server.bind().await.expect("server bind");

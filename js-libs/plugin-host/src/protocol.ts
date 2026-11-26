@@ -24,7 +24,7 @@ const Ajv2020 = _Ajv2020 as unknown as typeof _Ajv2020.default;
 /** The protocol version this host build implements. */
 export const PROTOCOL_MAJOR = 1;
 /**
- * The highest minor of {@link PROTOCOL_MAJOR} this host understands: 4. Minor 1
+ * The highest minor of {@link PROTOCOL_MAJOR} this host understands: 5. Minor 1
  * is the `slot/upsert` method and the manifest's slot `location`; minor 2 is the
  * 2026-11-11 additions (specs/Plugin-Framework.md § Plugin Protocol), the
  * optional `span` on `panels[]` and `panel/web/frame`, plugin options and
@@ -32,9 +32,11 @@ export const PROTOCOL_MAJOR = 1;
  * (§ Host Capabilities): the manifest's `capabilities.sessions` and the
  * `sessions/query` / `sessions/result` pair; minor 4 is the 2026-11-23
  * per-viewer status row content (§ Per-viewer slot content): `session` and
- * `view` on `contribution/open` and `viewer` on `contribution/close`.
+ * `view` on `contribution/open` and `viewer` on `contribution/close`; minor 5
+ * is the 2026-11-25 intents layer (specs/Intents.md): the `intent/run` /
+ * `intent/result` pair behind `ctx.intents.run` and the `intent` slot action.
  */
-export const PROTOCOL_MINOR = 4;
+export const PROTOCOL_MINOR = 5;
 
 /** Absolute path to the shared JSON Schema (single source of truth). */
 export const SHARED_SCHEMA_PATH = fileURLToPath(

@@ -2567,11 +2567,12 @@ async fn captcha_cover_is_the_sessions_own_grant_for_the_site_with_no_window() {
         ])
         .await;
     let db = harness.state.db.as_ref();
+    let registry = harness.state.capability_registry.as_ref();
     let tenant = harness.tenant.clone();
     let cover = |session: String, site: &'static str, attempt: &'static str| {
         let tenant = tenant.clone();
         async move {
-            reserve_captcha_cover(db, &tenant, &session, site, attempt)
+            reserve_captcha_cover(db, &tenant, registry, &session, site, attempt)
                 .await
                 .expect("cover")
         }
@@ -5513,6 +5514,160 @@ async fn workspace_files_only_tighten_and_the_org_configuration_caps() {
             key: "class:outward".into()
         }
     );
+}
+
+/// Set the org configuration's `[org.capability_policy.cap]` (a tenant
+/// fragment, replaced on every call) to `cap`.
+async fn seed_org_configuration_cap(harness: &Harness, cap: serde_json::Value) {
+    ah_local_db::ConfigFragmentsStore::new(harness.state.db.pool())
+        .upsert_fragment(
+            harness.tenant.org_id().as_str(),
+            &ah_local_db::NewConfigFragment {
+                scope: ah_local_db::FragmentScope::Org,
+                scope_key: String::new(),
+                fragment_name: "capability-cap".to_string(),
+                document: serde_json::json!({ "org": { "capability_policy": { "cap": cap } } }),
+                enforced: Vec::new(),
+                updated_by: None,
+            },
+        )
+        .await
+        .expect("seed the org configuration");
+}
+
+/// The session-context effect and source of `capability`'s operation in
+/// `tier` (`None` for a step capability) in a `GET /api/v1/capabilities`
+/// listing.
+fn listed_effect(
+    summaries: &[ah_rest_api_contract::CapabilitySummary],
+    capability: &str,
+    tier: Option<&str>,
+) -> ah_rest_api_contract::ContextEffect {
+    summaries
+        .iter()
+        .find(|summary| summary.entry.name == capability)
+        .and_then(|summary| summary.effects.iter().find(|op| op.tier.as_deref() == tier))
+        .unwrap_or_else(|| panic!("{capability} in tier {tier:?} is listed"))
+        .session
+        .clone()
+}
+
+/// The org configuration's cap is checked against the server's registry, with
+/// the connector entries of the Extensions it serves (APR-AREQ9; Department
+/// SaaS Connectors § "The connector entries of the registry"). A cap naming a
+/// connector capability is read like any other cap and bounds exactly that
+/// capability. A cap with a dotted key the registry does not know cannot be
+/// read: like a malformed one it fails closed, so nothing runs unattended,
+/// instead of a key that matches nothing silently dropping the rule it was
+/// written to keep (APR-AREQ7's keys; `400` for an unknown key on a written
+/// policy, REST-Service/API.md).
+#[tokio::test]
+async fn the_org_configuration_cap_reads_connector_keys_and_fails_closed_on_an_unknown_one() {
+    let mut log = FailureLog::new("approval-requests", "org-configuration-cap-connector-keys");
+    let harness = Harness::new().await;
+
+    // A connector key: `ledger.read` is capped to a person, the other
+    // read-tier reads keep `standard`'s `unattended`.
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.read": { "effect": "approval" } }),
+    )
+    .await;
+    let summaries = harness.capabilities_of("default").await;
+    let ledger = listed_effect(&summaries, "ledger.read", Some("read_only"));
+    let payments = listed_effect(&summaries, "payments.read", Some("read_only"));
+    log.record(format_args!(
+        "connector key: ledger.read {ledger:?}; payments.read {payments:?}"
+    ));
+    assert_eq!(ledger.effect, ah_rest_api_contract::Effect::Approval);
+    assert_eq!(
+        ledger.source,
+        ah_rest_api_contract::EffectSource::Cap {
+            layer: "org-config".into(),
+            key: "ledger.read".into()
+        }
+    );
+    assert_eq!(
+        payments.effect,
+        ah_rest_api_contract::Effect::Unattended,
+        "a connector key caps only its own capability"
+    );
+
+    // An unknown dotted key: the cap cannot be read, and every operation is
+    // capped to a person.
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.raed": { "effect": "approval" } }),
+    )
+    .await;
+    let summaries = harness.capabilities_of("default").await;
+    let payments = listed_effect(&summaries, "payments.read", Some("read_only"));
+    log.record(format_args!("unknown key: payments.read {payments:?}"));
+    assert_eq!(payments.effect, ah_rest_api_contract::Effect::Approval);
+    assert_eq!(
+        payments.source,
+        ah_rest_api_contract::EffectSource::Cap {
+            layer: "org-config".into(),
+            key: "*".into()
+        },
+        "the unreadable cap fails closed"
+    );
+}
+
+/// The captcha cover (`reserve_captcha_cover`, which the daemon's browser
+/// host calls) resolves the workspace policy and the caps under the registry
+/// it is given, the server's: an org configuration cap naming a connector key
+/// leaves a policy-settled solve settled, and one naming an unknown key fails
+/// closed, so the solve waits for a grant or a person.
+#[tokio::test]
+async fn the_captcha_cover_resolves_under_the_servers_registry() {
+    use ah_rest_server::handlers::session_capabilities::{CaptchaCover, reserve_captcha_cover};
+    let mut log = FailureLog::new("approval-requests", "captcha-cover-server-registry");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    let site = "captcha.example.invalid";
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "solve_captcha": {
+                "effect": "unattended", "cancelWindowSeconds": 0,
+                "limits": { "sites": [site] }
+            } } }),
+            None,
+        )
+        .await
+        .expect("unattended captcha solves");
+    let session = harness.session().await;
+    let registry = harness.state.capability_registry.as_ref();
+    let db = harness.state.db.as_ref();
+
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.read": { "effect": "approval" } }),
+    )
+    .await;
+    let cover = reserve_captcha_cover(db, &harness.tenant, registry, &session, site, "a1")
+        .await
+        .expect("cover");
+    log.record(format_args!("connector key cap: {cover:?}"));
+    assert!(
+        matches!(cover, CaptchaCover::CoveredByPolicy { .. }),
+        "{cover:?}"
+    );
+
+    seed_org_configuration_cap(
+        &harness,
+        serde_json::json!({ "ledger.raed": { "effect": "approval" } }),
+    )
+    .await;
+    let cover = reserve_captcha_cover(db, &harness.tenant, registry, &session, site, "a2")
+        .await
+        .expect("cover");
+    log.record(format_args!("unknown key cap: {cover:?}"));
+    assert_eq!(cover, CaptchaCover::NotGranted);
 }
 
 /// A counterparty is approved when a person approved it (APR-AREQ7, after

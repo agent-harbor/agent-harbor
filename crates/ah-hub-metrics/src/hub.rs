@@ -63,6 +63,10 @@ pub struct HubMetrics {
     pub history_load_events_total: Family<Counter>,
     pub process_walks_total: Family<Counter>,
     pub process_walk_duration_seconds: Family<Histogram>,
+    // Active-session topics (HHP-M4).
+    pub topic_history_only_total: Family<Counter>,
+    pub topic_renumbers_total: Family<Counter>,
+    pub topic_lagged_subscriptions_total: Family<Counter>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -193,6 +197,25 @@ impl HubMetrics {
                 &["source"],
                 Counter::default,
             ),
+            topic_history_only_total: Family::new(
+                "ah_hub_topic_history_only_total",
+                "Active-session topics whose followers are served from history only, by reason \
+                 (gap, source_changed, producer_restarted).",
+                &["reason"],
+                Counter::default,
+            ),
+            topic_renumbers_total: Family::new(
+                "ah_hub_topic_renumbers_total",
+                "Active-session topics renumbered because the store's sequence disagreed.",
+                &[],
+                Counter::default,
+            ),
+            topic_lagged_subscriptions_total: Family::new(
+                "ah_hub_topic_lagged_subscriptions_total",
+                "Topic subscribers told they lagged (slow consumers or a renumbered topic).",
+                &[],
+                Counter::default,
+            ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
                 "Events decoded by whole-history reads.",
@@ -240,6 +263,9 @@ impl HubMetrics {
             &self.history_load_events_total,
             &self.process_walks_total,
             &self.process_walk_duration_seconds,
+            &self.topic_history_only_total,
+            &self.topic_renumbers_total,
+            &self.topic_lagged_subscriptions_total,
             &BuildInfo,
         ]
     }
