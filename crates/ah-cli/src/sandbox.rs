@@ -6350,7 +6350,7 @@ pub(crate) fn seatbelt_path_forms(path: &Path) -> Vec<PathBuf> {
 /// `AH_SANDBOX_TOOLS_DIR` variable, an app bundle's own directory, the
 /// directory compiled into this build).
 #[cfg(target_os = "macos")]
-fn discover_sandbox_tools_dir() -> Option<PathBuf> {
+pub(crate) fn discover_sandbox_tools_dir() -> Option<PathBuf> {
     if let Some(dir) = exec_image_compat::sandbox_tools_dir() {
         tracing::debug!(sandbox_tools_dir = %dir.display(), "Discovered sandbox-tools");
         return Some(dir);

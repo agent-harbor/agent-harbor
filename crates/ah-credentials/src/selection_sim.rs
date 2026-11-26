@@ -75,13 +75,35 @@
 //!
 //! [`SimOutcome`] carries the counts of measures (a) to (d) of `MAS-AREQ7`
 //! under [`MeasureDefinition`], and the window ends `FM-23` sums.
+//! [`SimOutcome::weekly`] carries those of `MAS-AREQ9` (experiment `X15`)
+//! for the accounts the weekly gate decides ([`WeeklyGateTally`]).
+//!
+//! # Accounts with no 5-hour limit
+//!
+//! A trace marks no account "verified": an account whose
+//! [`SimAccount::five_hour`] is `None` simply has no `rolling_5h` row in the
+//! selector's view, as an account the provider reports no 5-hour window for.
+//! Its 5-hour limit state is the one the production derivation
+//! (`ah_account_limits::five_hour_limit_state`) gives an account with no
+//! marker and no 5-hour window: `unknown` (no evidence), which is
+//! [`AccountLimits`]'s default. The library's `gating_window` then gates it
+//! on its weekly window whenever it has a weekly reading (`MAS-INV31`: an
+//! `unknown` account with no window of 24 hours or less), and the weekly
+//! gate is unavailable (the shipped cap of 2) while that reading is older
+//! than `telemetry-max-age` (`OD-41`). An account with a 5-hour model gets a
+//! `rolling_5h` row at every view, so it is gated on it as before. Nothing in
+//! the simulator chooses the window: the library derives it at every
+//! decision.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 
 use crate::account_limits::AccountLimits;
-use crate::admission::GateStateRow;
+use crate::admission::{
+    ADMISSION_RELATIVE_TOLERANCE, AdmissionConfig, GateStateRow, GatingWindow,
+    WeeklyAdmissionConfig, default_forecast,
+};
 use crate::replay::{
     CompletedWindow, FIVE_HOUR_WINDOW, LimitReading, LoadBucket, Metric, RESET_TOLERANCE_SECONDS,
     Recording, WEEKLY_WINDOW,
@@ -245,6 +267,15 @@ pub struct SimAccount {
     /// 429 from another window, a credential fault): it is held, and its
     /// readings still show room.
     pub holds: Vec<(i64, i64)>,
+}
+
+impl SimAccount {
+    /// Whether the weekly gate decides this account in a run with the
+    /// admission stage: it has no 5-hour model (no `rolling_5h` row reaches
+    /// the selector) and a reported weekly window (module documentation).
+    pub fn weekly_gated(&self) -> bool {
+        self.five_hour.is_none() && self.weekly.as_ref().is_some_and(|model| model.reported)
+    }
 }
 
 /// One session of a trace.
@@ -912,6 +943,9 @@ pub struct AdmittedPlacement {
     /// The candidates (indices into [`DecisionView::candidates`]) the gate
     /// denied for this opening: never bound except by the override.
     pub denied: Vec<usize>,
+    /// The window whose gate denied each of [`Self::denied`], index-aligned
+    /// with it (the library's `denied_windows`).
+    pub denied_windows: Vec<GatingWindow>,
     /// The closed-state rows the gate left, as the proxy host stores them in
     /// its limit book (`None`: open).
     pub gate_states: Vec<(String, Option<GateStateRow>)>,
@@ -999,8 +1033,12 @@ pub fn place_admitted(view: &DecisionView<'_>) -> AdmittedPlacement {
                 &pool_tiers,
                 admission,
             );
-            out.denied =
-                selection.denied.iter().filter_map(|(name, _)| position_of(name)).collect();
+            (out.denied, out.denied_windows) = selection
+                .denied
+                .iter()
+                .zip(&selection.denied_windows)
+                .filter_map(|((name, _), window)| Some((position_of(name)?, *window)))
+                .unzip();
             out.gate_states = selection.gate_states;
             if selection.deferred.is_some() {
                 out.deferred = selection.deferred;
@@ -1181,18 +1219,17 @@ pub struct SimConfig {
     /// the next step) and asks again, until it binds or its departure comes
     /// (it is then abandoned, [`SimOutcome::abandoned`]).
     pub admission: Option<LaunchClass>,
-    /// Report-only modelling, not a production reading (the EWS6 Notes of
-    /// 2026-11-17): the accounts named here are gated on their weekly window.
-    /// The selection library's gate reads only the account-wide `rolling_5h`
-    /// row (`gate_input_from_limits`, windows of 24 hours or less, `OD-5`),
-    /// so the simulator hands it the account's weekly reading in that row's
-    /// place (its used share, its reset, its 7-day length): the gate then
-    /// tests the account's live sessions at the rung-4 burn of the cap over
-    /// the time left to the weekly reset. The score's 5-hour risk term reads
-    /// the same row, so for these accounts it reads the weekly headroom. Use
-    /// it only for accounts with no 5-hour window of their own. Empty (the
-    /// default) changes nothing.
-    pub weekly_gate: Vec<String>,
+    /// The weekly gate's settings (`#mas-weekly-admission`, `OD-37`) that
+    /// every decision passes in [`AdmissionInputs::config`]; [`Default`] is
+    /// the shipped constants (the reserve `R0` of
+    /// [`crate::admission::DEFAULT_WEEKLY_RESERVE_FRACTION`] of the weekly
+    /// capacity, its taper and floor, and the 2-hour default duration).
+    /// Experiment `X15` varies [`WeeklyAdmissionConfig::reserve_fraction`];
+    /// its fail-safe cap is [`PolicyWeights::max_concurrent_per_account`],
+    /// the one configured cap of the agent (`OD-40`: an account with no
+    /// 5-hour limit takes the same cap as every other). Read only with the
+    /// admission stage on.
+    pub weekly: WeeklyAdmissionConfig,
 }
 
 impl SimConfig {
@@ -1204,7 +1241,16 @@ impl SimConfig {
             telemetry: Telemetry::Fresh,
             measures: MeasureDefinition::default(),
             admission: None,
-            weekly_gate: Vec::new(),
+            weekly: WeeklyAdmissionConfig::default(),
+        }
+    }
+
+    /// The admission gate's settings of every decision: the spec defaults
+    /// with [`Self::weekly`].
+    pub fn admission_config(&self) -> AdmissionConfig {
+        AdmissionConfig {
+            weekly: self.weekly,
+            ..AdmissionConfig::default()
         }
     }
 }
@@ -1315,6 +1361,151 @@ pub struct SimOutcome {
     /// Per account, in trace order.
     pub accounts: Vec<AccountTotals>,
     pub step_seconds: i64,
+    /// The measures of `MAS-AREQ9` for the accounts with no 5-hour limit.
+    pub weekly: WeeklyGateTally,
+}
+
+/// The measures of `MAS-AREQ9` (`specs/Credentials-Management.md#mas-areq9`,
+/// _Measure_; experiment `X15`) over the **weekly-gated accounts** of a run:
+/// the accounts of the trace with no 5-hour model and a reported weekly
+/// window ([`SimAccount::weekly_gated`]), which the library gates on their
+/// weekly window while their weekly reading is fresh (module documentation).
+/// The decision counts are of new-session openings (arrivals) with the
+/// admission stage on; a runtime switch is not counted.
+///
+/// The weekly rule is checked against an independent computation of it
+/// ([`weekly_rule_headroom`], the arithmetic of § Weekly-window admission
+/// from the candidate's reading, its live count and the rung-4 burn of the
+/// estimator): measure (c) and the agreement counts below read that oracle,
+/// never the library's own evaluation.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WeeklyGateTally {
+    /// Weekly-gated accounts, and their presence in the fleet in
+    /// account-weeks (the denominator of measure (a)).
+    pub accounts: u64,
+    pub account_weeks: f64,
+    /// Arrival decisions whose scored pool had a weekly-gated candidate.
+    pub decisions_with_candidate: u64,
+    /// Candidate-decisions of such candidates with a fresh weekly reading
+    /// whose reset has not passed (those the oracle decides).
+    pub oracle_decided: u64,
+    /// Arrivals the weekly gate admitted (`weekly_admitted`), the weekly
+    /// gate's denials (one per denied account and decision), the decisions
+    /// with at least one, arrivals bound under the shipped cap while the
+    /// weekly gate was unavailable, and `weekly_override` bindings.
+    pub admitted: u64,
+    pub refusals: u64,
+    pub refusal_decisions: u64,
+    pub unavailable: u64,
+    pub overridden: u64,
+    /// Decisions at which the weekly gate denied every weekly-gated candidate
+    /// the oracle decides (at least one), and of those, the ones where the
+    /// oracle gives one of them headroom: measure (c), which must be 0.
+    pub refuse_all: u64,
+    pub refuse_all_with_headroom: u64,
+    /// Disagreements with the oracle beyond rounding: a weekly denial of a
+    /// candidate the rule admits, and a weekly admission the rule refuses.
+    pub refusals_with_headroom: u64,
+    pub admitted_without_headroom: u64,
+    /// Bindings that break the stage's limits: on an account the gate denied
+    /// at this decision other than by the reasoned override (`MAS-INV2`,
+    /// `MUT-110`), and on a weekly-gated account at or above its bound (the
+    /// configured cap while the gate decides, `min(cap, 2)` while it is
+    /// unavailable: `MUT-111`).
+    pub denied_bound_without_override: u64,
+    pub bound_above_bound: u64,
+    /// Measure (a): weekly limits reached by weekly-gated accounts, and the
+    /// sessions live on the account when it reached it (interrupted).
+    pub limit_hits: u64,
+    pub interrupted: u64,
+    /// Measure (b): arrivals bound to a weekly-gated account, and those of
+    /// them still on it when its weekly limit was reached. A session still
+    /// live when the trace ends counts as ended before the limit.
+    pub bound_sessions: u64,
+    pub bound_interrupted: u64,
+}
+
+impl WeeklyGateTally {
+    /// Measure (a): interrupted sessions per account-week.
+    pub fn interrupted_per_account_week(&self) -> Option<f64> {
+        (self.account_weeks > 0.0).then(|| self.interrupted as f64 / self.account_weeks)
+    }
+
+    /// Measure (b): the share of the sessions bound to a weekly-gated
+    /// account that ended before its weekly limit.
+    pub fn completed_share(&self) -> Option<f64> {
+        (self.bound_sessions > 0)
+            .then(|| 1.0 - self.bound_interrupted as f64 / self.bound_sessions as f64)
+    }
+}
+
+/// Whether the weekly rule of `#mas-weekly-admission` admits one more
+/// session on `candidate` at `now`, computed independently of the library's
+/// evaluation from the candidate's weekly reading (a percent-only row:
+/// `C-hat_w` = 100), its live sessions and the rung-4 burn of the estimator
+/// (`default_forecast` over the weekly window, `n_cap` the configured cap),
+/// every session counting `b * min(d, T_r)` with `d` the default duration:
+///
+/// `C-hat_w * rf - R(T_r) >= (live + 1) * b * min(d, T_r)`, with
+/// `R(T_r) = taper(T_r) * max(R0, live * b * floor)` (`OD-37`).
+///
+/// `None` when the rule does not decide: no weekly reading or reset, a
+/// reading older than `telemetry-max-age` (the gate is unavailable), a reset
+/// that has passed (the window reads as fresh, which this oracle does not
+/// model), or a result within rounding of the boundary.
+pub fn weekly_rule_headroom(
+    candidate: &AccountCandidate,
+    now: DateTime<Utc>,
+    n_cap: u32,
+    cfg: &AdmissionConfig,
+) -> Option<bool> {
+    if !(cfg.is_valid() && cfg.weekly.is_valid()) {
+        return None;
+    }
+    let weekly = candidate.limits.weekly.as_ref()?;
+    let used = f64::from(weekly.usage_percent?);
+    let now_ms = now.timestamp_millis();
+    let reset_ms = weekly.reset_at?.timestamp_millis();
+    if now_ms - weekly.observed_at.timestamp_millis() > cfg.telemetry_max_age_ms
+        || reset_ms <= now_ms
+    {
+        return None;
+    }
+    let capacity = 100.0;
+    let length_ms = weekly
+        .window_seconds
+        .filter(|seconds| *seconds > 0)
+        .map_or(7 * 86_400_000, |seconds| i64::from(seconds) * 1_000);
+    let burn = default_forecast(capacity, length_ms, cfg.margin, n_cap)?.burn_p90;
+    let hours = |ms: i64| ms as f64 / 3_600_000.0;
+    let time_left_ms = reset_ms - now_ms;
+    let w = &cfg.weekly;
+    let counted = burn * hours(w.default_session_duration_ms.min(time_left_ms));
+    let live = f64::from(candidate.concurrent_sessions);
+    let projected = (live + 1.0) * counted;
+    let taper = if time_left_ms >= w.taper_full_ms {
+        1.0
+    } else if time_left_ms <= w.taper_zero_ms {
+        0.0
+    } else {
+        (time_left_ms - w.taper_zero_ms) as f64 / (w.taper_full_ms - w.taper_zero_ms) as f64
+    };
+    let reserve = if taper > 0.0 {
+        taper * (w.reserve_fraction * capacity).max(live * burn * hours(w.live_burn_floor_ms))
+    } else {
+        0.0
+    };
+    let budget = capacity * (1.0 - used / 100.0) - reserve;
+    if budget <= 0.0 {
+        return Some(false);
+    }
+    // The library admits at `projected / budget <= 1 + 1e-9`; within a
+    // millionth of the boundary the oracle abstains.
+    let load = projected / budget;
+    if (load - 1.0).abs() <= 1e-6_f64.max(ADMISSION_RELATIVE_TOLERANCE) {
+        return None;
+    }
+    Some(load < 1.0)
 }
 
 /// What one account did in a run.
@@ -1511,6 +1702,11 @@ struct Run<'a> {
     waiting: Vec<(i64, usize)>,
     /// Every session that waited at least once.
     waited_sessions: BTreeSet<usize>,
+    /// Index-aligned with the trace's accounts: [`SimAccount::weekly_gated`].
+    weekly_gated: Vec<bool>,
+    /// Index-aligned with the sessions: the weekly-gated account an arrival
+    /// bound the session to, while it is still there (measure (b)).
+    admitted_on: Vec<Option<usize>>,
     outcome: SimOutcome,
 }
 
@@ -1570,17 +1766,14 @@ impl Run<'_> {
                 .seen_weekly
                 .clone()
                 .filter(|_| account.weekly.as_ref().is_some_and(|m| m.reported));
-            // `SimConfig::weekly_gate`: the weekly reading in the gate's row.
-            let rolling_5h = if self.config.weekly_gate.contains(&account.name) {
-                weekly.clone()
-            } else {
-                state.seen_five.clone()
-            };
+            // An account with no 5-hour model has no `rolling_5h` row and
+            // keeps the default 5-hour state, `unknown` (module
+            // documentation: what the production derivation gives it).
             snapshot.candidates.push(AccountCandidate {
                 account: registry,
                 limits: AccountLimits {
                     weekly,
-                    rolling_5h,
+                    rolling_5h: state.seen_five.clone(),
                     limit_reached: hold,
                     limit_reached_beyond_five_hour: beyond_five_hour,
                     ..AccountLimits::default()
@@ -1596,6 +1789,7 @@ impl Run<'_> {
     }
 
     fn bind(&mut self, session: usize, account: usize, overridden: bool, snapshot: &mut Snapshot) {
+        self.admitted_on[session] = None;
         if let Some(previous) = self.bound[session].replace(account) {
             self.states[previous].sessions.remove(&session);
             if let Some(position) = snapshot.position(previous) {
@@ -1632,6 +1826,7 @@ impl Run<'_> {
         // closed-state rows of its limit book.
         let admission = self.config.admission.map(|class| AdmissionInputs {
             gate_states: self.gate_states.clone(),
+            config: self.config.admission_config(),
             ..AdmissionInputs::new(class)
         });
         let view = DecisionView {
@@ -1719,6 +1914,7 @@ impl Run<'_> {
         observer: &mut dyn SimObserver,
     ) {
         let decision = self.decide(at, DecisionPurpose::Arrival, None, snapshot, observer);
+        self.tally_weekly(at, snapshot, &decision);
         if let Some(wait) = &decision.deferred {
             let step = self.trace.step_seconds.max(1);
             // The device asks again once `retry_after_ms` has passed: at the
@@ -1753,6 +1949,113 @@ impl Run<'_> {
         self.outcome.accounts[account].bindings += 1;
         let overridden = placement.kind == PlacementKind::FiveHourOverride;
         self.bind(index, account, overridden, snapshot);
+        if self.weekly_gated[account] {
+            self.outcome.weekly.bound_sessions += 1;
+            self.admitted_on[index] = Some(account);
+        }
+    }
+
+    /// Counts one arrival decision for [`WeeklyGateTally`], before its
+    /// binding changes `snapshot`. Nothing here decides a binding.
+    fn tally_weekly(&mut self, at: i64, snapshot: &Snapshot, decision: &AdmittedPlacement) {
+        let Some(class) = self.config.admission else {
+            return;
+        };
+        let now = time(at as f64);
+        let cfg = self.config.admission_config();
+        let weights = &self.config.weights;
+        let n_cap = weights.max_concurrent_per_account;
+        let tally = &mut self.outcome.weekly;
+        // The scored pool of an arrival: active and not held.
+        let pool: Vec<usize> = (0..snapshot.candidates.len())
+            .filter(|i| snapshot.candidates[*i].account.status == AccountStatus::Active)
+            .filter(|i| !snapshot.limited[*i])
+            .filter(|i| self.weekly_gated[snapshot.accounts[*i]])
+            .collect();
+        if pool.is_empty() {
+            return;
+        }
+        tally.decisions_with_candidate += 1;
+        let weekly_denied = |i: usize| {
+            decision
+                .denied
+                .iter()
+                .zip(&decision.denied_windows)
+                .any(|(denied, window)| *denied == i && *window == GatingWindow::Weekly)
+        };
+        let mut decided = 0;
+        let mut denied = 0;
+        let mut denied_with_headroom = 0;
+        for i in &pool {
+            let headroom = weekly_rule_headroom(&snapshot.candidates[*i], now, n_cap, &cfg);
+            let refused = weekly_denied(*i);
+            if headroom.is_some() {
+                decided += 1;
+                tally.oracle_decided += 1;
+            }
+            if refused {
+                tally.refusals += 1;
+                if headroom.is_some() {
+                    denied += 1;
+                }
+                if headroom == Some(true) {
+                    denied_with_headroom += 1;
+                    tally.refusals_with_headroom += 1;
+                }
+            }
+        }
+        if pool.iter().any(|i| weekly_denied(*i)) {
+            tally.refusal_decisions += 1;
+        }
+        if decided > 0 && denied == decided {
+            tally.refuse_all += 1;
+            if denied_with_headroom > 0 {
+                tally.refuse_all_with_headroom += 1;
+            }
+        }
+        let Some(placement) = decision.placement.as_ref() else {
+            return;
+        };
+        if decision.denied.contains(&placement.account)
+            && placement.kind != PlacementKind::FiveHourOverride
+        {
+            tally.denied_bound_without_override += 1;
+        }
+        if !self.weekly_gated[snapshot.accounts[placement.account]] {
+            return;
+        }
+        let candidate = &snapshot.candidates[placement.account];
+        let shipped = AdmissionInputs::new(class)
+            .no_telemetry_cap
+            .map_or(n_cap, |shipped| shipped.min(n_cap));
+        match decision.admission {
+            Some(SlotAdmission::Admitted {
+                window: GatingWindow::Weekly,
+                ..
+            }) => {
+                tally.admitted += 1;
+                if weekly_rule_headroom(candidate, now, n_cap, &cfg) == Some(false) {
+                    tally.admitted_without_headroom += 1;
+                }
+                if candidate.concurrent_sessions >= n_cap.max(shipped) {
+                    tally.bound_above_bound += 1;
+                }
+            }
+            Some(SlotAdmission::Unavailable {
+                window: GatingWindow::Weekly,
+                ..
+            }) => {
+                tally.unavailable += 1;
+                if candidate.concurrent_sessions >= shipped {
+                    tally.bound_above_bound += 1;
+                }
+            }
+            Some(SlotAdmission::Overridden {
+                window: GatingWindow::Weekly,
+                ..
+            }) => tally.overridden += 1,
+            _ => {}
+        }
     }
 
     fn step(
@@ -1908,6 +2211,19 @@ impl Run<'_> {
                     state.weekly_used = 1.0;
                     self.outcome.weekly_limit_hits += 1;
                     totals.weekly_limits += 1;
+                    if self.weekly_gated[index] {
+                        // Measure (a): every session live on the account
+                        // when its weekly limit is hit is interrupted.
+                        let tally = &mut self.outcome.weekly;
+                        tally.limit_hits += 1;
+                        tally.interrupted += state.sessions.len() as u64;
+                        for session in &state.sessions {
+                            if self.admitted_on[*session] == Some(index) {
+                                tally.bound_interrupted += 1;
+                                self.admitted_on[*session] = None;
+                            }
+                        }
+                    }
                 }
                 totals.weekly_spent += state.weekly_used - before;
             }
@@ -2121,7 +2437,23 @@ pub fn simulate(trace: &Trace, config: &SimConfig, observer: &mut dyn SimObserve
         gate_states: HashMap::new(),
         waiting: Vec::new(),
         waited_sessions: BTreeSet::new(),
+        weekly_gated: trace.accounts.iter().map(SimAccount::weekly_gated).collect(),
+        admitted_on: vec![None; trace.sessions.len()],
         outcome: SimOutcome {
+            weekly: WeeklyGateTally {
+                accounts: trace.accounts.iter().filter(|a| a.weekly_gated()).count() as u64,
+                account_weeks: trace
+                    .accounts
+                    .iter()
+                    .filter(|a| a.weekly_gated())
+                    .map(|a| {
+                        let from = a.present_from.max(trace.start);
+                        let until = a.present_until.min(trace.end);
+                        (until - from).max(0) as f64 / WEEK_SECONDS
+                    })
+                    .sum(),
+                ..WeeklyGateTally::default()
+            },
             step_seconds: trace.step_seconds,
             accounts: trace
                 .accounts

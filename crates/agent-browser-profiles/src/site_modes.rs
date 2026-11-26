@@ -120,7 +120,7 @@ pub fn is_safe_method(method: &str) -> bool {
 pub struct SiteModesError(String);
 
 impl SiteModesError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
 }
@@ -168,7 +168,7 @@ impl SiteHost {
 
     /// Whether this rule host covers `request`: the same IP address, or the
     /// same domain or one of its subdomains.
-    fn covers(&self, request: &SiteHost) -> bool {
+    pub fn covers(&self, request: &SiteHost) -> bool {
         match (self, request) {
             (SiteHost::Ip(rule), SiteHost::Ip(host)) => rule == host,
             (SiteHost::Domain(rule), SiteHost::Domain(host)) => {
@@ -245,6 +245,48 @@ pub struct SiteRule {
     pub site: SiteHost,
     /// The mode it sets.
     pub mode: SiteMode,
+    /// Who wrote the rule and why, when it was not the operator by hand
+    /// (`source`): `site-pack:<extension>/<pack>` for the rule enabling a
+    /// bundled site pack wrote, the pack's declared default mode for one of
+    /// its domains (SITE-AREQ4's "stated reason"). It never changes what the
+    /// rule matches or allows; disabling the pack removes exactly the rules
+    /// carrying its source.
+    pub source: Option<String>,
+}
+
+/// The longest `source` a rule may carry.
+pub const MAX_RULE_SOURCE_LEN: usize = 200;
+
+/// The `source` prefix of a rule a site pack's enablement wrote.
+pub const SITE_PACK_RULE_SOURCE_PREFIX: &str = "site-pack:";
+
+/// The `source` of the rules enabling the site pack `<extension>/<pack>`
+/// writes into a profile.
+pub fn site_pack_rule_source(extension: &str, pack: &str) -> String {
+    format!("{SITE_PACK_RULE_SOURCE_PREFIX}{extension}/{pack}")
+}
+
+/// Validate a rule's raw `source` value: absent, or a string of 1 to
+/// [`MAX_RULE_SOURCE_LEN`] characters with no control character.
+fn parse_rule_source(value: Option<&Value>, label: &str) -> Result<Option<String>, SiteModesError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Value::String(source) = value else {
+        return Err(SiteModesError::new(format!(
+            "{label}.source must be a string"
+        )));
+    };
+    if source.is_empty()
+        || source.chars().count() > MAX_RULE_SOURCE_LEN
+        || source.chars().any(char::is_control)
+    {
+        return Err(SiteModesError::new(format!(
+            "{label}.source must be 1 to {MAX_RULE_SOURCE_LEN} characters with no control \
+             character"
+        )));
+    }
+    Ok(Some(source.clone()))
 }
 
 /// The mode that applies to one host and the rule that set it.
@@ -306,12 +348,13 @@ impl SitePolicy {
                 None => return Err(SiteModesError::new(format!("{label}.mode is missing"))),
                 Some(value) => parse_mode(value, &format!("{label}.mode"))?,
             };
+            let source = parse_rule_source(entry.get("source"), &label)?;
             if let Some(previous) = rules.iter().position(|rule| rule.site == site) {
                 return Err(SiteModesError::new(format!(
                     "{label}.site '{site}' is a duplicate of {SITE_MODES_KEY}.sites[{previous}]"
                 )));
             }
-            rules.push(SiteRule { site, mode });
+            rules.push(SiteRule { site, mode, source });
         }
         Ok(Self { default, rules })
     }
@@ -390,14 +433,21 @@ impl SitePolicy {
 
     /// The normalized form the Electron automation host receives (and the
     /// `normalized` form of the shared test vectors):
-    /// `{ "default": <mode>, "sites": [{ "site": <host>, "mode": <mode> }] }`.
+    /// `{ "default": <mode>, "sites": [{ "site": <host>, "mode": <mode>,
+    /// "source"?: <source> }] }`, `source` only on a rule that has one.
     pub fn to_wire_json(&self) -> Value {
         json!({
             "default": self.default.as_str(),
             "sites": self
                 .rules
                 .iter()
-                .map(|rule| json!({ "site": rule.site.as_str(), "mode": rule.mode.as_str() }))
+                .map(|rule| {
+                    let mut entry = json!({ "site": rule.site.as_str(), "mode": rule.mode.as_str() });
+                    if let Some(source) = &rule.source {
+                        entry["source"] = Value::String(source.clone());
+                    }
+                    entry
+                })
                 .collect::<Vec<_>>(),
         })
     }

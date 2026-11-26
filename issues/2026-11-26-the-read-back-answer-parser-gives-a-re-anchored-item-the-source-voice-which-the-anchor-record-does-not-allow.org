@@ -1,0 +1,34 @@
+#+TITLE: The read-back answer parser gives a re-anchored item the source "voice", which the anchor record does not allow
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =agents=, =PoC/voice-mode/readback/answers.py= (=apply()=)
+  :area: PoC/voice-mode/readback/answers.py; specs/Voice-Read-Back.md § The ReadBack Record; specs/Eye-Tracking.md § The gaze record
+  :END:
+
+* Observed
+
+  When an answer re-anchors a feedback item ("that goes on the second
+  hunk"), =answers.apply()= sets the item's anchor source to ="voice"=.
+  The anchor record's =source= takes only the gaze record's source classes
+  (gaze, selection, cursor, viewport; Eye-Tracking.md § Source classes),
+  so a re-anchored item carries a value the record does not define.
+
+  The product port in VUC-T7b keeps the item's original source instead and
+  reports the difference.
+
+* Expected
+
+  Either the anchor's =source= gains a value for "set by the user's spoken
+  answer", with its quality, in Voice-Read-Back.md § The ReadBack Record and
+  Eye-Tracking.md § Source classes; or a re-anchored item keeps a defined
+  source. The prototype and the product agree on one.
+
+* Evidence
+
+  - =PoC/voice-mode/readback/answers.py=, =apply()=: the re-anchor branch.
+  - Found while drafting the second wave's spec-gap batch
+    (=vuc-spec-gaps-batch-2026-11-26.md=, voice-mgr state); kept out of the
+    batch because it comes from VUC-R3, the first wave.
