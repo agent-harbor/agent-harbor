@@ -224,9 +224,8 @@ pub(crate) fn with_stream_anchor(payload: String, anchor: u64) -> String {
     }
 }
 
-/// The stream anchor a stored payload keeps, if any. (Read by the history
-/// reader of HHP-M4's SSE resume, next; until then only by the tests.)
-#[cfg(test)]
+/// The stream anchor a stored payload keeps, if any (read by the history
+/// reader of a producer-numbered session, `handlers::topic_event_stream`).
 pub(crate) fn stream_anchor_of(payload: &str) -> Option<u64> {
     serde_json::from_str::<serde_json::Value>(payload)
         .ok()?
@@ -1647,6 +1646,17 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         _event: SessionEvent,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// The topic a follower of `session_id` reads (HHP-M4), entered if the
+    /// session has none yet, with its numbering fixed as the publish path
+    /// fixes it. `None` for a store that keeps no topics, or a session it does
+    /// not hold.
+    async fn follower_topic(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<crate::active_session::ActiveSession>> {
+        self.active_sessions()?.get(session_id)
     }
 
     /// [`SessionStore::publish_session_event`] for an uploaded event its
@@ -4153,12 +4163,25 @@ impl DatabaseSessionStore {
         let topic = match self.active_sessions.get(session_id) {
             Some(topic) => topic,
             None => {
-                let session = self
-                    .sessions
-                    .read()
-                    .await
-                    .get(session_id)
-                    .map(|cached| cached.session.clone())?;
+                let cached =
+                    self.sessions.read().await.get(session_id).map(|cached| cached.session.clone());
+                // A session written without caching it (a direct registration,
+                // `PUT /sessions/:id/direct`) is read from its row once: its
+                // uploads must reach a topic before any follower reads it.
+                let session = match cached {
+                    Some(session) => session,
+                    None => match self.get_session(session_id).await {
+                        Ok(Some(internal)) => internal.session,
+                        Ok(None) => return None,
+                        Err(error) => {
+                            debug!(
+                                session_id,
+                                "no topic for a session whose row cannot be read: {error:#}"
+                            );
+                            return None;
+                        }
+                    },
+                };
                 // Unsequenced: the first publish sequences it.
                 self.active_sessions.get_or_enter(session_id, || {
                     (ActiveSessionMeta::new(session), SEQ_UNKNOWN)
@@ -4198,6 +4221,17 @@ impl DatabaseSessionStore {
             }
         })
         .await
+    }
+
+    /// An upload's delivery to the live broadcasters and its registered
+    /// parents (what `publish_session_event` and `publish_session_event_at`
+    /// both do after their topic step).
+    async fn broadcast_upload(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        self.broadcast_session_event_only(session_id, event.clone()).await;
+        if !matches!(event, SessionEvent::SubAgent(_)) {
+            self.project_into_registered_parents(session_id, &event).await?;
+        }
+        Ok(())
     }
 
     async fn event_append_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -6578,13 +6612,15 @@ impl SessionStore for DatabaseSessionStore {
         session_id: &str,
         event: SessionEvent,
     ) -> anyhow::Result<()> {
-        self.broadcast_session_event_only(session_id, event.clone()).await;
-
-        if !matches!(event, SessionEvent::SubAgent(_)) {
-            self.project_into_registered_parents(session_id, &event).await?;
+        // HHP-M4: an upload without its number (a recorded session's, or a
+        // direct one's from an uploader that does not pass it) cannot take a
+        // place in the topic's order: its followers are served from history
+        // and the broadcasters from now on. Numbered uploads come through
+        // `publish_session_event_at`.
+        if let Some(topic) = self.active_sessions.get(session_id) {
+            topic.serve_from_history(crate::active_session::HistoryOnlyReason::SourceChanged);
         }
-
-        Ok(())
+        self.broadcast_upload(session_id, event).await
     }
 
     /// HHP-M4: an uploaded event goes to its session's producer-numbered
@@ -6593,6 +6629,15 @@ impl SessionStore for DatabaseSessionStore {
     /// sends it. A gap or a store-numbered topic turns the topic history-only
     /// ([`crate::active_session::HistoryOnlyReason`]); the event still
     /// reaches the broadcasters.
+    async fn follower_topic(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<crate::active_session::ActiveSession>> {
+        // Unsequenced when entered here: the follower reads the history, and
+        // the first publish sequences the topic.
+        self.session_topic(session_id, None).await
+    }
+
     async fn publish_session_event_at(
         &self,
         session_id: &str,
@@ -6602,7 +6647,7 @@ impl SessionStore for DatabaseSessionStore {
         if let Some(topic) = self.session_topic(session_id, None).await {
             topic.publish_producer(seq, event.clone(), encoded_len(&event));
         }
-        self.publish_session_event(session_id, event).await
+        self.broadcast_upload(session_id, event).await
     }
 
     async fn project_persisted_delivery_event(
@@ -7694,6 +7739,29 @@ mod tests {
                 tokio::time::timeout(std::time::Duration::from_secs(5), live.recv()).await??;
             assert_eq!(received, upload(n));
         }
+        Ok(())
+    }
+
+    /// HHP-M4: a session the store has not cached (a direct registration
+    /// writes only its row) still enters its topic on its first upload, from
+    /// its row, so uploads reach followers before anyone reads the session.
+    #[tokio::test]
+    async fn an_upload_for_an_uncached_session_enters_its_topic_from_the_row() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let topics = store.active_sessions().expect("the database store has topics");
+        topics.remove(&session_id);
+        store.sessions.write().await.remove(&session_id);
+
+        let upload = SessionEvent::log(SessionLogLevel::Info, "uploaded".into(), None, 1);
+        store.publish_session_event_at(&session_id, 1, upload).await?;
+        assert!(
+            topics.get(&session_id).is_some(),
+            "the upload entered the session's topic"
+        );
         Ok(())
     }
 
