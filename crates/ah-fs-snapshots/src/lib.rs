@@ -106,6 +106,8 @@ pub use agentharborfs::{AgentHarborFsMode, AgentHarborFsProvider};
 /// redirected anything to.
 #[cfg(target_os = "windows")]
 pub use agentharborfs::{ENV_INTERPOSE_SAFETY_NET, windows_interpose_safety_net_enabled};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use agentharborfs::{delete_interpose_branch, interpose_branch_is_served};
 
 #[cfg(all(feature = "zfs", unix))]
 pub use zfs::{

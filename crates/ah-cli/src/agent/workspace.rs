@@ -975,6 +975,7 @@ impl WorkspacePrepareArgs {
                     cleanup_token: None,
                     task_branch,
                     branch_id: None,
+                    interpose: None,
                 },
             });
         }
@@ -1101,6 +1102,7 @@ impl WorkspacePrepareArgs {
                     }
                 };
 
+                let interpose = interpose_binding_output(provider.as_ref(), &workspace);
                 if pending_zfs_intent.is_none() {
                     provider
                         .release_cleanup_ownership(&workspace.cleanup_token)
@@ -1115,6 +1117,7 @@ impl WorkspacePrepareArgs {
                         cleanup_token: Some(workspace.cleanup_token.clone()),
                         task_branch,
                         branch_id: None,
+                        interpose,
                     },
                 });
             }
@@ -1254,9 +1257,12 @@ impl WorkspacePrepareArgs {
                     // via the ah-fs-snapshots daemon); the original macOS bail
                     // predates that. Requires a running AgentHarborFS interpose daemon.
                     tracing::debug!("Selected AgentHarborFS Interpose provider");
-                    Box::new(ah_fs_snapshots::AgentHarborFsProvider::with_mode(
-                        ah_fs_snapshots::AgentHarborFsMode::Interpose,
-                    ))
+                    Box::new(
+                        ah_fs_snapshots::AgentHarborFsProvider::with_mode(
+                            ah_fs_snapshots::AgentHarborFsMode::Interpose,
+                        )
+                        .with_path_policy(branch_isolation_path_policy()),
+                    )
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
@@ -1434,6 +1440,7 @@ impl WorkspacePrepareArgs {
         // process. Explicitly transfer cleanup ownership to the returned token
         // after every fallible setup step has succeeded. Providers without a
         // drop-time cleanup safety net implement this as a no-op.
+        let interpose = interpose_binding_output(provider.as_ref(), &workspace);
         if pending_zfs_intent.is_none() {
             provider
                 .release_cleanup_ownership(&workspace.cleanup_token)
@@ -1448,6 +1455,7 @@ impl WorkspacePrepareArgs {
                 cleanup_token: Some(workspace.cleanup_token.clone()),
                 task_branch,
                 branch_id: None,
+                interpose,
             },
         })
     }
@@ -1762,6 +1770,39 @@ pub(crate) fn snapshot_ref_from_record(
             meta: snapshot_meta,
         }),
     }
+}
+
+/// The path policy of an interpose branch made by `ah branch create`: the
+/// branch is filesystem isolation of its source only, not a sandbox
+/// (`specs/CLI/snapshot.md` § `ah branch exec`, "Branches isolated by process
+/// interposition"), so every path outside the source is the host's, readable
+/// and writable as for an unbound process (a writable carve-out of `/`; the
+/// workspace roots, which the provider adds, still classify first). A bound
+/// process's `ah` keeps its own state (its ledger, its logs) on the host this
+/// way. A sandbox started inside the branch narrows it. Children made inside
+/// the branch inherit it (`branch_policy_inherited`).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn branch_isolation_path_policy() -> agentharborfs_core::PathPolicyConfig {
+    agentharborfs_core::PathPolicyConfig {
+        writable_carveouts: vec![std::path::PathBuf::from("/")],
+        ..Default::default()
+    }
+}
+
+/// The interpose binding of a prepared workspace, as `ah branch create`
+/// reports and records it ([`WorkspacePrepareOutput::interpose`]): asked of
+/// the provider while it still holds the workspace, before cleanup
+/// ownership is handed to the token.
+fn interpose_binding_output(
+    provider: &dyn FsSnapshotProvider,
+    workspace: &ah_fs_snapshots::PreparedWorkspace,
+) -> Option<ah_domain_types::fs_snapshots::InterposeBindingOutput> {
+    provider.interpose_binding(&workspace.cleanup_token).map(|binding| {
+        ah_domain_types::fs_snapshots::InterposeBindingOutput {
+            endpoint: binding.endpoint,
+            branch_id: binding.branch_id,
+        }
+    })
 }
 
 pub(crate) fn provider_for_snapshot_kind(

@@ -835,7 +835,17 @@ async fn reap_ledger_branch(branch_id: &str, json_output: bool) -> Result<()> {
     let db = crate::agent::branch::open_branch_intent_db().await?;
     let store = ResourceIntentStore::new(db.pool());
     let mut executed = cleanup_durable_zfs_branch(branch_id, &store).await?;
-    executed.extend(cleanup_agentharborfs_ledger_branch(branch_id, &store).await?);
+    let binding = BranchWorkspaceStore::new(db.pool())
+        .get(branch_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|workspace| {
+            workspace
+                .interpose_binding()
+                .map(|(endpoint, branch)| (PathBuf::from(endpoint), branch.to_string()))
+        });
+    executed.extend(cleanup_agentharborfs_ledger_branch(branch_id, &store, binding).await?);
     let providers: Vec<_> = local_resource_providers()
         .into_iter()
         .filter(|provider| provider.kind() != ResourceProviderKind::Zfs)
@@ -1010,9 +1020,18 @@ async fn cleanup_durable_zfs_branch(
 /// reported "No resources found", deleted nothing and left the row
 /// `running`, so the branch stayed listed and its children never showed
 /// their parent as deleted.
+///
+/// An interpose branch (`interpose`: its recorded daemon endpoint and daemon
+/// branch id) is deleted through `branch.delete` on that endpoint **without
+/// force**: while a live process is bound to it the daemon refuses
+/// (`EBUSY`), the obligation stays open and the branch stays enterable, and
+/// `ah branch delete` exits 1 naming it (`specs/CLI/snapshot.md`
+/// § `delete`). Its daemon session goes with the branch; the daemon itself
+/// is long-lived and keeps serving every other branch.
 async fn cleanup_agentharborfs_ledger_branch(
     branch_id: &str,
     store: &ResourceIntentStore,
+    interpose: Option<(PathBuf, String)>,
 ) -> Result<Vec<CleanupExecution>> {
     let mut executed = Vec::new();
     for intent in store.list_for_branch(branch_id).await? {
@@ -1031,6 +1050,24 @@ async fn cleanup_agentharborfs_ledger_branch(
         else {
             continue;
         };
+        if let (Some((endpoint, daemon_branch)), true) =
+            (&interpose, token.starts_with("agentharborfs:interpose:"))
+        {
+            // Asked before the row is marked terminating: a refusal (a live
+            // process is bound) must leave the branch usable, and a delete
+            // the daemon already performed is found gone on the next try.
+            delete_interpose_branch_at(branch_id, endpoint, daemon_branch).await?;
+            if intent.state == ResourceIntentState::Running {
+                store.mark_terminating(&intent.id).await?;
+            }
+            store.mark_terminated(&intent.id, true).await?;
+            executed.push(CleanupExecution {
+                provider: ResourceProviderKind::AgentHarborFsBranch,
+                identity: token,
+                outcome: DestroyOutcome::Destroyed,
+            });
+            continue;
+        }
         if intent.state == ResourceIntentState::Running {
             store.mark_terminating(&intent.id).await?;
         }
@@ -1052,6 +1089,40 @@ async fn cleanup_agentharborfs_ledger_branch(
         });
     }
     Ok(executed)
+}
+
+/// `branch.delete` (no force) of the interpose branch `daemon_branch` that
+/// serves `branch_id`, on the daemon at `endpoint`.
+async fn delete_interpose_branch_at(
+    branch_id: &str,
+    endpoint: &Path,
+    daemon_branch: &str,
+) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let endpoint = endpoint.to_path_buf();
+        let daemon_branch = daemon_branch.to_string();
+        let shown = endpoint.display().to_string();
+        tokio::task::spawn_blocking(move || {
+            ah_fs_snapshots::delete_interpose_branch(&endpoint, &daemon_branch)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("interpose branch delete worker failed: {error}"))?
+        .with_context(|| {
+            format!(
+                "branch {branch_id}: the AgentHarborFS daemon at {shown} did not delete its \
+                 interpose branch"
+            )
+        })?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (endpoint, daemon_branch);
+        bail!(
+            "branch {branch_id} is an AgentHarborFS interpose branch, which this platform does not serve"
+        )
+    }
 }
 
 impl RestBranchListArgs {
@@ -1443,6 +1514,17 @@ impl RestBranchCreateArgs {
             (prepared.output, owns_zfs)
         };
         output.branch_id = Some(branch_id.clone());
+        // An interpose branch is entered by binding to it, at the source path
+        // (`specs/CLI/snapshot.md` § `ah branch exec`, "Branches isolated by
+        // process interposition"): the post-create hook and `--exec` run
+        // bound, as `ah branch exec` does.
+        let interposed =
+            output.interpose.as_ref().map(|binding| crate::branch_context::InterposeView {
+                source_path: source_dir.clone(),
+                upper_path: output.exec_path.clone(),
+                endpoint: binding.endpoint.clone(),
+                daemon_branch_id: binding.branch_id.clone(),
+            });
 
         if owns_zfs_workspace
             && session_owned
@@ -1461,12 +1543,15 @@ impl RestBranchCreateArgs {
 
         // --- post-create hook (INSIDE the new branch, AFTER allocation) ---
         if let Some(resolved) = &post_hook {
-            let ctx = BranchContext::at_provider_path(
+            let mut ctx = BranchContext::at_provider_path(
                 &branch_id,
                 &output.exec_path,
                 &output.provider,
                 output.task_branch.as_deref().or(self.task_id.as_deref()),
             );
+            if let Some(view) = &interposed {
+                ctx.branch_path = Some(&view.source_path);
+            }
             // An untrusted (repo/repo-user) post-create is confined to the
             // branch's write policy when a session sandbox is active, so a
             // hostile hook is boxed into the same isolation the agent gets
@@ -1482,13 +1567,22 @@ impl RestBranchCreateArgs {
                     &hook_shell,
                 )
             } else {
-                run_branch_hook(
-                    "post-create",
-                    &resolved.hook,
-                    &output.exec_path,
-                    &ctx,
-                    &hook_shell,
-                )
+                match &interposed {
+                    Some(view) => run_branch_hook_bound(
+                        "post-create",
+                        &resolved.hook,
+                        view,
+                        &ctx,
+                        &hook_shell,
+                    ),
+                    None => run_branch_hook(
+                        "post-create",
+                        &resolved.hook,
+                        &output.exec_path,
+                        &ctx,
+                        &hook_shell,
+                    ),
+                }
             };
             if let Err(err) = result {
                 // A failed bootstrap must not leave a half-prepared branch behind:
@@ -1540,12 +1634,15 @@ impl RestBranchCreateArgs {
         if !self.exec.is_empty() {
             let argv: Vec<std::ffi::OsString> =
                 self.exec.iter().map(std::ffi::OsString::from).collect();
-            let view = crate::branch_context::plan_recorded_workspace_branch_view(
-                &output.exec_path,
-                &source_dir,
-                &output.provider,
-                Some(&workspace_root),
-            )?;
+            let view = match interposed {
+                Some(view) => crate::branch_context::BranchView::Interposed(view),
+                None => crate::branch_context::plan_recorded_workspace_branch_view(
+                    &output.exec_path,
+                    &source_dir,
+                    &output.provider,
+                    Some(&workspace_root),
+                )?,
+            };
             let ctx = BranchContext {
                 branch_id: &branch_id,
                 branch_path: Some(view.visible_path()),
@@ -2075,6 +2172,41 @@ fn run_branch_hook(
     Ok(())
 }
 
+/// [`run_branch_hook`] for an interpose branch: the hook runs bound to the
+/// branch at the source path, as `ah branch exec` runs a command
+/// ([`crate::branch_interpose::bind_command`]), so what it writes goes into
+/// the branch and not into the source.
+fn run_branch_hook_bound(
+    label: &str,
+    hook: &CommandHook,
+    view: &crate::branch_context::InterposeView,
+    ctx: &BranchContext<'_>,
+    shell: &BuildShell,
+) -> Result<()> {
+    let mut command = build_hook_command(hook, shell);
+    apply_branch_env(&mut command, ctx);
+    let program = command.get_program().to_os_string();
+    crate::branch_interpose::bind_command(
+        ctx.branch_id,
+        view,
+        &view.source_path,
+        &program,
+        &mut command,
+    )
+    .with_context(|| format!("cannot run the branch {label} hook bound to the branch"))?;
+    let status = command.status().with_context(|| {
+        format!(
+            "failed to spawn branch {label} hook under {}. {}",
+            shell.describe(),
+            shell.hint()
+        )
+    })?;
+    if !status.success() {
+        bail!("branch {label} hook exited with status {status}");
+    }
+    Ok(())
+}
+
 /// Build the process that runs a `[branch]` lifecycle hook.
 ///
 /// The `Argv` form is spawned directly — no interpreter is involved, which is
@@ -2468,9 +2600,10 @@ impl UnenterableBranch {
             ),
             UnenterableBranch::Interposed { path } => format!(
                 "branch '{named}' isolates by process interposition: its working copy is the \
-                 source path {} itself, and only processes the provider binds see the branch. \
-                 `ah branch exec` launches a plain process, so running there would modify the \
-                 source — use `ah agent start` for this branch",
+                 source path {} itself, and only processes bound to the branch see it. Its \
+                 record names no interpose binding (it was created before branches recorded \
+                 one), so `ah branch exec` cannot bind to it and a plain process there would \
+                 modify the source — delete it with `ah branch delete {arg}` and create a new one",
                 path.display()
             ),
         }
@@ -2488,6 +2621,16 @@ struct EnterableBranch {
 impl EnterableBranch {
     /// How to present this branch's working copy to the command.
     fn view(&self) -> Result<BranchView> {
+        if let Some((endpoint, daemon_branch_id)) = self.workspace.interpose_binding() {
+            return Ok(BranchView::Interposed(
+                crate::branch_context::InterposeView {
+                    source_path: PathBuf::from(&self.workspace.source_path),
+                    upper_path: PathBuf::from(&self.workspace.exec_path),
+                    endpoint: PathBuf::from(endpoint),
+                    daemon_branch_id: daemon_branch_id.to_string(),
+                },
+            ));
+        }
         crate::branch_context::plan_recorded_workspace_branch_view(
             Path::new(&self.workspace.exec_path),
             Path::new(&self.workspace.source_path),
@@ -2626,6 +2769,12 @@ fn unenterable_reason(
     // user asked for exactly that.
     let uninsulated_by_design = matches!(workspace.working_copy.as_str(), "in_place" | "in-place")
         || workspace.provider == "none";
+    // A branch whose record names its interpose binding is entered by binding
+    // to it ([`crate::branch_interpose`]); interposition is never inferred
+    // from the paths, and a record without a binding is never entered as one.
+    if workspace.interpose_binding().is_some() {
+        return None;
+    }
     if !uninsulated_by_design && workspace.exec_path == workspace.source_path {
         return Some(UnenterableBranch::Interposed {
             path: PathBuf::from(&workspace.exec_path),
@@ -2734,6 +2883,16 @@ async fn record_branch_workspace(
     let source_path = absolute_utf8_path(source_dir, "--cwd")?;
     let workspace_root = absolute_utf8_path(workspace_root, "workspace root")?;
     let exec_path = absolute_utf8_path(&output.exec_path, "the prepared workspace path")?;
+    // The binding of an interpose branch, which only bound processes see
+    // (`specs/CLI/snapshot.md` § `ah branch exec`): `exec` binds to it by
+    // what is recorded here, not by comparing paths.
+    let interpose = match &output.interpose {
+        Some(binding) => Some((
+            absolute_utf8_path(&binding.endpoint, "the AgentHarborFS daemon endpoint")?,
+            binding.branch_id.clone(),
+        )),
+        None => None,
+    };
     let db = crate::agent::branch::open_branch_intent_db().await?;
     let catalog = BranchWorkspaceStore::new(db.pool());
     catalog
@@ -2749,6 +2908,9 @@ async fn record_branch_workspace(
             task_branch: output.task_branch.as_deref(),
             parent_branch_id: genesis.parent_branch_id,
             created_by_session: genesis.created_by_session,
+            interpose: interpose
+                .as_ref()
+                .map(|(endpoint, branch)| (endpoint.as_str(), branch.as_str())),
         })
         .await
         .map_err(anyhow::Error::from)
@@ -3299,7 +3461,12 @@ async fn reclaim_catalog_only_branch(workspace: &BranchWorkspace, json_output: b
     // An in-place branch owns no separate working copy: there is nothing to tear
     // down, and "no resources" is the honest report.
     let token = workspace.cleanup_token.clone().filter(|token| !token.is_empty());
-    if let Some(token) = &token {
+    if let Some((endpoint, daemon_branch)) = workspace.interpose_binding() {
+        // An interpose branch is deleted through the daemon its record
+        // names, without force (see `cleanup_agentharborfs_ledger_branch`).
+        delete_interpose_branch_at(&workspace.branch_id, Path::new(endpoint), daemon_branch)
+            .await?;
+    } else if let Some(token) = &token {
         (WorkspaceCleanupArgs {
             cleanup_token: token.clone(),
             exec_path: PathBuf::from(&workspace.exec_path),
@@ -4514,6 +4681,7 @@ mod tests {
                 task_branch: None,
                 parent_branch_id: None,
                 created_by_session: None,
+                interpose: None,
             })
             .await
             .unwrap();
@@ -4598,6 +4766,9 @@ mod tests {
             deleted_at: None,
             parent_branch_id: None,
             created_by_session: None,
+            binding: None,
+            interpose_endpoint: None,
+            interpose_branch_id: None,
         }
     }
 
@@ -4752,7 +4923,7 @@ mod tests {
         assert!(
             message.contains("process interposition")
                 && message.contains("would modify the source")
-                && message.contains("ah agent start"),
+                && message.contains("names no interpose binding"),
             "the refusal must explain the hazard and the alternative, got {message}; log={}",
             log.display()
         );
@@ -4764,6 +4935,69 @@ mod tests {
             "an in-place branch legitimately has exec_path == source_path; log={}",
             log.display()
         );
+    }
+
+    /// WA3b F1: a branch record with an interpose binding and `exec_path` ≠
+    /// `source_path` (the daemon's path-mirrored upper) is launched bound at
+    /// the source path, never as a plain process in `exec_path`. Red before:
+    /// interposition was inferred from `exec_path == source_path`, so this
+    /// record was planned as a plain view of `exec_path`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn f1_branch_exec_recognizes_a_store_backed_interpose_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("ws");
+        let upper = dir.path().join("upper");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&upper).unwrap();
+        let mut record = workspace("branch-i", None);
+        record.provider = "agentharborfs".to_string();
+        record.working_copy = "cow-overlay".to_string();
+        record.source_path = source.to_string_lossy().into_owned();
+        record.exec_path = upper.to_string_lossy().into_owned();
+        record.binding = Some(ah_local_db::branch_workspaces::BINDING_INTERPOSE.to_string());
+        record.interpose_endpoint = Some("/run/agentharborfs.sock".to_string());
+        record.interpose_branch_id = Some("00000000000000a1".to_string());
+        assert!(
+            unenterable_reason(&record, &[]).is_none(),
+            "a bound branch is enterable"
+        );
+        let branch = EnterableBranch {
+            workspace: record.clone(),
+            has_ledger_row: true,
+        };
+        let view = branch.view().unwrap();
+        assert_eq!(
+            view,
+            BranchView::Interposed(crate::branch_context::InterposeView {
+                source_path: source.clone(),
+                upper_path: upper.clone(),
+                endpoint: PathBuf::from("/run/agentharborfs.sock"),
+                daemon_branch_id: "00000000000000a1".to_string(),
+            })
+        );
+        assert_eq!(
+            view.visible_path(),
+            source.as_path(),
+            "it runs at the source path"
+        );
+        assert_eq!(
+            view.working_directory(&upper).unwrap(),
+            source,
+            "the recorded cwd maps to the source path"
+        );
+        // The same record without its binding is never entered as a
+        // directory view of the upper either: it is planned from the paths,
+        // and only a recorded binding makes it interposed.
+        let mut unbound = record;
+        unbound.binding = None;
+        let plain = EnterableBranch {
+            workspace: unbound,
+            has_ledger_row: true,
+        }
+        .view()
+        .unwrap();
+        assert!(!matches!(plain, BranchView::Interposed(_)));
     }
 
     /// A recorded working copy that is not on disk is refused with a hint about
@@ -4888,6 +5122,7 @@ mod tests {
                     task_branch: None,
                     parent_branch_id: None,
                     created_by_session: None,
+                    interpose: None,
                 })
                 .await
                 .expect("record");

@@ -36,3 +36,17 @@
   then unmount and destroy it on the host; make the sandbox's namespace a
   propagation slave of the host's mounts (or bind only what it needs), and
   test that the destroy succeeds while the sandbox runs.
+
+* Follow-up (2026-11-26, WA3b slice 6)
+
+  The held leftovers of slices 3 and 4 were retried on high-mem-server at
+  06:53 EET: the five roots
+  =zroot/AH_test_zfs/test_dataset@ah_snapshot_branch-{4b54e7c3…,4b882de7…,cfd70c7a…,ea899bdc…,ce4dfb21…}=
+  and their clones. No process's =mountinfo= named a
+  =test_dataset-ah_branch_*= clone any more (=grep -l= over
+  =/proc/*/mountinfo= as root found none), so the runner jobs that held
+  them had ended; =sudo zfs destroy -R= of each root exited 0 and the test
+  dataset has no snapshot or clone left (log
+  =high-mem-server:~/ah/wa3b5-zfs-leftovers.log=). The defect itself (a live
+  sandbox pins host clones through its namespace) is unchanged and stays
+  open.
