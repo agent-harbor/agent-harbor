@@ -60,8 +60,8 @@ pub struct HubMetrics {
     pub fold_commit_rows: Family<Histogram>,
     // The appends' high-water-mark group committer, totals since start,
     // read at scrape time.
-    pub group_commits: Family<Gauge>,
-    pub group_commit_bumps: Family<Gauge>,
+    pub group_commits_total: Family<Counter>,
+    pub group_commit_bumps_total: Family<Counter>,
     pub group_commit_seconds: Family<Gauge>,
     // The runtime.
     pub runtime_watchdog_lateness_seconds: Family<Histogram>,
@@ -178,17 +178,17 @@ impl HubMetrics {
                 &[],
                 || Histogram::new(ROWS_BOUNDS),
             ),
-            group_commits: Family::new(
-                "ah_hub_group_commits",
-                "High-water-mark group commits since start (the appends' commits).",
+            group_commits_total: Family::new(
+                "ah_hub_group_commits_total",
+                "High-water-mark group commits (the appends' commits).",
                 &[],
-                Gauge::default,
+                Counter::default,
             ),
-            group_commit_bumps: Family::new(
-                "ah_hub_group_commit_bumps",
-                "Appends' high-water-mark bumps those group commits carried since start.",
+            group_commit_bumps_total: Family::new(
+                "ah_hub_group_commit_bumps_total",
+                "Appends' high-water-mark bumps the group commits carried.",
                 &[],
-                Gauge::default,
+                Counter::default,
             ),
             group_commit_seconds: Family::new(
                 "ah_hub_group_commit_seconds",
@@ -312,8 +312,8 @@ impl HubMetrics {
             &self.fold_commit_duration_seconds,
             &self.fold_commit_hold_seconds,
             &self.fold_commit_rows,
-            &self.group_commits,
-            &self.group_commit_bumps,
+            &self.group_commits_total,
+            &self.group_commit_bumps_total,
             &self.group_commit_seconds,
             &self.runtime_watchdog_lateness_seconds,
             &self.runtime_stalls_total,

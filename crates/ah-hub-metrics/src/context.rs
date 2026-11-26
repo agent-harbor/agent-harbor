@@ -128,22 +128,41 @@ pub fn record_db_commit(pool: &str, elapsed: Duration) {
     hub().db_commit_duration_seconds.with(&[pool]).observe_duration(elapsed);
 }
 
-/// Record one run of a recording append's `step` (`parse`, `write`,
-/// `hwm_commit`, ...: the hub's append timing) as
-/// `ah_hub_append_step_duration_seconds{step}`, so a release run's step tails
-/// are visible, not only a test's means (HHP-M5).
+/// The `ah_hub_append_step_duration_seconds{step}` series of a recording
+/// append's `step` (`parse`, `write`, `hwm_commit`, ...: the hub's append
+/// timing), so a release run's step tails are visible, not only a test's
+/// means (HHP-M5). Looking a series up takes the family's lock and builds its
+/// key: the append timing does it once per step and keeps the series, so an
+/// append's observation is only the histogram's atomic adds.
+pub fn append_step_histogram(step: &'static str) -> Arc<crate::registry::Histogram> {
+    hub().append_step_duration_seconds.with(&[step])
+}
+
+/// Record one run of `step` ([`append_step_histogram`], looked up each
+/// call: for tests and rare callers).
 pub fn record_append_step(step: &'static str, elapsed: Duration) {
-    hub().append_step_duration_seconds.with(&[step]).observe_duration(elapsed);
+    append_step_histogram(step).observe_duration(elapsed);
 }
 
 /// Record one recording-summary fold-writer batch: `rows` rows written in a
 /// transaction that took `transaction` from begin to commit, under the row
 /// lock held for `held` (HHP-M5).
 pub fn record_fold_commit(rows: usize, transaction: Duration, held: Duration) {
-    let metrics = hub();
-    metrics.fold_commit_rows.with(&[]).observe(rows as f64);
-    metrics.fold_commit_duration_seconds.with(&[]).observe_duration(transaction);
-    metrics.fold_commit_hold_seconds.with(&[]).observe_duration(held);
+    // The three series, looked up once: a batch's observations are atomic
+    // adds only, with no lock and no allocation.
+    static SERIES: std::sync::OnceLock<[Arc<crate::registry::Histogram>; 3]> =
+        std::sync::OnceLock::new();
+    let [rows_series, duration, hold] = SERIES.get_or_init(|| {
+        let metrics = hub();
+        [
+            metrics.fold_commit_rows.with(&[]),
+            metrics.fold_commit_duration_seconds.with(&[]),
+            metrics.fold_commit_hold_seconds.with(&[]),
+        ]
+    });
+    rows_series.observe(rows as f64);
+    duration.observe_duration(transaction);
+    hold.observe_duration(held);
 }
 
 /// Set the high-water-mark group committer's totals since start: `commits`
@@ -157,8 +176,13 @@ pub fn set_group_commit_totals(
     commit: Duration,
 ) {
     let metrics = hub();
-    metrics.group_commits.with(&[]).set(commits as f64);
-    metrics.group_commit_bumps.with(&[]).set(bumps as f64);
+    // Counters: raised to the committer's totals, which only grow.
+    for (counter, total) in [
+        (metrics.group_commits_total.with(&[]), commits),
+        (metrics.group_commit_bumps_total.with(&[]), bumps),
+    ] {
+        counter.add(total.saturating_sub(counter.get()));
+    }
     for (phase, seconds) in [
         ("acquire", acquire),
         ("statements", statements),
@@ -423,8 +447,8 @@ mod tests {
         let rendered = hub().render();
         for expected in [
             "ah_hub_fold_commit_rows_count 1",
-            "ah_hub_group_commits 7",
-            "ah_hub_group_commit_bumps 21",
+            "ah_hub_group_commits_total 7",
+            "ah_hub_group_commit_bumps_total 21",
             "ah_hub_group_commit_seconds{phase=\"commit\"} 0.003",
         ] {
             assert!(rendered.contains(expected), "{expected} in {rendered}");

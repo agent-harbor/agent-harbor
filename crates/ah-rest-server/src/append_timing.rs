@@ -12,9 +12,9 @@
 //! allocation, so it stays on in production; the harness and the tests read
 //! it to attribute the append's latency to its steps. Each run is also
 //! observed into the hub's `ah_hub_append_step_duration_seconds{step}`
-//! histogram (a read-locked series lookup, a key built per call, and the
-//! histogram's atomics), so a release run's per-step tails reach `/metrics`:
-//! the means alone could not say which step makes an append's p99.
+//! histogram, whose series each step looks up once and keeps, so that too is
+//! atomic adds only. A release run's per-step tails thus reach `/metrics`: the
+//! means alone could not say which step makes an append's p99.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -137,7 +137,14 @@ impl Probe {
 /// Add one run of `step` that took `elapsed`, to the totals and to the
 /// hub's per-step histogram.
 pub fn record(step: AppendStep, elapsed: Duration) {
-    ah_hub_metrics::record_append_step(step.as_str(), elapsed);
+    // Each step's hub series, looked up on its first run and kept: an
+    // append's observation is the histogram's atomic adds, no lock and no
+    // allocation.
+    static SERIES: [std::sync::OnceLock<std::sync::Arc<ah_hub_metrics::registry::Histogram>>;
+        AppendStep::ALL.len()] = [const { std::sync::OnceLock::new() }; AppendStep::ALL.len()];
+    SERIES[step.index()]
+        .get_or_init(|| ah_hub_metrics::append_step_histogram(step.as_str()))
+        .observe_duration(elapsed);
     let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
     NANOS[step.index()].fetch_add(nanos, Ordering::Relaxed);
     COUNTS[step.index()].fetch_add(1, Ordering::Relaxed);
