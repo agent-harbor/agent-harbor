@@ -386,6 +386,13 @@ pub async fn tenant_middleware(
             // JWT claims (org-context grantee resolution). The TeamContext (OT2)
             // carries the resolved active team (intra-org refinement); the
             // TenantContext isolation primitive it wraps is unchanged.
+            // FM23: the Manager session a validated Bearer token names, from the
+            // signed claim only (`crate::manager_consent`).
+            let manager_caller =
+                crate::manager_consent::ManagerCaller(config.auth_config.manager_session_claim(
+                    req.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()),
+                ));
+            req.extensions_mut().insert(manager_caller);
             req.extensions_mut().insert(RequestPrincipal(claims));
             req.extensions_mut().insert(principal);
             req.extensions_mut().insert(tenant_ctx);
