@@ -14,8 +14,10 @@
 //!   `AH_BACKGROUND_POPUP_KEEP_SECS` hidden, Fleet-Popup.md § Footprint), and
 //!   the capture mode that renders every case for review.
 //!
-//! Opening the popup from the tray and acting on its targets is STL-M13;
-//! the live feed is STL-M14.
+//! - [`anchor`]: where the popup opens (STL-M13).
+//!
+//! The tray, the menu and the hotkey open it through
+//! [`apply_tray_popup_action`] (STL-M13); the live feed is STL-M14.
 
 use std::{
     cell::{Cell, RefCell},
@@ -27,6 +29,7 @@ use std::{
 use anyhow::Context;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
+pub mod anchor;
 pub(crate) mod derive;
 pub(crate) mod plot;
 pub(crate) mod reads;
@@ -37,7 +40,9 @@ mod tests;
 
 use crate::{
     FleetPlotLine, FleetPopupLink, FleetPopupRow, FleetPopupStyle, FleetPopupWindow, Theme,
+    WindowFocus,
 };
+use anchor::{MonitorArea, ScreenRect, TrayAnchor, anchor_popup};
 use reads::PopupInput;
 use view_model::{PopupMetrics, PopupTarget, PopupView, build_popup_view};
 
@@ -47,6 +52,10 @@ pub const DEFAULT_POPUP_KEEP: Duration = Duration::from_secs(300);
 /// A longer keep is refused: the window's memory would stay for good.
 pub const MAX_POPUP_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 pub const FLEET_POPUP_CAPTURE_THEMES: &[&str] = &["dark", "light"];
+/// How long after focus loss closed the popup a click on the tray icon
+/// counts as the second click that closed it: the click on the icon is what
+/// took the focus away, and it reaches the process after the deactivation.
+pub const POPUP_REOPEN_GUARD: Duration = Duration::from_millis(400);
 
 /// The keep time from the variable's value, and a warning when the value is
 /// not a whole number of seconds within `0..=86400` (the default is used).
@@ -173,6 +182,8 @@ struct Inner {
     handler: RefCell<Option<TargetHandler>>,
     theme: RefCell<Option<String>>,
     visible: Cell<bool>,
+    /// Runs for [`POPUP_REOPEN_GUARD`] after focus loss closed the popup.
+    reopen_guard: slint::Timer,
 }
 
 impl Inner {
@@ -193,6 +204,16 @@ impl Inner {
                 }
             }
         });
+    }
+
+    /// The window was deactivated (Fleet-Popup.md § Opening and closing:
+    /// focus loss closes the popup).
+    fn focus_lost(self: &Rc<Self>) {
+        if !self.visible.get() {
+            return;
+        }
+        self.hide();
+        self.reopen_guard.start(slint::TimerMode::SingleShot, POPUP_REOPEN_GUARD, || {});
     }
 
     fn activate(self: &Rc<Self>, index: i32) {
@@ -229,6 +250,16 @@ impl Inner {
                 }
             }
         });
+        // Whichever control has the focus reports the deactivation
+        // (ui/common.slint, `WindowFocus`).
+        window.global::<WindowFocus>().on_deactivated({
+            let weak = weak.clone();
+            move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.focus_lost();
+                }
+            }
+        });
         window.window().on_close_requested(move || {
             if let Some(inner) = weak.upgrade() {
                 inner.hide();
@@ -256,6 +287,7 @@ impl FleetPopupController {
                 handler: RefCell::new(None),
                 theme: RefCell::new(None),
                 visible: Cell::new(false),
+                reopen_guard: slint::Timer::default(),
             }),
         }
     }
@@ -300,6 +332,37 @@ impl FleetPopupController {
         Ok(())
     }
 
+    /// Shows the popup for `input` placed by `anchor` (Fleet-Popup.md §
+    /// Window), creating its window when there is none.
+    pub fn open_anchored(&self, input: &PopupInput, anchor: &TrayAnchor) -> anyhow::Result<()> {
+        self.open(input)?;
+        let window = self.inner.window.borrow().as_ref().map(|w| w.clone_strong());
+        if let Some(window) = window {
+            let size = (popup_width(&window), window.get_popup_height());
+            if let Some(at) = anchor_popup(anchor, &monitor_areas(window.window()), size) {
+                window.window().set_position(slint::PhysicalPosition::new(at.x, at.y));
+            }
+        }
+        Ok(())
+    }
+
+    /// A click on the tray icon or the popup hotkey: opens the popup when it
+    /// is closed and closes it when it is open (Fleet-Popup.md § Opening and
+    /// closing). Returns whether the popup is open afterwards.
+    pub fn toggle(&self, input: &PopupInput, anchor: &TrayAnchor) -> anyhow::Result<bool> {
+        if self.inner.visible.get() {
+            self.inner.hide();
+            return Ok(false);
+        }
+        if self.inner.reopen_guard.running() {
+            // The click that took the focus away: it closed the popup.
+            self.inner.reopen_guard.stop();
+            return Ok(false);
+        }
+        self.open_anchored(input, anchor)?;
+        Ok(true)
+    }
+
     /// Hides the popup; its window is destroyed after the keep time.
     pub fn hide(&self) {
         self.inner.hide();
@@ -321,6 +384,59 @@ impl FleetPopupController {
     pub fn targets(&self) -> Vec<PopupTarget> {
         self.inner.targets.borrow().clone()
     }
+}
+
+/// What a tray action does to the popup: a click on the icon (or the
+/// hotkey) toggles it, "Fleet overview…" opens it. `None` for an action that
+/// is not the popup's; otherwise whether the popup is open afterwards.
+pub fn apply_tray_popup_action(
+    controller: &FleetPopupController,
+    action: &crate::tray::TrayAction,
+    input: &PopupInput,
+) -> Option<anyhow::Result<bool>> {
+    use crate::tray::TrayAction;
+    match action {
+        TrayAction::TogglePopup(anchor) => Some(controller.toggle(input, anchor)),
+        TrayAction::OpenPopup(anchor) => {
+            Some(controller.open_anchored(input, anchor).map(|()| true))
+        }
+        _ => None,
+    }
+}
+
+/// The monitors as winit reports them, the primary first. winit 0.30
+/// reports no work area on any platform, so each monitor's bounds stand for
+/// it; the icon's own rectangle still keeps the popup off the bar that holds
+/// it. Empty without a winit window (the testing backend), and on Wayland,
+/// where a client cannot place its window, the position is ignored anyway.
+fn monitor_areas(window: &slint::Window) -> Vec<MonitorArea> {
+    use slint::winit_030::WinitWindowAccessor;
+
+    window
+        .with_winit_window(|winit_window| {
+            let primary = winit_window.primary_monitor();
+            let mut monitors: Vec<_> = winit_window.available_monitors().collect();
+            monitors.sort_by_key(|monitor| Some(monitor) != primary.as_ref());
+            monitors
+                .into_iter()
+                .map(|monitor| {
+                    let position = monitor.position();
+                    let size = monitor.size();
+                    let bounds = ScreenRect {
+                        x: position.x,
+                        y: position.y,
+                        width: size.width,
+                        height: size.height,
+                    };
+                    MonitorArea {
+                        bounds,
+                        work_area: bounds,
+                        scale: monitor.scale_factor(),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn fleet_popup_capture_file_name(

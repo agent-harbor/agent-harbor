@@ -18,8 +18,8 @@
 use std::{collections::HashSet, time::Duration};
 
 use ah_background::{
-    RgbaColor, TrayAction, TrayAudioState, TrayInput, TrayMouseButton, TrayMouseButtonState,
-    action_for_tray_input,
+    RgbaColor, TrayAction, TrayAnchor, TrayAudioState, TrayInput, TrayMouseButton,
+    TrayMouseButtonState, action_for_tray_input,
     tray::{
         ListeningMenu, TRAY_MENU_ACTION_IDS, TRAY_MENU_ALWAYS_ON_ID, TRAY_MENU_FLEET_PREFIX,
         TRAY_MENU_OPEN_LINK_PREFIX, TrayMenuEntry, TrayMenuSections, TrayModel, TrayUpdate,
@@ -183,10 +183,14 @@ fn test_tray_click_mapping_per_platform() {
     let click = |button, state| TrayInput::IconClick { button, state };
     let left_up = action_for_tray_input(&click(TrayMouseButton::Left, TrayMouseButtonState::Up));
 
-    // The release of the primary button toggles the launcher; presses, the
+    // The release of the primary button toggles the Fleet popup (STL-M13,
+    // specs/Fleet-Balance/Fleet-Popup.md § Opening and closing); presses, the
     // middle button and (menu handled natively) the secondary button map to
     // nothing, on every platform.
-    assert_eq!(left_up, Some(TrayAction::ToggleWindow));
+    assert_eq!(
+        left_up,
+        Some(TrayAction::TogglePopup(TrayAnchor::default()))
+    );
     for (button, state) in [
         (TrayMouseButton::Left, TrayMouseButtonState::Down),
         (TrayMouseButton::Right, TrayMouseButtonState::Up),
@@ -201,14 +205,9 @@ fn test_tray_click_mapping_per_platform() {
         );
     }
 
-    // The menu: on macOS (the menu bar convention) any click opens it; on
-    // Windows and Linux the secondary click does and the primary click
-    // toggles the launcher.
-    #[cfg(target_os = "macos")]
-    assert!(menu_opens_on_left_click());
-    #[cfg(target_os = "windows")]
-    assert!(!menu_opens_on_left_click());
-    #[cfg(target_os = "linux")]
+    // The menu is the secondary click on every platform; STL-M13 moved it
+    // off the primary click on macOS, where the primary click now opens the
+    // Fleet popup as elsewhere.
     assert!(!menu_opens_on_left_click());
 }
 

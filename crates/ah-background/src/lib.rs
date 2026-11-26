@@ -53,6 +53,8 @@ pub mod shortcuts;
 pub mod tray;
 pub mod tray_activity;
 pub mod tray_feedback;
+#[cfg(all(feature = "tray", target_os = "linux"))]
+mod tray_sni;
 mod view_model;
 
 pub use ah_core::resident::autostart::{AutostartPlatform, AutostartSpec, SYSTEM_COMMAND_RUNNER};
@@ -84,7 +86,9 @@ pub use autostart::{
 };
 pub use fleet_popup::{
     DEFAULT_POPUP_KEEP, FLEET_POPUP_CAPTURE_THEMES, FleetPopupController, MAX_POPUP_KEEP,
-    POPUP_KEEP_SECS_ENV_VAR, apply_popup_view, fleet_popup_capture_file_name, parse_popup_keep,
+    POPUP_KEEP_SECS_ENV_VAR,
+    anchor::{MonitorArea, ScreenPoint, ScreenRect, TrayAnchor, anchor_popup},
+    apply_popup_view, apply_tray_popup_action, fleet_popup_capture_file_name, parse_popup_keep,
     popup_keep_from_env, popup_metrics, popup_width,
     reads::{PopupInput, fixtures_root, fleet_popup_case, fleet_popup_case_names},
     view_model::{
@@ -403,6 +407,8 @@ shortcuts must be distinct):
   --hold-to-talk-hotkey <KEYS>
       Hold-to-talk voice entry. Env: AH_BACKGROUND_HOLD_TO_TALK_HOTKEY.
       Default: Cmd+Alt+Space on macOS, Super+Alt+Space elsewhere.
+  Env AH_BACKGROUND_POPUP_HOTKEY=<KEYS>
+      Shows or hides the Fleet popup. Unset by default: no shortcut.
 
 Voice options (<BOOL> is true/false, yes/no, on/off or 1/0):
   --always-on-audio[=<BOOL>]
@@ -2430,6 +2436,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
         config.coding_hotkey()?,
         config.chat_hotkey()?,
         config.hold_to_talk_hotkey()?,
+        shortcuts::popup_hotkey_from_env(&mut |line| write_diagnostic(format_args!("{line}"))),
         LauncherShortcutContext {
             launcher: controller.weak(),
             view_model: controller.view_model_state(),
@@ -3261,7 +3268,9 @@ fn apply_launcher_action(
     action: TrayAction,
 ) -> anyhow::Result<()> {
     match action {
-        TrayAction::ToggleWindow => toggle_launcher(ui, visible, animation, true),
+        TrayAction::TogglePopup(_) | TrayAction::OpenPopup(_) => {
+            apply_resident_popup_action(&action)
+        }
         TrayAction::NewTask | TrayAction::NewChat => {
             let mode = if action == TrayAction::NewTask {
                 LauncherMode::CodingTask
@@ -3287,6 +3296,79 @@ fn apply_launcher_action(
     }
 }
 
+/// The resident process's Fleet popup, created on the first use on the
+/// event loop's thread; its window lives `AH_BACKGROUND_POPUP_KEEP_SECS`
+/// after it was last hidden.
+fn with_resident_popup<T>(use_popup: impl FnOnce(&FleetPopupController) -> T) -> T {
+    thread_local! {
+        static RESIDENT_POPUP: std::cell::OnceCell<FleetPopupController> =
+            const { std::cell::OnceCell::new() };
+    }
+    RESIDENT_POPUP.with(|cell| {
+        use_popup(cell.get_or_init(|| {
+            let popup = FleetPopupController::new(popup_keep_from_env());
+            // The launcher's theme pin applies to the popup too.
+            popup.set_theme(env::var("AH_BACKGROUND_THEME").ok().as_deref());
+            popup.on_target(open_popup_target);
+            popup
+        }))
+    })
+}
+
+/// Opens, closes or toggles the popup for a tray, menu or hotkey action.
+/// Until the live feed (STL-M14) the popup has no reads, so it shows the
+/// asleep state with no snapshot (Fleet-Popup.md § When the daemon is
+/// asleep).
+fn apply_resident_popup_action(action: &TrayAction) -> anyhow::Result<()> {
+    let now_ms = i64::try_from(tray::unix_now_ms()).unwrap_or(i64::MAX);
+    let input = PopupInput::without_reads(now_ms);
+    with_resident_popup(|popup| {
+        apply_tray_popup_action(popup, action, &input)
+            .unwrap_or(Ok(false))
+            .map(|_open| ())
+            .context("the Fleet popup")
+    })
+}
+
+/// Queues a popup action onto the event loop (from a hotkey thread).
+fn queue_resident_popup_action(action: TrayAction) {
+    if let Err(err) = slint::invoke_from_event_loop(move || {
+        if let Err(err) = apply_resident_popup_action(&action) {
+            write_diagnostic(format_args!("ah-background: {err:#}"));
+        }
+    }) {
+        write_diagnostic(format_args!(
+            "ah-background failed to queue the Fleet popup: {err:#}"
+        ));
+    }
+}
+
+/// A control of the popup was chosen; the popup closes once this returns
+/// (Fleet-Popup.md § Opening and closing). Links open in the app the way
+/// "Account limits" does.
+fn open_popup_target(target: PopupTarget) {
+    let result = match (&target, target.link()) {
+        (PopupTarget::WakeDaemon, _) => {
+            // Waking the daemon from the popup arrives with the live feed
+            // (STL-M14), which owns the asleep state.
+            write_diagnostic(format_args!(
+                "ah-background: Wake Agent Harbor is not wired yet (STL-M14)"
+            ));
+            Ok(())
+        }
+        (_, Some(link)) => open_app_link(&link),
+        // The Health page has no deep link yet, and accepting a remedy from
+        // the popup needs the remedies API (Fleet-Summary.md G5): both open
+        // the app.
+        (_, None) => open_full_app(),
+    };
+    if let Err(err) = result {
+        write_diagnostic(format_args!(
+            "ah-background could not open {target:?} from the Fleet popup: {err:#}"
+        ));
+    }
+}
+
 /// The app's link to its account limits dashboard (the `account-limits`
 /// command of electron-app/src/main/protocol-handler.ts).
 const ACCOUNT_LIMITS_DEEP_LINK: &str = "agent-harbor://account-limits";
@@ -3295,8 +3377,14 @@ const ACCOUNT_LIMITS_DEEP_LINK: &str = "agent-harbor://account-limits";
 /// installed to handle `agent-harbor://` links, otherwise the app as "Open
 /// Agent Harbor" opens it (a development build registers no handler).
 fn open_account_limits() -> anyhow::Result<()> {
-    if app_handles_url(ACCOUNT_LIMITS_DEEP_LINK) {
-        open_url(ACCOUNT_LIMITS_DEEP_LINK)
+    open_app_link(ACCOUNT_LIMITS_DEEP_LINK)
+}
+
+/// An `agent-harbor://` link in the app when it is installed to handle
+/// them, otherwise the app as "Open Agent Harbor" opens it.
+fn open_app_link(link: &str) -> anyhow::Result<()> {
+    if app_handles_url(link) {
+        open_url(link)
     } else {
         open_full_app()
     }
@@ -4263,6 +4351,7 @@ impl RegisteredLauncherShortcuts {
         coding_hotkey: HotKey,
         chat_hotkey: HotKey,
         hold_to_talk_hotkey: HotKey,
+        popup_hotkey: Option<HotKey>,
         context: LauncherShortcutContext,
         tray_updates: &mpsc::Sender<tray::TrayUpdate>,
     ) -> Self {
@@ -4278,20 +4367,20 @@ impl RegisteredLauncherShortcuts {
         );
         if requested.is_empty() {
             write_diagnostic(format_args!(
-                "ah-background: {} is off; no global shortcuts are registered \
+                "ah-background: {} is off; no launcher shortcuts are registered \
                  (the tray and `ah server show-launcher` still open the launcher)",
                 shortcuts::QUICK_LAUNCH_SHORTCUTS_KEY
             ));
+        }
+        // The Fleet popup's shortcut is opt-in on its own
+        // (AH_BACKGROUND_POPUP_HOTKEY), so quick-launch does not gate it.
+        let requested = shortcuts::with_popup_hotkey(requested, popup_hotkey);
+        if requested.is_empty() {
             return Self::Off;
         }
         #[cfg(target_os = "linux")]
         if env::var_os("WAYLAND_DISPLAY").is_some() {
-            match LinuxPortalLauncherHotKeys::new(
-                coding_hotkey,
-                chat_hotkey,
-                hold_to_talk_hotkey,
-                context.clone(),
-            ) {
+            match LinuxPortalLauncherHotKeys::new(requested.clone(), context.clone()) {
                 Ok(portal) => return Self::Portal(portal),
                 Err(err) => {
                     write_diagnostic(format_args!(
@@ -4302,9 +4391,7 @@ impl RegisteredLauncherShortcuts {
         }
 
         Self::Global(RegisteredLauncherHotKeys::new(
-            coding_hotkey,
-            chat_hotkey,
-            hold_to_talk_hotkey,
+            &requested,
             context,
             tray_updates,
         ))
@@ -4319,9 +4406,7 @@ struct RegisteredLauncherHotKeys {
 
 impl RegisteredLauncherHotKeys {
     fn new(
-        coding_hotkey: HotKey,
-        chat_hotkey: HotKey,
-        hold_to_talk_hotkey: HotKey,
+        requested: &[(ShortcutKind, HotKey)],
         context: LauncherShortcutContext,
         tray_updates: &mpsc::Sender<tray::TrayUpdate>,
     ) -> Self {
@@ -4333,20 +4418,19 @@ impl RegisteredLauncherHotKeys {
                 reason: format!("failed to create global hotkey manager: {err}"),
             }),
         };
-        let outcome = register_startup_shortcuts(
-            registrar.as_ref(),
-            &[
-                (ShortcutKind::Coding, coding_hotkey),
-                (ShortcutKind::WebChat, chat_hotkey),
-                (ShortcutKind::HoldToTalk, hold_to_talk_hotkey),
-            ],
-            tray_updates,
-            &mut |line| write_diagnostic(format_args!("{line}")),
-        );
+        let outcome =
+            register_startup_shortcuts(registrar.as_ref(), requested, tray_updates, &mut |line| {
+                write_diagnostic(format_args!("{line}"))
+            });
 
-        let coding_hotkey_id = coding_hotkey.id();
-        let chat_hotkey_id = chat_hotkey.id();
-        let hold_to_talk_hotkey_id = hold_to_talk_hotkey.id();
+        let hotkey_of = |kind: ShortcutKind| {
+            requested.iter().find(|(have, _)| *have == kind).map(|(_, hotkey)| *hotkey)
+        };
+        let id_of = |kind: ShortcutKind| hotkey_of(kind).map(|hotkey| hotkey.id());
+        let coding_hotkey_id = id_of(ShortcutKind::Coding);
+        let chat_hotkey_id = id_of(ShortcutKind::WebChat);
+        let hold_to_talk_hotkey_id = id_of(ShortcutKind::HoldToTalk);
+        let popup_hotkey = hotkey_of(ShortcutKind::FleetPopup);
         let launcher = Arc::new(context.launcher);
         let view_model = context.view_model;
         let visible = context.visible;
@@ -4358,7 +4442,11 @@ impl RegisteredLauncherHotKeys {
             let visible = Arc::clone(&visible);
             let animation = Arc::clone(&animation);
             move |event: GlobalHotKeyEvent| {
-                if event.id() == hold_to_talk_hotkey_id {
+                if shortcuts::popup_hotkey_activates(popup_hotkey, event.id(), event.state()) {
+                    queue_resident_popup_action(TrayAction::TogglePopup(TrayAnchor::default()));
+                    return;
+                }
+                if Some(event.id()) == hold_to_talk_hotkey_id {
                     match event.state() {
                         HotKeyState::Pressed => {
                             audio_controller.send(AudioEntryCommand::HoldToTalkPressed);
@@ -4373,9 +4461,9 @@ impl RegisteredLauncherHotKeys {
                     return;
                 }
 
-                let mode = if event.id() == coding_hotkey_id {
+                let mode = if Some(event.id()) == coding_hotkey_id {
                     LauncherMode::CodingTask
-                } else if event.id() == chat_hotkey_id {
+                } else if Some(event.id()) == chat_hotkey_id {
                     LauncherMode::WebChat
                 } else {
                     return;
@@ -4428,9 +4516,7 @@ struct LinuxPortalLauncherHotKeys {
 #[cfg(target_os = "linux")]
 impl LinuxPortalLauncherHotKeys {
     fn new(
-        coding_hotkey: HotKey,
-        chat_hotkey: HotKey,
-        hold_to_talk_hotkey: HotKey,
+        requested: Vec<(ShortcutKind, HotKey)>,
         context: LauncherShortcutContext,
     ) -> anyhow::Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -4449,11 +4535,7 @@ impl LinuxPortalLauncherHotKeys {
                     };
 
                 let result = runtime.block_on(run_linux_global_shortcuts_portal(
-                    coding_hotkey,
-                    chat_hotkey,
-                    hold_to_talk_hotkey,
-                    context,
-                    ready_tx,
+                    requested, context, ready_tx,
                 ));
                 if let Err(err) = result {
                     write_diagnostic(format_args!(
@@ -4472,9 +4554,7 @@ impl LinuxPortalLauncherHotKeys {
 
 #[cfg(target_os = "linux")]
 async fn run_linux_global_shortcuts_portal(
-    coding_hotkey: HotKey,
-    chat_hotkey: HotKey,
-    hold_to_talk_hotkey: HotKey,
+    requested: Vec<(ShortcutKind, HotKey)>,
     context: LauncherShortcutContext,
     ready_tx: mpsc::Sender<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
@@ -4490,17 +4570,14 @@ async fn run_linux_global_shortcuts_portal(
         .create_session(CreateSessionOptions::default())
         .await
         .context("creating XDG global shortcuts session")?;
-    let shortcuts = [
-        NewShortcut::new("coding", "Open Agent Harbor coding task launcher").preferred_trigger(
-            Some(xdg_shortcut_trigger_for_hotkey(coding_hotkey)?.as_str()),
-        ),
-        NewShortcut::new("chat", "Open Agent Harbor web chat launcher")
-            .preferred_trigger(Some(xdg_shortcut_trigger_for_hotkey(chat_hotkey)?.as_str())),
-        NewShortcut::new("hold-to-talk", "Hold to send Agent Harbor voice message")
-            .preferred_trigger(Some(
-                xdg_shortcut_trigger_for_hotkey(hold_to_talk_hotkey)?.as_str(),
-            )),
-    ];
+    let mut shortcuts = Vec::with_capacity(requested.len());
+    for (kind, hotkey) in requested {
+        let (id, description) = portal_shortcut(kind);
+        shortcuts.push(
+            NewShortcut::new(id, description)
+                .preferred_trigger(Some(xdg_shortcut_trigger_for_hotkey(hotkey)?.as_str())),
+        );
+    }
     let request = proxy
         .bind_shortcuts(&session, &shortcuts, None, BindShortcutsOptions::default())
         .await
@@ -4552,9 +4629,24 @@ async fn run_linux_global_shortcuts_portal(
     }
 }
 
+/// The portal's id and description of each shortcut (`handle_portal_shortcut`
+/// matches the ids).
+#[cfg(target_os = "linux")]
+fn portal_shortcut(kind: ShortcutKind) -> (&'static str, &'static str) {
+    match kind {
+        ShortcutKind::Coding => ("coding", "Open Agent Harbor coding task launcher"),
+        ShortcutKind::WebChat => ("chat", "Open Agent Harbor web chat launcher"),
+        ShortcutKind::HoldToTalk => ("hold-to-talk", "Hold to send Agent Harbor voice message"),
+        ShortcutKind::FleetPopup => ("fleet-popup", "Show or hide the Agent Harbor Fleet popup"),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn handle_portal_shortcut(shortcut_id: &str, activated: bool, context: &LauncherShortcutContext) {
     match (shortcut_id, activated) {
+        ("fleet-popup", true) => {
+            queue_resident_popup_action(TrayAction::TogglePopup(TrayAnchor::default()));
+        }
         ("coding", true) => queue_direct_entry_activation(
             context.launcher.clone(),
             Arc::clone(&context.view_model),

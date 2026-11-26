@@ -324,7 +324,8 @@ fn tray_action_mapping_covers_icon_and_menu_inputs() {
 
     assert_eq!(
         action_for_tray_input(&left_click),
-        Some(TrayAction::ToggleWindow),
+        // STL-M13: the primary click opens the Fleet popup.
+        Some(TrayAction::TogglePopup(ah_background::TrayAnchor::default())),
         "{}",
         log.hint()
     );

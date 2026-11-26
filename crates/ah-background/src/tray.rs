@@ -6,7 +6,10 @@
 #[cfg(feature = "tray")]
 use std::sync::mpsc;
 
+#[cfg(all(feature = "tray", not(target_os = "linux")))]
+use crate::fleet_popup::anchor::{ScreenPoint, ScreenRect};
 use crate::{
+    fleet_popup::anchor::TrayAnchor,
     shortcuts::ShortcutFailure,
     tray_activity::{
         FleetMenuRow, RenderOptions, TrayActivity, TrayAnimator, TraySettings, fleet_menu_section,
@@ -14,9 +17,12 @@ use crate::{
     tray_feedback::{FeedbackEntry, FeedbackMenuRow, feedback_menu_section},
 };
 
-#[cfg(feature = "tray")]
+#[cfg(all(feature = "tray", not(target_os = "linux")))]
 use anyhow::Context;
 
+/// "Fleet overview…", the menu's first item: opens the Fleet popup
+/// (specs/Fleet-Balance/Fleet-Popup.md § Opening and closing).
+pub const TRAY_MENU_FLEET_OVERVIEW_ID: &str = "ah-background-fleet-overview";
 pub const TRAY_MENU_NEW_TASK_ID: &str = "ah-background-new-task";
 pub const TRAY_MENU_NEW_CHAT_ID: &str = "ah-background-new-chat";
 pub const TRAY_MENU_OPEN_APP_ID: &str = "ah-background-open-app";
@@ -177,8 +183,11 @@ pub enum TrayInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
-    /// Toggle the launcher window (a primary click on the icon).
-    ToggleWindow,
+    /// A primary click on the icon: open the Fleet popup, or close it when
+    /// it is open. The anchor is where the platform says the click was.
+    TogglePopup(TrayAnchor),
+    /// "Fleet overview…": open the Fleet popup.
+    OpenPopup(TrayAnchor),
     /// Show the launcher in task mode.
     NewTask,
     /// Show the launcher in web chat mode.
@@ -194,11 +203,24 @@ pub enum TrayAction {
     Quit,
 }
 
-/// Whether the primary click opens the menu. The menu bar convention on
-/// macOS is a menu on any click; elsewhere a primary click toggles the
-/// launcher and the secondary click opens the menu.
+impl TrayAction {
+    /// The action with the popup anchored where the platform says the click
+    /// was; other actions are unchanged.
+    pub fn with_anchor(self, anchor: TrayAnchor) -> Self {
+        match self {
+            Self::TogglePopup(_) => Self::TogglePopup(anchor),
+            Self::OpenPopup(_) => Self::OpenPopup(anchor),
+            other => other,
+        }
+    }
+}
+
+/// Whether the primary click opens the menu: on no platform. The primary
+/// click opens the Fleet popup and the menu is the secondary click
+/// (specs/Fleet-Balance/Fleet-Popup.md § Opening and closing; on macOS this
+/// moved the menu from the primary click).
 pub const fn menu_opens_on_left_click() -> bool {
-    cfg!(target_os = "macos")
+    false
 }
 
 /// Map platform tray/menu events to launcher actions.
@@ -207,8 +229,11 @@ pub fn action_for_tray_input(input: &TrayInput) -> Option<TrayAction> {
         TrayInput::IconClick {
             button: TrayMouseButton::Left,
             state: TrayMouseButtonState::Up,
-        } => Some(TrayAction::ToggleWindow),
+        } => Some(TrayAction::TogglePopup(TrayAnchor::default())),
         TrayInput::IconClick { .. } => None,
+        TrayInput::MenuItem { id } if id == TRAY_MENU_FLEET_OVERVIEW_ID => {
+            Some(TrayAction::OpenPopup(TrayAnchor::default()))
+        }
         TrayInput::MenuItem { id } if id == TRAY_MENU_NEW_TASK_ID => Some(TrayAction::NewTask),
         TrayInput::MenuItem { id } if id == TRAY_MENU_NEW_CHAT_ID => Some(TrayAction::NewChat),
         TrayInput::MenuItem { id } if id == TRAY_MENU_OPEN_APP_ID => Some(TrayAction::OpenApp),
@@ -666,6 +691,7 @@ pub fn unix_now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// The Linux tray's thread ([`crate::tray_sni`]).
 #[cfg(all(feature = "tray", target_os = "linux"))]
 pub struct SystemTray {
     _thread: std::thread::JoinHandle<()>,
@@ -677,7 +703,7 @@ pub struct SystemTray {
     _private: (),
 }
 
-#[cfg(feature = "tray")]
+#[cfg(all(feature = "tray", not(target_os = "linux")))]
 struct TrayComponents {
     tray_icon: tray_icon::TrayIcon,
     _menu: tray_icon::menu::Menu,
@@ -685,7 +711,7 @@ struct TrayComponents {
     sections: TrayMenuSections,
 }
 
-#[cfg(feature = "tray")]
+#[cfg(all(feature = "tray", not(target_os = "linux")))]
 fn show_render(tray_icon: &tray_icon::TrayIcon, render: &TrayRender) {
     let Ok(icon) = tray_icon::Icon::from_rgba(
         render.image.rgba.clone(),
@@ -703,115 +729,17 @@ fn show_render(tray_icon: &tray_icon::TrayIcon, render: &TrayRender) {
 
 #[cfg(all(feature = "tray", target_os = "linux"))]
 impl SystemTray {
-    /// The tray runs its own GTK loop on a dedicated thread.
+    /// The tray is a StatusNotifierItem this process exports over D-Bus,
+    /// served from its own thread.
     pub fn install(
         action_tx: mpsc::Sender<TrayAction>,
         updates_rx: Option<mpsc::Receiver<TrayUpdate>>,
         dark: bool,
         settings: TraySettings,
     ) -> anyhow::Result<Self> {
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("ah-background-tray-gtk".to_owned())
-            .spawn(move || {
-                let init_result = gtk::init().map_err(|err| anyhow::anyhow!("{err}"));
-                if let Err(err) = init_result {
-                    let _ = ready_tx.send(Err(err).context("failed to initialize GTK tray loop"));
-                    return;
-                }
-
-                let mut model = TrayModel::new(dark, settings);
-                let components =
-                    match build_tray_components(action_tx, &model.render(unix_now_ms())) {
-                        Ok(components) => components,
-                        Err(err) => {
-                            let _ = ready_tx.send(Err(err));
-                            return;
-                        }
-                    };
-                GTK_TRAY.with(|slot| {
-                    *slot.borrow_mut() = Some(GtkTray {
-                        components,
-                        model,
-                        frame_generation: 0,
-                    });
-                });
-
-                if let Some(updates_rx) = updates_rx {
-                    // Updates wake the GTK loop only when they arrive; frames
-                    // are scheduled by `redraw_gtk_tray` while the icon moves.
-                    let context = gtk::glib::MainContext::default();
-                    let forwarder = std::thread::Builder::new()
-                        .name("ah-background-tray-updates".to_owned())
-                        .spawn(move || {
-                            while let Ok(update) = updates_rx.recv() {
-                                context.invoke(move || {
-                                    GTK_TRAY.with(|slot| {
-                                        if let Some(tray) = slot.borrow_mut().as_mut() {
-                                            tray.model.apply(update, unix_now_ms());
-                                        }
-                                    });
-                                    redraw_gtk_tray();
-                                });
-                            }
-                        });
-                    if let Err(err) = forwarder {
-                        let _ = ready_tx
-                            .send(Err(err).context("failed to spawn tray update forwarder"));
-                        return;
-                    }
-                }
-
-                let _ = ready_tx.send(Ok(()));
-                gtk::main();
-                GTK_TRAY.with(|slot| slot.borrow_mut().take());
-            })
-            .context("failed to spawn Linux GTK tray thread")?;
-
-        ready_rx
-            .recv()
-            .context("Linux tray thread exited before reporting readiness")??;
+        let thread = crate::tray_sni::install(action_tx, updates_rx, dark, settings)?;
         Ok(Self { _thread: thread })
     }
-}
-
-#[cfg(all(feature = "tray", target_os = "linux"))]
-struct GtkTray {
-    components: TrayComponents,
-    model: TrayModel,
-    /// Bumped on every redraw so a superseded frame timeout does nothing.
-    frame_generation: u64,
-}
-
-#[cfg(all(feature = "tray", target_os = "linux"))]
-thread_local! {
-    static GTK_TRAY: std::cell::RefCell<Option<GtkTray>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Draw the current frame and schedule the next one on the GTK loop, which
-/// stays asleep while the icon is static.
-#[cfg(all(feature = "tray", target_os = "linux"))]
-fn redraw_gtk_tray() {
-    GTK_TRAY.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(tray) = slot.as_mut() else {
-            return;
-        };
-        let render = tray.model.render(unix_now_ms());
-        show_render(&tray.components.tray_icon, &render);
-        refresh_tray_menu(&mut tray.components, tray.model.menu_sections());
-        tray.frame_generation = tray.frame_generation.wrapping_add(1);
-        if let Some(delay) = render.next_frame_in {
-            let generation = tray.frame_generation;
-            let _ = gtk::glib::timeout_add_local_once(delay, move || {
-                let current =
-                    GTK_TRAY.with(|slot| slot.borrow().as_ref().map(|tray| tray.frame_generation));
-                if current == Some(generation) {
-                    redraw_gtk_tray();
-                }
-            });
-        }
-    });
 }
 
 #[cfg(all(feature = "tray", not(target_os = "linux")))]
@@ -851,6 +779,18 @@ fn redraw_main_thread_tray() {
             None => tray.timer.stop(),
         }
     });
+}
+
+/// Whether Control is held (the event being handled is a Control-click).
+#[cfg(all(feature = "tray", target_os = "macos"))]
+fn control_key_held() -> bool {
+    use objc::{class, msg_send, sel, sel_impl};
+
+    /// `NSEventModifierFlagControl`.
+    const CONTROL: usize = 1 << 18;
+    // SAFETY: a class getter of AppKit, on the main thread.
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    flags & CONTROL != 0
 }
 
 /// Whether the menu bar holding the status item is dark. That follows the
@@ -926,7 +866,7 @@ impl SystemTray {
     }
 }
 
-#[cfg(feature = "tray")]
+#[cfg(all(feature = "tray", not(target_os = "linux")))]
 fn build_tray_components(
     action_tx: mpsc::Sender<TrayAction>,
     initial: &TrayRender,
@@ -943,24 +883,47 @@ fn build_tray_components(
     )
     .context("failed to create AH constellation tray icon")?;
 
-    // The menu bar convention on macOS is a menu on any click; elsewhere a
-    // left click toggles the launcher and a right click opens the menu.
-    let menu_on_left_click = menu_opens_on_left_click();
+    // The primary click opens the Fleet popup and the secondary click the
+    // menu, on every platform (Fleet-Popup.md § Opening and closing).
     let builder = TrayIconBuilder::new()
         .with_tooltip(initial.tooltip.as_str())
         .with_menu(Box::new(menu.clone()))
-        .with_menu_on_left_click(menu_on_left_click)
+        .with_menu_on_left_click(menu_opens_on_left_click())
         .with_menu_on_right_click(true)
         .with_icon(icon)
         .with_icon_as_template(initial.template);
     let tray_id = builder.id().clone();
     let tray_icon = builder.build().context("failed to register ah-background tray icon")?;
 
+    // Where the icon was last seen: "Fleet overview…" opens the popup there.
+    let last_anchor = std::sync::Arc::new(std::sync::Mutex::new(TrayAnchor::default()));
     let tray_action_tx = action_tx.clone();
+    let seen = std::sync::Arc::clone(&last_anchor);
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         if event.id() != &tray_id {
             return;
         }
+        let (rect, position) = match &event {
+            TrayIconEvent::Click { rect, position, .. }
+            | TrayIconEvent::DoubleClick { rect, position, .. }
+            | TrayIconEvent::Enter { rect, position, .. }
+            | TrayIconEvent::Move { rect, position, .. }
+            | TrayIconEvent::Leave { rect, position, .. } => (*rect, *position),
+            _ => return,
+        };
+        let anchor = TrayAnchor {
+            icon: Some(ScreenRect {
+                x: rect.position.x.round() as i32,
+                y: rect.position.y.round() as i32,
+                width: rect.size.width,
+                height: rect.size.height,
+            }),
+            pointer: Some(ScreenPoint {
+                x: position.x.round() as i32,
+                y: position.y.round() as i32,
+            }),
+        };
+        *seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = anchor;
 
         let TrayIconEvent::Click {
             button,
@@ -970,6 +933,21 @@ fn build_tray_components(
         else {
             return;
         };
+        // Control-click is the secondary click on macOS; tray-icon reports
+        // it as a left click.
+        #[cfg(target_os = "macos")]
+        if button == MouseButton::Left && control_key_held() {
+            if button_state == MouseButtonState::Up {
+                MAIN_THREAD_TRAY.with(|slot| {
+                    if let Ok(slot) = slot.try_borrow() {
+                        if let Some(tray) = slot.as_ref() {
+                            tray.components.tray_icon.show_menu();
+                        }
+                    }
+                });
+            }
+            return;
+        }
 
         let input = TrayInput::IconClick {
             button: match button {
@@ -983,7 +961,7 @@ fn build_tray_components(
             },
         };
         if let Some(action) = action_for_tray_input(&input) {
-            let _ = tray_action_tx.send(action);
+            let _ = tray_action_tx.send(action.with_anchor(anchor));
         }
     }));
 
@@ -992,7 +970,8 @@ fn build_tray_components(
             id: event.id().as_ref().to_owned(),
         };
         if let Some(action) = action_for_tray_input(&input) {
-            let _ = action_tx.send(action);
+            let anchor = *last_anchor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = action_tx.send(action.with_anchor(anchor));
         }
     }));
 
@@ -1023,6 +1002,7 @@ pub enum TrayMenuEntry {
 /// ([`action_for_tray_input`]), besides the rows that carry a payload
 /// ([`TRAY_MENU_OPEN_LINK_PREFIX`], [`TRAY_MENU_FLEET_PREFIX`]).
 pub const TRAY_MENU_ACTION_IDS: &[&str] = &[
+    TRAY_MENU_FLEET_OVERVIEW_ID,
     TRAY_MENU_NEW_TASK_ID,
     TRAY_MENU_NEW_CHAT_ID,
     TRAY_MENU_OPEN_APP_ID,
@@ -1031,8 +1011,10 @@ pub const TRAY_MENU_ACTION_IDS: &[&str] = &[
     TRAY_MENU_ALWAYS_ON_ID,
 ];
 
-/// The tray menu: the launcher's entry points, the feedback requests and
-/// fleet machines the daemon reports, then the app and Quit (the order of
+/// The tray menu: "Fleet overview…" (the Fleet popup,
+/// specs/Fleet-Balance/Fleet-Popup.md § Opening and closing), the
+/// launcher's entry points, the feedback requests and fleet machines the
+/// daemon reports, then the app and Quit (the order of
 /// specs/Agent-Harbor-GUI.md "Tooltip + context menu").
 pub fn tray_menu_entries(sections: &TrayMenuSections) -> Vec<TrayMenuEntry> {
     let item = |id: &str, label: &str, enabled: bool| TrayMenuEntry::Item {
@@ -1042,6 +1024,7 @@ pub fn tray_menu_entries(sections: &TrayMenuSections) -> Vec<TrayMenuEntry> {
         checked: None,
     };
     let mut entries = vec![
+        item(TRAY_MENU_FLEET_OVERVIEW_ID, "Fleet overview…", true),
         item(TRAY_MENU_NEW_TASK_ID, "New Task…", true),
         item(TRAY_MENU_NEW_CHAT_ID, "New Chat…", true),
     ];
@@ -1089,7 +1072,7 @@ pub fn tray_menu_entries(sections: &TrayMenuSections) -> Vec<TrayMenuEntry> {
     entries
 }
 
-#[cfg(feature = "tray")]
+#[cfg(all(feature = "tray", not(target_os = "linux")))]
 fn build_tray_menu(
     sections: &TrayMenuSections,
 ) -> anyhow::Result<(
@@ -1140,7 +1123,7 @@ fn build_tray_menu(
 }
 
 /// Rebuild the menu when the daemon-driven sections changed.
-#[cfg(feature = "tray")]
+#[cfg(all(feature = "tray", not(target_os = "linux")))]
 fn refresh_tray_menu(components: &mut TrayComponents, sections: TrayMenuSections) {
     if components.sections == sections {
         return;

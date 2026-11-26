@@ -9,7 +9,7 @@
 // model, not in the window. No animation: the popup has nothing to animate
 // (Fleet-Summary.md § Motion: no animation for its own sake).
 
-import { Theme, Pressable } from "common.slint";
+import { Theme, Pressable, WindowFocus } from "common.slint";
 
 // One line of an indicator's plot: SVG path data in the plot's logical
 // pixels, a colour role and a stroke weight (`FleetPopupStyle.plot-stroke`).
@@ -549,6 +549,13 @@ export component FleetPopupWindow inherits Window {
     }
 
     keys := FocusScope {
+        // Focus loss closes the popup (Fleet-Popup.md § Opening and closing);
+        // a focused row reports it through Pressable.
+        focus-lost(reason) => {
+            if (reason == FocusReason.window-activation) {
+                WindowFocus.deactivated();
+            }
+        }
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 root.close-requested();

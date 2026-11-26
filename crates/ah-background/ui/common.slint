@@ -38,6 +38,15 @@ export global Theme {
 }
 
 // Shows a focus ring only for keyboard focus, so pointer use stays quiet.
+// The window lost the activation (the window manager gave another window
+// the focus) while one of its controls had the keyboard focus. Slint tells
+// only the focused element (`FocusReason.window-activation`), so every
+// focusable element reports it here; a window that closes on focus loss (the
+// Fleet popup) handles it, others leave it unconnected.
+export global WindowFocus {
+    callback deactivated();
+}
+
 export component Pressable inherits Rectangle {
     in property <bool> enabled: true;
     horizontal-stretch: 0;
@@ -72,6 +81,11 @@ export component Pressable inherits Rectangle {
         focus-on-click: false;
         focus-gained(reason) => {
             root.show-ring = reason == FocusReason.tab-navigation;
+        }
+        focus-lost(reason) => {
+            if (reason == FocusReason.window-activation) {
+                WindowFocus.deactivated();
+            }
         }
         key-pressed(event) => {
             if (event.text == Key.Return || event.text == " ") {

@@ -480,6 +480,19 @@ pub struct PopupInput {
     pub(crate) reads: Option<FleetReads>,
 }
 
+impl PopupInput {
+    /// The popup with no reads yet and the daemon not serving them: the
+    /// Wake button and the footer (Fleet-Popup.md § When the daemon is
+    /// asleep). What the tray opens until the live feed (STL-M14) arrives.
+    pub fn without_reads(now_ms: i64) -> Self {
+        Self {
+            now_ms,
+            daemon: DaemonState::Asleep,
+            reads: None,
+        }
+    }
+}
+
 /// The shared scenarios (fixtures/README.md § Scenarios), in its order.
 pub(crate) const FLEET_FIXTURE_SCENARIOS: &[&str] = &[
     "calm",

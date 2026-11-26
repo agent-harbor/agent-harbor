@@ -21,9 +21,11 @@ path = "src/main.rs"
 
 [features]
 # Tier-1 owns the Agent Harbor tray icon (specs/Auto-Daemonization.md,
-# "Tier 1"); the feature exists so headless builds can drop GTK on Linux.
+# "Tier 1"); the feature exists so headless builds can drop it. On Linux the
+# tray is a StatusNotifierItem exported over D-Bus with zbus
+# (src/tray_sni.rs); on macOS and Windows it is tray-icon.
 default = ["tray"]
-tray = ["dep:gtk", "dep:tray-icon", "tray-icon/gtk"]
+tray = ["dep:tray-icon", "dep:zbus"]
 
 [dependencies]
 ah-core = { workspace = true }
@@ -61,7 +63,6 @@ slint = { workspace = true, default-features = false, features = [
 ] }
 tokio = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
-tray-icon = { workspace = true, default-features = false, optional = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
@@ -87,6 +88,9 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(feature, values("cargo-clippy"))',
 ] }
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = { workspace = true, default-features = false, optional = true }
+
 # Feedback-request notifications elsewhere: the freedesktop D-Bus service on
 # Linux (zbus on the tokio runtime ashpd already uses), WinRT toasts on Windows.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
@@ -102,9 +106,13 @@ ashpd = { version = "0.13", default-features = false, features = [
   "tokio",
   "global_shortcuts",
 ] }
-gtk = { version = "0.18", optional = true }
 libc = { workspace = true }
 x11rb = { workspace = true, features = ["xtest"] }
+# The tray's StatusNotifierItem and dbusmenu (src/tray_sni.rs), on the
+# zbus 5 that ashpd and notify-rust already bring.
+zbus = { version = "5", default-features = false, features = [
+  "tokio",
+], optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The StatusNotifierWatcher stand-in of tests/linux_sni_tray.rs (zbus on tokio,

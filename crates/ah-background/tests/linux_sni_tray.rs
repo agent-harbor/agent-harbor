@@ -16,8 +16,16 @@
 //! talks to the item and its menu over the bus as a real host would. The tray,
 //! the menu and the bus are not mocked.
 //!
-//! Needs `Xvfb`, `dbus-daemon` and the GTK/appindicator libraries the `tray`
-//! feature links; it cannot run on macOS.
+//! STL-M13 adds the host's side: the test sends `Activate` and
+//! `ContextMenu` as a desktop's tray host does, and watches the popup window
+//! appear on the private Xvfb and the item ask for its menu to be shown. The
+//! test host is a real D-Bus peer on a real (private) bus, not a mock of the
+//! item: everything it observes is what the production binary put on the
+//! bus and on the display.
+//!
+//! Needs `Xvfb` and `dbus-daemon`; it cannot run on macOS. Each test starts
+//! its own Xvfb (`-displayfd`, like `scripts/xvfb-run-test.sh` but owned by
+//! the test, so a display the session already has is never used).
 
 #![cfg(target_os = "linux")]
 
@@ -182,13 +190,86 @@ fn start_xvfb(scratch: &Path) -> (Child, String) {
     (xvfb, format!(":{number}"))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_linux_status_notifier_item_appears_with_menu() {
+/// The production binary with its tray registered on a private bus: the
+/// owned processes, the watcher's connection and the item's address.
+struct TrayUnderTest {
+    _scratch: tempfile::TempDir,
+    dir: std::path::PathBuf,
+    _owned: Owned,
+    connection: zbus::Connection,
+    service: String,
+    item_path: String,
+    display: String,
+}
+
+impl TrayUnderTest {
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("background.log")).unwrap_or_default()
+    }
+
+    async fn item(&self) -> zbus::Proxy<'static> {
+        zbus::Proxy::new(
+            &self.connection,
+            self.service.clone(),
+            self.item_path.clone(),
+            "org.kde.StatusNotifierItem",
+        )
+        .await
+        .expect("item proxy")
+    }
+
+    /// The item's dbusmenu object path (its `Menu` property).
+    async fn menu_path(&self) -> String {
+        let menu_path: zbus::zvariant::OwnedObjectPath = self
+            .item()
+            .await
+            .get_property("Menu")
+            .await
+            .expect("the item names a menu object");
+        menu_path.to_string()
+    }
+
+    /// `(id, label, type)` of every top-level menu item, in order.
+    async fn menu(&self) -> Vec<(i32, String, String)> {
+        let reply = self
+            .connection
+            .call_method(
+                Some(self.service.as_str()),
+                self.menu_path().await.as_str(),
+                Some("com.canonical.dbusmenu"),
+                "GetLayout",
+                &(0i32, -1i32, Vec::<&str>::new()),
+            )
+            .await
+            .expect("GetLayout on the item's menu");
+        let (_revision, (_root_id, _root_properties, children)): DbusMenuLayout =
+            reply.body().deserialize().expect("a dbusmenu layout reply");
+        let mut entries = Vec::new();
+        for child in &children {
+            let mut one = Vec::new();
+            collect_menu(child, &mut one);
+            let id = match unwrap_value(child) {
+                Value::Structure(structure) => match unwrap_value(&structure.fields()[0]) {
+                    Value::I32(id) => *id,
+                    _ => -1,
+                },
+                _ => -1,
+            };
+            if let Some((label, kind)) = one.into_iter().next() {
+                entries.push((id, label, kind));
+            }
+        }
+        entries
+    }
+}
+
+async fn start_tray() -> TrayUnderTest {
     let scratch = tempfile::Builder::new()
         .prefix("stl-m1-sni-")
         .tempdir_in("/tmp")
         .expect("scratch dir");
-    let dir = scratch.path();
+    let dir = scratch.path().to_path_buf();
+    let dir = dir.as_path();
     let mut owned = Owned(Vec::new());
 
     let (xvfb, display) = start_xvfb(dir);
@@ -294,46 +375,175 @@ async fn e2e_linux_status_notifier_item_appears_with_menu() {
         (argument, "/StatusNotifierItem".to_owned())
     };
 
-    // 2. The item answers as a StatusNotifierItem and names its menu.
-    let item = zbus::Proxy::new(
-        &connection,
-        service.as_str(),
-        item_path.as_str(),
-        "org.kde.StatusNotifierItem",
-    )
-    .await
-    .expect("item proxy");
-    let menu_path: zbus::zvariant::OwnedObjectPath =
-        item.get_property("Menu").await.expect("the item names a menu object");
-
-    // 3. The menu lists the Tier 1 entries.
-    let reply = connection
-        .call_method(
-            Some(service.as_str()),
-            menu_path.as_str(),
-            Some("com.canonical.dbusmenu"),
-            "GetLayout",
-            &(0i32, -1i32, Vec::<&str>::new()),
-        )
-        .await
-        .expect("GetLayout on the item's menu");
-    let (_revision, (_root_id, _root_properties, children)): DbusMenuLayout =
-        reply.body().deserialize().expect("a dbusmenu layout reply");
-    let mut entries = Vec::new();
-    for child in &children {
-        collect_menu(child, &mut entries);
+    TrayUnderTest {
+        dir: dir.to_path_buf(),
+        _scratch: scratch,
+        _owned: owned,
+        connection,
+        service,
+        item_path,
+        display,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_linux_status_notifier_item_appears_with_menu() {
+    let tray = start_tray().await;
+    // The item answers as a StatusNotifierItem, names its menu, and the
+    // menu lists the Tier 1 entries.
+    let entries = tray.menu().await;
     let labels: Vec<&str> = entries
         .iter()
-        .filter(|(_, kind)| kind != "separator")
-        .map(|(label, _)| label.as_str())
+        .filter(|(_, _, kind)| kind != "separator")
+        .map(|(_, label, _)| label.as_str())
         .collect();
-    let log = std::fs::read_to_string(dir.join("background.log")).unwrap_or_default();
+    let log = tray.log();
     assert!(
-        labels.len() >= 5
-            && labels[..2] == ["New Task…", "New Chat…"]
+        labels.len() >= 6
+            && labels[..3] == ["Fleet overview…", "New Task…", "New Chat…"]
             && labels[labels.len() - 3..]
                 == ["Account limits", "Open Agent Harbor", "Quit Agent Harbor"],
         "the menu lists the Tier 1 entries in order (the listening switch and the daemon-fed sections sit between them)\nlabels: {labels:?}\nentries: {entries:?}\napp log:\n{log}"
     );
+}
+
+/// Whether a top-level window titled `title` is mapped and viewable on
+/// `display` (the private Xvfb; there is no window manager, so the app's
+/// windows are children of the root).
+fn window_viewable(display: &str, title: &str) -> bool {
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{AtomEnum, ConnectionExt, MapState},
+    };
+    let Ok((conn, screen)) = x11rb::connect(Some(display)) else {
+        return false;
+    };
+    let root = conn.setup().roots[screen].root;
+    let Some(tree) = conn.query_tree(root).ok().and_then(|c| c.reply().ok()) else {
+        return false;
+    };
+    let net_wm_name = conn
+        .intern_atom(false, b"_NET_WM_NAME")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|reply| reply.atom);
+    tree.children.iter().any(|&window| {
+        let viewable = conn
+            .get_window_attributes(window)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE);
+        let name = |atom: u32| {
+            conn.get_property(false, window, atom, AtomEnum::ANY, 0, 1024)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|reply| String::from_utf8_lossy(&reply.value).into_owned())
+                .unwrap_or_default()
+        };
+        viewable
+            && (name(AtomEnum::WM_NAME.into()) == title
+                || net_wm_name.is_some_and(|atom| name(atom) == title))
+    })
+}
+
+async fn wait_until(label: &str, tray: &TrayUnderTest, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !check() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label}\napp log:\n{}",
+            tray.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// STL-M13 (Fleet-Popup.md § Opening and closing, Linux row): a
+/// StatusNotifierItem host's `Activate` opens the Fleet popup and a second
+/// one closes it; `ContextMenu` asks the host to show the item's menu
+/// (dbusmenu `ItemActivationRequested`), whose first item, "Fleet
+/// overview…", opens the popup.
+///
+/// The host here is this test: a real D-Bus peer on the private bus that
+/// calls the item's methods and reads its menu as a desktop's tray host
+/// does. Nothing in the app is faked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_linux_sni_activate_opens_popup_and_contextmenu_opens_menu() {
+    use futures::StreamExt;
+
+    const POPUP_TITLE: &str = "Fleet overview";
+    let tray = start_tray().await;
+    let item = tray.item().await;
+    assert!(
+        !window_viewable(&tray.display, POPUP_TITLE),
+        "no popup before the click"
+    );
+
+    // Activate (a primary click at the pointer, on a top panel): the popup.
+    item.call_method("Activate", &(900i32, 5i32))
+        .await
+        .expect("Activate on the item");
+    wait_until("the popup after Activate", &tray, || {
+        window_viewable(&tray.display, POPUP_TITLE)
+    })
+    .await;
+
+    // A second Activate closes it.
+    item.call_method("Activate", &(900i32, 5i32))
+        .await
+        .expect("the second Activate");
+    wait_until("the popup to close on the second Activate", &tray, || {
+        !window_viewable(&tray.display, POPUP_TITLE)
+    })
+    .await;
+
+    // ContextMenu: the item asks the host to open its menu.
+    let menu_path = tray.menu_path().await;
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("com.canonical.dbusmenu")
+        .expect("interface")
+        .member("ItemActivationRequested")
+        .expect("member")
+        .path(menu_path.as_str())
+        .expect("path")
+        .build();
+    let mut requests = zbus::MessageStream::for_match_rule(rule, &tray.connection, None)
+        .await
+        .expect("subscribe to ItemActivationRequested");
+    item.call_method("ContextMenu", &(900i32, 5i32))
+        .await
+        .expect("ContextMenu on the item");
+    let request = tokio::time::timeout(Duration::from_secs(30), requests.next())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the item never asked the host to show its menu\napp log:\n{}",
+                tray.log()
+            )
+        })
+        .expect("the signal stream")
+        .expect("a signal");
+    let (root, _timestamp): (i32, u32) = request.body().deserialize().expect("(id, timestamp)");
+    assert_eq!(root, 0, "the whole menu (its root) is to be shown");
+
+    // The menu the host shows starts with "Fleet overview…", and choosing it
+    // opens the popup.
+    let entries = tray.menu().await;
+    let (id, label, _) = entries.first().expect("a menu").clone();
+    assert_eq!(label, "Fleet overview…", "{entries:?}");
+    tray.connection
+        .call_method(
+            Some(tray.service.as_str()),
+            menu_path.as_str(),
+            Some("com.canonical.dbusmenu"),
+            "Event",
+            &(id, "clicked", Value::from(0i32), 0u32),
+        )
+        .await
+        .expect("Event clicked on Fleet overview…");
+    wait_until("the popup after Fleet overview…", &tray, || {
+        window_viewable(&tray.display, POPUP_TITLE)
+    })
+    .await;
 }

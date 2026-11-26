@@ -14,7 +14,7 @@
 
 use std::sync::mpsc;
 
-use global_hotkey::{GlobalHotKeyManager, hotkey::HotKey};
+use global_hotkey::{GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 
 use crate::tray::TrayUpdate;
 
@@ -24,6 +24,8 @@ pub enum ShortcutKind {
     Coding,
     WebChat,
     HoldToTalk,
+    /// `AH_BACKGROUND_POPUP_HOTKEY`, which toggles the Fleet popup.
+    FleetPopup,
 }
 
 impl ShortcutKind {
@@ -33,6 +35,7 @@ impl ShortcutKind {
             Self::Coding => "coding task",
             Self::WebChat => "web chat",
             Self::HoldToTalk => "hold-to-talk",
+            Self::FleetPopup => "Fleet popup",
         }
     }
 }
@@ -158,6 +161,52 @@ pub fn requested_shortcuts(
     all: Vec<(ShortcutKind, HotKey)>,
 ) -> Vec<(ShortcutKind, HotKey)> {
     if quick_launch { all } else { Vec::new() }
+}
+
+/// The optional global shortcut that toggles the Fleet popup
+/// (specs/Fleet-Balance/Fleet-Popup.md § Opening and closing). Unset by
+/// default: nothing is registered.
+pub const POPUP_HOTKEY_ENV_VAR: &str = "AH_BACKGROUND_POPUP_HOTKEY";
+
+/// The popup hotkey from the variable's value: `Ok(None)` when it is unset
+/// or blank, `Err` with the diagnostic when it does not parse (then nothing
+/// is registered and the process carries on).
+pub fn parse_popup_hotkey(value: Option<&str>) -> Result<Option<HotKey>, String> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    value.parse::<HotKey>().map(Some).map_err(|err| {
+        format!(
+            "ah-background: {POPUP_HOTKEY_ENV_VAR}={value} is not a shortcut ({err}); \
+             the Fleet popup has no global shortcut"
+        )
+    })
+}
+
+/// The startup shortcuts plus the popup hotkey when one is configured. It is
+/// opt-in on its own, so it is added whether or not quick-launch is on.
+pub fn with_popup_hotkey(
+    mut requested: Vec<(ShortcutKind, HotKey)>,
+    popup: Option<HotKey>,
+) -> Vec<(ShortcutKind, HotKey)> {
+    requested.extend(popup.map(|hotkey| (ShortcutKind::FleetPopup, hotkey)));
+    requested
+}
+
+/// The popup hotkey from the environment, writing the diagnostic when it
+/// does not parse.
+pub fn popup_hotkey_from_env(diagnostics: &mut dyn FnMut(String)) -> Option<HotKey> {
+    let value = std::env::var(POPUP_HOTKEY_ENV_VAR).ok();
+    parse_popup_hotkey(value.as_deref()).unwrap_or_else(|diagnostic| {
+        diagnostics(diagnostic);
+        None
+    })
+}
+
+/// Whether a global-hotkey event is the popup hotkey being pressed (a
+/// release does nothing: one press, one toggle).
+pub fn popup_hotkey_activates(popup: Option<HotKey>, event_id: u32, state: HotKeyState) -> bool {
+    state == HotKeyState::Pressed && popup.is_some_and(|popup| popup.id() == event_id)
 }
 
 /// One shortcut that is not registered, with the reason.

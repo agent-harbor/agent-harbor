@@ -4,6 +4,7 @@ last_updated: 2026-11-26
 ---
 
 <!-- cspell:ignore shuold -- verbatim operator quotes keep their typos -->
+<!-- cspell:ignore dbusmenu -->
 
 # Fleet Popup
 
@@ -64,8 +65,28 @@ differ, Fleet-Summary.md's content and this document's presentation hold.
 - The menu keeps its current items
   ([Agent-Harbor-GUI.md → Tooltip + context menu](../Agent-Harbor-GUI.md#tooltip--context-menu)).
   On macOS this moves the menu from a primary click to a secondary click.
+- _Amended 2026-11-26 (STL-M13, implementation finding; the spec was silent
+  on how Linux receives the clicks):_ on Linux the Background Process exports
+  the StatusNotifierItem itself, over D-Bus
+  ([StatusNotifierItem](https://www.freedesktop.org/wiki/Specifications/StatusNotifierItem/)
+  with its menu as `com.canonical.dbusmenu`), and registers it with the
+  `org.kde.StatusNotifierWatcher`, again whenever a watcher appears. The
+  `tray-icon` crate's GTK backend cannot deliver the clicks: it wraps
+  libappindicator, which owns the item, answers `Activate` by opening the menu
+  without telling the application, and reports no icon position.
+  `Activate(x, y)` toggles the popup at the pointer (a host's `0, 0` counts
+  as no position); `ContextMenu` asks the host to show the exported menu (dbusmenu
+  `ItemActivationRequested` on the root), since the process draws no menu of
+  its own; `SecondaryActivate` (middle click) does nothing, as on the other
+  platforms. A desktop with no StatusNotifierWatcher (an XEmbed-only tray)
+  shows no icon; libappindicator's XEmbed fallback is not kept. macOS and
+  Windows stay on `tray-icon`, whose click events carry the button and the
+  icon's rectangle; on macOS a Control-click opens the menu.
 - The popup closes on Esc, on a second click on the icon, and on focus loss.
   Choosing an action closes it after the action has started.
+  _Amended 2026-11-26 (STL-M13):_ a click on the icon that arrives within
+  400 ms of focus loss closing the popup is that second click (the click
+  is what took the focus away), so it leaves the popup closed.
 - An optional global hotkey, `AH_BACKGROUND_POPUP_HOTKEY` (unset by default),
   toggles it like the launcher hotkeys
   ([Slint-Tier1-Launcher-PRD.md → Configuration and Defaults](../Slint-Tier1-Launcher-PRD.md#configuration-and-defaults)).
@@ -78,6 +99,14 @@ differ, Fleet-Summary.md's content and this document's presentation hold.
   bottom taskbar, kept inside the work area of the icon's monitor. Where the
   platform does not report the icon's position (some StatusNotifierItem hosts),
   it opens at the pointer.
+  _Amended 2026-11-26 (STL-M13):_ an icon left or right of the work area (a
+  side panel) puts the popup beside it. Where the work area is not reported
+  (winit reports none on any platform), the monitor's bounds stand for it and
+  the icon's own rectangle keeps the popup off its bar. With neither the icon
+  nor the pointer known (the menu item on a host that never reported one, the
+  hotkey), the popup opens at the top-right corner of the primary monitor.
+  Wayland compositors ignore client positioning; there the compositor
+  places it.
 - Visual language of the launcher
   ([Slint-Tier1-Launcher-PRD.md → Visual Requirements](../Slint-Tier1-Launcher-PRD.md#visual-requirements)):
   neutral surfaces, one accent, amber for warnings and red for errors, macOS
