@@ -3855,6 +3855,8 @@ pub(crate) fn write_new_profile_layout(profile_name: &str, profile_dir: &Path) -
             metadata_path.display()
         )
     })?;
+    // A profile created after a site pack was enabled gets its rules.
+    crate::browser_site_pack::apply_enabled_pack_rules(profile_dir)?;
 
     Ok(())
 }

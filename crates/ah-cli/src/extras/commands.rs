@@ -480,6 +480,9 @@ struct ListedExtension {
     description: String,
     categories: Vec<String>,
     provides: Vec<String>,
+    /// The site packs the Extension declares (`[[site_packs]]`), so a fresh
+    /// install shows which bundled packs it offers before any is enabled.
+    site_packs: Vec<String>,
     enabled: bool,
     origin: String,
 }
@@ -536,6 +539,7 @@ fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Res
             description: manifest.description.clone(),
             categories: manifest.categories.clone(),
             provides: manifest.provides.clone(),
+            site_packs: manifest.site_packs.iter().map(|pack| pack.name.clone()).collect(),
             enabled: effective.contains(name),
             origin: ah_extras::enablement::describe_enablement_origin(
                 name,
@@ -569,6 +573,7 @@ fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Res
                     "description": row.description,
                     "categories": row.categories,
                     "provides": row.provides,
+                    "sitePacks": row.site_packs,
                     "enabled": row.enabled,
                     "origin": row.origin,
                 })
@@ -607,6 +612,9 @@ fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Res
         println!("    {}", row.description);
         if !row.provides.is_empty() {
             println!("    provides: {}", row.provides.join(", "));
+        }
+        if !row.site_packs.is_empty() {
+            println!("    site packs: {}", row.site_packs.join(", "));
         }
         println!("    {}", row.origin);
     }

@@ -548,6 +548,7 @@ async fn e2e_codetracer_m7_real_agent_server_runs_runcmd_in_git_worktree() -> Re
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let response = client.create_task(&request).await?;

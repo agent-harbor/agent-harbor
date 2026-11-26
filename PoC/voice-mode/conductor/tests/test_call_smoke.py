@@ -85,6 +85,20 @@ async def test_vuc_d1_smoke_client_runs_a_call_and_checks_it(tmp_path):
     assert any(t["what"] == "reply" for t in report["timings"])
 
 
+async def test_vuc_d1_smoke_answers_after_a_human_pause(tmp_path):
+    # Warming happens while the call rings; a client that answers at once would
+    # measure no ring at all. The smoke run waits as a person does before answering.
+    questions = ["Okay, goodbye."]
+    wavs = [tone_wav(tmp_path / "q0.wav")]
+    async with Server("subset", canned="Bye.") as talker:
+        talker.args.speed = 20.0
+        async with Harness(talker, stt_texts=questions, detector=lambda: EnergyDetector(30)) as h:
+            url = str(h.server.make_url("/call-demo/ws")).replace("http", "ws", 1)
+            report = await smoke.run_call(url, talker="minicpm", fixtures=list(zip(questions, wavs)),
+                                          turn_timeout=20, end_timeout=20, answer_after=0.4)
+    assert report["rang_secs"] >= 0.4
+
+
 def test_vuc_d1_smoke_checks_report_what_failed():
     report = {"ended": "client_closed", "opening": {"text": "", "secs": None},
               "turns": [{"question": "Q", "user": "Q", "reply": ""},

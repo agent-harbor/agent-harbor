@@ -647,6 +647,7 @@ fn connector_task_request(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }

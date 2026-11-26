@@ -162,7 +162,7 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)",
     "package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
-    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_multi_tenant)$/)",
+    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant)$/)",
 ];
 /// Platform selectors that must appear in the ROOT config as well as the
 /// platform one, because the package is reachable from the parent's cargo graph
@@ -341,13 +341,20 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
     // its own) prepares its database with `PgNames::with_suffix` and the
     // designated migrator, so it installs the signed-context layer inside
     // each binary that includes it: one entry per binary, both naming the
-    // module as their source (FM22, 1cac819bad). Both binaries are in the
+    // module as their source (FM22, 1cac819bad; `manager_fork_reply` follows the same
+    // rule). Each binary is in the
     // `shared-pgcrypto-authority` override of `.config/nextest.toml`.
     PgcryptoMutationTarget {
         source: "crates/ah-rest-server/tests/common/hosted_pg_hub.rs",
         package: "ah-rest-server",
         cargo_target_args: &["--test", "manager_conversation_tenants"],
         nextest_target: "ah-rest-server::manager_conversation_tenants",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/common/hosted_pg_hub.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "manager_fork_reply"],
+        nextest_target: "ah-rest-server::manager_fork_reply",
     },
     PgcryptoMutationTarget {
         source: "crates/ah-rest-server/tests/common/hosted_pg_hub.rs",

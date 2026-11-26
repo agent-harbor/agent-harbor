@@ -834,6 +834,7 @@ fn remote_rest_create_task_request_for_session(
         sub_session_launch: None,
         // The delegated copy is the same work: it keeps the session's level.
         priority: Some(session.priority),
+        origin_front_end: None,
         allowed_tools: None,
     })
 }
@@ -1325,6 +1326,25 @@ fn manager_feed_cli_args_in(
     // join partway through and rewrite the whole cache.
     args.push("--strict-mcp-config".to_string());
     Ok(args)
+}
+
+/// Put `manager` into the agent environment of a session the Manager host
+/// launched ([`crate::manager_session::MANAGER_ROLE_LABEL`];
+/// [`ah_domain_types::ORIGIN_FRONT_END_ENV`], `specs/Session-Lifecycle.md`
+/// FES-AREQ10), so every worker the Manager's agent starts with an `ah`
+/// launcher (`ah claude`, `ah task create`, `ah session new`) records
+/// `manager`. Every other session's agent gets none: the launcher would take
+/// any other value out of its agent's environment anyway, and a session its
+/// agent starts records `cli`. Applied after the operator's overrides, which
+/// therefore cannot name an origin.
+fn push_origin_front_end_env(env_vars: &mut Vec<(String, String)>, session: &Session) {
+    env_vars.retain(|(key, _)| key != ah_domain_types::ORIGIN_FRONT_END_ENV);
+    if crate::handlers::changes::is_manager_session(&session.task.labels, None) {
+        env_vars.push((
+            ah_domain_types::ORIGIN_FRONT_END_ENV.to_string(),
+            ah_domain_types::OriginFrontEnd::Manager.to_string(),
+        ));
+    }
 }
 
 /// The variables a Manager baseline's launch configuration adds to its
@@ -4837,6 +4857,7 @@ impl TaskExecutor {
             session.session.llm_provider.as_ref(),
             session.session.agent.acp_stdio_launch_command.as_ref(),
         );
+        push_origin_front_end_env(&mut env_vars, &session.session);
         // SDS5: a relaunched session gets a fresh capability token (SDS7: listing
         // its contract's `data-sources` grant).
         self.push_session_capability_env(
@@ -6899,6 +6920,7 @@ impl TaskExecutor {
             &mut env_vars,
         );
         extra_cli_args.extend(envelope.args.iter().cloned());
+        push_origin_front_end_env(&mut env_vars, &internal_session.session);
         // SDS5: the session's capability token, after the envelope so no
         // plan or override can replace it. SDS7: it lists the contract's
         // `data-sources` grant.
