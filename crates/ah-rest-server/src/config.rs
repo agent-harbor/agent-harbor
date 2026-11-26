@@ -1259,6 +1259,17 @@ pub struct ServerConfig {
     /// runs.
     pub badge_merge_detector: Option<crate::badge_periodic_merge::DetectorSettings>,
 
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer's settings
+    /// (`specs/Configuration.md` § "`[vcs-activity-metrics]` Section",
+    /// VAM-M1). The default is the built-in one (counting off), with the
+    /// section of the server's TOML file laid over it
+    /// ([`Self::load_toml_file`]); the per-user daemon and `ah server start`
+    /// lay the section of the user's own host files over it instead. `None`
+    /// when that section was refused: the consumer does not start, and the
+    /// rest of the server runs. A multi-tenant server refuses
+    /// `enabled = true` ([`crate::vcs_activity_consumer::check_vcs_activity_deployment`]).
+    pub vcs_activity_metrics: Option<ah_vcs_activity::EngineSettings>,
+
     /// `[named-starting-points]`: keep the named starting points of enrolled
     /// workspaces prepared and current on this server
     /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
@@ -1717,6 +1728,7 @@ impl Default for ServerConfig {
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
+            vcs_activity_metrics: Some(ah_vcs_activity::EngineSettings::default()),
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
@@ -2555,6 +2567,13 @@ pub struct TomlConfig {
     #[serde(default)]
     pub badges: Option<ah_config_types::badges::BadgesConfig>,
 
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer
+    /// (`specs/Configuration.md` § "`[vcs-activity-metrics]` Section"), the
+    /// section type the daemon's configuration uses too, unknown keys refused.
+    #[serde(default, rename = "vcs-activity-metrics")]
+    pub vcs_activity_metrics:
+        Option<ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig>,
+
     /// `[named-starting-points]`: named starting-point maintenance.
     #[serde(default, rename = "named-starting-points")]
     pub named_starting_points: Option<TomlNamedStartingPointsConfig>,
@@ -3262,8 +3281,34 @@ impl ServerConfig {
                     .with_badges_settings(&settings),
             );
         }
+        // `[vcs-activity-metrics]`: a malformed or out-of-range entry stops the
+        // server, as for `[badges]` (`specs/Configuration.md`
+        // § "`[vcs-activity-metrics]` Section").
+        if let Some(section) = &toml_config.vcs_activity_metrics {
+            let settings = section.validate().map_err(|error| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key: error.key,
+                message: error.message,
+            })?;
+            let settings =
+                config.vcs_activity_metrics.clone().unwrap_or_default().with_config(&settings);
+            settings.check_globs().map_err(|(key, message)| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key,
+                message,
+            })?;
+            config.vcs_activity_metrics = Some(settings);
+        }
         crate::repository_fetcher::check_repository_fetcher_deployment(
             &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(|message| ConfigError::Invalid {
+            path: path.to_string(),
+            message,
+        })?;
+        crate::vcs_activity_consumer::check_vcs_activity_deployment(
+            config.vcs_activity_metrics.as_ref(),
             config.deployment_mode,
         )
         .map_err(|message| ConfigError::Invalid {

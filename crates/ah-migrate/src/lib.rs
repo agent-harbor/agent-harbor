@@ -849,6 +849,16 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `workspace_breaker_states`: each workspace breaker window epoch's state.
 ///
+/// The VCS activity metrics consumer's commit cache and last report
+/// (VCS-Activity-Metrics.md "Computation and cost"; migration
+/// `20261126001100_vcs_activity_metrics`), which only a single-tenant daemon
+/// or server keeps: a multi-tenant server refuses to start with
+/// `vcs-activity-metrics.enabled = true`, so no hosted path reads or writes
+/// them:
+///
+/// * `vcs_activity_commits`: what the consumer read of each commit;
+/// * `vcs_activity_reports`: the last pass's counts.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -856,7 +866,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 45] = [
+const UNSERVED_TENANT_TABLES: [&str; 47] = [
     "agents",
     "runtimes",
     "operations",
@@ -902,6 +912,8 @@ const UNSERVED_TENANT_TABLES: [&str; 45] = [
     "email_thread_replies",
     "session_wait_state",
     "workspace_breaker_states",
+    "vcs_activity_commits",
+    "vcs_activity_reports",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

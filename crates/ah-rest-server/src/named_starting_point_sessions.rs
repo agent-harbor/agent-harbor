@@ -45,9 +45,9 @@ use ah_project_materializer::{
     ProjectMaterializerPreparer,
 };
 use ah_rest_api_contract::ContractContraction;
-use ah_session_view::{CowProvider, ExecutorPlacement, SessionViewStore};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ah_session_view::ZfsDaemonProvider;
+use ah_session_view::{CowProvider, ExecutorPlacement, SessionViewStore};
 
 use crate::config::DeploymentMode;
 use crate::state::AppState;

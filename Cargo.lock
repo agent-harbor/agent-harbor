@@ -1575,6 +1575,7 @@ dependencies = [
  "ah-vault",
  "ah-vault-crypto",
  "ah-vault-sync-client",
+ "ah-vcs-activity",
  "ah-vm",
  "ah-vm-recipe",
  "ah-voice",
@@ -4350,6 +4351,7 @@ dependencies = [
  "ah-user-presence",
  "ah-vault",
  "ah-vault-sync-client",
+ "ah-vcs-activity",
  "ah-vm",
  "ah-voice",
  "ah-workflows",
@@ -5313,6 +5315,25 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "ah-vcs-activity"
+version = "0.6.17"
+dependencies = [
+ "ah-badge-attribution",
+ "ah-config-types",
+ "ah-domain-types",
+ "ah-local-db",
+ "ah-process-output",
+ "ah-repository-fetcher",
+ "anyhow",
+ "glob",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
