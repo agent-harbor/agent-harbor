@@ -45,6 +45,10 @@ pub struct PathStats {
     /// the percentiles at their elapsed time. Not errors: the hub was too
     /// slow, which is what the harness measures (treat like `incomplete`).
     pub timed_out: u64,
+    /// Failed requests (counted in `errors`) by cause: an HTTP status code,
+    /// or `connection` for a request that got no response.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub errors_by_status: std::collections::BTreeMap<String, u64>,
     pub p50_ms: f64,
     pub p99_ms: f64,
     pub p999_ms: f64,
@@ -107,6 +111,11 @@ impl Report {
                     errors: outcome.errors.get(name).copied().unwrap_or(0),
                     incomplete: outcome.incomplete.get(name).copied().unwrap_or(0),
                     timed_out: outcome.timed_out.get(name).copied().unwrap_or(0),
+                    errors_by_status: outcome
+                        .errors_by_status
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_default(),
                     p50_ms: ms(quantile(&v, 0.50)),
                     p99_ms,
                     p999_ms: ms(quantile(&v, 0.999)),
@@ -146,8 +155,16 @@ impl Report {
             "watch_cards": args.watch_cards,
             "cli_pollers": args.cli_pollers,
             "scheduler_pollers": args.scheduler_pollers,
-            "wrappers": args.wrappers,
-            "wrapper_streams": args.wrapper_streams,
+            // The account-limits traffic actually run: zero without a data
+            // credential, whatever was asked for.
+            "wrappers": outcome.wrappers_run.0,
+            "wrapper_streams": outcome.wrappers_run.1,
+            "data_credential": outcome.data_credential,
+            "upload_shape": match args.upload_shape {
+                crate::UploadShape::Daemon => "daemon",
+                crate::UploadShape::InVm => "in-vm",
+            },
+            "fresh_appending": args.fresh_appending,
             "warmup_secs": args.warmup_secs,
         });
         Self {
