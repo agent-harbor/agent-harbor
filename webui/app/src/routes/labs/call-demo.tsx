@@ -11,7 +11,7 @@
 import { Title } from '@solidjs/meta';
 import { Show, createSignal, onCleanup, onMount } from 'solid-js';
 import { createCallDemoClient } from '~/lib/voice/call-demo-client';
-import { CallDemoPageView } from '~/pages/call-demo/CallDemoPageView';
+import { CallDemoPageView, CallDemoUnavailablePageView } from '~/pages/call-demo/CallDemoPageView';
 import {
   callDemoServerUrl,
   createCallDemoPageVM,
@@ -33,7 +33,7 @@ export default function CallDemoRoute() {
   return (
     <>
       <Title>Agent Harbor — Labs: agent call demo</Title>
-      <Show when={enabled} fallback={<p class="p-6">Not available in this build.</p>}>
+      <Show when={enabled} fallback={<CallDemoUnavailablePageView />}>
         <Show when={vm()}>{model => <CallDemoPageView {...model()} />}</Show>
       </Show>
     </>

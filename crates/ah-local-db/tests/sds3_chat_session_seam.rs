@@ -883,7 +883,25 @@ async fn the_own_source_conversations_follow_the_records() {
             let query = HistoryQuery::parse(text).expect("query");
             let left = legacy.search(&query, filter, 10, &Unfiltered).await.expect("search");
             let right = sds3.search(&query, filter, 10, &Unfiltered).await.expect("search");
-            assert_eq!(left.hits, right.hits, "history search {text:?}");
+            // The score decays with the time since the conversation's last
+            // activity, measured at each search, so two searches a few
+            // milliseconds apart differ in the eighth digit: the hits are
+            // compared exactly, their scores to a relative 1e-6.
+            assert_eq!(left.hits.len(), right.hits.len(), "history search {text:?}");
+            for (l, r) in left.hits.iter().zip(&right.hits) {
+                assert_eq!(l.conversation, r.conversation, "history search {text:?}");
+                assert_eq!(
+                    l.matched_message, r.matched_message,
+                    "history search {text:?}"
+                );
+                assert_eq!(l.snippet, r.snippet, "history search {text:?}");
+                assert!(
+                    (l.score - r.score).abs() <= 1e-6 * l.score.abs().max(f64::MIN_POSITIVE),
+                    "history search {text:?}: {} vs {}",
+                    l.score,
+                    r.score
+                );
+            }
         }
     }
 }

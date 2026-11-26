@@ -1,7 +1,7 @@
 ---
 title: Cloud VM AWS Account Contract
 status: Draft (operator decisions of 2026-11-25 are authoritative; the rest is for the driver to refine)
-last_updated: 2026-11-25
+last_updated: 2026-11-26
 related:
   - Cloud-VM-Adapters.md
   - Cloud-VM-Base-Images.md
@@ -27,23 +27,24 @@ requires of an account (credentials, roles, tags, deadlines, a reaper, a budget 
 adopting team may choose freely, and how Agent Harbor checks that an account meets it (`ah cloud aws doctor`).
 
 The contract is independent of any implementation. Agent Harbor ships a reference Terraform module that meets
-it; Metacraft Labs applies that module to its own account (`agent-harbor-dev`) through its own Terraform
-workflows; another team can apply the module, write its own CloudFormation or console setup, or adapt an
-existing landing zone, and pass the same check.
+it and applies it to its own AWS environment through its infra repository (`agent-harbor/infra`); another team,
+Metacraft Labs among them, can apply the module through its own workflows, write its own CloudFormation or
+console setup, or adapt an existing landing zone, and pass the same check.
 
 ## Authoritative requirements
 
 These are the operator's decisions (2026-11-25), recorded as given, with three amendments the manager
 (`@nsp-mgr`) approved on 2026-11-25 when AWP4 built the reference module: the key's self-rotation permission
 (AWC-AREQ2), the provisioner's one `iam:PassRole` exception (AWC-AREQ3) and where the limits are enforced
-(AWC-AREQ5 L5). AWC-AREQ8's list of the module's parts says "limit alarms" where it said "quotas", only to stay
+(AWC-AREQ5 L5). AWC-AREQ8's reference deployment was amended by the manager on 2026-11-25 when AWP5 was
+planned (see there). AWC-AREQ8's list of the module's parts says "limit alarms" where it said "quotas", only to stay
 consistent with the amended L5 (the module sets no service quota). "Reference module decisions" below says why
 each was needed.
 
 ### AWC-AREQ1: The contract is the interface, not an implementation
 
 `ah` depends only on what this document states and `ah cloud aws doctor` can verify. It does not depend on
-Terraform, on a particular account structure, on Metacraft's infra repository, or on role or resource names.
+Terraform, on a particular account structure, on any team's infra repository, or on role or resource names.
 Everything not fixed here is a **parameter** (see "Parameters") that a team sets in its `ah` configuration or
 that `ah` discovers from the account. The contract must stay flexible enough for teams with different needs
 (one shared account or a dedicated one, default VPC or a managed network, SSO-only or federated identity,
@@ -150,13 +151,18 @@ commands with a JSON mode; the ledger is a documented file; `ah` logs which laye
 
 ### AWC-AREQ8: The reference implementation lives in the Agent Harbor repository; each org applies it through its own workflows
 
+_Amended, confirmed by the manager 2026-11-25_ (when AWP5 was planned; the reference deployment was
+`agent-harbor-dev` in an Agent Harbor AWS organization, applied through Metacraft's infra repository).
+
 The reference Terraform module (provisioner, boundary, reaper, budget, limit alarms, optional dedicated network) is
-published in the Agent Harbor repository with documentation and variables that mirror the parameters. Metacraft
-Labs applies it to a dedicated account named `agent-harbor-dev` (the account that holds the Agent Harbor
-free-usage credits) through the AWS management workflows of its infra repository (`aws-create-account`,
-`aws-bootstrap-*`), so that its own organization uses Agent Harbor's automation on the same terms as any other
-team. The module does not create the long-lived credential (AWC-AREQ2); a documented recipe mints it outside
-Terraform and stores it in the vault.
+published in the Agent Harbor repository with documentation and variables that mirror the parameters. The
+reference deployment is Agent Harbor's own, managed in its infra repository (`agent-harbor/infra`) through that
+repository's Terraform workflows, so that Agent Harbor uses its automation on the same terms as any other team.
+It takes one of two forms, both allowed by AWC-AREQ1: **variant B**, the current choice, an isolated environment
+inside the `agent-harbor-prod` account, separated by its own roles, permission boundaries, IAM path and names,
+tags, network and budget; or **variant A**, a dedicated member account, which needs an AWS Organization to
+create it in. Metacraft Labs' infra repository is just another adopting team. The module does not create the
+long-lived credential (AWC-AREQ2); a documented recipe mints it outside Terraform and stores it in the vault.
 
 ### AWC-AREQ9: No secret in Terraform state
 
@@ -243,6 +249,14 @@ AWC-AREQ3 and AWC-AREQ5 L5 above.
   because a dedicated account's costs are session costs. A shared account can
   scope it to spend tagged `ah:managed=true`, which needs that cost
   allocation tag activated.
+- **A boundary on every role and user** (added by AWP5, 2026-11-26). Besides
+  the provisioner's boundary (the contract's cap) and the key's user's, the
+  reaper role and the budget-action role each have a boundary equal to their
+  own policy, so a policy attached to them later cannot widen them. Reason:
+  a team that delegates IAM to a deployment role, as AWP5 variant B does in
+  a shared account, requires a boundary on every role that role creates
+  (`iam:PermissionsBoundary`); without these two the module could not be
+  applied there. The default plan has 29 resources.
 - **The reaper's order and report.** The reaper deletes in this order:
   instances, addresses (disassociated, then released), images, snapshots,
   volumes, network interfaces, security groups, key pairs. It waits a bounded
@@ -305,6 +319,17 @@ AWC-AREQ3 and AWC-AREQ5 L5 above.
   fires early, never late. AWC-AREQ8's list of the module's parts now names
   these "limit alarms" instead of "quotas", a wording change that follows
   from this answer and nothing more.
+- **Known gap: the limit alarms in a shared account** (_confirmed by the
+  manager 2026-11-26_). In an account that runs other workloads, such as the
+  reference deployment's variant B (AWC-AREQ8), the region already exceeds
+  `limits.vcpus` and `limits.instances` before any session starts, so both
+  alarms are in alarm from their first evaluation and carry no signal. EC2's
+  vCPU usage metric has no tag dimension, and a tag-filtered instance count
+  needs an account-wide CloudWatch setting outside the module's scope. In a
+  shared account the count limits therefore rest on `ah`'s enforcement
+  (AWP2) and the doctor's report (AWP3) only; in a dedicated account the
+  alarms work as described above. Tracked in
+  [the limit-alarms issue](../issues/2026-11-26-the-aws-modules-limit-alarms-count-the-whole-region-so-they-are-always-in-alarm-in-a-shared-account.org).
 - **`iam:PassRole` of the guest role (AWC-AREQ3, amended).** The one
   exception to the provisioner's "nothing in IAM": `iam:PassRole` of the
   guest instance profile's role ARN only, with the condition
@@ -320,9 +345,13 @@ optimisation (spot, savings plans); long-lived instances (this contract is for s
 ## Decisions of 2026-11-25 (operator, via the manager)
 
 - Account: a dedicated account named `agent-harbor-dev` in the Agent Harbor organization, where the free
-  usage credits were awarded; contracts stay flexible for shared accounts.
+  usage credits were awarded; contracts stay flexible for shared accounts. _Superseded by the manager on
+  2026-11-25 (AWC-AREQ8 as amended): no AWS Organization is known to exist; the reference deployment is an
+  isolated environment in the `agent-harbor-prod` account (variant B), with a dedicated member account
+  (variant A) as the documented alternative._
 - Credential source: support both the static AssumeRole-only key and IAM Roles Anywhere; recommend the key.
 - The reference module lives in the Agent Harbor repository; Metacraft Labs applies it through its infra
-  repository's Terraform workflows.
+  repository's Terraform workflows. _Amended by the manager on 2026-11-25 (AWC-AREQ8): Agent Harbor applies it
+  through `agent-harbor/infra`; Metacraft is another adopting team._
 - The $10 cap for the NSP11 run stays for the first real run; the standing budget of the account is set when
   the account is created.

@@ -997,6 +997,8 @@ export interface MockChangesOptions {
   fixture?: MockChangesFixture;
   /** Simulated latency per call, in ms (default 0). */
   latencyMs?: number;
+  /** The ledger and change reads never answer (the sidebar's loading state). */
+  pending?: boolean;
   /**
    * The UI action service's stand-in over this fixture's files and ledger
    * (its races and an unreachable executor), or `false` for a client without
@@ -1026,9 +1028,11 @@ export function createMockChangesApi(options?: MockChangesOptions): ChangesApi &
   let conversations = 0;
   let revision = 1;
   const delay = <T>(value: T): Promise<T> =>
-    options?.latencyMs
-      ? new Promise(resolve => setTimeout(() => resolve(value), options.latencyMs))
-      : Promise.resolve(value);
+    options?.pending
+      ? new Promise<T>(() => undefined)
+      : options?.latencyMs
+        ? new Promise(resolve => setTimeout(() => resolve(value), options.latencyMs))
+        : Promise.resolve(value);
 
   const find = (key: string): Areq => {
     const found = state.areqs.find(a => a.key === key);

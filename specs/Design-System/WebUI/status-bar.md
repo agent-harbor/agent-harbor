@@ -301,26 +301,30 @@ The `shell-top-bar--status-bar-row` story passes a stand-in chip
 and documents today's chip slot. Under STAT-3 it must disappear (or the
 story be renamed to show it as an anti-pattern).
 
-**Needs a popup-open story** (the capture-tooling agent adds them):
+**Popup-open stories.** They exist (2026-11-26), over the stand-in inbox's
+options (`stand-ins/inbox.tsx`: items, `readStatus`, `loaded`,
+`degraded`; `storyBudgetPauseItem`):
 
-- `shell-top-bar--status-bar-inbox-open` (12 items, the list open upward
-  over a page, one item keyboard-highlighted) and
-  `shell-top-bar--status-bar-inbox-open-empty` ("Nothing waits for you.").
-- `shell-top-bar--status-bar-inbox-loading`,
-  `shell-top-bar--status-bar-inbox-failed` (reason + Retry) and
-  `shell-top-bar--status-bar-inbox-degraded` (a hub not read).
-- `shell-top-bar--status-bar-budget-pause-open` (a budget item with its
-  top-ups in the list).
-- `shell-top-bar--status-bar-all-shortcuts-open` (the panel; also at 900 px).
-- `shell-top-bar--status-bar-focus` (keyboard focus on Next in inbox, the
-  ring fully visible) and `shell-top-bar--status-bar-hover`.
-- `shell-top-bar--status-bar-narrow` rendered at 360 px (only the bell and
-  Next) — a capture size override.
-- `pages-taskdetails--default-inbox-open` and
-  `pages-home--conversation-inbox-open` (the list over the real pages, for
-  the `popups` and `shell` groups).
-- `pages-taskdetails--arrived-through-next` (the explanation strip under the
-  header with "2 of 5").
+- `shell-top-bar--status-bar-inbox-open` (the list open upward) and
+  `--status-bar-inbox-open-empty` ("Nothing waits for you.");
+- `shell-top-bar--status-bar-inbox-loading`, `--status-bar-inbox-failed`
+  (reason + Retry) and `--status-bar-inbox-degraded` (a hub not read);
+- `shell-top-bar--status-bar-budget-pause-open` (a budget pause first in the
+  list);
+- `shell-top-bar--status-bar-all-shortcuts-open` (the panel);
+- `shell-top-bar--status-bar-focus` (keyboard focus on Next in inbox);
+- `pages-taskdetails--inbox-list-open` and
+  `pages-home--conversation-inbox-open` (the list over the real pages).
+
+Still missing:
+
+- `shell-top-bar--status-bar-hover` (a forced hover state; Storybook has no
+  hover emulation in the capture script) and `--status-bar-narrow` at 360 px
+  (a capture size override, not a story).
+- `pages-taskdetails--arrived-through-next` (the explanation strip with "2
+  of 5"): the stand-in inbox walks its items without opening their pages,
+  so the page never arrives through Next.
+- One item keyboard-highlighted in the open list (a play pressing ↓).
 
 **Critical ids** (per-requirement pass/fail in every report): STAT-1,
 STAT-3, STAT-5, STAT-6, STAT-7, STAT-9, STAT-10, STAT-13, STAT-14, STAT-15,

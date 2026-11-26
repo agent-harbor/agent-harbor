@@ -659,6 +659,16 @@ pub struct SessionIndexSearch {
     pub candidates: usize,
     /// More entries were candidates than [`SESSION_SEARCH_MAX_CANDIDATES`].
     pub truncated: bool,
+    /// The index features the store searched with
+    /// (`specs/Encrypted-Chat-History-Database.md`, "Index features are
+    /// configurable"); empty from a store that predates them.
+    pub features: Vec<crate::history::HistoryIndexFeature>,
+    /// The parts of the query the store could not serve fully
+    /// ([`crate::history::segments::unserved_parts`]).
+    pub unserved: Vec<crate::history::UnservedQueryPart>,
+    /// Did-you-mean suggestions for query words no entry holds, from the
+    /// vocabulary (`vocabulary-trigrams` only).
+    pub suggestions: Vec<String>,
 }
 
 /// One turn of an excerpt.
@@ -799,7 +809,14 @@ pub(crate) struct QueryPlan {
     /// The whole query, normalized.
     pub(crate) phrase: String,
     /// Its words, as the blind index tokenizes them.
-    words: Vec<String>,
+    pub(crate) words: Vec<String>,
+    /// For each word, its identifier parts joined by spaces when it has
+    /// several and the store indexes identifier parts
+    /// (`crate::history::identifiers`); a word then also matches text whose
+    /// identifiers spell the same parts in another case style
+    /// (`SessionArchive` for `session_archive`). Empty when the store does
+    /// not index identifier parts, which leaves the matching as it was.
+    part_phrases: Vec<Option<String>>,
 }
 
 impl QueryPlan {
@@ -810,7 +827,45 @@ impl QueryPlan {
         Self {
             phrase: normalize_for_match(query),
             words,
+            part_phrases: Vec::new(),
         }
+    }
+
+    /// The plan of `query` for a store with `features`: with identifier
+    /// parts, each word also matches its parts in another case style.
+    pub(crate) fn for_features(
+        query: &str,
+        features: crate::history::HistoryIndexFeatures,
+    ) -> Self {
+        let mut plan = Self::new(query);
+        if features.identifier_parts {
+            plan.part_phrases = crate::history::segments::word_probes(query, &plan.words, features)
+                .into_iter()
+                .map(|probe| probe.part_phrase)
+                .collect();
+            if plan.part_phrases.iter().all(Option::is_none) {
+                plan.part_phrases.clear();
+            }
+        }
+        plan
+    }
+
+    /// Whether some word has an identifier phrase.
+    fn has_part_phrases(&self) -> bool {
+        !self.part_phrases.is_empty()
+    }
+
+    /// Whether every word occurs in `normalized`, or (identifier parts) its
+    /// parts in `parts`, the text's [`crate::history::identifiers::parts_normalized`].
+    fn every_word_in(&self, normalized: &str, parts: Option<&str>) -> bool {
+        !self.words.is_empty()
+            && self.words.iter().enumerate().all(|(i, w)| {
+                normalized.contains(w.as_str())
+                    || match (self.part_phrases.get(i).and_then(Option::as_deref), parts) {
+                        (Some(phrase), Some(parts)) => parts.contains(phrase),
+                        _ => false,
+                    }
+            })
     }
 
     /// `Some(true)` for a phrase match in `normalized`, `Some(false)` when
@@ -819,10 +874,23 @@ impl QueryPlan {
         if !self.phrase.is_empty() && normalized.contains(&self.phrase) {
             return Some(true);
         }
-        if !self.words.is_empty() && self.words.iter().all(|w| normalized.contains(w.as_str())) {
+        if self.every_word_in(normalized, None) {
             return Some(false);
         }
         None
+    }
+
+    /// [`Self::match_text`] of `original` (normalized as `normalized`),
+    /// with the words' identifier phrases.
+    fn match_text_in(&self, normalized: &str, original: &str) -> Option<bool> {
+        if !self.has_part_phrases() {
+            return self.match_text(normalized);
+        }
+        if !self.phrase.is_empty() && normalized.contains(&self.phrase) {
+            return Some(true);
+        }
+        let parts = crate::history::identifiers::parts_normalized(original);
+        self.every_word_in(normalized, Some(&parts)).then_some(false)
     }
 
     /// The text a snippet is centred on.
@@ -906,7 +974,7 @@ fn best_match(session: &DecryptedChatSession, plan: &QueryPlan) -> Option<Sessio
     };
 
     let title = normalize_for_match(&session.payload.title);
-    if let Some(phrase) = plan.match_text(&title) {
+    if let Some(phrase) = plan.match_text_in(&title, &session.payload.title) {
         consider(SessionMatch {
             tier: MatchTier::Authored,
             phrase,
@@ -920,9 +988,10 @@ fn best_match(session: &DecryptedChatSession, plan: &QueryPlan) -> Option<Sessio
     // working on what the query names outranks one that mentions it once.
     let mut per_tier: BTreeMap<MatchTier, usize> = BTreeMap::new();
     let mut session_text = String::new();
+    let mut session_parts = String::new();
     for (turn, kind) in session.payload.turns.iter().zip(kinds.iter().copied()) {
         let normalized = normalize_for_match(&turn.content);
-        if let Some(phrase) = plan.match_text(&normalized) {
+        if let Some(phrase) = plan.match_text_in(&normalized, &turn.content) {
             let occurrences = plan.occurrences(&normalized);
             *per_tier.entry(kind.tier()).or_default() += occurrences;
             consider(SessionMatch {
@@ -937,6 +1006,12 @@ fn best_match(session: &DecryptedChatSession, plan: &QueryPlan) -> Option<Sessio
         if !plan.words.is_empty() {
             session_text.push_str(&normalized);
             session_text.push(' ');
+            if plan.has_part_phrases() {
+                session_parts.push_str(&crate::history::identifiers::parts_normalized(
+                    &turn.content,
+                ));
+                session_parts.push(' ');
+            }
         }
     }
     if let Some(found) = best.as_mut() {
@@ -944,7 +1019,15 @@ fn best_match(session: &DecryptedChatSession, plan: &QueryPlan) -> Option<Sessio
         return best;
     }
     session_text.push_str(&title);
-    if !plan.words.is_empty() && plan.words.iter().all(|w| session_text.contains(w.as_str())) {
+    let scattered = if plan.has_part_phrases() {
+        session_parts.push_str(&crate::history::identifiers::parts_normalized(
+            &session.payload.title,
+        ));
+        plan.every_word_in(&session_text, Some(&session_parts))
+    } else {
+        plan.every_word_in(&session_text, None)
+    };
+    if scattered {
         let first = plan.words.first().map(String::as_str).unwrap_or_default();
         let source = session
             .payload
@@ -1568,7 +1651,10 @@ impl EncryptedChatHistoryStore {
     ) -> ChatHistoryResult<SessionIndexSearch> {
         let plan = QueryPlan::new(query.query.trim());
         if plan.phrase.is_empty() {
-            return Ok(SessionIndexSearch::default());
+            return Ok(SessionIndexSearch {
+                features: crate::history::HistoryIndexFeatures::default().features(),
+                ..SessionIndexSearch::default()
+            });
         }
         let (rows, truncated): (Vec<sqlx::any::AnyRow>, bool) =
             match query_tokens(self.keys.blind_index_key(), &plan) {
@@ -1590,6 +1676,11 @@ impl EncryptedChatHistoryStore {
             hits: rank_session_hits(sessions, &plan, query),
             candidates,
             truncated,
+            // The blind index keys every word and every 3-gram of one: words
+            // and substrings, the default features.
+            features: crate::history::HistoryIndexFeatures::default().features(),
+            unserved: Vec::new(),
+            suggestions: Vec::new(),
         })
     }
 
@@ -1841,7 +1932,32 @@ pub(crate) fn excerpt_of(
     context: usize,
     max_windows: usize,
 ) -> SessionIndexExcerpt {
-    let plan = QueryPlan::new(query.trim());
+    excerpt_with(session, &QueryPlan::new(query.trim()), context, max_windows)
+}
+
+/// [`excerpt_of`] for a store with `features` (identifier parts match as
+/// a search with them does).
+pub(crate) fn excerpt_for_features(
+    session: &DecryptedChatSession,
+    query: &str,
+    context: usize,
+    max_windows: usize,
+    features: crate::history::HistoryIndexFeatures,
+) -> SessionIndexExcerpt {
+    excerpt_with(
+        session,
+        &QueryPlan::for_features(query.trim(), features),
+        context,
+        max_windows,
+    )
+}
+
+fn excerpt_with(
+    session: &DecryptedChatSession,
+    plan: &QueryPlan,
+    context: usize,
+    max_windows: usize,
+) -> SessionIndexExcerpt {
     let kinds = turn_kinds(session);
     let turns = &session.payload.turns;
     let mut matches = Vec::new();
@@ -1849,7 +1965,8 @@ pub(crate) fn excerpt_of(
         if plan.phrase.is_empty() {
             break;
         }
-        if let Some(phrase) = plan.match_text(&normalize_for_match(&turn.content)) {
+        if let Some(phrase) = plan.match_text_in(&normalize_for_match(&turn.content), &turn.content)
+        {
             matches.push((i, phrase));
         }
     }

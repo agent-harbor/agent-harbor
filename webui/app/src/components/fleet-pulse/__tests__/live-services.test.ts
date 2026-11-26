@@ -57,6 +57,7 @@ describe('the live reads', () => {
           running: 4,
           ready: 3,
           waiting_on_operator: 2,
+          spare_compute: 0,
         },
       ],
       waste: [{ kind: 'quota_expired', at: '2026-11-24T00:30:00Z', session_hours: 2.5 }],
