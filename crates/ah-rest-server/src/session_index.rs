@@ -119,6 +119,11 @@ pub struct SessionIndexService {
     /// Sessions with a rebuild scheduled and not yet finished
     /// ([`schedule_rebuild`]): at most one each.
     rebuild_pending: Mutex<HashSet<String>>,
+    /// Sessions whose entry a rebuild is writing now, from its snapshot on
+    /// ([`index_session_full`]), with how many rebuilds of each: their
+    /// live-append frames wait in the queue meanwhile, since the rebuild
+    /// replaces the entry they would be added to.
+    rebuilding: Mutex<HashMap<String, usize>>,
     /// Frames of live appends waiting to be added to their session's entry
     /// ([`queue_appended_frames`]). A session has an entry here exactly while
     /// its one flusher is scheduled or running.
@@ -144,6 +149,7 @@ impl Default for SessionIndexService {
             background: Mutex::default(),
             rebuilds: tokio::sync::Semaphore::new(MAX_CONCURRENT_REBUILDS),
             rebuild_pending: Mutex::default(),
+            rebuilding: Mutex::default(),
             append_queue: Mutex::default(),
             #[cfg(feature = "test-support")]
             hooks: Mutex::default(),
@@ -178,6 +184,16 @@ mod test_hooks {
         /// Per session: the debounced index appends made, and the frames
         /// they carried ([`super::queue_appended_frames`]).
         pub(super) index_appends: HashMap<String, (usize, usize)>,
+        /// Holds every rebuild after its snapshot, until the test adds a
+        /// permit; each held rebuild reports its session id first.
+        pub(super) snapshot_hold: Option<(
+            tokio::sync::mpsc::UnboundedSender<String>,
+            std::sync::Arc<tokio::sync::Semaphore>,
+        )>,
+        /// Per session: the rebuilds whose entry a re-import made stale.
+        pub(super) rebuild_discarded: HashMap<String, usize>,
+        /// Per session: the entries created from queued frames.
+        pub(super) created_from_frames: HashMap<String, usize>,
     }
 }
 
@@ -246,6 +262,66 @@ impl SessionIndexService {
         }
     }
 
+    /// Hold every rebuild after it took its snapshot and released the
+    /// session's events lock ([`super::index_session_full`]): each reports
+    /// its session id on the returned channel, then waits for a permit of the
+    /// returned semaphore.
+    pub fn hold_rebuilds_after_snapshot(
+        &self,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        Arc<tokio::sync::Semaphore>,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let permits = Arc::new(tokio::sync::Semaphore::new(0));
+        if let Ok(mut hooks) = self.hooks.lock() {
+            hooks.snapshot_hold = Some((sender, Arc::clone(&permits)));
+        }
+        (receiver, permits)
+    }
+
+    /// How many rebuilds of `session_id` removed the entry they wrote, which a
+    /// re-import made stale.
+    pub fn rebuilds_discarded(&self, session_id: &str) -> usize {
+        self.hooks
+            .lock()
+            .ok()
+            .and_then(|hooks| hooks.rebuild_discarded.get(session_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// How many entries of `session_id` were created from its queued frames,
+    /// with no rebuild.
+    pub fn entries_created_from_frames(&self, session_id: &str) -> usize {
+        self.hooks
+            .lock()
+            .ok()
+            .and_then(|hooks| hooks.created_from_frames.get(session_id).copied())
+            .unwrap_or(0)
+    }
+
+    async fn hold_after_snapshot(&self, session_id: &str) {
+        let hold = self.hooks.lock().ok().and_then(|hooks| hooks.snapshot_hold.clone());
+        if let Some((sender, permits)) = hold {
+            let _ = sender.send(session_id.to_string());
+            if let Ok(permit) = permits.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+
+    fn count_rebuild_discarded(&self, session_id: &str) {
+        if let Ok(mut hooks) = self.hooks.lock() {
+            *hooks.rebuild_discarded.entry(session_id.to_string()).or_default() += 1;
+        }
+    }
+
+    fn count_created_from_frames(&self, session_id: &str) {
+        if let Ok(mut hooks) = self.hooks.lock() {
+            *hooks.created_from_frames.entry(session_id.to_string()).or_default() += 1;
+        }
+    }
+
     fn observe_turn_wait(&self, session_id: &str) {
         if let Ok(hooks) = self.hooks.lock() {
             if let Some(sender) = hooks.turn_waits.as_ref() {
@@ -300,7 +376,16 @@ pub type IndexStore = Arc<dyn SessionIndexStore>;
 /// How long a caller waits for an open that is already running before it
 /// answers "not ready". It absorbs the open of a normal start (key
 /// derivation and schema), not a migration: no request waits for that.
-const OPEN_GRACE: Duration = Duration::from_millis(300);
+///
+/// Measured in a release build on gpu-server-002 (2026-11-26): restarting
+/// over a host-size store (2.4 GB, 2,451 sessions) opens the chat store and
+/// `history.sqlite` in 21-34 ms, but the first open of a fresh store, which
+/// creates the segment and FTS5 tables, takes 0.2-0.45 s, and longer in a
+/// debug build or on a loaded host. A bound of 2 s covers that first start
+/// and still answers "not ready" well before a client times out; a store
+/// that is migrating or rebuilding its segments (minutes on a large store)
+/// stays "not ready" for its whole run.
+const OPEN_GRACE: Duration = Duration::from_secs(2);
 
 /// An open that failed, as kept for the callers that follow it.
 #[derive(Debug, Clone)]
@@ -794,15 +879,26 @@ fn render_event(event: &SessionEvent) -> Option<(IndexedTurnKind, String)> {
     })
 }
 
-/// Read every `AgentEvent` record of a recording into `acc`. A recording
-/// whose last block is cut short (a writer of another process mid-block)
-/// keeps what was read.
-fn read_recording(path: &Path, acc: &mut IndexAccumulator) -> anyhow::Result<u32> {
+/// Read every `AgentEvent` record of a recording into `acc`, of its first
+/// `limit` bytes when given (a length recorded at a block boundary: the
+/// rebuild's snapshot, [`index_session_full`]). A recording whose last block
+/// is cut short (a writer of another process mid-block) keeps what was read.
+fn read_recording(
+    path: &Path,
+    limit: Option<u64>,
+    acc: &mut IndexAccumulator,
+) -> anyhow::Result<u32> {
+    use std::io::Read as _;
     let mut last_event_idx = 0u32;
     if !path.exists() {
         return Ok(0);
     }
-    let mut reader = AhrReader::new(path)?;
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let source: Box<dyn std::io::Read> = match limit {
+        Some(limit) => Box::new(file.take(limit)),
+        None => Box::new(file),
+    };
+    let mut reader = AhrReader::from_reader(source);
     let visited = reader.visit_agent_event_records(|ts_ns, event_idx, _tag, payload| {
         last_event_idx = last_event_idx.max(event_idx);
         acc.push_frame(&IndexedFrame {
@@ -911,12 +1007,19 @@ async fn row_metadata(
 /// Rebuild the entry of `session_id` from its session row and its whole
 /// recording, in `org_id`.
 ///
-/// The rebuild first waits for the server's rebuild turn, holding nothing,
-/// then takes the session's events lock and holds it until the entry is
-/// written, so a re-import cannot truncate the recording under it
-/// (Fleet-Session-Archive.md §4 "How a rebuild writes"). Waiting for the turn
-/// with the lock held would stop the session's uploads for as long as the
-/// rebuilds ahead of it run, which on the fleet hub's catch-up was minutes.
+/// The rebuild first waits for the server's rebuild turn, holding nothing.
+/// It then takes the session's events lock only to flush the session's writer
+/// and note what it will index: the recording's length, its acknowledged
+/// sequence and its recording generation. Reading, rendering, sealing and
+/// writing the entry run without the lock, so the session's appends go on
+/// meanwhile (HHP-M5: in a daemon's upload shape, holding the lock for the
+/// whole rebuild stalled a fresh session's appends for seconds). Their frames
+/// reach the entry through the live-append queue once the rebuild has written
+/// it ([`queue_appended_frames`], which keeps them while the rebuild runs).
+/// A re-import while the lock is not held advances the generation; the
+/// rebuild then removes the entry it wrote, which describes a recording the
+/// session no longer has (Fleet-Session-Archive.md §4 "How a rebuild
+/// writes").
 ///
 /// # Errors
 ///
@@ -946,28 +1049,44 @@ pub async fn index_session_full(
     let events_path =
         state.config.recordings_dir.as_ref().map(|dir| events_ahr_path(dir, session_id));
     let has_recording = events_path.as_ref().is_some_and(|path| path.exists());
-    // Taken only for an existing recording: taking it creates the session's
-    // recording directory.
-    let taken = match (state.ahr_event_writers.as_ref(), has_recording) {
-        (Some(registry), true) => {
-            Some(registry.lock_session(session_id).await.map_err(SessionIndexError::Other)?)
+    // What the rebuild indexes, noted under the session's events lock: no
+    // write of it is in progress, so flushing a cached writer's last block
+    // leaves the file at a block boundary, and the length read then is where
+    // the recording the entry describes ends. The lock is taken only for an
+    // existing recording: taking it creates the session's recording directory.
+    // From here until the entry is written, the session's live-append frames
+    // wait in its queue: added to the entry this rebuild replaces, those
+    // newer than the snapshot would be lost.
+    let rebuilding = Rebuilding::enter(&state.session_index, session_id);
+    let snapshot = match (state.ahr_event_writers.as_ref(), events_path.as_ref()) {
+        (Some(registry), Some(path)) if has_recording => {
+            let guard =
+                registry.lock_session(session_id).await.map_err(SessionIndexError::Other)?;
+            guard.flush();
+            let length = std::fs::metadata(path).map(|meta| meta.len()).ok();
+            let source_seq = acknowledged_seq(state, session_id).await?;
+            let generation = recording_generation(state, org_id, session_id).await?;
+            drop(guard);
+            Some(Snapshot {
+                length,
+                source_seq,
+                generation,
+            })
         }
         _ => None,
     };
-    if let Some(guard) = taken.as_ref() {
-        // Under the session's lock no other write of it is in progress, so
-        // this only writes out a cached writer's last block.
-        guard.flush();
-    }
-    let source_seq = RecordingsIndexStore::new(state.db.pool())
-        .get(session_id)
-        .await?
-        .map_or(0, |record| record.acknowledged_seq);
+    #[cfg(feature = "test-support")]
+    state.session_index.hold_after_snapshot(session_id).await;
+    let source_seq = match snapshot.as_ref() {
+        Some(snapshot) => snapshot.source_seq,
+        None => acknowledged_seq(state, session_id).await?,
+    };
     let mut acc = IndexAccumulator::default();
-    if let Some(path) = events_path.filter(|_| has_recording) {
+    if let Some(path) = events_path.clone().filter(|_| has_recording) {
+        let limit = snapshot.as_ref().and_then(|snapshot| snapshot.length);
         acc = tokio::task::spawn_blocking(move || {
             let mut acc = IndexAccumulator::default();
-            read_recording(&path, &mut acc).map(|_| acc)
+            read_recording(&path, limit, &mut acc).map(|_| acc)
         })
         .await
         .map_err(|e| SessionIndexError::Other(anyhow::anyhow!("reading the recording: {e}")))??;
@@ -983,6 +1102,136 @@ pub async fn index_session_full(
             });
         }
     }
+    write_whole_entry(
+        state,
+        store,
+        org_id,
+        session_id,
+        row,
+        acc,
+        source_seq,
+        has_recording,
+    )
+    .await?;
+    if let (Some(snapshot), Some(registry)) = (snapshot, state.ahr_event_writers.as_ref()) {
+        // A re-import between the snapshot and the write truncated the
+        // recording and advanced its generation; it also removed the entry,
+        // under this lock, but possibly before the write above. So the entry
+        // written may describe the old recording: remove it. A re-import after
+        // this check removes the entry itself.
+        let _guard = registry.lock_session(session_id).await.map_err(SessionIndexError::Other)?;
+        if recording_generation(state, org_id, session_id).await? != snapshot.generation {
+            let mut tx = state.db.begin_tenant_tx(org_id).await?;
+            delete_entry(state, tx.as_mut(), org_id, session_id).await?;
+            tx.commit().await.map_err(ah_local_db::Error::from)?;
+            #[cfg(feature = "test-support")]
+            state.session_index.count_rebuild_discarded(session_id);
+            debug!(
+                session_id,
+                "session index: a re-import changed the recording during the rebuild; its entry is removed"
+            );
+            return Ok(());
+        }
+    }
+    // The frames appended while the rebuild ran wait in the session's queue:
+    // add them now, so the entry ends where the recording does. Those the
+    // snapshot already holds are skipped by their event index.
+    drop(rebuilding);
+    Box::pin(flush_queued_appends(state, org_id, Some(session_id))).await;
+    Ok(())
+}
+
+/// A session's place in [`SessionIndexService::rebuilding`], given up when
+/// dropped (however the rebuild ends).
+struct Rebuilding {
+    service: Arc<SessionIndexService>,
+    session_id: String,
+}
+
+impl Rebuilding {
+    fn enter(service: &Arc<SessionIndexService>, session_id: &str) -> Self {
+        if let Ok(mut rebuilding) = service.rebuilding.lock() {
+            *rebuilding.entry(session_id.to_string()).or_default() += 1;
+        }
+        Self {
+            service: Arc::clone(service),
+            session_id: session_id.to_string(),
+        }
+    }
+}
+
+impl Drop for Rebuilding {
+    fn drop(&mut self) {
+        if let Ok(mut rebuilding) = self.service.rebuilding.lock() {
+            if let Some(count) = rebuilding.get_mut(&self.session_id) {
+                *count -= 1;
+                if *count == 0 {
+                    rebuilding.remove(&self.session_id);
+                }
+            }
+        }
+    }
+}
+
+/// Whether a rebuild is writing `session_id`'s entry now.
+fn rebuilding(state: &AppState, session_id: &str) -> bool {
+    state
+        .session_index
+        .rebuilding
+        .lock()
+        .is_ok_and(|rebuilding| rebuilding.contains_key(session_id))
+}
+
+/// What a rebuild indexes, noted under the session's events lock
+/// ([`index_session_full`]).
+struct Snapshot {
+    /// The recording's length then, at a block boundary (`None`: unreadable;
+    /// the rebuild reads what it finds).
+    length: Option<u64>,
+    /// Its acknowledged sequence, the entry's `source_seq`.
+    source_seq: i64,
+    /// Its recording generation, which a re-import advances.
+    generation: Option<i64>,
+}
+
+/// The acknowledged sequence of `session_id`'s recording (0 with no row).
+async fn acknowledged_seq(state: &AppState, session_id: &str) -> IndexResult<i64> {
+    Ok(RecordingsIndexStore::new(state.db.pool())
+        .get(session_id)
+        .await?
+        .map_or(0, |record| record.acknowledged_seq))
+}
+
+/// The recording generation of `session_id` (`None`: not under recording
+/// generations, or a database that cannot open a tenant transaction).
+async fn recording_generation(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+) -> IndexResult<Option<i64>> {
+    if !tenant_transactions_available(state) {
+        return Ok(None);
+    }
+    let mut tx = state.db.begin_tenant_tx(org_id).await?;
+    let generation = RecordingGenerations::get(tx.as_mut(), org_id, session_id).await?;
+    tx.commit().await.map_err(ah_local_db::Error::from)?;
+    Ok(generation)
+}
+
+/// Render, seal and tokenize the entry `acc` holds (on the blocking pool:
+/// CPU seconds for a large session) and write it in place of the session's
+/// entry, in batches.
+#[allow(clippy::too_many_arguments)]
+async fn write_whole_entry(
+    state: &AppState,
+    store: &IndexStore,
+    org_id: &str,
+    session_id: &str,
+    row: SessionIndexMetadata,
+    mut acc: IndexAccumulator,
+    source_seq: i64,
+    has_recording: bool,
+) -> IndexResult<()> {
     acc.merge_metadata(&row);
     let mut metadata = acc.finish_metadata(session_id);
     if let Some(path) = state.config.recordings_dir.as_ref().filter(|_| has_recording) {
@@ -996,8 +1245,6 @@ pub async fn index_session_full(
         urls: std::mem::take(&mut acc.urls),
         source_seq,
     };
-    // Rendering, sealing and tokenizing an entry takes CPU seconds for a
-    // large session: on the blocking pool, never on an async worker.
     let prepare_store = Arc::clone(store);
     let prepared = tokio::task::spawn_blocking(move || prepare_store.prepare_session_index(&doc))
         .await
@@ -1005,12 +1252,11 @@ pub async fn index_session_full(
     store
         .replace_session_index_in_batches(&state.db, &prepared, SESSION_INDEX_WRITE_BATCH_ROWS)
         .await?;
-    drop(taken);
     debug!(
         session_id,
         turns = prepared.turn_count(),
         tokens = prepared.token_count(),
-        "session index: rebuilt an entry"
+        "session index: wrote a whole entry"
     );
     Ok(())
 }
@@ -1172,6 +1418,12 @@ pub async fn index_appended_frames(
     let Some(store) = eager_store(state).await else {
         return;
     };
+    // A rebuild is replacing the entry: these frames are added after it
+    // (`index_session_full` flushes the queue when it has written).
+    if rebuilding(state, session_id) {
+        requeue_frames(state, org_id, session_id, frames.to_vec(), acknowledged_seq);
+        return;
+    }
     let mut acc = IndexAccumulator::default();
     for frame in frames {
         acc.push_frame(frame);
@@ -1195,12 +1447,165 @@ pub async fn index_appended_frames(
             );
         }
         Ok(SessionIndexAppendOutcome::Missing) => {
+            // A rebuild running now reads the recording only up to its
+            // snapshot, which may be older than these frames: keep them for
+            // when it has written the entry ([`index_session_full`]).
+            if rebuild_pending(state, session_id) {
+                requeue_frames(state, org_id, session_id, frames.to_vec(), acknowledged_seq);
+                return;
+            }
+            // A fresh session's first frames are its whole recording so far:
+            // the entry is built from them, with no rebuild.
+            if frames.iter().map(|frame| frame.event_idx).min() == Some(1)
+                && Box::pin(create_entry_from_frames(
+                    state,
+                    &store,
+                    org_id,
+                    session_id,
+                    frames,
+                    acknowledged_seq,
+                ))
+                .await
+            {
+                return;
+            }
             // Built whole in the background: the append does not wait for
-            // the rebuild turn (§4 "When").
+            // the rebuild turn (§4 "When"). Its snapshot is taken after these
+            // frames were written, so it holds them.
             schedule_rebuild(state, org_id, session_id);
         }
         Err(error) => {
             warn!(session_id, error = %error, "session index: appending events failed");
+        }
+    }
+}
+
+/// Whether a rebuild of `session_id` is scheduled or running
+/// ([`schedule_rebuild`], [`create_entry_from_frames`]).
+fn rebuild_pending(state: &AppState, session_id: &str) -> bool {
+    state
+        .session_index
+        .rebuild_pending
+        .lock()
+        .is_ok_and(|pending| pending.contains(session_id))
+}
+
+/// Put `frames` back at the head of `session_id`'s live-append queue, before
+/// any queued after them, so they are added in recording order: the entry
+/// skips an event at or below the newest it holds. Starts a flusher if the
+/// session has none (a search's flush took the frames).
+fn requeue_frames(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+    mut frames: Vec<IndexedFrame>,
+    acknowledged_seq: u64,
+) {
+    {
+        let Ok(mut queue) = state.session_index.append_queue.lock() else {
+            return;
+        };
+        if let Some(queued) = queue.get_mut(session_id) {
+            frames.append(&mut queued.frames);
+            queued.frames = frames;
+            queued.acknowledged_seq = queued.acknowledged_seq.max(acknowledged_seq);
+            return;
+        }
+    }
+    queue_appended_frames(state, org_id, session_id, frames, acknowledged_seq);
+}
+
+/// Create the entry of a fresh live session from its queued `frames`, which
+/// start at its first record and so are its whole recording so far: the
+/// rebuild a missing entry otherwise takes reads, renders and seals what
+/// these frames already hold. Only for a session still not under recording
+/// generations (the live appends' kind; one under them is rebuilt from its
+/// recording). It holds the session's place among the rebuilds and the
+/// rebuild turn, and writes only while the entry is still missing, so it
+/// never replaces a rebuild's. Returns whether the frames were taken care of
+/// (written, or queued again behind a running rebuild); on `false` the caller
+/// schedules a rebuild.
+async fn create_entry_from_frames(
+    state: &AppState,
+    store: &IndexStore,
+    org_id: &str,
+    session_id: &str,
+    frames: &[IndexedFrame],
+    acknowledged_seq: u64,
+) -> bool {
+    match recording_generation(state, org_id, session_id).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return false,
+        Err(error) => {
+            warn!(session_id, error = %error, "session index: reading the recording generation failed");
+            return false;
+        }
+    }
+    {
+        let Ok(mut pending) = state.session_index.rebuild_pending.lock() else {
+            return false;
+        };
+        if !pending.insert(session_id.to_string()) {
+            drop(pending);
+            requeue_frames(state, org_id, session_id, frames.to_vec(), acknowledged_seq);
+            return true;
+        }
+    }
+    let pending = PendingFinalize {
+        service: Arc::clone(&state.session_index),
+        session_id: session_id.to_string(),
+    };
+    let _turn = state.session_index.rebuild_turn().await;
+    let created: IndexResult<bool> = async {
+        let exists = {
+            let mut tx = state.db.begin_tenant_tx(org_id).await?;
+            let entry = store.session_index_entry(tx.as_mut(), org_id, session_id).await?;
+            tx.commit().await.map_err(ah_local_db::Error::from)?;
+            entry.is_some()
+        };
+        if exists {
+            // Written meanwhile (a search's catch-up): add the frames to it.
+            return Ok(false);
+        }
+        let row = row_metadata(state, org_id, session_id, true).await?;
+        let mut acc = IndexAccumulator::default();
+        for frame in frames {
+            acc.push_frame(frame);
+        }
+        let has_recording = state
+            .config
+            .recordings_dir
+            .as_ref()
+            .is_some_and(|dir| events_ahr_path(dir, session_id).exists());
+        let source_seq = i64::try_from(acknowledged_seq).unwrap_or(i64::MAX);
+        write_whole_entry(
+            state,
+            store,
+            org_id,
+            session_id,
+            row,
+            acc,
+            source_seq,
+            has_recording,
+        )
+        .await?;
+        Ok(true)
+    }
+    .await;
+    match created {
+        Ok(true) => {
+            #[cfg(feature = "test-support")]
+            state.session_index.count_created_from_frames(session_id);
+            true
+        }
+        Ok(false) => {
+            drop(pending);
+            requeue_frames(state, org_id, session_id, frames.to_vec(), acknowledged_seq);
+            true
+        }
+        Err(error) => {
+            warn!(session_id, error = %error, "session index: creating an entry from appended frames failed");
+            false
         }
     }
 }

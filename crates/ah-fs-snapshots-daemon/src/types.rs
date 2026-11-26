@@ -796,12 +796,26 @@ impl Request {
         Self::MountAgentHarborFsInterposeWithHints((request, hints))
     }
 
+    /// Unmount every interpose session (the payload names none).
     pub fn unmount_agentharborfs_interpose() -> Self {
         Self::UnmountAgentHarborFsInterpose(vec![])
     }
 
+    /// Unmount the interpose session whose socket is `socket`. A daemon
+    /// that predates addressed requests ignores the payload and unmounts
+    /// its one session.
+    pub fn unmount_agentharborfs_interpose_at(socket: &std::path::Path) -> Self {
+        Self::UnmountAgentHarborFsInterpose(socket.to_string_lossy().into_owned().into_bytes())
+    }
+
+    /// The status of the newest interpose session (the payload names none).
     pub fn status_agentharborfs_interpose() -> Self {
         Self::StatusAgentHarborFsInterpose(vec![])
+    }
+
+    /// The status of the interpose session whose socket is `socket`.
+    pub fn status_agentharborfs_interpose_at(socket: &std::path::Path) -> Self {
+        Self::StatusAgentHarborFsInterpose(socket.to_string_lossy().into_owned().into_bytes())
     }
 
     /// Create a request to set the mountpoint on a ZFS dataset and mount it.

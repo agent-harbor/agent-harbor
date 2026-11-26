@@ -1,0 +1,92 @@
+#+TITLE: An organization cap on a capability does not reach the capabilities that refine it, and the specs do not say whether it should
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor @ 451372d9b2
+  :area: capability policy (generic layer, AQ11)
+  :END:
+
+* Observed
+
+  =ah_rest_api_contract::resolve_effect= applies each cap layer with
+  =cap_effect=, which matches a capability key (=PolicyKey::Capability=) by
+  the capability's exact name
+  (=crates/ah-rest-api-contract/src/capability_policy.rs=, =PolicyKey::matches=,
+  ~600). The =refines= rule is applied only to the workspace effect
+  (=workspace_effect=, ~1057), never to a cap. So with the organization cap
+
+  #+begin_example
+  [cap]
+  "docs.suggest" = { effect = "denied" }
+  #+end_example
+
+  and no workspace entry, the operation =(docs.suggest, write_gated)= resolves
+  to =denied= (=Cap { layer: "org", key: "docs.suggest" }=), while
+  =(docs.suggest.legal, write_gated)=, whose registry entry has
+  =refines = "docs.suggest"=, resolves to =approval= under =standard=. The
+  cap does not reach the refinement.
+
+  The same happens to an admin entry: under the workspace effects
+  ={"docs.suggest": denied, "docs.suggest.legal": approval}= the refinement
+  is =approval=. That one is what APR-AREQ7 says (below), and is recorded here
+  only because the two together let a refinement be looser than what it
+  refines.
+
+* Expected
+
+  Not specified for the cap. APR-AREQ7
+  ([[file:../specs/Interactive-Login-Requests.md][Interactive-Login-Requests.md]]
+  § APR-AREQ7, approved) gives the inheritance for the workspace effect only:
+
+  #+begin_quote
+  An operation of a capability R that refines P, when R has no entry of its
+  own, takes the stricter of its own effect by rules 2 to 5 and the effect of
+  the same operation (same tier) under P, so a refinement can only make a
+  step stricter.
+  #+end_quote
+
+  APR-AREQ9 item 2 says a cap "takes the same keys, =tier:= included, and
+  resolves by the same precedence, without a preset". It does not say whether
+  "the same precedence" includes the =refines= rule. Read one way, a cap on P
+  bounds every refinement of P (the organization's "hard rule" is then hard for
+  the refinements too); read the other way, it bounds P alone and an
+  organization that means both names both. The code takes the second reading.
+
+  The question is the generic layer's, not a connector's: any refining
+  capability is affected.
+
+* Evidence
+
+  Found while building slice 4 of
+  [[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]]
+  § "Capabilities and Grant Bundles for Connector Tool Calls" (pending), where
+  a review showed that the server, selecting =docs.suggest.legal= for a Google
+  Docs suggestion, would hold a call the gateway refuses under the cap above.
+  The connector side is safe today: while the server has no trusted option
+  values it judges a write-gated call under the strictest effect of the rule's
+  capability and every =escalate= capability
+  (=crates/ah-rest-server/src/handlers/proposals.rs=,
+  =candidate_capabilities= and =refuse_a_denied_call=), so the cap on
+  =docs.suggest= refuses the call. The test
+  =without_trusted_options_a_call_takes_the_strictest_of_its_candidate_capabilities=
+  (=crates/ah-rest-server/tests/connector_proposals.rs=) covers both the cap
+  and the workspace-entry case. It will matter again once trusted option
+  values make the server select a single capability.
+
+* Suggested direction
+
+  Decide in APR-AREQ9 whether a cap keyed by a capability also bounds the
+  capabilities that refine it. If it does, =cap_effect= follows the =refines=
+  chain as =workspace_effect= does (a cap on P applies to R unless the cap has
+  an entry for R itself, mirroring APR-AREQ7). If it does not, say so in
+  APR-AREQ9, and the WebUI's cap editor should show the refinements a cap
+  leaves uncovered. Either way, Department-SaaS-Connectors.md decision O must
+  then say what a selected refinement resolves to before trusted option values
+  are built.
+
+* Related
+
+  - [[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]]
+    § "The manifest rule", "Argument-conditioned selection (decision O)".

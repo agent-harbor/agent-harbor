@@ -130,6 +130,7 @@ ah-history-adapters = { workspace = true }
 ah-hub-metrics = { workspace = true }
 # The next-item selector that orders `GET /api/v1/inbox`.
 ah-inbox = { workspace = true }
+ah-intents = { workspace = true }
 ah-ipc = { workspace = true }
 # Base and role prompts resolve through the ah-lib chain; prompt programs run
 # under the workflow-command contract (EP2).

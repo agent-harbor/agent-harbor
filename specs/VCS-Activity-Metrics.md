@@ -1,18 +1,19 @@
 ---
 title: VCS Activity Metrics
-status: Proposed
-last_updated: 2026-11-24
+status: Approved
+last_updated: 2026-11-26
 ---
 
 # VCS Activity Metrics
 
 <!-- cspell:words promtool Pipfile pubspec Podfile openpgp gpgsig subpacket signingkey atext partialclonefilter blobless mailmap gitmailmap numstat noreply sshsig textconv linguist promisor PromQL kts mjs cjs mts cts nims nimble mli exs hrl psm tfvars jsonc mdx adoc asciidoc ipynb lockb pyi hxx ipp cxx dockerfile Containerfile pseudonymize -->
 
-> **Status:** 🚧 Proposed. Specs only; nothing here is implemented, and every
-> requirement is `[status:proposed]`. Approval: pending. The operator's
-> answers of 2026-11-24 to four design questions are recorded in
-> [§ Decisions](#decisions) as direction ("decided 2026-11-24 by operator");
-> everything this text builds on them is a proposal awaiting review.
+> **Status:** Approved 2026-11-26 by operator, relayed by fm-mgr: the
+> operator accepted the recommendation of every open question, Q1 to Q12
+> ([§ Open Questions](#open)), and VAM-AREQ1 to VAM-AREQ9 are
+> `[status:approved]`. ☐ Planned: nothing here is implemented. The
+> operator's answers of 2026-11-24 to four design questions are recorded in
+> [§ Decisions](#decisions) as direction ("decided 2026-11-24 by operator").
 >
 > **Milestones:** [2026-11-24-VCS-Activity-Metrics](../milestones/2026-11-24-VCS-Activity-Metrics.milestones.org)
 > (VAM-M0 to VAM-M5).
@@ -56,7 +57,7 @@ message-digest deduplication reused here),
 
 | Component                                                       | Status | Milestone |
 | --------------------------------------------------------------- | ------ | --------- |
-| This spec and its milestone plan                                | 🚧     | VAM-M0    |
+| This spec and its milestone plan                                | ✓      | VAM-M0    |
 | Counting engine, deduplication, file types, `ah vcs-activity`   | ☐      | VAM-M1    |
 | OTLP export, Grafana dashboard and recording rules              | ☐      | VAM-M2    |
 | Author registry from local features (email, signing keys, etc.) | ☐      | VAM-M3    |
@@ -67,19 +68,19 @@ message-digest deduplication reused here),
 
 ## Decisions
 
-| ID    | Decision                                                                                                                                                                                                                                                                                                                                                                                                                             | Status                         |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------ |
-| VAM-1 | **Time model.** Authored-date rolling windows exported as gauges (7d, 30d and 90d, like the badge windows), not observation counters.                                                                                                                                                                                                                                                                                                | decided 2026-11-24 by operator |
-| VAM-2 | **Branches.** All fetched branches, deduplicated. In the operator's words: "we should control the VCS setup of the agents to ensure patch IDs are used and commits are properly deduplicated. We already defined the deduplication machinery for the badges; it should be reused here."                                                                                                                                              | decided 2026-11-24 by operator |
-| VAM-3 | **Identity.** "We need a mapping from features to authors — features include email addresses, PGP keys, etc. One author may be recognized by their features. Importing the data from the forge may be done automatically."                                                                                                                                                                                                           | decided 2026-11-24 by operator |
-| VAM-4 | **Surface.** OTLP from the first export milestone, through the exporter the daemon already runs; a Prometheus scrape through Fleet-Observability's `[observability.metrics]` surface when FOBS-M8 lands (coordinated with it, not duplicated); a node-exporter textfile as a documented alternative. The operator asked whether the daemon already has metrics; the facts are in [§ Where the series are exported](#where-exported). | proposed; approval pending     |
-| VAM-5 | Everything else in this document: the counting rules, the series and labels, the file-type map, the registry design, the configuration keys and their defaults.                                                                                                                                                                                                                                                                      | proposed; approval pending     |
+| ID    | Decision                                                                                                                                                                                                                                                                                                                                                                                                                             | Status                                                  |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------- |
+| VAM-1 | **Time model.** Authored-date rolling windows exported as gauges (7d, 30d and 90d, like the badge windows), not observation counters.                                                                                                                                                                                                                                                                                                | decided 2026-11-24 by operator                          |
+| VAM-2 | **Branches.** All fetched branches, deduplicated. In the operator's words: "we should control the VCS setup of the agents to ensure patch IDs are used and commits are properly deduplicated. We already defined the deduplication machinery for the badges; it should be reused here."                                                                                                                                              | decided 2026-11-24 by operator                          |
+| VAM-3 | **Identity.** "We need a mapping from features to authors — features include email addresses, PGP keys, etc. One author may be recognized by their features. Importing the data from the forge may be done automatically."                                                                                                                                                                                                           | decided 2026-11-24 by operator                          |
+| VAM-4 | **Surface.** OTLP from the first export milestone, through the exporter the daemon already runs; a Prometheus scrape through Fleet-Observability's `[observability.metrics]` surface when FOBS-M8 lands (coordinated with it, not duplicated); a node-exporter textfile as a documented alternative. The operator asked whether the daemon already has metrics; the facts are in [§ Where the series are exported](#where-exported). | decided 2026-11-26 by operator, relayed by fm-mgr (Q11) |
+| VAM-5 | Everything else in this document: the counting rules, the series and labels, the file-type map, the registry design, the configuration keys and their defaults.                                                                                                                                                                                                                                                                      | approved 2026-11-26 by operator, relayed by fm-mgr      |
 
 <a id="areqs"></a>
 
 ## Authoritative Requirements
 
-### VAM-AREQ1: Per-author commit and line statistics per repository and file type `[status:proposed]`
+### VAM-AREQ1: Per-author commit and line statistics per repository and file type `[status:approved]`
 
 From the operator's request of 2026-11-24. For each author and each
 repository, Agent Harbor exports the number of commits and the lines added,
@@ -90,7 +91,7 @@ authors committing Rust and Markdown to two local bare remotes yields the
 series of [§ Series](#series) with the values the fixture's own
 `git diff -U0` gives (`vam_counts_commits_and_lines_per_author_repo_and_file_type`).
 
-### VAM-AREQ2: Aggregation in Grafana is easy and cheap `[status:proposed]`
+### VAM-AREQ2: Aggregation in Grafana is easy and cheap `[status:approved]`
 
 From the operator's request ("designed so aggregation is very easy and cheap
 in Grafana"). Every value is a gauge that is additive over `repo`,
@@ -102,7 +103,7 @@ per-panel deduplication logic. _Observed by:_ the recording rules of
 [§ Grafana recipes](#grafana) pass `promtool test rules` against a fixture
 exposition of two machines (`vam_recording_rules_dedupe_two_machines`).
 
-### VAM-AREQ3: Rolling windows of authored dates `[status:proposed]`
+### VAM-AREQ3: Rolling windows of authored dates `[status:approved]`
 
 Restates VAM-1 (decided 2026-11-24 by operator). A commit counts in the
 windows `7d`, `30d` and `90d` that contain its author date. The values are
@@ -112,7 +113,7 @@ answers it at any instant without `increase()` over a counter that restarts
 with the daemon. _Observed by:_ advancing the test clock moves a commit out
 of `7d` and keeps it in `30d` (`vam_windows_slide_with_the_clock`).
 
-### VAM-AREQ4: Every fetched branch, each change counted once `[status:proposed]`
+### VAM-AREQ4: Every fetched branch, each change counted once `[status:approved]`
 
 Restates VAM-2 (decided 2026-11-24 by operator). The commits counted are
 those of every branch the repository state fetcher mirrors for the user's
@@ -124,7 +125,7 @@ reference. _Rationale:_ counting only the default branch misses work in
 progress; counting every branch without deduplication counts a rebased
 branch twice. _Observed by:_ `vam_rebased_and_cherry_picked_changes_count_once`.
 
-### VAM-AREQ5: Authors are recognized by their features `[status:proposed]`
+### VAM-AREQ5: Authors are recognized by their features `[status:approved]`
 
 Restates VAM-3 (decided 2026-11-24 by operator). An **author** is a person
 recognized by any of their **features**: commit email addresses, signing keys
@@ -136,7 +137,7 @@ authors makes per-person totals wrong. _Observed by:_
 `vam_registry_merges_an_authors_features` (VAM-M3) and
 `vam_forge_import_adds_login_and_keys` (VAM-M4).
 
-### VAM-AREQ6: Bounded cardinality, with visible drops `[status:proposed]`
+### VAM-AREQ6: Bounded cardinality, with visible drops `[status:approved]`
 
 The number of exported series is bounded by a configured limit. A series not
 exported because of the limit is counted, and the choice of what is dropped
@@ -146,7 +147,7 @@ bound keeps a machine with hundreds from flooding the user's Prometheus, and
 the drop count tells the user to adjust. _Observed by:_
 `vam_series_bound_drops_the_least_active_pairs_and_counts_them`.
 
-### VAM-AREQ7: Private by default, never public `[status:proposed]`
+### VAM-AREQ7: Private by default, never public `[status:approved]`
 
 Repository names and author emails are private data. Nothing of this spec
 leaves the machine unless the user enables export in a host-scope
@@ -157,7 +158,7 @@ repositories and named people; the badge's core invariant
 forbids counting non-Agent-Harbor activity there. _Observed by:_
 `vam_exports_nothing_by_default_and_never_feeds_the_badge_ledger`.
 
-### VAM-AREQ8: No load the user notices, and no new network access of its own `[status:proposed]`
+### VAM-AREQ8: No load the user notices, and no new network access of its own `[status:approved]`
 
 The counting runs in the daemon (and in a single-tenant server) as a
 consumer of the repository state fetcher: it fetches nothing itself, reads
@@ -167,7 +168,7 @@ calls a network API, and only when the user turned it on. _Rationale:_
 RSF-AREQ2 (one shared producer) and RSF-AREQ8 (the fetcher queries no forge
 API). _Observed by:_ `vam_runs_no_git_network_command_of_its_own`.
 
-### VAM-AREQ9: Existing surfaces only `[status:proposed]`
+### VAM-AREQ9: Existing surfaces only `[status:approved]`
 
 The series are exported through the daemon's existing OTLP exporter and,
 once FOBS-M8 lands, through the Prometheus surface it defines. No second
@@ -241,8 +242,8 @@ how a user picks surfaces. _Observed by:_ the same value through OTLP and
    remotes share (VAM-AREQ2); it stops the predecessors of every amended or
    force-pushed commit from being counted as extra work, which patch ids
    cannot catch because an amend changes the patch. The cost (work on a
-   branch deleted unmerged disappears from the counts) is
-   [Open question Q6](#q6).
+   branch deleted unmerged disappears from the counts) is accepted
+   ([Q6](#q6), decided 2026-11-26: reachable state, revisited after use).
 4. **Walk.** `git rev-list --since=<now − 90 d − 1 d>` over the tips, then
    filtered by author date. `--since` limits by committer date
    (<https://git-scm.com/docs/git-rev-list>, "Commit Limiting"); a commit's
@@ -315,7 +316,8 @@ therefore not rewrite commits in ways that change their patch (squashing
 after review is the main case) unless the workflow wants the squash counted
 as the change. Commit-message conventions also matter, because the message
 digest is the fallback. What Agent Harbor configures in an agent's Git setup
-for this is [Open question Q9](#q9); this spec does not change any agent
+for this is a follow-up for the owner of the agents' Git configuration
+([Q9](#q9), decided 2026-11-26); this spec does not change any agent
 setup.
 
 ### Lines
@@ -345,8 +347,8 @@ numstat's figures sums `change=~"added|edited"`. Zero context
 makes every hunk one contiguous changed region, so a hunk that removes 3
 lines and adds 5 is 3 lines edited and 2 added. The algorithm is named,
 not read from `diff.algorithm`, because numstat totals depend on it and two
-machines must agree. Whether `edited` should be defined otherwise is
-[Q1](#q1).
+machines must agree. This definition of `edited` is decided ([Q1](#q1),
+option A, 2026-11-26).
 
 - **Binary files** (Git prints `Binary files … differ`, no hunk): no lines.
 - **Renames** (`-M`, Git's default 50 % similarity): the lines are the
@@ -362,7 +364,7 @@ machines must agree. Whether `edited` should be defined otherwise is
 
 ### Generated, vendored and lock files
 
-Proposed (open as [Q2](#q2)): such files are **classified, not dropped**.
+Decided ([Q2](#q2), option A, 2026-11-26): such files are **classified, not dropped**.
 They take one of three reserved file types before the extension map is
 consulted, so their lines are visible and any dashboard can exclude them with
 `file_type!~"generated|vendored|lockfile"`:
@@ -474,11 +476,14 @@ dashboard groups, not what a linguist distinguishes.
 
 Signatures are **parsed, not verified**: the daemon runs no `gpg` or
 `ssh-keygen` (no external program, no keyring, no prompt). An unverified
-signature's key id is a claim of the same strength as an email; whether to
-verify once the forge import supplies public keys is [Q4](#q4). The author
+signature's key id is a claim of the same strength as an email. VAM-M3
+never verifies; whether to verify once the forge import supplies public
+keys is decided with VAM-M4 ([Q4](#q4), decided 2026-11-26). The author
 name (`%an`) is not a feature: names collide (two "Alex"es) and one person
 writes theirs several ways. Committer email and `Co-authored-by:` trailers
-are not features of the author in this version ([Q7](#q7)).
+are not features of the author in this version: only the author is
+credited, and a separate `ah_vcs_coauthor_commits` gauge may come later
+([Q7](#q7), decided 2026-11-26).
 
 **`.mailmap`** is honoured as Git honours it
 (<https://git-scm.com/docs/gitmailmap>): the `.mailmap` blob of the
@@ -491,8 +496,9 @@ transport keys, RSF § "Credentials").
 
 ### The registry
 
-Local to the daemon (`ah-local-db`, beside the fetcher's tables; a hosted
-registry that machines share is [Q8](#q8)):
+Local to the daemon (`ah-local-db`, beside the fetcher's tables). Machines
+share it through a host-scope configuration file the user syncs; a hosted
+registry per organization is a later spec ([Q8](#q8), decided 2026-11-26):
 
 - `vcs_authors`: `author_key` (primary key), `display_name`, `source`
   (`config`, `self`, `cli`, `forge`), `created_at`.
@@ -542,8 +548,12 @@ Automatic, as VAM-3 directs, and off until the user turns it on
 
 When: once a day, and when a pass finds an unknown email in a repository on
 a supported forge; bounded per run (100 requests per forge by default),
-honouring the forge's rate-limit headers. With which credential, and whether
-a team's import should run once centrally, are [Q5](#q5). Imported features
+honouring the forge's rate-limit headers. The credential is a dedicated token
+reference in host configuration (an environment variable or file, as
+`[telemetry.otel]` credentials are); the `gh` / `glab` CLI's token is not
+reused, and requests are unauthenticated where the API allows ([Q5](#q5),
+decided 2026-11-26). A team's central import belongs to the later hosted
+registry ([Q8](#q8)). Imported features
 are source `forge`, the lowest precedence: they never override what the user
 configured.
 
@@ -700,7 +710,8 @@ when the receiver lagged, and at least hourly so the windows slide even when
 no remote changes. The windows are anchored at the pass's `now` and use
 `BadgeWindow` (`[now − N × 86 400 s, now]`,
 `ah_domain_types::telemetry_badge`). Recomputing at each pass, not daily,
-avoids a daily step in every graph ([Q3](#q3)).
+avoids a daily step in every graph ([Q3](#q3), decided 2026-11-26: the
+three windows, recomputed per pass; `1d` revisited after use).
 
 **Incremental.** Per commit, the consumer caches what it read, keyed by
 commit id and the two versions of `ah_vcs_activity_info`: author email and
@@ -769,7 +780,8 @@ What exists (read on `origin/agents` at `1195c3434a`, 2026-11-24):
 metrics`, `prometheus.listen`, `otlp = true` under
   `[observability.metrics]`).
 
-The proposal (VAM-4, pending):
+The surface (VAM-4, decided 2026-11-26 by operator, relayed by fm-mgr, as
+[Q11](#q11) recommended):
 
 1. **OTLP** (VAM-M2): instruments declared as `const Instrument`s in the
    consumer's crate and recorded through the daemon's `TelemetryEmitter`, so
@@ -798,7 +810,9 @@ The proposal (VAM-4, pending):
 - **Off by default.** `enabled = false` computes nothing; `export = []`
   exports nothing even when counting is on (the local `ah vcs-activity`
   report still works). Turning export on is the user's act in a host-scope
-  file. Whether counting itself should default on is [Q10](#q10).
+  file. Counting itself also defaults off, and an author the registry does
+  not resolve is exported under the `email` label ([Q10](#q10), decided
+  2026-11-26).
 - **What leaves, when exported:** aggregate counts with the labels of
   [§ Series](#series). Never a commit id, message, message digest, patch id,
   path, branch name, signing key or forge id. `author` is an email for an
@@ -888,6 +902,11 @@ recognized the same way in both.
 
 ## Open Questions
 
+Each question below was decided 2026-11-26 by operator, relayed by fm-mgr,
+as its recommendation ("all recommendations accepted"), and the answers
+are folded into the text above. The questions stay here with their options
+as the record of what was weighed.
+
 <a id="q1"></a>
 
 > **Q1. The definition of "edited".**
@@ -902,6 +921,8 @@ recognized the same way in both.
 >   intuition, costlier, and two implementations disagree.
 >
 > Recommendation: A.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation, option A: `edited = min(removed, added)` per zero-context hunk.
 
 <a id="q2"></a>
 
@@ -916,6 +937,11 @@ recognized the same way in both.
 > Recommendation: A. Also open: whether the name-based `generated` list
 > should grow (snapshots, `.snap`; `*.designer.cs`), and whether
 > `linguist-documentation` deserves a class.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation, option A: classify them as the file types `generated`,
+> `vendored` and `lockfile`. The two further points (growing the `generated`
+> list, a class for `linguist-documentation`) had no recommendation and stay
+> open.
 
 <a id="q3"></a>
 
@@ -925,6 +951,9 @@ recognized the same way in both.
 > midnight UTC instead (stable within a day, but every graph steps once a
 > day). Recommendation: keep the three, recompute per pass, revisit `1d` after
 > use.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation: the three windows `7d`, `30d` and `90d`, recomputed
+> at each pass; `1d` revisited after use.
 
 <a id="q4"></a>
 
@@ -934,6 +963,9 @@ recognized the same way in both.
 > verify (proposed for VAM-M3); verify when the public key is known (VAM-M4);
 > count only verified keys. Recommendation: never in VAM-M3, decide with
 > VAM-M4.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation: no verification in VAM-M3; whether to verify is
+> decided with VAM-M4.
 
 <a id="q5"></a>
 
@@ -948,6 +980,9 @@ recognized the same way in both.
 > Recommendation: a dedicated token reference in host configuration (an
 > environment variable or file, as `[telemetry.otel]` credentials are), no
 > reuse of the CLI's token, unauthenticated where the API allows.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation: a dedicated token reference in host configuration, not
+> the CLI's token, unauthenticated where the API allows.
 
 <a id="q6"></a>
 
@@ -959,6 +994,9 @@ recognized the same way in both.
 > stop agreeing, VAM-AREQ2). A middle option: keep commits observed on a
 > branch for at least 24 hours. Recommendation: reachable state; revisit after
 > use.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation: count the current reachable state; revisit after
+> use.
 
 <a id="q7"></a>
 
@@ -967,6 +1005,9 @@ recognized the same way in both.
 > (agents add these; splitting needs a fractional or duplicated count that
 > breaks "each change once"). Recommendation: author only; a separate
 > `ah_vcs_coauthor_commits` gauge later if wanted.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation: credit the author only; a co-author gauge later if
+> wanted.
 
 <a id="q8"></a>
 
@@ -975,6 +1016,9 @@ recognized the same way in both.
 > `max` stops deduplicating it. Options: a host-scope configuration file the
 > user syncs (dotfiles), which the proposal supports; a hosted registry per
 > organization, synced to daemons. Recommendation: configuration now, hosted
+> registry as a later spec.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation: the registry in host configuration now, a hosted
 > registry as a later spec.
 
 <a id="q9"></a>
@@ -986,6 +1030,9 @@ recognized the same way in both.
 > (`Change-Id:`, which the message digest keeps). This touches the agent
 > launch specs and is not decided here. Recommendation: record it as a
 > follow-up for the owner of the agents' Git configuration.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation: a follow-up for the owner of the agents' Git
+> configuration; this spec changes no agent setup.
 
 <a id="q10"></a>
 
@@ -996,6 +1043,9 @@ recognized the same way in both.
 > unless the user registers authors). Recommendation: both off; `email`
 > label, because a user who turned export on to see per-author numbers
 > expects authors.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation: counting and export both off by default; the `email`
+> label for unresolved authors.
 
 <a id="q11"></a>
 
@@ -1003,6 +1053,9 @@ recognized the same way in both.
 > daemon's host exporter from VAM-M2, Prometheus through FOBS-M8, the textfile
 > as an alternative. Options: wait for FOBS-M8 and ship Prometheus only;
 > write the textfile from the daemon. Recommendation: the proposal.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation: OTLP through the daemon's host exporter from VAM-M2,
+> Prometheus through FOBS-M8, the textfile as an alternative (VAM-4).
 
 <a id="q12"></a>
 
@@ -1012,6 +1065,9 @@ recognized the same way in both.
 > skipped. The alternative is the fetcher's first sighting of the commit,
 > which machines do not share. Recommendation: author date, as decided; the
 > skip counts make the residue visible.
+>
+> Decided 2026-11-26 by operator, relayed by fm-mgr: the recommendation: the author date, as VAM-1 decided; the skip counts make
+> the residue visible.
 
 ## Implementation
 

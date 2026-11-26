@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VAM-M0: the operator reviews specs/VCS-Activity-Metrics.md (committed 2026-11-24 on vcs-activity-metrics-spec, not pushed), answers its open questions (Q1 edited lines, Q2 generated/vendored files, Q5 forge credentials, Q6 reachable state, Q8 registry location and Q10 defaults first), and approves or amends the counting rules, series, labels and keys. Nothing is built before that approval. Then VAM-M1 (counting engine, deduplication reuse, file types, ah vcs-activity), VAM-M2 (OTLP export and Grafana recipes), VAM-M3 (author registry from local features), VAM-M4 (forge import), VAM-M5 (Prometheus scrape, after FOBS-M8).
-  :last_updated: 2026-11-24
-  :current_milestone: VAM-M0
-  :executive_summary: Proposed, not started. The daemon counts, from the repository state fetcher's mirrors, every author's commits and lines added, removed and edited per file type per repository, over 7d/30d/90d windows of authored dates, deduplicated across branches, rebases and forks with the badges' patch-id and message-digest rules. The counts are gauges built for one max and one sum in Grafana, exported over the daemon's OTLP exporter (and later the FOBS-M8 Prometheus surface), off by default, never public.
+  :next_steps: VAM-M0 completed 2026-11-26: the spec (landed on agents 2026-11-24 via c16923cb2d) was approved 2026-11-26 by operator, relayed by fm-mgr, every recommendation of Q1 to Q12 accepted. Next VAM-M1 (counting engine, deduplication reuse, file types, ah vcs-activity) once RSF-M1 completes, then VAM-M2 (OTLP export and Grafana recipes), VAM-M3 (author registry from local features), VAM-M4 (forge import), VAM-M5 (Prometheus scrape, after FOBS-M8).
+  :last_updated: 2026-11-26
+  :current_milestone: VAM-M1
+  :executive_summary: Approved 2026-11-26, not started. The daemon counts, from the repository state fetcher's mirrors, every author's commits and lines added, removed and edited per file type per repository, over 7d/30d/90d windows of authored dates, deduplicated across branches, rebases and forks with the badges' patch-id and message-digest rules. The counts are gauges built for one max and one sum in Grafana, exported over the daemon's OTLP exporter (and later the FOBS-M8 Prometheus surface), off by default, never public.
   :END:
 
 * Introduction
@@ -16,7 +16,7 @@
 
   The operator's answers of 2026-11-24 to the design questions, recorded in
   the spec's § Decisions as direction (decided 2026-11-24 by operator); the
-  spec text built on them is a proposal, approval pending:
+  spec text built on them was approved 2026-11-26 by operator, relayed by fm-mgr (below):
   - Time model: authored-date rolling windows exported as gauges (7d, 30d,
     90d like the badge windows), not observation counters (VAM-1).
   - Branches: all fetched branches, deduplicated, reusing the badges'
@@ -26,9 +26,20 @@
     authors; one author recognized by several features; forge data imported
     automatically (VAM-3).
   - Surface: the operator asked whether the daemon already has metrics. The
-    proposal (VAM-4, pending) is OTLP through the daemon's existing host
-    exporter from VAM-M2, the Prometheus scrape through FOBS-M8's surface,
-    and the node-exporter textfile as an alternative.
+    proposal (VAM-4, decided 2026-11-26 with Q11) is OTLP through the
+    daemon's existing host exporter from VAM-M2, the Prometheus scrape
+    through FOBS-M8's surface, and the node-exporter textfile as an
+    alternative.
+
+  Operator decisions of 2026-11-26 (approved 2026-11-26 by operator, relayed by fm-mgr):
+  - VCS Activity Metrics Q1 to Q12: all recommendations accepted. The spec
+    records each answer under its question and folds it into the text; it
+    is Approved and VAM-AREQ1 to VAM-AREQ9 are =[status:approved]=. Q2's
+    two further points (growing the =generated= list, a class for
+    =linguist-documentation=) had no recommendation and stay open.
+  - A4: targeted test runs, revert probes and clippy on the touched crates
+    are enough to mark a milestone completed; the full test suite runs in
+    CI at the =agents= to =dev= promotion.
 
   Ownership check (2026-11-24): no spec or milestone owns per-author VCS
   statistics or an author identity mapping. Searched =specs/=, =milestones/=
@@ -59,40 +70,41 @@
 
 * Milestones
 
-** VAM-M0: Spec and plan committed, approval pending
+** VAM-M0: Spec and plan committed and approved
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
    Drafted and committed 2026-11-24 on branch =vcs-activity-metrics-spec=
-   (not pushed, not merged). The milestone is complete when the operator has
-   reviewed the spec and the approval is recorded here with the approver's
-   name.
+   (941b31ee79), landed on agents 2026-11-24 via c16923cb2d. The milestone is
+   complete when the operator has reviewed the spec and the approval is
+   recorded here with the approver's name: approved 2026-11-26 by operator, relayed by fm-mgr, every
+   recommendation of Q1 to Q12 accepted.
 
 *** Deliverables
     - [X] =specs/VCS-Activity-Metrics.md= (Proposed): VAM-AREQ1 to VAM-AREQ9 (=[status:proposed]=), the decisions list, counting rules, deduplication by reference to the badges, line and file-type rules, author identity and registry, forge import, series and cardinality, Grafana recipes, computation and cost, export surfaces, privacy, configuration, open questions Q1 to Q12, planned implementation and tests.
     - [X] Cross-references (one line each, planned): Repository-State-Fetcher.md § Consumers "Later consumers" and § Cross-references; Fleet-Observability.md §5.
     - [X] This plan file.
-    - [ ] Operator review: open questions answered; counting rules, series, labels and keys approved or amended; approval recorded with the approver's name.
+    - [X] Operator review: open questions answered; counting rules, series, labels and keys approved or amended; approval recorded with the approver's name. Done: approved 2026-11-26 by operator, relayed by fm-mgr (all recommendations of Q1 to Q12 accepted).
 
 *** Verification
     - test_name: milestone-lint and markdown hooks on the changed files
       description: The pre-commit hooks (milestone linter, markdownlint, prettier, cspell) pass on the new spec, the two amended specs and this plan.
-      status: pending
+      status: passing 2026-11-26 (the pre-commit hooks of the commit recording the approval)
 
 *** Spec Changes
     - spec: specs/VCS-Activity-Metrics.md (new)
       sections: whole document
       summary: Per-author VCS activity metrics computed by a repository-state-fetcher consumer in the daemon: commits, merges and lines (added, removed, edited from zero-context hunks) per repository, author and file type (57-value versioned map, generated/vendored/lockfile classes) over 7d/30d/90d authored-date windows, as gauges; the counted set is the commits reachable from every mirrored branch, deduplicated per family of remotes by the badges' patch id and message-digest rules with the author date as the timestamp; authors resolved from features (email after .mailmap, signing keys parsed not verified, forge accounts) through a local registry with configuration, self, CLI and forge sources; series bounded by max-series with whole pairs dropped deterministically; OTLP through DaemonTelemetry, Prometheus through FOBS-M8; off by default, host-scope keys, never public. Direction behind it: VAM-1 to VAM-3 decided 2026-11-24 by operator; VAM-4 is a proposal answering the operator's question; the text itself awaits approval.
-      commits: the commit "docs(specs): propose VCS activity metrics per author" on vcs-activity-metrics-spec
-      approval: pending
+      commits: 941b31ee79 (docs(specs): propose VCS activity metrics per author)
+      approval: approved 2026-11-26 by operator, relayed by fm-mgr, all recommendations of Q1 to Q12 accepted
     - spec: specs/Repository-State-Fetcher.md, specs/Fleet-Observability.md
       sections: RSF § Consumers "Later consumers (not in the first milestones)" and § Cross-references; FOBS §5 (a note after the table)
       summary: One planned line each pointing at the new consumer and its relation to the FOBS naming and surfaces.
-      commits: the same commit
-      approval: pending
+      commits: 941b31ee79
+      approval: approved 2026-11-26 by operator, relayed by fm-mgr
 
 ** VAM-M1: Counting engine, deduplication and file types, local only
    :PROPERTIES:
@@ -208,7 +220,10 @@
    :complexity: medium
    :END:
 
-   Blocked on the spec's Q5 (credential and scope) and Q4 (verification).
+   The spec's Q5 was decided 2026-11-26 (a dedicated token reference in host
+   configuration, not the CLI's token, unauthenticated where the API allows);
+   Q4 (verification) is decided with this milestone, as its accepted
+   recommendation says.
 
 *** Deliverables
     - [ ] GitHub and GitLab import of commit-author accounts, public signing keys and the user's own verified emails, daily and on unknown emails, bounded per run and by rate-limit headers, behind =forge-import = true=.

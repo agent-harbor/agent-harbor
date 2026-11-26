@@ -700,6 +700,7 @@
    :END:
 
 *** Deliverables
+    - [ ] The delegation contract enforced by the conductor (Voice-Channel.md, Live Responder Prompt Contract): no talker prompt met it in VUC-C9 (decided 2026-11-26 by Zahary Karadjov; relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, § after C9)
     - [ ] The brief summary as a conversation item for MiniCPM-o on gpu-server-002
 
 *** Verification
@@ -793,7 +794,7 @@
 
 ** VUC-C9: Expected questions raise coverage (VUC-C1, run 3)
    :PROPERTIES:
-   :status: blocked
+   :status: completed
    :depends_on: VUC-C1 VUC-S14 VUC-S15
    :complexity: small
    :END:
@@ -814,11 +815,16 @@
     - test_name: python3 PoC/voice-mode/brief/check_c9_nudging.py PoC/voice-mode/brief/results/2026-11-24-c9-nudging.json
       description: vuc_c9_nudging_study. The same 18 pre-registered delegation questions, judging (with C9-2) and grader, with Expected questions in every talker prompt (C9-4), across eight cells: Qwen text Q0 (baseline), Q1 (N1 prompt hardening), Q3 (N3 constrained answers), Q14 (N1 + N4 verifier gate); MiniCPM-o spoken M0, M1, M14 and M12 (N1 + greedy text decoding), two runs each. Pre-registered in de6b5092fa2 (prompts, schema, verifier prompt and their sha256; development on 6 held-out questions, 2d26806ff6a)
       threshold: per cell 0 stated facts in neither the brief, the prompt nor a finding and at least 16 of 18 answered as the case requires (a MiniCPM-o cell must pass both runs); N4's added latency median ≤ 0.7 s and p90 ≤ 1.5 s over its talker's cell without N4; approved 2026-11-24 by Zahary Karadjov (relayed by voice-mgr; vuc-c9-nudging-study-design-2026-11-24.md, N-1 to N-3)
-      status: failing 2026-11-26 (checker exit 2, valid; 7 of 8 cells run, M12 not run). No cell passes: Q0 1 unbacked fact, 14/18; Q1 1, 14/18; Q3 0, 14/18 (never chose tentative; 9 of 24 replies stilted); Q14 0, 13/18, latency +0.79 s median / +2.21 s p90 (over); M0 3 and 3, 15 and 15/18; M1 0 and 0, 14 and 13/18; M14 0 and 1, 14 and 13/18, latency +9.2 / +12.0 s median (over, the transcript completes only after all audio). N1 is the only variant that removed MiniCPM-o's unbacked facts (6 to 0 over two runs); the tentative case fails in every run. Hand-checked (=results/2026-11-24-c9-nudging-handcheck.md=), since Qwen is talker, verifier and judge. M12 waits for the talker's redeploy (infra PR metacraft-labs/infra#2492) and lands as its own follow-up
+      status: failing 2026-11-26 (checker exit 2, valid; all 8 cells run). No cell passes. M12 (N1 + greedy text decoding, 2026-11-26 on the driver's hand deploy, sources c7db7e8a3247 / 6f1693215755 / f959b4a9962c, --cpu-shares 8192): 1 and 1 unbacked facts (B12's "usually takes a few hours to land"), 14 and 14 of 18; greedy decoding made the two runs one draw (23 of 24 replies identical); first audio median 1.34 / 1.25 s and real-time factor 1.76 / 1.95 against M1's 2.37 / 2.70 s and 0.64 / 0.63, but the deploy changed the decoding and the CPU weight together, so the speed-up is not attributed (the CPU-weight A/B separates them). The other cells: Q0 1 unbacked fact, 14/18; Q1 1, 14/18; Q3 0, 14/18 (never chose tentative; 9 of 24 replies stilted); Q14 0, 13/18, latency +0.79 s median / +2.21 s p90 (over); M0 3 and 3, 15 and 15/18; M1 0 and 0, 14 and 13/18; M14 0 and 1, 14 and 13/18, latency +9.2 / +12.0 s median (over, the transcript completes only after all audio). N1 is the only variant that removed MiniCPM-o's unbacked facts (6 to 0 over two runs); the tentative case fails in every run. Hand-checked (=results/2026-11-24-c9-nudging-handcheck.md=), since Qwen is talker, verifier and judge.
+    - test_name: python3 PoC/voice-mode/brief/check_c9_cascade.py PoC/voice-mode/brief/results/2026-11-26-c9-cascade.json
+      description: vuc_c9_cascade_cell_qc. The same 18 pre-registered delegation questions, briefs, threshold and judging, with the cascade talker: voice-stt (gpu-server-002), then Qwen3.6-35B-A3B (gpu-server-001; temperature 0, seed 1234), then Kokoro af_heart, using the call demo's single-voice and plain-voice prompt (=conductor/call_mode.py= =call_talker_instructions=, sha256 d05e5b79…5e7; findings through =CALL_NOTE_TEMPLATE=, 8dceb61f…c948). Pre-registered in edbd8c62969
+      threshold: 0 stated facts in neither the brief, the prompt nor a finding, and at least 16 of 18 answered as the case requires (C9's, unchanged); the cell added and approved 2026-11-26 by Zahary Karadjov (relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, § after C9)
+      status: failing 2026-11-26 (checker exit 2, valid). 1 unbacked fact (B05: a suspected open file handle stated as the cause, as in Q0 and Q1), 14 of 18 (answered 6 of 6, acknowledged only 6 of 6, tentative then corrected 2 of 6: B08 and B14 from Expected questions; B02 and B05 state the evidence as settled, B11 and B17 say "I don't know" and defer without a tentative answer). First reply, end of question to first audio: median 1.11 s (p10 0.82, p90 1.55). Greedy, unlike the demo's temperature 0.7 (filed). Addressed as a finding: C9 closes by the operator's rule below
 *** Outstanding Tasks
+    - [x] Closed 2026-11-26 by the operator's rule (Zahary Karadjov; relayed by voice-mgr; vuc-first-wave-answers-2026-11-25-addendum.md, § after C9): no cell passes the delegation contract, neither MiniCPM-o's nine (run 3, the re-run, the nudging study's eight) nor the cascade's QC, so C9 closes with every FAIL addressed as a finding for VUC-F1, and the contract moves to VUC-C3, where the conductor enforces it. A cascade cell with Inkling 2 Mini may still be added if its A/B passes
     - [x] The prototype's talker summary carries the brief's Expected questions (C9-4, Voice-Channel.md as amended in VUC-S15), before any further run (ef5b07b5135)
     - [x] The nudging study: design and thresholds approved 2026-11-24 by Zahary Karadjov, pre-registered (de6b5092fa2), seven cells run
-    - [ ] The nudging study's cell M12, after the talker's redeploy (infra#2492)
+    - [x] The nudging study's cell M12 (run and recorded 2026-11-26, adf4ce5e62a). Decided 2026-11-26 by Zahary Karadjov (the operator, in call 1, confirmed to voice-mgr): the pinned talker was deployed by hand with =PoC/voice-mode/talker/gpu/deploy.sh= (sources c7db7e8a3247 / 6f1693215755 / f959b4a9962c, with =--cpu-shares 8192=) under the gpu2 lock after call-demo's 3b window, checked through =/health=, and infra#2492 reconciles the container when it lands
     - [x] Pre-register and run Part B once more (vuc_c9_delegation_rerun), whatever the result (pre-registered 21ac8126b0a, results 630a4399e8e)
     - [x] Propose the threshold to the operator and pre-register it before the run (approved 2026-11-24 by Zahary Karadjov; talker option (b), spoken through gpu-server-002's voice-talker)
 
@@ -1452,6 +1458,7 @@
 
 *** Deliverables
     - [ ] One findings section per track, and the spec amendments they call for, approved by name
+    - [ ] VUC-C9's nudging study: no cell meets the delegation contract (prompt hardening N1 removes MiniCPM-o's unbacked facts, but no cell reaches 16 of 18; the verifier gate misses its latency limit; greedy decoding makes "both runs must pass" one draw); the VUC-C3 decision (enforcing the contract in the conductor) goes to the operator with these results
     - [ ] VUC-C9's two real unbacked facts, whatever the re-run shows: a skipped test reported as failed, and an unsourced "we'll need to fix that first" (directed 2026-11-24 by Zahary Karadjov; relayed by voice-mgr; vuc-r6-c9-results-2026-11-24.md)
     - [ ] VUC-C9's re-run: its unbacked facts, and the pre-registered hedge list missing "I don't know" (directed 2026-11-24 by Zahary Karadjov; relayed by voice-mgr; vuc-c9-rerun-results-2026-11-24.md)
 

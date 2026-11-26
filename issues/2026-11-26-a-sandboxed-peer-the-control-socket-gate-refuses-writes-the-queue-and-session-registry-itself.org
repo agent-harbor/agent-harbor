@@ -1,0 +1,60 @@
+#+TITLE: A sandboxed peer the control socket refuses falls back to writing daemon.sqlite itself, so the gate holds only if the sandbox hides the file
+
+* Issue
+  :PROPERTIES:
+  :status: open (owner: ra-db-routing, fixed in RA-M1b S4; found 2026-11-26 on the question of ah-redundancy-audit)
+  :recorded: 2026-11-26
+  :observed_in: the code read on =origin/agents= 30f609f6e5; not reproduced at run time
+  :area: =crates/ah-server/src/rpc/server.rs= (=refuse_steering=, =SteeringKind::refusal=), =crates/ah-notification-routing/src/agent_event_queue.rs= (=forwarded=), =crates/ah-cli/src/session_write.rs= (=SessionWriteRoute::call=)
+  :related: [[file:../milestones/2026-11-25-Single-Instance-Work.milestones.org][Single-Instance-Work]] RA-M1b
+  :END:
+
+* Observed
+
+  - =QueueWrite= (and, since RA-M1b S2, =SessionWrite=) is gated like steering:
+    =refuse_steering= refuses a peer that is not attested unsandboxed, that is,
+    a =Sandboxed= peer and an =Unknown= one (=authorize_unsandboxed=).
+  - The refusal is encoded as =Err(reason)= in the request's response
+    (=SteeringKind::refusal=). The client cannot tell it from a daemon that is
+    down: =forwarder.forward= returns =Err(unavailable)=, and =forwarded=
+    answers =Ok(None)=, which the caller reads as "write the file yourself"
+    (=append_directly=, =supersede_directly=, =retract_directly=,
+    =advance_reader_cursor_directly=, =record_delivery_above_directly=; for
+    =SessionWrite=, the direct pool).
+  - The comment at the gate says the fallback is "the direct write the sandbox
+    then denies". That holds only where the sandbox hides =daemon.sqlite=. In
+    the code read: the macOS approach-2 profile hides the state root; the
+    Linux sandbox "hides only the Agent Harbor state that exists when it
+    starts" (=sandbox.rs=, note on the connector proposal directory), so a
+    database created after the sandbox started is not hidden by that rule;
+    macOS approach 1 does not hide the database but =chroot=s the workload away
+    from the socket. An =Unknown= peer (an unattested platform) is refused and
+    is not sandboxed at all, so its direct write succeeds.
+
+* Expected
+
+  A peer the gate refuses does not write the file. The refusal reaches the
+  caller as a denial, and no fallback runs.
+
+* Impact
+
+  The gate on =QueueWrite=/=SessionWrite= keeps a sandboxed peer from putting an
+  event into another session's queue or changing a session row through the
+  daemon, but it does not stop the same peer from doing both itself when it can
+  open the file. Whether any sandbox posture lets it was not established by a
+  run; this issue records the dependency.
+
+* Fix (RA-M1b S4)
+
+  A gate refusal becomes a typed refusal (a =RefusalKind= that does not fall
+  back, appended) and =SessionWriteReply= gains the same, so the caller fails
+  instead of writing. The refusals that mean version skew or "the daemon could
+  not start on it" (=Unsupported=, =UnsupportedVersion=, =NotAdmitted=,
+  =Unavailable=) still fall back while the daemon is up; RA-M1b S4 decides how
+  the daemon learns of those writes once the =data_version= watcher is gone.
+
+* Verification (for whoever fixes it)
+
+  A test that a sandboxed peer's =QueueWrite= and =SessionWrite= end in an
+  error and leave the file unchanged, with the daemon up; and a run of
+  =bench/idle-sessions/descriptors.sh= unchanged.

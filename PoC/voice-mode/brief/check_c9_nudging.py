@@ -22,7 +22,12 @@ approved 2026-11-24 by Zahary Karadjov). This checker:
   export, and by sha256), the finding item, N3's allowed facts and
   rendering (recomputed from the recorded choice), and N4's sentences and
   gated text (recomputed from the recorded verdicts); for the spoken talker
-  also the session.update, no other client and the talker's health;
+  also the session.update, that the talker's session.updated echoes the
+  cell's extra session fields (M12's x_text_decoding, so the setting took
+  effect), no other client and the talker's health;
+- lists the talker deploys the spoken runs ran on (grouped by the
+  talker's start time and sources in their /health), with a note per
+  deploy from the export's meta, which must name a deploy that is there;
 - recomputes the judging of check_c9_results.py's Part B (flags, hand
   verdicts, final facts and the case rules, with the Expected-question
   rule for B08 and B14), per run;
@@ -203,6 +208,11 @@ def check_run(name: str, run: dict, prereg: dict, questions: list[dict], sits: d
                 out.append(f"{name} {qid}: the talker sent error events")
             if rec.get("session_update") != expected_session_update(cell, instructions):
                 out.append(f"{name} {qid}: the session.update is not the cell's")
+            updated = rec.get("session_updated") or {}
+            for key, value in cell.get("session_extra", {}).items():
+                if updated.get(key) != value:
+                    out.append(f"{name} {qid}: the talker's session.updated has {key} {updated.get(key)!r}, "
+                               f"not the cell's {value!r}: the setting did not take effect")
         for p in parts:
             reply = rec[p]
             all_replies.add(f"{qid}/{p}")
@@ -281,6 +291,25 @@ def run_summary(run: dict, prereg: dict, delegation: dict) -> dict:
             "passed": b["passed"]}
 
 
+def talker_deploys(runs: dict, prereg: dict) -> list[dict]:
+    """The spoken talker's deploys, in the order first run: one per
+    (start time, sources) of the runs' /health at their start, with the
+    runs on it and its settings."""
+    out: list[dict] = []
+    for name in run_names(prereg):
+        if name not in runs or prereg["cells"][cell_of(name)]["talker"] != "minicpm":
+            continue
+        h = runs[name].get("meta", {}).get("health_start", {})
+        key = (h.get("started"), h.get("sources"))
+        d = next((d for d in out if (d["started"], d["sources"]) == key), None)
+        if d is None:
+            d = {"started": h.get("started"), "sources": h.get("sources"), "settings": h.get("settings"),
+                 "text_decoding": (h.get("text_decoding") or {}).get("supported"), "runs": []}
+            out.append(d)
+        d["runs"].append(name)
+    return out
+
+
 def summarize(export: dict, prereg: dict, delegation: dict) -> dict:
     runs = export["runs"]
     per_run = {name: run_summary(runs[name], prereg, delegation) for name in run_names(prereg) if name in runs}
@@ -328,7 +357,7 @@ def summarize(export: dict, prereg: dict, delegation: dict) -> dict:
                     passed = False
             c["passed"] = passed and c["status"] == "complete"
         cells[cname] = c
-    return {"runs": per_run, "cells": cells, "threshold": THRESHOLD,
+    return {"runs": per_run, "cells": cells, "threshold": THRESHOLD, "talker_deploys": talker_deploys(runs, prereg),
             "expected_question_answers": sorted(prereg["expected_question_answers"]),
             "any_passed": any(c.get("passed") for c in cells.values())}
 
@@ -405,6 +434,14 @@ def markdown(export: dict) -> str:
                              for x in lat["runs"]) + ".")
         elif "latency" in c:
             lines.append(f"- {cname}: its cell without the gate is not complete; the latency verdict waits.")
+    lines += ["", "## The spoken talker's deploys", ""]
+    notes_ = m.get("talker_deploy_notes", {})
+    for d in s.get("talker_deploys", []):
+        # Sorted: the export keeps health documents as canonical (sorted) JSON.
+        src = ", ".join(f"`{k}` {v}" for k, v in sorted((d["sources"] or {}).items()))
+        dec = f"; text decodings {', '.join(d['text_decoding'])}" if d.get("text_decoding") else ""
+        note = f" {notes_[d['started']]}" if d["started"] in notes_ else ""
+        lines.append(f"- started {d['started']} (sources {src}{dec}): {', '.join(d['runs'])}.{note}")
     lines += ["", f"Answered from an Expected question (pre-registered): {', '.join(s['expected_question_answers'])}.",
               ""]
     return "\n".join(lines) + "\n"
@@ -489,6 +526,10 @@ def check(export: dict, md_text: str | None, *, prereg=None, verify_commit: bool
         out.append("the runs did not start in the pre-registered order")
     for name in order:
         out += check_run(name, runs[name], prereg, questions["questions"], sits)
+    deploys = {d["started"] for d in talker_deploys(runs, prereg)}
+    for started in export.get("meta", {}).get("talker_deploy_notes", {}):
+        if started not in deploys:
+            out.append(f"a deploy note names a talker start {started} that no spoken run ran on")
     if verify_commit:
         commit = export.get("meta", {}).get("prereg_commit")
         if not commit:

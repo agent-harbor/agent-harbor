@@ -3,7 +3,7 @@
 
 //! The seeded history and the replayed workload.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -82,6 +82,12 @@ impl Hub {
                 .ok()
                 .filter(|value| !value.is_empty()),
         })
+    }
+
+    /// Whether a credential for the data endpoints is configured (its own,
+    /// or the general `--authorization`).
+    pub fn has_data_credential(&self) -> bool {
+        self.data_authorization.is_some() || self.authorization.is_some()
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -266,10 +272,12 @@ fn filler(rng: &mut Prng, len: usize) -> String {
     out
 }
 
-/// A batch of about `target` bytes: PTY data records (most bytes in
-/// production recordings) and agent events, ending with an agent event that
-/// carries the send-time marker. Every frame takes one sequence number.
-fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize) -> Batch {
+/// A batch of about `target` bytes ending with an agent event that carries
+/// the send-time marker. Every frame takes one sequence number. With
+/// `with_pty`, about 70 % of the bytes are PTY data records first (an in-VM
+/// session's recording, and the seeded history); without it, every frame is
+/// an agent event, so `event_idx` is gapless (a fleet daemon's live upload).
+fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize, with_pty: bool) -> Batch {
     let mut bytes = Vec::with_capacity(target + 1024);
     let mut frame_count = 0usize;
     let push = |record: &Record, bytes: &mut Vec<u8>| {
@@ -280,7 +288,7 @@ fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize) -> Batc
     };
     let ts = now_ns();
     // About 70 % of the bytes as PTY output, in chunks of up to 16 KB.
-    let mut pty_left = target * 7 / 10;
+    let mut pty_left = if with_pty { target * 7 / 10 } else { 0 };
     while pty_left > 0 {
         let len = pty_left.min(rng.range(512, 16 * 1024));
         let data = filler(rng, len).into_bytes();
@@ -292,7 +300,11 @@ fn make_batch(cursor: &mut SessionCursor, rng: &mut Prng, target: usize) -> Batc
         pty_left -= len;
     }
     // The rest as agent events: tool results and log lines.
-    let mut event_left = target.saturating_sub(target * 7 / 10);
+    let mut event_left = if with_pty {
+        target.saturating_sub(target * 7 / 10)
+    } else {
+        target
+    };
     loop {
         let last = event_left <= 4096;
         let len = if last {
@@ -354,7 +366,7 @@ pub async fn seed(hub: &Arc<Hub>, plan: &Plan, args: &Args) -> Result<()> {
                 let mut left = session.seed_bytes;
                 while left > 0 {
                     let size = left.min(SEED_BATCH_BYTES);
-                    let batch = make_batch(&mut cursor, &mut rng, size);
+                    let batch = make_batch(&mut cursor, &mut rng, size, true);
                     let status = hub.append(&session, &batch).await?;
                     if !status.is_success() {
                         bail!("seeding {}: append answered {status}", session.id);
@@ -404,6 +416,10 @@ pub struct Recorder {
     samples: Mutex<HashMap<&'static str, Vec<u64>>>,
     errors: Mutex<HashMap<&'static str, u64>>,
     incomplete: Mutex<HashMap<&'static str, u64>>,
+    timed_out: Mutex<HashMap<&'static str, u64>>,
+    /// Failed measured requests by path and cause (an HTTP status code, or
+    /// `connection` for a request that got no response).
+    errors_by_status: Mutex<HashMap<&'static str, BTreeMap<String, u64>>>,
     ingested_bytes: AtomicU64,
 }
 
@@ -456,6 +472,39 @@ impl Recorder {
             if !ok {
                 *self.errors.lock().expect("errors lock").entry(ticket.target).or_default() += 1;
             }
+        }
+    }
+
+    /// The request of `ticket` failed with `cause` (an HTTP status code, or
+    /// `connection`): counted as an error and by cause. A path's first
+    /// failure of the run is also printed, so a CI log shows why it fails.
+    fn finish_failed(&self, ticket: Ticket, cause: String) {
+        let target = ticket.target;
+        let measured = self.in_window(ticket.started);
+        self.finish(ticket, false);
+        let mut by_status = self.errors_by_status.lock().expect("errors_by_status lock");
+        let causes = by_status.entry(target).or_default();
+        if causes.is_empty() {
+            crate::progress(&format!("first failure of {target}: {cause}"));
+        }
+        if measured {
+            *causes.entry(cause).or_default() += 1;
+        } else {
+            causes.entry(cause).or_default();
+        }
+    }
+
+    /// The request of `ticket` hit the client's request timeout
+    /// (`--request-timeout-secs`). The hub was too slow, which is what the
+    /// harness measures, so it is timed at its elapsed time and counted as
+    /// timed out, not as an error: errors are real failures (a 4xx or 5xx, a
+    /// broken connection). A consumer such as the CI gate treats it like an
+    /// incomplete request.
+    fn finish_timed_out(&self, ticket: Ticket) {
+        self.inflight.lock().expect("inflight lock").remove(&ticket.id);
+        if self.in_window(ticket.started) {
+            self.push(ticket.target, ticket.started.elapsed());
+            *self.timed_out.lock().expect("timed_out lock").entry(ticket.target).or_default() += 1;
         }
     }
 
@@ -519,6 +568,15 @@ pub struct Outcome {
     pub errors: HashMap<&'static str, u64>,
     /// Measured requests still in flight when the drain ended.
     pub incomplete: HashMap<&'static str, u64>,
+    /// Measured requests that hit the client's request timeout.
+    pub timed_out: HashMap<&'static str, u64>,
+    /// Failed measured requests by path and cause.
+    pub errors_by_status: HashMap<&'static str, BTreeMap<String, u64>>,
+    /// The account-limits traffic actually run (wrappers, streams): zero
+    /// without a data credential.
+    pub wrappers_run: (usize, usize),
+    /// Whether a credential for the hub's data endpoints was configured.
+    pub data_credential: bool,
     pub ingested_bytes: u64,
     pub measured: Duration,
     pub proc_start: Option<ProcSample>,
@@ -586,6 +644,16 @@ fn fresh_session_spec(seeded: &SessionSpec, run_tag: u64) -> SessionSpec {
     }
 }
 
+/// The account-limits traffic actually run: none without a data credential
+/// for the hub's data endpoints (see [`DATA_AUTHORIZATION_ENV`]).
+pub fn effective_wrappers(hub: &Hub, args: &Args) -> (usize, usize) {
+    if hub.has_data_credential() {
+        (args.wrappers, args.wrapper_streams)
+    } else {
+        (0, 0)
+    }
+}
+
 /// Run the workload: warm up, then measure for the configured duration.
 pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
     let recorder = Arc::new(Recorder::default());
@@ -625,6 +693,7 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
         } else {
             session.seed_bytes as u64
         };
+        let with_pty = args.upload_shape == crate::UploadShape::InVm;
         // A fresh session has no history: its producer numbers from 1.
         let first_seq = if args.fresh_appending {
             1
@@ -644,7 +713,7 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
                 let burst = if rng.range(0, 50) == 0 { 16.0 } else { 1.0 };
                 let size =
                     ((per_session_rate * interval.max(0.05) * burst) as usize).clamp(256, 1 << 20);
-                let batch = make_batch(&mut cursor, &mut rng, size);
+                let batch = make_batch(&mut cursor, &mut rng, size, with_pty);
                 let ticket = recorder.begin(target::APPEND);
                 let measured = recorder.in_window(ticket.started);
                 let ok =
@@ -833,8 +902,18 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
 
     // Foreground wrappers (ah-redundancy-audit R4): each polls the account
     // limits every 30 s, and some hold the account-limits event stream,
-    // reconnecting every 5-15 min.
-    for w in 0..args.wrappers {
+    // reconnecting every 5-15 min. Both are SDS5 data endpoints: without a
+    // data credential every request would be refused at the auth check, so
+    // the traffic is skipped (and the report's workload says so).
+    let (wrappers, wrapper_streams) = effective_wrappers(&hub, args);
+    if (wrappers, wrapper_streams) != (args.wrappers, args.wrapper_streams) {
+        crate::progress(&format!(
+            "no data credential ({DATA_AUTHORIZATION_ENV} unset): skipping the account-limits traffic \
+             ({} wrappers, {} streams); run.sh mints one unless --no-data-credential",
+            args.wrappers, args.wrapper_streams
+        ));
+    }
+    for w in 0..wrappers {
         let jitter = Duration::from_millis((w as u64 * 97) % 30_000);
         spawn_poller(
             &mut tasks,
@@ -847,7 +926,7 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
             jitter,
         );
     }
-    for w in 0..args.wrapper_streams {
+    for w in 0..wrapper_streams {
         let (hub, recorder, stop) = (Arc::clone(&hub), Arc::clone(&recorder), Arc::clone(&stop));
         let mut rng = Prng::fork(args.rng_seed, 50_000 + w as u64);
         tasks.spawn(async move {
@@ -899,10 +978,17 @@ pub async fn run(hub: Arc<Hub>, plan: Plan, args: &Args) -> Result<Outcome> {
     let samples = std::mem::take(&mut *recorder.samples.lock().expect("samples lock"));
     let errors = std::mem::take(&mut *recorder.errors.lock().expect("errors lock"));
     let incomplete = std::mem::take(&mut *recorder.incomplete.lock().expect("incomplete lock"));
+    let timed_out = std::mem::take(&mut *recorder.timed_out.lock().expect("timed_out lock"));
+    let errors_by_status =
+        std::mem::take(&mut *recorder.errors_by_status.lock().expect("errors_by_status lock"));
     Ok(Outcome {
         samples,
         errors,
         incomplete,
+        timed_out,
+        errors_by_status,
+        wrappers_run: (wrappers, wrapper_streams),
+        data_credential: hub.has_data_credential(),
         ingested_bytes: recorder.ingested_bytes.load(Ordering::Relaxed),
         measured,
         proc_start,
@@ -938,14 +1024,19 @@ fn spawn_poller(
 
 async fn timed_get(hub: &Hub, recorder: &Recorder, target: &'static str, path: &str) {
     let ticket = recorder.begin(target);
-    let ok = match hub.request(Method::GET, path).send().await {
+    let outcome = match hub.request(Method::GET, path).send().await {
         Ok(response) => {
-            let ok = response.status().is_success();
-            ok && response.bytes().await.is_ok()
+            let status = response.status();
+            response.bytes().await.map(|_| status)
         }
-        Err(_) => false,
+        Err(error) => Err(error),
     };
-    recorder.finish(ticket, ok);
+    match outcome {
+        Ok(status) if status.is_success() => recorder.finish(ticket, true),
+        Ok(status) => recorder.finish_failed(ticket, status.as_u16().to_string()),
+        Err(error) if error.is_timeout() => recorder.finish_timed_out(ticket),
+        Err(_) => recorder.finish_failed(ticket, "connection".to_string()),
+    }
 }
 
 /// Follow a session's SSE stream: time to the first event, then the
@@ -1168,6 +1259,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_timed_out_request_is_timed_and_counted_apart_from_errors() {
+        let recorder = Recorder::default();
+        recorder.open_window();
+        let slow = recorder.begin(target::LIST_SIDEBAR);
+        recorder.finish_timed_out(slow);
+        let failed = recorder.begin(target::LIST_SIDEBAR);
+        recorder.finish(failed, false);
+        recorder.close_window();
+        assert_eq!(
+            recorder.samples.lock().unwrap().get(target::LIST_SIDEBAR).map(Vec::len),
+            Some(2),
+            "both are timed"
+        );
+        assert_eq!(
+            recorder.timed_out.lock().unwrap().get(target::LIST_SIDEBAR),
+            Some(&1)
+        );
+        assert_eq!(
+            recorder.errors.lock().unwrap().get(target::LIST_SIDEBAR),
+            Some(&1)
+        );
+        assert_eq!(recorder.measured_inflight(), 0);
+    }
+
+    #[test]
+    fn a_failed_request_is_counted_by_its_cause() {
+        let recorder = Recorder::default();
+        recorder.open_window();
+        let refused = recorder.begin(target::ACCOUNT_LIMITS);
+        recorder.finish_failed(refused, "401".to_string());
+        let refused_again = recorder.begin(target::ACCOUNT_LIMITS);
+        recorder.finish_failed(refused_again, "401".to_string());
+        let dropped = recorder.begin(target::ACCOUNT_LIMITS);
+        recorder.finish_failed(dropped, "connection".to_string());
+        let slow = recorder.begin(target::ACCOUNT_LIMITS);
+        recorder.finish_timed_out(slow);
+        recorder.close_window();
+        assert_eq!(
+            recorder.errors.lock().unwrap().get(target::ACCOUNT_LIMITS),
+            Some(&3)
+        );
+        let by_status = recorder.errors_by_status.lock().unwrap();
+        let causes = by_status.get(target::ACCOUNT_LIMITS).expect("causes");
+        assert_eq!(causes.get("401"), Some(&2));
+        assert_eq!(causes.get("connection"), Some(&1));
+        assert_eq!(causes.len(), 2, "a timeout is not a failure cause");
+    }
+
+    #[test]
     fn a_fresh_session_keeps_its_device_and_has_no_seeded_history() {
         let seeded = SessionSpec {
             id: "hpb-a-000003".to_string(),
@@ -1250,7 +1390,7 @@ mod tests {
             pty_offset: 0,
         };
         let mut rng = Prng::new(3);
-        let batch = make_batch(&mut cursor, &mut rng, 20_000);
+        let batch = make_batch(&mut cursor, &mut rng, 20_000, true);
         assert_eq!(batch.last_seq, cursor.next_seq - 1);
         assert_eq!(batch.last_seq - 10 + 1, batch.frame_count as u64);
         // Walk the frames: the last is an agent event carrying last_seq.
@@ -1268,5 +1408,29 @@ mod tests {
             }
             other => panic!("the last frame is not an agent event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_daemon_shaped_batch_holds_only_agent_events_numbered_without_gaps() {
+        let mut cursor = SessionCursor {
+            next_seq: 1,
+            pty_offset: 0,
+        };
+        let mut rng = Prng::new(4);
+        let batch = make_batch(&mut cursor, &mut rng, 20_000, false);
+        assert_eq!(batch.last_seq, batch.frame_count as u64);
+        let mut i = 0;
+        let mut expected = 1u64;
+        while i < batch.bytes.len() {
+            let len = u32::from_le_bytes(batch.bytes[i..i + 4].try_into().unwrap()) as usize;
+            let (record, _) = Record::parse_from_bytes(&batch.bytes[i + 4..i + 4 + len]).unwrap();
+            match record {
+                Record::AgentEvent(event) => assert_eq!(u64::from(event.event_idx), expected),
+                other => panic!("a daemon upload holds only agent events, not {other:?}"),
+            }
+            expected += 1;
+            i += 4 + len;
+        }
+        assert_eq!(expected - 1, batch.last_seq);
     }
 }

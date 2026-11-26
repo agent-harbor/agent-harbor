@@ -491,11 +491,20 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   them, so the request role gets SELECT, INSERT and DELETE. Its rows are
 ///   the tenant's (`''`), so it carries the owner policy of
 ///   `conversations`. No text key has a sequence.
+/// * `history_index_segments`: a coding session's index rows on PostgreSQL
+///   (migration `20261126001000_history_index_segments`): its text per class
+///   and segment in pieces of at most 64 KiB, which the session index
+///   replaces whole when it writes the entry and reads to search, in the
+///   owning org's signed tenant transaction; it never updates a row, and the
+///   rows go with their entry (a foreign key on `conversations`), so the
+///   request role gets SELECT, INSERT and DELETE. Its rows are the tenant's
+///   (`''`), so it carries the owner policy of `conversations`. No text key
+///   has a sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 31] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 32] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_backfill_cursors", "SELECT, INSERT, UPDATE, DELETE"),
@@ -520,6 +529,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 31] = [
     ("execution_profile_bindings", "SELECT, INSERT"),
     ("execution_profile_revisions", "SELECT, INSERT"),
     ("fs_snapshots", "SELECT, INSERT, DELETE"),
+    ("history_index_segments", "SELECT, INSERT, DELETE"),
     ("history_index_words", "SELECT, INSERT, DELETE"),
     ("history_sync_cursors", "SELECT, INSERT, UPDATE, DELETE"),
     ("image_gc_reconciliation_runs", "SELECT"),
@@ -3235,6 +3245,18 @@ async fn converge_session_delivery_policy(
                     )
                     .await?;
                 }
+                // `cloud_session_events` (CLD-M4) is unserved like the tables
+                // above but its `bigserial` is `seq`, not `id`: without this
+                // the request role kept the schema-wide USAGE/SELECT on
+                // `cloud_session_events_seq_seq` and the hosted boot check
+                // refused every hosted server.
+                converge_owned_sequence_acl(
+                    transaction.as_mut(),
+                    &format!("{schema}.\"cloud_session_events\""),
+                    "seq",
+                    None,
+                )
+                .await?;
 
                 // `start_token_uses` is the chat start-token JTI anti-replay
                 // set. The platform keeps it out of org RLS on purpose as a

@@ -298,7 +298,9 @@ async fn a_history_only_topic_is_left_to_the_legacy_stream() {
     let gapped = topic(ActiveSessionConfig::default());
     gapped.fix_numbering(Numbering::Producer);
     gapped.publish_producer(1, log(1), 1);
-    gapped.publish_producer(3, log(3), 1);
+    // A restarted producer (a new recording generation) leaves the topic
+    // history-only (a gap no longer does, HHP-M4 2b.1).
+    gapped.producer_restarted();
     assert!(
         follow_topic(
             gapped,

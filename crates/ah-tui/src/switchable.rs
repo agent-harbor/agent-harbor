@@ -1260,6 +1260,12 @@ impl SwitchableSession {
         if changed {
             self.sync_status_widgets();
         }
+        // A widget's refused intent is said in the relay notice's place, in
+        // whichever view is shown (INT-AREQ7).
+        for notice in self.status_widgets.take_notices() {
+            self.native.status_template().announce_widget(notice.clone(), now);
+            self.activity.status_template().announce_widget(notice, now);
+        }
         let (template, view) = self.active_status_template(now);
         self.status_widgets.sync_viewer(
             self.viewed_session.as_deref(),
