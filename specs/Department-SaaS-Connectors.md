@@ -2182,11 +2182,30 @@ task operations). _(Amended in M3: decision A.)_
 > with a tool error saying that holding reads is not built yet, never
 > forwarded. A gateway without a session id keeps today's behaviour for
 > read-tier tools (forwarded, logged with no revision); whether it should be
-> refused instead is open question 13. Not built: holding a read
-> (`POST /api/v1/proposals` still answers `422` for a read-tier tool, open
-> question 4), the gateway's own refusal of a `denied` write-gated call, policy
-> settlement of `write_gated` calls and the `proposals.policy-settlement`
-> answers, credential withholding, escalation and bundle resolution in
+> refused instead is open question 13. Slice 4, built the same way, adds
+> the `denied` effect of a `write_gated` call. `POST /api/v1/proposals`
+> re-reads the rule from the server's Extension store, selects the
+> capability with `select_capability`, resolves `(capability, write_gated)`
+> in the `session` context as the session's effective policy does, and
+> refuses a `denied` call with `403` `capability-denied`, holding nothing.
+> The problem's `errors` name the capability (`capability`), the key (`key`)
+> and the policy revision (`policy_revision`, the spelling of the `201`
+> answer's own field). The server resolves no `json` option from a trusted
+> scope yet, so it cannot tell whether an `escalate` condition matches. It
+> resolves the rule's capability and every `escalate` capability, and the
+> call takes the strictest effect (§ The manifest rule). The gateway refuses a write-gated call
+> whose rule's own capability its copy makes `denied`, naming the capability
+> and the key, sends nothing, and hides the tool from `tools/list` as it
+> hides a denied read. It does not evaluate `escalate`, which the server's
+> check covers. A gateway with no copy still sends write-gated calls to the
+> server, and the revision of a refusal also makes it read the policy
+> again. An `unattended` write is still held for a person. Not built:
+> holding a read (`POST /api/v1/proposals` still answers `422` for a
+> read-tier tool, open question 4), policy settlement of `write_gated` calls
+> and the `proposals.policy-settlement` answers, routing a proposal to the
+> bundle of an escalated capability (it still routes to the bundle of the
+> rule's own), re-selection before a decision and before a settled call
+> runs, credential withholding, escalation and bundle resolution in
 > `ah-org-context`, and the server's collection of the call log (open
 > question 7). Until a human approves it,
 > [Approval Proposals](#approval-proposals) stands as written, and
@@ -2485,7 +2504,11 @@ stricter capability when the call targets an object the operator listed:
   agent cannot write: the user or organization scope, or the team scope of a
   hosted deployment.
 - `capability` must refine the rule's `capability`, directly or through a chain
-  of `refines`, so a condition can only make a call stricter.
+  of `refines`. A refinement inherits the stricter effect of the capability it
+  refines only when it has no admin entry of its own (APR-AREQ7), and an
+  organization cap on a capability names that capability alone. So an admin
+  can make a refinement looser than the rule's capability, and a condition
+  does not by itself make a call stricter.
 
 The server evaluates the entries in order, and the first that matches selects
 its capability; if none matches, the rule's applies. An entry matches when the
@@ -2493,9 +2516,18 @@ field's value is a string in the option's list, or an array of strings any of
 which is in it. It also matches when the field is missing, `null` or neither,
 and when the option has no trusted value or one that is not an array of
 strings. An argument the server cannot read, or a list it cannot trust,
-therefore selects the stricter capability: an operator who has not configured
-`legal_folder_ids` gets every Google Docs suggestion under `docs.suggest.legal`
-(decision O's option (c)).
+therefore selects the condition's capability: an operator who has not
+configured `legal_folder_ids` gets every Google Docs suggestion under
+`docs.suggest.legal` (decision O's option (c)).
+
+**While the server has no trusted option values**, it cannot tell whether a
+condition matches, so it does not select. It resolves the effect of the rule's
+capability and of every `escalate` capability, and the call takes the
+strictest: `denied`, then `approval`, then `unattended`. A refusal names the
+capability and the key that produced `denied`. Taking the condition's
+capability alone would let an entry that loosens the refinement, or a cap on
+the rule's capability only, hold a call that the rule's capability denies.
+Once trusted option values exist, `select_capability` decides as above.
 
 The agent can neither choose nor dodge the selection:
 
@@ -2560,7 +2592,16 @@ its own Extension store, selects the capability and resolves the effect:
   (APR-AREQ9 item 4), as today.
 - `denied`: refused with `403` `capability-denied`, and no proposal is held.
   The gateway already refuses it from its copy; this is the server's own
-  check.
+  check. The gateway judges only the rule's own capability: when its copy
+  makes that capability `denied`, the gateway refuses the call with an MCP
+  tool error naming the capability and the key, sends nothing, and removes
+  the tool from `tools/list`, as for a denied read. A capability that an
+  `escalate` condition could select is judged by the server alone: while it
+  has no trusted option values, the call takes the strictest effect of the
+  rule's capability and every `escalate` capability, so a call that the
+  gateway refuses is one that the server refuses too. The problem's
+  `errors` name the capability (`capability`), the key (`key`) and the policy
+  revision (`policy_revision`).
 
 **The answer to the gateway.** A client whose `AH-Api-Revision` lists the server
 capability `proposals.policy-settlement` gets one of:

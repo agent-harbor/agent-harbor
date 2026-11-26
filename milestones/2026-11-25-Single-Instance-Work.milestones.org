@@ -313,19 +313,47 @@
 
 ** RA-M6: No hidden process-table walks
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] No call to =refresh_processes_specifics(ProcessesToUpdate::Some(..))= remains for a liveness or identity check. Those calls use a pidfd and one =/proc/<pid>/stat= start-time read, at =workspace.rs:246-262= and =:561-575=, =detach.rs:218= and =:270-340=, =rest_branch_cmd.rs:1193-1214=, and =daemon/footprint.rs:515-530=. A clippy =disallowed-methods= entry keeps it out.
-    - [ ] Stall diagnosis walks the target's tree through =task/<tid>/children= (=ah-proc-inspect/src/linux/inspector.rs:230-275=).
+    - [X] No call to =refresh_processes_specifics(ProcessesToUpdate::Some(..))= remains for a liveness or identity check. Those calls use a pidfd and one =/proc/<pid>/stat= start-time read, at =workspace.rs:246-262= and =:561-575=, =detach.rs:218= and =:270-340=, =rest_branch_cmd.rs:1193-1214=, and =daemon/footprint.rs:515-530=. A clippy =disallowed-methods= entry keeps it out.
+      Landed in a4764ff0b459 (c9b63c3b): =ah_proc_contain::identity= (pidfd, one =stat= read, a pidfd poll after it
+      against pid reuse; =sysinfo= off Linux; start times in =sysinfo='s units). It lives in =ah-proc-contain=, whose
+      lock entry already lists =sysinfo=, so the =platform= workspace's lock is unchanged. =clippy.toml= bans
+      =refresh_processes_specifics= and =refresh_processes=. Converted: =workspace.rs= (heartbeat, handoff),
+      =detach.rs= (start time, ancestor walk, owner marker), =rest_branch_cmd.rs=, =agy_session/source.rs= (the
+      candidates' environment on Unix), and two test helpers. Allowed per statement, each with its reason: the
+      discovery scans (agy, AntiGravity), the off-Linux branches (=native_session_owner.rs=, =browser.rs=), the macOS
+      tree observer, =daemon/footprint.rs= (the user-run =ah daemon footprint= diagnostic, which the brief lets keep
+      =sysinfo=), and test helpers that read status or environment.
+    - [X] Stall diagnosis walks the target's tree through =task/<tid>/children= (=ah-proc-inspect/src/linux/inspector.rs:230-275=).
+      Landed in a4764ff0b459: breadth first through each found process's =children= files; the whole-table scan only
+      on a kernel without them (=CONFIG_PROC_CHILDREN= off).
 
 *** Verification
     - test_name: a_pid_liveness_check_reads_one_process
       description: The liveness helper on a host with a synthetic /proc of 2,000 processes reads only the target's entries (a counting /proc root in the test).
-      status: pending
+      status: passed
+      note: =crates/ah-proc-contain/src/identity.rs=: only =stat= and =1234/stat= are read. Beside it, a check against
+        =sysinfo= on the live system and the tree walk on a real process tree
+        (=test_linux_process_tree_descends_through_children_files=).
+    - bench: CPU per liveness check of one pid on nixos-ci-bare-003, 1,442 processes (=measure_cpu_per_liveness_check=,
+      ignored, run on request).
+      result: =sysinfo= =refresh_processes_specifics(Some)= 29.5 ms; =ah_proc_contain::identity= 16.2 us (about 1,800x).
+        How often each converted site runs, for CPU-s/min per host:
+        | site                              | runs                                                       |
+        |-----------------------------------+------------------------------------------------------------|
+        | workspace owner heartbeat         | every 5 s (=--interval-secs= default) per ZFS workspace    |
+        | heartbeat handoff                 | once per workspace prepare                                 |
+        | branch owner heartbeat            | once per ZFS branch create (it did two walks)              |
+        | detach owner-marker write         | once per launched run                                      |
+        | detach owner-marker check         | per review cleanup or lifetime check                       |
+        | detach ancestor walk              | per owner-marker check, one walk per level (3-5 levels)    |
+        | daemon upgrade predecessor check  | every 200 ms, during an upgrade's drain wait only          |
+        | agy discovery environment read    | per discovery request (its one whole-table scan stays)     |
 
 ** RA-M7: The monitor and the injection peek are pushed to
    :PROPERTIES:
@@ -397,7 +425,7 @@
 
 ** RA-M10: The remote traffic report reuses one connection
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -413,14 +441,20 @@
    RA-M3) is not taken here; a kept-alive connection does not block it.
 
 *** Deliverables
-    - [ ] =serve-remote= answers a capture-records read that sends =Connection: keep-alive= with =connection: keep-alive= and a =content-length=, and serves the device's next request on the same connection, authenticated and routed as on a new one; idle for 60 s, it closes. Every other answer still closes ([[file:../specs/LLM-Traffic-Sources.md::### Proxy capture records][LLM-Traffic-Sources.md § Proxy capture records]]).
-    - [ ] The relay's =CaptureRecordsReader= keeps the connection between reads, frames each answer by =content-length=, and dials again when the proxy closed it (once per read) or answers =connection: close= (a proxy that predates this: one connection per read, as before). The 15 s report interval is the backoff after a failed read.
-    - [ ] Chosen: HTTP/1.1 keep-alive on the existing hand-written client and server. A long-poll or a record stream would make an idle session send nothing at all, but neither end has one; it is left for the daemon link (RA-M3) if it is wanted.
+    - [X] =serve-remote= answers a capture-records read that sends =Connection: keep-alive= with =connection: keep-alive= and a =content-length=, and serves the device's next request on the same connection, authenticated and routed as on a new one; idle for 60 s, it closes. Every other answer still closes ([[file:../specs/LLM-Traffic-Sources.md::### Proxy capture records][LLM-Traffic-Sources.md § Proxy capture records]]).
+    - [X] The kept connections are bounded (audit lead, 2026-11-26): the next request must arrive in full within 60 s of the answer, and at most 1024 connections are kept at once over every device; past the cap a read is answered =connection: close=, so a slow or stuck client cannot pin tasks or descriptors.
+    - [X] The relay's =CaptureRecordsReader= keeps the connection between reads, frames each answer by =content-length=, and dials again when the proxy closed it (once per read) or answers =connection: close= (a proxy that predates this: one connection per read, as before). The 15 s report interval is the backoff after a failed read.
+    - [X] Chosen: HTTP/1.1 keep-alive on the existing hand-written client and server. A long-poll or a record stream would make an idle session send nothing at all, but neither end has one; it is left for the daemon link (RA-M3) if it is wanted.
+
+    Landed as =fd1167b00d5e= (=ra-proxy-quiet@c74fc34ec3=, 2026-11-26). The gain reaches the fleet only when both ends run it: the relay with the next pin, and =serve-remote= on the remote proxy (macbook-2012:18443) when it is redeployed; either order is compatible. Before, live on nixos-ci-bare-003 (pin 0.6.17): about 240 handshakes an hour per remote-mode session from the report alone. The live after is measured once both ends are deployed.
 
 *** Verification
     - test_name: the_remote_traffic_report_reuses_one_connection
       description: The real =raw-tls-mitm-launch --remote-proxy= with an idle agent for 60 s against the real =serve-remote=, through a loopback forwarder that counts accepted connections (justified in =tests/relay_traffic_report.rs=): the five reads use one connection, not five, and the declaration, a final proxy batch and no failure status still arrive.
-      status: pending
+      status: passed
     - test_name: a_connection_is_kept_only_when_asked
       description: The server keeps a connection only for a request whose =Connection= header names =keep-alive=.
-      status: pending
+      status: passed
+    - test_name: kept_connections_are_bounded_and_freed_on_close
+      description: Keep-alive slots run out at their capacity, after which reads are answered and closed; a connection that closes frees its slot.
+      status: passed

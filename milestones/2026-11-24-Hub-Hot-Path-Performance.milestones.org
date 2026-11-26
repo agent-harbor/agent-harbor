@@ -200,6 +200,35 @@
    multipliers without the new architecture. HHP-M3 to HHP-M6 then make the
    hot paths independent of history.
 
+   Profile of 2026-11-26 (xps-nixos, user-space =perf record -F 99 -g= for
+   60 s inside a full production-shaped run, production's revision
+   e5bd801dca, which has X1 and X2). Of 18,205 samples:
+   - About 26 % is the glibc allocator (=_int_malloc= 8.6 %, =_int_free_chunk=,
+     =cfree=, =malloc=, =malloc_consolidate=, =unlink_chunk=).
+   - About 12 % is mutex lock and unlock and lock waits.
+   - Both mostly come from =sqlx_sqlite::row::SqliteRow::current=, which calls
+     =sqlite3_value_dup= on every value of every fetched row. The copies go
+     through =sqlcipher_mem_malloc= and =sqlite3Malloc=, under SQLite's
+     global memory mutex.
+   - Then =memmove= 5.5 %, the sqlx =AnyRow= / =AnyColumn= conversion 3.2 %,
+     the SQLite VDBE 3.8 %, the portable SHA-256 3.8 %, SQLCipher's SHA-512
+     HMAC 2.3 % and zstd 1.6 %.
+   So the remaining production CPU is materializing far too many rows
+   (1.1-1.2 k bytes read per byte ingested), serialized on one allocator
+   lock. Agents' tip of the same day (c990902cff, with L1) burns 3.6 times
+   fewer samples (4,999) for 20 % more ingest. Its top functions are then
+   fixed per-byte ingest work: SHA-256 12 %, SHA-512 6.4 %, zstd about
+   8.5 %, AES 1.8 %. SHA-256 is about 650 samples on both hubs, so it scales
+   with ingest bytes. Neither xps-nixos nor macbook-2012 has SHA-NI.
+   Candidates, each to be measured before it is adopted:
+   - SQLite's memory-status accounting (=SQLITE_CONFIG_MEMSTATUS=, the
+     global memory mutex) and SQLCipher's memory security;
+   - an SSSE3/AVX2 SHA-256 in place of the portable one for recording
+     hashing, or less hashing;
+   - the zstd level per write.
+   Release builds have no frame pointers, so the attribution rests on the
+   leaf functions and the callers =perf= could recover.
+
 * Plan
 
   The work splits into five tracks that share one interface, the in-memory
@@ -427,7 +456,8 @@
       - =GET /account-limits= is answered from an in-memory view of the windows, kept current by their writes, so it costs O(accounts) with no query per request.
       - The stream R4 names is the session event stream, not =/account-limits/events=, corrected 2026-11-25 by hub-perf-roster. Each wrapper's usage feed (=ah-cli/src/agent/remote_llm_proxy/usage_feed.rs=) holds =GET /sessions/{id}/events= and keeps only the usage records, and every reconnect replays the whole history. The fix is HHP-M4's: the =Last-Event-ID= / =?after== resume from the ring, plus a usage-only filter applied before encoding; hub-perf-fanout owns both. =/account-limits/events= gets a cursor only if RA-M3's relay needs one. Shape (HHP-M4 commit 2b): =GET /sessions/{id}/events?kinds=llm_usage= (a comma list of wire type names; an unknown kind is refused with 400). The filter applies before encoding to history, ring, live and the proxy's usage frames. A filtered stream resumes from =Last-Event-ID= strictly after that id in the session's global order.
       The harness models the =GET /account-limits= poll with =--wrappers= (default 300, every 30 s). =--wrapper-streams= currently holds =/account-limits/events=; it should move to usage-filtered session event streams once the filter exists.
-      Correction of 2026-11-26: until then the harness never reached the account-limits handler. =/account-limits= is an SDS5 data endpoint (=ah-rest-server/src/data_auth.rs=). It never takes the unauthenticated tenant-zero path, and the bench hub, like production, has no REST credential configured. So every poll was a 401 in about 1 ms on both hubs, and the account-limits runs of 2026-11-26 05:25-05:56 on xps-nixos are void. Production's hub also has no =/sessions/{id}/watch= route, and the load generator retried a failed card watch with no backoff, about 17,000 failing requests per run. The fix: =run.sh --data-credential= mints a UI credential over the hub's control socket (=ah webui --gui-token=) and hands it to the load generator in =AH_LOADGEN_DATA_AUTHORIZATION=, which sends it only to the data endpoints, and a failed card watch backs off 5 s. Checked on production's hub: 401 without the token, 200 with it.
+      Correction of 2026-11-26: until then the harness never reached the account-limits handler. =/account-limits= is an SDS5 data endpoint (=ah-rest-server/src/data_auth.rs=). It never takes the unauthenticated tenant-zero path, and the bench hub, like production, has no REST credential configured. So every poll was a 401 in about 1 ms on both hubs, and the account-limits runs of 2026-11-26 05:25-05:56 on xps-nixos are void. Production's hub also has no =/sessions/{id}/watch= route, and the load generator retried a failed card watch with no backoff, about 17,000 failing requests per run. The fix: =run.sh --data-credential= mints a UI credential over the hub's control socket (=ah webui --gui-token=) and hands it to the load generator in =AH_LOADGEN_DATA_AUTHORIZATION=, which sends it only to the data endpoints, and a failed card watch backs off 5 s. Checked on production's hub: 401 without the token, 200 with it. A second fix the same day: =run.sh= minted the token as soon as it had started the hub, and on agents c990902cff =ah webui --gui-token= then started a daemon of its own, which took the instance lock and made the measured hub exit ("another daemon is already running"). =run.sh= now mints only after the hub answers =/healthz=.
+      R4 item 1 (=GET /account-limits= from an in-memory per-org view; hub-perf-roster e8e97dbe29, landing request 87cd04d213), measured 2026-11-26 on xps-nixos, order before/after/after/before, full production-shaped mix with 300 authenticated pollers, before = agents c990902cff. All runs had 0 errors and 0 incomplete. Account-limits p50 / p99 / p99.9 went from 1.8 / 7.7-8.1 / 12.6-15.4 ms to 0.9 / 2.8-2.9 / 4.7-5.5 ms. Sidebar, page, list, inbox, append, fanout, CPU (0.76-0.81 cores) and max RSS did not move beyond run-to-run noise: on this tip the route was already a small share of the hub's work.
 
 *** Verification
     - test_name: running_list_is_constant_in_history
@@ -495,6 +525,33 @@
       description: With 50 subscribers of one redaction policy, one appended event is JSON-encoded once (an encode counter).
       status: pending
     - harness: fan-out, follow-first-event and load-recent p50/p99 at M = 50.
+    - Measured 2026-11-26 on xps-nixos, commit 2b (2d03417e56, SSE served from the topic) against its parent 2a (f253a90c68), order before/after/after/before, full scenario with card watches and 300 authenticated account-limits pollers. All runs had 0 errors and 0 incomplete. With 2a the harness recorded about 15,000 live marker deliveries per run (fanout p50 258 ms, p99 504 ms). With 2b it recorded none, while follow-first-event and history still worked. 2b is on hold until hub-perf-fanout explains this with a test (a non-direct session following appends made through =/recording/append=) and the pair is rerun.
+      Resolved the same day. The uploads reached only the old broadcaster because ingest's seam (3ce7156ac7: an upload published to the topic at its record's =event_idx=) was not on agents yet. 2b now turns a topic history-only on a seq-less upload, so it is safe in either landing order, and the lagged frame that ends a topic follow carries the legacy position as its SSE id, so a reconnect is contiguous (tested). A rerun with the seam on both sides (before d3b947af06, after ae2338fa24) delivered live, but still at a floor of about 250 ms p50 and 500 ms p99. The cause was the legacy recording tail, which polls every 500 ms (=LEGACY_AHR_TAIL_POLL=), together with a harness that uploaded in-VM-shaped data: PTY records interleaved with the agent events, so =event_idx= has gaps, the producer topic goes history-only, and its followers fall to the tail. A fleet daemon uploads agent events only, with a gapless =event_idx= (=ah-server/src/direct_upstream.rs=), and the harness now models that (=--upload-shape daemon=). ingest's in-process test (one event per append, a follower on the event stream) delivers at the append's own latency with 2b (p50 8.0 ms) against 463.8 ms without it.
+    - Measured 2026-11-26 13:16-13:40 on xps-nixos, the faithful pair: before = d3b947af06 (agents + 2a + ingest's seam), after = ae2338fa24 (+ 2b, the same tree as be2c267589, pushed as df00a8f7da). Full scenario with card watches and 300 authenticated account-limits pollers, =--upload-shape daemon --fresh-appending=, order before/after/after/before, 300 s runs. All runs had 0 errors and 0 incomplete, and 14,338-14,828 fan-out deliveries each.
+
+      | p50 / p99 (ms)      | before            | after (2b)          |
+      |---------------------+-------------------+---------------------|
+      | fanout              | 253-255 / 500-502 | 3.8-4.4 / 15.9-17.5 |
+      | follow_first_event  | 5.7-5.9 / 23-29   | 7.8-8.5 / 24-37     |
+      | load_recent_history | 5.4-8.0 / 37-60   | 7.6-7.9 / 46-66     |
+      | load_get_session    | 7.5-8.8 / 31-45   | 11.8-12.1 / 42-68   |
+      | list_sidebar_200    | 60-64 / 106-118   | 65-67 / 115-123     |
+      | hub CPU (cores)     | 0.77-0.96         | 0.92-0.98           |
+      | max RSS             | 0.91 GB           | 1.05-1.09 GB        |
+
+      2b landed as agents 8d0911ba28 (2026-11-26T10:44Z). Fanout p99 meets HPA-AREQ2's 20 ms. The cost is about 15 % more RSS (the topic rings). The other paths move within noise for their sample counts. 2b covers F2, F3, F4 and F6 (resume by id from the ring, sequence dedupe, encode once, lagged), =?kinds== (R4) and direct-session producer numbering. Still open in HHP-M4: the wake of the legacy tail on publish (for sessions that stay on the legacy stream, which is the production hub's path today), 2b.1 (any increasing =event_idx=, for in-VM sessions), 2c (eviction F5, per-topic warmth F7, the bounded daemon queue D1) and F8 (watch cards from topic metadata, after the roster).
+    - The wake of the legacy recording tail (hub-perf-fanout 5a5e512387 on 2b; each topic has a recorded-event signal the store bumps when an upload or a hub event reaches the recording, and the tail waits on it, keeping the 500 ms poll only as the fallback for a writer outside the store). Measured 2026-11-26 13:40-14:04 on xps-nixos, before = df00a8f7da (2b), after = 5a5e512387, with =--upload-shape in-vm --fresh-appending=: the gapped =event_idx= keeps the followers on the legacy tail, the production hub's path today. All runs had 0 errors and 0 incomplete.
+
+      | p50 / p99 (ms)      | before            | after (+ wake)  |
+      |---------------------+-------------------+-----------------|
+      | fanout              | 256-262 / 502-506 | 3.1-3.5 / 19-26 |
+      | follow_first_event  | 7.1-9.0 / 33-34   | 7.5-7.8 / 31-45 |
+      | load_recent_history | 6.4-8.9 / 92-334  | 6.0-6.2 / 43-68 |
+      | hub CPU (cores)     | 0.82-0.88         | 0.69-0.78       |
+      | max RSS             | 1.03-1.04 GB      | 0.94 GB         |
+
+      Pushed as hub-perf-fanout d749764cd7 (69b896268a, the measured tree, plus an R2 merge). Fan-out p99 is right at the 20 ms target on this path (the topic path: 16-18 ms), and CPU falls by about 0.1 core without the poll. The first before run had a one-off stall (sidebar p99 3.4 s, append p99 2.7 s); the second before run was normal.
+    - 2b.1 (any increasing =event_idx= is published; a gap no longer makes a topic history-only; hub-perf-fanout 7962464a68 on the wake). Measured 2026-11-26 14:37-15:24 on xps-nixos, before = 5a5e512387 (2b + wake), after = 7962464a68, =--fresh-appending=, one pair per upload shape. All runs had 0 errors and 0 incomplete. Fanout p50 / p99: =in-vm= 3.0 / 11.9-18.9 ms against 2.9 / 11.1-13.9 ms; =daemon= 2.9-3.3 / 9.8-12.0 ms against 3.0-3.2 / 11.8-12.6 ms. The other paths, CPU and RSS move within noise. With the wake, the legacy tail is already as fast as the topic, so 2b.1 is a correctness change: gapped ids (in-VM sessions, seeded re-runs) stay on the topic with exact ids. Found in the same runs, for HHP-M5: with the daemon upload shape, append p99 is high and erratic on both binaries (0.69-7.26 s; the worst run also lost about 20 % of its appends to a stall), against 0.46-0.78 s with the in-VM shape. p50 is 9.8-11.2 ms. The daemon shape sends many small event records per batch, so the tail probably sits in a per-record cost of the append path.
 
 ** HHP-M5: Ingest costs the appended bytes, with group commit
    :PROPERTIES:
@@ -513,15 +570,17 @@
       - landing 1 in agents d281fbee38: I5, I6, I7, I12, and the =append_events= seam;
       - landing 2 in agents 596dbf6b67: the group-committed HWM upsert, the passive checkpointer, I1 one-read existence, the index row on the read pool, I4, I11, the 500 ms I8 debounce, step timing with read attribution;
       - I2 in agents dfbdec3da2: the ingest slot on =ActiveSession= and =ingest_facts.rs=, with the race test =an_append_that_read_before_a_generation_change_writes_nothing=; fanout has reviewed it;
-      - I10 queued as hub-perf-ingest 2c82c1a9be: the summary folds of several sessions in one transaction, one savepoint per session, and the decode permit no longer held across the write. Measured (debug): fold commits 42 → 30; =hwm_commit= per append mean 20.0 → 15.1 ms, max 81.8 → 38.5 ms.
-      Waiting on fanout's commit 2a: the publish seam at =event_idx= and =producer_restarted()=.
-      With I2, a steady-state append is the group commit plus no read; the session lookup is 0.04 ms (was 0.82). Next: I10, the summary folds batched across sessions.
+      - I10 in agents 29d0d52b21: the summary folds of several sessions in one transaction, one savepoint per session, and the decode permit no longer held across the write. Measured (debug): fold commits 42 → 30; =hwm_commit= per append mean 20.0 → 15.1 ms, max 81.8 → 38.5 ms.
+      - in agents 9184a17180 (hub-perf-ingest d3b947af06), on fanout's 2a (agents e42943b7d8): uploads are published at their record's =event_idx= (the seam), and =ingest_facts::generation_changed= (invalidate plus =ActiveSession::producer_restarted()=) runs at the two re-import sites, the only places a generation advances.
+      With I2, a steady-state append is the group commit plus no read; the session lookup is 0.04 ms (was 0.82).
     - [ ] =ensure_row= only on a topic's first sight; the high-water mark kept in the topic and persisted in batches (I3); summary folds of several sessions in one transaction (I10).
     - [ ] Session index: appends debounced per session and built on the blocking pool; index rows append-only instead of reseal-the-entry (I8), with sds3-fix.
     - [ ] Parse once, zero-copy; batches over 1 MiB parsed on the blocking pool (I4).
     - [ ] Finalize: off the worker on the generation path; badge attribution collected during appends (I11).
     - [ ] SQLite under =synchronous=FULL= (HHP-M0): every derived-state write batched into few commits; =wal_autocheckpoint= ≥ 4,000 pages with a passive checkpoint on a background task (X3). The harness tables before and after batching go to agent-upgrades for the operator's reassessment of =NORMAL=.
     - [ ] The QUIC ingest batched and on the blocking pool before it is wired into production (I12).
+    - [ ] The daemon's direct upload (=ah-server/src/direct_upstream.rs=, =run_upload_worker=) sends an event written during an upload pass when that pass ends, not at the next 500 ms poll. Before the fix, =events_written()= woke the workers with =Notify::notify_waiters()=, which keeps no permit, so under steady output every live event waited 0–500 ms in the daemon. Every wake is now counted, and a worker skips its wait when the count moved during its pass; =notify_one()= would wake only one server's worker. Test: =an_event_written_during_an_upload_is_sent_without_waiting_for_the_poll=; without the fix the event waited 504.9 ms after the pass on nixos-ci-bare-001. A production reading follows the landing.
+    - [ ] The M10 =AhrUploader= (=ah-server/src/uploader.rs=, used by the recorder's =enqueue_upstream= and the in-VM services) sends at once when idle and batches only under load. It used to sleep =DEFAULT_BATCH_INTERVAL= (250 ms) before every flush, adding 0–250 ms in the end-to-end budget on the non-direct upload path, and it kept polling at that rate while idle. The early flush at =batch_size= that its doc promised was not implemented. Now the ingest task signals a per-session =Notify= (=notify_one=, since one driver serves the session). The driver flushes at once while frames are pending and waits on the =Notify= while none are, with no polling. Frames queued during an in-flight append go together in the next append, up to =batch_size=. The backoff is kept, and the batch interval is an optional linger that defaults to 0. Tests (=uploader_wake=): =a_frame_queued_while_idle_is_sent_at_once= and =frames_queued_during_an_append_go_together_in_the_next=. Without the fix, both measured ~252 ms on nixos-ci-bare-001.
 
 *** Verification
     - test_name: append_takes_no_registry_wide_lock_across_io
@@ -553,6 +612,29 @@
       - unchanged: hub CPU at 3.9 of 4 cores, list page 50 at ~23 s, the sidebar timing out (80 of 100), the inbox.
       On a base without L1, the per-row list rebuilds saturate the CPU and mask most of HHP-M5's gain; L1 and HHP-M5 should add up.
       Caution: the same base binary measured up to ~25 % slower here than in quick's pair 1, run earlier. ABBA controls this within a pair, so compare numbers within a pair, not across pairs.
+
+    - The daemon-side upload fixes (013ca5cb1f, the direct upload's lost wakeup; 98c74a06dc, the M10 uploader's 250 ms interval) have no xps pair: =ah-hub-loadgen= posts to =/recording/append= itself, standing in for the daemon, so no =ah-server= uploader runs there, and =--upload-shape daemon= reproduces only the shape of what a daemon sends. Their measurement is their tests, each checked against a revert on nixos-ci-bare-001 (debug), and they land on those.
+    - test_name: an_event_written_during_an_upload_is_sent_without_waiting_for_the_poll
+      description: A stand-in hub holds the first append 200 ms; an event written and announced meanwhile is appended under 100 ms after that append is answered, with the poll at 500 ms. Without the fix: 504.9 ms.
+      status: passing
+    - test_name: a_frame_queued_while_idle_is_sent_at_once
+      description: Three frames, each queued to an idle M10 uploader, each reach the server under 50 ms, and no append is made without a frame. Without the fix: 252.5 ms.
+      status: passing
+    - test_name: frames_queued_during_an_append_go_together_in_the_next
+      description: Three frames queued while an append is held go in one append, under 50 ms after it is answered. Without the fix: 252.4 ms.
+      status: passing
+    - Production reading after the deploy, read-only: the end-to-end time from an agent event's write on its fleet daemon to its arrival at a hub follower, split at the hub's acknowledgment of the upload. It needs no writes, restarts or signals on the hub or the daemon, and it is taken only when agent-upgrades gives the go.
+      1. Pick a live direct session on a fleet daemon host D that is owed to the production hub H and writes steadily (a running agent).
+      2. Keep everything on D, so one clock times both ends. Clock skew drops out, and nothing runs on H.
+      3. The write time of each record is its =ts_ns= in D's =<recordings>/<id>/events.ahr=: the recorder stamps it as it writes the record (=session_event_to_record=, =now_ns()=). The record's 1-based ordinal is its upload sequence and, with 2b, its id on H's topic.
+      4. The upload's acknowledgment: D's worker replaces =<recordings>/<id>/upstream/<server>.json= by an atomic rename after each acknowledged batch (=write_outbox=), and its =acked= field is the acknowledged record count. =inotifywait -m -e moved_to= on that directory, plus a read of the file at each event, gives the time ordinals (previous acked, acked] were acknowledged. On the M10 path the equivalent is =<events.ahr>.uploaded= (=write_marker_atomic=).
+      5. The arrival at a follower: one read-only =GET /api/v1/sessions/{id}/events= (=Accept: text/event-stream=) to H from D, with a read-only credential, timestamping each SSE event as it arrives. The SSE =id= is the ordinal on a producer-numbered topic. Without 2b, match by the payload instead.
+      6. Take ~10 minutes, then read D's =events.ahr= read-only with an =AhrReader=-based dump of (ordinal, =ts_ns=) for agent events: a small tool built off-host, never writing to the file. Join the three times by ordinal. Report p50/p99 of: daemon write → acknowledged (the daemon's wait plus the upload; this is where 013ca5cb1f shows), acknowledged → follower (the hub's append and fan-out), and write → follower (end to end), against HPA-AREQ2's 20 ms fan-out p99.
+      7. Caveats: the follower is one more connection on H, a read; agent-upgrades' go covers it. The last block of a live =events.ahr= may not be flushed yet, so it is read after the window. A session with idle stretches gives few samples, so pick a busy one.
+      8. Approved by the lead (2026-11-26), with conditions:
+         - it waits for both daemon fixes and 2b to be deployed, since the SSE id is the ordinal only with 2b. The lead then asks agent-upgrades for the go, naming the daemon host, the session and the one extra read-only follower;
+         - on D nothing is installed system-wide (=inotifywait= from a user-level nix shell if it is missing). Writes go only under hub-perf-ingest's scratch directory, the dump tool is built off-host, and the follower's credential is one allowed for reads and is never printed;
+         - a "before" window under the same conditions on the current deployment, if agent-upgrades allows it, so the report shows the change.
 
 ** HHP-M6: Late joiners read the recent past from memory and older history by index
    :PROPERTIES:
@@ -592,3 +674,17 @@
 *** Verification
     - harness: the full run (factor 1.0) on reference-class hardware meets every HPA-AREQ2 p99 target and whole-hub target; its JSON report and table are recorded here with the host, the load and both commits.
     - production: a read-only reading on macbook-2012 after the HHP-M6 deploy shows the whole-hub targets (CPU, bytes read per byte ingested, RSS, no stall over 100 ms in the watchdog's histogram, pool wait p99) met for an hour of normal use.
+    - Pin 25.2's hub step, measured 2026-11-26 on xps-nixos (hub on cores 0-3, the same seed, full production-shaped mix, 300 s runs, alternating order, all runs with 0 errors and 0 incomplete). Production e5bd801dca was compared with agents c990902cff (with L1) and with the 25.2 cut 40e5386e6e. GO, given to agent-upgrades.
+
+      | p50 / p99 (ms)           | production e5bd801dca | agents c990902cff | 25.2 cut 40e5386e6e |
+      |--------------------------+-----------------------+-------------------+---------------------|
+      | list_sidebar_200         | 197-278 / 451-1951    | 68-72 / 150-197   | 61 / 109-112        |
+      | list_page_50             | 188-268 / 451-1749    | 45 / 94-166       | 35-36 / 66-73       |
+      | list_running             | 194-326 / 533-2706    | 1.2-1.3 / 7       | 1.1 / 4.5-5.1       |
+      | inbox                    | 197-927 / 436-1656    | 1.7-1.8 / 9-10    | 1.5 / 6             |
+      | append                   | 104-228 / 959-3077    | 12 / 264-418      | 11 / 341-466        |
+      | GET /account-limits      | 3-16 / 241-1832       | 2 / 12-15         | 1.8 / 6.8-7.9       |
+      | hub CPU (cores)          | 2.57-2.78             | 0.85-0.88         | 0.77-0.78           |
+      | max RSS                  | 0.98-1.03 GB          | 1.12-1.36 GB      | 1.17 GB             |
+
+      Without the account-limits pollers the CPU is the same (production 2.75-2.83, c990902cff 0.84-0.86 cores), so on both hubs the route is not where the CPU goes. The memory growth is the in-memory state; watch macbook-2012's memory after the deploy. Still over the HPA-AREQ2 targets: fanout (p50 about 255 ms) and append p99 (HHP-M4 and HHP-M5).

@@ -1358,3 +1358,83 @@
   =cache-substitution-windows=, which is the job that would end the uncached
   preparation for good and which has been starved by the shards it queues
   behind.
+
+* 2026-11-24: the same envelope drift blocks a workstation push, and CI's containment does not cover it
+
+  Reported from the =ah-dev-stabilization= session on gpu-server-002, which
+  could not push a *documentation-only* commit to =agents= because
+  =repro check --mode=pre-push= refused it:
+
+  #+begin_example
+  repro check: agent-harbor: committed_lock_dependency_set_unverified
+      -- make the recipe readable
+  repro interface extract: error: unsupported interface envelope version
+  #+end_example
+
+  Both failure forms this file already names were reached from one
+  workstation, and which one appears depends only on the catalog's revision:
+
+  | catalog revision                                  | error                                                      |
+  |---------------------------------------------------+------------------------------------------------------------|
+  | stale (=383df06=, four weeks old)                 | =provisioning contribution interface mismatch for package "claude-code" ... expected f002b7ee0b2abf023c4736= |
+  | the revision today's lock record pins (=271c7e3adf=) | =unsupported interface envelope version=                   |
+
+  The first names the very fingerprint the table in § "The pin was the oldest
+  release that could have been chosen" is built around.
+
+** Measured, extending that table
+
+   =EnvelopeVersion= read out of
+   =libs/repro_interface_artifacts/src/repro_interface_artifacts.nim= at the
+   reprobuild revision *today's lock record pins* for agent-harbor
+   (=5985e17ac6=, in =locks/agent-harbor/agent-harbor/a2446495...toml=,
+   written 2026-11-24T05:47Z):
+
+   | revision                        | EnvelopeVersion |
+   |---------------------------------+-----------------|
+   | v0.2.3 - v0.2.10 (this file)    |              20 |
+   | v0.2.12 (this file)             |              28 |
+   | v0.2.15 - v0.2.18 (this file)   |              29 |
+   | =5985e17ac6= (lock-pinned today) |          *38* |
+
+   And the catalog at *its* lock-pinned revision (=271c7e3adf=) no longer
+   carries =f002b7ee= anywhere in its tree. So the republication this file
+   asked for -- "an llm-agent catalog republished at EnvelopeVersion 29 would
+   let this repository track =latest= again" -- has happened at some version,
+   and the pair still does not agree.
+
+** Why this is not covered by "pinning the consumer"
+
+   This file's containment for item 1 of § "Still open, restated" is to pin
+   the consumer: CI's five call sites move to v0.2.10, inside the v0.2.3-v0.2.10
+   window where the envelope agrees with the catalog. That works *in CI
+   because CI declares the version it installs*.
+
+   A workstation push has no such pin. The managed hooks resolve =repro= from
+   =PATH= at run time (AGENTS.md, "Work inside the workspace environment"), so
+   whichever build the operator's profile installs is the one the gate runs --
+   here =repro 0.2.31= from =~/.nix-profile=. The consequence is stronger than
+   a slow gate:
+
+   - the refusal is *not* bypassable by policy. =--no-verify= is forbidden by
+     the shared agent instructions and by the hook's own message, and it would
+     disable the refusals that are working;
+   - it is not specific to a change. The commit refused here adds 95 lines to
+     one =.org= file in =issues/= and touches no recipe, no lock and no code;
+   - sibling revisions are not the lever. Every sibling was set to exactly the
+     revisions today's lock record pins -- =reprobuild= =5985e17ac6=,
+     =reprobuild-llm-agent-packages= =271c7e3adf=, =platform= =2052c5d9f9= --
+     and the error is unchanged. Another session on nixos-ci-bare-004 passes
+     the same gate from the same lock record, so the difference is the =repro=
+     build, not the workspace contents.
+
+** Attribution
+
+   *This is a reading, not an established cause.* What is measured is the two
+   error texts, the EnvelopeVersion 38 above, the absence of =f002b7ee= from
+   the pinned catalog, and that the lock-pinned sibling set does not help.
+   That the mechanism is the same envelope rebinding this file records for
+   Windows CI is inference from those four facts and from the error strings
+   naming the same fingerprint. Nobody has yet established which envelope
+   version the catalog is published at, nor which =repro= builds can read it;
+   that measurement is the next step and was deliberately not attempted here.

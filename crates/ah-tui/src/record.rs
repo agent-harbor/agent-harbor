@@ -9745,8 +9745,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // FM1 (passthrough): a local native watcher forwards parsed events into the
     // recorder's fusion buffer. The remote path never enters this branch.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Notified whenever `session_watcher_stop` is set, so native-session
+    // discovery learns it without polling the flag (AHR-Event-Fusion.md
+    // § "Tail wakeups").
+    let session_watcher_stop_notice = std::sync::Arc::new(tokio::sync::Notify::new());
     let feed_tx = PassthroughFeed::new(
-        recorder.session_event_feed_sender_with_source_stop(session_watcher_stop.clone()),
+        recorder.session_event_feed_sender_with_source_stop(
+            session_watcher_stop.clone(),
+            Some(session_watcher_stop_notice.clone()),
+        ),
         passthrough_telemetry.clone(),
     );
     // The start profile above claims no request capture, because none is
@@ -10006,7 +10013,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     // The daemon this recording records to watches its
                     // native session roots for it (AHR-Event-Fusion.md
                     // § "Discovery wakeups through the daemon").
-                    .with_native_watch_socket(args.task_manager_socket.as_ref().map(PathBuf::from)),
+                    .with_native_watch_socket(args.task_manager_socket.as_ref().map(PathBuf::from))
+                    .with_stop_notice(Some(session_watcher_stop_notice.clone())),
                 session_watcher_stop.clone(),
             ) {
                 let feed_tx = feed_tx.clone();
@@ -10438,6 +10446,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         }
     }
     session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    session_watcher_stop_notice.notify_waiters();
     hook_server.shutdown().await;
     let _ = hook_task.await;
     #[cfg(unix)]
@@ -10451,6 +10460,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // (its send loop breaks once the recorder's feed receiver is dropped).
     if session_watcher_active {
         session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        session_watcher_stop_notice.notify_waiters();
         if let Some(mut handle) = watcher_forward_handle.take() {
             if tokio::time::timeout(std::time::Duration::from_secs(12), &mut handle)
                 .await
@@ -13010,6 +13020,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // when we are recording to a file, monitoring is enabled, and the agent has
     // a native session-file watcher we know how to parse.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Notified whenever `session_watcher_stop` is set, so native-session
+    // discovery learns it without polling the flag (AHR-Event-Fusion.md
+    // § "Tail wakeups").
+    let session_watcher_stop_notice = std::sync::Arc::new(tokio::sync::Notify::new());
     let mut session_file_event_rx: Option<
         tokio::sync::mpsc::Receiver<ah_agents::SessionFileEvent>,
     > = None;
@@ -13126,7 +13140,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // The daemon this recording records to watches its
                     // native session roots for it (AHR-Event-Fusion.md
                     // § "Discovery wakeups through the daemon").
-                    .with_native_watch_socket(args.task_manager_socket.as_ref().map(PathBuf::from)),
+                    .with_native_watch_socket(args.task_manager_socket.as_ref().map(PathBuf::from))
+                    .with_stop_notice(Some(session_watcher_stop_notice.clone())),
                 session_watcher_stop.clone(),
             );
         }
@@ -16220,6 +16235,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // RecAgentEvent is lost from the durable AHR stream.
     if session_watcher_active {
         session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        session_watcher_stop_notice.notify_waiters();
         if let Some(rx) = session_file_event_rx.as_mut() {
             let drain_deadline = std::time::Instant::now() + Duration::from_secs(12);
             let mut closed = false;

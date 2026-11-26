@@ -1,12 +1,12 @@
 ---
 title: Repository State Fetcher
 status: Draft
-last_updated: 2026-11-24
+last_updated: 2026-11-26
 ---
 
 # Repository State Fetcher
 
-<!-- cspell:words textconv autofetch unpushed refmap refspec refspec's injective symref taskpolicy partialclonefilter PRIO -->
+<!-- cspell:words textconv autofetch unpushed refmap refspec refspec's injective symref taskpolicy partialclonefilter PRIO NOFOLLOW ELOOP -->
 
 > **Status:** ◐ In progress. RSF-M1 stages 1 to 4 (the fetcher crate,
 > daemon-owned mirrors, rounds and the model store; the repository set, the
@@ -52,6 +52,9 @@ replaces it ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)).
 | `ah workspace repos` remote state                           | ✓      | RSF-M1 (stage 4)                  |
 | Workspace feed commit producer as a consumer                | ☐      | RSF-M2                            |
 | Multi-tenant (`NetworkOnly`) mode on the fetcher            | ☐      | RSF-M2                            |
+| Per-tenant repository credentials (multi-tenant)            | ☐      | RSF-M2                            |
+| `MirrorReader` ahead/behind and containment helpers         | ☐      | RSF-M2                            |
+| Plugin capability `repositories.read` (promotion monitor)   | ☐      | RSF-M3                            |
 | Badge periodic merge detector as a consumer                 | ☐      | Badges M6                         |
 | Platform SSH-agent socket discovery                         | ☐      | follow-up issue (§ "Credentials") |
 
@@ -469,7 +472,12 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    exclusive `flock(2)` on a close-on-exec descriptor opened
    `O_CREAT | O_RDWR` mode `0600` on Unix and an open with no sharing
    (`dwShareMode = 0`) on Windows, where a byte-range lock would not exclude
-   Reprobuild; a round takes it only after its probe found tips that differ
+   Reprobuild; on Unix the open also carries `O_NOFOLLOW` (amendment 36,
+   pending operator review): Reprobuild creates the file as a regular file,
+   so a symbolic link at `<pool>.repro-lock` is not its lock; the open then
+   fails (`ELOOP`), and so does the round, keep or retention that needed the
+   lock, with nothing written in the pool and nothing created at the link's
+   target; a round takes it only after its probe found tips that differ
    from `<N>/heads/*`, so an unchanged remote costs Reprobuild nothing; and
    every process the fetcher runs while it holds the lock is limited to 60
    seconds (or its own shorter limit) and ended at that limit with `SIGTERM`
@@ -608,6 +616,26 @@ and address pinning, `workspace-feed.fetch-allow`;
 [Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)) becomes the
 fetcher's multi-tenant mode, and private repositories wait for scoped
 repository credentials (Workspace-and-Execution-Profiles WA5), as they do now.
+
+☐ Planned (RSF-M2; decided 2026-11-26 by operator, relayed via
+promotions/main-manager/fm-mgr; this wording: approval pending). **Per-tenant
+credentials.** A multi-tenant server fetches a tenant's private repositories
+with that tenant's own credential, so private repositories work in `NetworkOnly`
+mode. It reuses the scoped repository credentials the server already keeps,
+not a second store ([Workspace-Repositories.md](Workspace-Repositories.md),
+"Scoped repository credentials"). A tenant's repository names a credential
+reference. The secret is read from the server's repository credential store
+(`credentials/<org-id>/<reference>.json`, `DirectoryCredentialSource`) only for
+that organization's remote. It is served to the round's Git by a credential
+broker scoped to the remote's fetch URLs, the same way a confined materializer
+fetch receives it. Every other `NetworkOnly` rule stays: the anonymous
+environment, the transport allow-list, host vetting and address pinning, and
+`workspace-feed.fetch-allow`. The secret is never in argv, the mirror's
+configuration, the store or a log. A remote with no reference, or a reference
+the store lacks, is fetched anonymously as today. If the fetch fails, the
+remote is reported `auth_required`, naming the reference but never the secret.
+One organization's mirror is never fetched with another's credential, because
+mirrors are already per organization.
 
 ## A round
 
@@ -888,6 +916,16 @@ commit, source_checkout)`, `release(…)`. `keep` copies a commit the mirror
   concurrent `keep` under another key pin and record it, and the release
   delete the pin, leaving a kept commit without its ref.
 
+- ☐ Planned (RSF-M2; answered 2026-11-26 to the promotion monitor, this
+  wording: approval pending): `MirrorReader::ahead_behind(a, b)`, the counts
+  `git rev-list --left-right --count a...b` prints, and
+  `MirrorReader::contains(tip, commit)`, whether `commit` is reachable from
+  `tip` (`merge-base --is-ancestor`). Each answers _unknown_ rather than an
+  error when either commit is not in the mirror, so a consumer can tell "not
+  fetched yet" from "not contained". These are the Git-visible relations that
+  badges, the feed and the promotion monitor need, computed once in the
+  mirror. No consumer runs Git of its own for them.
+
 Notifications are not durable. The durable state is current tips plus
 `generation`; a consumer that must not miss a change keeps its own memory (the
 last generation, or the last tips, it processed — as the feed already keeps
@@ -1030,6 +1068,49 @@ first start that runs the fetcher). Because the fetcher fetches every branch
 and keeps abandoned tips only while a ref holds them, the feed `keep`s every
 tip it records (the boundaries of its `rev-list --not`), replacing the
 "automatic gc off forever" rule of its own cache.
+
+### Promotion monitor (plugin capability `repositories.read`, RSF-M3)
+
+☐ Planned. Decided 2026-11-26 by operator, relayed via
+promotions/main-manager/fm-mgr; the wording below is approval pending.
+
+The promotion monitor (the Agent Harbor PMON plugin) reads Git-visible facts,
+such as branches, tips, default branch, freshness and ahead/behind, from the
+fetcher's model instead of fetching on its own. It does this through a new host
+capability, `repositories.read`, in plugin protocol 1.6
+([Plugin-Framework.md](Plugin-Framework.md#host-capabilities)).
+
+- **Tenant-scoped.** The server answers each query from the fetcher's model of
+  the calling plugin's tenant. The tenant maps to an organization, and the
+  plugin never names one. Like `sessions.read`, the capability is granted per
+  `(tenant, plugin)`, is never implied, and is denied on the shared tier.
+- **Read-only.** A query names a repository by forge URL. The capability
+  canonicalizes the URL (§ "Terms") and answers the remotes of that canonical
+  form (`by_canonical`). For each, it answers the default branch and tip, the
+  branches, `state`, the error with user info removed, and `confirmed_at`. It
+  also answers the ahead/behind and containment relations above for named
+  branches or commits of that remote. Nothing else of the mirror is exposed:
+  no object content, diff or arbitrary Git command.
+- **Interest by forge URL.** A plugin may register interest in a repository by
+  forge URL, but only for the repositories its own options for that tenant
+  name. The host checks this against the plugin's current, validated options;
+  a URL they do not name is refused. The repository then joins the set
+  (`register_remote_url`, then `FetcherService::register_interest` under the
+  consumer `plugin-<plugin id>`, keyed by the canonical form, renewed while the
+  options name it and released when they stop).
+- **At most 200 registered repositories per plugin per tenant.** The capability
+  layer counts the consumer's live interests and refuses the 201st, naming the
+  limit. The fetcher crate has no per-consumer cap.
+- **Before RSF-M2** a multi-tenant server runs no fetcher, so there the
+  capability answers that repository state is unavailable rather than empty.
+  Private repositories on such a server need RSF-M2's per-tenant credentials.
+  A repository the fetcher has not fetched yet answers "not fetched yet", not
+  an empty repository.
+
+Open for the operator (approval pending): how a manifest marks which option
+fields name repositories (proposed: a `repository-url` format on the option's
+schema), and whether the 200 cap counts per tenant or across tenants
+(proposed: per tenant, like every other grant).
 
 ### Later consumers (not in the first milestones)
 

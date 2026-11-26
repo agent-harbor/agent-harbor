@@ -14965,9 +14965,20 @@ impl SubSessionSupervisor {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubSessionLaunchSlot {
-    /// `--account` for the sub-session in this slot.
+    /// `--account` for the sub-session in this slot: the operator's named
+    /// account, which the sub-session's launcher binds without its
+    /// concurrency bound or admission gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// `--account-hint` for the sub-session in this slot: an account the
+    /// command chose for it (the `ah review codebase` fan-out), which the
+    /// sub-session's launcher takes only if, when it binds, the account is
+    /// below its concurrency bound and not refused by the admission gate, and
+    /// otherwise selects another (`specs/Credentials-Management.md`
+    /// § Five-hour admission, "Every binding path"). Ignored when an
+    /// `account` applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hint: Option<String>,
     /// `--collect-output-file`, workspace-relative, for a sub-session whose
     /// sandbox runs remotely and hands files back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -15040,6 +15051,8 @@ impl SubSessionLaunchEnvelope {
             .or_else(|| self.account.clone());
         if let Some(account) = account {
             args.extend(["--account".to_string(), account]);
+        } else if let Some(hint) = assignment.and_then(|slot| slot.account_hint.clone()) {
+            args.extend(["--account-hint".to_string(), hint]);
         }
         if self.sandbox {
             args.push("__enable_sandbox".to_string());

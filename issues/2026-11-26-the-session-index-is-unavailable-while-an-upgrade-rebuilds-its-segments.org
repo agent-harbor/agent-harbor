@@ -1,0 +1,46 @@
+#+TITLE: The session index is unavailable while an upgrade rebuilds its segments
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =session-archive= (the FTS5 segment index, segment format 3), gpu-server-002
+  :area: crates/ah-local-db/src/history/fts_segments.rs (the format rebuild on open), crates/ah-rest-server/src/session_index.rs (=index_store=, =OPEN_GRACE=)
+  :related: [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]] "Opening the store at start"; Fleet-Session-Archive FSA8
+  :END:
+
+* Observed
+
+  =crates/ah-local-db/examples/history_open_time.rs= in a release build, on
+  a copy of FSA13's throwaway store (2.4 GB, 2,451 imported sessions of this
+  host, written in an earlier segment format): the first open took 325 s,
+  all of it in =history.sqlite= rebuilding every record's segments for the
+  current format. Opens after that took 21 to 34 ms.
+
+  A server opens the store in the background; until the open finishes,
+  every session search, excerpt and chat-history search answers "the session
+  index is still opening" (=503=). So after an upgrade that changes the
+  segment format, search is unavailable for the length of the rebuild:
+  about 5 minutes on this host, and, scaling by sessions, on the order of an
+  hour on the fleet hub.
+
+* Expected
+
+  Encrypted-Chat-History-Database.md requires that no request waits for a
+  migration, which holds, but leaves search down meanwhile. An upgrade
+  should not take search away for that long. The options:
+  - rebuild in the background and serve from the earlier segments
+    meanwhile (needs the earlier format's ranking kept until the rebuild
+    ends, or a per-record format so rebuilt records use the new ranking);
+  - rebuild record by record and serve the records already rebuilt,
+    reporting the rest as not yet indexed (the search's =unserved= answer);
+  - accept the window and say so in the release notes of a format change.
+  The choice changes what a search answers during an upgrade, so it is the
+  operator's.
+
+* Notes
+
+  Measured while answering the operator's question about first searches
+  after a daemon start (2026-11-26). A normal restart is well within the
+  route's grace; the fresh-store case is covered by raising the grace to a
+  bounded 2 s.

@@ -37,6 +37,7 @@ import {
   agentSitePolicy,
   parseSitePackOption,
   sitePackPolicy,
+  sitePoliciesEqual,
 } from '../browser-automation/site-modes';
 
 interface Vectors {
@@ -66,6 +67,22 @@ test.describe('site modes: shared vectors', () => {
     expect(names.length).toBeGreaterThan(0);
     for (const name of names) {
       expect(policy(name), name).toEqual(vectors.policies[name].normalized);
+    }
+  });
+
+  test("a rule's source is kept and compared, never matched on", () => {
+    const withSource = policy('pack_rules');
+    expect(withSource.sites[0].source).toBe('site-pack:auction-tools/auction');
+    const without = {
+      ...withSource,
+      sites: withSource.sites.map(({ site, mode }) => ({ site, mode })),
+    };
+    expect(sitePoliciesEqual(withSource, withSource)).toBe(true);
+    // ah browser sends the profile's normalized policy with sessionOpen; one
+    // that dropped a source is not the profile's.
+    expect(sitePoliciesEqual(withSource, without)).toBe(false);
+    for (const url of ['https://auction.example/', 'https://www.auction.example/']) {
+      expect(siteModeForUrl(withSource, url)?.mode).toBe(siteModeForUrl(without, url)?.mode);
     }
   });
 

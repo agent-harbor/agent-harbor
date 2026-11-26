@@ -2365,6 +2365,45 @@ class QueueTests(Harness, unittest.TestCase):
         expected = sorted([f"w{i}-{r}" for i in range(6) for r in range(4)] + [f"mover-{r}" for r in range(4)])
         self.assertEqual(sorted(r.branch for r in self.manager_store.registrations()), expected)
 
+    def _a_draft_then_its_published_record(self, draft: str, published: str) -> tuple[Path, str]:
+        """ra-cli-start, 2026-11-26: a commit made on -003 and pushed from a
+        sibling workspace on -002 left -003's post-commit draft untracked in
+        its store; once -002 published the record, every refresh on -003 failed
+        with "untracked working tree files would be overwritten"."""
+
+        name = "locks/agent-harbor/agent-harbor/" + "ab" * 20 + ".toml"
+        here = self.manager_store.path
+        (here / name).parent.mkdir(parents=True, exist_ok=True)
+        (here / name).write_text(draft, encoding="utf-8")
+        elsewhere = self.clone(self.records, "other-host-store", "latest")
+        self.write_commit(elsewhere, {name: published}, "lock: publish")
+        self.run_git(elsewhere, "push", "-q", "origin", "HEAD:latest")
+        return here, name
+
+    def test_a_refresh_takes_a_published_record_its_identical_draft_was_in_the_way_of(self) -> None:
+        here, name = self._a_draft_then_its_published_record("sha = 1\n", "sha = 1\n")
+        self.manager_store.refresh()
+        self.assertEqual((here / name).read_text(encoding="utf-8"), "sha = 1\n")
+        self.assertEqual(self.run_git(here, "status", "--porcelain").stdout, "")
+
+    def test_a_draft_that_differs_from_the_published_record_is_moved_aside_not_lost(self) -> None:
+        here, name = self._a_draft_then_its_published_record("sha = 1\nhost = 'here'\n", "sha = 1\n")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.manager_store.refresh()
+        self.assertEqual((here / name).read_text(encoding="utf-8"), "sha = 1\n")
+        aside = Path(self.run_git(here, "rev-parse", "--path-format=absolute", "--git-path",
+                                  lq.Store.DISPLACED_DRAFTS).stdout.strip()) / name
+        self.assertEqual(aside.read_text(encoding="utf-8"), "sha = 1\nhost = 'here'\n")
+        self.assertIn(str(aside), err.getvalue())
+
+    def test_other_untracked_files_are_left_alone(self) -> None:
+        here, name = self._a_draft_then_its_published_record("sha = 1\n", "sha = 1\n")
+        unrelated = here / "locks" / "agent-harbor" / "agent-harbor" / ("cd" * 20 + ".toml")
+        unrelated.write_text("draft\n", encoding="utf-8")
+        self.manager_store.refresh()
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "draft\n")
+
+
 class DiagnosticsTests(unittest.TestCase):
     """What a bounce names from a gate log (§3.5), in prek's indented output."""
 

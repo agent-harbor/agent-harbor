@@ -629,11 +629,35 @@ impl AgentHarborFsClient {
         match response {
             Response::BranchDelete(reply) => Ok(reply.bytes_reclaimed),
             Response::Error(err) => Err(anyhow!(
-                "AgentHarborFS branch_delete failed: {}",
-                String::from_utf8_lossy(&err.error)
+                "AgentHarborFS branch_delete failed: {}{}",
+                String::from_utf8_lossy(&err.error),
+                err.code.map(|code| format!(" (code {code})")).unwrap_or_default()
             )),
             other => Err(anyhow!(
                 "unexpected response for branch_delete: {:?}",
+                other
+            )),
+        }
+    }
+
+    /// Delete `snapshot` (`snapshot.delete`), returning the bytes reclaimed.
+    ///
+    /// The server refuses with `EBUSY` (16) while a live branch was made from
+    /// the snapshot; the error then names the code, so a caller can tell
+    /// "still in use" from any other failure. A snapshot the server does not
+    /// hold is deleted already: the reply succeeds with nothing reclaimed. A
+    /// server that predates the request answers it as unsupported.
+    pub fn snapshot_delete(&mut self, snapshot: &str) -> Result<u64> {
+        let response = self.send_request(Request::snapshot_delete(snapshot.to_string()))?;
+        match response {
+            Response::SnapshotDelete(reply) => Ok(reply.bytes_reclaimed),
+            Response::Error(err) => Err(anyhow!(
+                "AgentHarborFS snapshot_delete failed: {}{}",
+                String::from_utf8_lossy(&err.error),
+                err.code.map(|code| format!(" (code {code})")).unwrap_or_default()
+            )),
+            other => Err(anyhow!(
+                "unexpected response for snapshot_delete: {:?}",
                 other
             )),
         }

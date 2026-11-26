@@ -111,6 +111,35 @@ What agents may do without asking, and what they prepare for a person:
 - **Limits**: what an agent must never do. Examples are placing an order,
   committing to a contract, or retiring a machine someone else uses.
 
+### Reading sellers' and providers' sites: reuse before you write
+
+Research reads dealers, marketplaces and hosting providers' pages. An agent
+takes the cheapest source that works, in this order (SITE-AREQ6 in
+[Extensions.md](../../specs/Extensions.md)), and the document can narrow it:
+
+1. **An API, or what the seller emails.** A provider's API, a saved-search or
+   price alert, or a quote in the organization's mailbox needs no browser.
+2. **An installed site pack.** `ah extensions list` shows each Extension with
+   the site packs it declares. Packs for sites used worldwide, such as a large
+   hosting provider's public server pages, ship bundled with Agent Harbor and
+   stay disabled until a person enables them; the agent asks for one to be
+   enabled (`ah extensions enable <extension>`) rather than writing its own.
+3. **A Marketplace pack** for a regional dealer or classifieds site; the agent
+   proposes installing it.
+4. **Its own tool, shaped as a site pack from the start** (an Extension with a
+   `[[site_packs]]` entry in the workspace's `tools/`: domains, login method,
+   the site's terms posture, fixtures, a health check), so a person can review
+   it, its health check runs with the real-site suite, and it can be promoted
+   or published without a rewrite.
+
+Each site's mode binds the agent. A site whose terms forbid agents is
+`operator-only`: the agent sends it no request and only reads the alert mail it
+sends. eBay is one (its pack ships that way); an agent watching eBay reads the
+saved-search and price alerts that reach the mailbox and leaves the site to the
+person. A site that allows reading but restricts automated messaging is
+`read-only`: the agent may read listings but not contact sellers through the
+site, so it writes from the organization's mailbox instead.
+
 ### The human procedures
 
 - **Who decides**, and who must be consulted.

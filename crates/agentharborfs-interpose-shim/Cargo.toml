@@ -19,6 +19,7 @@ mock-daemon = ["agentharborfs-core"]
 agentharborfs-client = { workspace = true }
 agentharborfs-core = { workspace = true, optional = true }
 agentharborfs-proto = { workspace = true }
+ah-unix-image = { workspace = true }
 ctor = "0.2"
 ethereum_ssz = "0.8"
 ethereum_ssz_derive = "0.8"

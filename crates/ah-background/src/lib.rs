@@ -46,6 +46,7 @@ mod always_on;
 mod animation;
 mod audio;
 pub mod autostart;
+pub mod fleet_popup;
 mod mentions;
 mod notifications;
 pub mod shortcuts;
@@ -80,6 +81,16 @@ pub use autostart::{
     render_windows_run_value, status_for_current_platform, uninstall_for_current_platform,
     uninstall_linux, uninstall_macos, uninstall_windows, windows_install_command,
     windows_uninstall_command,
+};
+pub use fleet_popup::{
+    DEFAULT_POPUP_KEEP, FLEET_POPUP_CAPTURE_THEMES, FleetPopupController, MAX_POPUP_KEEP,
+    POPUP_KEEP_SECS_ENV_VAR, apply_popup_view, fleet_popup_capture_file_name, parse_popup_keep,
+    popup_keep_from_env, popup_metrics, popup_width,
+    reads::{PopupInput, fixtures_root, fleet_popup_case, fleet_popup_case_names},
+    view_model::{
+        Indicator, LineWeight, PlotLine, PopupMetrics, PopupRow, PopupTarget, PopupView, Role,
+        RowKind, build_popup_view,
+    },
 };
 pub use tray::{
     RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID,
@@ -244,6 +255,9 @@ pub enum Tier1Mode {
     PreviewNotification { link: String },
     /// Render every tray activity state into one PNG sprite sheet.
     CaptureTrayGallery { output: PathBuf },
+    /// Render every Fleet popup case of the shared fixtures, dark and light,
+    /// to PNG files (STL-M12).
+    CaptureFleetPopup { output_dir: PathBuf },
     /// Install per-user login autostart: for `binary_path` (default: this
     /// executable), or for a packaged AppImage, `appimage`
     /// ([`autostart::appimage_background_spec`]). At most one is set.
@@ -436,6 +450,9 @@ Diagnostic modes (at most one):
       Render the visual review matrix to PNG files in DIR.
   --capture-tray-gallery <PNG>
       Render every tray activity state into one PNG sprite sheet.
+  --capture-fleet-popup <DIR>
+      Render every Fleet popup case of specs/Fleet-Balance/fixtures (under
+      the current directory), dark and light, to PNG files in DIR.
   --preview <SCENARIO>
       Show the launcher with one visual review scenario applied.
   --preview-notification <LINK>
@@ -444,6 +461,9 @@ Diagnostic modes (at most one):
 Other environment:
   AH_BACKGROUND_APP_BIN  The Agent Harbor app executable that the tray's
                          \"Open Agent Harbor\" starts (set by the app).
+  AH_BACKGROUND_POPUP_KEEP_SECS
+                         Seconds a hidden Fleet popup window is kept before it
+                         is destroyed. Default: 300.
 
 -h or --help anywhere on the command line prints this help and exits 0,
 ignoring every other argument.
@@ -700,6 +720,13 @@ impl Tier1Config {
                     .ok_or_else(|| anyhow!("--capture-tray-gallery requires an output PNG path"))?;
                 config.set_mode(Tier1Mode::CaptureTrayGallery {
                     output: PathBuf::from(value),
+                })?;
+            } else if arg == "--capture-fleet-popup" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--capture-fleet-popup requires an output directory"))?;
+                config.set_mode(Tier1Mode::CaptureFleetPopup {
+                    output_dir: PathBuf::from(value),
                 })?;
             } else if arg == "--preview-notification" {
                 let value = args
@@ -2263,6 +2290,7 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::Preview { scenario } => preview_scenario(&scenario),
         Tier1Mode::PreviewNotification { link } => preview_notification(link),
         Tier1Mode::CaptureTrayGallery { output } => capture_tray_gallery(&output),
+        Tier1Mode::CaptureFleetPopup { output_dir } => fleet_popup::capture_fleet_popup(output_dir),
         Tier1Mode::Install {
             binary_path,
             appimage,

@@ -1,0 +1,29 @@
+#+TITLE: test_path_validation expects /dev/shm on macOS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =origin/agents= @ =f3e1150774d= plus the WA3b slice-7 diff (which does not touch the function or the test), m3 (macOS 26.5.1, arm64), =just test-rust-package-focused ah-fs-snapshots --lib=
+  :area: =crates/ah-fs-snapshots/src/lib.rs= (=tests::test_path_validation=)
+  :owner: =specs/FS-Snapshots/FS-Snapshots-Overview.md= (the ah-fs-snapshots test suite)
+  :severity: low (one unit test fails on every macOS host; =validate_destination_path= itself is right to refuse a path whose parent does not exist)
+  :END:
+
+* Observed
+
+  =assert!(validate_destination_path(Path::new("/dev/shm/ah-test")).is_ok())=
+  panics on macOS (=lib.rs=, the third assertion of the test): macOS has no
+  =/dev/shm=, and =validate_destination_path= requires the parent directory
+  to exist. The test passes on Linux.
+
+* Expected
+
+  A unit test asserts what holds on every platform it is compiled for. The
+  =/dev/shm= case is Linux-specific and belongs under =#[cfg(target_os = "linux")]=
+  (or a tempdir-based case that exists everywhere).
+
+* Fix plan
+
+  Gate the =/dev/shm= assertion to Linux; keep the other assertions for
+  every Unix.

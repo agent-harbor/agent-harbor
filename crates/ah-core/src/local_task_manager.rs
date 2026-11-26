@@ -4568,6 +4568,7 @@ mod tests {
             cleanup_token: Some("zfs:cow-v2:4:snapclone".to_string()),
             task_branch: None,
             branch_id: Some("branch-owner".to_string()),
+            interpose: None,
         };
         let original = vec!["agent-bin".into(), "--model".into(), "test-model".into()];
         let wrapped =
@@ -4927,6 +4928,7 @@ mod tests {
             cleanup_token: Some("zfs:cow-v2:4:snapclone".to_string()),
             task_branch: None,
             branch_id: Some("branch-rollback".to_string()),
+            interpose: None,
         };
 
         cleanup_workspace_with_ah(&fake_ah, &workspace)
