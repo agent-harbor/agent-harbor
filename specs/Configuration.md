@@ -1839,6 +1839,20 @@ max-tokens = 120000         # single-submission budget; warn + split above
 - `bundles.<name>.max-tokens`: soft single-submission size budget. `ah bundle`
   warns (and may split) when a produced pack exceeds it.
 
+**Proposed** (not approved; see
+[ai-workflow.md § Planned Changes: Bundle Provenance, Splitting, Primer Cap and Sized Listing](CLI/ai-workflow.md#planned-changes-bundle-provenance-splitting-primer-cap-and-sized-listing)):
+
+- `bundles.<name>.max-tokens` would be enforced by splitting: `ah bundle`
+  writing to a file splits a pack over the budget, between files only, into
+  `<name>.part-<i>-of-<n>.<ext>`, each repeating the primer. This replaces
+  "warns (and may split)" above.
+- `bundles.<name>.primer-max-share`: optional fraction in (0, 1], unset by
+  default (no cap). Packing warns when the primer's estimated size exceeds
+  this share of the effective `max-tokens`.
+- `bundles.<name>.primer-strict`: optional boolean, default `false`. When
+  `true`, a primer over the cap, or a cap with no budget to apply it to, is
+  refused: the command exits non-zero and writes nothing.
+
 Bundle sections participate in the normal precedence layering: a repo-scope
 `.agents/config.toml` declares project bundles; a user- or repo-user-scope file
 may add or override bundles by name. `repomix` (or an equivalent) is the packer

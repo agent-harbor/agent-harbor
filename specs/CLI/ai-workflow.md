@@ -82,6 +82,12 @@ ah ask --attach-bundle commercial-model "Review the seat-charge model for contra
 ah bundle --list
 ```
 
+A proposed amendment adds a provenance header to every pack, splits a bundle
+over its budget into parts, caps the primer's share of the budget and adds
+sizes to `--list`:
+[Planned Changes: Bundle Provenance, Splitting, Primer Cap and Sized Listing](#planned-changes-bundle-provenance-splitting-primer-cap-and-sized-listing)
+(Proposed, not approved).
+
 ### ah ask
 
 ```text
@@ -946,3 +952,191 @@ templates; preserve their defaults and behavior. Other commands advertise
 support only after their operation adapters and completion gates are ready.
 See [Graph Workflows](../Graph-Workflows.md#commands-and-compatibility) for the
 command matrix, reusable workflow commands, artifacts, and read-only dry runs.
+
+## Planned Changes: Bundle Provenance, Splitting, Primer Cap and Sized Listing
+
+**Status:** Proposed. Not approved: it needs a named human's approval before it
+governs `ah bundle`. Until then the [`ah bundle`](#ah-bundle) section above
+stays authoritative, and the sentences this amendment replaces are named at the
+end of each part.
+
+**Why.** The spec-review campaign packs specification clusters with `ah bundle`
+and sends each pack to reviewers. Running the tool showed four gaps:
+
+1. The packed output records no provenance. A reviewer's finding cannot name
+   the revision it was made against, and a clean checkout and one with
+   uncommitted edits pack to the same bytes.
+2. `max-tokens` only warns. A bundle of 251,830 bytes packed with
+   `--max-tokens 20000` was written whole and the command exited 0, although
+   this section promises "warn + split above".
+3. A primer can outweigh the material under review: primers of 83K and 124K
+   estimated tokens were measured against bodies of 66K and 143K.
+4. `--list` is documented to show a size ("name, include globs, size") and
+   shows none.
+
+### Provenance header
+
+☐ Every pack starts with a provenance header: one comment block, the same in
+both formats, written before anything else. It is a `<!-- ... -->` block, which
+is a comment in Markdown (HTML) and in XML alike. Every place that packs a
+bundle writes it: `ah bundle` to a file or to stdout, each part of a split
+bundle, `ah ask --attach-bundle`, `ah research --attach-bundle` and the bundle
+step of `ah spec refine`.
+
+The header is deterministic: packing the same files in the same repository
+state with the same `ah` binary gives the same bytes. It holds no time of
+packing and no host name.
+
+**Line format (version 1).** The block is a sequence of lines separated by
+`\n`. The first line is exactly `<!-- ah-bundle-provenance 1` and the last line
+is exactly `end ah-bundle-provenance -->`. Every line between them is a record:
+a keyword, then fields, each separated by one space (U+0020). A field never
+contains a space: each field is written in the encoding below, so a reader
+splits a record on spaces and then decodes each field. The records, in this
+order:
+
+```text
+<!-- ah-bundle-provenance 1
+tool ah <version>
+bundle <name>
+part <i> <n>
+repo <path> <name> <commit> <date> <tree>
+file <part> <blob> <state> <path>
+end ah-bundle-provenance -->
+```
+
+- `tool ah <version>`: the version `ah --version` prints first, for example
+  `0.1.0` or `0.1.0-dev`. Exactly one.
+- `bundle <name>`: the bundle's name, its `[bundles.<name>]` key. Exactly one.
+- `part <i> <n>`: this is part `i` of `n`. A bundle that is not split is
+  `part 1 1`. Exactly one.
+- `repo <path> <name> <commit> <date> <tree>`: one record for each repository
+  that holds a packed file, followed by the `file` records of the files it
+  holds. A file's repository is the nearest directory at or above it that holds
+  a `.git` entry, so a file in a git submodule belongs to the submodule.
+  Records are ordered by `<path>`, byte-wise.
+  - `<path>`: the repository's top directory relative to the bundle's
+    repository (Configuration.md § "Repository discovery"), with `/`
+    separators; `.` when they are the same directory.
+  - `<name>`: the last path segment of the `remote.origin.url` of that
+    repository with any `.git` suffix removed; when it has no `origin` remote,
+    the name of its top directory.
+  - `<commit>`: the full object id of `HEAD`, in lowercase hex.
+  - `<date>`: the committer date of `HEAD` in strict ISO 8601, as
+    `git show -s --format=%cI HEAD` prints it.
+  - `<tree>`: `clean`, or `dirty` when a tracked file differs from `HEAD` in
+    the index or the working tree (`git status --porcelain --untracked-files=no`
+    prints anything). Untracked files do not make a tree `dirty`; a packed
+    untracked file is reported by its own `file` record as `new`.
+
+  Files in no git repository (a plain directory, or a VCS other than git) are
+  listed under one record `repo . - - - -`, where `-` means "not known".
+
+- `file <part> <blob> <state> <path>`: one record for each packed file, primer
+  files first in packing order, then the include files in packing order.
+  - `<part>`: the number of the part the file is packed in; `*` for a primer
+    file, which every part repeats. A bundle that is not split has `1` for every
+    include file. Every part's header lists every file of the bundle, so each
+    part is also the manifest of the whole split.
+  - `<blob>`: the first 12 hex digits of the git blob id of the content that
+    was packed, computed as `git hash-object <file>` computes it (the
+    repository's attributes and filters apply, so an unchanged file gives the
+    blob id `HEAD` holds); `-` outside git.
+  - `<state>`: `clean` when that blob id equals the one `HEAD` holds at the
+    path, `modified` when `HEAD` holds a different blob there, `new` when
+    `HEAD` holds nothing there (an untracked or newly added file), `-` outside
+    git.
+  - `<path>`: the path the pack's section heading shows, relative to the
+    bundle's repository.
+
+**Field encoding.** A field is written as its UTF-8 text with these bytes
+replaced by `%` and two uppercase hex digits: `%`, every byte from `0x00` to
+`0x20` (so space and newline), `0x7F`, and a `-` that immediately follows a `-`
+in the original text (`a--b` is written `a-%2Db`). The last rule keeps `--`
+out of the block, which an XML comment may not contain and which could end an
+HTML comment. A reader decodes a field by replacing each `%XX` with the byte it
+names. A reader ignores a record whose keyword it does not know, so later
+versions may add records; a version that changes an existing record changes the
+number on the first line.
+
+Example, for a bundle packed from a checkout whose `specs/Billing.md` has an
+uncommitted edit:
+
+```text
+<!-- ah-bundle-provenance 1
+tool ah 0.1.0-dev
+bundle commercial-model
+part 1 1
+repo . agent-harbor 1f6ce30800c0ffee1f6ce30800c0ffee1f6ce308 2026-11-26T09:12:44+02:00 dirty
+file * 3b18e512dba7 clean specs/Glossary.md
+file 1 9c0d4e7a11f2 modified specs/Billing.md
+end ah-bundle-provenance -->
+```
+
+### Splitting above `max-tokens`
+
+☐ When the estimated size of a pack exceeds the effective budget (`--max-tokens`,
+else `[bundles.<name>] max-tokens`), `ah bundle` writing to a file splits the
+bundle into parts and writes each part as its own file:
+
+- Sizes are estimated as bytes divided by 4, over the whole part as written
+  (header, primer and body).
+- A split happens only between files, never inside one. Include files keep
+  their packing order; each part takes the next files while the part stays
+  within the budget, so the number of parts is the smallest such an in-order
+  split allows.
+- Every part repeats the primer, because each part is a separate submission to
+  a reader who has not seen the others, and the primer exists to orient such a
+  reader.
+- A part is named `<name>.part-<i>-of-<n>.<ext>` in the output directory. With
+  `--out FILE`, `.part-<i>-of-<n>` goes before the extension of `FILE`, or at
+  its end when it has none. A bundle within its budget is written as today,
+  `<name>.<ext>`. Earlier outputs of the same bundle are not deleted.
+- An include file whose own part (header, primer and that file alone) exceeds
+  the budget is packed whole, alone in its part, and named in a warning.
+- When the header and the primer alone exceed the budget, splitting cannot
+  produce a part within it: the bundle is written whole with a warning saying
+  so.
+- Splitting does not change the exit status. After writing, `ah bundle` prints
+  a summary to stderr: for each part its number, its file count, its estimated
+  tokens and its path.
+- `--stdout`, `ah ask --attach-bundle` and `ah research --attach-bundle` carry
+  one stream and never split; they write the whole pack (header `part 1 1`) and
+  warn when it exceeds the budget. `ah ask --attach-bundle <name>` therefore
+  stays byte-for-byte the pack `ah bundle <name> --stdout` prints.
+
+This replaces "warn + split above" (`--max-tokens` above) and, in
+Configuration.md, "warns (and may split) when a produced pack exceeds it".
+
+### Primer cap
+
+☐ Two optional keys bound the primer's share of the budget:
+
+- `[bundles.<name>] primer-max-share`: a fraction greater than 0 and at most 1.
+  When the estimated size of the primer section exceeds
+  `primer-max-share × max-tokens`, packing warns, naming the primer's estimate,
+  the cap and the share. Unset (the default), there is no cap.
+- `[bundles.<name>] primer-strict`: a boolean, default `false`. When `true`, a
+  primer over the cap is refused instead: the command exits non-zero and writes
+  nothing for any selected bundle, as an unmatched pattern is refused. When
+  `true` and `primer-max-share` is set but no budget is (neither `--max-tokens`
+  nor `max-tokens`), the bundle is refused too, since the cap cannot be
+  enforced; when `false`, that case warns that the cap is ignored.
+
+A value of `primer-max-share` outside (0, 1] is a configuration error naming
+the key. The check applies wherever a bundle is packed (the places the
+provenance header lists), so `ah ask --attach-bundle` refuses what
+`ah bundle --stdout` refuses.
+
+### Sizes in `--list`
+
+☐ `ah bundle --list` prints, for each bundle, the number of files it packs and
+its estimated size in tokens, with the estimator stated in the column heading
+(`~TOKENS (bytes/4)`), measured on the pack `ah bundle <name> --stdout` would
+print. Each include and primer pattern is followed by the number of files it
+matches in parentheses. A pattern that matches no file shows `(0)`: `--list`
+reports it and does not refuse. When no repository can be discovered, the sizes
+show `-` and `--list` says why.
+
+This makes "List configured bundles (name, include globs, size)" true as
+written; the sentence stays.
