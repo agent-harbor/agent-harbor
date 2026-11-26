@@ -1590,6 +1590,10 @@ backfill-unversioned-refresh-days = 30   # Days before a conversation listed wit
   | `accept-zip`      | false             | true             | ZIP is not in ChatGPT's supported-type list; Gemini accepts ZIP.                                                                |
   | `max-zip-entries` | 10                | 10               | Gemini: a ZIP "may contain up to 10 files".                                                                                     |
 
+  ChatGPT's 2-million-token cap per text or document file has no key here and
+  is not enforced (see the amendment: `ah ask` cannot count the service's
+  tokens).
+
 ### `[history]` Section
 
 Where the encrypted chat and session history keeps its master key

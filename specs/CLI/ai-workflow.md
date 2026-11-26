@@ -992,6 +992,13 @@ with a message naming the path, the service and the limit when:
   length above which the adapters would turn it into an attachment of their own
   (move the long text into a file and upload it).
 
+Not every published limit is enforced. ChatGPT also caps text and document
+files at 2 million tokens per file. `ah ask` does not check that cap: it cannot
+count the service's tokens, and a byte limit would only approximate it (at
+about four characters per token, the cap is reached near 8 MB of English
+text). A file over that cap passes these checks, and only a live run shows
+whether ChatGPT then refuses it or reads only part of it.
+
 ☐ **No silent fallback.** A `-f` file that is not valid UTF-8 is refused with
 an error that points to `--upload`. It is never concatenated or re-encoded.
 `ah ask` sends each file's inspected size and SHA-256 with it, and the
