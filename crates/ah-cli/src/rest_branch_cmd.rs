@@ -1091,6 +1091,28 @@ async fn cleanup_agentharborfs_ledger_branch(
     Ok(executed)
 }
 
+/// Why `ah branch create` refuses to make an AgentHarborFS interpose branch
+/// on this platform, or `None` when it may.
+///
+/// On Windows an interpose branch needs a long-lived per-user interpose
+/// daemon that the shim's hooks redirect to (A6: "Windows interpose does not
+/// involve WinFSP"). Until WA3d provides one, naming the transport fails
+/// closed: the old path mounted a WinFsp volume as a safety net, or served a
+/// branch that went with its creator (`specs/Workspace-Repositories.md`
+/// § "Preparing a session subset", step 2, the Windows interpose paragraph;
+/// `specs/AgentHarborFS/AgentHarborFS.md` § Interpose). `auto` and the
+/// kernel transports are unaffected. `windows` is the target platform, a
+/// parameter so the rule is tested on every host.
+pub(crate) fn windows_interpose_refusal(
+    fs_snapshots: Option<FsSnapshotsType>,
+    windows: bool,
+) -> Option<&'static str> {
+    (windows && fs_snapshots == Some(FsSnapshotsType::AgentHarborFsInterpose)).then_some(
+        "AgentHarborFS interpose branches on Windows need a long-lived interpose daemon, which \
+         is not available yet",
+    )
+}
+
 /// `branch.delete` (no force) of the interpose branch `daemon_branch` that
 /// serves `branch_id`, on the daemon at `endpoint`.
 async fn delete_interpose_branch_at(
@@ -1104,7 +1126,11 @@ async fn delete_interpose_branch_at(
         let daemon_branch = daemon_branch.to_string();
         let shown = endpoint.display().to_string();
         tokio::task::spawn_blocking(move || {
-            ah_fs_snapshots::delete_interpose_branch(&endpoint, &daemon_branch)
+            ah_fs_snapshots::delete_interpose_branch(&endpoint, &daemon_branch)?;
+            // The session's last branch ends it, and the supervisor reclaims
+            // its runtime directory; a session still holding a child branch
+            // or a snapshot keeps running.
+            ah_fs_snapshots::release_interpose_session_if_empty(&endpoint)
         })
         .await
         .map_err(|error| anyhow::anyhow!("interpose branch delete worker failed: {error}"))?
@@ -1376,6 +1402,12 @@ impl RestBranchCreateArgs {
 
         let source_dir = dunce::canonicalize(&source_dir)
             .with_context(|| format!("resolve branch source {}", source_dir.display()))?;
+
+        // Refused before any hook runs, any id is reserved or anything is
+        // allocated (WA3b A6, until WA3d).
+        if let Some(refusal) = windows_interpose_refusal(self.fs_snapshots, cfg!(windows)) {
+            bail!("{refusal}");
+        }
 
         // Resolve the two lifecycle hooks with trust-tiering. Flag/env overrides
         // are explicit at invocation and therefore trusted; config-file hooks are
@@ -4918,6 +4950,41 @@ mod tests {
             unenterable_reason(&in_place, &[]).is_none(),
             "an in-place branch legitimately has exec_path == source_path; log={}",
             log.display()
+        );
+    }
+
+    /// WA3b A6: on Windows, naming the interpose transport is refused with
+    /// the approved message before anything is allocated (the call site
+    /// checks it first); `auto`, the kernel transports and every other
+    /// platform are untouched. The Windows end-to-end cell
+    /// (`wa3b_windows_interpose_branch_create_fails_closed`) runs the CLI on a
+    /// Windows host.
+    #[test]
+    fn wa3b_windows_interpose_create_is_refused_before_allocation() {
+        let refusal =
+            windows_interpose_refusal(Some(FsSnapshotsType::AgentHarborFsInterpose), true)
+                .expect("Windows interpose is refused");
+        assert_eq!(
+            refusal,
+            "AgentHarborFS interpose branches on Windows need a long-lived interpose daemon, \
+             which is not available yet"
+        );
+        for other in [
+            None,
+            Some(FsSnapshotsType::Auto),
+            Some(FsSnapshotsType::AgentHarborFs),
+            Some(FsSnapshotsType::Git),
+        ] {
+            assert_eq!(
+                windows_interpose_refusal(other, true),
+                None,
+                "{other:?} on Windows"
+            );
+        }
+        assert_eq!(
+            windows_interpose_refusal(Some(FsSnapshotsType::AgentHarborFsInterpose), false),
+            None,
+            "interpose elsewhere"
         );
     }
 
