@@ -14244,22 +14244,18 @@ pub(crate) async fn build_session_event_sse(
     // HHP-M4: a session with a topic is served from it (ids on every frame,
     // the ring for recent history, one history read for the rest); the
     // legacy stream below serves the rest.
-    if let Some(timeline) = Box::pin(super::topic_event_stream::topic_event_stream(
-        state,
-        session_id,
-        cursor.clone(),
-        redact,
-    ))
+    if let Some(super::topic_event_stream::TopicStreams { timeline, warmth }) = Box::pin(
+        super::topic_event_stream::topic_event_stream(state, session_id, cursor.clone(), redact),
+    )
     .await
     {
         let usage: SessionSseStream = match usage {
             Some(usage) => usage.frames,
             None => Box::pin(stream::pending()),
         };
-        let warmth_stream = cache_warmth_sse_stream(state, session_id);
         let timeline = timeline.map(Some).chain(stream::once(async { None }));
         let merged: SessionSseStream = Box::pin(
-            stream::select(timeline, stream::select(warmth_stream, usage).map(Some))
+            stream::select(timeline, stream::select(warmth, usage).map(Some))
                 .take_while(|item| futures::future::ready(item.is_some()))
                 .filter_map(|item| async move { item }),
         );
