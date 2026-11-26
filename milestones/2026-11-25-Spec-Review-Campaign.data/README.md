@@ -46,6 +46,21 @@ brief is reproduced by the plan's M2 notes and the issue records). Expected fina
 `fleet-campaign close arch fix-ah-bundle --manager spec-review --reason completed`
 after `fleet-campaign landcheck`, then remove `~/ah/spec-review-fixes` on arch.
 
+## Parallel work in flight (started 2026-11-26)
+
+In-process sub-agents of the manager session; they die with it, so after a
+restart treat their output files as possibly partial and re-check them. They do
+not commit: the manager commits their files, path-limited, one at a time. None
+submits anything online.
+
+| Job                                                                                                           | Milestone          | Output (under this directory)                                                                                           |
+| ------------------------------------------------------------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| Bundle generator and pilot bundles in three shapes                                                            | M2                 | `tools/gen_bundles.py`, `tools/test_gen_bundles.py`, `experiment/pilot-bundles.md`; bundles in the manager's scratchpad |
+| Experiment protocol draft                                                                                     | M3                 | `experiment/protocol.md`, `experiment/scoring-sheet.md`                                                                 |
+| Service limits (code and public docs, no live probes)                                                         | M3                 | `experiment/service-limits.md`                                                                                          |
+| Which hosts can run browser reviews                                                                           | M3/M4, decision D4 | `experiment/review-hosts.md`                                                                                            |
+| File the defects the clustering pass found, in the repositories that own them (a live use of the draft guide) | M2/M7 input        | issues in the owning repositories; friction entries appended to `friction-log.md`                                       |
+
 ## Contents
 
 | Path              | What                                                                                                                                                                                                                                                     |
