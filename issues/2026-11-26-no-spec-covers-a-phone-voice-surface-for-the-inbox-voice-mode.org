@@ -1,0 +1,33 @@
+#+TITLE: No spec covers a phone voice surface, which the inbox voice mode needs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor agents 7ce10ed1c5, by reading the specs
+  :area: voice surfaces (the WebUI on a phone; any native app)
+  :related: [[file:../specs/Voice-Channel.md][Voice-Channel.md]] § "The Inbox Voice Mode" (approved 2026-11-26 by Zahary Karadjov, call-demo question 8, B) and § "WebUI And Desktop Voice Surfaces"; [[file:../specs/Voice-Activation.md][Voice-Activation.md]]
+  :END:
+
+* Observed
+
+  Voice-Channel.md § "The Inbox Voice Mode" is for a user away from a screen, "for example on a
+  phone with headphones", and names the hub's WebUI on the phone, over the hub's HTTPS, as the
+  first surface. No spec covers a phone voice surface. Voice-Channel.md § "WebUI And Desktop Voice
+  Surfaces" and Voice-Activation.md cover only the WebUI on a desktop and the desktop app. Nothing
+  specifies:
+
+  - microphone capture on a mobile browser;
+  - keeping a call alive with the screen locked or the browser in the background;
+  - headphone controls (answer, end);
+  - the hub's HTTPS and login on the phone.
+
+* Expected
+
+  An approved mode has a specified surface to run on. A spec or a section that owns the phone voice
+  surface, and its acceptance tests, before the inbox voice mode is built for the phone.
+
+* Suggested direction
+
+  Extend "WebUI And Desktop Voice Surfaces" with a phone section (the WebUI over the hub's HTTPS),
+  or a new spec owned by the WebUI. Either needs a human's approval, and an owner named for it.

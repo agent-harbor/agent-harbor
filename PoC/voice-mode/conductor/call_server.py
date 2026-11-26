@@ -34,6 +34,8 @@ Page protocol. Text messages are JSON; binary messages are audio.
     server -> page
       {"type": "hello", "kinds": [...], "pages": n}     n: the pages connected, this one included
       {"type": "pages", "count": n}               when a page connects or goes (window 2: two tabs rang)
+      {"type": "warming", "state": "preparing"|"ready"|"failed", "talker", "secs"?, "error"?}
+                                                  the staged call's parts being prepared (the cold-start guard)
       {"type": "ring", "call_id", "kind", "talker", "title", "situation", "why_now"?, "questions", "brief"}
       {"type": "ring_ended", "call_id", "outcome": "declined"|"later"|"text_me"|"answered_elsewhere"}
       {"type": "state"|"transcript"|"finding"|"timing"|"decision"|"ended", ...}   (call_mode.CallConductor events)
@@ -268,6 +270,7 @@ class CallServer:
         warm = {"talker": ring.talker, "ok": False}
         ring.warm = warm
         self.warm_log.append(warm)
+        await self._broadcast({"type": "warming", "state": "preparing", "talker": ring.talker})
         try:
             parts = await self.parts_factory(ring.kind, ring.brief, ring.talker)
             warm["connect_secs"] = round(time.monotonic() - t0, 3)
@@ -286,6 +289,11 @@ class CallServer:
             raise
         finally:
             warm["secs"] = round(time.monotonic() - t0, 3)
+            state = {"type": "warming", "state": "ready" if warm["ok"] else "failed", "talker": ring.talker,
+                     "secs": warm["secs"]}
+            if warm.get("error"):
+                state["error"] = warm["error"]
+            asyncio.get_running_loop().create_task(self._broadcast(state))
 
     @staticmethod
     async def _release_prepared(ring):

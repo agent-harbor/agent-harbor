@@ -1,0 +1,28 @@
+#+TITLE: The inbox voice mode relays answers through FM-AREQ54, which is proposed but not approved
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor agents 7ce10ed1c5, by reading the specs
+  :area: Manager inbox actions (=ah inbox answer=)
+  :related: [[file:../specs/Voice-Channel.md][Voice-Channel.md]] § "The Inbox Voice Mode" (approved 2026-11-26, call-demo question 8, B); [[file:../specs/Manager-Agent.md][Manager-Agent.md]] FM-AREQ54
+  :END:
+
+* Observed
+
+  After the inbox voice mode ends and the user confirms each item's verdict, the Manager relays each
+  decision to its session "as an ordinary answer to its question", through the session's owning
+  manager. The command that would answer an inbox item, =ah inbox answer <ITEM> <TEXT>=, is
+  Manager-Agent.md FM-AREQ54, which reads "☐ Proposed (2026-11-25), not approved". Today
+  =ah inbox= has only =list= (CLI/inbox.md), and FM9 adds =watch|next|prev=.
+
+* Expected
+
+  The relay the approved mode depends on has an approved, specified route.
+
+* Suggested direction
+
+  Either FM-AREQ54 is decided by its owner, or Voice-Channel.md names the route the relay uses
+  today: the owning manager answers its session the way it does now. This needs the Manager spec's
+  owner; Manager-Agent.md is not changed in passing by the voice work.

@@ -81,6 +81,17 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
         </span>
       </section>
 
+      <Show when={vm.warming()}>
+        {w => (
+          <p class="text-sm text-secondary" data-testid="call-demo-warming">
+            {w().state === 'preparing'
+              ? 'Preparing the call: warming the voice…'
+              : w().state === 'ready'
+                ? `The call is ready (prepared in ${(w().secs ?? 0).toFixed(1)} s).`
+                : `Preparing the call failed: ${w().error ?? 'unknown error'}`}
+          </p>
+        )}
+      </Show>
       <Show when={vm.pagesOpen() > 1}>
         <p
           class="rounded-md border border-default p-2 text-sm text-secondary"
