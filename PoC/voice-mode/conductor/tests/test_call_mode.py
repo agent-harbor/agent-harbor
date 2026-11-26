@@ -280,20 +280,68 @@ def test_vuc_d1_talker_instructions_add_the_decision_contract_to_the_c9_prompt()
     assert "goodbye" in tail
 
 
-def test_vuc_d1_the_talker_speaks_plainly_and_promises_only_what_can_be_done():
+def test_vuc_d1_the_talker_speaks_plainly_as_one_mind():
     """Window 2 (2026-11-26): the operator found PR numbers and the like
-    meaningless on a voice channel, and a talker said "Let me check if it has
-    merged", a lookup nobody on the call can make (the thinking assistant is
-    read-only, without network tools)."""
+    meaningless on a voice channel. Question 5 (S3, the operator, 2026-11-26):
+    the caller is one mind; the talker never mentions a thinking assistant or
+    handing anything on, and says "Let me check" or "Let me think about this"."""
     tail = call_talker_instructions("Harbor")[len(talker_instructions("Harbor", brief=True)):]
     assert "plain words" in tail and "why the decision matters" in tail
     # Identifiers stay out of speech unless the user asks for them.
     for kind in ("pull request", "issue numbers", "commit hashes", "file names", "ids"):
         assert kind in tail, kind
     assert "unless the user asks" in tail
-    # No promise of a lookup or an action no one on the call can make.
-    assert "never promise to check" in tail.lower() and "thinking assistant" in tail
-    assert "cannot check" in tail
+    # One mind: no second agent in speech, and the single-voice phrases.
+    assert "one mind" in tail and "Never mention" in tail
+    assert '"Let me check."' in tail and '"Let me think about this."' in tail
+    assert "cannot check" not in tail and "pass it to the thinking assistant" not in tail
+
+
+@pytest.mark.parametrize("reply,follow_up", [(None, True), ("It merged at noon.", False)])
+async def test_vuc_d1_every_let_me_check_is_kept(reply, follow_up, tmp_path):
+    """S3 (ii) as the operator redirected it: "let me check" is a promise the
+    call keeps. When the thinking assistant has nothing for that turn, the
+    talker says so in its own voice ("I couldn't find that just now; let me
+    come back to it after the call") and the question is recorded as open."""
+    from brain_client import FakeBrainClient
+    from call_record import CallRecord
+
+    async with Server("subset", canned="Let me check.") as server:
+        server.args.speed = 20.0
+        talker = RealtimeTalker(server.url, instructions="x")
+        await talker.connect()
+        events = []
+        record = CallRecord(tmp_path, "call-9", kind="urgent", talker="minicpm", brief_title="Fixture")
+        args = parse_args(["--input-wav", "x.wav", "--note-grace", "0.3"])
+        c = CallConductor(args, talker, FakeSTT(["Has it merged?"]), FakeBrainClient([reply], delay=0.1),
+                          Timeline(out=io.StringIO()), ScriptedDetector({0: "start", 20: "end"}), kind="urgent",
+                          summary=SUMMARY, emit=events.append, record=record)
+        out = WsOutput(c.player, lambda pcm: None)
+        out.start()
+        tasks = [asyncio.create_task(c.talker_loop()), asyncio.create_task(c.ticker()),
+                 asyncio.create_task(c.brain_loop())]
+        await c.answer()
+        await until(lambda: any(r.get("done") for r in c.responses.values()), "the opening reply ends")
+        for _ in range(30):
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await until(lambda: any(e["type"] == "brain" and e["state"] != "asked" for e in events), "the brain answers")
+        for _ in range(500):  # the follow-up or the finding is spoken once the talker is quiet
+            if any(e["type"] == "finding" for e in events):
+                break
+            await c.on_frame(SILENCE)
+            await asyncio.sleep(0.01)
+        await c.end("client_closed")
+        await stop(c, talker, out, tasks)
+    injected = [i[2] for i in server.sessions[0].items if i[0] == "text" and "[from the agent]" in i[2]]
+    opens = [e for e in events if e["type"] == "open"]
+    if follow_up:
+        assert any("couldn't find that just now" in t and "after the call" in t for t in injected), injected
+        assert opens == [{"type": "open", "turn": 1, "question": "Has it merged?"}]
+        assert c.open_items == [{"turn": 1, "question": "Has it merged?"}]
+        assert [o["question"] for o in record.data["open"]] == ["Has it merged?"]
+    else:
+        assert any("It merged at noon." in t for t in injected) and opens == [] and c.open_items == []
 
 
 def test_vuc_d1_the_openings_speak_from_the_plain_words():

@@ -886,6 +886,11 @@ impl ChildEnv {
         self.vars.clear();
     }
 
+    /// Remove `key`; a no-op when it is not set.
+    pub(crate) fn remove(&mut self, key: &str) {
+        self.vars.retain(|(k, _)| k != key);
+    }
+
     /// `KEY=VALUE` strings for `execve`. A variable whose name is empty or
     /// contains `=`, or with a NUL byte anywhere, cannot be represented and
     /// is dropped (the process environment can never hold one either).
@@ -1849,6 +1854,14 @@ impl ProcessManager {
         let mut keep_fds = vec![child_to_parent_write, parent_to_child_read, fds.log];
         keep_fds.extend(self.config.resolver_control_fd);
         keep_fds.extend(self.launch_options.pinned_binds.iter().map(|bind| bind.fd));
+        // The setup helper builds the mount tree, which it must do with
+        // the kernel's own calls: a caller bound to an AgentHarborFS
+        // interpose branch (`ah sandbox` inside `ah branch exec`) carries
+        // the interpose shim, which would turn the helper's mkdir, symlink
+        // and mount-target lookups into operations of the branch. The helper
+        // starts without it and the workload gets it back.
+        let mut helper_env = ChildEnv::inherited();
+        let workload_preload = setup_helper::withhold_interpose_shim(&mut helper_env);
         let setup_exec = match setup_helper::SetupExec::prepare(
             &setup_helper::SetupPayload::new(
                 self,
@@ -1857,9 +1870,11 @@ impl ProcessManager {
                 supervisor_pid,
                 supervisor_cwd,
                 &fds,
+                workload_preload.clone(),
             ),
-            &ChildEnv::inherited(),
+            &helper_env,
             &keep_fds,
+            workload_preload.is_some(),
         ) {
             Ok(setup_exec) => setup_exec,
             Err(e) => {
