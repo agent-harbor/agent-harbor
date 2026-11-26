@@ -160,6 +160,7 @@ export const REVIEW_GROUPS: Record<string, ReviewGroup> = {
       'pages-portal--api-keys-revoke-modal-open',
       'pages-taskdetails--row-menu-open',
       { id: 'common-modelsdropdown--default', sizes: COMPONENT },
+      { id: 'common-modelsdropdown--arena-mode', sizes: COMPONENT },
       { id: 'components-workspacetemplatepicker--default', sizes: COMPONENT },
       'pages-home--advanced-launch-open',
       { id: 'components-workspaceswitcher--dropdown-open', sizes: COMPONENT },
