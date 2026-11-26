@@ -31,7 +31,7 @@ sessions:
 - the answers are **codified** as policies in the manager's behavior files,
   the repository specs, or the [workspace knowledge base](#the-workspace-knowledge-base).
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
 The operator: "The ultimate bottleneck is decision making. When the operator
 is present, their time is used to steer sessions that need steering. More
@@ -115,7 +115,7 @@ its own):
 When the operator binds, the manager already resolves most blocked
 sessions and the operator already puts in a full load, `backlog.unblock` is
 not offered, and these remedies are what is left before the practical
-limit. _Amended 2026-11-25 (☐ proposed,
+limit. _Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):_
 they are no longer optional ("If you have time"): the fleet is
 [near the practical limit](Remedies.md#near-the-practical-limit), and the

@@ -19,6 +19,18 @@ pub const RUNTIME_DIR_DEFAULT: &str = "/run/ah-hub";
 /// The mount table the volume check reads (PID 1's, see [`require_mount_point`]).
 pub const MOUNTINFO_DEFAULT: &str = "/proc/1/mountinfo";
 /// The record, relative to the state directory.
+/// The kernel's memory report, read for the PostgreSQL minimum.
+pub const MEMINFO_DEFAULT: &str = "/proc/meminfo";
+
+/// The least `MemTotal` at which a NEW selection accepts PostgreSQL.
+///
+/// The spec recommends the PostgreSQL profile for hosts of at least 8 GiB
+/// (§ Database Profile Selection). Clouds sell "8 GiB" and the kernel reports
+/// 7.4 to 7.9 GiB of it as `MemTotal` (it keeps the rest for itself and the
+/// firmware), so the threshold is 7 GiB: every instance of the 8 GiB class
+/// passes and the 4 GiB class (about 3.8 GiB reported) does not.
+pub const POSTGRES_MIN_MEMORY_MIB_DEFAULT: u64 = 7168;
+
 pub const RECORD_FILE: &str = "config/hub-selection.toml";
 /// The outputs directory, relative to the runtime directory.
 pub const SELECTION_DIR: &str = "selection";
@@ -192,6 +204,11 @@ pub struct SelectOptions {
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub mountinfo: PathBuf,
+    /// The kernel's memory report ([`MEMINFO_DEFAULT`]).
+    pub meminfo: PathBuf,
+    /// The least `MemTotal`, in MiB, at which a new selection accepts
+    /// PostgreSQL; 0 turns the check off ([`POSTGRES_MIN_MEMORY_MIB_DEFAULT`]).
+    pub postgres_min_memory_mib: u64,
     pub owner: Option<(u32, u32)>,
     pub postgres_url: Option<String>,
     pub now: String,
@@ -1381,6 +1398,53 @@ fn read_tls_env(path: &Path) -> Result<(), Refusal> {
     }
 }
 
+/// The instance's total memory in MiB, from `MemTotal` of a meminfo file.
+fn memory_total_mib(meminfo: &Path) -> Result<u64, String> {
+    let text = std::fs::read_to_string(meminfo)
+        .map_err(|error| format!("cannot read {}: {error}", meminfo.display()))?;
+    text.lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("MemTotal:")?;
+            let kib: u64 = rest.trim().strip_suffix("kB")?.trim().parse().ok()?;
+            Some(kib / 1024)
+        })
+        .ok_or_else(|| format!("{} has no parsable MemTotal line", meminfo.display()))
+}
+
+fn memory_refusal(have: Result<u64, String>, min_mib: u64) -> Option<String> {
+    match have {
+        Ok(mib) if mib >= min_mib => None,
+        Ok(mib) => Some(format!(
+            "PostgreSQL needs an instance with at least 8 GiB of memory (this selection requires {min_mib} MiB of MemTotal), and this instance has {mib} MiB"
+        )),
+        Err(problem) => Some(format!(
+            "PostgreSQL needs an instance with at least 8 GiB of memory and the instance's MemTotal is unknown ({problem})"
+        )),
+    }
+}
+
+/// Refuse PostgreSQL on an instance below the memory minimum (spec § Runtime
+/// Selection §2 and §6; decision K, approved 2026-11-26 by operator, relayed
+/// by fm-mgr). Only a NEW selection is refused: a recorded choice is
+/// authoritative and a hub that serves owners is not taken down because its
+/// instance was resized (the caller warns instead).
+fn check_memory(database: DatabaseBackend, options: &SelectOptions) -> Result<(), Refusal> {
+    if database != DatabaseBackend::Postgresql || options.postgres_min_memory_mib == 0 {
+        return Ok(());
+    }
+    match memory_refusal(
+        memory_total_mib(&options.meminfo),
+        options.postgres_min_memory_mib,
+    ) {
+        None => Ok(()),
+        Some(problem) => Err(Refusal::new(
+            KEY_DATABASE,
+            problem,
+            "use AH_DATABASE_BACKEND=sqlite, or launch a larger instance (8 GiB or more)",
+        )),
+    }
+}
+
 fn require_postgres_url(
     record_database: DatabaseBackend,
     url: Option<&str>,
@@ -1411,6 +1475,16 @@ fn select_inner(options: &SelectOptions) -> Result<Outcome, Refusal> {
             record.database.as_str(),
             record_path(&options.state_dir).display()
         );
+        if record.database == DatabaseBackend::Postgresql && options.postgres_min_memory_mib != 0 {
+            if let Some(problem) = memory_refusal(
+                memory_total_mib(&options.meminfo),
+                options.postgres_min_memory_mib,
+            ) {
+                warnings.push(format!(
+                    "{problem}; the recorded choice stays in force and the hub keeps running"
+                ));
+            }
+        }
         match &drift {
             Drift::None => {}
             Drift::Changed(keys) => warnings.push(format!(
@@ -1453,6 +1527,7 @@ fn select_inner(options: &SelectOptions) -> Result<Outcome, Refusal> {
         check_custom_files(Path::new(cert), Path::new(key))?;
     }
     let adoption = check_volume(&options.state_dir, selection.database)?;
+    check_memory(selection.database, options)?;
     require_postgres_url(selection.database, options.postgres_url.as_deref())?;
     let source = match adoption {
         VolumeAdoption::Fresh => RecordSource::LauncherDocument,

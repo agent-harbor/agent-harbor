@@ -247,8 +247,8 @@ in
   };
 
   # The break-glass account the payload names (`creator.ssh_user = "admin"`).
-  # Key-only: no password, and the key is written by `ah-bootstrap-from-carrier`
-  # from the payload. `sudo` without a password is what
+  # Key-only: no password, and the key is written by `ah-hub-creator-key` from
+  # the payload. `sudo` without a password is what
   # `ssh admin@host sudo ah server bootstrap-token` needs
   # (specs/One-Click-Cloud-Launchers.md § Initial Admin Bootstrap Token).
   users.users.admin = {
@@ -258,6 +258,32 @@ in
     hashedPassword = "!";
   };
   security.sudo.wheelNeedsPassword = false;
+
+  # The creator's break-glass key, independent of the selection (spec Runtime
+  # Selection section 4 item 3 and section 6; decision G, approved 2026-11-26 by
+  # operator, relayed by fm-mgr). A boot whose selection was refused must still
+  # let the operator log in as `admin` to read the refusal and correct the
+  # launcher file, so this unit does NOT order itself after, or require, the
+  # selection. It installs the key only; staging the payload, seeding the
+  # enrollment registry and scrubbing the carrier stay with
+  # `ah-bootstrap-from-carrier`, which must not start in a refused boot.
+  systemd.services.ah-hub-creator-key = {
+    description = "Agent Harbor hub creator break-glass SSH key";
+    wantedBy = [ "multi-user.target" ];
+    after = [
+      "cloud-init.service"
+      "cloud-config.service"
+      "ah-hub-volume-mount.service"
+    ];
+    unitConfig.RequiresMountsFor = [ hub.dataVolume.path ];
+    environment.AH_BOOTSTRAP_JSON_PATH = "${hub.dataVolume.path}/enrollment-daemon/bootstrap.json";
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = "${hub.package}/bin/ah server bootstrap-from-carrier --creator-key-only";
+      SyslogIdentifier = "ah-creator-key";
+    };
+  };
 
   # Consumes the hub's own `BootstrapPayload` (Cloud-VM-Bootstrap-Wire.md
   # sections 4 and 9). cloud-init writes /var/lib/ah/bootstrap.json before it
@@ -276,6 +302,8 @@ in
       "cloud-init.service"
       "cloud-config.service"
       "ah-hub-volume-mount.service"
+      # The key step leaves the handoff for this unit to scrub.
+      "ah-hub-creator-key.service"
     ]
     ++ selectionUnits;
     requires = selectionUnits;

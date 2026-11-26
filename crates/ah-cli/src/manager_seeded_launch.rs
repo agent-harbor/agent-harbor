@@ -35,7 +35,7 @@ use anyhow::{Context, Result};
 use crate::manager_seed_assembly::SeedAssembly;
 
 /// The variable every Manager process is told its part by.
-pub const FORK_ROLE_ENV: &str = "AH_MANAGER_FORK_ROLE";
+pub const FORK_ROLE_ENV: &str = ah_domain_types::manager_feed_launch::MANAGER_FORK_ROLE_ENV;
 
 /// One `ah` invocation of the launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +61,10 @@ pub struct SeededLaunch {
     pub system_prompt_file: PathBuf,
     /// Where S's ledger is written.
     pub baseline_ledger: PathBuf,
+    /// S's feed-stage state directory.
+    pub feed_state: PathBuf,
+    /// The launch configuration S and every fork share.
+    pub launch_config: ManagerLaunchConfig,
     /// S's launch.
     pub baseline: LaunchCommand,
     /// The operator's fork's launch.
@@ -121,6 +125,7 @@ pub fn plan(
         append_system_prompt_file: Some(system_prompt_file.clone()),
         pinned_executor: None,
     };
+    let shared_config = launch_config.clone();
     let common = |args: &mut Vec<String>| {
         args.extend(
             [
@@ -170,7 +175,7 @@ pub fn plan(
     let fork_launch = ManagerFeedLaunch {
         conversation: conversation.to_string(),
         launch: ManagerFeedLaunchKind::Fork,
-        state_dir: feed_state,
+        state_dir: feed_state.clone(),
         fork_conversation: Some(fork_conversation.to_string()),
         launch_config: Some(launch_config),
     };
@@ -203,6 +208,8 @@ pub fn plan(
             .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE),
         state_dir,
         system_prompt_file,
+        feed_state,
+        launch_config: shared_config,
         baseline,
         fork,
     })
@@ -261,14 +268,24 @@ fn command(ah: &Path, launch: &LaunchCommand) -> std::process::Command {
     command
 }
 
-/// Runs the planned launch: writes the system prompt file, starts S and waits
-/// for it, checks its ledger, then replaces this process with the operator's
-/// fork. Returns only on an error.
+/// The body that registers S with the local server, so its Manager forks S
+/// at events (`POST /api/v1/manager/baseline`).
+pub fn registration(launch: &SeededLaunch, workspace: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "conversation": launch.conversation,
+        "stateDir": launch.feed_state,
+        "workspaceRoot": workspace,
+        "launchConfig": launch.launch_config.to_value(),
+    })
+}
+
+/// Writes the system prompt file, starts S and waits for it, and checks its
+/// ledger: `Ok` only once S has handed off.
 ///
 /// # Errors
 ///
-/// S could not start or failed its seed, or the fork could not start.
-pub fn run(seed: &SeedAssembly, launch: &SeededLaunch) -> Result<()> {
+/// S could not start, or failed its seed.
+pub fn seed_baseline(seed: &SeedAssembly, launch: &SeededLaunch) -> Result<()> {
     let ah = std::env::current_exe().context("the path of this ah")?;
     std::fs::create_dir_all(&launch.state_dir)
         .with_context(|| format!("creating {}", launch.state_dir.display()))?;
@@ -293,7 +310,17 @@ pub fn run(seed: &SeedAssembly, launch: &SeededLaunch) -> Result<()> {
             launch.baseline_ledger.display()
         ),
     }
+    Ok(())
+}
 
+/// Replaces this process with the operator's fork of S, attached to the
+/// terminal. Returns only on an error.
+///
+/// # Errors
+///
+/// The fork could not start.
+pub fn exec_operator_fork(launch: &SeededLaunch) -> Result<()> {
+    let ah = std::env::current_exe().context("the path of this ah")?;
     eprintln!(
         "ah manager tui: seeded; opening the operator's conversation {}",
         launch.fork_conversation
