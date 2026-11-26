@@ -57,7 +57,7 @@
    | RA-M3     | Hub traffic through the daemon          | =ra-hub-relay@agent-upgrades=               | after RA-M1a                                 | M2, M4, M5, M6               | =high-mem-server:hub-perf-lead@agent-upgrades= (HHP-M3/M4: the hub's cursor and usage filter) |
    | RA-M4     | The idle session wakes on events        | =ra-idle-floor@agent-upgrades=              | at once                                      | everything                   | =ingest-watch@ah-idle-cpu= (R3 is theirs; the same files, =record.rs=) |
    | RA-M5     | A quiet proxy                           | =ra-proxy-quiet@agent-upgrades=             | at once                                      | everything                   | the credential-broker owners (TPWI)                                   |
-   | RA-M6     | No hidden process-table walks           | =ra-proxy-quiet= (continues after RA-M5)    | after RA-M5                                  | everything                   | —                                                                     |
+   | RA-M6     | No hidden process-table walks           | =ra-cli-start= (reassigned 2026-11-26)      | after RA-M5                                  | everything                   | —                                                                     |
    | RA-M7     | The monitor and injection are pushed to | =ra-db-routing= (continues after RA-M1b)    | after RA-M1a and RA-M1b                      | M2–M6                        | notification-routing owners                                           |
    | RA-M8     | Launch without unused work              | =ra-cli-start= (continues after RA-M2)      | after RA-M2                                  | everything                   | —                                                                     |
    | RA-M9     | Verified at 1, 10 and 50 sessions       | lead                                        | after each milestone, and at the end         | —                            | agent-upgrades (the pin to deploy)                                    |
@@ -344,20 +344,38 @@
 
 ** RA-M8: A launch does no work its session does not use
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] A recording builds no in-memory database and no repository, workflow or agent catalogue it does not read (=tui.rs:3025-3105=). The viewer-on-demand path still gets the real ones.
-    - [ ] Every =ah= process other than the daemon sizes its tokio runtime by command, not one worker per CPU (=ah-hub-metrics/src/runtime.rs:40-49=). Short-lived commands get a small runtime by default, and a command that needs more says so. This is the general case RA-M2 left. It also shrinks the thread count that every per-thread =/proc= scan pays for (R10).
-    - [ ] =claude --version= is probed once per launch. The result is cached host-wide, keyed by the binary's path, inode and modification time, and the daemon serves it when it runs.
+    - [X] A recording builds no in-memory database and no repository, workflow or agent catalogue it does not read (=tui.rs:3025-3105=). The viewer-on-demand path still gets the real ones.
+      Landed in d6bb93ff4aa8 (14fd5b7fb5): the repository, branch and agent catalogues of a headless recording are
+      empty stand-ins (=UnconsultedCatalog=), so no database is built. The workspace files, workflows and terms
+      stay real: the recorder's own viewer reads them for autocompletion.
+    - [X] Every =ah= process other than the daemon sizes its tokio runtime by command, not one worker per CPU (=ah-hub-metrics/src/runtime.rs:40-49=). Short-lived commands get a small runtime by default, and a command that needs more says so. This is the general case RA-M2 left. It also shrinks the thread count that every per-thread =/proc= scan pays for (R10).
+      Landed in d6bb93ff4aa8: =ah_cli::RuntimeSize=. The daemon keeps one worker per CPU; session commands get 4;
+      every other command 2 by default. =TOKIO_WORKER_THREADS= overrides the size, as the fallback.
+    - [X] =claude --version= is probed once per launch. The result is cached host-wide, keyed by the binary's path, inode and modification time, and the daemon serves it when it runs.
+      Landed in d6bb93ff4aa8: =ah-agents/src/version_probe_cache.rs=, in process and in the user's cache directory,
+      keyed on the canonical path, device, inode, modification time and size; failures not kept; 24 h maximum age;
+      only a digest of the key is stored. =AH_VERSION_PROBE_CACHE=0= turns it off.
+      Accepted deviation (a): the cache is a host-wide file, not served by the daemon. It gives one probe per binary
+        per host without making a launch depend on the daemon.
+      Accepted deviation (b): the daemon's own agent catalog (=ah-core/src/agent_binary.rs=) probes once per daemon
+        start, outside the cache. That is one per host, not per session, so it is outside R8.
 
 *** Verification
     - test_name: a_recording_launch_runs_no_migrations
       description: An `ah claude` launch with a stand-in agent logs no applied migration and runs the stand-in's --version at most once.
-      status: pending
+      status: passed
+      note: =crates/ah-cli/tests/recording_launch_work.rs=, the real =ah claude --non-interactive= around a stand-in
+        with the daemon up: no applied migration logged, one probe cold, none warm, more than one with the cache off.
+    - bench: nixos-ci-bare-003 (32 CPUs), this change as a debug build against the 0.6.17 release.
+      result: migrations per launch 98 -> 0; =--version= probes per launch 4-5 -> 1 cold / 0 warm; headless
+        =ah agent record= 1.40-1.74 s -> 1.00-1.09 s; workers in a short-lived =ah= 32 -> 2. The release build is
+        measured in RA-M9.
 
 ** RA-M9: Verified at 1, 10 and 50 sessions
    :PROPERTIES:
