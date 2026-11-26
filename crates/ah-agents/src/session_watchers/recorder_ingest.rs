@@ -1699,6 +1699,129 @@ fn collect_native_session_files(
     Ok(directories_read)
 }
 
+/// The native session files under discovery's roots, as its last full walk
+/// found them and the changes its watch reported since amended them
+/// (`specs/AHR-Event-Fusion.md` § "Discovery wakeups", "the index of native
+/// files"). A pass woken by a change reads the changed paths, not the whole
+/// roots. The walk runs again after lost events, whenever the watch begins
+/// to cover something new ([`DiscoveryWake::coverage_epoch`]), on every pass
+/// of a discovery on its timer, and with the safety rescan.
+#[derive(Debug, Default)]
+struct NativeFileIndex {
+    files: std::collections::BTreeSet<PathBuf>,
+    /// The coverage epoch of the last full walk; `None` before one.
+    walked_epoch: Option<u64>,
+    /// The paths changed since the index was last brought up to date.
+    changed: HashSet<PathBuf>,
+    /// Events were lost since then: the next refresh walks.
+    rescan: bool,
+}
+
+impl NativeFileIndex {
+    /// Note what the watch reported, for the next [`Self::refresh`].
+    fn note(&mut self, changes: &crate::session_watchers::discovery_wake::Changes) {
+        self.rescan |= changes.rescan;
+        self.changed.extend(changes.paths.keys().cloned());
+    }
+
+    /// Bring the index up to date for `roots` (those that exist): a full
+    /// walk when `walk` or the index cannot be amended, else a read of each
+    /// changed path under a root. Returns the directories listed, or the
+    /// root whose walk failed and why.
+    fn refresh(
+        &mut self,
+        roots: &[&Path],
+        agent: &AgentType,
+        epoch: u64,
+        walk: bool,
+    ) -> Result<u64, (PathBuf, io::Error)> {
+        let changed = std::mem::take(&mut self.changed);
+        if walk || self.rescan || self.walked_epoch != Some(epoch) {
+            return self.walk(roots, agent, epoch);
+        }
+        let mut directories_read = 0_u64;
+        for path in changed {
+            if !roots.iter().any(|root| path.starts_with(root)) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    // A directory created, moved in or changed: what it
+                    // holds now replaces what the index had under it.
+                    self.forget_under(&path);
+                    let mut found = Vec::new();
+                    match collect_native_session_files(&path, agent, &mut found) {
+                        Ok(read) => directories_read = directories_read.saturating_add(read),
+                        // Removed again while read, or too big to amend:
+                        // the walk decides.
+                        Err(_) => return self.walk(roots, agent, epoch),
+                    }
+                    self.files.extend(found);
+                }
+                Ok(metadata) if metadata.is_file() && is_native_session_file(&path, agent) => {
+                    self.files.insert(path);
+                }
+                // A symlink, or another file: no session file.
+                Ok(_) => {
+                    self.forget_under(&path);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.forget_under(&path);
+                }
+                Err(_) => return self.walk(roots, agent, epoch),
+            }
+        }
+        if self.files.len() > NATIVE_SESSION_SCAN_ENTRY_LIMIT {
+            // The walk enforces the limits on the roots.
+            return self.walk(roots, agent, epoch);
+        }
+        Ok(directories_read)
+    }
+
+    /// Walk every root whole.
+    fn walk(
+        &mut self,
+        roots: &[&Path],
+        agent: &AgentType,
+        epoch: u64,
+    ) -> Result<u64, (PathBuf, io::Error)> {
+        self.files.clear();
+        self.walked_epoch = None;
+        self.rescan = false;
+        self.changed.clear();
+        let mut found = Vec::new();
+        let mut directories_read = 0_u64;
+        for root in roots {
+            let read = collect_native_session_files(root, agent, &mut found)
+                .map_err(|error| (root.to_path_buf(), error))?;
+            directories_read = directories_read.saturating_add(read);
+        }
+        self.files.extend(found);
+        self.walked_epoch = Some(epoch);
+        Ok(directories_read)
+    }
+
+    /// Drop `path` and everything the index holds under it.
+    fn forget_under(&mut self, path: &Path) {
+        let under = self
+            .files
+            .range(path.to_path_buf()..)
+            .take_while(|file| file.starts_with(path))
+            .cloned()
+            .collect::<Vec<_>>();
+        for file in under {
+            self.files.remove(&file);
+        }
+    }
+
+    /// The indexed files under `root`.
+    fn files_under<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = &'a PathBuf> + 'a {
+        self.files
+            .range(root.to_path_buf()..)
+            .take_while(move |file| file.starts_with(root))
+    }
+}
+
 fn capture_native_session_watch_baseline(
     agent: &AgentType,
     roots: &[PathBuf],
@@ -5883,6 +6006,8 @@ async fn run_watch_loop(
     // path is, and the safety rescan forgets them all.
     let mut settled_rejections: HashMap<PathBuf, SettledRejection> = HashMap::new();
     let mut settled_since = tokio::time::Instant::now();
+    // The roots' native files, amended by each change the watch reports.
+    let mut native_files = NativeFileIndex::default();
     let mut follow_up_until: Option<tokio::time::Instant> = None;
     // The changed paths that woke this pass, if a change did.
     let mut woken_by: Option<Vec<PathBuf>> = None;
@@ -6044,7 +6169,9 @@ async fn run_watch_loop(
         stats.daemon_watch.store(wake.daemon_watching(), Ordering::Relaxed);
         stats.passes.fetch_add(1, Ordering::Relaxed);
         let pass_started_at = tokio::time::Instant::now();
-        if pass_started_at.duration_since(settled_since) >= DISCOVERY_SAFETY_RESCAN_INTERVAL {
+        let safety_rescan =
+            pass_started_at.duration_since(settled_since) >= DISCOVERY_SAFETY_RESCAN_INTERVAL;
+        if safety_rescan {
             settled_rejections.clear();
             settled_since = pass_started_at;
         }
@@ -6058,7 +6185,8 @@ async fn run_watch_loop(
         let mut unproven_paths: HashSet<PathBuf> = HashSet::new();
         let mut awaiting_stability = false;
 
-        let mut found: Vec<PathBuf> = Vec::new();
+        let mut scanned_roots: Vec<&Path> = Vec::new();
+        let mut root_appeared = false;
         for root in &plan.roots {
             let current = pinned_native_session_root_identity(root);
             let root_matches = match (root_identities.get_mut(root), current) {
@@ -6073,6 +6201,7 @@ async fn run_watch_loop(
                         "recorder session watcher: native session root appeared; pinned"
                     );
                     *pinned = Some(identity);
+                    root_appeared = true;
                     true
                 }
                 (Some(Some(expected)), Ok(Some(identity))) => *expected == identity,
@@ -6089,25 +6218,39 @@ async fn run_watch_loop(
                 break 'discovery;
             }
             if root.exists() {
-                match collect_native_session_files(root, &agent, &mut found) {
-                    Ok(directories_read) => {
-                        stats.directories_read.fetch_add(directories_read, Ordering::Relaxed);
-                    }
-                    Err(error) => {
-                        warn!(
-                            ?agent,
-                            root = %root.display(),
-                            %error,
-                            "recorder session watcher: native session scan failed; failing closed"
-                        );
-                        fail_closed.store(true, Ordering::Relaxed);
-                        stop.store(true, Ordering::Relaxed);
-                        break 'discovery;
-                    }
-                }
+                scanned_roots.push(root);
             }
         }
+        // The roots' native files: the changed paths read, or the roots
+        // walked whole when the index cannot be amended.
+        match native_files.refresh(
+            &scanned_roots,
+            &agent,
+            wake.coverage_epoch(),
+            wake.polling() || safety_rescan || root_appeared,
+        ) {
+            Ok(directories_read) => {
+                stats.directories_read.fetch_add(directories_read, Ordering::Relaxed);
+            }
+            Err((root, error)) => {
+                warn!(
+                    ?agent,
+                    root = %root.display(),
+                    %error,
+                    "recorder session watcher: native session scan failed; failing closed"
+                );
+                fail_closed.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                break 'discovery;
+            }
+        }
+        let mut found: Vec<PathBuf> = scanned_roots
+            .iter()
+            .flat_map(|root| native_files.files_under(root))
+            .cloned()
+            .collect();
         found.sort();
+        found.dedup();
         if agent == AgentType::AntiGravity {
             found = collapse_antigravity_transcripts(
                 found,
@@ -6812,6 +6955,7 @@ async fn run_watch_loop(
             },
             |changes| {
                 tails.route(changes);
+                native_files.note(changes);
                 // An entry a change names is read again even when its size
                 // and times look unchanged (a rewrite within one timestamp
                 // tick).
@@ -15860,6 +16004,64 @@ mod tests {
         #[serial_test::parallel(env)]
         async fn an_idle_followed_session_costs_no_wakeups_through_the_daemon() -> Result<()> {
             an_idle_followed_session_costs_no_wakeups(true).await
+        }
+
+        /// `specs/AHR-Event-Fusion.md` § "Discovery wakeups", "the index of
+        /// native files": a pass woken by a change reads the changed path,
+        /// not the roots. A home of 40 projects, whose full walk lists 41
+        /// directories: the recording's own session, written and appended to
+        /// in its own project directory, is found and followed, and the
+        /// passes that change and the follow-up window run list a handful of
+        /// directories, not a full walk each.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn a_pass_woken_by_a_change_reads_only_the_changed_path() -> Result<()> {
+            let log = RecorderIngestTestLog::new("discovery-index")?;
+            let temp = tempfile::TempDir::new().context("create the fixture")?;
+            let base = std::fs::canonicalize(temp.path()).context("canonical fixture")?;
+            let config = claude_home(&base, 40, 3, 2)?;
+            let workspace = base.join("ws");
+            // The project directory exists, and is watched, before the
+            // session is written.
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let transcript = own_file(&config, &workspace, &format!("{session_id}.jsonl"))?;
+            let mut started = start(&config, &workspace, None)?;
+            first_pass(&started.stats).await?;
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            let listed_before = started.stats.directories_read();
+            let passes_before = started.stats.passes();
+            std::fs::write(
+                &transcript,
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, "FIRST"),
+            )
+            .context("write our transcript")?;
+            let first = next_message(&mut started.events, Duration::from_secs(8)).await;
+            append(
+                &transcript,
+                &claude_user_message_with_lineage(&workspace, &session_id, false, None, "SECOND"),
+            )?;
+            let second = next_message(&mut started.events, Duration::from_secs(8)).await;
+            // The follow-up window's passes run too.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let listed = started.stats.directories_read() - listed_before;
+            let passes = started.stats.passes() - passes_before;
+            log.append(format!(
+                "first={first:?} second={second:?} passes={passes} directories_listed={listed}"
+            ))?;
+            started.stop.store(true, Ordering::Relaxed);
+            anyhow::ensure!(
+                first.as_deref() == Some("FIRST") && second.as_deref() == Some("SECOND"),
+                "our session was not followed: {first:?} {second:?}; {}",
+                log.failure_hint()
+            );
+            // One full walk lists 41 directories.
+            anyhow::ensure!(
+                passes > 0 && listed < 41,
+                "{passes} passes listed {listed} directories; {}",
+                log.failure_hint()
+            );
+            log.append("result=ok")?;
+            Ok(())
         }
 
         /// A recording stops while its session idles: the forwarder, which

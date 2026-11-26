@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Tests of the roster's feeds and projection (HHP-M3). The list endpoint's
 //! behaviour over a store is tested in `tests/roster_running_list.rs`.
 
@@ -22,7 +25,10 @@ fn session(id: &str, status: SessionStatus) -> Session {
             labels: HashMap::new(),
         },
         agent: AgentChoice {
-            agent: AgentSoftwareBuild { software: AgentSoftware::Codex, version: "latest".to_string() },
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
             model: "m".to_string(),
             count: 1,
             settings: HashMap::new(),
@@ -43,7 +49,11 @@ fn session(id: &str, status: SessionStatus) -> Session {
             devcontainer_details: None,
             bound_clone: None,
         },
-        vcs: VcsInfo { repo_url: None, branch: None, commit: None },
+        vcs: VcsInfo {
+            repo_url: None,
+            branch: None,
+            commit: None,
+        },
         sandbox: None,
         llm_provider: None,
         status,
@@ -108,7 +118,11 @@ fn is_active(topics: &ActiveSessions, id: &str) -> bool {
 }
 
 fn row_record(session: Session, team: TeamScope) -> RosterRowRecord {
-    RosterRowRecord { session, agent_config: PersistedAgentConfigState::Valid, team }
+    RosterRowRecord {
+        session,
+        agent_config: PersistedAgentConfigState::Valid,
+        team,
+    }
 }
 
 #[test]
@@ -146,7 +160,11 @@ fn every_status_is_in_the_status_table() {
 fn a_written_active_session_enters_and_an_ended_one_does_not() {
     let topics = ActiveSessions::default();
     session_written(&topics, &session("a", SessionStatus::Running), &Some(None));
-    session_written(&topics, &session("b", SessionStatus::Completed), &Some(None));
+    session_written(
+        &topics,
+        &session("b", SessionStatus::Completed),
+        &Some(None),
+    );
     assert!(is_active(&topics, "a"));
     assert!(topics.get("b").is_none(), "an ended session is not entered");
 
@@ -156,10 +174,18 @@ fn a_written_active_session_enters_and_an_ended_one_does_not() {
     session_written(&topics, &renamed, &None);
     let meta = topics.get("a").expect("topic").meta();
     assert_eq!(meta.session.task.prompt, "renamed");
-    assert_eq!(meta.roster.team, Some(None), "an unknown team does not erase a known one");
+    assert_eq!(
+        meta.roster.team,
+        Some(None),
+        "an unknown team does not erase a known one"
+    );
 
     // Ending it marks the topic ended (the fan-out evicts it later).
-    session_written(&topics, &session("a", SessionStatus::Completed), &Some(None));
+    session_written(
+        &topics,
+        &session("a", SessionStatus::Completed),
+        &Some(None),
+    );
     assert!(!is_active(&topics, "a"));
     assert!(topics.get("a").is_some());
 
@@ -174,11 +200,23 @@ fn a_recording_newer_than_an_ended_row_makes_the_topic_active() {
     // the store has not heard of): the recording's later status wins, as in
     // the store path's reconciliation.
     let row = ended(session("r", SessionStatus::Completed));
-    rows_resolved(&topics, &["r".to_string()], vec![row_record(row.clone(), Some(None))]);
+    rows_resolved(
+        &topics,
+        &["r".to_string()],
+        vec![row_record(row.clone(), Some(None))],
+    );
     assert!(topics.get("r").is_none());
-    recording_folded_for_test(&topics, "r", Some(recording(SessionStatus::Running, Utc::now())));
+    recording_folded_for_test(
+        &topics,
+        "r",
+        Some(recording(SessionStatus::Running, Utc::now())),
+    );
     // Entered from the recording with the row unknown; the row then arrives.
-    rows_resolved(&topics, &["r".to_string()], vec![row_record(row, Some(None))]);
+    rows_resolved(
+        &topics,
+        &["r".to_string()],
+        vec![row_record(row, Some(None))],
+    );
     assert_eq!(status_of(&topics, "r"), Some(SessionStatus::Running));
     assert!(is_active(&topics, "r"));
 
@@ -188,9 +226,16 @@ fn a_recording_newer_than_an_ended_row_makes_the_topic_active() {
     recording_folded_for_test(
         &topics,
         "o",
-        Some(recording(SessionStatus::Running, Utc::now() - ChronoDuration::hours(1))),
+        Some(recording(
+            SessionStatus::Running,
+            Utc::now() - ChronoDuration::hours(1),
+        )),
     );
-    rows_resolved(&topics, &["o".to_string()], vec![row_record(row, Some(None))]);
+    rows_resolved(
+        &topics,
+        &["o".to_string()],
+        vec![row_record(row, Some(None))],
+    );
     assert_eq!(status_of(&topics, "o"), Some(SessionStatus::Completed));
     assert!(!is_active(&topics, "o"));
 }
@@ -198,15 +243,26 @@ fn a_recording_newer_than_an_ended_row_makes_the_topic_active() {
 #[test]
 fn a_recording_only_session_is_entered_and_resolved_absent() {
     let topics = ActiveSessions::default();
-    recording_folded_for_test(&topics, "x", Some(recording(SessionStatus::Running, Utc::now())));
-    assert!(matches!(topics.get("x").expect("topic").meta().roster.row, RosterRow::Unknown));
+    recording_folded_for_test(
+        &topics,
+        "x",
+        Some(recording(SessionStatus::Running, Utc::now())),
+    );
+    assert!(matches!(
+        topics.get("x").expect("topic").meta().roster.row,
+        RosterRow::Unknown
+    ));
     rows_resolved(&topics, &["x".to_string()], Vec::new());
     let meta = topics.get("x").expect("topic").meta();
     assert!(matches!(meta.roster.row, RosterRow::Absent));
     assert_eq!(meta.session.status, SessionStatus::Running);
 
     // Its recording ends: the topic ends. Its recording is removed: it goes.
-    recording_folded_for_test(&topics, "x", Some(recording(SessionStatus::Completed, Utc::now())));
+    recording_folded_for_test(
+        &topics,
+        "x",
+        Some(recording(SessionStatus::Completed, Utc::now())),
+    );
     assert!(!is_active(&topics, "x"));
     recording_folded_for_test(&topics, "x", None);
     assert!(topics.get("x").is_none());
@@ -218,10 +274,21 @@ fn a_seed_row_older_than_a_write_during_the_seed_is_not_applied() {
     topics.roster.begin_seeding();
     // The seed read "s" running; before it applies the row, the session ends.
     let stale = session("s", SessionStatus::Running);
-    session_written(&topics, &ended(session("s", SessionStatus::Completed)), &Some(None));
-    rows_resolved(&topics, &["s".to_string()], vec![row_record(stale, Some(None))]);
+    session_written(
+        &topics,
+        &ended(session("s", SessionStatus::Completed)),
+        &Some(None),
+    );
+    rows_resolved(
+        &topics,
+        &["s".to_string()],
+        vec![row_record(stale, Some(None))],
+    );
     topics.roster.end_seeding(true);
-    assert!(topics.get("s").is_none(), "the stale seed row must not enter the session");
+    assert!(
+        topics.get("s").is_none(),
+        "the stale seed row must not enter the session"
+    );
     assert!(topics.roster.is_seeded());
 
     // After the seed, a by-id resolution applies as usual.
@@ -247,7 +314,10 @@ fn a_priority_change_reaches_the_row() {
     session_written(&topics, &session("p", SessionStatus::Running), &Some(None));
     let raised = ah_domain_types::SessionPriority::High;
     priority_changed(&topics, "p", raised);
-    assert_eq!(topics.get("p").expect("topic").meta().session.priority, raised);
+    assert_eq!(
+        topics.get("p").expect("topic").meta().session.priority,
+        raised
+    );
     // No topic: nothing is entered.
     priority_changed(&topics, "none", raised);
     assert!(topics.get("none").is_none());
@@ -258,11 +328,32 @@ fn scope_follows_the_store_rules() {
     let row = session("s", SessionStatus::Running);
     let org = ah_local_db::DEFAULT_TENANT_ID;
     assert!(in_scope(&row, &Some(None), org, None, true));
-    assert!(in_scope(&row, &Some(Some("t1".into())), org, None, true), "an org-wide list shows team rows");
-    assert!(in_scope(&row, &Some(Some("t1".into())), org, Some("t1"), true));
-    assert!(!in_scope(&row, &Some(Some("t1".into())), org, Some("t2"), true));
-    assert!(in_scope(&row, &Some(None), org, Some("t2"), true), "an org-level row shows in every team");
-    assert!(!in_scope(&row, &None, org, Some("t2"), true), "an unknown owner fails closed");
+    assert!(
+        in_scope(&row, &Some(Some("t1".into())), org, None, true),
+        "an org-wide list shows team rows"
+    );
+    assert!(in_scope(
+        &row,
+        &Some(Some("t1".into())),
+        org,
+        Some("t1"),
+        true
+    ));
+    assert!(!in_scope(
+        &row,
+        &Some(Some("t1".into())),
+        org,
+        Some("t2"),
+        true
+    ));
+    assert!(
+        in_scope(&row, &Some(None), org, Some("t2"), true),
+        "an org-level row shows in every team"
+    );
+    assert!(
+        !in_scope(&row, &None, org, Some("t2"), true),
+        "an unknown owner fails closed"
+    );
     let mut other = row.clone();
     other.org_id = Some("11111111-1111-1111-1111-111111111111".to_string());
     assert!(!in_scope(&other, &Some(None), org, None, true));

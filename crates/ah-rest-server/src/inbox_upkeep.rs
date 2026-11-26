@@ -60,8 +60,11 @@ impl InboxUpkeep {
         // The drift repair is due all the same: the first read after a start
         // (when an operator's restart may have drifted many rows) starts it.
         self.refresh_if_due(pool);
-        match ah_local_db::SessionWaitStateStore::progress(pool, crate::wait_state::WAIT_FOLD_VERSION)
-            .await
+        match ah_local_db::SessionWaitStateStore::progress(
+            pool,
+            crate::wait_state::WAIT_FOLD_VERSION,
+        )
+        .await
         {
             Ok(progress) => {
                 *lock(&self.progress) = Some(progress);
@@ -94,20 +97,33 @@ impl InboxUpkeep {
         let started = Instant::now();
         match crate::wait_state::catch_up_statuses(pool, None).await {
             Ok(changed) if changed > 0 => {
-                tracing::debug!(changed, "inbox upkeep: caught up wait-state rows with their sessions");
+                tracing::debug!(
+                    changed,
+                    "inbox upkeep: caught up wait-state rows with their sessions"
+                );
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!("inbox upkeep: catching up the wait-state rows failed: {error:#}"),
+            Err(error) => {
+                tracing::warn!("inbox upkeep: catching up the wait-state rows failed: {error:#}")
+            }
         }
-        match ah_local_db::SessionWaitStateStore::progress(pool, crate::wait_state::WAIT_FOLD_VERSION)
-            .await
+        match ah_local_db::SessionWaitStateStore::progress(
+            pool,
+            crate::wait_state::WAIT_FOLD_VERSION,
+        )
+        .await
         {
             Ok(progress) => *lock(&self.progress) = Some(progress),
-            Err(error) => tracing::warn!("inbox upkeep: could not count the sessions' wait states: {error:#}"),
+            Err(error) => {
+                tracing::warn!("inbox upkeep: could not count the sessions' wait states: {error:#}")
+            }
         }
         let elapsed = started.elapsed();
         if elapsed >= Duration::from_secs(1) {
-            tracing::info!(elapsed_ms = elapsed.as_millis() as u64, "inbox upkeep: refresh was slow");
+            tracing::info!(
+                elapsed_ms = elapsed.as_millis() as u64,
+                "inbox upkeep: refresh was slow"
+            );
         }
     }
 }

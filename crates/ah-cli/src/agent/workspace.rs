@@ -1640,7 +1640,7 @@ fn from_snapshot_requires_restored_workspace(selector: &str) -> bool {
     selector_mode(selector) != Some(StartingPointSelectorMode::Auto)
 }
 
-async fn resolve_starting_point_record(
+pub(crate) async fn resolve_starting_point_record(
     selector: &str,
     repo_path: &Path,
 ) -> anyhow::Result<Option<StartingPointRecord>> {
@@ -1740,7 +1740,7 @@ fn resolve_head_commit(repo_path: &Path) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn snapshot_ref_from_record(
+pub(crate) fn snapshot_ref_from_record(
     record: &StartingPointRecord,
 ) -> anyhow::Result<ah_fs_snapshots::SnapshotRef> {
     let storage: StorageBackend =
@@ -1764,7 +1764,7 @@ fn snapshot_ref_from_record(
     }
 }
 
-fn provider_for_snapshot_kind(
+pub(crate) fn provider_for_snapshot_kind(
     kind: &ah_fs_snapshots::SnapshotProviderKind,
 ) -> anyhow::Result<Box<dyn FsSnapshotProvider>> {
     match kind {

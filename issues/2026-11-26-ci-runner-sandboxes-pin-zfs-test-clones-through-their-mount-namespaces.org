@@ -1,0 +1,38 @@
+#+TITLE: CI runner sandboxes pin ZFS test clones through their mount namespaces
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: high-mem-server, 2026-11-25 and 2026-11-26, while running =just test-branch-tree-host-fs= (WA3b slices 4 and 5)
+  :area: =crates/ah-cli/src/sandbox.rs= (=ah agent sandbox= mount namespace setup), the self-hosted runner fleet on high-mem-server
+  :owner: Sandbox Profiles (=ah agent sandbox=, Local-Sandboxing-on-Linux.md)
+  :related: issues/2026-10-24-leaked-safety-harness-sandboxes-spin-for-hours-and-pin-zfs-branch-snapshots.org (leaked sandboxes; here the jobs are live)
+  :severity: medium (host-filesystem test cells leave datasets the next run and the operator cannot destroy; deletes during a run can fail with "dataset is busy")
+  :END:
+
+* Observed
+
+  ZFS clones that the branch-tree cells mount under the test dataset stay
+  mounted inside the mount namespaces of GitHub runner jobs started as
+  =ah agent sandbox --mode static ...= by user =ah-ci= (pids 3484426 on
+  2026-11-25; 508397, 713600 and 3201582 on 2026-11-26). The clones are
+  unmounted on the host (=mount= lists none), but
+  =/proc/<runner pid>/mountinfo= still names them, and
+  =zfs destroy= answers "dataset is busy" until that job ends. 17 datasets of
+  slice 3 and the leftovers of a red run of slice 5 were held this way.
+
+* Expected
+
+  A sandbox's private mount namespace should not keep host mounts it never
+  used alive after the host unmounts them: its copy of the host tree should
+  receive unmount events (slave propagation) or not include unrelated
+  mounts, so the host can reclaim its own datasets
+  (=specs/Task-Resource-Management.md=: reclaim must be able to finish).
+
+* Fix plan
+
+  Reproduce with a sandbox started while a scratch ZFS clone is mounted,
+  then unmount and destroy it on the host; make the sandbox's namespace a
+  propagation slave of the host's mounts (or bind only what it needs), and
+  test that the destroy succeeds while the sandbox runs.

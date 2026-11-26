@@ -396,10 +396,19 @@ deleted branch's origin snapshot, which the promoted clone now depends on, is
 and `ah:lease-id` to the promoted branch's and records the former owner as
 `ah:charged-from=<branch>/<lease-id>`. The former owner's exact delete and
 absence check then find it no longer its own and treat it as gone from that
-obligation; the promoted branch's teardown deletes it after its clone. Before
-promoting, the daemon deletes the deleted branch's own snapshots that nothing
-depends on, so none is moved where no obligation would delete it. (WA3b D1,
-2026-11-25.)
+obligation; the promoted branch's teardown deletes it after its clone. A
+snapshot the promote moves that is a retained snapshot (one a branch was made
+from) or was charged to the deleted branch is charged to the promoted branch
+the same way, with lifecycle `ephemeral-workspace`, so it goes with the
+promoted branch's clone once nothing depends on it. Before promoting, the
+daemon deletes the deleted branch's own snapshots that nothing depends on, and
+reports its retained snapshots that nothing depends on and that the promote
+would move; the teardown deletes those through their own obligations, as it
+deletes every retained snapshot of a branch it deletes, and asks again. So
+none is moved where no obligation would delete it. The request is
+`PrepareZfsCloneTeardownExact`, authorized like the exact delete of the
+deleted branch's clone; it addresses snapshots by name, and no ledger locator
+is rewritten. (WA3b D1, 2026-11-25.)
 
 1. **Attributed** — a record in **this user's** registry names that exact
    object, with the same `ah:branch` and a kind matching its lifecycle (exactly

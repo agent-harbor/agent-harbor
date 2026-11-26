@@ -781,6 +781,21 @@ Design (serves the requirements above):
   rejection. A discovery that waits for changes checks every 150 ms whether
   its recording stops, which reads a flag and scans nothing. No two passes
   start less than 150 ms apart, so a burst of changes is one pass.
+- **The index of native files.** A pass does not walk the roots to learn
+  which session files they hold. Discovery keeps the files its last full
+  walk found and amends them with every change its watch reports: a changed
+  path that is now a session file is added, one that is gone (or is no
+  longer a regular file) is dropped with everything under it, and a changed
+  directory is walked by itself. A pass woken by its own session's write
+  therefore reads that path, not every project directory of the home. The
+  roots are walked whole on the first pass, after lost changes, whenever
+  the watch begins to cover something it did not (a watch added or walked
+  again, a wider interest, the daemon taking over or giving back the watch:
+  a change made there before was not reported), on every pass of a
+  discovery that runs on its timer, and with the safety rescan. A file
+  under a root that the watch does not cover (another workspace's project
+  directory in Claude Code's narrowed `projects`) is found by the safety
+  rescan, as its changes never woke a pass either.
 - **Lost changes.** A queue overflow the platform reports (inotify
   `IN_Q_OVERFLOW`, FSEvents `MustScanSubDirs`), or more distinct changed
   paths than the recorder keeps (4096), starts a full pass, and on Linux the

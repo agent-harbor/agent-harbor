@@ -10,11 +10,32 @@
 
 ```text
 ah snapshot list [--workspace-path <PATH> | --session <SESSION_ID> | --branch <BRANCH_ID>] [--remote-server <URL>]
-ah snapshot create [--workspace-path <PATH> | --session <SESSION_ID> | --branch <BRANCH_ID>] [--name <TEXT>] [--remote-server <URL>]
+ah snapshot create [--workspace-path <PATH> | --session <SESSION_ID> | --branch <BRANCH_ID>] [--name <TEXT>]
+                   [--fs-snapshots <auto|git|zfs|btrfs|agentharborfs|…>] [--remote-server <URL>]
 ah snapshot show <SNAPSHOT_ID> [--remote-server <URL>]
 ah snapshot delete <SNAPSHOT_ID> [--remote-server <URL>]
 ah snapshot diff <SNAPSHOT_ID> <AGAINST_SNAPSHOT_ID> [--remote-server <URL>]
 ```
+
+`ah snapshot` routes as `ah branch` does: with `--remote-server` each
+subcommand is that server's (`/api/v1/snapshots`), unchanged. Without one,
+`create`, `list`, `show` and `delete` work on this host:
+
+- **`create`** captures through the shared provider selection
+  ([FS Snapshot Provider Selection](../CLI-FS-Snapshot-Provider-Selection.md)),
+  honouring `--fs-snapshots` and then the `fs-snapshots` key. `--branch`
+  names a local branch (id or live `--name`); its snapshot is taken of the
+  branch's working copy at its provider path, with the branch's own provider.
+  `--workspace-path` (default: the current directory) names a directory; run
+  inside a branch, a path in that branch's working copy is a snapshot of the
+  branch. The snapshot is recorded in the local starting-point store, with the
+  branch it was taken of, which is where `ah branch create --from-snapshot
+<id>` resolves it; a branch made from it has that branch as its parent.
+  `--session` names a server's session and needs `--remote-server`.
+- **`list`** lists the snapshots `create` recorded here (`--branch` and
+  `--workspace-path` filter them), **`show`** one of them, and **`delete`**
+  releases its snapshot through its provider and then its record; a failed
+  release keeps the record, so the delete can be retried.
 
 ### ah branch
 
@@ -229,8 +250,13 @@ provisioning records its obligations:
   recorded parent, and `list` shows each as the root of its own subtree,
   marked `parent <id> (deleted)` (`"parent_deleted": true` in `--json`).
   Whatever a child still needs of the deleted branch is kept for the child:
-  on ZFS the clone that depends on the branch's newest depended-on snapshot is
-  promoted (`zfs promote`), taking those snapshots into its own obligation;
+  on ZFS the snapshots daemon, in one request authorized like the exact
+  delete of the branch's clone, deletes the branch's snapshots that nothing
+  depends on (its retained snapshots through their own obligations), then
+  promotes (`zfs promote`) the clone that depends on the branch's newest
+  depended-on snapshot and charges to the promoted branch what that clone
+  now holds of the deleted branch (see
+  [Task-Resource-Management.md § the leak GC](../Task-Resource-Management.md));
   on AgentHarborFS a snapshot a child was made from survives as an orphan
   snapshot until its last dependent is deleted, and a snapshot of the
   deleted branch that no child was made from stays as an explicit snapshot

@@ -45,6 +45,27 @@ pub struct Hub {
     http: reqwest::Client,
     base: String,
     authorization: Option<String>,
+    /// The credential for the hub's data endpoints ([`is_data_endpoint`]),
+    /// from [`DATA_AUTHORIZATION_ENV`].
+    data_authorization: Option<String>,
+}
+
+/// Environment variable holding the `Authorization` value for the hub's data
+/// endpoints, e.g. `AhUiToken <token>` from `ah webui --gui-token`
+/// (`bench/hub-hot-paths/run.sh --data-credential` sets it). It is read from
+/// the environment rather than a flag so the secret never appears in a
+/// process listing.
+pub const DATA_AUTHORIZATION_ENV: &str = "AH_LOADGEN_DATA_AUTHORIZATION";
+
+/// Whether `path` (below `/api/v1`) is an SDS5 data endpoint the load
+/// generator calls. A data endpoint never takes the unauthenticated
+/// tenant-zero path (`ah_rest_server::data_auth`, SDS-AREQ5), so without a
+/// data credential every request to it is refused at the auth check and its
+/// handler never runs.
+fn is_data_endpoint(path: &str) -> bool {
+    path == "/account-limits"
+        || path.starts_with("/account-limits/")
+        || path.starts_with("/account-limits?")
 }
 
 impl Hub {
@@ -57,12 +78,20 @@ impl Hub {
             http,
             base,
             authorization: args.authorization.clone(),
+            data_authorization: std::env::var(DATA_AUTHORIZATION_ENV)
+                .ok()
+                .filter(|value| !value.is_empty()),
         })
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         let mut request = self.http.request(method, format!("{}/api/v1{path}", self.base));
-        if let Some(value) = &self.authorization {
+        let authorization = if is_data_endpoint(path) {
+            self.data_authorization.as_ref().or(self.authorization.as_ref())
+        } else {
+            self.authorization.as_ref()
+        };
+        if let Some(value) = authorization {
             request = request.header(reqwest::header::AUTHORIZATION, value);
         }
         request
@@ -1001,7 +1030,11 @@ async fn watch(
             return;
         }
         _ => {
+            // A failure (e.g. a hub without the watch route answers 404):
+            // back off like `hold_stream`, or the card's loop retries at once
+            // and floods the hub with failing requests.
             recorder.finish(ticket, false);
+            tokio::time::sleep(Duration::from_secs(5)).await;
             return;
         }
     };
@@ -1101,6 +1134,25 @@ fn markers(event: &[u8]) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_account_limits_paths_take_the_data_credential() {
+        for path in [
+            "/account-limits",
+            "/account-limits/events",
+            "/account-limits?x=1",
+        ] {
+            assert!(is_data_endpoint(path), "{path}");
+        }
+        for path in [
+            "/account-limitsx",
+            "/sessions",
+            "/inbox",
+            "/sessions/a/account-limits",
+        ] {
+            assert!(!is_data_endpoint(path), "{path}");
+        }
+    }
 
     #[test]
     fn requests_are_measured_by_their_start_inside_the_window() {
