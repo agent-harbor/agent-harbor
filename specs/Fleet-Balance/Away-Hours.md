@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-25
+last_updated: 2026-11-26
 ---
 
 <!-- cspell:ignore spendind -- the operator's verbatim quote keeps its typo -->
@@ -27,7 +27,9 @@ filed, and hunting for more. This document specifies three things:
    went unused during the operator's away windows over the last week. It is a
    measurement only. It does not ask whether any policy exists, so any policy
    that puts the capacity to use, whether the manager built it or it ships
-   with Agent Harbor, makes the evidence disappear.
+   with Agent Harbor, makes the evidence disappear. While it holds, the
+   unused compute and inference are what the fleet summary lists as going
+   to waste ([§ Going to waste](#going-to-waste), _amended 2026-11-26_).
 2. **The remedy**, `operator.away_work`: offered while the evidence holds. Its
    action is to ask the fleet manager to set up away-hours work for this
    fleet. It sends the manager a request carrying the evidence and a pointer
@@ -104,30 +106,38 @@ that falls in an away window, the hub computes, for the fleet total
 `total`):
 
 ```text
-R       = sessions on executors, working or waiting (Σ running_sessions of C)
+S       = spare compute: Σ spare_sessions over the online executors, from
+          their measured busy cores and memory (Balance-Model.md → Compute
+          supply); the history sample's `spare_compute`
 W       = running_work: sessions working, not waiting on the operator
-C       = compute supply, sustainable sessions
+C       = compute supply, sustainable sessions (running sessions + S)
 I_away  = inference supply that the operator's own hours do not need (below)
 
 P       = peak_sessions: the most sessions the fleet ran at once over the
-          span (the highest R of any sample, present or away)
+          span (the highest `running` of any sample, present or away:
+          sessions on executors, working or waiting)
 C'      = min(C, P)                     compute the fleet has shown it uses
 I'      = min(I_away, P)                inference likewise
 
-U_C     = max(0, C' − R)                compute unused
+U_C     = min(S, max(0, P − W))         compute unused
 U_I     = max(0, I' − W)                inference unused
 U       = min(U_C, U_I)                 sessions that could have run on both
 ```
 
-- **Capped at the observed peak** (_amended 2026-11-25_, the operator: "Cap
-  - per night"). A supply the fleet has never used at once is not
-    reported as unused: `C` and `I_away` count at most `P`, the fleet's
-    observed peak concurrency over the span. A fleet sized for 40 sessions
-    that has never run more than 20 reports what 20 would have added, not
-  40.
-
-- `U_C` is compute that no session held, so it counts against `R`. A session
-  waiting on the operator holds its executor slot.
+- **Capped at the observed peak** (_amended 2026-11-25_, the operator:
+  "Cap + per night"). A supply the fleet has never used at once is not reported
+  as unused: `C` and `I_away` count at most `P`, the fleet's observed peak
+  concurrency over the span, and the spare at most what `P` leaves beside
+  the sessions working. A fleet sized for 40 sessions that has
+  never run more than 20 reports what 20 would have added, not 40.
+- **Compute is measured CPU** (_amended 2026-11-26_, the operator: "we
+  measure CPU usage on executors, not session slots. I thought this is
+  already well explained in the economic model"). `U_C` is the spare the
+  executors' measured CPU (and memory) leaves, as the balance's compute
+  supply defines it; this document defines no compute measure of its own. A
+  session waiting on the operator uses almost no CPU, so its executor's idle
+  cores are already in `S`; it is not subtracted again. Compute and
+  inference both count against `W`.
 - `U_I` is quota no working session burned, so it counts against `W`. A
   waiting session burns nothing.
 - `U` is the work the fleet could have added without other changes. It is
@@ -220,8 +230,9 @@ The evidence sums the samples over the **span** `fleet.balance.away.span`
 | `perishable_session_hours` | Quota session-hours that reset unused during away windows (`quota_expired`) |
 
 `worked` is split by the origin of the session's task: `trigger_binding`,
-`scheduled_task`, `manager`, `remedy` (a hunting campaign or a dreaming
-session a remedy started) and `operator` (work the operator started before
+`scheduled_task`, `manager`, `remedy` (a dreaming session a remedy
+started; _amended 2026-11-26_: no remedy starts a hunting campaign, which
+counts under the trigger that started it) and `operator` (work the operator started before
 leaving). It is how the operator sees which policy uses the capacity.
 
 ### Raised and cleared
@@ -254,18 +265,18 @@ won't be suggested again".
 
 ## The remedy: `operator.away_work`
 
-| Field         | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kind`        | `operator`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `action`      | `operator.away_work`                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `pool`        | `any` (the evidence is fleet-wide; per-pool compute is in the detail)                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `condition`   | `balance:away-capacity-unused`                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Generated     | While the condition holds, one open remedy at a time                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| Autonomy      | Highest `prepare`: Agent Harbor prepares the request, a person sends it. With `fleet.balance.remedies.operator.away_work.autonomy = "execute"`, the fleet manager sends it itself when the remedy is offered                                                                                                                                                                                                                                                                                    |
-| Options       | One. `effect_sessions` is the mean `U` over the span's away hours; `time_to_effect` is the time to the next forecast away window; no `price`. `detail` is the evidence (below)                                                                                                                                                                                                                                                                                                                  |
-| `summary`     | "Use the hours you're away by asking the manager to plan for them (about 60 session-hours a night)" (_amended 2026-11-25_, "per night": `unused_combined / away_nights`, "about" and rounded, whole under 10, else to the nearest 5; `unused_compute / away_nights` when the combined figure is under `min-unused`, worded "(about 60 session-hours of compute a night)"; amended 2026-11-25 to the parenthesis, like the other remedies' "(about 6 more sessions)", so the line fits one line) |
-| `runs_inline` | `true`: it costs no money, and the decisions come later, in the conversation                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `href`        | Before acceptance `/` (the new-conversation page); once accepted `/c/<conversation id>`                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Field         | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kind`        | `operator`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `action`      | `operator.away_work`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `pool`        | `any` (the evidence is fleet-wide; per-pool compute is in the detail)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `condition`   | `balance:away-capacity-unused`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Generated     | While the condition holds, one open remedy at a time                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Autonomy      | Highest `prepare`: Agent Harbor prepares the request, a person sends it. With `fleet.balance.remedies.operator.away_work.autonomy = "execute"`, the fleet manager sends it itself when the remedy is offered                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Options       | One. `effect_sessions` is the mean `U` over the span's away hours; `time_to_effect` is the time to the next forecast away window; no `price`. `detail` is the evidence (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `summary`     | "Use the hours you're away by asking the manager to plan for them (about 60 session-hours a night)" (_amended 2026-11-25_, "per night": `unused_combined / away_nights`, "about" and rounded, whole under 10, else to the nearest 5; amended 2026-11-25 to the parenthesis, like the other remedies' "(about 6 more sessions)", so the line fits one line). The figure is the work the away hours could add on both resources. _Amended 2026-11-26:_ when the combined figure is under `min-unused`, the line has no figure ("Use the hours you're away by asking the manager to plan for them"); what each resource lost is on its [Going to waste](#going-to-waste) line, not repeated here |
+| `runs_inline` | `true`: it costs no money, and the decisions come later, in the conversation                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `href`        | Before acceptance `/` (the new-conversation page); once accepted `/c/<conversation id>`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 The outcome phrase, "Use the hours you're away", is this action's own: it is
 an `operator` remedy, but what it buys is the away hours, not a less needed
@@ -305,6 +316,54 @@ operator ([Remedies.md → The summary line](Remedies.md#the-summary-line)).
   ]
 }
 ```
+
+### Going to waste
+
+_Amended 2026-11-26._ The operator (verbatim): "well, what truly was wasted
+was the CPU capacity for example. The things that triggered the suggestion
+of the remedy in the first place."
+
+So the capacity the away hours leave unused is **waste**, named by the
+resource that went unused, not by the remedy. While the evidence holds, each
+resource whose unused share raises it (its `unused_<r>` at least `min-unused`
+and its `share_<r>` at least `raise-share`, the rule of
+[§ Raised and cleared](#raised-and-cleared)) is one entry of the fleet
+summary's **Going to waste** list
+([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog)), per night
+and capped by the observed peak, rounded like the remedy's figure:
+
+| Resource  | Line                                                                        | Figure                           |
+| --------- | --------------------------------------------------------------------------- | -------------------------------- |
+| Compute   | "Machine capacity unused while you're away, about 45 session-hours a night" | `unused_compute / away_nights`   |
+| Inference | "Inference quota unused while you're away, about 15 session-hours a night"  | `unused_inference / away_nights` |
+
+- **What each line says.** The remedy says what to do ("plan for them");
+  a waste line says what was lost, for one resource. Compute is the
+  executors' measured spare CPU ([§ Per sample](#per-sample)); inference is
+  quota no working session burned. The remedy's figure, when it has one,
+  is the work the hours could add on both at once, so it is never one of
+  these numbers restated.
+- **Where it comes from.** The balance snapshot carries the entries as
+  `away_waste` (`away_nights`, and `compute` and `inference` per night,
+  `null` for a resource that does not raise the evidence), present only
+  while the evidence holds
+  ([Balance-Model.md → Snapshot additions](Balance-Model.md#snapshot-additions-statusproposed)).
+  A presentation computes nothing of its own: it rounds and words them.
+- **Order.** The away entries come after the
+  [perishable surplus](Balance-Model.md#perishable-surplus): quota resetting
+  unused, then rented machines idling, then machine capacity, then
+  inference quota. Perishable quota is lost within the day and can still
+  be saved, and an idle rented machine costs money now; the away entries
+  are a weekly measure whose remedy is already listed above them. The tray
+  popup shows the list's first line, so it shows an away entry only when
+  nothing is perishable.
+- **When it goes.** The entries leave the list when the evidence clears, so
+  a policy that uses the away hours empties it with no other change, the
+  same way it stops the remedy.
+- **Not the per-account quota line.** The perishable quota line
+  ("team-pool-b's quota resets in 20h, …") looks ahead: what one account
+  will lose at its next reset. The inference line looks back over the
+  away nights of the span. Both can show at once.
 
 ### The action: a request to the fleet manager
 
@@ -599,9 +658,21 @@ turn it on for a user who turned it off, as with the other balance keys.
   nothing leaves it holding.
 - **Peak cap and per night** (`webui/shared/src/__tests__/away-capacity.test.ts`).
   A fleet whose peak is 6 sessions counts a 12-session compute and a
-  20-session inference as 6 each; seven nights of 9 away hours with 10
-  sessions unused an hour read "about 80 session-hours a night" over the
-  span's 8 away windows.
+  20-session inference as 6 each, and beside 3 working sessions counts at
+  most 3 of a spare of 9; seven nights of 9 away hours with 11 sessions
+  unused an hour read "about 85 session-hours a night" over the span's 8
+  away windows. Compute unused is the sample's measured `spare_compute`: at
+  02:00 a 12-session compute running 5 sessions, 2 of them waiting on the
+  operator, has 9 sessions of spare CPU and counts 9, not 7
+  (_amended 2026-11-26_).
+- **Going to waste** (_amended 2026-11-26_;
+  `away-capacity.test.ts`, `fleet-pulse-view.test.tsx`). With both
+  resources mostly unused, `away_waste` carries both per night; with the
+  machines full at night only inference is named and the remedy's line has
+  no figure; while the evidence does not hold, nothing. The `capped`
+  scenario's Capacity and waste row ends with "Machine capacity unused
+  while you're away, …" and "Inference quota unused while you're away, …",
+  after any perishable entry, and never says "Nothing is going to waste".
 - **Inference reserve.** A weekly window with 60 % remaining and a measured
   daytime burn that needs 50 % before its reset yields `I_away` from the 10 %
   left; a 5-hour window resetting at 03:00 counts in full. Both hold only

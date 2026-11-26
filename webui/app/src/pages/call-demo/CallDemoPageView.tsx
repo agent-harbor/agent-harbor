@@ -118,3 +118,8 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
     </main>
   );
 }
+
+/** The page in a build without labs (labsEnabled false). */
+export function CallDemoUnavailablePageView() {
+  return <p class="p-6">Not available in this build.</p>;
+}

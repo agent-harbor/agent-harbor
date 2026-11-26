@@ -1,7 +1,7 @@
 ---
 title: Manager Agent Invocations & Prompts
 status: Draft
-last_updated: 2026-11-25
+last_updated: 2026-11-26
 ---
 
 # Manager Agent Invocations & Prompts
@@ -342,7 +342,11 @@ executive-summary publish` after `ah agent executive-summary check`
   `{{CONCURRENT_USER_SESSIONS}}`); ☐ (proposed 2026-11-25) the
   [`fleet.away_spare`](Fleet-Balance/Away-Hours.md#the-away-condition-fleetaway_spare)
   event that woke it, if any, with the workspace's away-hours policy
-  (`.ah/manager/away-hours.md`) already in the behavior files.
+  (`.ah/manager/away-hours.md`) already in the behavior files; ☐ (proposed
+  2026-11-26) the
+  [`fleet.backlog_low`](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)
+  event that woke it, if any, with the hunting triggers it set up
+  (`.ah/manager/issue-hunting.md`).
 - **Desired outcome.** Run in a fork of `@fleet-manager` (`FM-AREQ25`). Read any relevant
   specs and referenced files from the Workspace Index and Manager Journal (`FM-AREQ26`), then
   for each change that calls for an action, take the action: a cited intervention between
@@ -352,7 +356,12 @@ executive-summary publish` after `ah agent executive-summary check`
   ad-hoc oracle started or retired, or a question to the operator. On
   `fleet.away_spare` `started`, the away-hours policy's work; on `cleared` with
   `operator_returned`, draining it and the morning report
-  ([`ah-lib/guides/Away-Hours-Work.md`](../ah-lib/guides/Away-Hours-Work.md)). Write 1–2 short,
+  ([`ah-lib/guides/Away-Hours-Work.md`](../ah-lib/guides/Away-Hours-Work.md)).
+  On `fleet.backlog_low` `started`, one Manager conversation with the
+  operator (`originEvent.kind: "backlog-low"`) that proposes hunting
+  triggers, or changes to the existing ones, and activates none before the
+  operator agrees
+  ([`ah-lib/guides/Issue-Hunting-Triggers.md`](../ah-lib/guides/Issue-Hunting-Triggers.md)). Write 1–2 short,
   pointer-rich Manager Journal entries summarizing the actions taken, and acknowledge the events.
   No action is a valid outcome and costs one short turn.
 - **Context sufficiency.** Every input is a substrate record, present in the cached prefix,
