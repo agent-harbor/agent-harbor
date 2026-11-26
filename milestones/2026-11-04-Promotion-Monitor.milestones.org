@@ -710,7 +710,7 @@
     - [-] Run the plugin against the 2026-11-04 promotion campaign (its campaign map from =~/.local/state/promotions/campaigns.json= on m4) and compare every repository with =promotion-status --json= taken at the same time. Done 2026-11-21 for every column but the owning session (83 of 83 repositories, see Implementation Details). The session comparison is still to run: the operator decided the plugin sessions read on 2026-11-22 (=sessions.read=, built in PMON-M3), so it needs a run of the panel on a server with =experimental.plugins= on and the hub's sessions.
     - [-] Every difference is either explained by a race (a push between the two reads, shown by re-running both) or filed as an issue in the repository whose behaviour is wrong. No compared field differed, so there was nothing to explain; the one defect the check found (the live host gives the monitor no GitHub token) is filed in this repository. Open until sessions are compared.
 
-    - [X] Framework change, decided by the operator on 2026-11-22 (decision (2), below): =forge.provider@1= extended additively to 1.1 with branch, comparison and pull-request-check reads (=specs/Forge-CI-Provider-Contracts.md=), the server's own GitHub provider =core:github= that makes the GitHub calls with the server's token (=crates/ah-rest-server/src/plugin_forge_github.rs=), offered to consumer plugins as a core provider through the host broker as the additive protocol minor 1.5 (=specs/Plugin-Framework.md= PF-AREQ5, § Services and Composition "Core providers", § Plugin Protocol), and the monitor reading GitHub through it with no =network= or =secrets= (=forge-reader.mjs=). Done 2026-11-23. No secret is passed into the plugin host. Plugins stay experimental and off by default (=experimental.plugins=).
+    - [X] Framework change, decided by the operator on 2026-11-22 (decision (2), below): =forge.provider@1= extended additively to 1.1 with branch, comparison and pull-request-check reads (=specs/Forge-CI-Provider-Contracts.md=), the server's own GitHub provider =core:github= that makes the GitHub calls with the server's token (=crates/ah-rest-server/src/plugin_forge_github.rs=), offered to consumer plugins as a core provider through the host broker as the additive protocol minor 1.5 (=specs/Plugin-Framework.md= PF-AREQ5, § Services and Composition "Core providers", § Plugin Protocol), and the monitor reading GitHub through it with no =network= or =secrets= (=forge-reader.mjs=). Done 2026-11-23. No secret is passed into the plugin host. Landing held 2026-11-26 while RSF's overlap was weighed, then decided the same day: land as is, all four methods (PMON-M6, decision (2b)). Plugins stay experimental and off by default (=experimental.plugins=).
 
 *** Spec Changes
     - spec: specs/Forge-CI-Provider-Contracts.md
@@ -862,6 +862,188 @@
     - js-libs/plugin-host/tests/core-providers.test.ts - Verification: core providers in the live broker.
     - js-libs/plugin-host/tests/promotion-monitor-phases.test.ts - Verification: the forge reader and the 99-repository equivalence.
     - js-libs/plugin-host/tests/promotion-monitor-live.test.ts - Verification: the real host asking the core.
+
+** PMON-M6: Git-visible facts from the Repository State Fetcher
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PMON-M3
+   :complexity: medium
+   :END:
+
+   Proposed 2026-11-26 on the operator's direction of that day (relayed by
+   the promotions manager): the monitor consumes Agent Harbor's Repository
+   State Fetcher (=specs/Repository-State-Fetcher.md=, RSF) for everything Git
+   can see, as RSF-AREQ2 requires of every feature that models repository
+   state, and keeps only pull request, check rollup and CI facts on the forge
+   side (RSF-AREQ8: the fetcher does not query forge APIs). The operator
+   decided all six on 2026-11-26 (relayed by the promotions manager); each
+   decision is recorded under its item. Nothing here is built yet.
+
+   Which fact comes from where (the monitor's reads today are the four calls
+   of =forge-reader.mjs= over =core:github=):
+
+   | Phase fact                                        | Today (forge.provider@1.1)          | Proposed                                      |
+   |---------------------------------------------------+-------------------------------------+-----------------------------------------------|
+   | =agents= exists, its tip                          | =getBranches(["agents"])=           | RSF model: =repository_remote_branches=       |
+   | =dev= / default branch and tip                    | (inside =compareRefs=)              | RSF model: =default_branch=, =default_tip=    |
+   | =dev...agents= ahead / behind                     | =compareRefs(dev, agents)=          | RSF mirror: =rev-list --left-right --count=   |
+   | =agents-to-dev-*= branches and tips               | =listBranches(prefix)=              | RSF model, prefix filtered                    |
+   | a branch's commits =dev= lacks (landed or not)    | =listBranches(compareTo: dev)=      | RSF mirror: =rev-list --count dev..<branch>=  |
+   | a branch tip's committer date (stale-stabilising) | =listBranches= =committedAt=        | RSF mirror: =log -1 --format=%cI=             |
+   | when each of these was last true                  | the read's own time                 | RSF =confirmed_at= per remote                 |
+   | open / merged / closed PRs into =dev=, their head | =listPullRequestHeads(base: dev)=   | stays: =forge.provider@1.1= on =core:github=  |
+   | the head's check rollup                           | =listPullRequestHeads= =checks=     | stays: =forge.provider@1.1=                   |
+   | owning session                                    | =sessions.read= (PMON-M3)           | unchanged                                     |
+
+   Decisions (proposed 2026-11-26; decided 2026-11-26 by operator, relayed by
+   the promotions manager):
+
+   1. *Data path.* Approve the split above: Git-visible facts from the RSF
+      model and its change notifications, forge facts (pull requests, check
+      rollups, CI) from =forge.provider@1.1=. The panel refreshes a repository
+      when RSF reports a change of one of its branches, and polls the forge
+      at =refresh-interval= for pull requests and checks only.
+      *Decided: as proposed.*
+   2. *The held forge.provider@1.1 / protocol 1.5* (PMON-M4's framework
+      change, committed as =4900124b71= and merged with =origin/agents= as
+      =f4a490084c= on nixos-ci-bare-002, not pushed). RSF covers three of its
+      four methods: =getBranches=, =listBranches= and =compareRefs= (and the
+      =refs= and =compare= capability flags); =listPullRequestHeads= (=prChecks=)
+      is forge state RSF never models. Options:
+      - (a) *Land trimmed* (proposed): forge.provider@1.1 keeps only
+        =listPullRequestHeads=, =prChecks= and =history: false=; protocol 1.5
+        (core providers: =service/invoke= / =service/result= with =plugin=,
+        =provider=, =code=, =core:github= with the server's token, no secret
+        in the host) lands unchanged, since =core:github= still needs it.
+        Nothing RSF owns enters a frozen contract. Cost: re-freeze 1.5
+        (the core-provider goldens use =compareRefs= as their example call
+        and are rewritten to =listPullRequestHeads=), drop three methods from
+        the provider, its tests and =specs/Forge-CI-Provider-Contracts.md=; and
+        until this milestone lands the live panel shows pull request facts
+        but no branch facts, so the PMON-M4 rerun waits for this milestone.
+      - (b) *Land as is*: the live panel works end to end now and PMON-M4 can
+        finish at once; this milestone then moves the monitor to RSF, and the
+        three methods stay in =forge.provider@1= for good (a frozen minor is
+        never removed) as a second, forge-API source of what RSF models,
+        which RSF-AREQ2 argues against.
+      - (c) *Hold all of it* until this milestone is designed: nothing
+        lands; the merge goes stale (the landing queue needs a base under
+        24 h old) and is redone.
+      *Decided: (b), land as is, all four calls*; PMON-M4 finishes now on
+      it. =getBranches=, =listBranches= and =compareRefs= overlap RSF; the
+      contract keeps them (a landed minor is never removed), and this
+      milestone moves the monitor off them to RSF, keeping only
+      =listPullRequestHeads= on the forge side.
+   3. *A host capability to read the model:* =repositories.read=, the
+      additive protocol minor after the one in effect when it lands (1.6 if
+      1.5 lands first), on the pattern of =sessions.read= (PF-AREQ4): an
+      explicit per-plugin grant ="capabilities": {"repositories": ["read"]}=,
+      never bundled into =data.read=, answered by the daemon or server from
+      its RSF store for the plugin's tenant only, refused to the shared tier.
+      Methods: =repositories/query= (by remote URL or =owner/name=: state,
+      =confirmedAt=, last error, default branch and tip, branches with an
+      optional prefix filter, at most 1000 with =truncated=),
+      =repositories/compare= (=base...head= ahead/behind, and per branch its
+      count of commits the base lacks and its tip's committer date, computed
+      by the server through RSF's read-only =MirrorReader=; the plugin runs
+      no Git) and the notification =repositories/changed= (remote, generation,
+      the changed branch names; not durable, so the plugin re-reads on start
+      and on a gap). Errors as =sessions.read=: not-granted, shared-tier,
+      invalid, unavailable (no fetcher running: a multi-tenant server before
+      RSF-M2, fetching disabled), failed. The model stays on the machine
+      (RSF-AREQ5): it goes to the local plugin host only, and the monitor
+      keeps no =network= grant.
+      *Decided: approved as proposed, as protocol 1.6.*
+   4. *Which remotes the fetcher fetches for the monitor.* RSF fetches
+      enrolled workspaces, known checkouts and consumer interests. The
+      monitor's repositories (83 in the 2026-11-04 campaign) are mostly not
+      checkouts on the server that runs the panel. Options: (a) proposed:
+      =repositories/watch= registers RSF consumer interest (consumer
+      =plugin-<id>=, a time-to-live renewed by each read) in the forge URLs of
+      the repositories the plugin's =repos= and =campaigns= options name,
+      only network URLs, at most 200 per plugin and tenant; they are fetched
+      with the credentials the fetcher already uses (on a user's server, the
+      user's own, RSF-AREQ3) and never prompt; (b) the monitor sees only
+      remotes already in the tenant's model, so its repositories must be
+      enrolled or checked out on that host.
+      *Decided: (a), approved: interest by forge URL, only for repositories
+      the plugin's own =repos= / =campaigns= options name, at most 200 per
+      plugin.*
+   5. *Multi-tenant servers.* RSF does not run on a multi-tenant server until
+      RSF-M2, and then in =NetworkOnly= mode with an anonymous environment:
+      18 of the campaign's 83 repositories are private and would never be
+      readable there. Proposed: the monitor's Git facts are a single-tenant
+      (user's own server or daemon) feature; on a multi-tenant server
+      =repositories.read= answers =unavailable= until RSF-M2 and then serves
+      the tenant's public remotes, and tenant credentials for private remotes
+      stay out of scope (RSF-AREQ3 forbids lending the server's).
+      *Decided: not single-tenant only.* The operator requires per-tenant
+      credentials in RSF-M2, so private repositories work on multi-tenant
+      servers too; a requirement on the RSF owner, relayed by the promotions
+      manager with the coordination questions below. =repositories.read=
+      answers =unavailable= on a multi-tenant server until RSF-M2 runs the
+      fetcher there, then serves the tenant's own model, private remotes
+      included.
+   6. *PMON-M4's completion.* With (2a) or (2c), the PMON-M4 rerun (sessions
+      and the live data path against =promotion-status --json=) runs after
+      this milestone, and PMON-M4 depends on it; with (2b) it runs now.
+      *Decided with (2b): PMON-M4 finishes now*, on forge.provider@1.1.
+
+   Coordination (asked 2026-11-26 through the promotions manager and
+   main-manager, to the RSF / badges owner, gm-mgr, with RSF's approvals
+   relayed by fm-mgr), answers recorded here when they come: whether
+   =RepositoryFetcher::state(org)= (=remotes=, =branches=, =by_canonical=,
+   =subscribe=, =mirror=) with =register_remote_url= and =register_interest=
+   is the consumer API to build on, or a server API will wrap it; when RSF-M1
+   completes (stage 4's tests not yet run) and when RSF-M2 (=NetworkOnly=)
+   is planned; whether a plugin-driven interest by URL is acceptable to RSF
+   (=register_remote_url= is today for enrolled workspaces); and whether an
+   ahead/behind and containment helper belongs in =ah-repository-fetcher=
+   (shared with branch pickers and "your checkout is behind") rather than in
+   the plugin bridge.
+
+*** Deliverables
+    - [ ] =repositories.read=: protocol minor (=PROTOCOL_MINOR= in =messages.rs= and =protocol.ts=), schema, goldens (=repositories_query=, =repositories_result=, =repositories_result_refused=, =repositories_changed=), a recorded freeze of the previous minor and an additive test over every recorded minor; the install prompt names the grant on its own.
+    - [ ] Server bridge (=crates/ah-rest-server/src/plugin_repositories.rs=): answers =repositories/query=, =repositories/compare= and =repositories/watch= from =RepositoryFetcher::state(org)= and =MirrorReader= for the plugin's tenant, re-checking the grant against the plugin's hello; forwards =RepositoryEvent=s for watched remotes as =repositories/changed=; =unavailable= when no fetcher runs.
+    - [ ] Host: the capability's API in the worker context (=ctx.repositories=), as =ctx.sessions=.
+    - [ ] Monitor: =repo-state-reader.mjs= builds the Git half of the facts =phases.mjs= takes from =repositories.read=, =forge-reader.mjs= keeps only =listPullRequestHeads=; a =repositories/changed= for a watched repository's =dev=, =agents= or =agents-to-dev-*= refreshes that repository; the manifest declares =capabilities {sessions:[read], repositories:[read]}= and =consumes forge.provider 1.1=, no =network=, no secret. The phase of every repository is unchanged on the recorded campaign.
+    - [ ] Plugins stay experimental and off by default (=experimental.plugins=).
+
+*** Spec Changes
+    - spec: specs/Plugin-Framework.md
+      sections: Authoritative requirements (a new PF-AREQ for repository state); V1 Contract Freeze; Manifest (capabilities); Plugin Protocol (repositories/query, repositories/compare, repositories/watch, repositories/changed); Trust and Security Model
+      summary: repositories.read, an explicit per-plugin capability, as an additive protocol minor: read-only access to the Repository State Fetcher's model of the plugin's tenant (remote state, confirmed time, default branch and tip, branches by prefix, at most 1000), server-computed comparisons (ahead/behind, commits a base lacks, tip committer date) and change notifications; interest registration for the network URLs the plugin's own options name, capped per plugin; tenant-scoped, refused to the shared tier, unavailable where no fetcher runs. Model data goes to the local host only.
+      commits: none yet
+      approval: approved 2026-11-26 by operator (relayed by the promotions manager) (decisions 3, 4 and 5; per-tenant credentials on multi-tenant servers come with RSF-M2)
+    - spec: specs/Repository-State-Fetcher.md
+      sections: Consumers (a new "Plugins (repositories.read)" consumer); Which repositories (4. Consumer interest: a plugin's interest by URL)
+      summary: The plugin capability as an RSF consumer: what it reads, that a plugin's interest registers remotes by network URL under consumer plugin-<id> with a time-to-live and a cap, and that it adds no upload path (RSF-AREQ5). Needs the RSF owner's agreement as well as the operator's.
+      commits: none yet
+      approval: approved 2026-11-26 by operator (relayed by the promotions manager) (decisions 3 and 4); RSF owner review pending
+*** Verification
+    - test_name: test_minor_repositories_read_is_additive_over_every_recorded_minor
+      file: crates/ah-plugin-protocol/tests/x6_stabilization.rs
+      description: The new minor is additive over every recorded minor; its goldens are accepted by every recorded host mock; a host of the new minor requires requestId and an error code and accepts an unknown code.
+      status: pending
+    - test_name: plugin_repositories_query
+      file: crates/ah-rest-server/tests/plugin_repositories_query.rs
+      description: Over real local bare remotes fetched by the real fetcher: a granted plugin reads its tenant's remotes, branches by prefix and comparisons that equal git's own; a push to a watched branch reaches the plugin as repositories/changed once; another tenant's remote, an ungranted plugin, the shared tier, a local-path URL in watch and a 201st watched remote are refused; with the fetcher off every call answers unavailable.
+      status: pending
+    - test_name: promotion monitor phases from repository state
+      file: js-libs/plugin-host/tests/promotion-monitor-phases.test.ts
+      description: The recorded 2026-11-04 campaign, its Git facts served through a recorded repositories.read and its pull requests through the recorded core:github, gives every repository the phase PMON-M1 recorded.
+      status: pending
+    - test_name: promotion monitor live refresh on branch change
+      file: js-libs/plugin-host/tests/promotion-monitor-live.test.ts
+      description: The real host: a repositories/changed for one repository's agents branch re-reads that repository only, and the forge is polled only for pull requests.
+      status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+
+*** Outstanding Tasks
+    - The RSF owner's answers to the coordination questions, and the RSF spec change's review.
 
 ** PMON-M5: Contributed by the agents-branch-workflow practice
    :PROPERTIES:
