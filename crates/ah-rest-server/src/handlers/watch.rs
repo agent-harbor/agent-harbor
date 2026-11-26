@@ -36,7 +36,8 @@ use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 use crate::usage_summary::UsageSummaryState;
 use crate::watch::{
-    CardFacts, FactsReader, LimitExceeded, RETRY_AFTER_SECS, WatchFrame, WatchPermit, WatchStreamer,
+    CardChanges, CardFacts, CardReader, CardStreamer, FactsReader, LimitExceeded, RETRY_AFTER_SECS,
+    WatchFrame, WatchPermit, WatchStreamer,
 };
 
 /// The Show real cost default when the viewer has not stored a choice
@@ -139,6 +140,139 @@ fn facts_reader(
     })
 }
 
+/// A `level=card` stream read from what the hub keeps current, with no
+/// history read (HHP-M4 F8), or `None` when the session needs the folding
+/// stream ([`WatchStreamer`]).
+///
+/// - An active session's topic gives the status (its roster projection,
+///   with the live-recorder revival the session list applies, so the card
+///   agrees with the sidebar), and its metadata watch says when to read
+///   again: every publish and every roster feed moves it, including the
+///   recording-summary maintainer's fold, which advances the session's usage
+///   fold and its wait row.
+/// - The cost is the usage fold the recording-summary maintainer keeps
+///   (HHP-M2 L1, [`crate::recording_summaries::usage_fold_of`]; the list's
+///   `cost` is the same figure), read again, never folded here.
+/// - Awaits-input is the session's persisted wait row, read by id on open
+///   and when a roster feed moved the topic (its generation), not on every
+///   publish. TODO(HHP-M3 L9): read it from a wait-facts field of the topic
+///   once the roster feeds the wait-state writes into it.
+/// - An ended session whose topic still lingers is read once from it: its
+///   figures are final. No topic is entered for a card: a session with none
+///   (ended and evicted, or not entered yet) keeps the folding stream.
+///   TODO(HHP-M4 F8): read an evicted ended session's card once from its row
+///   reconciled with its recording summary, as the list does, instead.
+///
+/// A session whose usage a remote proxy holds, one with no row, and a hub
+/// without the maintainer or the topics keep the folding stream.
+async fn topic_card(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    access: &crate::handlers::usage_summary::UsageAccess,
+    show_real_cost: bool,
+) -> Option<CardStreamer> {
+    if !access.has_row
+        || state.proxy_usage.owner_of(tenant_ctx.org_id().as_str(), session_id).is_some()
+    {
+        return None;
+    }
+    state.ahr_event_writers.as_ref()?.recording_summaries()?;
+    let topic = state.session_store.active_sessions()?.get(session_id)?;
+    if topic.meta().ended.is_some() {
+        let card = read_topic_card(state, &topic, session_id, None).await;
+        let reader: CardReader = Box::new(move |_| {
+            let card = card.clone();
+            Box::pin(async move { card })
+        });
+        return Some(CardStreamer::new(session_id, show_real_cost, reader, None));
+    }
+    let mut generation = topic.meta().roster.generation;
+    let changes: CardChanges =
+        tokio_stream::wrappers::WatchStream::from_changes(topic.watch_meta())
+            .map(move |meta| {
+                let fed = meta.roster.generation != generation;
+                generation = meta.roster.generation;
+                fed
+            })
+            .boxed();
+    let awaits_input = std::sync::Arc::new(std::sync::Mutex::new(false));
+    let state = state.clone();
+    let session_id = session_id.to_string();
+    let id = session_id.clone();
+    let reader: CardReader = Box::new(move |wait| {
+        let state = state.clone();
+        let topic = std::sync::Arc::clone(&topic);
+        let awaits_input = std::sync::Arc::clone(&awaits_input);
+        let session_id = id.clone();
+        Box::pin(async move {
+            let known = (!wait).then(|| *awaits_input.lock().unwrap_or_else(|p| p.into_inner()));
+            let card = read_topic_card(&state, &topic, &session_id, known).await;
+            *awaits_input.lock().unwrap_or_else(|p| p.into_inner()) = card.awaits_input;
+            card
+        })
+    });
+    Some(CardStreamer::new(
+        session_id,
+        show_real_cost,
+        reader,
+        Some(changes),
+    ))
+}
+
+/// The card of `topic`'s session now: its status from the topic (with the
+/// list's live-recorder revival), its cost from the usage fold, and its
+/// awaits-input from its wait row, or `awaits_input` when given (the last
+/// one read).
+async fn read_topic_card(
+    state: &AppState,
+    topic: &crate::active_session::ActiveSession,
+    session_id: &str,
+    awaits_input: Option<bool>,
+) -> ah_rest_api_contract::SessionWatchCard {
+    let meta = topic.meta();
+    let mut session = ah_rest_api_contract::Session::clone(&meta.session);
+    let live = crate::handlers::sessions::recorder_processes().await.session_ids();
+    crate::handlers::sessions::reconcile_with_live_recorder(
+        &mut session,
+        &live,
+        meta.roster.recording.as_ref().map(|recording| &recording.summary),
+    );
+    let awaits_input = match awaits_input {
+        Some(known) => known,
+        None => {
+            crate::wait_state::copy_rows_into(state, std::iter::once(&mut session)).await;
+            session.activity.awaiting_input
+        }
+    };
+    ah_rest_api_contract::SessionWatchCard {
+        status: Some(session.status),
+        awaits_input,
+        cost: crate::recording_summaries::usage_fold_of(state, session_id)
+            .await
+            .list_cost(false),
+    }
+}
+
+/// The SSE response of a watch stream's `frames`; `permit` is held as long
+/// as the stream.
+fn watch_response(
+    state: &AppState,
+    permit: WatchPermit,
+    frames: BoxStream<'static, WatchFrame>,
+) -> Response {
+    let frames = frames.map(move |frame| {
+        let _held = &permit;
+        frame
+    });
+    let frames =
+        frames.filter_map(|frame| async move { sse_event(&frame).map(Ok::<Event, Infallible>) });
+    let frames: crate::handlers::sessions::SessionSseStream = Box::pin(frames);
+    Sse::new(frames)
+        .keep_alive(KeepAlive::new().interval(state.config.watch_keep_alive()).text("keep-alive"))
+        .into_response()
+}
+
 /// `GET /api/v1/sessions/{id}/watch?level=card|detail`
 ///
 /// The session's card figures (`card`) or those plus its usage summary
@@ -186,6 +320,20 @@ pub async fn watch_session(
         Err(LimitExceeded) => return Ok(too_many_streams()),
     };
     let table = price_table()?;
+
+    if level == WATCH_LEVEL_CARD {
+        let show_real_cost = show_real_cost_of(&state, &tenant_ctx, &extensions);
+        if let Some(streamer) =
+            topic_card(&state, &tenant_ctx, &session_id, &access, show_real_cost).await
+        {
+            let frames = stream::unfold(streamer, |mut streamer| async move {
+                let frame = streamer.next_frame().await;
+                Some((frame, streamer))
+            })
+            .boxed();
+            return Ok(watch_response(&state, permit, frames));
+        }
+    }
 
     // Subscribe before reading the history, as the usage-summary stream does, so
     // nothing published in between is lost.
