@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: SP1 (2026-11-18) and SP2 (2026-11-19) are done; SP3 is implemented (2026-11-25) and waits for its review and landing through acq-gaps/sp3; SP4 follows SP3.
-:last_updated: 2026-11-25
-:current_milestone: SP3
+:next_steps: SP1 (2026-11-18), SP2 (2026-11-19) and SP3 (2026-11-26, landed through acq-gaps/sp3) are done; SP4 is next.
+:last_updated: 2026-11-26
+:current_milestone: SP4
 :executive_summary: Package site knowledge (run-scripts, domains, login method, terms posture, health check) as site packs inside Extensions, ship global sites bundled and regional ones through the marketplace, and keep them working with scheduled health checks.
 :manager: @ah-acq-gaps-mgr
 :END:
@@ -271,7 +271,7 @@ Serves SITE-AREQ2.
 
 ** SP3: Scheduled health checks and repair tasks
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SP1
 :complexity: medium
 :requires: os.macos desktop.automation
@@ -391,6 +391,37 @@ Serves SITE-AREQ5 (and the cross-reference in BRW-AREQ1).
 - No live step: no real pack exists before SP4's bundled packs, and the
   behaviour is fully exercised against fixtures with the real Electron host
   on macOS; SP4's bundled packs get their first real-site health checks.
+
+*** Review (2026-11-26, review agent)
+- Fix: with installed packs, =ah browser real-sites= treated any failure to
+  load the suite file as "no suite file" and ran only the packs on the
+  defaults, so a suite file that does not parse (or is refused inside a git
+  work tree) silently dropped the operator's sites. Only a missing file falls
+  back now; regression test
+  =malformed_suite_file_is_not_ignored_when_packs_are_installed= (same file).
+- Revert checks, each a source mutation built and run on its own, then
+  restored by a targeted edit (the tree matched the committed state after):
+  the after-failure page judged =broken= instead of =challenge= / =block= →
+  =pack_health_check_classifies_challenge_and_block= fails (=challenge-later=);
+  no ledger dedupe and a per-run repair-task id →
+  =broken_workspace_pack_raises_repair_task= fails ("a second broken run
+  raises nothing new"); a per-run issue id → =broken_publisher_pack_raises_one_issue=
+  fails ("the second broken run files nothing new"); one attempt past the
+  bound → =blocked_pack_site_is_not_retried_past_the_bound= fails;
+  =challenge= and =broken= retryable → =pack_health_check_classifies_challenge_and_block=
+  and =broken_workspace_pack_raises_repair_task= fail; the suite running past
+  the gate's refusal → =broken_workspace_pack_raises_repair_task= fails
+  ("an unreviewed version is not run"); =pack_checks_scheduled= always true →
+  =installed_pack_health_check_scheduled_and_reported= fails; a workspace
+  pack's owner made a publisher → =broken_workspace_pack_raises_repair_task=
+  fails (owner kind); an unapproved refusal reported =pack_invalid= → the same
+  test fails.
+- Runs after merging origin/agents (418a618649), macOS m3:
+  =browser_site_pack_health= 6/6 (twice); =just test-rust-package
+  ah-extensions= 322/322; ah-cli =browser_real_sites= and
+  =browser_site_packs= 14/14; ah-cli unit tests of the touched modules 38/38;
+  pre-commit hooks (clippy of the touched packages, fmt, cspell, markdown)
+  passed.
 
 ** SP4: Bundled global packs and reuse-first guidance
 :PROPERTIES:
