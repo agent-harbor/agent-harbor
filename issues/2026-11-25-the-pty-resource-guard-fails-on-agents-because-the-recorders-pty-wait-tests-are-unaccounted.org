@@ -1,0 +1,65 @@
+#+TITLE: The PTY resource guard fails on agents because the recorder's pty_wait tests are not accounted for
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-25
+  :observed_in: nixos-ci-bare-002, Linux, debug build, a clean worktree of origin/agents 73309a2545, `just test-rust-package-focused cargo-test-catalog --test nextest_resource_config_tests`
+  :area: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs (COVERED_PTY_SOURCES, UNCONSTRAINED_PTY_SOURCES); crates/ah-recorder/src/pty_wait.rs (its unit tests, added by c1d9f1cd0e and 7d1dda666f)
+  :END:
+
+* Observed
+
+  Found while reviewing VP1 of
+  =milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org=, whose
+  tree failed the same way. On a clean worktree of =origin/agents=
+  73309a2545, exit 100:
+
+  #+begin_example
+  FAIL cargo-test-catalog::nextest_resource_config_tests detected_pty_test_sources_are_accounted_for_by_resource_group
+  found PTY/terminal-heavy test sources that are not listed in COVERED_PTY_SOURCES (or PTY_SOURCES_IN_SERIALIZED_GROUPS) and therefore may be missing nextest resource control:
+  crates/ah-recorder/src/pty_wait.rs
+  #+end_example
+
+  The unit tests in =pty_wait.rs= (=mod tests=) call =libc::openpty=, which
+  the guard's scan detects as a PTY source. The file is listed neither in
+  =COVERED_PTY_SOURCES= (or a serialized group) nor in
+  =UNCONSTRAINED_PTY_SOURCES= with a justification. Nothing in
+  =.config/nextest.toml= or the guard names it at =origin/agents= as of
+  2026-11-25 (=git grep pty_wait= finds no match in either).
+
+* Expected
+
+  The guard's contract, in its module documentation: every test source
+  that opens a PTY is either under a nextest resource control or listed
+  as unconstrained with the reason it needs none, so full-suite runs do
+  not oversubscribe the host with PTY tests. =pty_wait.rs= gets one of
+  those two entries (its tests open a pair in process and spawn nothing,
+  which the unconstrained list exists for, as with
+  =crates/ah-secret-prompt/src/lib.rs= in VP1), and the guard passes on
+  =agents=.
+
+* Evidence
+
+  Reproduction: on a clean worktree of =origin/agents= (with the =platform=
+  submodule checked out), inside the dev shell, run
+  =just test-rust-package-focused cargo-test-catalog --test nextest_resource_config_tests=;
+  the test above fails with the message quoted. It failed the same way on
+  the VP1 tree (one failure in 72 tests, the rest passing), and on
+  73309a2545 run alone. =pty_wait.rs= last changed in 7d1dda666f
+  (2026-11-21); its =mod tests= opens pairs with =libc::openpty= at the
+  pair helper, which is the marker the guard's scan counts.
+
+* Related
+
+  - =issues/2026-11-20-macos-pty-wait-restarts-its-timeout-on-eintr.md=
+    (another defect of the same file, not this one)
+
+* Resolution
+
+  Fixed 2026-11-25 (IDLE5): =crates/ah-recorder/src/pty_wait.rs= is listed
+  in =UNCONSTRAINED_PTY_SOURCES= with its marker census (one =openpty(=) and
+  the reason it needs no resource control: its tests open a pair in process;
+  the children some spawn (=sleep=, =sh -c 'sleep 0.3'=, =true=) get no
+  terminal and are only watched for their exit, and its signals go to a
+  thread of the test process.

@@ -90,19 +90,19 @@ department = "marketing"
 allowed_egress_hosts = ["api.hubapi.com"]
 shield_patterns = ["crm_contact_pii"]
 read_only_tools = [
-  "hubspot.contacts.list",
-  "hubspot.companies.list",
-  "hubspot.deals.list",
-  "hubspot.pipelines.list",
-  "hubspot.deals.search",
-  "hubspot.pipelines.summary",
-  "hubspot.marketing_emails.list",
+  { tool = "hubspot.contacts.list", capability = "crm.read" },
+  { tool = "hubspot.companies.list", capability = "crm.read" },
+  { tool = "hubspot.deals.list", capability = "crm.read" },
+  { tool = "hubspot.pipelines.list", capability = "crm.read" },
+  { tool = "hubspot.deals.search", capability = "crm.read" },
+  { tool = "hubspot.pipelines.summary", capability = "crm.read" },
+  { tool = "hubspot.marketing_emails.list", capability = "email.read" },
 ]
 write_gated_tools = [
-  { tool = "hubspot.deals.update_stage", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/crm-deals" },
-  { tool = "hubspot.notes.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/crm-activity" },
-  { tool = "hubspot.tasks.create", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/crm-activity" },
-  { tool = "hubspot.sequences.enroll", approval_category = "publication.approve", artifact_dir = "departments/marketing/outbox/sequence-enrollments" },
+  { tool = "hubspot.deals.update_stage", capability = "crm.record.update", artifact_dir = "departments/marketing/outbox/crm-deals" },
+  { tool = "hubspot.notes.create", capability = "crm.record.update", artifact_dir = "departments/marketing/outbox/crm-activity" },
+  { tool = "hubspot.tasks.create", capability = "crm.record.update", artifact_dir = "departments/marketing/outbox/crm-activity" },
+  { tool = "hubspot.sequences.enroll", capability = "email.sequence.enroll", artifact_dir = "departments/marketing/outbox/sequence-enrollments" },
 ]
 forbidden_tools = [
   "hubspot.contacts.delete",

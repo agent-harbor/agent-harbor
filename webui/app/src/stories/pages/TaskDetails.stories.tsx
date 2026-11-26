@@ -349,6 +349,121 @@ export const StreamingFeed: Story = {
 };
 
 /**
+ * Hovers a feed's branch insertion point (`at`: its index, negative from the
+ * end) and clicks its Fork here: the Instructions Card moves to the point.
+ */
+const forkAt = async (canvasElement: HTMLElement, at: number) => {
+  const canvas = within(canvasElement);
+  const points = await waitFor(
+    () => {
+      const found = canvasElement.querySelectorAll<HTMLElement>(
+        '[data-testid="branch-insertion-point"]',
+      );
+      expect(found.length).toBeGreaterThan(4);
+      return [...found];
+    },
+    { timeout: 10_000 },
+  );
+  const point = points.at(at)!;
+  point.scrollIntoView({ block: 'center' });
+  await userEvent.hover(point);
+  await userEvent.click(await within(point).findByTestId('branch-insertion-button'));
+  const slot = await canvas.findByTestId('fork-composer-slot');
+  await waitFor(() =>
+    expect(slot.querySelector('[data-testid="instructions-card"]')).not.toBeNull(),
+  );
+  return { canvas, slot };
+};
+
+/**
+ * Scrolls the feed away from the fork point (to its far end) until the card
+ * sticks to `edge`: the top edge when the point is above (scrolled to the
+ * bottom), the bottom edge when it is below (scrolled to the top).
+ */
+const stickTo = async (canvasElement: HTMLElement, edge: 'top' | 'bottom') => {
+  const scroller = within(canvasElement).getByTestId('activity-timeline-scroll-container');
+  scroller.dispatchEvent(
+    new WheelEvent('wheel', { deltaY: edge === 'bottom' ? -400 : 400, bubbles: true }),
+  );
+  scroller.scrollTop = edge === 'bottom' ? 0 : scroller.scrollHeight;
+  await waitFor(() =>
+    expect(within(canvasElement).getByTestId('fork-composer-slot').getAttribute('data-edge')).toBe(
+      edge,
+    ),
+  );
+};
+
+/**
+ * A pending fork, inline (TDP-AREQ7; the operator, 2026-11-25: "clicking fork
+ * here was supposed to move the insturction card to the position where the
+ * fork starts"): after Fork here the Instructions Card itself stands in the
+ * feed at the fork point, the rows past it dimmed, the bottom slot empty.
+ * Inline the place says it: no label, only the × at the card's top right.
+ * Sending starts the fork; the × or Esc cancels.
+ */
+export const CardForkMode: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas, slot } = await forkAt(canvasElement, -4);
+    slot.scrollIntoView({ block: 'center' });
+    await waitFor(() => expect(slot.getAttribute('data-edge')).toBe('inline'));
+    await expect(canvas.queryByTestId('fork-indicator')).toBeNull();
+    await expect(canvas.getByTestId('fork-inline-dismiss')).toHaveAccessibleName('Cancel the fork');
+  },
+};
+
+/**
+ * The same fork scrolled past (the fork point above the viewport): the card
+ * sticks to the feed's top edge, and its header strip reads "Fork
+ * Instructions · from HH:MM ↑" (a click scrolls back to the point) with its ×.
+ */
+export const CardForkStuckTop: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas } = await forkAt(canvasElement, 1);
+    await stickTo(canvasElement, 'top');
+    await expect(canvas.getByTestId('fork-direction')).toHaveTextContent('↑');
+  },
+};
+
+/**
+ * The fork point below the viewport: the card sticks to the feed's bottom
+ * edge, its strip pointing down ("↓").
+ */
+export const CardForkStuckBottom: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas } = await forkAt(canvasElement, -2);
+    await stickTo(canvasElement, 'bottom');
+    await expect(canvas.getByTestId('fork-direction')).toHaveTextContent('↓');
+  },
+};
+
+/**
+ * The stuck fork cancelled with its strip's ×: the card is back at the
+ * bottom with its normal placeholder and send, nothing dimmed.
+ */
+export const CardForkDismissed: Story = {
+  render: () => page(defaultTaskDetailsFixture()),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { canvas } = await forkAt(canvasElement, 1);
+    await stickTo(canvasElement, 'top');
+    await userEvent.click(
+      within(canvas.getByTestId('fork-indicator')).getByRole('button', {
+        name: 'Cancel the fork',
+      }),
+    );
+    await waitFor(() => expect(canvas.queryByTestId('fork-composer-slot')).toBeNull());
+    await expect(canvasElement.querySelectorAll('[data-dimmed]')).toHaveLength(0);
+    await expect(
+      canvas
+        .getByTestId('instructions-card-host')
+        .querySelector('[data-testid="instructions-card"]'),
+    ).not.toBeNull();
+  },
+};
+
+/**
  * The Terminal view of a live session, watched only: the instructions card
  * collapses to its bottom row (the view switch, the Watch only switch, the
  * spend and the context indicators; the operator, 2026-11-19). With Watch only

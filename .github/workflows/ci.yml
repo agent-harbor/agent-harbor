@@ -283,6 +283,9 @@ jobs:
       - name: Verify CI runs the served install script
         run: just test-install-script-ci-contract
 
+      - name: Verify the distro test runs nightly and on release dry runs only
+        run: just test-install-script-distro-schedule-contract
+
       # The Windows install script (IS-M11): Pester under the dev shell's pwsh,
       # the /windows rewrite of the bundle, and the release's signing gate and
       # channel 3 upload. No Windows host, no network.
@@ -294,6 +297,9 @@ jobs:
 
       - name: Verify the Windows signing gate and the channel 3 upload
         run: just test-windows-release-publishing
+
+      - name: Verify Windows binaries are signed inside electron-builder
+        run: just test-windows-signing
 
       - name: Verify the public pages name only install routes that exist
         run: just test-public-pages-stale-routes
@@ -355,6 +361,9 @@ jobs:
       - name: Verify Electron release builds carry every preload and renderer
         run: just test-electron-build-outputs --contract-only
 
+      - name: Verify the release jobs check the app's version and revision stamp
+        run: just test-electron-app-stamp-check
+
       - name: Verify release builds hold a GC root until their outputs are copied
         run: just test-nix-gc-roots
 
@@ -366,6 +375,9 @@ jobs:
 
       - name: Verify workflows pass repro no `..` paths
         run: just test-workflow-reprobuild-paths-contract
+
+      - name: Verify workflows pin metacraft-github-actions to commits
+        run: just test-workflow-action-pins-contract
 
       - name: Verify release publisher least privilege
         run: just test-publish-release-workflow-contract
@@ -1893,7 +1905,7 @@ jobs:
       # `test-rust-windows`; 50 stays inside this job's 120 min budget.
       - name: Set up the Reprobuild dev environment
         timeout-minutes: 75
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
         with:
           env-flavor: reprobuild
           repro-version: v0.2.10
@@ -1986,26 +1998,15 @@ jobs:
         shell: bash
         run: dev-exec yarn install --immutable
 
-      - name: Build Windows Electron installers (NSIS + MSI)
+      - name: Build the Windows Electron installer (MSI)
         shell: bash
         run: dev-exec just build-electron-windows-x64
 
+      # The same collection as the release: the top-level MSIs only, never
+      # the unpacked app's executables.
       - name: Collect Windows artifacts
         run: |
-          $version = node -p "require('./electron-app/package.json').version"
-          $releaseDir = Join-Path "electron-app/release" $version
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-
-          if (-not (Test-Path $releaseDir)) {
-            throw "Release directory not found: $releaseDir"
-          }
-
-          Get-ChildItem -Path $releaseDir -Recurse -File |
-            Where-Object { $_.Extension -in @(".exe", ".msi") } |
-            Copy-Item -Destination dist -Force
-
-          Write-Host "Collected Windows artifacts:"
-          Get-ChildItem dist
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
 
       - name: Upload Windows Electron artifacts
         uses: actions/upload-artifact@v4
@@ -2223,7 +2224,7 @@ jobs:
       # reaches ah-local-db.
       - name: Set up the Reprobuild dev environment
         timeout-minutes: 90
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
         with:
           env-flavor: reprobuild
           repro-version: v0.2.10
@@ -2822,7 +2823,7 @@ jobs:
           & (Join-Path $prefix 'bin\repro.exe') --version
 
       - name: Set up the Reprobuild dev environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
         with:
           env-flavor: reprobuild
           repro-version: ${{ env.CACHE_CHECK_REPRO_VERSION }}

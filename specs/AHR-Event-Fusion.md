@@ -631,18 +631,94 @@ times session files until fleet hosts burned whole cores on it. Discovery
 semantics are unchanged by this: no native session event is lost or
 forwarded twice, and events keep their order.
 
-Design (serves the requirement above):
+**Authoritative requirement (operator, 2026-11-25): a recorder MUST NOT watch
+other sessions' transcripts.** The reason: with the first design below,
+every recorder watched Claude Code's whole `projects` tree, so every append
+of every session of the home reached every recorder. With 116 recorders on a
+macOS host (pin 25), `fseventsd` ran at 137-196 % CPU and the load average at
+97-147, against 17-36 on the previous pin: a hundred sessions appending, each
+append delivered at once to a hundred FSEvents streams. A recorder watches
+only what can hold its own launch's sessions, plus the entries of the
+directories above them, and the platform's notification service never
+carries other sessions' writes to it.
 
-- **A pass runs on a change.** Discovery watches each native root
-  recursively, the directory each root is in (or, for a root not created yet,
-  its deepest existing ancestor) non-recursively, and the directories beside
-  the roots whose files it reads, also non-recursively: Claude Code's
-  live-session registry (`<config dir>/sessions`), and AntiGravity's state
-  directory and its `cache` (the `history.jsonl`, `agy*.log` and
-  `conversation_metadata.json` its proof correlates a transcript with). It
-  uses the platform's change notification: inotify on Linux, FSEvents on
-  macOS, `ReadDirectoryChangesW` on Windows. A pass is the same full pass as
-  before; only what starts it changes. Watches are brought up to date at
+**Authoritative requirement and direction (operator decision, 2026-11-25,
+relayed by agent-upgrades): native-session discovery watching moves into the
+one per-user daemon.** The operator's words: "The correct solution here seems
+to be to move the monitoring to the single instance of the daemon." The
+daemon holds one watcher over the agents' native roots
+(`~/.claude/projects` and the others), coalesced over about a second, and a
+recorder subscribes to it for the changes of its own session only (or is
+told over its existing channel that its session's files changed), so the
+platform's notification service carries each change once per host, not once
+per recorder; a recorder whose daemon cannot be reached keeps the narrow
+watch below (or its low-rate rescan) as the fallback. A recorder's watching
+cost MUST be proportional to its own session's changes, not to every
+session's. **Status:** implemented ([§ Discovery wakeups through the
+daemon](#discovery-wakeups-through-the-daemon)): a recording whose daemon
+serves it subscribes to the daemon's hub. The design below is the stopgap
+that meets the requirement above it on its own, and is what a recording does
+whenever the daemon cannot watch for it.
+
+Design (serves the requirements above):
+
+- **A pass runs on a change.** Each watched directory is watched in one of
+  three modes: _recursive_ (the directory and everything below it, every
+  change), _contents_ (its own entries and their data) or _entries_ (its own
+  entries being created, removed or renamed, never a file's data). Discovery
+  watches:
+  - Claude Code's root, `<config dir>/projects`, for its entries only, and
+    the launch's own project directory under it recursively: Claude Code
+    writes a session's transcript, its sub-agents' transcripts
+    (`<session>/subagents/`) and its tool output in
+    `projects/<slug of its working directory>`
+    (`ah_core::agent_paths::claude_project_dir_name`), so the project
+    directories of the launch's working directory, as given and with
+    symlinks resolved, are the only ones that can hold its sessions. The
+    project directory is watched from the pass after its creation is
+    reported. On a file system that ignores case (macOS, Windows) the
+    directory is matched without regard to case. A project directory of
+    another name in which a pass finds a source this recording follows (a
+    working directory Claude Code spelled otherwise) is watched in the same
+    way from then on. A session written in any other project directory is
+    still found, by the safety rescan below;
+  - every other native root recursively;
+  - the directory each root is in (or, for a root not created yet, its
+    deepest existing ancestor) for its entries;
+  - the directories beside the roots whose files it reads, for their
+    contents: Claude Code's live-session registry (`<config dir>/sessions`),
+    and AntiGravity's state directory and its `cache` (the `history.jsonl`,
+    `agy*.log` and `conversation_metadata.json` its proof correlates a
+    transcript with).
+
+  A path asked for in two modes is watched in the wider one. The
+  notification each platform uses:
+  - **Linux**: inotify. Each mode has its mask; an entries watch has no
+    `IN_MODIFY` or `IN_ATTRIB`, so writes to files directly in the watched
+    directory (Claude Code's `history.jsonl` in the config directory) are
+    not delivered.
+  - **macOS**: an FSEvents stream for the recursive and contents watches, and
+    kqueue `EVFILT_VNODE` (`NOTE_WRITE`, `NOTE_DELETE`, `NOTE_RENAME`,
+    `NOTE_REVOKE`) on a descriptor of each entries-watched directory. An
+    FSEvents stream always covers everything below its paths, so a stream
+    over `projects` would deliver every session's writes; kqueue reports a
+    directory's own entries only and does not involve `fseventsd`. kqueue
+    does not name the entry, so the directory is listed and compared with
+    its last listing (names and inode numbers). The stream gathers changes
+    for 1 s before it delivers them, without `kFSEventStreamCreateFlagNoDefer`:
+    a burst of writes is one delivery, and discovery sees a change at most a
+    second late. It asks for file-level events
+    (`kFSEventStreamCreateFlagFileEvents`), because the decision below is
+    taken per file (a followed transcript's appends wake nothing). A stream
+    replaced because its paths changed resumes from the last event the
+    previous one delivered. The `notify` crate's FSEvents watcher was used
+    before: it has no latency, always sets `NoDefer`, and filters a
+    non-recursive watch only after `fseventsd` has delivered the whole
+    subtree's events.
+  - **Windows**: `ReadDirectoryChangesW`, whose non-recursive watch reports
+    the directory's own entries.
+
+  A pass is the same full pass as before; only what starts it changes. Watches are brought up to date at
   the start of every pass, before the pass reads anything, until they hold
   still, so a change after a watch is added is reported and one before it
   is seen by the pass. A path a recursive watch covers is not watched again.
@@ -656,6 +732,7 @@ Design (serves the requirement above):
   under a root is watched before its creation is reported, so the pass it
   starts sees every file created in it before the watch, and the watch
   reports every file after.
+
 - **Which changes matter.** A change of a root or a directory above it, and
   any change of a native session file whose verdict can depend on its data,
   starts a pass. These do not:
@@ -707,7 +784,7 @@ Design (serves the requirement above):
 - **Lost changes.** A queue overflow the platform reports (inotify
   `IN_Q_OVERFLOW`, FSEvents `MustScanSubDirs`), or more distinct changed
   paths than the recorder keeps (4096), starts a full pass, and on Linux the
-  recursive roots are walked again so a directory whose creation was lost
+  recursive watches are walked again so a directory whose creation was lost
   is watched. A watched directory beside the roots that is removed and
   recreated is watched again on the next pass.
 - **Fallback.** When the roots cannot be watched (no watcher can be made,
@@ -715,9 +792,13 @@ Design (serves the requirement above):
   reports a failure later), discovery warns once and runs on its 150 ms
   timer for the rest of the recording, as before: a recorder that cannot
   watch keeps its transcript.
-- **Resources.** Each recording holds one inotify instance and one watch per
-  directory of its roots (on a host whose `~/.claude/projects` has 1,200
-  directories, that many per recorder). The per-user limits are
+- **Resources.** Each recording holds one inotify instance on Linux, and on
+  macOS one kqueue descriptor, one descriptor per entries-watched directory
+  and one FSEvents stream with its run-loop thread. Only one recording runs
+  in a recorder process, so that is also one of each per process. On Linux
+  it holds one watch per directory it watches: for Claude Code, the
+  directories of the launch's project directory and a few above it, no
+  longer every directory of `projects`. The per-user limits are
   `fs.inotify.max_user_instances` and `fs.inotify.max_user_watches`
   (<https://man7.org/linux/man-pages/man7/inotify.7.html>); a fleet host
   running many recorders sizes them for that, and a recorder that hits them
@@ -726,10 +807,71 @@ Design (serves the requirement above):
   (its filesystem object, size, modification and change times, or a change
   reported for it); whether its process is still live is checked on every
   read, since that is not content.
-- **Measured.** Each discovery counts its passes, the directories it lists
-  and the registry entries it parses (`DiscoveryStats`); the
+- **Measured.** Each discovery counts its passes, the directories it lists,
+  the registry entries it parses and the file-system events its watches
+  receive (`DiscoveryStats`); the
   `idle_discovery_does_not_rescan_its_roots_on_a_timer` test holds idle
-  recorders over a populated home to a budget of them and of CPU.
+  recorders over a populated home to a budget of them and of CPU, and
+  `other_sessions_writes_do_not_reach_idle_discovery` holds a recorder to
+  receiving no event at all from other sessions' writes. Measured on an idle
+  macOS host (`native_discovery_idle_measure`'s `measure_busy_claude_home`:
+  100 recorders sharing one home, each following its own session appended to
+  every 250 ms, 30 s): `fseventsd` 86.6 % CPU and 70,795 deliveries/s to the
+  recorders with the whole-tree watch, 4.6 % and 100/s (one coalesced
+  delivery per recorder per second) with this design.
+
+#### Discovery wakeups through the daemon
+
+Design (serves the operator decision of 2026-11-25 above, and
+[Auto-Daemonization.md AD-AREQ9](Auto-Daemonization.md)):
+
+- **One watcher per host.** The per-user daemon holds a native-watch hub: one
+  file-system watcher (the backends of [§ Discovery
+  wakeups](#discovery-wakeups): inotify, kqueue and FSEvents, or
+  `ReadDirectoryChangesW`) over every root and side directory its subscribers
+  ask for, each once, released when the last of them leaves. A root is
+  watched whole even when every subscriber narrows it: the hub is the host's
+  only watcher, so each change is delivered once whatever it watches, while a
+  watch narrowed to the union of the subscribers' project directories changes
+  with every new project directory (an FSEvents stream whose paths change is
+  replaced, and replays its history). Measured with 100 subscribers, that
+  replacement cost `fseventsd` more than the changes did. The subscribers'
+  narrowing is applied when changes are routed.
+- **A subscription is a connection.** A recorder opens its own connection to
+  the daemon's `task_manager_sock` and sends `RegisterNativeWatchSubscriber`
+  as the first frame, as a prompt subscriber does with
+  `RegisterPromptSubscriber`. It names the recording's session, its roots
+  (each whole, or narrowed to the entries that can hold the launch's sessions,
+  as [§ Discovery wakeups](#discovery-wakeups) narrows Claude Code's
+  `projects`) and its side directories. The daemon answers
+  `NativeWatchAccepted`, or `NativeWatchUnavailable` with a reason when it
+  cannot watch them. Closing the connection ends the subscription. The
+  recorder's control connection carries none of this, so a recorder or daemon
+  of another version never sees a frame it cannot decode on the connection
+  that controls the session.
+- **Nudges carry only the subscriber's changes.** The daemon sends a
+  subscriber `NativeSessionFilesChanged`: the changed paths its subscription
+  covers, each with its kind (data or structure), or `rescan` after lost
+  events. Each change is matched against every subscription's interest by
+  path once, in the daemon. A subscriber receives nothing for another
+  session's writes, so its cost is proportional to its own session's changes.
+  Nudges are coalesced: at most one per subscriber per
+  `NATIVE_WATCH_NUDGE_INTERVAL` (1 s), after the platform's own coalescing.
+  A subscriber that falls behind gets one `rescan` in place of its backlog.
+- **The recorder judges, the daemon routes.** What a change means
+  (`discovery_interest`, settled rejections, followed sources) stays in the
+  recorder's discovery loop, which treats a nudge exactly as a change its own
+  watcher reported. The daemon keeps no per-session discovery state beyond the
+  subscription.
+- **Fallback.** A recorder whose daemon is not running, cannot be reached,
+  predates this protocol (it fails to decode the first frame and drops the
+  connection), or answers `NativeWatchUnavailable`, watches for itself as
+  [§ Discovery wakeups](#discovery-wakeups) describes. A connection lost
+  later returns the recorder to its own watch until it subscribes again. A
+  recorder never runs both at once.
+- **Measured.** The hub counts its OS watches and its deliveries per
+  subscriber. Its tests hold N subscribers to one watcher, and a subscriber
+  to zero deliveries from other sessions' writes.
 
 The default local discovery root is the AH-managed agent home. A recorder may
 also inspect an explicit native home or child `HOME`/`XDG_DATA_HOME` supplied to

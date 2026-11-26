@@ -1,0 +1,78 @@
+{
+  "from": "2026-11-17T11:30:00Z",
+  "to": "2026-11-24T11:30:00Z",
+  "repositories": [
+    {
+      "repository": "agent-harbor",
+      "commits": 78,
+      "by_language": [
+        {
+          "language": "Rust",
+          "added": 1416,
+          "edited": 772,
+          "removed": 386
+        },
+        {
+          "language": "TypeScript",
+          "added": 772,
+          "edited": 421,
+          "removed": 211
+        },
+        {
+          "language": "Markdown",
+          "added": 386,
+          "edited": 211,
+          "removed": 105
+        }
+      ]
+    },
+    {
+      "repository": "web-portal",
+      "commits": 35,
+      "by_language": [
+        {
+          "language": "TypeScript",
+          "added": 809,
+          "edited": 441,
+          "removed": 221
+        },
+        {
+          "language": "CSS",
+          "added": 173,
+          "edited": 95,
+          "removed": 47
+        },
+        {
+          "language": "Markdown",
+          "added": 173,
+          "edited": 95,
+          "removed": 47
+        }
+      ]
+    },
+    {
+      "repository": "infra-config",
+      "commits": 13,
+      "by_language": [
+        {
+          "language": "Nix",
+          "added": 257,
+          "edited": 140,
+          "removed": 70
+        },
+        {
+          "language": "Python",
+          "added": 107,
+          "edited": 59,
+          "removed": 29
+        },
+        {
+          "language": "Shell",
+          "added": 64,
+          "edited": 35,
+          "removed": 18
+        }
+      ]
+    }
+  ]
+}

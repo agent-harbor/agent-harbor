@@ -103,13 +103,12 @@ use std::path::{Path, PathBuf};
 use ah_agents::notification_capability::{HOOK_READER, HookNotice, MAX_EVENTS_PER_DELIVERY};
 use ah_domain_types::notification_readers::{HOOK_FLOORS, PROXY_INJECT_FLOORS, TUI_INJECT_FLOORS};
 use ah_domain_types::proxy_note::{MAX_EVENTS_PER_NOTE, PROXY_INJECT_READER};
-use ah_domain_types::tui_inject::{
-    AGENT_INJECTING_READERS, MAX_EVENTS_PER_INJECTION, TUI_INJECT_READER,
-};
+use ah_domain_types::tui_inject::{MAX_EVENTS_PER_INJECTION, TUI_INJECT_READER};
 use ah_notification_routing::drain_endpoint::notice_of;
 // A session's queue, resolved within its organization: the lookup every
 // reader shares.
 use ah_notification_routing::SessionQueueLookup as SessionQueue;
+use ah_notification_routing::session_reader;
 use ah_notification_routing::{AgentEventQueue, MONITOR_READER, MonitorPresence};
 use anyhow::{Context, Result};
 use std::sync::{Arc, Mutex};
@@ -485,91 +484,36 @@ impl NotificationDrainScope {
                 ));
             }
         };
-        if request.protocol != PROTOCOL_VERSION {
-            return refuse(format!(
-                "this endpoint speaks protocol {PROTOCOL_VERSION} and the request announced {}",
-                request.protocol
-            ));
-        }
-        // Each reader admits exactly its own phases, each with exactly the
-        // positions that phase moves: a field another phase uses is refused,
-        // not ignored.
-        match (
-            self.reader,
-            request.op,
-            request.from,
-            request.to,
-            request.through,
-        ) {
-            (DrainReader::Hook, None, None, None, None) => {}
-            (DrainReader::Hook, ..) => {
-                return refuse(
-                    "the hook's endpoint drains in one shot; it admits `{\"protocol\":1}` only"
-                        .to_string(),
-                );
+        // The hook and the monitor are the stateless readers: their phases are
+        // validated and answered by the code the daemon's session-queue route
+        // runs too (`ah_notification_routing::session_reader`), so the two
+        // routes cannot disagree.
+        if let Some(stateless) = self.stateless_reader() {
+            let phase = match session_reader::phase_of(stateless, &request) {
+                Ok(phase) => phase,
+                Err(reason) => return refuse(reason),
+            };
+            let answered = async {
+                let (queue, target, pool) = self.queue().await?;
+                let presence = self.presence(pool);
+                session_reader::answer(
+                    &session_reader::ScopedSessionQueue {
+                        queue: &queue,
+                        presence: &presence,
+                        target: &target,
+                    },
+                    stateless,
+                    phase,
+                )
+                .await
             }
-            (
-                DrainReader::ProxyInject | DrainReader::TuiInject,
-                Some(DrainOp::Peek),
-                None,
-                None,
-                None,
-            ) => {
-                return self.peek().await.unwrap_or_else(&refuse);
-            }
-            (
-                DrainReader::ProxyInject | DrainReader::TuiInject,
-                Some(DrainOp::Claim),
-                Some(from),
-                Some(to),
-                None,
-            ) => {
-                return self.claim(from, to).await.unwrap_or_else(&refuse);
-            }
-            (
-                DrainReader::ProxyInject | DrainReader::TuiInject,
-                Some(DrainOp::Release),
-                Some(from),
-                Some(to),
-                None,
-            ) => {
-                return self.release(from, to).await.unwrap_or_else(&refuse);
-            }
-            (DrainReader::ProxyInject | DrainReader::TuiInject, ..) => {
-                return refuse(format!(
-                    "the {} reader's endpoint admits a peek, or a claim or release naming both \
-                     positions",
-                    self.reader.name()
-                ));
-            }
-            (DrainReader::Monitor, Some(DrainOp::Heartbeat), None, None, Some(through)) => {
-                return self.monitor_heartbeat(through).await.unwrap_or_else(&refuse);
-            }
-            (DrainReader::Monitor, Some(DrainOp::RecordDelivery), None, None, Some(through)) => {
-                return self.monitor_record_delivery(through).await.unwrap_or_else(&refuse);
-            }
-            (DrainReader::Monitor, Some(DrainOp::Withdraw), None, None, None) => {
-                return self.monitor_withdraw().await.unwrap_or_else(&refuse);
-            }
-            (DrainReader::Monitor, Some(DrainOp::Read), None, None, Some(through)) => {
-                return self.monitor_read(through).await.unwrap_or_else(&refuse);
-            }
-            (DrainReader::Monitor, ..) => {
-                return refuse(
-                    "the monitor's endpoint admits a heartbeat, a delivery record or a read \
-                     naming the position it is through, or a withdrawal"
-                        .to_string(),
-                );
-            }
-        }
-        match drain_session_queue_for(&self.database, &self.org_id, &self.session_id, self.reader)
-            .await
-        {
-            Ok(QueueDrain::Drained {
+            .await;
+            if let Ok(DrainResponse::Drained {
                 session_id,
                 notices,
                 remaining,
-            }) => {
+            }) = &answered
+            {
                 if !notices.is_empty() {
                     tracing::debug!(
                         component = "ah-cli",
@@ -581,21 +525,51 @@ impl NotificationDrainScope {
                         "drained a notification batch for the session's reader"
                     );
                 }
-                DrainResponse::Drained {
-                    session_id,
-                    notices,
-                    remaining,
-                }
             }
-            Ok(QueueDrain::NoDatabase) => refuse(format!(
-                "the session database at {} does not exist",
-                self.database.display()
+            return answered.unwrap_or_else(&refuse);
+        }
+        if request.protocol != PROTOCOL_VERSION {
+            return refuse(format!(
+                "this endpoint speaks protocol {PROTOCOL_VERSION} and the request announced {}",
+                request.protocol
+            ));
+        }
+        // A two-phase reader admits exactly its own phases, each with exactly
+        // the positions that phase moves: a field another phase uses is
+        // refused, not ignored.
+        match (request.op, request.from, request.to, request.through) {
+            (Some(DrainOp::Peek), None, None, None) => self.peek().await.unwrap_or_else(&refuse),
+            (Some(DrainOp::Claim), Some(from), Some(to), None) => {
+                self.claim(from, to).await.unwrap_or_else(&refuse)
+            }
+            (Some(DrainOp::Release), Some(from), Some(to), None) => {
+                self.release(from, to).await.unwrap_or_else(&refuse)
+            }
+            _ => refuse(format!(
+                "the {} reader's endpoint admits a peek, or a claim or release naming both \
+                 positions",
+                self.reader.name()
             )),
-            Ok(QueueDrain::NoSuchSession) => refuse(format!(
-                "the session this endpoint is bound to is not recorded in organization {}",
-                self.org_id
-            )),
-            Err(error) => refuse(format!("the drain failed: {error:#}")),
+        }
+    }
+
+    /// The monitor presence rows behind `pool`, whose writes go to the daemon
+    /// that owns the database (`specs/Agent-Notification-Channel.md` § "The
+    /// daemon is the single writer").
+    fn presence(&self, pool: sqlx::SqlitePool) -> MonitorPresence {
+        MonitorPresence::new(pool).with_forwarder(daemon_forwarder(&self.database))
+    }
+
+    /// The stateless reader this endpoint serves, `None` for a two-phase one.
+    fn stateless_reader(&self) -> Option<session_reader::StatelessReader<'static>> {
+        match self.reader {
+            DrainReader::Hook => Some(session_reader::StatelessReader::Drain {
+                name: DrainReader::Hook.name(),
+                floors: DrainReader::Hook.floors(),
+                batch: DrainReader::Hook.batch(),
+            }),
+            DrainReader::Monitor => Some(session_reader::StatelessReader::Monitor),
+            DrainReader::ProxyInject | DrainReader::TuiInject => None,
         }
     }
 }
@@ -772,113 +746,6 @@ impl NotificationDrainScope {
         );
         Ok(DrainResponse::Released { released })
     }
-
-    /// The session's queue and its monitor presence, with `through` bounded by
-    /// the session's newest event: a monitor can only have written out events
-    /// that exist, so a position past the newest (a monitor started with a
-    /// `--since` ahead of the queue) is recorded as the newest. Recording it
-    /// as given would make the note skip events that are not queued yet.
-    async fn monitor_presence(
-        &self,
-        through: u64,
-    ) -> Result<
-        (
-            ah_notification_routing::ResolvedAgentSession,
-            MonitorPresence,
-            u64,
-        ),
-        String,
-    > {
-        let (queue, target, pool) = self.queue().await?;
-        let newest = queue
-            .latest_id(&target.org_id, &target.session_id)
-            .await
-            .map_err(|error| format!("the session queue cannot be read: {error}"))?;
-        let presence = MonitorPresence::new(pool).with_forwarder(daemon_forwarder(&self.database));
-        Ok((target, presence, through.min(newest)))
-    }
-
-    /// Record that the session's own monitor is alive, having written out
-    /// events `through`.
-    async fn monitor_heartbeat(&self, through: u64) -> Result<DrainResponse, String> {
-        let (target, presence, through) = self.monitor_presence(through).await?;
-        presence
-            .heartbeat(
-                &target.org_id,
-                &target.session_id,
-                through,
-                chrono::Utc::now(),
-            )
-            .await
-            .map_err(|error| format!("the heartbeat could not be recorded: {error}"))?;
-        Ok(DrainResponse::Acknowledged)
-    }
-
-    /// Record, before the session's own monitor writes out events `through`,
-    /// that it is about to, and answer with how far the readers that write
-    /// into the same agent on the substrate's behalf — the Active Proxy note
-    /// and TUI injection — had delivered, read in the same write transaction
-    /// (`MonitorPresence::record_delivery_above`), which is what keeps them
-    /// from delivering one event twice.
-    async fn monitor_record_delivery(&self, through: u64) -> Result<DrainResponse, String> {
-        let (target, presence, through) = self.monitor_presence(through).await?;
-        let note_position = presence
-            .record_delivery_above(
-                &target.org_id,
-                &target.session_id,
-                &AGENT_INJECTING_READERS,
-                through,
-                chrono::Utc::now(),
-            )
-            .await
-            .map_err(|error| format!("the delivery could not be recorded: {error}"))?;
-        tracing::debug!(
-            component = "ah-cli",
-            operation = "notification_drain",
-            session_id = %target.session_id,
-            reader = self.reader.name(),
-            through,
-            note_position,
-            "recorded the session's own monitor's delivery"
-        );
-        Ok(DrainResponse::MonitorRecorded { note_position })
-    }
-
-    /// The session's events after `through`, for its own monitor, which
-    /// cannot read the daemon database from inside its sandbox
-    /// (`ah_notification_routing::drain_endpoint`, "The monitor's stream").
-    ///
-    /// The session record — and with it the lifecycle — is read before the
-    /// events, as the monitor's database route reads them, so `ended` with
-    /// nothing remaining means every event appended before the end is in the
-    /// answer. Nothing is consumed or recorded: the monitor records each
-    /// delivery separately, before it writes it out.
-    async fn monitor_read(&self, through: u64) -> Result<DrainResponse, String> {
-        use ah_notification_routing::drain_endpoint::MAX_EVENTS_PER_MONITOR_READ;
-        let (queue, target, _) = self.queue().await?;
-        let mut events = queue
-            .read_from(&target.org_id, &target.session_id, through)
-            .await
-            .map_err(|error| format!("the session queue cannot be read: {error}"))?;
-        let remaining = events.len().saturating_sub(MAX_EVENTS_PER_MONITOR_READ);
-        events.truncate(MAX_EVENTS_PER_MONITOR_READ);
-        Ok(DrainResponse::MonitorEvents {
-            session_id: target.session_id,
-            ended: target.lifecycle.has_ended(),
-            events,
-            remaining,
-        })
-    }
-
-    /// Withdraw the session's own monitor's presence, when it exits.
-    async fn monitor_withdraw(&self) -> Result<DrainResponse, String> {
-        let (target, presence, _) = self.monitor_presence(0).await?;
-        presence
-            .withdraw(&target.org_id, &target.session_id)
-            .await
-            .map_err(|error| format!("the withdrawal could not be recorded: {error}"))?;
-        Ok(DrainResponse::Acknowledged)
-    }
 }
 
 /// The drain endpoint's behaviour on the shared capability-endpoint server
@@ -1054,6 +921,36 @@ pub fn inherited_endpoint_for(
     let scoped_to = non_empty(ENV_NOTIFICATION_DRAIN_SESSION_ID)?;
     let socket = PathBuf::from(non_empty(reader.socket_env())?);
     (scoped_to == session_id && socket.is_absolute()).then_some(socket)
+}
+
+/// The daemon's session-queue route for `reader` of this process's session
+/// (`ah_notification_routing::session_reader`): the session listener
+/// (`AH_DAEMON_SESSION_URL`) and the session's capability token
+/// (`AH_SESSION_TOKEN`). `None` outside a session, or when the session has no
+/// listener to reach (logged): a reader in an agent's sandbox then has no
+/// route but its launch's endpoint, and never opens the daemon database
+/// (`specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon key",
+/// item 9).
+pub fn daemon_queue_route(
+    reader: session_reader::DaemonQueueReader,
+) -> Option<session_reader::DaemonQueueRoute> {
+    match crate::history_cmd::client::session_credentials_from_env() {
+        Ok(Some((base, token))) => Some(session_reader::DaemonQueueRoute::new(
+            base,
+            token.as_str(),
+            reader,
+        )),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::debug!(
+                component = "ah-cli",
+                operation = "notification_drain",
+                reader = reader.segment(),
+                "the daemon's session-queue route is not available here: {error:#}"
+            );
+            None
+        }
+    }
 }
 
 /// The scope `ah sandbox` binds a drain endpoint for, if any (module docs,
@@ -1599,8 +1496,7 @@ mod tests {
 
         let scope =
             NotificationDrainScope::new("ses-wiring", "org-wiring", database, DrainReader::Monitor);
-        let (_target, presence, _through) =
-            scope.monitor_presence(0).await.expect("the monitor presence opens");
-        assert!(presence.has_forwarder());
+        let (_queue, _target, pool) = scope.queue().await.expect("the queue opens");
+        assert!(scope.presence(pool).has_forwarder());
     }
 }

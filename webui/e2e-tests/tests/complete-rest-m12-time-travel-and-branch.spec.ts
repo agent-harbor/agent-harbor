@@ -302,6 +302,14 @@ test.describe('Complete REST M12 Session Time Travel', () => {
     try {
       await page.goto(`/tasks/${taskId}`, { waitUntil: 'domcontentloaded' });
       await page.getByTestId('task-details').waitFor({ state: 'visible' });
+      await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true', {
+        timeout: 15000,
+      });
+      // A coding session opens on its native terminal (specs/WebUI-PRD.md,
+      // "View switch"), where the Instructions Card is collapsed to its bottom
+      // row (TDP-AREQ4). A fork composed from the strip is written in the
+      // card's field, which the GUI view shows, so the viewer chooses GUI.
+      await page.locator('[data-testid="center-view-tab-activity"]:visible').click();
       await expect(page.getByTestId('activity-strip')).toBeVisible();
 
       // TDP-AREQ7: the midpoint is a tick on the activity strip. Hover it to open the

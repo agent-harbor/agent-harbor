@@ -8,7 +8,8 @@
  * sorted by load, the most loaded at the left descending to the right, each
  * one's CPU demand over the ideal as y; one uninterrupted line
  * through them, a faint area under it, and the ideal as a thin horizontal
- * reference line at two thirds of the height (the tok/s target's style). A
+ * reference line at two thirds of the height (the tok/s target's style), or
+ * against the caller's `top`, uncapped (the dialog). A
  * healthy fleet is a straight line on the ideal; one executor is a flat line
  * at its load. The part of the area above the ideal is shaded from the
  * warning to the error colour. Offline executors are the right end of the
@@ -52,6 +53,12 @@ export interface CpuProfileProps {
    */
   counts?: { online: number; total: number } | null;
   target?: number;
+  /**
+   * The scale's top load (1 = all cores busy); default 1.5 ideals, higher
+   * points capped. The dialog passes its highest machine's load rounded up
+   * (the Fleet CPU area's scale), so 111 % and 172 % never draw alike.
+   */
+  top?: number;
   /** The accessible name: what it shows and the fleet's numbers. */
   label: string;
   /** Size classes (height and width), or `absolute inset-0` to fill a slot. */
@@ -101,8 +108,10 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
   });
   // 1.5 px of inset top and bottom so the stroke is not clipped.
   const inner = () => Math.max(1, box().h - 3);
+  // The top in ideal lengths (a point's `length` is its load over the ideal).
+  const topLength = () => (props.top !== undefined ? props.top / target() : MAX_LENGTH);
   const yOf = (v: number) =>
-    1.5 + inner() - (Math.min(Math.max(v, 0), MAX_LENGTH) / MAX_LENGTH) * inner();
+    1.5 + inner() - (Math.min(Math.max(v, 0), topLength()) / topLength()) * inner();
   const idealY = () => yOf(1);
   /** The line: flat from the online share's left edge to the first point, through every point, flat to its right edge. */
   const path = createMemo(() => {

@@ -492,6 +492,118 @@ class CargoLockGateTests(LoggedCargoTestCase):
             )
 
 
+    def test_an_unresolvable_cargo_fails_closed_and_names_the_tool(self) -> None:
+        """A gate that cannot find cargo must say so, not die in a traceback.
+
+        ``subprocess.run`` raises ``FileNotFoundError`` for a binary that is not
+        on PATH. That exits 1 having printed no ``ok:`` line -- the same shape a
+        genuinely unsatisfiable lock in the FIRST workspace produces, because
+        ``check_portable`` returns only the complete-graph result when that
+        result fails. The two were indistinguishable to a caller keeping just
+        the exit code, and two gate runs on 2026-11-22 were read as a lock
+        failure for three days: ``nix develop`` had been invoked from the
+        WORKSPACE ROOT, whose dev shell carries python3 but no Rust toolchain.
+
+        Deliberately no fixture lock and no cargo: the refusal must hold where
+        there is no toolchain at all, which is the case it exists for.
+        """
+
+        absent = "cargo-this-test-requires-to-be-absent"
+        self.assertIsNone(
+            shutil.which(absent),
+            self.detail(f"the control requires {absent!r} to be absent from PATH"),
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            crate = Path(raw) / "crate"
+            _write_crate(
+                crate,
+                '[package]\nname = "lock-gate-probe"\nversion = "0.0.0"\n'
+                'edition = "2021"\n\n[dependencies]\n',
+            )
+            manifest = crate / "Cargo.toml"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                status = check_cargo_lock.main([str(manifest), "--cargo", absent])
+            result = subprocess.CompletedProcess(
+                args=["check-cargo-lock", str(manifest), "--cargo", absent],
+                returncode=status,
+                stdout=stdout.getvalue(),
+                stderr=stderr.getvalue(),
+            )
+            self.record("unresolvable cargo", result)
+            self.assertEqual(
+                status, 1, self.detail("an unresolvable cargo must fail closed")
+            )
+            self.assertIn(
+                absent,
+                result.stderr,
+                self.detail("the refusal must name the tool it could not resolve"),
+            )
+            self.assertNotIn(
+                "ok:",
+                result.stdout + result.stderr,
+                self.detail("no check may be reported when none could run"),
+            )
+            self.assertNotIn(
+                "FAIL: cargo metadata --locked",
+                result.stderr,
+                self.detail("no lock verdict may be reported when cargo never ran"),
+            )
+
+    def test_a_resolvable_cargo_still_reaches_the_real_check(self) -> None:
+        """The missing-tool refusal must not swallow a genuine lock failure.
+
+        A guard that fired on a cargo that merely FAILS would turn every real
+        refusal into "tool not found", so this asserts the other direction with
+        a stub cargo: resolvable, and failing on purpose, so no toolchain work
+        happens here either.
+        """
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            manifest = _make_workspace(root / "workspace", log_path=self.log_path)
+            lock = manifest.parent / "Cargo.lock"
+            before = lock.read_bytes()
+            stub = root / "bin" / "cargo"
+            stub.parent.mkdir(parents=True, exist_ok=True)
+            stub.write_text(
+                "#!/bin/sh\necho 'stub cargo: refusing on purpose' >&2\nexit 101\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            stub.chmod(0o755)
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                status = check_cargo_lock.main([str(manifest), "--cargo", str(stub)])
+            result = subprocess.CompletedProcess(
+                args=["check-cargo-lock", str(manifest), "--cargo", str(stub)],
+                returncode=status,
+                stdout=stdout.getvalue(),
+                stderr=stderr.getvalue(),
+            )
+            self.record("resolvable but failing cargo", result)
+            self.assertEqual(
+                status, 1, self.detail("a failing cargo must still fail closed")
+            )
+            self.assertNotIn(
+                "is not on",
+                result.stderr,
+                self.detail("a resolvable cargo must not be reported as missing"),
+            )
+            self.assertIn(
+                "FAIL: cargo metadata --locked",
+                result.stderr,
+                self.detail("the gate must report the check it actually ran"),
+            )
+            self.assertEqual(
+                lock.read_bytes(),
+                before,
+                self.detail("the diagnostic must restore the lock byte-for-byte"),
+            )
+
+
 class ThisRepositoryTests(LoggedCargoTestCase):
     def test_the_hook_config_enforces_the_lock_contract(self) -> None:
         expected = {

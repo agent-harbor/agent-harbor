@@ -1,0 +1,73 @@
+{
+  "items": [
+    {
+      "id": "inbox-sim-0029",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0029",
+        "title": "Profile the slow dashboard query",
+        "host": "build-03",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 1,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:27:52Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0026",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0026",
+        "title": "Review the cache eviction plan",
+        "host": "build-02",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 2,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:27:53Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0004",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0004",
+        "title": "Write the migration for accounts",
+        "host": "mac-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 3,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:28:16Z",
+      "question": "Which of the two approaches should I take?"
+    },
+    {
+      "id": "inbox-sim-0031",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0031",
+        "title": "Split the settings page",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 4,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T11:29:51Z",
+      "question": "Which of the two approaches should I take?"
+    }
+  ],
+  "generatedAt": "2026-11-24T11:30:00Z"
+}

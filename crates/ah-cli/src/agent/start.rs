@@ -1804,15 +1804,23 @@ struct DaemonTaskManagerSockets {
 }
 
 /// The task-manager sockets of the daemon whose start state is `state`, given
-/// `cold_start_socket`, the one the recorder spawns a cold daemon with
-/// (`ah_tui::record::daemon_spawn_args_for_recording`; production passes
-/// [`ah_core::task_manager_wire::task_manager_socket_path`], which reads this
+/// `cold_start_sockets`, the sockets of a daemon the recorder spawns cold,
+/// the one it spawns it with first (`ah_tui::record::daemon_spawn_args_for_recording`;
+/// production passes
+/// [`ah_core::task_manager_wire::task_manager_socket_candidates`]: for an
+/// `AH_HOME` daemon `$AH_HOME/run/task-manager/task-manager.sock` and the transition path
+/// it also serves, `specs/Auto-Daemonization.md` AD-AREQ10. It reads this
 /// process's environment, so callers must compute it before the daemon
 /// coordinates are scrubbed).
 ///
+/// The daemon's own socket, the one a wrapper is handed in place of its
+/// recorder's, is the first: `run/` for an `AH_HOME` daemon, whose directory
+/// the sandbox can carry without carrying `$AH_HOME`.
+///
 /// * A daemon that is running and has published its PID file owns exactly the
-///   socket that file advertises — possibly a custom `--task-manager-sock` —
-///   or none. The recorder talks to that daemon instead of spawning one, so
+///   sockets that file advertises (`task_manager_run_sock` first, then
+///   `task_manager_sock`) — possibly a custom `--task-manager-sock` — or
+///   none. The recorder talks to that daemon instead of spawning one, so
 ///   the cold-start socket is not the daemon's: a recorder handed it does not
 ///   get a direct route to it, as a socket nobody will bind.
 /// * A daemon running that has not published yet, or one a client is
@@ -1835,7 +1843,7 @@ struct DaemonTaskManagerSockets {
 /// appears, so the launch fails promptly and says why rather than hanging.
 fn daemon_task_manager_sockets(
     state: &ah_server::client::DaemonStartState,
-    cold_start_socket: PathBuf,
+    cold_start_sockets: Vec<PathBuf>,
 ) -> DaemonTaskManagerSockets {
     use ah_server::client::DaemonStartState;
     let observed = !matches!(state, DaemonStartState::Unobservable);
@@ -1843,7 +1851,7 @@ fn daemon_task_manager_sockets(
         DaemonStartState::Running {
             published: Some(published),
         } => {
-            let candidates: Vec<PathBuf> = published.task_manager_sock.iter().cloned().collect();
+            let candidates: Vec<PathBuf> = published.task_manager_socks();
             DaemonTaskManagerSockets {
                 own_socket: candidates.first().cloned(),
                 candidates,
@@ -1852,13 +1860,13 @@ fn daemon_task_manager_sockets(
         }
         DaemonStartState::Running { published: None } | DaemonStartState::Starting => {
             DaemonTaskManagerSockets {
-                candidates: vec![cold_start_socket.clone()],
-                own_socket: Some(cold_start_socket),
+                own_socket: cold_start_sockets.first().cloned(),
+                candidates: cold_start_sockets,
                 observed,
             }
         }
         DaemonStartState::Absent | DaemonStartState::Unobservable => DaemonTaskManagerSockets {
-            candidates: vec![cold_start_socket],
+            candidates: cold_start_sockets,
             own_socket: None,
             observed,
         },
@@ -1869,11 +1877,11 @@ fn daemon_task_manager_sockets(
 /// it is now.
 fn observe_daemon_task_manager_sockets(
     pid_file: &Path,
-    cold_start_socket: PathBuf,
+    cold_start_sockets: Vec<PathBuf>,
 ) -> DaemonTaskManagerSockets {
     daemon_task_manager_sockets(
         &ah_server::client::observe_daemon_start(pid_file),
-        cold_start_socket,
+        cold_start_sockets,
     )
 }
 
@@ -10482,7 +10490,7 @@ impl AgentStartArgs {
             let daemon_control_sock = recording_daemon_control_socket();
             let daemon_sockets = observe_daemon_task_manager_sockets(
                 &daemon_pid_file,
-                ah_core::task_manager_wire::task_manager_socket_path(),
+                ah_core::task_manager_wire::task_manager_socket_candidates(),
             );
             let route = recorded_acp_event_route(
                 direct_task_manager_route_requested(),

@@ -105,7 +105,7 @@ MINGW* | MSYS* | CYGWIN*)
   echo "   WIN_CSC_KEY_PASSWORD=<hidden>"
   echo ""
   echo "Run 'direnv reload' or 'ah-env reload' to pick up the new values."
-  echo "Then build with: just build-electron-windows-nsis"
+  echo "Then build with: just build-electron-windows-x64"
   exit 0
   ;;
 esac

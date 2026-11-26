@@ -179,6 +179,9 @@ function headers(plan: WizardStep[]): string[] {
   return plan.map(step => `${step}: Step ${stepNumberIn(plan, step)} of ${plan.length}`);
 }
 
+/** An account that already has a theme: the Theme step is not asked. */
+const ACCOUNT_THEME = 'fjord';
+
 // ---- The milestone's named test ---------------------------------------------
 
 test.describe('Login-First Onboarding M5 — GUI wizard', () => {
@@ -186,7 +189,9 @@ test.describe('Login-First Onboarding M5 — GUI wizard', () => {
     // A signed-out Linux machine with a local Chrome profile holding Claude
     // and ChatGPT sessions the vault does not hold yet.
     const before = status('linux', connection(false), AGENTS_BEFORE);
-    const fresh = planWizardSteps(before, [chrome(false, false)], null);
+    // The account already has a theme, so the Theme step is not asked
+    // (theme-step.test.ts covers it).
+    const fresh = planWizardSteps(before, [chrome(false, false)], null, ACCOUNT_THEME);
     expect(fresh.askConnect).toBe(true);
     expect(fresh.steps).toEqual([
       'welcome',
@@ -213,6 +218,7 @@ test.describe('Login-First Onboarding M5 — GUI wizard', () => {
       status('darwin', connection(false), AGENTS_BEFORE),
       [chrome(false, false)],
       null,
+      ACCOUNT_THEME,
     );
     expect(headers(mac.steps)).toEqual([
       'welcome: Step 1 of 8',
@@ -256,12 +262,17 @@ test.describe('Login-First Onboarding M5 — GUI wizard', () => {
     // covers every local browser session, so the browser step drops out;
     // signing in made the remote-tasks toggle usable. Connect keeps Step 2.
     const after = status('linux', connection(true, VAULT_SYNC), AGENTS_AFTER);
-    const refreshed = planWizardSteps(after, [chrome(true, true)], {
-      steps: fresh.steps,
-      askConnect: fresh.askConnect,
-      currentStep: 'connect-account',
-      signInSkipped: false,
-    });
+    const refreshed = planWizardSteps(
+      after,
+      [chrome(true, true)],
+      {
+        steps: fresh.steps,
+        askConnect: fresh.askConnect,
+        currentStep: 'connect-account',
+        signInSkipped: false,
+      },
+      ACCOUNT_THEME,
+    );
     expect(refreshed.askConnect).toBe(true);
     expect(refreshed.steps).not.toContain('browser-migration');
     expect(headers(refreshed.steps)).toEqual([

@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-20 (branch =nsp5=)
   :recorded: 2026-11-19
   :observed_in: agent-harbor =agents= @ 7e5bed28770 (debug test build, nixos-ci-bare-003), and branch =nsp3b= based on it
   :area: =crates/ah-rest-server= (=POST /api/v1/tasks=: =handlers::tasks::create_task= → =admission::admit_task_request= → =ah_execution_profiles::contract::resolve_contract= → =validate::profile_validator= → =jsonschema= compile), =crates/ah-rest-server/tests/e2e_starting_points_rest.rs=
@@ -51,3 +52,38 @@
   maintenance trigger (branch =nsp3b=). That branch now boxes its new
   configuration (=Option<Box<NamedStartingPointsConfig>>=) so =ServerConfig=
   grows by a pointer, not 64 bytes; the margin itself is unchanged.
+
+* Resolution (2026-11-20, branch =nsp5=)
+
+  Measured with gdb on the test binary (a breakpoint on
+  =ah_execution_profiles::validate::profile_validator=, the call that
+  compiles the schema, and each frame's size as the difference of
+  consecutive =rsp= values; the same build flags on both sides):
+
+  | build | stack used at the breakpoint | =RUST_MIN_STACK= margin (direct run) |
+  |-------+------------------------------+--------------------------------------|
+  | clean =agents= =5b9246cdf89= | 1 944 120 B | passes at 2 MiB, aborts at −4 KiB |
+  | =nsp5= before the fix | 1 948 632 B (+4 512) | overflows (SIGSEGV) at the default 2 MiB |
+  | =nsp5= with the fix | 1 843 848 B (−100 272 vs clean) | passes at −100 KiB, aborts at −104 KiB |
+
+  The frames that grew with NSP5 were exactly the five poll frames from
+  the handler down to =admit=: =Handler::call= +1 008 B, =create_task=
+  +1 008, =create_task_from_body= +1 072, =admit_task_request= +1 056,
+  =admit= +384. Each frame above =admit= holds by-value copies of the
+  future it creates (a debug build does not elide the moves), so the
+  =admit= state machine, about 1 KiB larger once NSP5 added its
+  contraction step (an await after closure planning), was paid in each
+  frame.
+
+  Fix: =admit_task_request= awaits =admit= through =boxed_admit=, an
+  =#[inline(never)]= function returning =Pin<Box<dyn Future>>=, so the
+  =admit= future is built on the heap in a frame that is gone before it is
+  polled, and every frame above holds a 16-byte pointer. With it:
+  =Handler::call= −7 952 B, =create_task= −7 952, =create_task_from_body=
+  −42 384, =admit_task_request= −42 400 against clean =agents=. Undoing the
+  call (back to =admit(...)=) brings the SIGSEGV at the default stack back.
+
+  The request still uses about 1.84 MiB of a debug build's 2 MiB stack;
+  the other frames (=create_task_from_body= is 416 KB on its own, the
+  middleware frames 20–100 KB each) are the general debug-build problem
+  of =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=.

@@ -225,7 +225,11 @@ pub fn derive_part_requests(extra: &Extra) -> Result<Vec<PartRequests>> {
                     false,
                     "Optional read access to the plugin's own data view",
                 ),
-            ],
+            ]
+            .into_iter()
+            // The intent forms its `ah-plugin.json` requests (INT-AREQ5).
+            .chain(extra.ui_plugin_intent_requests(&ui.path).iter().cloned())
+            .collect(),
         });
     }
     for part in extra.active_proxy_inspection() {

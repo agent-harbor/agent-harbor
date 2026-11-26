@@ -695,6 +695,12 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     environment or command-line scope may only lower `policy` or narrow the
     caps, classes, pools and providers, never enable renting or raise a cap
     (see [Compute-Remedies.md → Rental policy](Fleet-Balance/Compute-Remedies.md#rental-policy)).
+  - `intents.from-links.session-popup` — whether a session popup link from the
+    operating system's URL handler or `ah open` asks first. A link a web page
+    fires must not reach a popup unconfirmed against the user's choice, so the
+    key is a ladder from `open` (the default) to `ask`: any scope may turn the
+    confirmation on, and none can turn off a stricter value
+    ([Intents.md § Open a session popup](Intents.md#open-a-session-popup)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1722,6 +1728,23 @@ New keys:
   the managed interactive-login flow before retrying the request. On macOS M8
   it enables status-check, browser-survey, and best-effort import recovery, but
   interactive login still fails closed until M9.
+
+### `[cloud]` Section
+
+`ah cloud`, the Claude Code for web integration
+([3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md#registry-cld-areq1)):
+
+```toml
+[cloud]
+registry-server = ""   # the [servers.<name>] holding the hub's cloud-session registry; empty = local only
+```
+
+- `cloud.registry-server`: the `[servers.<name>]` catalog entry whose
+  `/api/v1/cloud-sessions` registry this device shares its session records
+  with, and that `ah cloud list --registry` reads. Empty (the default) keeps
+  the registry local only (the `cloud_sessions` table of the CLI's own
+  database). A catalog name, never a URL; read from the user configuration
+  only, like `credentials.account-limits.sync-server`.
 
 ### `[bundles.<name>]` Sections
 

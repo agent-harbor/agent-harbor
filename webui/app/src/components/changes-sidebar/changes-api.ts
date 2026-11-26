@@ -10,7 +10,8 @@
  * (`stand-ins/changes.ts`) that implements the same `ChangesApi`.
  */
 
-import { SESSION_CHANGES_PATH } from './changes-config';
+import { SESSION_CHANGES_PATH } from './changes-config.js';
+import { createHttpUiActionsApi, type UiActionsApi } from './ui-actions.js';
 
 export type AreqStage =
   | 'proposed'
@@ -54,7 +55,8 @@ export interface AreqApproval {
     state: LandingState;
     repo: string;
     branch?: string | null;
-    via: 'land_queue' | 'pull_request';
+    /** `session`: the session holding the card applied it (UIA-AREQ12). */
+    via: 'land_queue' | 'pull_request' | 'session';
     url?: string | null;
     message?: string | null;
   } | null;
@@ -244,6 +246,14 @@ export interface ChangesApi {
    * its diff).
    */
   readFile?(sessionId: string, path: string): Promise<string>;
+  /**
+   * The UI action service (specs/UI-Actions-On-Session-Files.md): a feature's
+   * priority or status, an AREQ's approval, rejection or rewording, applied to
+   * the session's file by the process that holds the session. Absent (a
+   * wrapper client that predates it): catalog fields are read-only and the
+   * AREQ card uses the AREQ methods above.
+   */
+  actions?: UiActionsApi;
 }
 
 export interface ManagerCommentInput {
@@ -368,5 +378,6 @@ export function createHttpChangesApi(options?: {
     sendToManager: input => sendToManagerOverHttp(input, call),
     reviewRecord: taskId =>
       call<ReviewRecord>('GET', `/api/v1/tasks/${encodeURIComponent(taskId)}/review-record`),
+    actions: createHttpUiActionsApi(options),
   };
 }

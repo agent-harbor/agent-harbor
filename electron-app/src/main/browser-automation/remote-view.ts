@@ -11,9 +11,14 @@
  * (https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-startScreencast)
  * through Electron's `webContents.debugger`
  * (https://www.electronjs.org/docs/latest/api/debugger), and the person's
- * clicks and typing go back through `Input.dispatchMouseEvent`,
- * `Input.dispatchKeyEvent` and `Input.insertText`
- * (https://chromedevtools.github.io/devtools-protocol/tot/Input/). A small
+ * clicks and keys go back through `Input.dispatchMouseEvent` and
+ * `Input.dispatchKeyEvent` (a typed character as a key press carrying its
+ * text, a shortcut with its modifiers), and pasted text through
+ * `Input.insertText`
+ * (https://chromedevtools.github.io/devtools-protocol/tot/Input/). The
+ * control page leaves the paste shortcut to the viewer's browser and sends
+ * the text of the resulting `paste` event
+ * (https://w3c.github.io/clipboard-apis/#clipboard-event-paste). A small
  * control page with a `<canvas>` is served on loopback; it talks to this
  * process over a WebSocket (RFC 6455, https://www.rfc-editor.org/rfc/rfc6455),
  * implemented here directly so the host needs no extra dependency.
@@ -49,16 +54,36 @@ export type RemoteViewInput =
       button?: 'left' | 'middle' | 'right';
       clickCount?: number;
     }
-  | { type: 'text'; text: string }
-  | { type: 'key'; action: 'down' | 'up'; key: string; code?: string; keyCode?: number }
+  /**
+   * Text for the focused field. With `key`, it is one character the person
+   * typed, replayed as that key's press so the page sees its key events;
+   * without, it is pasted text, inserted as it is.
+   */
+  | { type: 'text'; text: string; key?: string; code?: string; keyCode?: number }
+  /** A key that types nothing (Enter, Tab, Backspace, arrows, a shortcut). */
+  | {
+      type: 'key';
+      action: 'down' | 'up';
+      key: string;
+      code?: string;
+      keyCode?: number;
+      /** CDP's modifier bit field: Alt 1, Control 2, Meta 4, Shift 8. */
+      modifiers?: number;
+    }
   | { type: 'done' }
   | { type: 'decline' };
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 /** Largest frame a client may send (input messages are tiny). */
 const MAX_CLIENT_PAYLOAD = 64 * 1024;
-/** Largest text one `text` message may insert. */
+/** Largest text one `text` message may insert, in UTF-16 code units. */
 const MAX_TEXT_INPUT = 4096;
+/**
+ * The control page splits a paste into pieces of this many code points: a
+ * code point is at most two UTF-16 units, so a piece never exceeds
+ * `MAX_TEXT_INPUT`, and splitting by code point keeps surrogate pairs whole.
+ */
+const PASTE_CHUNK_CODE_POINTS = MAX_TEXT_INPUT / 2;
 /** How long to wait for the first screencast frame before falling back. */
 const SCREENCAST_FIRST_FRAME_MS = 1500;
 /** Fallback capture interval. */
@@ -182,7 +207,23 @@ export function parseRemoteViewInput(raw: string): RemoteViewInput | null {
       ) {
         return null;
       }
-      return { type: 'text', text: msg.text };
+      if (msg.key === undefined) return { type: 'text', text: msg.text };
+      // A typed character: one code point, named by its key.
+      if (
+        typeof msg.key !== 'string' ||
+        msg.key.length === 0 ||
+        msg.key.length > 32 ||
+        Array.from(msg.text).length !== 1
+      ) {
+        return null;
+      }
+      return {
+        type: 'text',
+        text: msg.text,
+        key: msg.key,
+        code: typeof msg.code === 'string' ? msg.code.slice(0, 32) : undefined,
+        keyCode: finite(msg.keyCode) ? Math.round(msg.keyCode) : undefined,
+      };
     case 'key':
       if (msg.action !== 'down' && msg.action !== 'up') return null;
       if (typeof msg.key !== 'string' || msg.key.length === 0 || msg.key.length > 32) return null;
@@ -192,6 +233,7 @@ export function parseRemoteViewInput(raw: string): RemoteViewInput | null {
         key: msg.key,
         code: typeof msg.code === 'string' ? msg.code.slice(0, 32) : undefined,
         keyCode: finite(msg.keyCode) ? Math.round(msg.keyCode) : undefined,
+        modifiers: finite(msg.modifiers) ? Math.round(msg.modifiers) & 0xf : 0,
       };
     default:
       return null;
@@ -285,13 +327,30 @@ canvas{display:block;max-width:100%;outline:none;margin:0 auto;background:#000;c
   let lastMove = 0;
   canvas.addEventListener('mousemove', e => { const now = Date.now(); if (now - lastMove > 40) { lastMove = now; send({ type: 'mouse', action: 'move', ...point(e) }); } });
   canvas.addEventListener('contextmenu', e => e.preventDefault());
+  // The paste shortcut is left to this browser: cancelling its key down
+  // would cancel the paste itself, and the page gets the clipboard's text
+  // from the paste listener below instead of a bare V.
+  const pasteShortcut = e => ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'v' || e.key === 'V')) || (e.shiftKey && e.key === 'Insert');
+  // A key that types one character. Option (macOS) and AltGr (Ctrl+Alt
+  // elsewhere) compose characters, so they still type; Cmd and a plain Ctrl
+  // make a shortcut.
+  const typesCharacter = e => !e.isComposing && Array.from(e.key).length === 1 && !e.metaKey && (!e.ctrlKey || e.altKey);
+  const modifiers = e => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
   canvas.addEventListener('keydown', e => {
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) { send({ type: 'text', text: e.key }); }
-    else { send({ type: 'key', action: 'down', key: e.key, code: e.code, keyCode: e.keyCode }); }
+    if (pasteShortcut(e)) return;
+    if (typesCharacter(e)) { send({ type: 'text', text: e.key, key: e.key, code: e.code, keyCode: e.keyCode }); }
+    else { send({ type: 'key', action: 'down', key: e.key, code: e.code, keyCode: e.keyCode, modifiers: modifiers(e) }); }
     e.preventDefault();
   });
-  canvas.addEventListener('keyup', e => { if (!(e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey)) send({ type: 'key', action: 'up', key: e.key, code: e.code, keyCode: e.keyCode }); });
-  canvas.addEventListener('paste', e => { const t = e.clipboardData.getData('text'); if (t) send({ type: 'text', text: t.slice(0, 4096) }); e.preventDefault(); });
+  canvas.addEventListener('keyup', e => { if (!pasteShortcut(e) && !typesCharacter(e)) send({ type: 'key', action: 'up', key: e.key, code: e.code, keyCode: e.keyCode, modifiers: modifiers(e) }); });
+  // Pasted text goes to the page whole, in pieces the server accepts: at
+  // most ${PASTE_CHUNK_CODE_POINTS} code points, so at most ${MAX_TEXT_INPUT} UTF-16 units each
+  // and never a surrogate pair split between two pieces.
+  document.addEventListener('paste', e => {
+    const chars = Array.from(e.clipboardData ? e.clipboardData.getData('text/plain') : '');
+    e.preventDefault();
+    for (let i = 0; i < chars.length; i += ${PASTE_CHUNK_CODE_POINTS}) send({ type: 'text', text: chars.slice(i, i + ${PASTE_CHUNK_CODE_POINTS}).join('') });
+  });
   document.getElementById('done').onclick = () => { send({ type: 'done' }); status.textContent = 'Handing the page back to the agent…'; };
   document.getElementById('decline').onclick = () => { send({ type: 'decline' }); status.textContent = 'Declined.'; };
 })();
@@ -348,6 +407,12 @@ export class RemoteViewServer {
   private cdpAttachedByUs = false;
   private cdpActive = false;
   private reported = new Set<RemoteViewEvent>();
+  /**
+   * Input is relayed one message at a time, in the order it arrived: a typed
+   * character is two CDP commands, and a paste or a Backspace must not
+   * overtake the characters typed before it.
+   */
+  private inputQueue: Promise<void> = Promise.resolve();
   private stopped = false;
 
   constructor(private readonly options: RemoteViewOptions) {
@@ -494,7 +559,9 @@ export class RemoteViewServer {
         if (frame.opcode !== 0x1) continue;
         const input = parseRemoteViewInput(frame.payload.toString('utf8'));
         if (input !== null) {
-          void this.handleInput(input).catch(() => undefined);
+          this.inputQueue = this.inputQueue.then(() =>
+            this.handleInput(input).catch(() => undefined),
+          );
         }
       }
     });
@@ -696,7 +763,20 @@ export class RemoteViewServer {
       return;
     }
     if (input.type === 'text') {
-      if (cdp) {
+      if (cdp && input.key !== undefined) {
+        // A typed character is replayed as its key's press, carrying the
+        // text, as a person's typing reaches the page: keydown, keypress,
+        // beforeinput, input, keyup. Pages that watch keys (a submit button
+        // enabled on keyup, a caps-lock hint) then see the typing.
+        const key = { key: input.key, code: input.code, windowsVirtualKeyCode: input.keyCode };
+        await dbg.sendCommand('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          text: input.text,
+          unmodifiedText: input.text,
+          ...key,
+        });
+        await dbg.sendCommand('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+      } else if (cdp) {
         await dbg.sendCommand('Input.insertText', { text: input.text });
       } else {
         await wc.insertText(input.text);
@@ -714,11 +794,19 @@ export class RemoteViewServer {
         key: input.key,
         code: input.code,
         windowsVirtualKeyCode: input.keyCode,
+        modifiers: input.modifiers ?? 0,
       });
     } else {
+      const bits = input.modifiers ?? 0;
+      const modifiers: ('alt' | 'control' | 'meta' | 'shift')[] = [];
+      if (bits & 1) modifiers.push('alt');
+      if (bits & 2) modifiers.push('control');
+      if (bits & 4) modifiers.push('meta');
+      if (bits & 8) modifiers.push('shift');
       wc.sendInputEvent({
         type: input.action === 'down' ? 'keyDown' : 'keyUp',
         keyCode: input.key,
+        modifiers,
       });
     }
   }

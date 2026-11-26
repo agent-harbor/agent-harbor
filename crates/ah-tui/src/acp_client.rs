@@ -2346,11 +2346,12 @@ impl DirectSocketWait {
         match &daemon {
             DaemonStartState::Running {
                 published: Some(published),
-            } if !published.task_manager_sock.as_deref().is_some_and(|served| {
+            } if !published.task_manager_socks().iter().any(|served| {
+                // Either socket of an `AH_HOME` daemon (AD-AREQ10).
                 ah_core::task_manager_wire::same_socket_path(served, socket)
             }) =>
             {
-                return waited_for(match &published.task_manager_sock {
+                return waited_for(match published.preferred_task_manager_sock() {
                     Some(served) => format!(
                         "the running daemon (pid {}) serves task-manager socket {} instead",
                         published.pid,

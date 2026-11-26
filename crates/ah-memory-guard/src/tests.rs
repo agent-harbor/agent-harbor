@@ -64,6 +64,26 @@ fn the_default_cap_is_a_quarter_of_the_memory_up_to_a_ceiling() {
 }
 
 #[test]
+fn a_component_ceiling_lowers_only_the_default() {
+    let memory = Some(31 * GIB);
+    // Unset: a quarter of the memory, at most the component's ceiling.
+    assert_eq!(
+        resolve_cap_up_to(None, memory, 2 * GIB),
+        (Some(2 * GIB), None)
+    );
+    assert_eq!(default_cap_up_to(4 * GIB, 2 * GIB), 4 * GIB / 100 * 25);
+    // Set: taken as it is, above the ceiling too.
+    assert_eq!(
+        resolve_cap_up_to(Some("6GiB"), memory, 2 * GIB),
+        (Some(6 * GIB), None)
+    );
+    assert_eq!(
+        resolve_cap_up_to(Some("off"), memory, 2 * GIB),
+        (None, None)
+    );
+}
+
+#[test]
 fn resolving_the_cap_reports_a_bad_setting_and_uses_the_default() {
     let memory = Some(16 * GIB);
     assert_eq!(
@@ -347,4 +367,96 @@ fn the_stop_is_not_sent_to_a_process_without_a_sigterm_handler() {
     if default {
         assert!(!request_stop_with_sigterm());
     }
+}
+
+const MB: u64 = 1_000_000;
+
+/// Runs a daemon's guard (cap 8 GiB, the daemon's growth limit) over
+/// `minutes` of simulated time, a check every 10 s, the footprint at each
+/// second given by `curve`. Returns the second at which the guard asked the
+/// process to stop, if it did, and the footprint then.
+fn simulate_daemon(minutes: u64, curve: impl Fn(u64) -> u64) -> Option<(u64, u64)> {
+    let footprint = Arc::new(AtomicU64::new(curve(0)));
+    let start = Instant::now();
+    let mut guard = MemoryGuard::new(
+        "daemon",
+        8 * GIB,
+        Duration::from_secs(10),
+        Duration::from_secs(60),
+        Box::new(Scripted(Arc::clone(&footprint))),
+    )
+    .with_growth_limit(GrowthLimit::for_component("daemon").unwrap(), start);
+    let stopped = Cell::new(false);
+    let stop = || {
+        stopped.set(true);
+        true
+    };
+    for second in (10..=minutes * 60).step_by(10) {
+        footprint.store(curve(second), Ordering::SeqCst);
+        guard.check_at(start + Duration::from_secs(second), &stop, &|| {});
+        if stopped.get() {
+            return Some((second, curve(second)));
+        }
+    }
+    None
+}
+
+/// A noise of ±30 MB, so a flat footprint is not perfectly flat.
+fn jitter(second: u64) -> u64 {
+    (second * 7919 % 61) * MB
+}
+
+/// The daemon measured on nixos-ci-bare-001 (2026-11-25, 165 wrappers, 112
+/// connections): 2.9 GB at 3 min while it read a 913 MB recording, 2.5 GB at
+/// 4 min, then flat at 2.53-2.74 GB. Two hours of it are not stopped.
+#[test]
+fn a_daemon_settled_after_its_start_up_is_not_stopped() {
+    let curve = |second: u64| match second {
+        0..=180 => 300 * MB + second * 2_600 * MB / 180,
+        181..=240 => 2_900 * MB,
+        _ => 2_530 * MB + jitter(second),
+    };
+    assert_eq!(simulate_daemon(120, curve), None);
+}
+
+/// One step that then stays flat (a client reading a long session once) is
+/// not a leak.
+#[test]
+fn one_step_that_stays_flat_is_not_stopped() {
+    let curve = |second: u64| {
+        let base = 2_700 * MB + jitter(second);
+        if second >= 41 * 60 {
+            base + 1_500 * MB
+        } else {
+            base
+        }
+    };
+    assert_eq!(simulate_daemon(180, curve), None);
+}
+
+/// A steady leak of 1 MB/s after the start-up is stopped within about two
+/// growth windows of the start-up's end, far below the cap.
+#[test]
+fn a_steady_leak_of_one_megabyte_a_second_is_stopped_below_the_cap() {
+    let curve = |second: u64| 2_700 * MB + second * MB + jitter(second);
+    let (second, footprint) = simulate_daemon(120, curve).expect("the leak is stopped");
+    assert!(second <= 36 * 60, "stopped only after {second} s");
+    assert!(
+        footprint < 8 * GIB,
+        "stopped at the cap ({footprint} bytes), not by its growth"
+    );
+}
+
+/// The steps of the leaking bare-001 daemon after a flat start: +1.7 GB and
+/// +1.3 GB 13 minutes apart (20:34 and 20:47, 2026-11-25), then more.
+#[test]
+fn repeated_steps_are_stopped_below_the_cap() {
+    let curve = |second: u64| {
+        let steps = [(40 * 60, 1_700), (53 * 60, 1_300), (64 * 60, 1_200)];
+        2_700 * MB
+            + jitter(second)
+            + steps.iter().filter(|(at, _)| second >= *at).map(|(_, mb)| mb * MB).sum::<u64>()
+    };
+    let (_, footprint) = simulate_daemon(120, curve).expect("the steps are stopped");
+    assert!(footprint < 8 * GIB, "stopped at the cap, not by its growth");
 }

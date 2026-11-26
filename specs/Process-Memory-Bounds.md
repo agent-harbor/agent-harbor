@@ -1,7 +1,8 @@
 # Process Memory Bounds
 
 > **Status:** areqs PMB-AREQ1..3 stated by the operator on 2026-11-23
-> (relayed from the operator-side managers with the AH-MEM-CAP brief).
+> (relayed from the operator-side managers with the AH-MEM-CAP brief);
+> PMB-AREQ4 relayed on 2026-11-25 with the placement brief.
 > Design: § [Bounded structures](#bounded-structures) ✓ terminal parser OSC
 > limit, ☐ per-command sets; § [The memory guard](#the-memory-guard) ✓
 > implemented for the agent wrappers, `ah agent record` and the daemon.
@@ -72,6 +73,26 @@ last line. A process that does not finish that stop within its grace period
 is exited without it (§ [Escalation](#escalation) step 3); what that can lose
 is stated there.
 
+### PMB-AREQ4: The kernel caps the daemon however it was started `[status:partial]`
+
+On Linux, the per-user daemon an `ah` command starts on demand (the
+`ah daemon serve --daemon-child` spawn, [Auto-Daemonization.md](Auto-Daemonization.md)
+AD-AREQ7) and the successor a hot upgrade starts
+([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md)) run in a cgroup of their
+own, never in their spawner's, and that cgroup carries a memory limit for the
+daemon. Where no systemd user manager answers, the spawn falls back to the
+detached child it starts today, and the guard (PMB-AREQ2) is the only cap.
+When several wrappers spawn at once, one daemon starts and the others use it.
+_Why:_ the operator's requirement after the bare-001 placement finding
+(2026-11-25): a daemon that an `ah claude` started stayed in that wrapper's
+20 GB transient scope, so no daemon cap applied there, and a daemon restarted
+under a capped scope lost the race to 58 wrappers that respawned it. On macOS
+launchd already places the daemon. _Observed by:_ the spawn test
+(§ [Key Integration Tests](#key-integration-tests)): the daemon an on-demand
+spawn starts has a `/proc/<pid>/cgroup` different from its spawner's, its
+unit's `MemoryMax` is the one § [Placement](#placement) gives, and with no user
+manager the daemon still starts.
+
 ## Bounded structures
 
 Serves: PMB-AREQ1.
@@ -138,6 +159,18 @@ block (at most 256 KiB decoded, as `ah_recorder::writer` cuts them) and one
 batch (`DirectUpstreamConfig::batch_records`, 256 records), whatever the
 recording's length; nothing is dropped.
 
+**The session's description.** Each pass also describes the session for its
+registration with the server. The description takes the session's record only
+(`SessionDetail::Registration` of `ah_rest_server::handlers::sessions::session_view`),
+never its history. It used to take the API's full view, whose prompt-cache
+warmth estimate reads the whole history the first time the tracker sees a
+session: on bare-001 (2026-11-25) every pass that found a 913 MB recording's
+estimate not yet installed decoded all of it, about 2 GB per decode, several at
+once on different threads. RSS rose in 2–3 GB steps to 10.2 GB in 30 min. The
+estimate itself reads one history per session at a time
+(`CacheWarmthTracker::session_warmth`): a caller that finds a read under way
+answers without an estimate rather than starting another.
+
 ### Other structures
 
 The live terminal model keeps at most `LIVE_SCROLLBACK_LINES` (10 000) lines
@@ -182,12 +215,12 @@ reported once, and the process is unguarded until it succeeds again.
 `AH_MEMORY_CAP_AGENT_LAUNCHER`, `AH_MEMORY_CAP_DAEMON`) sets one component's
 cap, `AH_MEMORY_CAP` every other's:
 
-| Value                               | Cap                                                   |
-| ----------------------------------- | ----------------------------------------------------- |
-| unset                               | the smaller of 25 % of the available memory and 8 GiB |
-| `<n>`, `<n>KiB`, `<n>MiB`, `<n>GiB` | that many bytes                                       |
-| `<p>%`                              | `p` % of the available memory                         |
-| `off`                               | no guard                                              |
+| Value                               | Cap                                                                                |
+| ----------------------------------- | ---------------------------------------------------------------------------------- |
+| unset                               | the smaller of 25 % of the available memory and 8 GiB (the daemon: at least 4 GiB) |
+| `<n>`, `<n>KiB`, `<n>MiB`, `<n>GiB` | that many bytes                                                                    |
+| `<p>%`                              | `p` % of the available memory                                                      |
+| `off`                               | no guard                                                                           |
 
 The available memory is the host's `MemTotal`, or the lowest `memory.max` of
 the process's cgroup (v2) and its ancestors when that is lower, so that a
@@ -195,6 +228,15 @@ process in a memory-limited unit or container is stopped by its guard before
 the cgroup's OOM killer. A value that does not parse is reported once and the
 default applies. The wrappers and the daemon measured on bare-004 run at
 0.1–0.8 GB, so the default leaves an order of magnitude of headroom.
+
+The daemon's default is never below 4 GiB, and a growth limit stops it long
+before its cap (§ [Growth](#growth)). A 2 GiB default (2026-11-24, after a
+daemon on the 30 GB xps-nixos wedged it at 6.7 GB) was too low: a daemon that
+has read one long recording whole holds about 2.6 GB from its first minutes
+and stays there (nixos-ci-bare-001, 2026-11-25: a 913 MB recording, 165
+wrappers, flat at 2.53–2.74 GB for 40 min), so it would have been stopped at
+start-up and started again by the next `ah` command, in a loop. A daemon of a
+host without such recordings stays under 0.8 GB.
 
 The cap is per process: it stops one runaway process, which is the failure
 seen in the field. It does not bound the sum of several guarded processes;
@@ -205,6 +247,31 @@ needed more; a host-wide budget would be a design of its own.
 overrides it, for tests) on a thread of its own, so a stalled event loop does
 not stop it. A check reads one small procfs file; at that rate it costs
 microseconds per minute.
+
+### Growth
+
+Serves: PMB-AREQ2.
+
+A cap high enough for a process's legitimate peaks stops a leak late, so the
+daemon's guard also stops it on sustained growth below the cap
+(`ah_memory_guard::GrowthLimit::for_component`):
+
+- **Start-up.** No growth is judged in the first 15 minutes: the daemon reads
+  its state and makes its first passes then.
+- **Windows.** After it, the footprint is compared over consecutive 10-minute
+  windows. A window that grew more than 1 GiB/h (about 170 MiB) counts.
+- **Stop.** Two consecutive windows that count stop the process as the cap
+  does (§ [Escalation](#escalation): shed, `SIGTERM`, a forced exit after the
+  grace period), with the growth in the log line. One step that then stays
+  flat, such as a client reading a long session once, does not.
+- **Observed by.** The guard's tests run it over simulated hours: the
+  bare-001 start-up (2.9 GB at 3 min, then flat) is never stopped, nor is one
+  1.5 GB step; a steady 1 MB/s leak is stopped at 35 minutes, at about
+  4.8 GB, and the bare-001 steps (+1.7 GB and +1.3 GB 13 minutes apart) after
+  the second, both below the cap.
+
+The wrappers have no growth limit: their footprint follows the agent's
+transcript, which grows for as long as the session does.
 
 ### Escalation
 
@@ -238,6 +305,48 @@ microseconds per minute.
 **Transcript.** The agent's conversation transcript is the agent's own file,
 written as it goes, so stopping the agent with `SIGTERM` leaves it complete;
 the AH recording is finished by the normal stop path (PMB-AREQ3).
+
+### Placement
+
+Serves: PMB-AREQ4.
+
+On Linux the daemon's spawner starts it as a transient user service
+(`systemd-run --user`, `ah_server::spawn::spawn_in_user_unit`, the primitive
+the hot upgrade's runner start already uses), so the user manager is its
+parent and its cgroup is its unit's own. This is the parenting model
+[Live-Upgrades.md](Live-Upgrades.md) § Who starts the runner already gives the
+daemon on such a host; the runners a session needs are units of their own
+there, so the daemon's limit never covers an agent's processes:
+
+- **One unit per spawn.** The unit is named for the daemon's PID file and the
+  spawn (`ah-daemon-<hash of the PID-file path>-<spawner pid>`). A
+  predecessor and its successor overlap during a hot upgrade, so the name
+  cannot be one per daemon. Which spawner starts the daemon is decided as
+  before, by the per-PID-file spawn lock and the daemon's instance lock;
+  systemd's unit names play no part in it.
+- **The limit.** The spawner resolves the daemon's cap as the guard would for
+  the daemon, from its own view of the host, and passes it to the daemon as
+  `AH_MEMORY_CAP_DAEMON=<bytes>`, replacing what the operator set (a
+  percentage would otherwise be taken of the unit's own limit). The unit
+  gets `MemoryMax` of the cap plus a quarter, and `MemorySwapMax=0`. The
+  explicit value matters: the guard's default is a share of the lowest
+  `memory.max` on the process's cgroup path, and inside its own unit that is
+  the unit's limit, so the daemon would otherwise set its own cap to a
+  quarter of it. The quarter above the cap leaves the guard room to shed and
+  exit first (§ [Escalation](#escalation)); the kernel is the backstop.
+  `AH_MEMORY_CAP_DAEMON=off` starts the unit without a memory limit.
+- **Fallback.** When `systemd-run --user` cannot start the unit (no user
+  manager, no `systemd-run`, a non-systemd host), the spawn is the detached
+  child of today, in the spawner's cgroup, and the spawner logs once why.
+- **Choosing.** `AH_DAEMON_PLACEMENT` in the spawner's environment: `auto`
+  (the default) tries the unit and falls back, `unit` fails the spawn when
+  the unit cannot be started, `detached` never starts one.
+- **The successor.** The hot upgrade's successor
+  (`spawn_activation_successor`) still starts in its coordinator's cgroup:
+  ☐ it is to be placed the same way.
+- **Readiness.** The readiness pipe a detached child inherits does not cross
+  `systemd-run`, so a spawner that started a unit waits for the PID file and
+  the control socket, as it already does when the pipe cannot be created.
 
 ## Implementation
 

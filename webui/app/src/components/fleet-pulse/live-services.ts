@@ -38,9 +38,17 @@ import {
   type FleetGap,
   type RemedySummary,
   type SummaryRange,
+  type OperatorAttention,
+  type PoliciesCodified,
+  type GitActivity,
+  type ModelUsage,
+  type TokensByModel,
+  type ResponseHistogram,
+  type SessionsBreakdown,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
 
 import type { ExecutorCpu } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-profile';
+import type { CpuStat } from '@agent-harbor/webui-shared/lib/fleet-summary/cpu-series';
 
 import { useInbox } from '../../contexts/InboxContext';
 import { usePlatform } from '../../contexts/PlatformContext';
@@ -146,6 +154,14 @@ export function acceptExecutors(body: unknown): ExecutorCpuSeries[] | null {
         t: ms(r['at']),
         v: typeof r['busy_cores'] === 'number' && cores > 0 ? r['busy_cores'] / cores : null,
       })),
+      // The load: the busy share plus the pressure the cores could not serve.
+      load: rows.map(r => ({
+        t: ms(r['at']),
+        v:
+          typeof r['busy_cores'] === 'number' && cores > 0
+            ? r['busy_cores'] / cores + (typeof r['pressure'] === 'number' ? r['pressure'] : 0)
+            : null,
+      })),
       sessions: rows.map(r => ({
         t: ms(r['at']),
         v: typeof r['sessions'] === 'number' ? r['sessions'] : null,
@@ -232,6 +248,144 @@ export function acceptExecutorCpu(body: unknown): ExecutorCpu[] | null {
         psi_cpu_some: num(e['psi_cpu_some']),
         steal: num(e['steal']),
         online: e['online'] !== false,
+      },
+    ];
+  });
+}
+
+/** Accepts G8's attention steps (Fleet-Summary.md § Data sources, the fixtures' shape). */
+export function acceptAttention(body: unknown): OperatorAttention | null {
+  if (!isObject(body) || !Array.isArray(body['steps'])) return null;
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const nOrNull = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    step_seconds: n(body['step_seconds']) || 3600,
+    steps: (body['steps'] as unknown[]).filter(isObject).map(step => ({
+      t: ms(step['at']),
+      surfaces: (Array.isArray(step['surfaces']) ? (step['surfaces'] as unknown[]) : [])
+        .filter(isObject)
+        .map(x => {
+          const chars = isObject(x['input_characters']) ? x['input_characters'] : {};
+          const read = isObject(x['read_words_estimated']) ? x['read_words_estimated'] : {};
+          const events = isObject(x['input_events']) ? x['input_events'] : {};
+          return {
+            surface: String(x['surface'] ?? 'other'),
+            front_end: String(x['front_end'] ?? ''),
+            active_seconds: n(x['active_seconds']),
+            input_characters: {
+              typed: n(chars['typed']),
+              dictated: n(chars['dictated']),
+              pasted: n(chars['pasted']),
+            },
+            words_spoken: n(x['words_spoken']),
+            input_events: Object.fromEntries(Object.entries(events).map(([k, v]) => [k, n(v)])),
+            read_words_estimated: {
+              viewport: nOrNull(read['viewport']),
+              gaze: nOrNull(read['gaze']),
+            },
+          };
+        }),
+    })),
+  };
+}
+
+/** Accepts G10: `{"models": [...]}`. */
+export function acceptByModel(body: unknown): TokensByModel | null {
+  if (!isObject(body) || !Array.isArray(body['models'])) return null;
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const models: ModelUsage[] = (body['models'] as unknown[]).filter(isObject).map(m => ({
+    model: String(m['model'] ?? ''),
+    provider: String(m['provider'] ?? ''),
+    billing: m['billing'] === 'api' ? 'api' : 'subscription',
+    tokens_per_sec_now: n(m['tokens_per_sec_now']),
+    input_tokens: n(m['input_tokens']),
+    output_tokens: n(m['output_tokens']),
+    cache_read_tokens: n(m['cache_read_tokens']),
+    cache_write_tokens: n(m['cache_write_tokens']),
+    api_rate_equivalent_usd:
+      typeof m['api_rate_equivalent_usd'] === 'number' ? m['api_rate_equivalent_usd'] : null,
+  }));
+  const cost = body['subscription_cost_usd'];
+  return { models, subscription_cost_usd: typeof cost === 'number' ? cost : null };
+}
+
+/** Accepts G11: `{"groups": [{"project", "agent", "working", "waiting"}]}`. */
+export function acceptBreakdown(body: unknown): SessionsBreakdown | null {
+  if (!isObject(body) || !Array.isArray(body['groups'])) return null;
+  return {
+    groups: (body['groups'] as unknown[]).filter(isObject).map(g => ({
+      project: String(g['project'] ?? ''),
+      agent: String(g['agent'] ?? ''),
+      working: Number(g['working'] ?? 0),
+      waiting: Number(g['waiting'] ?? 0),
+    })),
+  };
+}
+
+/** Accepts G12: `{"window_seconds", "buckets": [{"le", "count"}]}`. */
+export function acceptHistogram(body: unknown): ResponseHistogram | null {
+  if (!isObject(body) || !Array.isArray(body['buckets'])) return null;
+  return {
+    window_seconds: Number(body['window_seconds'] ?? 0),
+    buckets: (body['buckets'] as unknown[]).filter(isObject).map(b => ({
+      le: typeof b['le'] === 'number' ? b['le'] : null,
+      count: Number(b['count'] ?? 0),
+    })),
+  };
+}
+
+/** Accepts G13: `{"repositories": [{"repository", "commits", "by_language": [...]}]}`. */
+export function acceptGit(body: unknown): GitActivity | null {
+  if (!isObject(body) || !Array.isArray(body['repositories'])) return null;
+  return {
+    repositories: (body['repositories'] as unknown[]).filter(isObject).map(r => ({
+      repository: String(r['repository'] ?? ''),
+      commits: Number(r['commits'] ?? 0),
+      by_language: (Array.isArray(r['by_language']) ? (r['by_language'] as unknown[]) : [])
+        .filter(isObject)
+        .map(l => ({
+          language: String(l['language'] ?? ''),
+          added: Number(l['added'] ?? 0),
+          edited: Number(l['edited'] ?? 0),
+          removed: Number(l['removed'] ?? 0),
+        })),
+    })),
+  };
+}
+
+/** Accepts G9's count of codified policies. */
+export function acceptPolicies(body: unknown): PoliciesCodified | null {
+  if (!isObject(body) || typeof body['count'] !== 'number') return null;
+  const by = isObject(body['by_destination']) ? body['by_destination'] : {};
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  return {
+    count: body['count'],
+    by_destination: {
+      behavior_file: n(by['behavior_file']),
+      spec: n(by['spec']),
+      knowledge_base: n(by['knowledge_base']),
+    },
+  };
+}
+
+/** Accepts the fleet's CPU over time (Fleet-Summary.md § Data sources, G4). */
+export function acceptCpuHistory(body: unknown): CpuStat[] | null {
+  if (!isObject(body) || !Array.isArray(body['steps'])) return null;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return (body['steps'] as unknown[]).filter(isObject).flatMap(s => {
+    const t = ms(s['at']);
+    const online = num(s['online']);
+    const total = num(s['total']);
+    if (!Number.isFinite(t) || online === null || total === null) return [];
+    return [
+      {
+        t,
+        online,
+        total,
+        mean: num(s['mean']),
+        min: num(s['min']),
+        max: num(s['max']),
+        overloaded: num(s['overloaded']) ?? 0,
       },
     ];
   });
@@ -350,7 +504,7 @@ export function createLiveFleetPulseServices(
     const params = new URLSearchParams({
       from: iso(to - RANGE_MS[range]),
       to: iso(to),
-      step: range === '1h' ? '60s' : range === '24h' ? '5m' : '1h',
+      step: range === '1h' ? '60s' : range === '24h' ? '5m' : range === '7d' ? '1h' : '6h',
       pool: 'any',
     });
     if (detail) params.set('detail', detail);
@@ -453,7 +607,7 @@ export function createLiveFleetPulseServices(
         `/api/v1/inbox/response-times/history?${new URLSearchParams({
           from: iso(to - RANGE_MS[range]),
           to: iso(to),
-          step: range === '1h' ? '5m' : range === '24h' ? '1h' : '6h',
+          step: range === '1h' ? '5m' : range === '24h' || range === '7d' ? '1h' : '6h',
         })}`,
         'operator-history',
         acceptOperatorHistory,
@@ -474,6 +628,76 @@ export function createLiveFleetPulseServices(
     },
     executorCpu: () =>
       readJson(fetchImpl, '/api/v1/fleet/executors/cpu', 'executor-cpu', acceptExecutorCpu),
+    operatorAttention: (from, to) =>
+      readJson(
+        fetchImpl,
+        `/api/v1/operator/attention?${new URLSearchParams({ from: iso(from), to: iso(to), step: '1h' })}`,
+        'attention',
+        acceptAttention,
+      ),
+    acceptRemedy: async remedy => {
+      if (!hasWindow()) return { state: 'loading' };
+      const path = `/api/v1/fleet/remedies/${encodeURIComponent(remedy.id)}/accept`;
+      try {
+        const response = await fetchImpl(path, {
+          method: 'POST',
+          headers: { accept: 'application/json', 'content-type': 'application/json' },
+          body: JSON.stringify({ option: 0 }),
+        });
+        if (notServed(response.status) || response.status === 401 || response.status === 403)
+          return { state: 'unavailable', gap: 'remedies' };
+        if (!response.ok)
+          return { state: 'error', message: `POST ${path} failed with ${response.status}` };
+        const body: unknown = await response.json();
+        const href =
+          isObject(body) && typeof body['href'] === 'string' ? body['href'] : remedy.href;
+        return { state: 'ready', value: { href }, asOf: Date.now() };
+      } catch (error) {
+        return { state: 'error', message: error instanceof Error ? error.message : String(error) };
+      }
+    },
+    tokensByModel: (from, to) =>
+      readJson(
+        fetchImpl,
+        `/api/v1/metrics/tokens/by-model?${new URLSearchParams({ from: iso(from), to: iso(to) })}`,
+        'by-model',
+        acceptByModel,
+      ),
+    sessionsBreakdown: () =>
+      readJson(
+        fetchImpl,
+        '/api/v1/sessions/breakdown?group_by=project,agent',
+        'sessions-breakdown',
+        acceptBreakdown,
+      ),
+    responseHistogram: range =>
+      readJson(
+        fetchImpl,
+        `/api/v1/inbox/response-times/histogram?window=${range}`,
+        'response-histogram',
+        acceptHistogram,
+      ),
+    gitActivity: (from, to) =>
+      readJson(
+        fetchImpl,
+        `/api/v1/operator/git-activity?${new URLSearchParams({ from: iso(from), to: iso(to) })}`,
+        'git-activity',
+        acceptGit,
+      ),
+    policiesCodified: (from, to) =>
+      readJson(
+        fetchImpl,
+        `/api/v1/operator/policies/codified?${new URLSearchParams({ from: iso(from), to: iso(to) })}`,
+        'policies',
+        acceptPolicies,
+      ),
+    executorCpuHistory: (from, to) =>
+      readJson(
+        fetchImpl,
+        `/api/v1/fleet/executors/cpu/history?${new URLSearchParams({ from: iso(from), to: iso(to), step: '60s' })}`,
+        'executor-cpu-history',
+        acceptCpuHistory,
+      ),
     navigate,
     pollMs: FLEET_POLL_MS,
   };

@@ -20,8 +20,12 @@
 
 import { AH_DOT_RADIUS_RATIO, AH_LOGO_DOTS } from './tray-activity';
 
-/** The WebUI's page colour in its default (dark) theme, `--surface-page` in webui/app/src/app.css. */
-export const LOADING_PAGE_BACKGROUND = '#05070d';
+/**
+ * The WebUI's page colour in its default theme on a dark OS: Graphite, what
+ * `system` shows there (Themes.md THM-5a), `--surface-page` in
+ * webui/app/src/app.css.
+ */
+export const LOADING_PAGE_BACKGROUND = '#181818';
 
 /** The status line while `ah webui` starts. */
 export const LOADING_STATUS_STARTING = 'Starting Agent Harbor…';

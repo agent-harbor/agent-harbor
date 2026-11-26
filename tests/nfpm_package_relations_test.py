@@ -16,6 +16,17 @@ bpp-answers-2026-11-21d.md, amended: agent-harbor-cli removed at once):
 - the system dependencies in tiers: tmux and the Electron runtime libraries
   hard, the desktop-automation stack, nodejs and chromium soft (`Recommends`),
   hard on Arch (nFPM writes no optdepends), and neither in the apk;
+- chromium is recommended where it is a real package (Debian, Fedora), and
+  not on Ubuntu, whose `chromium` is only the unversioned Provides of the
+  snap transitional `chromium-browser` (operator decision H3 (a), Zahary
+  Karadjov, 2026-11-25). The one .deb serves both, so its Recommends is the
+  versioned `chromium (>= 1)`: a relation with a version is satisfied only by
+  a real package or a versioned Provides (Debian Policy § 7.5,
+  https://www.debian.org/doc/debian-policy/ch-relationships.html#virtual-packages-provides),
+  so apt skips it on Ubuntu. With AH_NFPM_CHROMIUM_APT_TEST=1, docker and
+  network, ChromiumRecommendsAptTest resolves the real packages with the real
+  apt against the real ubuntu:24.04 and debian:12 archives (simulated, nothing
+  is installed);
 - the relations that move a host from an earlier package by an upgrade, not a
   removal:
 
@@ -252,6 +263,14 @@ class PackageRelationsTest(unittest.TestCase):
                     self.assertEqual(stack & hard, set(), "a desktop-stack package is a hard dependency")
                     self.assertNotIn("fuse3", hard, "fuse3 comes through agent-harbor-fs")
 
+    def test_chromium_is_recommended_only_as_a_real_package_on_debian(self) -> None:
+        recommended = [item for item in deb_field(self.packages[(FULL, "deb")], "Recommends")
+                       if names([item]) == ["chromium"]]
+        self.assertEqual(recommended, ["chromium (>= 1)"],
+                         "the .deb must recommend a real chromium, which Ubuntu's snap transitional cannot satisfy")
+        # The RPM keeps Fedora's real chromium package, unversioned.
+        self.assertIn("chromium", rpm_tag(self.packages[(FULL, "rpm")], "--recommends"))
+
     def test_the_apk_declares_no_gui_library_or_desktop_stack(self) -> None:
         hard = set(names(depends("apk", self.packages[(FULL, "apk")])))
         self.assertEqual(hard, {"tmux", FS, AI_TOOLS})
@@ -318,6 +337,48 @@ class UpgradeContainerTest(unittest.TestCase):
                         container.sh("test -x /usr/bin/ah && test -x /usr/bin/agentharborfs-fuse"
                                      " && test -e /usr/lib/agent-harbor/pkg/0.6.18/bin/agentharborfs-fuse")
                         container.sh(f"test -f {LOGIN_UNIT}")
+
+
+
+@unittest.skipUnless(os.environ.get("AH_NFPM_CHROMIUM_APT_TEST") == "1",
+                     "set AH_NFPM_CHROMIUM_APT_TEST=1 (docker and network) to resolve chromium with the real apt")
+class ChromiumRecommendsAptTest(unittest.TestCase):
+    """H3 (a): apt installs Debian's chromium by default, and nothing of the snap on Ubuntu 24.04.
+
+    The packages are the configs' own, with their real dependencies, resolved by
+    `apt-get install -s` (a simulation: nothing is downloaded or installed)
+    against each distribution's archive after `apt-get update`.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        require_tools("nfpm", "docker")
+        cls.work = Path(tempfile.mkdtemp(prefix="nfpm-chromium-apt-"))
+        variables = stage(cls.work / "stage")
+        for name in NAMES:
+            build(expand((ROOT / f"packaging/nfpm/{name}.yaml").read_text(), variables), "deb", cls.work / "p" / name)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.work, ignore_errors=True)
+
+    def simulate(self, image: str) -> set[str]:
+        """The names apt would install with agent-harbor on `image`."""
+        with Container(image, {self.work / "p": "/p"}, network=True) as container:
+            container.sh("apt-get update -qq", timeout=600)
+            result = container.sh("apt-get install -s -y /p/*/*.deb", timeout=600)
+        return {line.split()[1] for line in result.stdout.splitlines() if line.startswith("Inst ")}
+
+    def test_ubuntu_gets_no_snap(self) -> None:
+        installed = self.simulate("ubuntu:24.04")
+        self.assertIn(FULL, installed)
+        self.assertIn("sway", installed, "the other Recommends are still installed")
+        self.assertEqual(installed & {"chromium", "chromium-browser", "snapd"}, set())
+
+    def test_debian_gets_its_chromium(self) -> None:
+        installed = self.simulate("debian:12")
+        self.assertIn(FULL, installed)
+        self.assertIn("chromium", installed)
 
 
 if __name__ == "__main__":
