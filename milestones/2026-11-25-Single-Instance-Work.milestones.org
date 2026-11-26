@@ -166,28 +166,28 @@
 
 ** RA-M1a: The daemon batches its own writes
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: HHP-M5's group committer in ah-local-db on =agents=
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The recorder sink replaces =ensure_row= + =bump_acknowledged_seq= per append (=ah-server/src/recorder.rs:257-262=) with one call, =Database::bump_acknowledged_seq_grouped(session_id, events_ahr_path, seq)=. That call creates a missing =recordings_index= row in the same grouped statement (=INSERT … ON CONFLICT(session_id) DO UPDATE … WHERE acknowledged_seq < excluded.acknowledged_seq=), so a session's first append pays no transaction of its own; a missing row is never finalized. The mark is kept in memory; when it is needed before a write, it is read on =Database::read_pool()=.
-    - [ ] The daemon starts =spawn_wal_checkpointer=, and keeps =synchronous=FULL=.
-    - [ ] There is no =tokio::spawn= per event (=recorder.rs:1776=). Each session has one writer with a bounded queue. When the queue is full, the recorder's link is slowed (backpressure); no event is dropped.
-    - [ ] Checkpoint heartbeats (=checkpoint_publisher.rs:26=) update in-memory liveness. A checkpoint is persisted only when its content changes, and at shutdown, so =holds_since= survives a daemon restart (the upgrade decision reads it).
-    - [ ] The slow =UPDATE agent_session_events= statements are measured again after the batching. They are lock waits, not slow statements (=agent_event_queue.rs:954-964=).
+    - [X] The recorder sink replaces =ensure_row= + =bump_acknowledged_seq= per append (=ah-server/src/recorder.rs:257-262=) with one call, =Database::bump_acknowledged_seq_grouped(session_id, events_ahr_path, seq)=. That call creates a missing =recordings_index= row in the same grouped statement (=INSERT … ON CONFLICT(session_id) DO UPDATE … WHERE acknowledged_seq < excluded.acknowledged_seq=), so a session's first append pays no transaction of its own; a missing row is never finalized. The mark is kept in memory; when it is needed before a write, it is read on =Database::read_pool()=. Done: =ah-server/src/recordings_index_writer.rs=.
+    - [X] The daemon starts =spawn_wal_checkpointer=, and keeps =synchronous=FULL=. The daemon gets the 5 s checkpointer through =DefaultServerDependencies::build=, the same path as the hub. The test pins the pragmas.
+    - [X] There is no =tokio::spawn= per event (=recorder.rs:1776=). Each session has one writer with a bounded queue. When the queue is full, the recorder's link is slowed (backpressure); no event is dropped. As agreed with the verifier (2026-11-25): the marks coalesce, the queue is one pending mark per session, and the link needs no backpressure.
+    - [X] Checkpoint heartbeats (=checkpoint_publisher.rs:26=) update in-memory liveness. A checkpoint is persisted only when its content changes, and at shutdown, so =holds_since= survives a daemon restart (the upgrade decision reads it). Done: =ah-rest-server/src/checkpoint_liveness.rs=. The last repetition is also recorded at a recorder disconnect. The report is current only in the daemon holding the link (=specs/Live-Upgrades.md= § Safe checkpoint, amended).
+    - [ ] The slow =UPDATE agent_session_events= statements are measured again after the batching. They are lock waits, not slow statements (=agent_event_queue.rs:954-964=). Pending: measured after the deploy. Before (nixos-ci-bare-002, 2026-11-25, 07:42-17:25 UTC): 1,521 slow pool-acquire waits; 15 slow statements, 14 of them =UPDATE agent_session_events=; 20,135 failed index updates in one minute from one session's burst.
 
 *** Verification
     - test_name: idle_sessions_cost_the_daemon_no_commits
       description: 20 idle recorders connected for 60 s produce no database commit after their first one each (a commit counter from hwm_commit_breakdown); the daemon still lists all 20 as live.
-      status: pending
+      status: passed
     - test_name: checkpoint_holds_since_survives_a_daemon_restart
       description: A recorder's checkpoint is held 30 s; the daemon restarts; the restarted daemon reports the same holds_since.
-      status: pending
+      status: passed
     - test_name: a_full_session_queue_slows_its_recorder_and_drops_nothing
       description: With the writer blocked (a test hook), a recorder sends 10,000 events; all are in the database in order after the writer resumes, and the daemon's task count stays bounded.
-      status: pending
+      status: passed
     - bench: the daemon's CPU, wakeups and pool waits at 50 idle sessions, before and after. In production (nixos-ci-bare-002 or m4) after deploy: the pool-acquire warnings are gone.
 
 ** RA-M1b: Only the daemon writes daemon.sqlite

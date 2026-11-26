@@ -6283,7 +6283,8 @@ pub(crate) fn agent_exec_dirs(agent: ah_domain_types::AgentSoftware) -> Vec<Path
 #[cfg(target_os = "macos")]
 pub(crate) fn agent_harbor_hidden_state_paths(databases: &[PathBuf]) -> Vec<PathBuf> {
     use ah_domain_types::agent_harbor_state::{
-        entries_of_state_root, host_agent_harbor_sensitive_paths,
+        StatePlatform, daemon_endpoints_of_state_root, entries_of_state_root,
+        host_agent_harbor_sensitive_paths,
     };
     let mut named = host_agent_harbor_sensitive_paths();
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -6301,6 +6302,9 @@ pub(crate) fn agent_harbor_hidden_state_paths(databases: &[PathBuf]) -> Vec<Path
     }
     for root in &roots {
         named.extend(entries_of_state_root(root));
+        // The daemon's control and ACP sockets and PID file (SDS1, note of
+        // 2026-11-25).
+        named.extend(daemon_endpoints_of_state_root(StatePlatform::MacOs, root));
     }
     let mut out: Vec<PathBuf> = Vec::new();
     for path in named.into_iter().filter(|path| path.is_absolute()) {

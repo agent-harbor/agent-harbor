@@ -34,7 +34,9 @@ mod hosted_pg_hub;
 #[path = "common/manager_hub.rs"]
 mod manager_hub;
 
-use manager_hub::{DUE, Findings, run_large};
+use manager_hub::{
+    DUE, Findings, Hub, HubSpec, Shape, commit_journal_entry, default_org, run_large,
+};
 
 /// FM-AREQ51, "Any server": a hub in multi-tenant mode on the PostgreSQL
 /// backend installs the Manager for a tenant and reports it in
@@ -96,7 +98,7 @@ fn manager_installs_on_a_postgresql_backed_multi_tenant_hub() {
 /// it through is the session's prompt, and each tenant's session carries its
 /// own tenant's conversation only (below). A per-tenant journal location is
 /// the seam FM22's tenant-scoping commit adds; its own check follows it
-/// (`a_tenants_manager_is_seeded_from_its_own_journal`, to be added then).
+/// (`a_tenants_manager_is_seeded_from_its_own_journal`).
 #[test]
 fn a_tenant_cannot_see_another_tenants_manager() {
     run_large("manager-tenants-pg", || async {
@@ -230,6 +232,104 @@ fn a_tenant_cannot_see_another_tenants_manager() {
                 .all(|id| !ids_a.contains(&id)),
             || "a Manager session is listed by both tenants".to_string(),
         );
+        findings.finish();
+    });
+}
+
+/// The journal entry the default organization's workspace holds
+/// (`common/manager_hub.rs` `journal_workspace` callers).
+const DEFAULT_JOURNAL_MARKER: &str = "The release train left on time";
+
+/// The prompt of the Manager session that answers the conversation turn
+/// carrying `turn_marker` as `org`: the seed (the journal's entries) then the
+/// event, as the host hands them to the agent.
+async fn session_prompt(hub: &Hub, org: &str, turn_marker: &str) -> Option<String> {
+    hub.manager_sessions_within(org, 1, DUE)
+        .await
+        .iter()
+        .filter_map(|s| s["task"]["prompt"].as_str())
+        .find(|p| p.contains(turn_marker))
+        .map(str::to_string)
+}
+
+/// FM-AREQ51, "Any server" (the seed): a tenant's Manager session is seeded
+/// from the journal under that tenant's own feed state
+/// (`<feed_state>/<tenant>/journal`), never another tenant's and never the
+/// default organization's.
+///
+/// Each tenant's journal gets an entry with a marker of its own before the
+/// tenant posts a turn; the Manager session's prompt (the seed the host
+/// hands the agent) must hold that tenant's marker, and neither the other
+/// tenant's nor the default organization's.
+///
+/// Negative control: on a self-hosted (single-user) server the default
+/// organization's journal still seeds the default tenant's Manager.
+#[test]
+fn a_tenants_manager_is_seeded_from_its_own_journal() {
+    run_large("manager-seed-tenants-pg", || async {
+        let mut findings = Findings::default();
+        let journal_a = format!("JOURNAL-ALPHA-{}", uuid::Uuid::new_v4().simple());
+        let journal_b = format!("JOURNAL-BRAVO-{}", uuid::Uuid::new_v4().simple());
+        let turn_a = format!("TURN-ALPHA-{}", uuid::Uuid::new_v4().simple());
+        let turn_b = format!("TURN-BRAVO-{}", uuid::Uuid::new_v4().simple());
+        {
+            let (hub, tenants) = hosted_pg_hub::start(2, true).await;
+            let tenant_a = tenants[0].org_id.clone();
+            let tenant_b = tenants[1].org_id.clone();
+            let feed_state = hub.feed_state.clone().expect("the hub has a Manager");
+            // A tenant's Manager, and with it its journal, exists once the
+            // tenant needs it.
+            for org in [&tenant_a, &tenant_b] {
+                assert_eq!(hub.manager_state(org).await, "running");
+            }
+            for (org, name, marker) in [
+                (&tenant_a, "alpha", &journal_a),
+                (&tenant_b, "bravo", &journal_b),
+            ] {
+                let journal = feed_state.join(org).join("journal");
+                assert!(
+                    journal.join(".git").exists(),
+                    "tenant {org}'s journal is a repository of its own at {}",
+                    journal.display()
+                );
+                commit_journal_entry(&journal, name, &format!("* {marker}\n"));
+            }
+            hub.start_conversation(&tenant_a, &format!("{turn_a}: where are we?")).await;
+            hub.start_conversation(&tenant_b, &format!("{turn_b}: where are we?")).await;
+            for (label, org, turn, own, other) in [
+                ("A", &tenant_a, &turn_a, &journal_a, &journal_b),
+                ("B", &tenant_b, &turn_b, &journal_b, &journal_a),
+            ] {
+                let Some(prompt) = session_prompt(&hub, org, turn).await else {
+                    findings.note(format!(
+                        "tenant {label} has no Manager session for its turn"
+                    ));
+                    continue;
+                };
+                findings.check(prompt.contains(own.as_str()), || {
+                    format!("tenant {label}'s seed lacks its own journal entry {own}")
+                });
+                findings.check(!prompt.contains(other.as_str()), || {
+                    format!("tenant {label}'s seed holds the other tenant's journal entry {other}")
+                });
+                findings.check(!prompt.contains(DEFAULT_JOURNAL_MARKER), || {
+                    format!("tenant {label}'s seed holds the default organization's journal")
+                });
+            }
+        }
+
+        // The negative control: the default tenant's journal seeds the
+        // default tenant's Manager.
+        let hub = Hub::start(HubSpec::new(Shape::SingleUser)).await;
+        let org = default_org();
+        let turn = format!("TURN-DEFAULT-{}", uuid::Uuid::new_v4().simple());
+        hub.start_conversation(org, &format!("{turn}: where are we?")).await;
+        match session_prompt(&hub, org, &turn).await {
+            Some(prompt) => findings.check(prompt.contains(DEFAULT_JOURNAL_MARKER), || {
+                "the default tenant's seed lacks the default journal's entry".to_string()
+            }),
+            None => findings.note("the default tenant has no Manager session".to_string()),
+        }
         findings.finish();
     });
 }

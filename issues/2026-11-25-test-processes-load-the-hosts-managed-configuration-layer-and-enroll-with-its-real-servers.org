@@ -1,0 +1,50 @@
+#+TITLE: Test processes load the host's managed configuration layer, and a test daemon enrolls with the real server it declares
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor origin/agents cee715691c, on a NixOS host whose agent-harbor module writes =/etc/agent-harbor/users/<account>.toml=
+  :area: [[file:../specs/Configuration.md][Configuration.md]] § "The managed layer"; [[file:../specs/Local-State-Channels.md][Local-State-Channels.md]] § "Test processes"; =crates/config-core/src/paths.rs= (=managed_config_path=); =scripts/run-test-suite.sh=
+  :END:
+
+* Observed
+
+  - The host's NixOS module wrote =/etc/agent-harbor/users/<account>.toml=
+    with a real =[servers.<name>]= entry: a tailnet URL, an inline
+    =api_key= and =enroll = true=.
+  - =managed_config_path= takes that file whenever =AH_MANAGED_CONFIG= is
+    unset, from the real system path and the account's login name. Nothing
+    in a test environment moves it: not =HOME=, not =AH_HOME=, not
+    =_AH_TEST_HOME=, not =XDG_CONFIG_HOME=, and not =run-test-suite.sh=.
+  - In =fleet_credentials_m7= =e2e_pulled_account_launches_with_host_home=
+    (before the harness pinned =AH_MANAGED_CONFIG=), the second device's
+    =ah daemon serve= logged
+    =signed in with the declared API key ... catalog_name=<the host's entry>=
+    and then =automatic fleet enrollment failed ... POST <the real
+    server>/api/v1/executors/self-enroll=. So the test daemon presented the
+    operator's real API key to the operator's real server. It failed only
+    because that server did not answer.
+  - The same layer adds a second catalog entry, so a test that relies on
+    "the single catalog entry is the server" (=login::resolve_server= with
+    no candidate) sees an ambiguous catalog, and the test fails for a reason
+    that has nothing to do with what it checks.
+  - =crates/ah-cli/tests/common/private_daemon.rs= already pins
+    =AH_MANAGED_CONFIG= to a file that does not exist, and
+    =fleet_credentials_m7= now does too. Every other harness that runs =ah=
+    under a scratch home still reads the real layer.
+
+* Expected
+
+  Local-State-Channels.md § "Test processes": a test process gets explicit
+  roots and never the user's defaults. The managed layer is per-account host
+  state of the same kind, and =managed_config_path= derives it from the
+  system path precisely so that "a test that points the system file into a
+  temporary tree [stays] away from the machine's real per-account files".
+  A test that does not point the system file anywhere is not kept away. In a
+  test process (=NEXTEST_RUN_ID= or =AH_TEST_ISOLATION=1=), with no
+  =AH_MANAGED_CONFIG=, either no managed layer should load, or
+  =run-test-suite.sh= should export =AH_MANAGED_CONFIG= pointing into the
+  run's temp root. The tests that exercise the default per-account
+  derivation would then set their system path explicitly, as the doc
+  comment already assumes.
