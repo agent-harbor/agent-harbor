@@ -791,6 +791,24 @@ Design (serves the requirements above):
   for none of them on a clock. Only a recording that gives no stop notice
   has its flag looked at every 150 ms while discovery waits. No two passes
   start less than 150 ms apart, so a burst of changes is one pass.
+- **A shared store's cursor.** A shared store (OpenCode's `opencode.db`,
+  Goose's `sessions.db`) gains its sessions as rows, so a write to it or to
+  its write-ahead log can matter, and every session's every message is such
+  a write. Once the recording's session is pinned and no candidate waits to
+  be proven (none unsettled, proven for now only or awaiting its consecutive
+  pass), all a pass reads of a store is its identity and its session rows:
+  each session, its workspace, its parent and its creation time. A change
+  that wakes discovery and names only shared stores and their `-wal`,
+  `-shm` and `-journal` files then reads each store's cursor first, a digest
+  of exactly that (`SharedStoreCursors`, `shared_store_cursor`), and starts
+  a pass only when the cursor moved since the last look: a new row (a
+  sub-agent's session, a second launch-valid session, which fails closed), a
+  removed or edited one, a replaced store. Another session's messages, and
+  the `time_updated` each message moves, are no pass. The cursor is read at
+  most once per 150 ms, before the pass it may start, so that pass reads at
+  least what the cursor saw; a store whose cursor cannot be read is passed
+  as before. Before the pin a store's every write still starts a pass: the
+  session a launch continues is found by being written to.
 - **The index of native files.** A pass does not walk the roots to learn
   which session files they hold. Discovery keeps the files its last full
   walk found and amends them with every change its watch reports: a changed
