@@ -253,6 +253,12 @@ export interface InteractiveChatPageOptions {
   copyMode?: 'write' | 'writeText' | 'event' | 'none';
   /** How long the stop button stays visible after sending. */
   streamMs?: number;
+  /**
+   * Render the answer turn this long after sending (default: 200 ms, or half
+   * of `streamMs` when shorter), and keep the stop button hidden meanwhile. A
+   * long delay models a service that never answers.
+   */
+  answerDelayMs?: number;
   /** Ignore clicks on the send button for this long (an attachment uploading). */
   sendDisabledMs?: number;
   /**
@@ -284,6 +290,7 @@ export function interactiveChatPage(options: InteractiveChatPageOptions): string
   const NEXT_TURN = ${JSON.stringify(nextTurn)};
   const SLOW_KEYDOWN_MS = ${options.slowKeydownMs ?? 0};
   const STREAM_MS = ${options.streamMs ?? 600};
+  const ANSWER_DELAY_MS = ${options.answerDelayMs ?? -1};
   const SEND_ENABLED_AT = Date.now() + ${options.sendDisabledMs ?? 0};
   window.__sendClicks = 0;
   window.__attached = 0;
@@ -347,14 +354,19 @@ export function interactiveChatPage(options: InteractiveChatPageOptions): string
       box.textContent = '';
       document.getElementById('attachments').innerHTML = '';
       const stop = slot.querySelector('[data-testid="stop-button"]');
-      stop.style.display = 'block';
-      setTimeout(() => {
+      const appendTurn = () => {
         const holder = document.createElement('div');
         holder.innerHTML = NEXT_TURN;
         const turn = holder.firstElementChild;
         turn.querySelector('.whitespace-pre-wrap').textContent = prompt;
         document.getElementById('thread').appendChild(turn);
-      }, Math.min(200, STREAM_MS / 2));
+      };
+      if (ANSWER_DELAY_MS >= 0) {
+        setTimeout(appendTurn, ANSWER_DELAY_MS);
+        return;
+      }
+      stop.style.display = 'block';
+      setTimeout(appendTurn, Math.min(200, STREAM_MS / 2));
       setTimeout(() => { stop.style.display = 'none'; }, STREAM_MS);
     });
   };

@@ -80,8 +80,17 @@ function expectReportedAsTimeout(outcome: SubmitOutcome): void {
 const CHATGPT_ORIGIN = 'https://chatgpt.test';
 const GEMINI_ORIGIN = 'https://gemini.test';
 
-async function openChatGpt(page: Page, streamMs: number, answer: string): Promise<void> {
-  const html = interactiveChatPage({ answerHtml: `<p><span>${answer}</span></p>`, streamMs });
+async function openChatGpt(
+  page: Page,
+  streamMs: number,
+  answer: string,
+  answerDelayMs?: number,
+): Promise<void> {
+  const html = interactiveChatPage({
+    answerHtml: `<p><span>${answer}</span></p>`,
+    streamMs,
+    answerDelayMs,
+  });
   await page.route(`${CHATGPT_ORIGIN}/**`, route =>
     route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }),
   );
@@ -180,6 +189,19 @@ test.describe('a submit whose wait runs out is reported as a timeout', () => {
     const outcome = await collect(
       new ChatGptAdapter().submitPrompt(page.mainFrame(), 'Review the specification.', {
         timeout: 8000,
+      }),
+    );
+    expectReportedAsTimeout(outcome);
+  });
+
+  test('ChatGPT: no answer by the deadline is not returned as an empty completed answer', async () => {
+    test.setTimeout(60000);
+    // The page never renders an answer and shows no generating signal, so the
+    // adapter's no-response window ends the wait.
+    await openChatGpt(page, 600, 'Too late.', 600000);
+    const outcome = await collect(
+      new ChatGptAdapter().submitPrompt(page.mainFrame(), 'Review the specification.', {
+        timeout: 6000,
       }),
     );
     expectReportedAsTimeout(outcome);
