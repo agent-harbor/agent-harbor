@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{ClonedInstance, CowProvider};
-use crate::SessionViewError;
+use crate::SessionSubsetError;
 
 /// ZFS through the snapshots daemon.
 ///
@@ -97,7 +97,7 @@ impl ZfsDaemonProvider {
 
     /// The mounted ZFS filesystem holding `path`: the one whose mountpoint
     /// is the longest prefix of it.
-    fn dataset_of(path: &Path) -> Result<(String, PathBuf), SessionViewError> {
+    fn dataset_of(path: &Path) -> Result<(String, PathBuf), SessionSubsetError> {
         let output = std::process::Command::new("zfs")
             .args([
                 "list",
@@ -136,11 +136,11 @@ impl ZfsDaemonProvider {
     }
 }
 
-fn provider_error(message: String) -> SessionViewError {
-    SessionViewError::Provider(message)
+fn provider_error(message: String) -> SessionSubsetError {
+    SessionSubsetError::Provider(message)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, SessionViewError> {
+fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, SessionSubsetError> {
     serde_json::from_value(value.clone())
         .map_err(|error| provider_error(format!("unreadable provider handle: {error}")))
 }
@@ -150,7 +150,11 @@ impl CowProvider for ZfsDaemonProvider {
         "zfs"
     }
 
-    fn capture_baseline(&self, baseline_id: &str, root: &Path) -> Result<Value, SessionViewError> {
+    fn capture_baseline(
+        &self,
+        baseline_id: &str,
+        root: &Path,
+    ) -> Result<Value, SessionSubsetError> {
         let (dataset, mountpoint) = Self::dataset_of(root)?;
         let relative = root.strip_prefix(&mountpoint).map(Path::to_path_buf).unwrap_or_default();
         let branch = format!("wa3-baseline-{baseline_id}");
@@ -178,7 +182,7 @@ impl CowProvider for ZfsDaemonProvider {
         &self,
         image: &Value,
         instance_id: &str,
-    ) -> Result<Value, SessionViewError> {
+    ) -> Result<Value, SessionSubsetError> {
         let image: ZfsImage = decode(image)?;
         serde_json::to_value(Self::instance(&image, instance_id))
             .map_err(|error| provider_error(error.to_string()))
@@ -188,7 +192,7 @@ impl CowProvider for ZfsDaemonProvider {
         &self,
         image: &Value,
         instance_id: &str,
-    ) -> Result<ClonedInstance, SessionViewError> {
+    ) -> Result<ClonedInstance, SessionSubsetError> {
         let image: ZfsImage = decode(image)?;
         let ZfsInstance {
             clone,
@@ -216,7 +220,7 @@ impl CowProvider for ZfsDaemonProvider {
         })
     }
 
-    fn destroy_instance(&self, handle: &Value) -> Result<(), SessionViewError> {
+    fn destroy_instance(&self, handle: &Value) -> Result<(), SessionSubsetError> {
         let instance: ZfsInstance = decode(handle)?;
         let policy = || {
             self.policy(
@@ -240,7 +244,7 @@ impl CowProvider for ZfsDaemonProvider {
             .map_err(|error| provider_error(format!("destroy {}: {error}", instance.clone)))
     }
 
-    fn release_baseline(&self, image: &Value) -> Result<(), SessionViewError> {
+    fn release_baseline(&self, image: &Value) -> Result<(), SessionSubsetError> {
         let image: ZfsImage = decode(image)?;
         let policy = || {
             self.policy(

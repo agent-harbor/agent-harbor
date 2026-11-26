@@ -153,7 +153,7 @@ confirmation; `unknown` stays `unknown` until they do.
   [LOSS-AREQ3](#loss-areq3)). The proxy keeps the ledger as a checkpoint of the classifier's state plus the
   entries recorded since it; when the entries pass a size bound it writes a new checkpoint and starts a new
   segment, and it keeps at most one older segment. A restart loads the checkpoint and replays only the newer
-  entries, reading them line by line. A session whose last served turn is older than a retention period
+  entries, reading them line by line. A session whose latest turn (served or refused) is older than a retention period
   (proposed: 7 days) leaves the checkpoint; its next turn is then a `first_turn`, never a loss
   ([LOSS-INV1](#loss-invs)). An offline report over a ledger and its checkpoint prints the same classes, the
   cold turns by cause, and how many `new_prefix` turns would continue an earlier served turn of the same
@@ -262,10 +262,21 @@ Every counter never decreases.
   `unreachable` count a lower bound on unreachable quota, until the standing source exists.
 - **Classifier counters and ledger retention** ([LOSS-AREQ4](#loss-areq4)). The classifier counts every turn
   under its class. The ledger lives in the state directory as `cold-cache-checkpoint.json` (the classifier's
-  state: totals, named pairs, last sequence number, each live session's last served turn, and the account
-  cache tracker's state) and segments `cold-cache-ledger.<n>.jsonl`; a segment is closed at 64 MiB, the
-  checkpoint written atomically, and the segment before the previous one deleted. A ledger written before the
-  checkpoint existed is read once as the first segment.
+  state: totals, named pairs, class counts, last sequence number, each live session's last served turn and
+  last activity, and the account cache tracker's state), the segment being written,
+  `cold-cache-ledger.jsonl`, and one older segment, `cold-cache-ledger.1.jsonl`. When the segment being
+  written reaches 64 MiB, the proxy writes a checkpoint without the sessions idle for 7 days, atomically (a
+  temporary file renamed over the old one, then the directory synced), then forgets those sessions in
+  memory, moves the segment over the older one (deleting it) and starts a new one; nothing in memory changes
+  unless the checkpoint is on disk. A rotation that fails is logged and tried again once the segment has grown
+  another eighth of the bound (at least 1 MiB), not on every request. A start loads the checkpoint and replays the entries after it, line by line; an entry the
+  checkpoint already covers (a rotation cut between its two steps) is skipped. A ledger written before the
+  checkpoint existed is the first segment as it is: read once in full, then rotated at once when it is past
+  the bound. An older segment without a checkpoint means the checkpoint was lost: the proxy refuses it (its
+  counters would start low without a word) and keeps counting in memory, with an error in the log, and the
+  report refuses it too. The offline
+  report reads the same files: its class counts and cold turns are the checkpoint's plus the newer entries,
+  as the exporter counts them, and its `new_prefix` diagnosis covers the entries still on disk.
 - **Series bound.** The proxy names at most 32 `(agent, account)` pairs, in the order each first paid a loss,
   and folds every later pair into `agent="other", account="other"` ([LOSS-INV3](#loss-invs)). Admission
   follows ledger order, so a rebuild reproduces the names; a named pair keeps its series, so no counter

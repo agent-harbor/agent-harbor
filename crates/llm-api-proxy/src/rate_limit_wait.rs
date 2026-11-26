@@ -373,7 +373,7 @@ impl SessionAccountLedger {
             Some(LedgerReply::PolicyRefused(policy)) => Err(anyhow::Error::new(
                 ah_local_db::Error::DataSourcePolicy(policy),
             )),
-            Some(LedgerReply::Failed(message)) => Err(anyhow::anyhow!(message)),
+            Some(LedgerReply::Failed { message }) => Err(anyhow::anyhow!(message)),
             Some(other) => Err(anyhow::anyhow!("unexpected ledger reply {other:?}")),
             None => self.record_switch_directly(to_account, provider, reason, at_ms).await,
         }
@@ -387,7 +387,7 @@ impl SessionAccountLedger {
         use crate::session_ledger_wire::{LedgerOp, LedgerReply};
         match self.routed(LedgerOp::GoverningDataSources).await {
             Some(LedgerReply::Sources(sources)) => Ok(sources),
-            Some(LedgerReply::Failed(message)) => Err(anyhow::anyhow!(message)),
+            Some(LedgerReply::Failed { message }) => Err(anyhow::anyhow!(message)),
             Some(other) => Err(anyhow::anyhow!("unexpected ledger reply {other:?}")),
             None => self.governing_data_sources_directly().await,
         }
@@ -402,7 +402,7 @@ impl SessionAccountLedger {
         };
         match self.routed(op).await {
             Some(LedgerReply::Done) => Ok(()),
-            Some(LedgerReply::Failed(message)) => Err(anyhow::anyhow!(message)),
+            Some(LedgerReply::Failed { message }) => Err(anyhow::anyhow!(message)),
             Some(other) => Err(anyhow::anyhow!("unexpected ledger reply {other:?}")),
             None => self.record_waiting_directly(wait, at_ms).await,
         }
@@ -423,7 +423,7 @@ impl SessionAccountLedger {
         };
         match self.routed(op).await {
             Some(LedgerReply::Done) => Ok(()),
-            Some(LedgerReply::Failed(message)) => Err(anyhow::anyhow!(message)),
+            Some(LedgerReply::Failed { message }) => Err(anyhow::anyhow!(message)),
             Some(other) => Err(anyhow::anyhow!("unexpected ledger reply {other:?}")),
             None => self.record_wait_completed_directly(account, outcome, at_ms).await,
         }
@@ -439,7 +439,7 @@ impl SessionAccountLedger {
         };
         match self.routed(op).await {
             Some(LedgerReply::Parked(parked)) => Ok(parked),
-            Some(LedgerReply::Failed(message)) => Err(anyhow::anyhow!(message)),
+            Some(LedgerReply::Failed { message }) => Err(anyhow::anyhow!(message)),
             Some(other) => Err(anyhow::anyhow!("unexpected ledger reply {other:?}")),
             None => self.park_directly(wait, at_ms).await,
         }

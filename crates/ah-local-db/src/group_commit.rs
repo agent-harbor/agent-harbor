@@ -86,6 +86,8 @@ pub(crate) struct HwmCommitter {
 /// another writer holds it), and committing (the WAL fsync under FULL).
 #[derive(Debug, Default)]
 pub(crate) struct CommitTimes {
+    /// The bumps committed (each a waiting append's high-water mark).
+    bumps: AtomicU64,
     acquire: AtomicU64,
     statements: AtomicU64,
     commit: AtomicU64,
@@ -95,6 +97,8 @@ pub(crate) struct CommitTimes {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CommitBreakdown {
     pub commits: u64,
+    /// The bumps those commits carried: `bumps / commits` is the mean group.
+    pub bumps: u64,
     pub acquire: std::time::Duration,
     pub statements: std::time::Duration,
     pub commit: std::time::Duration,
@@ -166,6 +170,7 @@ impl HwmCommitter {
             |counter: &AtomicU64| std::time::Duration::from_nanos(counter.load(Ordering::Relaxed));
         CommitBreakdown {
             commits: self.commits(),
+            bumps: self.times.bumps.load(Ordering::Relaxed),
             acquire: read(&self.times.acquire),
             statements: read(&self.times.statements),
             commit: read(&self.times.commit),
@@ -198,6 +203,7 @@ async fn run(
         let started = std::time::Instant::now();
         let result = commit(&pool, &highest, &times).await.map_err(|error| error.to_string());
         commits.fetch_add(1, Ordering::Relaxed);
+        times.bumps.fetch_add(group.len() as u64, Ordering::Relaxed);
         tracing::trace!(
             target: crate::PERF_TARGET,
             event = DB_COMMIT_EVENT,

@@ -20,7 +20,7 @@
 //! whole-workspace cache backend; WA3 baselines captured as ZFS snapshots
 //! through this checkout's snapshots daemon on the ZFS test dataset
 //! (`specs/Test-Filesystem.md` § "Real-ZFS tests stay on the test
-//! dataset"); and a session view cloned from the published baseline, whose
+//! dataset"); and a session subset cloned from the published baseline, whose
 //! first command runs in the session sandbox. The test fails, naming the
 //! remedy, when the ZFS test dataset or the daemon is missing; it never
 //! skips.
@@ -65,8 +65,8 @@ use ah_rest_server::config::{NamedStartingPointsConfig, ServerConfig};
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::named_starting_point_maintenance::{KeyOutcome, KeyStatus, MaintenanceStatus};
 use ah_rest_server::server::Server;
-use ah_session_view::{
-    CowProvider, ExecutorPlacement, SessionViewRequest, SessionViewStore, ZfsDaemonProvider,
+use ah_session_subset::{
+    CowProvider, ExecutorPlacement, SessionSubsetRequest, SessionSubsetStore, ZfsDaemonProvider,
 };
 use failure_log::FailureLog;
 
@@ -151,21 +151,21 @@ fn zfs_names_containing(needle: &str) -> Vec<String> {
         .collect()
 }
 
-/// The session-view store the worker publishes baselines in, opened as a
+/// The session-subset store the worker publishes baselines in, opened as a
 /// session launch opens it (same state directory, same daemon and owner).
-fn views(org_state: &std::path::Path, client: &DaemonClient) -> SessionViewStore {
+fn views(org_state: &std::path::Path, client: &DaemonClient) -> SessionSubsetStore {
     let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
     let provider: Arc<dyn CowProvider> =
         Arc::new(ZfsDaemonProvider::new(client.clone(), owner, 3600));
     let state = PreparationState::open(org_state).expect("preparation state");
-    SessionViewStore::new(state.views_dir(), Some(provider)).expect("views")
+    SessionSubsetStore::new(state.subsets_dir(), Some(provider)).expect("views")
 }
 
 /// On a failing test, end every instance and release every baseline the
 /// worker published, so a failure leaves nothing on the shared test dataset.
 /// (A passing test tears down explicitly and asserts it.)
 struct ReleaseOnPanic {
-    views: SessionViewStore,
+    views: SessionSubsetStore,
 }
 
 impl Drop for ReleaseOnPanic {
@@ -502,7 +502,7 @@ async fn e2e_nsp3_tracked_ref_move_refreshes_without_operator_steps() {
     // 4. A session started after it starts from the new revision.
     let views = &release.views;
     let view = views
-        .prepare(&SessionViewRequest {
+        .prepare(&SessionSubsetRequest {
             session_id: "nsp3b-session".to_string(),
             baseline_id: second.baseline_id.clone(),
             selection: second.closure.clone(),

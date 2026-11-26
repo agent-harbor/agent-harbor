@@ -255,6 +255,11 @@ impl RestHarness {
             .build();
         let observed_store: Arc<dyn crate::models::SessionStore> = session_store.clone();
         cache_warmth.watch_store(&observed_store);
+        // As production wires it (HHP-M4 F7): warmth updates reach each
+        // session's topic, which the event stream follows.
+        if let Some(topics) = observed_store.active_sessions() {
+            drop(topics.spawn_warmth_router(cache_warmth.subscribe()));
+        }
         let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
         let reconnect_window = crate::reconnect_window::ReconnectWindow::default();
         // As `dependencies.rs` wires it: a single-user server whose store

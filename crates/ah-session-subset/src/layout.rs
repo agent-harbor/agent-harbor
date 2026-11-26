@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::SessionViewError;
+use crate::SessionSubsetError;
 
 /// How one repository's Git metadata is laid out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,10 +75,10 @@ pub fn classify_repository(
     workspace_root: &Path,
     relative: &Path,
     tenant_cache: Option<&Path>,
-) -> Result<RepositoryLayout, SessionViewError> {
+) -> Result<RepositoryLayout, SessionSubsetError> {
     let repo = workspace_root.join(relative);
     let dot_git = repo.join(".git");
-    let refuse = |reason: String| SessionViewError::UnsupportedLayout {
+    let refuse = |reason: String| SessionSubsetError::UnsupportedLayout {
         repository: relative.display().to_string(),
         reason,
     };
@@ -162,8 +162,8 @@ pub fn classify_repository(
 }
 
 /// `path`, canonical.
-pub(crate) fn canonical(path: &Path) -> Result<PathBuf, SessionViewError> {
-    std::fs::canonicalize(path).map_err(|error| SessionViewError::Io {
+pub(crate) fn canonical(path: &Path) -> Result<PathBuf, SessionSubsetError> {
+    std::fs::canonicalize(path).map_err(|error| SessionSubsetError::Io {
         context: format!("canonicalize {}", path.display()),
         error: error.to_string(),
     })
@@ -185,7 +185,7 @@ impl TenantClonesCache {
 
     /// The tenant's own cache directory. The tenant id is one path
     /// component; anything else is refused.
-    pub fn dir_for(&self, tenant: &str) -> Result<PathBuf, SessionViewError> {
+    pub fn dir_for(&self, tenant: &str) -> Result<PathBuf, SessionSubsetError> {
         let valid = !tenant.is_empty()
             && tenant
                 .chars()
@@ -193,7 +193,7 @@ impl TenantClonesCache {
             && tenant != "."
             && tenant != "..";
         if !valid {
-            return Err(SessionViewError::InvalidRequest(format!(
+            return Err(SessionSubsetError::InvalidRequest(format!(
                 "{tenant:?} is not a tenant id that names a cache directory"
             )));
         }
