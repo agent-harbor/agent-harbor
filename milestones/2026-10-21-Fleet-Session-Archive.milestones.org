@@ -6891,7 +6891,7 @@ by the measurement; numbers and query classes only), host load 60-130:
   key. On
   PostgreSQL a rare word's entries are read by id, otherwise one statement
   reads the entries in recency order over a new index (migration
-  =20261126001100_history_index_recency=) with a limit of the cap and one. Measured with =index_features_measure --synthetic
+  =20261126001200_history_index_recency=) with a limit of the cap and one. Measured with =index_features_measure --synthetic
   N,8,1500= (invented sessions of about 4 KB), options (a) and (b), a
   search as the route makes it, load average 16-22: p95 per query class at
   1,000 sessions 0.1-52 ms; at 10,000 0.1-222 ms (a) and 0.8-464 ms (b);

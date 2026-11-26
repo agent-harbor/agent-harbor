@@ -2072,7 +2072,7 @@ list`, `search`, `show` and `status` (its record counts, storage totals
         only, read by id, each other word an `EXISTS` over the entry's
         segment rows. When every word has more, one statement reads the
         tenant's entries in recency order (`idx_conversations_index_recency`,
-        migration `20261126001100_history_index_recency`, a non-unique index
+        migration `20261126001200_history_index_recency`, a non-unique index
         on `conversations`, which rule 8 admits) with an `EXISTS` per word
         and a `LIMIT` of the cap and one, which common words reach soon. A
         single statement left to the planner was tried first and walked the
