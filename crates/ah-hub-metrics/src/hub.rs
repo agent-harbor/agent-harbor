@@ -7,7 +7,7 @@
 //! recording rules and dashboards use them as they are, so a rename here is a
 //! change there first.
 
-use crate::registry::{Collectors, Counter, Family, Gauge, Histogram, Render};
+use crate::registry::{Collectors, Counter, Family, Gauge, Histogram, Render, SecondsCounter};
 
 /// `ah_hub_http_request_duration_seconds`: 5 ms .. 60 s, with 1 and 2.5 ms
 /// below so that the append target (p50 2 ms) is visible.
@@ -26,6 +26,8 @@ pub const ACQUIRE_BOUNDS: &[f64] = &[
 pub const DB_WRITE_BOUNDS: &[f64] = &[
     0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
+/// Rows per fold-writer transaction (its cap is 64).
+pub const ROWS_BOUNDS: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
 /// Background jobs: 10 ms .. 30 min.
 pub const JOB_BOUNDS: &[f64] = &[
     0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0, 1800.0,
@@ -49,6 +51,18 @@ pub struct HubMetrics {
     pub db_admission_shed_total: Family<Counter>,
     pub db_commit_duration_seconds: Family<Histogram>,
     pub db_checkpoint_duration_seconds: Family<Histogram>,
+    // Recording appends (HHP-M5).
+    pub append_step_duration_seconds: Family<Histogram>,
+    // The recording-summary fold writer, SQLite's other writer beside the
+    // appends' group commits (HHP-M5).
+    pub fold_commit_duration_seconds: Family<Histogram>,
+    pub fold_commit_hold_seconds: Family<Histogram>,
+    pub fold_commit_rows: Family<Histogram>,
+    // The appends' high-water-mark group committer, totals since start,
+    // read at scrape time.
+    pub group_commits_total: Family<Counter>,
+    pub group_commit_bumps_total: Family<Counter>,
+    pub group_commit_seconds_total: Family<SecondsCounter>,
     // The runtime.
     pub runtime_watchdog_lateness_seconds: Family<Histogram>,
     pub runtime_stalls_total: Family<Counter>,
@@ -139,6 +153,48 @@ impl HubMetrics {
                 "Time to commit a write transaction.",
                 &["pool"],
                 || Histogram::new(DB_WRITE_BOUNDS),
+            ),
+            append_step_duration_seconds: Family::new(
+                "ah_hub_append_step_duration_seconds",
+                "Time of one step of a recording append (POST /recording/append), by step.",
+                &["step"],
+                || Histogram::new(HTTP_DURATION_BOUNDS),
+            ),
+            fold_commit_duration_seconds: Family::new(
+                "ah_hub_fold_commit_duration_seconds",
+                "Time of one recording-summary fold-writer transaction, from its begin to its commit.",
+                &[],
+                || Histogram::new(DB_WRITE_BOUNDS),
+            ),
+            fold_commit_hold_seconds: Family::new(
+                "ah_hub_fold_commit_hold_seconds",
+                "How long the fold writer held its row-write lock for one batch (its checks, the transaction, its follow-up).",
+                &[],
+                || Histogram::new(DB_WRITE_BOUNDS),
+            ),
+            fold_commit_rows: Family::new(
+                "ah_hub_fold_commit_rows",
+                "Rows in one recording-summary fold-writer transaction.",
+                &[],
+                || Histogram::new(ROWS_BOUNDS),
+            ),
+            group_commits_total: Family::new(
+                "ah_hub_group_commits_total",
+                "High-water-mark group commits (the appends' commits).",
+                &[],
+                Counter::default,
+            ),
+            group_commit_bumps_total: Family::new(
+                "ah_hub_group_commit_bumps_total",
+                "Appends' high-water-mark bumps the group commits carried.",
+                &[],
+                Counter::default,
+            ),
+            group_commit_seconds_total: Family::new(
+                "ah_hub_group_commit_seconds_total",
+                "Seconds the group commits spent, by phase: acquire (a connection), statements (waiting for and holding SQLite's write lock), commit (the fsync).",
+                &["phase"],
+                SecondsCounter::default,
             ),
             db_checkpoint_duration_seconds: Family::new(
                 "ah_hub_db_checkpoint_duration_seconds",
@@ -252,6 +308,13 @@ impl HubMetrics {
             &self.db_admission_shed_total,
             &self.db_commit_duration_seconds,
             &self.db_checkpoint_duration_seconds,
+            &self.append_step_duration_seconds,
+            &self.fold_commit_duration_seconds,
+            &self.fold_commit_hold_seconds,
+            &self.fold_commit_rows,
+            &self.group_commits_total,
+            &self.group_commit_bumps_total,
+            &self.group_commit_seconds_total,
             &self.runtime_watchdog_lateness_seconds,
             &self.runtime_stalls_total,
             &self.runtime_workers,
