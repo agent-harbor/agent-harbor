@@ -160,7 +160,26 @@ echo "hub pid $hub_pid at $base_url, data in $work" >&2
 report="$work/report-$(date -u +%Y%m%dT%H%M%SZ).json"
 data_authorization=""
 if [[ $data_credential -eq 1 ]]; then
-  # The control socket answers once the hub is up; give it a minute.
+  # Mint only after this hub answers /healthz. `ah webui` starts a daemon of
+  # its own when it finds none, so asking before the hub holds its instance
+  # lock makes that second daemon win the lock and this hub exit ("another
+  # daemon is already running"), as agents c990902cff did on 2026-11-26.
+  healthy=0
+  for _ in $(seq 1 120); do
+    if ! kill -0 "$hub_pid" 2>/dev/null; then
+      echo "--data-credential: the hub exited before it became healthy (see $work/hub.stderr.log)" >&2
+      exit 1
+    fi
+    if curl -fsS -o /dev/null "$base_url/api/v1/healthz" 2>/dev/null; then
+      healthy=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [[ $healthy -ne 1 ]]; then
+    echo "--data-credential: the hub did not answer /healthz within 60 s" >&2
+    exit 1
+  fi
   token=""
   for _ in $(seq 1 60); do
     token="$(env -i PATH="$PATH" HOME="$work/home" AH_HOME="$work/home" \
