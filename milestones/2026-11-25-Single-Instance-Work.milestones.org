@@ -397,7 +397,7 @@
 
 ** RA-M10: The remote traffic report reuses one connection
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -413,18 +413,20 @@
    RA-M3) is not taken here; a kept-alive connection does not block it.
 
 *** Deliverables
-    - [ ] =serve-remote= answers a capture-records read that sends =Connection: keep-alive= with =connection: keep-alive= and a =content-length=, and serves the device's next request on the same connection, authenticated and routed as on a new one; idle for 60 s, it closes. Every other answer still closes ([[file:../specs/LLM-Traffic-Sources.md::### Proxy capture records][LLM-Traffic-Sources.md § Proxy capture records]]).
-    - [ ] The kept connections are bounded (audit lead, 2026-11-26): the next request must arrive in full within 60 s of the answer, and at most 1024 connections are kept at once over every device; past the cap a read is answered =connection: close=, so a slow or stuck client cannot pin tasks or descriptors.
-    - [ ] The relay's =CaptureRecordsReader= keeps the connection between reads, frames each answer by =content-length=, and dials again when the proxy closed it (once per read) or answers =connection: close= (a proxy that predates this: one connection per read, as before). The 15 s report interval is the backoff after a failed read.
-    - [ ] Chosen: HTTP/1.1 keep-alive on the existing hand-written client and server. A long-poll or a record stream would make an idle session send nothing at all, but neither end has one; it is left for the daemon link (RA-M3) if it is wanted.
+    - [X] =serve-remote= answers a capture-records read that sends =Connection: keep-alive= with =connection: keep-alive= and a =content-length=, and serves the device's next request on the same connection, authenticated and routed as on a new one; idle for 60 s, it closes. Every other answer still closes ([[file:../specs/LLM-Traffic-Sources.md::### Proxy capture records][LLM-Traffic-Sources.md § Proxy capture records]]).
+    - [X] The kept connections are bounded (audit lead, 2026-11-26): the next request must arrive in full within 60 s of the answer, and at most 1024 connections are kept at once over every device; past the cap a read is answered =connection: close=, so a slow or stuck client cannot pin tasks or descriptors.
+    - [X] The relay's =CaptureRecordsReader= keeps the connection between reads, frames each answer by =content-length=, and dials again when the proxy closed it (once per read) or answers =connection: close= (a proxy that predates this: one connection per read, as before). The 15 s report interval is the backoff after a failed read.
+    - [X] Chosen: HTTP/1.1 keep-alive on the existing hand-written client and server. A long-poll or a record stream would make an idle session send nothing at all, but neither end has one; it is left for the daemon link (RA-M3) if it is wanted.
+
+    Landed as =fd1167b00d5e= (=ra-proxy-quiet@c74fc34ec3=, 2026-11-26). The gain reaches the fleet only when both ends run it: the relay with the next pin, and =serve-remote= on the remote proxy (macbook-2012:18443) when it is redeployed; either order is compatible. Before, live on nixos-ci-bare-003 (pin 0.6.17): about 240 handshakes an hour per remote-mode session from the report alone. The live after is measured once both ends are deployed.
 
 *** Verification
     - test_name: the_remote_traffic_report_reuses_one_connection
       description: The real =raw-tls-mitm-launch --remote-proxy= with an idle agent for 60 s against the real =serve-remote=, through a loopback forwarder that counts accepted connections (justified in =tests/relay_traffic_report.rs=): the five reads use one connection, not five, and the declaration, a final proxy batch and no failure status still arrive.
-      status: pending
+      status: passed
     - test_name: a_connection_is_kept_only_when_asked
       description: The server keeps a connection only for a request whose =Connection= header names =keep-alive=.
-      status: pending
+      status: passed
     - test_name: kept_connections_are_bounded_and_freed_on_close
       description: Keep-alive slots run out at their capacity, after which reads are answered and closed; a connection that closes frees its slot.
-      status: pending
+      status: passed
