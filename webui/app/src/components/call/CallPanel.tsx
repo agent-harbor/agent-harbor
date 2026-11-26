@@ -85,7 +85,7 @@ export function CallPanel(props: CallPanelProps) {
 
   return (
     <section class="w-full space-y-4" data-testid="call-panel" aria-label="Call in progress">
-      <header class="flex flex-wrap items-center gap-3 rounded-lg border border-default bg-surface-raised p-3">
+      <header class="flex flex-wrap items-center gap-3 rounded-lg border border-default bg-surface-card p-3">
         <span class="font-semibold text-primary" data-testid="call-state">
           {STATES[props.state] ?? props.state}
         </span>
