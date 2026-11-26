@@ -11,17 +11,22 @@
 //! A session is an ordinary task, launched in process through admission as
 //! `POST /api/v1/tasks` launches one (the pattern of
 //! [`crate::conversation_dispatch`]): caller `manager`, no repository, the
-//! Manager's agent and model, the task label `ah.manager.role = evaluation`,
-//! and a fixed working directory without git, so the agent's own start-up
-//! adds the same context ahead of the seed every time (§ option A,
-//! "Prefix"). Ending one cancels its task; its events and status are the
-//! server's session store's.
+//! Manager's agent and model and the task label `ah.manager.role =
+//! evaluation`. It is placed like any task (`specs/Manager-Agent.md`
+//! FM-AREQ51, operator decision D1): on the executor `manager.executor`
+//! names, else where the standard selection puts a task with no
+//! `--executor`; a launch whose launch configuration pins an executor runs
+//! there. Only a proxy-fed baseline's launches run in a directory of their
+//! own, which Claude Code's conversation lives under. Ending one cancels its
+//! task; its events and status are the server's session store's.
 //!
 //! [`install`] builds the Manager over this mechanism when the server
 //! starts, for a server configured with a Manager agent
 //! ([`ServerConfig::manager_agent`](crate::config::ServerConfig::manager_agent))
 //! and where its sessions are made from
 //! ([`ServerConfig::manager_spawn`](crate::config::ServerConfig::manager_spawn)).
+//! A multi-tenant server installs one Manager per tenant, when the tenant
+//! first needs it ([`ensure_installed`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +46,7 @@ use tokio::sync::broadcast;
 use crate::admission::TaskLaunchOrigin;
 use crate::config::DeploymentMode;
 use crate::evaluation_scheduler::ManagerEvaluationSetup;
+use crate::evaluation_scheduler::ManagerEvaluationSlot;
 use crate::manager_acp_launch::ManagerAcpAgentKind;
 use crate::manager_session::{
     EVALUATION_ROLE, FEED_ROLE, MANAGER_ROLE_LABEL, ManagerMechanisms, ManagerSessionHost,
@@ -63,6 +69,114 @@ pub struct ManagerSpawnConfig {
     /// The directory the proxy-fed baseline keeps each conversation's
     /// feed-stage state under (`<feed_state>/<conversation>`), absolute.
     pub feed_state: PathBuf,
+}
+
+impl ManagerSpawnConfig {
+    /// Where `tenant`'s Manager is made from. The default tenant (the
+    /// single-user server's one tenant) keeps this configuration as it is,
+    /// so single-user data stays where it was. Another tenant's Manager has
+    /// its own session directory (`<workdir>/<tenant>`), feed state
+    /// (`<feed_state>/<tenant>`) and journal: a git repository of its own
+    /// under its feed state, created empty the first time, since the
+    /// configured workspace is the default organization's and never another
+    /// tenant's (`specs/Manager-Agent.md` FM-AREQ51, "Any server").
+    pub fn for_tenant(&self, tenant: &str) -> anyhow::Result<Self> {
+        if tenant == ah_local_db::DEFAULT_TENANT_ID {
+            return Ok(self.clone());
+        }
+        // The tenant names a directory: nothing that could leave its parent.
+        if tenant.is_empty()
+            || !tenant.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            anyhow::bail!("the tenant {tenant:?} cannot name a Manager directory");
+        }
+        let feed_state = self.feed_state.join(tenant);
+        let journal = feed_state.join("journal");
+        std::fs::create_dir_all(&journal).map_err(|error| {
+            anyhow::anyhow!("cannot create the journal {}: {error}", journal.display())
+        })?;
+        if journal.join(".git").symlink_metadata().is_err() {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&journal)
+                .args(["init", "-q", "-b", "latest"])
+                .status()
+                .map_err(|error| anyhow::anyhow!("cannot run git to make a journal: {error}"))?;
+            if !status.success() {
+                anyhow::bail!("git could not make the journal {}", journal.display());
+            }
+        }
+        Ok(Self {
+            seed: Arc::new(ManagerContextSource {
+                root: journal,
+                ..(*self.seed).clone()
+            }),
+            workdir: self.workdir.join(tenant),
+            feed_state,
+        })
+    }
+}
+
+/// The Managers of a multi-tenant server's tenants other than the default
+/// one: a [`ManagerEvaluationSlot`] for each tenant that has needed its
+/// Manager. Cloning shares it.
+#[derive(Debug, Clone, Default)]
+pub struct ManagerTenantSlots {
+    slots: Arc<std::sync::Mutex<std::collections::HashMap<String, ManagerEvaluationSlot>>>,
+    /// Held while a tenant's Manager is installed, so two requests of a
+    /// tenant that has none yet install one Manager, not two.
+    installing: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl ManagerTenantSlots {
+    fn slot(&self, tenant: &str) -> ManagerEvaluationSlot {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(tenant.to_string())
+            .or_default()
+            .clone()
+    }
+}
+
+/// The slot holding `tenant`'s Manager: the server's own
+/// ([`ServerConfig::manager_evaluation`](crate::config::ServerConfig::manager_evaluation))
+/// for the default tenant, the tenant's own for any other.
+pub fn slot_for(state: &AppState, tenant: &str) -> ManagerEvaluationSlot {
+    if tenant == ah_local_db::DEFAULT_TENANT_ID {
+        state.config.manager_evaluation.clone()
+    } else {
+        state.config.manager_tenants.slot(tenant)
+    }
+}
+
+/// `state` as `tenant` sees the Manager: its evaluation slot is the
+/// tenant's, so what reads the slot (the status route) reports the tenant's
+/// Manager and never another's.
+pub fn state_of_tenant(state: &AppState, tenant: &str) -> AppState {
+    let mut scoped = state.clone();
+    scoped.config.manager_evaluation = slot_for(state, tenant);
+    scoped
+}
+
+/// Install `tenant`'s Manager if the server is configured with one and the
+/// tenant has none yet (a refusal is recorded in the tenant's slot, as the
+/// startup install records the default tenant's, and not retried).
+pub async fn ensure_installed(state: &AppState, tenant: &str) {
+    let configured =
+        matches!(state.config.manager_agent, Some(Ok(_))) && state.config.manager_spawn.is_some();
+    let slot = slot_for(state, tenant);
+    if !configured || slot.get().is_some() || slot.refusal().is_some() {
+        return;
+    }
+    let _installing = state.config.manager_tenants.installing.lock().await;
+    if slot.get().is_some() || slot.refusal().is_some() {
+        return;
+    }
+    if let Err(error) = install_for(state, tenant).await {
+        tracing::warn!(tenant, %error, "could not install the tenant's Manager");
+        slot.refuse(format!("{error:#}"));
+    }
 }
 
 /// How many times an end is tried before it is given up and logged.
@@ -121,8 +235,11 @@ fn launch_workdir(settings: &serde_json::Map<String, serde_json::Value>) -> Opti
 pub struct FreshSpawnHost {
     state: AppState,
     choice: ManagerAgentChoice,
-    /// The fixed directory every session runs in, absolute and resolved.
+    /// The fixed directory a proxy-fed baseline's launches run in when their
+    /// launch configuration names none, absolute and resolved.
     workdir: String,
+    /// The organization the Manager serves; its sessions are this tenant's.
+    tenant: TenantContext,
 }
 
 impl FreshSpawnHost {
@@ -137,6 +254,16 @@ impl FreshSpawnHost {
         state: AppState,
         choice: ManagerAgentChoice,
         workdir: &Path,
+    ) -> anyhow::Result<Self> {
+        Self::for_tenant(state, choice, workdir, TenantContext::default())
+    }
+
+    /// [`Self::new`] for the Manager of `tenant`.
+    pub fn for_tenant(
+        state: AppState,
+        choice: ManagerAgentChoice,
+        workdir: &Path,
+        tenant: TenantContext,
     ) -> anyhow::Result<Self> {
         if !workdir.is_absolute() {
             anyhow::bail!(
@@ -174,12 +301,12 @@ impl FreshSpawnHost {
             state,
             choice,
             workdir,
+            tenant,
         })
     }
 
-    /// The task request of one Manager session: `prompt` for the Manager's
-    /// agent and model, labelled with its Manager `role`, with `settings` on
-    /// its agent entry when there are any.
+    /// The task request of one Manager session ([`manager_task_request`]),
+    /// with this server's `manager.executor` and this host's fixed directory.
     fn request(
         &self,
         prompt: String,
@@ -187,44 +314,28 @@ impl FreshSpawnHost {
         settings: serde_json::Map<String, serde_json::Value>,
         parent: Option<&str>,
     ) -> serde_json::Value {
-        let mut agent = serde_json::json!({
-            "agent": { "software": self.choice.agent },
-            "model": self.choice.model.clone().unwrap_or_default(),
-        });
-        // A baseline launched from the command line runs in its launch's own
-        // directory, which may be inside a git repository: its launch
-        // configuration keeps Claude Code's git status out of the prefix
-        // (`specs/Manager-Agent.md` § "The seed script", "Inside a git
-        // repository"). Every other launch runs in the fixed directory.
-        let workdir = launch_workdir(&settings).unwrap_or_else(|| self.workdir.clone());
-        if !settings.is_empty() {
-            agent["settings"] = serde_json::Value::Object(settings);
-        }
-        let mut request = serde_json::json!({
-            "prompt": prompt,
-            "repo": { "mode": "none" },
-            "runtime": { "type": "local" },
-            "output": { "format": "text", "flavor": "native" },
-            "agents": [agent],
-            "labels": { MANAGER_ROLE_LABEL: role },
-            "workspace_path": workdir,
-            "working_copy_mode": "in_place",
-        });
-        // A sub-agent session of `parent`: the task handler records the
-        // parentage and registers the event fan-out (`parentSessionId`).
-        if let Some(parent) = parent {
-            request["parentSessionId"] = parent.into();
-        }
-        request
+        manager_task_request(
+            &self.choice,
+            FixedDir {
+                path: &self.workdir,
+                unpinned_runs_here: self.tenant.org_id().as_str() == ah_local_db::DEFAULT_TENANT_ID,
+            },
+            self.state.config.manager_executor.as_deref(),
+            prompt,
+            role,
+            settings,
+            parent,
+        )
     }
 
-    /// Launch one Manager session as an ordinary task, under the launch
-    /// caller `manager`, in the fixed directory: `prompt` for the Manager's
+    /// Launch one Manager session as an ordinary task of the Manager's
+    /// tenant, under the launch caller `manager`: `prompt` for the Manager's
     /// agent and model, labelled with its Manager `role`, with `settings` on
-    /// its agent entry. Returns its session id. The directory is checked
-    /// again first: a repository made since the start (the Manager's own
-    /// agent may run `git init` here) would change the prefix from this
-    /// launch on. With `parent`, the session is a sub-agent session of it.
+    /// its agent entry. Returns its session id. A proxy-fed baseline's launch
+    /// that runs in the fixed directory has it checked again first: a
+    /// repository made since the start (the Manager's own agent may run
+    /// `git init` here) would change the prefix from this launch on. With
+    /// `parent`, the session is a sub-agent session of it.
     pub(crate) async fn launch(
         &self,
         prompt: String,
@@ -232,14 +343,17 @@ impl FreshSpawnHost {
         settings: serde_json::Map<String, serde_json::Value>,
         parent: Option<&str>,
     ) -> anyhow::Result<String> {
-        refuse_inside_repository(Path::new(&self.workdir))?;
-        let tenant = Self::tenant()?;
-        // The Manager acts for the organization, as a schedule does: on a
-        // single-user deployment, the only one it is installed on, as its
-        // local owner.
+        if runs_in_fixed_directory(&settings) {
+            refuse_inside_repository(Path::new(&self.workdir))?;
+        }
+        let tenant = self.tenant.clone();
+        // The Manager acts for the organization, as a schedule does: it has
+        // no user of its own, and on a single-user deployment it acts as the
+        // local owner (`scheduled_launch`, `conversation_dispatch`).
         let principal = AuthenticatedTenantPrincipal {
             user_id: None,
-            role: Some("owner".to_string()),
+            role: (self.state.config.deployment_mode != DeploymentMode::MultiTenant)
+                .then(|| "owner".to_string()),
         };
         let team = TeamContext::new(tenant.clone(), None);
         let body = serde_json::to_vec(&self.request(prompt, role, settings, parent))?;
@@ -267,19 +381,11 @@ impl FreshSpawnHost {
         })
     }
 
-    /// The organization the Manager serves: the default inbox's.
-    fn tenant() -> anyhow::Result<TenantContext> {
-        Ok(TenantContext::new(
-            TenantId::new(ah_local_db::DEFAULT_TENANT_ID)
-                .map_err(|error| anyhow::anyhow!("invalid default organization: {error}"))?,
-        ))
-    }
-
     /// Cancel `session`'s task once. The task is read from the database
     /// rather than kept since the spawn, so a session an earlier run spawned
     /// can be ended. `Ok(false)` when there is nothing to cancel.
     async fn cancel(&self, session: &str) -> anyhow::Result<bool> {
-        let tenant = Self::tenant()?;
+        let tenant = self.tenant.clone();
         let record = ah_local_db::SessionStore::for_database(self.state.db.as_ref(), &tenant)
             .get(session)
             .await?;
@@ -292,19 +398,23 @@ impl FreshSpawnHost {
         Ok(true)
     }
 
-    /// The Manager sessions an earlier run left running: every session
-    /// labelled as an evaluation, or as a proxy-fed baseline's start or
-    /// feed, that has not ended.
+    /// The Manager sessions of this tenant that an earlier run left running:
+    /// every session labelled as an evaluation, or as a proxy-fed baseline's
+    /// start or feed, that has not ended.
     pub(crate) async fn leftover_sessions(&self) -> anyhow::Result<Vec<String>> {
         let all = FilterQuery {
             per_page: Some(0),
             ..FilterQuery::default()
         };
-        Ok(self
-            .state
-            .session_store
-            .list_sessions(&all)
-            .await?
+        let tenant = self.tenant.org_id().as_str();
+        let sessions = if tenant == ah_local_db::DEFAULT_TENANT_ID
+            && self.state.config.deployment_mode != DeploymentMode::MultiTenant
+        {
+            self.state.session_store.list_sessions(&all).await?
+        } else {
+            self.state.session_store.list_sessions_for_tenant(&all, tenant, false).await?
+        };
+        Ok(sessions
             .into_iter()
             .filter(|session| {
                 matches!(
@@ -315,6 +425,117 @@ impl FreshSpawnHost {
             .map(|session| session.id)
             .collect())
     }
+}
+
+/// The task label that names the executor a task runs on, as
+/// `ah task create --executor` sets it
+/// (`handlers::tasks::requested_hosted_executor_id`).
+pub const EXECUTOR_LABEL: &str = "agentHarbor.executorId";
+
+fn feed_launch(
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Option<ah_domain_types::manager_feed_launch::ManagerFeedLaunch> {
+    let settings: std::collections::HashMap<String, serde_json::Value> =
+        settings.clone().into_iter().collect();
+    ah_domain_types::manager_feed_launch::ManagerFeedLaunch::from_settings(&settings)
+        .ok()
+        .flatten()
+}
+
+/// Whether a launch with `settings` runs in the host's fixed directory: a
+/// proxy-fed baseline's launch (it carries `managerFeed`) whose launch
+/// configuration names no directory. Claude Code keeps a conversation under
+/// its working directory, so every process of one baseline must share one.
+/// Every other Manager session is an ordinary task and has the workspace its
+/// executor gives it.
+fn runs_in_fixed_directory(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    feed_launch(settings).is_some_and(|launch| launch.workdir().is_none())
+}
+
+/// The executor a Manager session is placed on, as the label that names it
+/// (`specs/Manager-Agent.md` FM-AREQ51): the executor a launch's launch
+/// configuration pins, verbatim and skipping selection (a baseline and its
+/// forks find the baseline's transcript only where it was started), else
+/// `manager.executor` when it is set, else none, and the standard selection
+/// decides as for a task without `--executor`.
+pub fn manager_executor(
+    settings: &serde_json::Map<String, serde_json::Value>,
+    configured: Option<&str>,
+) -> Option<String> {
+    feed_launch(settings)
+        .and_then(|launch| launch.pinned_executor().map(str::to_string))
+        .or_else(|| configured.map(str::trim).filter(|name| !name.is_empty()).map(str::to_string))
+}
+
+/// The Manager's fixed directory: where a proxy-fed launch without its own
+/// directory runs, and, with `unpinned_runs_here`, where an unpinned session
+/// with no `manager.executor` runs too (the single-user server's Manager).
+#[derive(Clone, Copy)]
+pub struct FixedDir<'a> {
+    pub path: &'a str,
+    pub unpinned_runs_here: bool,
+}
+
+/// The task request of one Manager session: `prompt` for `choice`'s agent
+/// and model, labelled with its Manager `role`, with `settings` on its agent
+/// entry when there are any. It is built as any task's is: it names an
+/// executor only through [`manager_executor`], and a workspace only for a
+/// proxy-fed baseline's launch (its launch configuration's directory, else
+/// `fixed.path`), run in place.
+pub fn manager_task_request(
+    choice: &ManagerAgentChoice,
+    fixed: FixedDir<'_>,
+    configured_executor: Option<&str>,
+    prompt: String,
+    role: &str,
+    settings: serde_json::Map<String, serde_json::Value>,
+    parent: Option<&str>,
+) -> serde_json::Value {
+    let mut agent = serde_json::json!({
+        "agent": { "software": choice.agent },
+        "model": choice.model.clone().unwrap_or_default(),
+    });
+    let executor = manager_executor(&settings, configured_executor);
+    let (fixed_workdir, run_in_fixed_dir) = (fixed.path, fixed.unpinned_runs_here);
+    // An unpinned session runs in the fixed directory only when the caller
+    // says this host is the one place it can run (`run_in_fixed_dir`: the
+    // single-user server's own Manager with no `manager.executor`); on a
+    // hub the path would pin it to the hub and defeat placement.
+    let workdir = if feed_launch(&settings).is_some() {
+        Some(launch_workdir(&settings).unwrap_or_else(|| fixed_workdir.to_string()))
+    } else if run_in_fixed_dir && executor.is_none() {
+        Some(fixed_workdir.to_string())
+    } else {
+        None
+    };
+    if !settings.is_empty() {
+        agent["settings"] = serde_json::Value::Object(settings);
+    }
+    let mut labels = serde_json::json!({ MANAGER_ROLE_LABEL: role });
+    if let Some(executor) = executor {
+        labels[EXECUTOR_LABEL] = executor.into();
+    }
+    let mut request = serde_json::json!({
+        "prompt": prompt,
+        "repo": { "mode": "none" },
+        "runtime": { "type": "local" },
+        "output": { "format": "text", "flavor": "native" },
+        "agents": [agent],
+        "labels": labels,
+        // Every session the Manager host launches is the Manager's
+        // (`specs/Session-Lifecycle.md` FES-AREQ10).
+        "originFrontEnd": ah_domain_types::OriginFrontEnd::Manager.as_str(),
+    });
+    if let Some(workdir) = workdir {
+        request["workspace_path"] = workdir.into();
+        request["working_copy_mode"] = "in_place".into();
+    }
+    // A sub-agent session of `parent`: the task handler records the
+    // parentage and registers the event fan-out (`parentSessionId`).
+    if let Some(parent) = parent {
+        request["parentSessionId"] = parent.into();
+    }
+    request
 }
 
 #[async_trait]
@@ -451,19 +672,29 @@ pub const MANAGER_MECHANISM_ENV: &str = "AH_MANAGER_MECHANISM";
 /// evaluation does not survive a restart: they are listed before the
 /// Manager is installed, so no session of this run is among them.
 pub async fn install(state: &AppState) -> anyhow::Result<()> {
+    // A multi-tenant server installs each tenant's Manager when the tenant
+    // first needs it ([`ensure_installed`]): there is no tenant yet.
+    if state.config.deployment_mode == DeploymentMode::MultiTenant {
+        return Ok(());
+    }
+    install_for(state, ah_local_db::DEFAULT_TENANT_ID).await
+}
+
+/// [`install`] for `tenant`'s Manager, in the tenant's slot.
+async fn install_for(state: &AppState, tenant: &str) -> anyhow::Result<()> {
     let config = &state.config;
-    if config.manager_evaluation.get().is_some() {
+    let slot = slot_for(state, tenant);
+    if slot.get().is_some() {
         return Ok(());
     }
     let (Some(Ok(choice)), Some(spawn)) = (&config.manager_agent, &config.manager_spawn) else {
         return Ok(());
     };
-    if config.deployment_mode == DeploymentMode::MultiTenant {
-        anyhow::bail!(
-            "the Manager serves the default organization of a single-user server, and this \
-             server is multi-tenant"
-        );
-    }
+    let spawn = &spawn.for_tenant(tenant)?;
+    let tenant_context = TenantContext::new(
+        TenantId::new(tenant)
+            .map_err(|error| anyhow::anyhow!("invalid organization {tenant}: {error}"))?,
+    );
     let mode = manager_mode(
         choice.agent,
         config.manager_agent_ui_style,
@@ -473,12 +704,22 @@ pub async fn install(state: &AppState) -> anyhow::Result<()> {
     // The fresh-spawn host is made in both modes: it sweeps the sessions an
     // earlier run left, which in the ACP mode are its Manager sessions'
     // rows, labelled as the native path's are.
-    let host = Arc::new(FreshSpawnHost::new(
+    let host = Arc::new(FreshSpawnHost::for_tenant(
         state.clone(),
         choice.clone(),
         &spawn.workdir,
+        tenant_context,
     )?);
-    let leftovers = host.leftover_sessions().await?;
+    // The sweep of a tenant that is not the single-user server's one is
+    // best effort: it must not keep the tenant from having a Manager.
+    let leftovers = match host.leftover_sessions().await {
+        Ok(leftovers) => leftovers,
+        Err(error) if tenant != ah_local_db::DEFAULT_TENANT_ID => {
+            tracing::warn!(tenant, %error, "could not list the Manager sessions a previous run left");
+            Vec::new()
+        }
+        Err(error) => return Err(error),
+    };
     let (agent, mechanisms) = match mode {
         ManagerMode::Native => {
             let agent = ManagerAgent::of(choice.agent, None);
@@ -534,9 +775,7 @@ pub async fn install(state: &AppState) -> anyhow::Result<()> {
         spawn.seed.clone(),
         config.manager_event_forks,
     )?;
-    config
-        .manager_evaluation
-        .install(ManagerEvaluationSetup::new(Arc::new(manager)));
+    slot.install(ManagerEvaluationSetup::new(Arc::new(manager)));
     if !leftovers.is_empty() {
         tracing::info!(
             count = leftovers.len(),

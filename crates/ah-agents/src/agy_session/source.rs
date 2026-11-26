@@ -675,15 +675,66 @@ pub(crate) fn is_caller_process(_uid: Option<&sysinfo::Uid>) -> bool {
 }
 
 /// The Gemini home a process uses, read from its environment when readable.
+#[cfg(any(not(unix), test))]
 fn process_gemini_dir(environ: &[OsString]) -> Option<PathBuf> {
-    let lookup = |key: &str| {
+    gemini_dir_from(|key| {
         environ.iter().find_map(|entry| {
             let entry = entry.to_string_lossy();
             let (name, value) = entry.split_once('=')?;
-            (name == key && !value.is_empty()).then(|| PathBuf::from(value))
+            (name == key).then(|| value.to_string())
         })
-    };
+    })
+}
+
+/// The Gemini home a process's variables name: `GEMINI_DIR`, else
+/// `$HOME/.gemini`; an empty variable counts as unset.
+fn gemini_dir_from(variable: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let lookup = |key: &str| variable(key).filter(|value| !value.is_empty()).map(PathBuf::from);
     lookup("GEMINI_DIR").or_else(|| lookup("HOME").map(|home| home.join(".gemini")))
+}
+
+/// The Gemini home of each candidate, by pid: `None` for a candidate that has
+/// exited since the scan (it is dropped), `Some(None)` for one whose
+/// environment cannot be read (it is assumed to share the caller's).
+///
+/// On Unix each candidate's two variables are read from its own environment
+/// (`ah_proc_inspect::process_env_var`) after a liveness check of that one
+/// process; a second `sysinfo` refresh would walk the whole table again
+/// (RA-M6). Elsewhere `sysinfo` reads the candidates' environments, as
+/// before.
+#[cfg(unix)]
+fn candidate_gemini_dirs(
+    _system: &mut sysinfo::System,
+    _candidates: &[(sysinfo::Pid, String)],
+) -> impl Fn(u32) -> Option<Option<PathBuf>> {
+    |pid| {
+        if !ah_proc_contain::identity::is_running(pid) {
+            return None;
+        }
+        Some(gemini_dir_from(|key| {
+            ah_proc_inspect::process_env_var(pid, key).ok().flatten()
+        }))
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::disallowed_methods)] // off Linux sysinfo reads only these pids
+fn candidate_gemini_dirs<'a>(
+    system: &'a mut sysinfo::System,
+    candidates: &[(sysinfo::Pid, String)],
+) -> impl Fn(u32) -> Option<Option<PathBuf>> + 'a {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+    let pids: Vec<sysinfo::Pid> = candidates.iter().map(|(pid, _)| *pid).collect();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        true,
+        ProcessRefreshKind::new().with_environ(UpdateKind::Always),
+    );
+    let system: &'a sysinfo::System = system;
+    move |pid| {
+        let process = system.process(sysinfo::Pid::from_u32(pid))?;
+        Some(process_gemini_dir(process.environ()))
+    }
 }
 
 /// Data roots named by the `--app_data_dir` of running `agy` processes that
@@ -704,6 +755,9 @@ pub fn running_agy_data_roots(gemini_dir: &Path) -> Vec<AgyDataRoot> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
     let mut system = System::new();
+    // A discovery scan: what it looks for can be any process of the host,
+    // so it reads the whole table by design (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -722,19 +776,13 @@ pub fn running_agy_data_roots(gemini_dir: &Path) -> Vec<AgyDataRoot> {
     if candidates.is_empty() {
         return Vec::new();
     }
-    let pids: Vec<Pid> = candidates.iter().map(|(pid, _)| *pid).collect();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&pids),
-        true,
-        ProcessRefreshKind::new().with_environ(UpdateKind::Always),
-    );
+    let candidate_gemini_dir = candidate_gemini_dirs(&mut system, &candidates);
 
     let ours = canonical_or_self(gemini_dir);
     let mut roots = candidates
         .into_iter()
         .filter_map(|(pid, value)| {
-            let process = system.process(pid)?;
-            if let Some(theirs) = process_gemini_dir(process.environ()) {
+            if let Some(theirs) = candidate_gemini_dir(pid.as_u32())? {
                 if canonical_or_self(&theirs) != ours {
                     return None;
                 }

@@ -829,7 +829,7 @@ async fn e2e_nsp6_enforced_on_part_of_a_repository_is_refused() {
     let sealed = seal(
         &resolve_contract(&LaunchSettings::default()),
         &SealInputs {
-            contraction: Some(enforced),
+            contraction: Some(Box::new(enforced)),
             policy_revision: policy_revision([]),
             ..SealInputs::default()
         },
@@ -847,7 +847,7 @@ async fn e2e_nsp6_enforced_on_part_of_a_repository_is_refused() {
     let sealed = seal(
         &resolve_contract(&LaunchSettings::default()),
         &SealInputs {
-            contraction: Some(whole.clone()),
+            contraction: Some(Box::new(whole.clone())),
             policy_revision: policy_revision([]),
             ..SealInputs::default()
         },

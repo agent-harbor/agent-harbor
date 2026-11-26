@@ -2089,6 +2089,24 @@ impl RestClient {
         self.post("/api/v1/proposals", request).await
     }
 
+    /// A session's effective capability policy
+    /// (`GET /api/v1/sessions/{id}/capability-policy`,
+    /// `specs/Interactive-Login-Requests.md` APR-AREQ11): per step capability,
+    /// and per capability and tier of the session's connector tools, the effect
+    /// in the `session` context, where it came from and the policy revision.
+    /// Readable by the session's own agent credential and by a person; the
+    /// Connector Tool Gateway keeps its copy from it.
+    pub async fn session_capability_policy(
+        &self,
+        session_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::SessionEffectivePolicy> {
+        self.get(&format!(
+            "/api/v1/sessions/{}/capability-policy",
+            path_component(session_id)
+        ))
+        .await
+    }
+
     /// List write-gated tool proposals (`GET /api/v1/proposals`), optionally
     /// of one department and/or one status (`pending`, `approved`, `rejected`).
     pub async fn list_proposals(
@@ -3447,6 +3465,7 @@ impl RestClient {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 

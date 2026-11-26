@@ -1,0 +1,56 @@
+#+TITLE: Voice input has no path from the user's microphone to an =ah= TUI or =ah task= reached over ssh and tmux
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =agents= =f670aac3e92=; the operator's setup (m1-mini's terminal, tmux on m1-mini, ssh, tmux on each fleet host)
+  :area: crates/ah-voice, crates/ah-background, crates/ah-cli (task --voice-input), the TUI; specs/Voice-Activation.md, specs/Handling-AH-URL-Scheme.md
+  :END:
+
+* Observed
+
+  The operator dictates on m1-mini, where the microphone is, but runs most
+  =ah= TUIs and =ah task= on fleet hosts, reached from m1-mini's terminal
+  over ssh, usually inside tmux on both ends. Nothing in Agent Harbor can
+  carry voice from that microphone to a TUI or =ah task= on the remote host:
+  - the desktop hold-to-talk (=crates/ah-background/src/audio.rs=,
+    =voice_prompt_file_args=) starts a new local task through
+    =ah task create --voice-prompt-file=, and cannot target an existing or
+    remote session;
+  - each =ah tui= registers only with the daemon of the host it runs on, and
+    Handling-AH-URL-Scheme.md "The primary dashboard" puts cross-machine
+    delivery out of scope;
+  - a session started on a fleet host does not reach the hub yet
+    (Auto-Daemonization.md AD-AREQ1, "not met"; the Self-Hosted-Fleet and
+    Session-Routing plans);
+  - the TUI emits no escape sequence a local helper could act on, and the
+    operator's tmux has =allow-passthrough off= (iTerm2 and Ghostty).
+
+  Only the WebUI in a local browser and the Electron app capture the
+  microphone of the machine the user sits at.
+
+* Expected
+
+  Voice input reaches the surface the user is working in, recorded by the
+  microphone of the machine the user sits at (Voice-Activation.md: one set of
+  activation modes for every voice surface; Voice-Read-Back.md: the read-back
+  and OK happen where the dictation goes). A surface reached over ssh and
+  tmux is a surface the user works in.
+
+* Evidence
+
+  - The design analysis, with four options, is in the operator's question
+    file =vuc-t7-real-use-proposal-2026-11-25.md= (voice-mgr state), decision
+    T7-6:
+    - (a) hub routing (needs AD-AREQ1 and cross-machine delivery);
+    - (b) an escape-sequence request through tmux (needs passthrough in
+      every layer, a terminal-side helper and input injection);
+    - (c) keystroke injection (loses the remote read-back and context);
+    - (d) an ssh-forwarded voice socket, like ssh-agent forwarding; this was
+      the recommendation.
+  - The operator decided on 2026-11-25 (Zahary Karadjov) not to build voice
+    input in the TUI session viewer for now. VUC-T7b ships =ah task
+    --voice-input= run locally and the desktop hold-to-talk on m1-mini
+    (milestones/2026-11-21-Voice-Use-Cases.milestones.org, VUC-T7b and its
+    T7-6 finding).

@@ -834,6 +834,7 @@ fn remote_rest_create_task_request_for_session(
         sub_session_launch: None,
         // The delegated copy is the same work: it keeps the session's level.
         priority: Some(session.priority),
+        origin_front_end: None,
         allowed_tools: None,
     })
 }
@@ -1327,6 +1328,25 @@ fn manager_feed_cli_args_in(
     Ok(args)
 }
 
+/// Put `manager` into the agent environment of a session the Manager host
+/// launched ([`crate::manager_session::MANAGER_ROLE_LABEL`];
+/// [`ah_domain_types::ORIGIN_FRONT_END_ENV`], `specs/Session-Lifecycle.md`
+/// FES-AREQ10), so every worker the Manager's agent starts with an `ah`
+/// launcher (`ah claude`, `ah task create`, `ah session new`) records
+/// `manager`. Every other session's agent gets none: the launcher would take
+/// any other value out of its agent's environment anyway, and a session its
+/// agent starts records `cli`. Applied after the operator's overrides, which
+/// therefore cannot name an origin.
+fn push_origin_front_end_env(env_vars: &mut Vec<(String, String)>, session: &Session) {
+    env_vars.retain(|(key, _)| key != ah_domain_types::ORIGIN_FRONT_END_ENV);
+    if crate::handlers::changes::is_manager_session(&session.task.labels, None) {
+        env_vars.push((
+            ah_domain_types::ORIGIN_FRONT_END_ENV.to_string(),
+            ah_domain_types::OriginFrontEnd::Manager.to_string(),
+        ));
+    }
+}
+
 /// The variables a Manager baseline's launch configuration adds to its
 /// agent's environment (`specs/Manager-Agent.md` § "The seed script", "One
 /// launch configuration"), empty for every other launch. Placed before the
@@ -1758,9 +1778,13 @@ fn apply_grok_max_turns_env(
 
 /// The `ah <agent>` launcher word of a resumed launch: the program of the
 /// agent's native resume recipe in the recovery capability registry
-/// (`ah_core::resume_recipe`), which is also the launcher's name. An agent
-/// without a recipe there (no registry entry, a protocol-only resume, the
-/// test mock) is refused: there is no production executable to resume it.
+/// (`ah_core::resume_recipe`), spelled as the launcher's canonical name. The
+/// two differ where the native executable is a launcher alias (MiniMax
+/// Code's `mcode`, the alias of `ah minimax-code`), so a program that names
+/// an agent is answered with that agent's [`AgentSoftware::cli_arg`]. An
+/// agent without a recipe there (no registry entry, a protocol-only resume,
+/// the test mock) is refused: there is no production executable to resume
+/// it.
 pub fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&'static str> {
     if *agent_type == AgentType::MockAgent {
         anyhow::bail!("mock agent has no production resume executable");
@@ -1768,7 +1792,8 @@ pub fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&'static
     let recipe = ah_core::resume_recipe(agent_type).map_err(|reason| {
         anyhow::anyhow!("{} cannot be resumed: {reason}", agent_type.display_name())
     })?;
-    Ok(recipe.recipe.program.as_str())
+    let program = recipe.recipe.program.as_str();
+    Ok(program.parse::<AgentSoftware>().map_or(program, |software| software.cli_arg()))
 }
 
 /// The environment of a resumed launch: the agent's own resume environment
@@ -2461,6 +2486,9 @@ pub struct TaskExecutor {
     /// a session is refused at dispatch, never launched in an unprepared
     /// workspace ([`Self::with_contract_preparer`]).
     contract_preparer: Option<Arc<crate::contract_preparation::ContractWorkspacePreparer>>,
+    /// NSP5: the named starting points sessions admitted from one are
+    /// prepared from ([`Self::with_named_sessions`]).
+    named_sessions: Option<Arc<crate::named_starting_point_sessions::NamedSessions>>,
     /// The instance's side-effect counters ([`crate::side_effects`]): clones
     /// (workspace provisioning), process starts and credential release are
     /// counted where they happen.
@@ -3105,6 +3133,7 @@ impl TaskExecutor {
             handoff_feedback_relay: None,
             admission_db: None,
             contract_preparer: None,
+            named_sessions: None,
             remote_rest_handoff_cleanup_sessions: Arc::new(RwLock::new(HashSet::new())),
             remote_rest_handoff_cleanup_poll_interval: REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL,
             provisioning_lock: Arc::new(Mutex::new(())),
@@ -3474,6 +3503,16 @@ impl TaskExecutor {
         self
     }
 
+    /// Prepare sessions admitted from a named starting point (NSP5) through
+    /// `sessions`.
+    pub fn with_named_sessions(
+        mut self,
+        sessions: crate::named_starting_point_sessions::NamedSessions,
+    ) -> Self {
+        self.named_sessions = Some(Arc::new(sessions));
+        self
+    }
+
     /// Prepare the workspaces of sessions whose contract pins a dependency
     /// closure with `preparer` ([`crate::contract_preparation`]).
     pub fn with_contract_preparer(
@@ -3522,6 +3561,7 @@ impl TaskExecutor {
             handoff_feedback_relay: self.handoff_feedback_relay.clone(),
             admission_db: self.admission_db.clone(),
             contract_preparer: self.contract_preparer.clone(),
+            named_sessions: self.named_sessions.clone(),
             remote_rest_handoff_cleanup_sessions: Arc::clone(
                 &self.remote_rest_handoff_cleanup_sessions,
             ),
@@ -4817,6 +4857,7 @@ impl TaskExecutor {
             session.session.llm_provider.as_ref(),
             session.session.agent.acp_stdio_launch_command.as_ref(),
         );
+        push_origin_front_end_env(&mut env_vars, &session.session);
         // SDS5: a relaunched session gets a fresh capability token (SDS7: listing
         // its contract's `data-sources` grant).
         self.push_session_capability_env(
@@ -5813,6 +5854,17 @@ impl TaskExecutor {
         session: &mut Session,
         contract: Option<&crate::admission::AdmittedContract>,
     ) -> Result<Option<PathBuf>> {
+        // NSP5: a session admitted from a named starting point is prepared
+        // from its publication exactly as the contraction record of its
+        // contract says (`crate::named_starting_point_sessions`).
+        if let Some(admitted) = contract {
+            if prepares_from_named_starting_point(admitted) {
+                return self
+                    .boxed_prepare_named_starting_point_session(session, admitted)
+                    .await
+                    .map(Some);
+            }
+        }
         let Some(contract) = contract.filter(|contract| contract.contract.closure.is_some()) else {
             return Ok(None);
         };
@@ -5843,6 +5895,92 @@ impl TaskExecutor {
                 })?;
         session.workspace.mount_path = prepared.destination.to_string_lossy().into_owned();
         Ok(Some(prepared.destination))
+    }
+
+    /// [`Self::prepare_named_starting_point_session`]'s future, built on the
+    /// heap in a frame of its own (`Box::pin` of an `async fn` call would
+    /// first materialize it in the launch's already large frame).
+    #[inline(never)]
+    fn boxed_prepare_named_starting_point_session<'a>(
+        &'a self,
+        session: &'a mut Session,
+        admitted: &'a crate::admission::AdmittedContract,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf>> + Send + 'a>> {
+        Box::pin(self.prepare_named_starting_point_session(session, admitted))
+    }
+
+    /// [`Self::release_named_starting_point_session`]'s future, built on the
+    /// heap in a frame of its own.
+    #[inline(never)]
+    fn boxed_release_named_starting_point_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(self.release_named_starting_point_session(session_id))
+    }
+
+    /// Prepare `session` from the named starting point its admitted contract
+    /// records (NSP5): `Preparer::start_session` under the contract's
+    /// contraction record; the session root of the prepared view becomes the
+    /// session's workspace. Refused (the launch fails) when the server keeps
+    /// no named starting points, or the starting point moved since admission.
+    async fn prepare_named_starting_point_session(
+        &self,
+        session: &mut Session,
+        admitted: &crate::admission::AdmittedContract,
+    ) -> Result<PathBuf> {
+        let (sessions, org_id, key, record) = self.named_session_of(session, admitted)?;
+        let root = sessions.prepare_session(&org_id, &key, &record, &session.id).await.map_err(
+            |error| {
+                anyhow::anyhow!(
+                    "refusing to launch session {}: it could not be prepared from starting point \
+                     {} under execution contract {}: {error}",
+                    session.id,
+                    record.starting_point,
+                    admitted.id
+                )
+            },
+        )?;
+        session.workspace.mount_path = root.to_string_lossy().into_owned();
+        Ok(root)
+    }
+
+    /// The named starting-point context of a session admitted from one.
+    fn named_session_of(
+        &self,
+        session: &Session,
+        admitted: &crate::admission::AdmittedContract,
+    ) -> Result<(
+        crate::named_starting_point_sessions::NamedSessions,
+        String,
+        ah_named_starting_points::UpdaterKey,
+        ah_rest_api_contract::ContractContraction,
+    )> {
+        let record =
+            admitted.contract.contraction.as_deref().cloned().ok_or_else(|| {
+                anyhow::anyhow!("contract {} records no contraction", admitted.id)
+            })?;
+        let workspace = admitted.contract.workspace.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "contract {} records a contraction of {} but no workspace",
+                admitted.id,
+                record.starting_point
+            )
+        })?;
+        let sessions = self.named_sessions.as_deref().cloned().ok_or_else(|| {
+            anyhow::anyhow!(
+                "contract {} starts session {} from starting point {}, and this executor keeps \
+                 no named starting points",
+                admitted.id,
+                session.id,
+                record.starting_point
+            )
+        })?;
+        let key = sessions
+            .key(&workspace.id, &record.starting_point)
+            .map_err(anyhow::Error::msg)?;
+        let org_id = tenant_context_for_launch(session)?.org_id().as_ref().to_string();
+        Ok((sessions, org_id, key, record))
     }
 
     /// The task a session belongs to: its durable row's binding, or — in the
@@ -6418,9 +6556,13 @@ impl TaskExecutor {
                 .await;
         }
 
-        // Provision workspace
+        // Provision workspace. A session prepared from a named starting point
+        // works in its prepared view: no other starting point is selected on
+        // top of it (`provision_workspace`'s `from_named_view`).
+        let from_named_view =
+            launch_context.contract.as_ref().is_some_and(prepares_from_named_starting_point);
         let (provisioned_workspace, provisioned_cleanup) =
-            match self.provision_workspace(&mut internal_session.session).await {
+            match self.provision_workspace(&mut internal_session.session, from_named_view).await {
                 Ok(WorkspaceProvisioningOutcome::LocalExecution {
                     provisioned_workspace,
                     cleanup,
@@ -6778,6 +6920,7 @@ impl TaskExecutor {
             &mut env_vars,
         );
         extra_cli_args.extend(envelope.args.iter().cloned());
+        push_origin_front_end_env(&mut env_vars, &internal_session.session);
         // SDS5: the session's capability token, after the envelope so no
         // plan or override can replace it. SDS7: it lists the contract's
         // `data-sources` grant.
@@ -8203,14 +8346,41 @@ impl TaskExecutor {
     /// create the branch but the agent would then run in-place without binding, causing
     /// writes to leak to the source.
     ///
+    /// `from_named_view`: the session was prepared from a named starting point
+    /// (NSP5), and its workspace is the session root of that view. No other
+    /// starting point is then selected for it, neither an explicit one nor the
+    /// automatic selection by the session's repository: either would start
+    /// the session from that starting point instead (an image-backed record's
+    /// workspace, or a filesystem snapshot branched over the view), which can
+    /// hold the repositories the contraction removed
+    /// (`specs/Named-Starting-Points.md` NSP-AREQ12). Admission refuses a
+    /// launch from a named starting point that selects another one
+    /// (`named-starting-point-conflicts-with-starting-point`); a session that
+    /// still carries one here is refused too.
+    ///
     /// Returns where the task should execute after workspace provisioning.
     async fn provision_workspace(
         &self,
         session: &mut Session,
+        from_named_view: bool,
     ) -> Result<WorkspaceProvisioningOutcome> {
         let working_copy_mode = session.workspace.snapshot_provider.clone();
         let source_path = session.workspace.mount_path.clone();
-        let launch_starting_point = self.resolve_session_starting_point_launch(session).await?;
+        let launch_starting_point = if from_named_view {
+            if let Some(selector) = session_starting_point_selector(session) {
+                anyhow::bail!(
+                    "refusing to launch session {}: it was prepared from a named starting point \
+                     and also selects the starting point {selector:?}; it works in its prepared \
+                     view only",
+                    session.id
+                );
+            }
+            ResolvedStartingPointLaunch::RepositoryBranch {
+                fallback_reason: None,
+            }
+        } else {
+            self.resolve_session_starting_point_launch(session).await?
+        };
         session.starting_point_fallback_reason =
             launch_starting_point.fallback_reason().map(str::to_string);
         session.starting_point_selection = None;
@@ -9277,6 +9447,8 @@ impl TaskExecutor {
     /// Only the exact `<materializer-dir>/sessions/<org>/<session>/` path is
     /// removed, never the materializer's cache, state or credential store.
     async fn release_prepared_workspace(&self, session_id: &str) -> Result<()> {
+        // NSP5: a session prepared from a named starting point ends its view.
+        self.boxed_release_named_starting_point_session(session_id).await?;
         let Some(preparer) = self.contract_preparer.as_ref() else {
             return Ok(());
         };
@@ -9313,6 +9485,47 @@ impl TaskExecutor {
                     "reclaimed the workspace prepared under the session's execution contract"
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// End the session-view instance of a session prepared from a named
+    /// starting point (NSP5), with the contracted baseline no other session
+    /// uses. Nothing to do for any other session.
+    async fn release_named_starting_point_session(&self, session_id: &str) -> Result<()> {
+        if self.named_sessions.is_none() {
+            return Ok(());
+        }
+        let Some(session) = self.session_store.get_session(session_id).await? else {
+            return Ok(());
+        };
+        let org_id = tenant_context_for_launch(&session.session)?.org_id().as_ref().to_string();
+        let task_id = self.session_task_id(&session.session).await?;
+        let Some(admitted) = crate::admission::contract_for_launch(
+            self.admission_database(),
+            &org_id,
+            session_id,
+            task_id.as_deref(),
+        )
+        .await
+        .map_err(anyhow::Error::msg)?
+        else {
+            return Ok(());
+        };
+        if !prepares_from_named_starting_point(&admitted) {
+            return Ok(());
+        }
+        let (sessions, org_id, key, record) = self.named_session_of(&session.session, &admitted)?;
+        if sessions
+            .end_session(&org_id, &key, &record, session_id)
+            .await
+            .map_err(anyhow::Error::msg)?
+        {
+            info!(
+                session_id = %session_id,
+                starting_point = %record.starting_point,
+                "ended the session's view of its named starting point"
+            );
         }
         Ok(())
     }
@@ -10571,6 +10784,9 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
         TaskManagerMessage::SessionControlAckRequest(_) => "SessionControlAckRequest",
         TaskManagerMessage::SessionControlAck(_) => "SessionControlAck",
+        TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
+        TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
+        TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -11544,7 +11760,10 @@ async fn handle_recorder_connection(
             }
             Ok(
                 TaskManagerMessage::SessionControlAckRequest(_)
-                | TaskManagerMessage::SessionControlAck(_),
+                | TaskManagerMessage::SessionControlAck(_)
+                | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
+                | TaskManagerMessage::NativeWatchVerdict(_)
+                | TaskManagerMessage::NativeFilesChanged(_),
             ) => {
                 // Acknowledgements of session-socket commands travel between a
                 // recorder and its followers only.
@@ -12653,6 +12872,20 @@ fn contract_data_source_grant(
     contract
         .and_then(|contract| contract.contract.grants.data_sources.clone())
         .unwrap_or_default()
+}
+
+/// Whether a session launched under `contract` is prepared from the named
+/// starting point its contraction record names (NSP5): every contract that
+/// records a contraction and is not a child contract narrowed from a parent's.
+///
+/// Unlike [`is_sub_session_for_preparation`], a session the server records
+/// under a parent (a task's `parentSessionId`) is still prepared from its own
+/// record: it was admitted on its own starting point, with the parent's
+/// history (`specs/Named-Starting-Points.md` NSP-AREQ12), and working in its
+/// parent's workspace instead would ignore the view its admission decided
+/// (the parent's may hold repositories this session's contraction removed).
+fn prepares_from_named_starting_point(contract: &crate::admission::AdmittedContract) -> bool {
+    contract.contract.contraction.is_some() && !contract.is_narrowed_from_parent()
 }
 
 /// WA3: whether `session`, launching under `contract`, is a sub-session for

@@ -287,6 +287,32 @@ impl XpcControlService {
                 Some(libc::ENOTSUP as u32),
             )
             .as_ssz_bytes()),
+            // Bound control channels (a per-branch endpoint for a hosted
+            // session) are the AgentHarborFS daemon's
+            // (`specs/AgentHarborFS/AgentHarborFS-Control-Messages.md`
+            // § Bound control channels); this host has none to hand out.
+            Request::BranchEndpoint((_, _)) => Ok(Response::error(
+                "Branch endpoints are not supported by the FSKit host control service".into(),
+                Some(libc::ENOTSUP as u32),
+            )
+            .as_ssz_bytes()),
+            // `snapshot.delete`: `EBUSY` while a live branch was made from
+            // the snapshot (`AgentHarborFS-Control-Messages.md` § Operations).
+            Request::SnapshotDelete((_, req)) => {
+                let snapshot_str = String::from_utf8_lossy(&req.snapshot).to_string();
+                let response = match snapshot_str.parse::<agentharborfs_core::SnapshotId>() {
+                    Err(_) => Response::error("Invalid snapshot ID".into(), Some(22)),
+                    Ok(id) => match self.adapter.core().snapshot_delete_reclaiming(id) {
+                        Ok(reclaimed) => Response::snapshot_delete(req.snapshot.clone(), reclaimed),
+                        Err(agentharborfs_core::FsError::Busy) => Response::error(
+                            format!("snapshot {snapshot_str} is in use: a live branch was made from it"),
+                            Some(libc::EBUSY as u32),
+                        ),
+                        Err(e) => Response::error(format!("{:?}", e), Some(libc::EIO as u32)),
+                    },
+                };
+                Ok(response.as_ssz_bytes())
+            }
         }
     }
 

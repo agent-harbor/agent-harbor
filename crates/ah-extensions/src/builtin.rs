@@ -3130,7 +3130,7 @@ mod connector_capability_registry_tests {
 
     use super::*;
     use crate::capability::evaluate_connector_tool;
-    use crate::connector_capability::{ConnectorCapabilityClass, ConnectorTier};
+    use crate::connector_capability::{CapabilityClass, ConnectorTier, is_read_tier_class};
     use crate::schema::SAAS_CONNECTOR_CATEGORY;
 
     const R: Option<ConnectorTier> = Some(ConnectorTier::ReadOnly);
@@ -3297,7 +3297,7 @@ mod connector_capability_registry_tests {
                 let capability = entry.capability_entry().expect("registered");
                 // The invariant: the read tier holds only read and local.
                 assert!(
-                    capability.class.is_read_tier_class(),
+                    is_read_tier_class(capability.class),
                     "{name}: {}",
                     entry.tool
                 );
@@ -3309,7 +3309,7 @@ mod connector_capability_registry_tests {
             }
             for rule in &policy.write_gated_tools {
                 let capability = rule.capability_entry().expect("registered");
-                if capability.class.is_read_tier_class() {
+                if is_read_tier_class(capability.class) {
                     read_or_local += 1;
                 }
                 assert!(rule.escalate.is_empty(), "{name}: {}", rule.tool);
@@ -3321,7 +3321,7 @@ mod connector_capability_registry_tests {
             for adapter in &manifest.trigger_adapters {
                 assert_eq!(
                     adapter.capability_entry().map(|c| c.class),
-                    Some(ConnectorCapabilityClass::Read),
+                    Some(CapabilityClass::Read),
                     "{name}: {}",
                     adapter.id
                 );
@@ -3371,6 +3371,246 @@ mod connector_capability_registry_tests {
         );
     }
 
+    /// The manifests of every built-in connector, as the server's catalog
+    /// lists them.
+    fn builtin_connectors(catalog: &BuiltinCatalog) -> Vec<&ExtraManifest> {
+        catalog
+            .entries()
+            .filter(|entry| entry.manifest.has_category(SAAS_CONNECTOR_CATEGORY))
+            .map(|entry| &entry.manifest)
+            .collect()
+    }
+
+    /// One row of [`REGISTRY_ROWS`]: `(capability, class, bundle, refines,
+    /// tiers, trigger operation, limit fields, default cancel window)`.
+    type SectionRow = (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        &'static [&'static str],
+        bool,
+        &'static [&'static str],
+        u64,
+    );
+
+    /// `(capability, class, bundle, refines, tiers, trigger operation, limit
+    /// fields, default cancel window)` of every connector entry, from the
+    /// section's tables: the read table's tiers, `write_gated` for every
+    /// write, "amount" where the write table says so, `0` seconds for `read`
+    /// and `local` and `600` otherwise, and no trigger operation, because no
+    /// built-in connector declares a `[[trigger_adapters]]` entry yet (all of
+    /// them wait on GW8).
+    #[rustfmt::skip]
+    const REGISTRY_ROWS: &[SectionRow] = &[
+        ("payments.read", "read", "spend.approve", None, &["read_only"], false, &[], 0),
+        ("ledger.read", "read", "spend.approve", None, &["read_only", "write_gated"], false, &[], 0),
+        ("treasury.read", "read", "spend.approve", None, &["read_only"], false, &[], 0),
+        ("crm.read", "read", "publication.approve", None, &["read_only"], false, &[], 0),
+        ("email.read", "read", "publication.approve", None, &["read_only"], false, &[], 0),
+        ("analytics.read", "read", "publication.approve", None, &["read_only"], false, &[], 0),
+        ("cms.read", "read", "publication.approve", None, &["read_only", "write_gated"], false, &[], 0),
+        ("social.read", "read", "publication.approve", None, &["read_only"], false, &[], 0),
+        ("cms.preview", "local", "publication.approve", None, &["read_only"], false, &[], 0),
+        ("docs.read", "read", "legal.approve", None, &["read_only"], false, &[], 0),
+        ("knowledge.read", "read", "publication.approve", None, &["read_only"], false, &[], 0),
+        ("contracts.read", "read", "legal.approve", None, &["read_only"], false, &[], 0),
+        ("contracts.diff", "local", "legal.approve", None, &["read_only"], false, &[], 0),
+        ("payments.refund", "spend", "spend.approve", None, &["write_gated"], false, &["amount"], 600),
+        ("billing.credit_note.issue", "spend", "spend.approve", None, &["write_gated"], false, &["amount"], 600),
+        ("billing.draft.create", "draft", "spend.approve", None, &["write_gated"], false, &["amount"], 600),
+        ("billing.invoice.create", "spend", "spend.approve", None, &["write_gated"], false, &[], 600),
+        ("ledger.journal_entry.post", "spend", "spend.approve", None, &["write_gated"], false, &["amount"], 600),
+        ("ledger.categorize", "spend", "spend.approve", None, &["write_gated"], false, &[], 600),
+        ("disputes.evidence.submit", "outward", "spend.approve", None, &["write_gated"], false, &[], 600),
+        ("cms.draft.create", "draft", "publication.approve", None, &["write_gated"], false, &[], 600),
+        ("cms.publish.public", "outward", "publication.approve", None, &["write_gated"], false, &[], 600),
+        ("social.post.public", "outward", "publication.approve", None, &["write_gated"], false, &[], 600),
+        ("email.draft.create", "draft", "publication.approve", None, &["write_gated"], false, &[], 600),
+        ("email.sequence.enroll", "outward", "publication.approve", None, &["write_gated"], false, &[], 600),
+        ("crm.record.update", "record", "publication.approve", None, &["write_gated"], false, &[], 600),
+        ("docs.suggest", "outward", "publication.approve", None, &["write_gated"], false, &[], 600),
+        ("docs.suggest.legal", "outward", "legal.approve", Some("docs.suggest"), &["write_gated"], false, &[], 600),
+        ("contracts.draft", "draft", "legal.approve", None, &["write_gated"], false, &[], 600),
+        ("contracts.send", "binding", "legal.approve", None, &["write_gated"], false, &[], 600),
+        ("knowledge.write", "record", "publication.approve", None, &["write_gated"], false, &[], 600),
+    ];
+
+    /// The registry entries built from the built-in manifests are accepted by
+    /// the generic layer beside the step capabilities, collide with none of
+    /// them, and carry exactly the section's attributes.
+    #[test]
+    fn test_registry_entries_from_the_builtin_manifests_are_the_sections() {
+        use ah_rest_api_contract::{Capability, CapabilityRegistry};
+
+        use crate::connector_capability::{
+            connector_capability_registry, connector_registry_entries,
+        };
+
+        let (catalog, _cache) = catalog();
+        let connectors = builtin_connectors(&catalog);
+        assert_eq!(connectors.len(), CONNECTORS.len());
+        let entries = connector_registry_entries(connectors.iter().copied());
+        type Row<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            Option<&'a str>,
+            Vec<&'a str>,
+            bool,
+            Vec<&'a str>,
+            u64,
+        );
+        let actual: Vec<Row<'_>> = entries
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry.family, entry.name.split('.').next().unwrap());
+                (
+                    entry.name.as_str(),
+                    entry.class.as_str(),
+                    entry.bundle.as_str(),
+                    entry.refines.as_deref(),
+                    entry.tiers.iter().map(String::as_str).collect(),
+                    entry.has_trigger_operation,
+                    entry.limit_fields.iter().map(|field| field.as_str()).collect(),
+                    entry.default_cancel_window_seconds,
+                )
+            })
+            .collect();
+        let expected: Vec<Row<'_>> = REGISTRY_ROWS
+            .iter()
+            .map(
+                |(name, class, bundle, refines, tiers, trigger, limits, window)| {
+                    (
+                        *name,
+                        *class,
+                        *bundle,
+                        *refines,
+                        tiers.to_vec(),
+                        *trigger,
+                        limits.to_vec(),
+                        *window,
+                    )
+                },
+            )
+            .collect();
+        assert_eq!(actual, expected);
+
+        let registry = connector_capability_registry(connectors.iter().copied())
+            .expect("the generic layer accepts the connector entries");
+        let steps = CapabilityRegistry::steps();
+        assert_eq!(
+            registry.entries().count(),
+            steps.entries().count() + REGISTRY_ROWS.len(),
+            "no connector capability collides with a step capability"
+        );
+        for step in Capability::ALL {
+            assert_eq!(
+                registry.get(step.name()),
+                steps.get(step.name()),
+                "{}",
+                step.name()
+            );
+        }
+        for entry in &entries {
+            assert_eq!(registry.get(&entry.name), Some(entry));
+        }
+    }
+
+    /// The nesting invariant through the generic layer's own resolver: under
+    /// the `standard` preset with no entries, in the session context, every
+    /// operation of a built-in connector in tier `read_only` is `unattended`
+    /// and every one in `write_gated` is `approval`, which is what each does
+    /// today; and each of them is unattended under `unattended-reads` when it
+    /// is under `standard`, so the presets nest (APR-AREQ8).
+    #[test]
+    fn test_standard_runs_the_read_tier_alone_and_holds_the_write_tier() {
+        use ah_rest_api_contract::{
+            Effect, Operation, PolicyContext, PolicyEffects, PolicyRef, Preset, resolve_effect,
+        };
+
+        use crate::connector_capability::connector_capability_registry;
+
+        let (catalog, _cache) = catalog();
+        let connectors = builtin_connectors(&catalog);
+        let registry =
+            connector_capability_registry(connectors.iter().copied()).expect("a valid registry");
+        let empty = PolicyEffects::new();
+        let effect = |preset: Preset, capability: &str, tier: ConnectorTier| {
+            resolve_effect(
+                &registry,
+                PolicyRef {
+                    preset,
+                    effects: &empty,
+                },
+                &[],
+                Operation::in_tier(capability, tier.token()),
+                PolicyContext::Session,
+            )
+            .unwrap_or_else(|error| panic!("{capability}: {error}"))
+            .effect
+        };
+        let mut operations = Vec::new();
+        for manifest in &connectors {
+            let policy = manifest.connector_policy.as_ref().expect("a connector policy");
+            for entry in &policy.read_only_tools {
+                operations.push((
+                    entry.tool.as_str(),
+                    entry.capability.as_str(),
+                    ConnectorTier::ReadOnly,
+                ));
+            }
+            for rule in &policy.write_gated_tools {
+                operations.push((
+                    rule.tool.as_str(),
+                    rule.capability.as_str(),
+                    ConnectorTier::WriteGated,
+                ));
+            }
+        }
+        assert!(operations.len() > 64, "{}", operations.len());
+        for (tool, capability, tier) in operations {
+            let expected = match tier {
+                ConnectorTier::ReadOnly => Effect::Unattended,
+                ConnectorTier::WriteGated => Effect::Approval,
+            };
+            let standard = effect(Preset::Standard, capability, tier);
+            assert_eq!(
+                standard,
+                expected,
+                "{tool}: {capability} [{}]",
+                tier.token()
+            );
+            if standard == Effect::Unattended {
+                assert_eq!(
+                    effect(Preset::UnattendedReads, capability, tier),
+                    Effect::Unattended,
+                    "{tool}: {capability} [{}]",
+                    tier.token()
+                );
+            }
+        }
+        // The same over the registry's own tier attribute, which is what the
+        // capability listing resolves.
+        for entry in registry.entries().filter(|entry| !entry.tiers.is_empty()) {
+            for tier in ConnectorTier::ALL {
+                if !entry.tiers.iter().any(|own| own == tier.token()) {
+                    continue;
+                }
+                let expected = match tier {
+                    ConnectorTier::ReadOnly => Effect::Unattended,
+                    ConnectorTier::WriteGated => Effect::Approval,
+                };
+                assert_eq!(
+                    effect(Preset::Standard, &entry.name, tier),
+                    expected,
+                    "{}",
+                    entry.name
+                );
+            }
+        }
+    }
+
     /// Every rule routes, through its capability's bundle, to the request
     /// category it named before, so proposal routing is unchanged; and every
     /// rule whose capability takes amount limits has its `amount_field`.
@@ -3393,7 +3633,7 @@ mod connector_capability_registry_tests {
                         );
                         let capability = rule.capability_entry().unwrap();
                         assert_eq!(
-                            capability.amount_limits,
+                            capability.takes_amount_limits(),
                             rule.amount_field.is_some(),
                             "{name}: {}",
                             rule.tool

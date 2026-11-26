@@ -5,7 +5,13 @@
 //! (`specs/3rd-Party-Agents/Claude-Code-Web.md`).
 //!
 //! * [`registry`]: the session registry (local table first, then the hub);
-//! * [`commands`]: `ah cloud list|status|log|send`.
+//! * [`commands`]: `ah cloud list|status|log|send|watch|approve|land`;
+//! * [`watch`]: the CLD-M4 watcher (`watch`) and `approve`;
+//! * [`policy`]: the repository policy `approve` applies;
+//! * [`land`]: what `ah cloud land` runs in a checkout (CLD-AREQ9).
 
 pub mod commands;
+pub mod land;
+pub mod policy;
 pub mod registry;
+pub mod watch;

@@ -185,10 +185,28 @@ impl ManagerTuiArgs {
             }))?;
             return Ok(());
         }
-        anyhow::bail!(
-            "the seeded launch needs the proxy's seed support (FM20), which this build \
-             does not have yet; use --print-seed to check the workspace's seed"
-        )
+        use anyhow::Context as _;
+        let cwd = std::env::current_dir().context("the current directory")?;
+        let state_root = ah_domain_types::workspace::ah_state_base_dir()
+            .ok_or_else(|| anyhow::anyhow!("no Agent Harbor state directory (HOME unset?)"))?;
+        let conversation = uuid::Uuid::new_v4().hyphenated().to_string();
+        let fork_conversation = uuid::Uuid::new_v4().hyphenated().to_string();
+        let resume = |conversation: &str| -> anyhow::Result<Vec<String>> {
+            ah_recovery_capability::registry()
+                .native_resume(ah_domain_types::AgentSoftware::Claude)
+                .context("Claude Code's native resume recipe")?
+                .passthrough_args(conversation)
+                .context("Claude Code's resume of the Manager's baseline")
+        };
+        let launch = crate::manager_seeded_launch::plan(
+            &seed,
+            &cwd,
+            &state_root,
+            &conversation,
+            &fork_conversation,
+            &resume,
+        )?;
+        crate::manager_seeded_launch::run(&seed, &launch)
     }
 }
 
@@ -581,7 +599,11 @@ impl ManagerRunArgs {
     /// How the Manager launches under the workspace's repository LLM policy
     /// (`RAR-AREQ5`): on the workspace, or in manifest-only triage.
     async fn resolve_launch(&self, work_dir: &Path) -> anyhow::Result<ManagerLaunch> {
-        let credentials_config = crate::agent::repo_llm_policy::process_credentials_config()?;
+        let mut credentials_config = crate::agent::repo_llm_policy::process_credentials_config()?;
+        // A manifest-only triage binds the Manager's account here, through the
+        // launcher's selection, so it reads the operator's
+        // `[credentials.selection]` as a launch does (`MAS-INV7`).
+        credentials_config.selection = crate::agent::credential_selection::configured_selection();
         crate::agent::repo_llm_policy::resolve_manager_launch(
             work_dir,
             &credentials_config,
@@ -595,7 +617,9 @@ impl ManagerRunArgs {
     ///
     /// In manifest-only triage the Manager runs in place in a fresh directory
     /// holding only the workspace manifest — no member working tree — on the
-    /// account `[manager_agent.llm-policy]` permits.
+    /// account `[manager_agent.llm-policy]` permits that
+    /// [`crate::agent::repo_llm_policy::resolve_manager_launch`] chose under
+    /// the concurrency bound and the admission gate.
     pub(crate) fn manager_agent_command(
         &self,
         prompt: &str,
@@ -604,6 +628,12 @@ impl ManagerRunArgs {
     ) -> anyhow::Result<(std::process::Command, Option<tempfile::TempDir>)> {
         let mut cmd = ah_invocation()?;
         cmd.arg("agent").arg("start");
+        // The Manager's session, and every worker its agent starts with an
+        // `ah` launcher, record `manager` (FES-AREQ10).
+        cmd.env(
+            ah_domain_types::ORIGIN_FRONT_END_ENV,
+            ah_domain_types::OriginFrontEnd::Manager.as_str(),
+        );
         cmd.arg("--agent").arg(&self.agent);
         if let Some(ref model) = self.model {
             cmd.arg("--model").arg(model);

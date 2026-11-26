@@ -179,6 +179,48 @@ pub fn connector_catalog(
     }
 }
 
+/// The layered Extension store the server serves connectors from: the
+/// installed Extensions under the AH home, then the built-ins of the ah-lib
+/// chain. `GET /api/v1/extensions` lists from it and the capability registry
+/// is built from it, so both see the same connectors.
+pub fn served_extension_store() -> InstalledWithBuiltins {
+    InstalledWithBuiltins::with_default_ah_lib(crate::ah_extras::store::extras_store_roots())
+}
+
+/// The capability registry (APR-AREQ7) of a server whose connectors are the
+/// `saas-connector` Extensions of `store`: the step capabilities and the
+/// connector entries of `specs/Department-SaaS-Connectors.md` § "The
+/// connector entries of the registry", with the tiers and trigger operations
+/// those connectors give them ([`ah_extensions::connector_capability`]).
+///
+/// The connectors are listed exactly as [`connector_catalog`] lists them. A
+/// connector whose manifest cannot be read is in the listing's `problems` and
+/// contributes nothing; every connector capability is registered whatever
+/// connectors are installed. An error is a disagreement between the
+/// connector table and the generic layer, a defect the server must not start
+/// with: it never falls back to the step capabilities alone, which would
+/// refuse every policy key naming a connector operation.
+pub fn capability_registry(
+    store: &InstalledWithBuiltins,
+) -> Result<ah_rest_api_contract::CapabilityRegistry, String> {
+    let listing = store.layered().list_by_category(ah_extensions::SAAS_CONNECTOR_CATEGORY);
+    ah_extensions::connector_capability::connector_capability_registry(
+        listing.entries.iter().map(|entry| &entry.manifest),
+    )
+}
+
+/// [`capability_registry`] over [`served_extension_store`], read off the
+/// async runtime (discovering the built-ins reads the ah-lib chain).
+pub async fn load_capability_registry() -> anyhow::Result<ah_rest_api_contract::CapabilityRegistry>
+{
+    tokio::task::spawn_blocking(|| capability_registry(&served_extension_store()))
+        .await
+        .map_err(|error| anyhow::anyhow!("loading the connector capabilities failed: {error}"))?
+        .map_err(|error| {
+            anyhow::anyhow!("the connector capabilities cannot be registered: {error}")
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

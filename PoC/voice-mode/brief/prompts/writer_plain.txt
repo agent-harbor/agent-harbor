@@ -1,0 +1,13 @@
+Below is a call brief. On the call, a voice will talk the user through it. The user hears it, cannot see it, and does not know the project's internal names. Write the brief's plain-language layer: what the voice says first, in everyday words.
+
+Rules:
+- situation: what this is about, in two or three short sentences a busy person understands on first hearing.
+- why_it_matters: why the decision matters to the user: what waits on it, what it costs, what changes for them.
+- options: for each option of the brief's first question ({labels}), its label and what choosing it means for the user, in one or two sentences: what happens next, how long, what it risks.
+- recommendation: the recommended option and why, in one or two sentences.
+- No identifiers anywhere: no PR, issue or ticket numbers, no commit hashes or revisions, no file names or paths, no task, milestone or question ids, no configuration keys, no host or machine names. Say what each one stands for instead ("the change to the voice server", "the study's last test", "the backup machine"). Times, durations and amounts are fine.
+- Use only what the brief says. Never invent a fact.
+
+=== CALL BRIEF ===
+{brief}
+=== END OF CALL BRIEF ===

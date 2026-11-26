@@ -451,7 +451,7 @@ Session card states side by side with the task card and the sidebar's cards:
 `components-workspacesidebar--width-960` for DASH-20/33. Parts:
 `task-details-milestonetracker--in-progress`, `--with-blocked-milestones`,
 `--all-completed`, `--early-stage`;
-`task-details-taskprogressviewer--milestones-view`;
+`pages-taskdetails--pie-popup`;
 `task-details-featurecatalog--early-research`, `--prioritized`,
 `--in-progress`, `--interactive`, `--empty`;
 `task-details-herocard--running`, `--docked-running`, `--completed`,
@@ -492,20 +492,28 @@ the ExecutorSummary dropdown — all need popup-open stories (below).
 
 ### Missing stories (the capture-tooling agent adds them)
 
+- (Done 2026-11-26: the pie popup's Sessions view is
+  `pages-taskdetails--pie-popup-sessions`; the breakpoint edge is
+  `components-workspacesidebar--width-560` and `--width-600`; the executor
+  summary's dropdown open is `components-layout-executorsummary--multi-os-open`.)
+- `pages-dashboard--show-more` (60 sessions): Show more appears when the
+  hub's total exceeds the loaded page; the story providers' session list
+  serves every session at once, so it needs a paged stand-in session list.
 - `pages-dashboard--one-task-hero`, `pages-dashboard--three-tasks-expanded`,
-  `pages-dashboard--many-tasks-compact` (tasks fixture; today the page
-  fixture has no tasks, so no tier is visible on the page).
-- `pages-dashboard--loading`, `pages-dashboard--load-error`,
-  `pages-dashboard--filters-match-nothing`, `pages-dashboard--show-more`
-  (60 sessions), `pages-dashboard--keyboard-selected`,
-  `pages-dashboard--blocked-first` (an awaiting-input card sorted first).
+  `pages-dashboard--many-tasks-compact`: a tasks fixture (the page fixture
+  has no tasks, so no tier is visible).
+- `pages-dashboard--loading` and `--load-error`: the dashboard's stand-in
+  reads answer synchronously from the fixture; they need an asynchronous,
+  failing read mode.
+- `pages-dashboard--filters-match-nothing`, `--keyboard-selected`,
+  `--blocked-first` (an awaiting-input card sorted first): plays over the
+  filter bar and the keyboard.
 - Popup-open: `components-taskfeed-taskfeedheader--repo-list-open`,
-  `--status-list-open`; `task-feed-taskcard--progress-popup-open`;
-  `components-layout-executorsummary--dropdown-open`;
-  `task-details-taskprogressviewer--sessions-view`.
-- Breakpoint edge: `components-workspacesidebar--width-560` and
-  `--width-600` (rows vs cards at the threshold);
-  `components-workspacesidebar--full-screen-nested-selected`.
+  `--status-list-open` and `task-feed-taskcard--progress-popup-open`: those
+  component stories are hand-written props (on the WTA-AREQ10 rule-6
+  allowlist); the popups come as `pages-dashboard--*` plays instead.
+- `components-workspacesidebar--full-screen-nested-selected` (see
+  [left-sidebar.md](left-sidebar.md)).
 
 ### Target and stop criteria
 

@@ -10,6 +10,7 @@
  * Pure.
  */
 
+import type { SeriesPoint } from '../charts/series-geometry.js';
 import type { CpuStat } from './cpu-series.js';
 import type { ActivitySample } from './model.js';
 
@@ -80,6 +81,46 @@ export function bucketCpu(stats: readonly CpuStat[], stepMs: number): CpuStat[] 
         overloaded: Math.max(...group.map(g => g.overloaded)),
       };
     });
+}
+
+/**
+ * A count series for step lines (Fleet-Summary.md § Charts: step lines for
+ * counts): the mean of each bucket of `stepMs`, rounded to a whole count, so
+ * a session moving between working and waiting within a bucket does not draw
+ * two crossing steps per sample. Gaps (`null`) stay gaps.
+ */
+export function stepSeries(points: readonly SeriesPoint[], stepMs: number): SeriesPoint[] {
+  const out: SeriesPoint[] = [];
+  let key: number | null = null;
+  let sum = 0;
+  let n = 0;
+  const flush = () => {
+    if (key !== null && n > 0) out.push({ t: key, v: Math.round(sum / n) });
+    sum = 0;
+    n = 0;
+  };
+  for (const p of points) {
+    if (p.v === null) {
+      flush();
+      key = null;
+      out.push({ t: p.t, v: null });
+      continue;
+    }
+    const k = Math.floor(p.t / stepMs) * stepMs;
+    if (k !== key) {
+      flush();
+      key = k;
+    }
+    sum += p.v;
+    n++;
+  }
+  const lastT = points[points.length - 1]?.t;
+  flush();
+  // The last step holds to the latest sample, so the line reaches "now".
+  const last = out[out.length - 1];
+  if (last && last.v !== null && lastT !== undefined && lastT > last.t)
+    out.push({ t: lastT, v: last.v });
+  return out;
 }
 
 /** The server's history, then the page's own samples after its last one. */

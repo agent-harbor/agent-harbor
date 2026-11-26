@@ -151,6 +151,7 @@ impl PassthroughRecorderTestHarness {
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
             reconnect_window: Default::default(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),
             voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
@@ -316,8 +317,11 @@ impl PassthroughRecorderTestHarness {
             grantee_resolver: std::sync::Arc::new(
                 ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
             ),
+            // The server's registry: the step and the connector capabilities.
             capability_registry: std::sync::Arc::new(
-                ah_rest_api_contract::CapabilityRegistry::default(),
+                ah_rest_server::handlers::connector_catalog::load_capability_registry()
+                    .await
+                    .expect("the capability registry"),
             ),
             daemon_channels: Default::default(),
             session_presence: Default::default(),
@@ -406,6 +410,7 @@ impl PassthroughRecorderTestHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 

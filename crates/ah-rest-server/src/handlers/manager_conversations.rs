@@ -41,7 +41,8 @@ use crate::state::AppState;
 enum Caller {
     /// No agent credential: the operator (the WebUI, or `ah` outside a session).
     Operator,
-    /// A session of the workspace's Manager (its task carries `ah.manager.role`).
+    /// A session of the workspace's Manager (its execution contract's launch
+    /// caller is the Manager).
     Manager { session_id: String },
 }
 
@@ -57,17 +58,10 @@ async fn caller(state: &AppState, principal: Option<&DataPrincipal>) -> ServerRe
     let Some(DataPrincipal::AgentSession { session_id, .. }) = principal else {
         return Ok(Caller::Operator);
     };
-    let session = state.session_store.get_session(session_id).await.map_err(|error| {
-        ServerError::Internal(format!("look up the calling session: {error:#}"))
-    })?;
-    let is_manager = session.is_some_and(|internal| {
-        internal
-            .session
-            .task
-            .labels
-            .contains_key(crate::manager_session::MANAGER_ROLE_LABEL)
-    });
-    if is_manager {
+    // The same check the route layer makes before it admits the token
+    // (`data_auth::manager_session`): the session's execution contract names
+    // the Manager as its launch caller. Its labels prove nothing.
+    if crate::data_auth::manager_session(state, session_id).await?.is_some() {
         Ok(Caller::Manager {
             session_id: session_id.clone(),
         })
@@ -158,17 +152,18 @@ pub async fn create_conversation(
             TurnAuthor::Manager
         }
     };
-    let conversation = state.config.manager_conversations.create(
-        &tenant_of(tenant),
-        request,
-        author,
-        Utc::now(),
-    )?;
+    let tenant = tenant_of(tenant);
+    let conversation =
+        state
+            .config
+            .manager_conversations
+            .create(&tenant, request, author, Utc::now())?;
     // The operator's first message is answered by a Manager fork (FM-AREQ47);
     // a conversation the Manager started waits for the operator.
     if author == TurnAuthor::Operator {
         crate::manager_conversation_reply::spawn_reply(
             state.clone(),
+            tenant,
             conversation.summary.id.clone(),
         );
     }
@@ -328,7 +323,7 @@ pub async fn post_turn(
     // An operator's turn is answered by a Manager fork, in the background:
     // the reply arrives as a later `manager` turn (FM-AREQ47).
     if author == TurnAuthor::Operator {
-        crate::manager_conversation_reply::spawn_reply(state.clone(), id.clone());
+        crate::manager_conversation_reply::spawn_reply(state.clone(), tenant, id.clone());
     }
     Ok((StatusCode::CREATED, Json(turn)))
 }

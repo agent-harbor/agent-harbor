@@ -2138,6 +2138,17 @@ impl DaemonState {
                 let _guard = self.zfs_mutations.lock().await;
                 handle_zfs_unmount_exact(target, policy).await
             }
+            Request::PrepareZfsCloneTeardownExact((target, policy)) => {
+                let target = match decode_zfs_wire_target(target, "exact ZFS teardown target") {
+                    Ok(target) => target,
+                    Err(message) => return Response::error(message),
+                };
+                if let Err(msg) = self.validate_zfs_dataset(&target) {
+                    return Response::error(msg);
+                }
+                let _guard = self.zfs_mutations.lock().await;
+                crate::operations::handle_zfs_prepare_clone_teardown_exact(target, policy).await
+            }
             Request::ConfirmZfsAbsentExact((target, policy)) => {
                 let target = match decode_zfs_wire_target(target, "exact ZFS absence target") {
                     Ok(target) => target,
@@ -2227,11 +2238,11 @@ impl DaemonState {
                 )
                 .await
             }
-            Request::UnmountAgentHarborFsInterpose(_) => {
-                self.handle_unmount_agentharborfs_interpose().await
+            Request::UnmountAgentHarborFsInterpose(socket) => {
+                self.handle_unmount_agentharborfs_interpose(&socket).await
             }
-            Request::StatusAgentHarborFsInterpose(_) => {
-                self.handle_status_agentharborfs_interpose().await
+            Request::StatusAgentHarborFsInterpose(socket) => {
+                self.handle_status_agentharborfs_interpose(&socket).await
             }
             Request::LaunchAgentHarborFsSandbox(req) => {
                 // SECURITY: the trampoline accepts arbitrary argv/uid/gid
@@ -2441,12 +2452,12 @@ impl DaemonState {
         }
     }
 
-    async fn handle_unmount_agentharborfs_interpose(&self) -> Response {
-        handle_unmount_agentharborfs_interpose(self.interpose_manager()).await
+    async fn handle_unmount_agentharborfs_interpose(&self, socket: &[u8]) -> Response {
+        handle_unmount_agentharborfs_interpose(self.interpose_manager(), socket).await
     }
 
-    async fn handle_status_agentharborfs_interpose(&self) -> Response {
-        handle_status_agentharborfs_interpose(self.interpose_manager()).await
+    async fn handle_status_agentharborfs_interpose(&self, socket: &[u8]) -> Response {
+        handle_status_agentharborfs_interpose(self.interpose_manager(), socket).await
     }
 
     #[cfg(target_os = "macos")]
@@ -3492,7 +3503,10 @@ impl DaemonState {
                                             | TaskManagerMessage::RunnerReplacingAborted(..)
                                             | TaskManagerMessage::PtyExitSignal(..)
                                             | TaskManagerMessage::SessionControlAckRequest(_)
-                                            | TaskManagerMessage::SessionControlAck(_),
+                                            | TaskManagerMessage::SessionControlAck(_)
+                                            | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
+                                            | TaskManagerMessage::NativeWatchVerdict(_)
+                                            | TaskManagerMessage::NativeFilesChanged(_),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process. BacklogFloor is

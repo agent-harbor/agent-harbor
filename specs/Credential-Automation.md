@@ -46,7 +46,7 @@ authoritative requirements (`CRED-AREQ1`–`CRED-AREQ13`), routing to the detail
 | Email magic-link correlation engine and least-privilege Gmail forwarding | ⚠     | Engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound webhook bridge and Gmail filter automation planned (M23)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Per-executor refresh urgency, local REST API, WebUI and TUI screens      | ⚠     | [`refresh.rs`](../crates/ah-credentials/src/refresh.rs), [`handlers/credentials.rs`](../crates/ah-rest-server/src/handlers/credentials.rs), `CredentialsManager.tsx`, `ah-tui`. The daemon lists the real registry read-only ([`registry_credentials_provider.rs`](../crates/ah-rest-server/src/registry_credentials_provider.rs), Account-Limits-Dashboard AL7); Refresh-now, Verify, 2FA, browser-session and reset over the real vault are M12's deferred file-vault-backed provider. Since AL7 the reads (`GET`, `HEAD`) of `/api/v1/credentials` are SDS5 data endpoints of the `account-limits` source ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)); its other methods keep the M12 owner model |
 | Interactive login escalation (`LocalDesktop`, wayvnc → noVNC)            | ⚠     | Substrate and per-request compositor in [`handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs) (M18, M19); full non-hermetic e2e pending (M6)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| Vault passphrase: no-echo prompts, `passphrase change`, service stores   | ☐      | CRED-AREQ11–CRED-AREQ13, [§ The Vault Passphrase on a Device](#the-vault-passphrase-on-a-device); planned in [`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org) (VP1, VP2; the proxy's passphrase is infra's, VP4)                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Vault passphrase: no-echo prompts, `passphrase change`, service stores   | ⚠     | CRED-AREQ11 implemented: every secret prompt goes through [`ah-secret-prompt`](../crates/ah-secret-prompt/src/lib.rs) (VP1). CRED-AREQ12–CRED-AREQ13, [§ The Vault Passphrase on a Device](#the-vault-passphrase-on-a-device); planned in [`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org) (VP2; the proxy's passphrase is infra's, VP4)                                                                                                                                                                                                                                                                                                                               |
 
 ## Authoritative Requirements
 
@@ -271,7 +271,8 @@ service secret, an API key, a TOTP seed), the characters typed are not displayed
 terminal's echo is the same after the prompt as before it, whether the answer was entered, ended
 with end-of-input or interrupted with Ctrl-C. The prompt text goes to stderr, and the answer is
 never written to stdout or stderr. When stdin is not a terminal, the answer is read from it as
-one line with its line terminator removed, so piped and scripted use keeps working. Rationale: a
+one line with its line terminator removed (a secret that is a document, such as a pasted
+credential JSON, to end-of-input), so piped and scripted use keeps working. Rationale: a
 passphrase shown in clear reaches anyone who sees the screen, its scrollback, a shared tmux pane or
 a session recording. Observed: a PTY test types a secret at each
 such prompt; the terminal output does not contain it, the command succeeds, and echo is on again
@@ -942,9 +943,11 @@ Every prompt in `ah` that reads a secret goes through one shared prompt function
 terminal it turns the terminal's echo off for the read and restores the previous setting on every
 exit path (an answer, end-of-input, an error, Ctrl-C), and it writes the prompt to stderr. When
 stdin is not a terminal it reads one line and removes its line terminator, with no other change.
-An empty answer is the caller's error, as before (for the vault passphrase, "no vault passphrase
-provided"). The prompts that do not read a secret (a yes/no confirmation, an account name) keep
-their echo.
+A secret that is a document rather than a line (the provider credential JSON of `mint --from-stdin`)
+is read up to end-of-input instead, without echo on a terminal and whole from a pipe
+([CLI/credentials.md § Secret prompts](CLI/credentials.md#secret-prompts)). An empty answer is the
+caller's error, as before (for the vault passphrase, "no vault passphrase provided"). The prompts
+that do not read a secret (a yes/no confirmation, an account name) keep their echo.
 
 ### Changing the passphrase
 

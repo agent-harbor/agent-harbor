@@ -2869,6 +2869,19 @@ pub struct CreateTaskRequest {
     /// default-priority`. An unknown level is rejected when the body is parsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<ah_domain_types::SessionPriority>,
+    /// The front-end that creates the task (`cli`, `webui`, `tui`,
+    /// `manager`, an extension's front-end id), which each of its sessions
+    /// records as its origin (`specs/Session-Lifecycle.md` § Every Session on
+    /// the Lifecycle Feed, FES-AREQ10). Absent: a session started by another
+    /// (`parentSessionId`) records its parent's origin, any other `unknown`.
+    /// A malformed value is rejected when the body is parsed.
+    #[serde(
+        rename = "originFrontEnd",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, example = "webui"))]
+    pub origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
 }
 
 impl CreateTaskRequest {
@@ -3273,6 +3286,15 @@ pub struct Session {
     /// that omits it reads as `normal`.
     #[serde(default)]
     pub priority: ah_domain_types::SessionPriority,
+    /// The front-end the session was started from (`cli`, `ah-lite`,
+    /// `webui`, `tui`, `manager`, an extension's front-end id), set when the
+    /// session is created and never changed (`specs/Session-Lifecycle.md`
+    /// § Every Session on the Lifecycle Feed, FES-AREQ10). Always serialized;
+    /// a session recorded before the field, and a payload from an older
+    /// server that omits it, read `unknown`.
+    #[serde(rename = "originFrontEnd", default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, example = "cli"))]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
     /// The one-line label the operator gave the launch (`--description`,
     /// `specs/CLI/session.md`), shown by `ah session list` and `show`. For a
     /// session another machine registered it is what identifies the session
@@ -3462,6 +3484,15 @@ pub struct SessionActivity {
     // runner's frames"), § Display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_upgrade_failed: Option<String>,
+    /// The session is `running`, and these servers (catalog names, sorted)
+    /// have not yet accepted its registration from this host's daemon: a
+    /// reference to the session there answers `404` until they do. The
+    /// daemon keeps registering it. Clients show it as
+    /// `unregistered (<servers>)`. Set only by the daemon of the session's
+    /// own host; empty otherwise and from servers that predate it.
+    // specs/Auto-Daemonization.md AD-AREQ2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unregistered_with: Vec<String>,
 }
 
 /// The state of a session's prompt-cache warmth estimate.
@@ -11834,6 +11865,17 @@ pub struct CreateSessionRequest {
     /// permission requests mid-session. Omitted, the Manager drafts only.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub manager: Option<ManagerRequest>,
+    /// The front-end that creates the session (`cli`, `webui`, `tui`,
+    /// `manager`, an extension's front-end id), recorded as its origin
+    /// (`specs/Session-Lifecycle.md` FES-AREQ10). Absent: the origin of the
+    /// session `parentSessionId` names, else `unknown`.
+    #[serde(
+        rename = "originFrontEnd",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, example = "webui"))]
+    pub origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
 }
 
 /// Response body for session creation.
@@ -14902,9 +14944,20 @@ impl SubSessionSupervisor {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubSessionLaunchSlot {
-    /// `--account` for the sub-session in this slot.
+    /// `--account` for the sub-session in this slot: the operator's named
+    /// account, which the sub-session's launcher binds without its
+    /// concurrency bound or admission gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// `--account-hint` for the sub-session in this slot: an account the
+    /// command chose for it (the `ah review codebase` fan-out), which the
+    /// sub-session's launcher takes only if, when it binds, the account is
+    /// below its concurrency bound and not refused by the admission gate, and
+    /// otherwise selects another (`specs/Credentials-Management.md`
+    /// § Five-hour admission, "Every binding path"). Ignored when an
+    /// `account` applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hint: Option<String>,
     /// `--collect-output-file`, workspace-relative, for a sub-session whose
     /// sandbox runs remotely and hands files back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -14977,6 +15030,8 @@ impl SubSessionLaunchEnvelope {
             .or_else(|| self.account.clone());
         if let Some(account) = account {
             args.extend(["--account".to_string(), account]);
+        } else if let Some(hint) = assignment.and_then(|slot| slot.account_hint.clone()) {
+            args.extend(["--account-hint".to_string(), hint]);
         }
         if self.sandbox {
             args.push("__enable_sandbox".to_string());

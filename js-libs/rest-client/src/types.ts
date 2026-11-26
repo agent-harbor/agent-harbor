@@ -397,6 +397,11 @@ export interface CreateTaskRequest {
    * set, exactly like the Rust `CreateTaskRequest.extras` field.
    */
   extras?: ExtrasRequest;
+  /**
+   * The front-end that creates the task, which its sessions record as their
+   * origin (specs/Session-Lifecycle.md FES-AREQ10). The WebUI sends `webui`.
+   */
+  originFrontEnd?: OriginFrontEnd | undefined;
 }
 
 /**
@@ -1134,6 +1139,20 @@ export interface VcsConfig {
  *
  * Represents a single agent execution session.
  */
+/**
+ * The front-end a session was started from (specs/Session-Lifecycle.md
+ * FES-AREQ10): a built-in value, or the id of a front-end an extension
+ * contributes. `unknown` when it was not recorded; show no label for it.
+ */
+export type OriginFrontEnd =
+  | 'cli'
+  | 'ah-lite'
+  | 'webui'
+  | 'tui'
+  | 'manager'
+  | 'unknown'
+  | (string & Record<never, never>);
+
 export interface Session {
   /** Unique session identifier */
   id: string;
@@ -1232,6 +1251,11 @@ export interface Session {
   contextReconstructionWarning?: string | undefined;
   /** The user-set level (specs/Inbox-Prioritization.md § Session Priority). */
   priority?: SessionPriority | undefined;
+  /**
+   * The front-end the session was started from (specs/Session-Lifecycle.md
+   * FES-AREQ10). Absent from an older server: read it as `unknown`.
+   */
+  originFrontEnd?: OriginFrontEnd | undefined;
   /** The prompt-cache warmth estimate, once the server has anything to estimate from. */
   cacheWarmth?: SessionCacheWarmth | undefined;
   /**
@@ -3706,7 +3730,15 @@ export type DiagnosticCode =
   | 'grant-revoked'
   | 'not-authorized'
   | 'disjoint-repository-llm-policy'
-  | 'binding-budget-exhausted';
+  | 'binding-budget-exhausted'
+  | 'contraction-declined'
+  | 'contraction-cuts-dependency'
+  | 'unknown-starting-point'
+  | 'session-accounts-undetermined'
+  | 'reported-accounts-not-held'
+  | 'named-starting-point-conflicts-with-starting-point'
+  | 'session-history-undetermined'
+  | 'named-starting-point-sub-sessions-unsupported';
 
 /** One field-level diagnostic of an execution profile resolution. */
 export interface FieldDiagnostic {
@@ -3833,6 +3865,40 @@ export interface LaunchExecutionProfile {
   revision?: string;
   /** Explicit overrides, under the profile merge rules */
   overrides?: Record<string, unknown>;
+  /** NSP5: launch from a named starting point of the launch's workspace */
+  namedStartingPoint?: LaunchNamedStartingPoint;
+}
+
+/** A client's configured LLM credential account, as a label only (RAR6). */
+export interface PreviewConfiguredAccount {
+  /** The agent software spelling (`claude`, `codex`, …) */
+  agent: string;
+  /** The account label */
+  name: string;
+  /** The upstream provider, when the caller knows it */
+  provider?: string;
+}
+
+/**
+ * A launch from a named starting point (`specs/Named-Starting-Points.md`,
+ * "Eligibility at admission (NSP5)"): admission decides its contraction.
+ */
+export interface LaunchNamedStartingPoint {
+  /** The starting point's name in the launch's workspace */
+  name: string;
+  /** Accept (default) or decline the contraction admission offers */
+  contraction?: 'accept' | 'decline';
+  /**
+   * The session whose transcript this launch inherits (fork or seeded
+   * continuation). Only adds history: the server's own lineage of the launch
+   * (`parentSessionId`) is inherited either way (NSP-AREQ12).
+   */
+  inheritsFromSession?: string;
+  /**
+   * The client's configured accounts. Only narrows the accounts the server
+   * holds for the agent (NSP-AREQ12); absent: all of the server's accounts.
+   */
+  configuredAccounts?: PreviewConfiguredAccount[];
 }
 
 /** Which caller launched the work a contract was admitted for. */
@@ -3881,6 +3947,13 @@ export interface ContractContraction {
   rebuiltArtifacts?: string[];
   /** Why repositories were removed; present exactly when one is */
   reason?: string;
+  /**
+   * NSP5: why admission removed each repository (removed repository id → the
+   * policy that excluded it), when admission offered the contraction. Absent
+   * for a contraction the caller chose and for the full selection; when
+   * present its keys are exactly `removedRepositories`.
+   */
+  removalReasons?: Record<string, string>;
   /** A monorepo path subset the session is focused on (NSP6); focus-only */
   focus?: ContractPathFocus;
 }

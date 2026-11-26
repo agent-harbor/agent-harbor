@@ -75,7 +75,10 @@ pub struct RecognizedQuestion {
     pub gate: bool,
     /// Whether the agent shows a review step after this answer, which one more
     /// Enter submits: ZCode's `Review answers` panel follows the answer to the
-    /// last question of its `AskUserQuestion` picker. [`drive`] adds that Enter.
+    /// last question of its `AskUserQuestion` picker. The submitting Enter is
+    /// not part of [`drive`]'s keystrokes: it is sent once the panel is on
+    /// screen ([`review_step_visible`]). Sent in the same write as the answer,
+    /// it reaches ZCode before the panel exists and is lost (measured).
     pub review_step: bool,
 }
 
@@ -275,6 +278,19 @@ pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQues
     }
 }
 
+/// Whether `screen` shows the review step that follows `agent`'s last answer
+/// and that one Enter submits ([`RecognizedQuestion::review_step`]): ZCode's
+/// `Review answers` panel (`Enter submits, Tab edits, Esc declines`,
+/// `packages/tui/src/app-question-panel.tsx`, 0.18.0).
+pub fn review_step_visible(agent: QuestionAgent, screen: &Screen) -> bool {
+    if agent != QuestionAgent::Zcode {
+        return false;
+    }
+    let lines = screen_lines(screen);
+    lines.iter().any(|line| line.contains("Review answers"))
+        && lines.iter().any(|line| line.contains("Enter submits"))
+}
+
 /// The visible screen rows, in top-to-bottom order, with any surrounding
 /// box-drawing gutter stripped so a bordered dialog (e.g. Claude Code's
 /// `AskUserQuestion` panel) parses the same as an unbordered one. This is the
@@ -352,11 +368,7 @@ pub fn drive(recognized: &RecognizedQuestion, question: &QuestionSpec) -> Vec<Ke
                     return keys;
                 }
             }
-            let mut keys = drive_choice(options, *multi_select, question);
-            if recognized.review_step {
-                keys.push(Keystroke::Enter);
-            }
-            keys
+            drive_choice(options, *multi_select, question)
         }
         // A confirmation asked as a choice list (allow/reject), or a free-form
         // asked via a choice screen — resolve against the recognized options.

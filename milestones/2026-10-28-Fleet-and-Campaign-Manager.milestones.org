@@ -105,7 +105,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM17: Manager Conversations: Start, Settle, Hide, Summarize
 - [ ] FM18: WebUI Home: the Task-Details Shell as the Conversation Page, the Tree Sidebar and the Dashboard Page
 - [ ] FM19: TUI Home Parity
-- [ ] FM20: The Seed's Scripted Tool-Call Turns in the Proxy's Feed Stage
+- [X] FM20: The Seed's Scripted Tool-Call Turns in the Proxy's Feed Stage
 - [ ] FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
 - [ ] FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)
 - [ ] FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
@@ -1921,7 +1921,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM20: The Seed's Scripted Tool-Call Turns in the Proxy's Feed Stage
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :executor: mgr-seed-proxy@agent-upgrades (high-mem-server)
    :depends_on: FM21
    :external_prereqs: dotfiles milestones/2026-11-24-Bridge-Manager.milestones.org#BRM5a
@@ -1935,25 +1935,28 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Manager-Agent.md= (=FM-AREQ36= § The seeded start: a pointer to the proxy's rules)
 
 *** Deliverables
-    - [ ] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch.
-    - [ ] Scripted turns on the Anthropic Messages wire, streamed and not: text, then =tool_use= blocks with ids derived from their position (=toolu_ahseed_<step>_<call>=), so one script gives byte-identical turns; =stop_reason: tool_use=, zero usage, a =msg_agentharbor_seed_= id.
-    - [ ] The step is read from the request, never from a counter: the first main-loop turn gets step 1, and a turn whose last user message answers step k's calls gets step k+1, so a retried request gets the same answer. A step whose tool the request does not offer fails the seed.
-    - [ ] A step fails when any of its calls' results is an error or missing: the stage records it, never plays further steps, and refuses the baseline's later turns, so a session that believes something false is never handed off.
-    - [ ] The hand-off: after the last step's results, the script's text-only hand-off turn (=end_turn=) closes the tool loop; later baseline turns get the fixed reply, and the cache record's fed blocks are set to the seeded history.
-    - [ ] The script's =watches= are refused in v1 (a fork's watch is the monitor bootstrap's); playing a list as each fork's first turn is a follow-up if BRM10's watch set needs more than one reader.
-    - [ ] Ledger records in =synthesized-turns.jsonl=: =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed= (conversation, step, call, tool, a bounded error text, never file contents or credentials); the launcher waits on them.
+    - [X] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch. (Fleet mode carries the same =ManagerFeedSpec=; ☐ not yet shown end to end there.)
+    - [X] Scripted turns on the Anthropic Messages wire, streamed and not: text, then =tool_use= blocks with ids derived from their position (=toolu_ahseed_<step>_<call>=), so one script gives byte-identical turns; =stop_reason: tool_use=, zero usage, a =msg_agentharbor_seed_= id.
+    - [X] The step is read from the request, never from a counter: the first main-loop turn gets step 1, and a turn whose last user message answers step k's calls gets step k+1, so a retried request gets the same answer. A step whose tool the request does not offer fails the seed.
+    - [X] A step fails when any of its calls' results is an error or missing: the stage records it, never plays further steps, and refuses the baseline's later turns, so a session that believes something false is never handed off.
+    - [X] The hand-off: after the last step's results, the script's text-only hand-off turn (=end_turn=) closes the tool loop; later baseline turns get the fixed reply, and the cache record's fed blocks are set to the seeded history.
+    - [X] The script's =watches= are refused in v1 (a fork's watch is the monitor bootstrap's); playing a list as each fork's first turn is a follow-up if BRM10's watch set needs more than one reader.
+    - [X] Ledger records in =synthesized-turns.jsonl=: =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed= (conversation, step, call, tool, a bounded error text, never file contents or credentials); the launcher waits on them.
 
 *** Verification
     - test_name: e2e_claude_code_seed_reads_current_bytes_and_hands_off
       file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs
       description: The real Claude Code through =ah claude --manager-feed= with a seed script: a scripted Read of a file the test rewrote just before the launch puts the new bytes in the session (its transcript's tool_result holds them, and nothing of S reached the mock); a fork of S then sends its first turn upstream, and its Edit of that file applies to the file on disk.
-      status: pending
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
       negative_control: The same seed whose Read names a missing file records manager_seed_failed, forwards nothing and refuses the next turn
     - test_name: seed script stage unit tests
       file: crates/llm-api-proxy/src/manager_seed_tests.rs
       description: Step selection from the request (first turn, step k results, retries, side requests), failure on an error or missing result or an absent tool or an interruption, hand-off then the fixed reply, strict id parsing, wire bytes stable and the stream reassembling to the JSON turn.
-      status: pending
+      status: passing
+
+*** Hand-off (2026-11-26)
+    Landed on =agents= as b1366a7c72 (branch =mgr-seed-proxy= at ffff6a4118); the plan section as f1d3fbea1c. The stage is =llm_api_proxy::manager_seed= (step rule, wire form, kept state, ledger records), entered from =FeedStage::seed_answer= in =apply_manager_feed_stage= (=mitm.rs=). The launcher contract is in =specs/Active-Proxy.md= § Journal-feed turns: the script rides the baseline's spec only; fork S only after =manager_seed_handoff=; after =manager_seed_failed= every S turn is refused with =400= (not =409=, which the Anthropic SDK retries). Open: playing =watches= (refused in v1); fleet mode not yet shown end to end; a ledger write failure is refused with =500=, which Claude Code retries, as it does the stage's existing feed refusals.
 
 ** FM21: The Seeded Launch: ah manager tui --workspace, Seed Assembly, Hand-off, Forks in the Launch Environment
    :PROPERTIES:
@@ -1987,7 +1990,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM22: The Manager on Any Server, Placed Like Any Session (Bridge Manager BRM1)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: medium
    :executor: gpu-server-002:manager-act
@@ -2006,37 +2009,84 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: The =manager.executor= key (=--manager-executor=, =AH_MANAGER_EXECUTOR=) names the executor an unpinned Manager runs on; absent, the standard selection decides.
       commits: pending
       approval: approved 2026-11-24 by operator (relayed by fm-mgr)
+    - spec: specs/REST-Service/API.md
+      sections: Who may decide, and the session listener
+      summary: A Manager session is recognized by its execution contract's launch caller kind (=manager=), checked on every Manager route, not by the =ah.manager.role= label; on a multi-tenant hub the Manager routes admit the session token for the session's own tenant and team, and the four AREQ ledger reads are refused until FM25 (the ledger is not tenant-scoped). Records the decision of the issue =2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org=, option 1.
+      commits: pending
+      approval: approved 2026-11-26 by operator (relayed by fm-mgr)
 
 *** Deliverables
-    - [ ] The multi-tenant bail removed from =manager_fresh_spawn.rs= (=install=, the =DeploymentMode::MultiTenant= refusal): a multi-tenant server, PostgreSQL-backed included, installs the Manager.
-    - [ ] The =runtime: local= special case dropped (the request's =runtime=, =workspace_path= and =working_copy_mode= fields): the Manager's session is an ordinary task placed by the standard executor selection.
-    - [ ] Install, journal, conversations and status scoped by tenant: every Manager store and route reads and writes the caller's tenant only.
-    - [ ] The =[manager] executor= key in configuration, the layers and =specs/Configuration.md=; absent, the standard selection; a pinned Manager (launch configuration) keeps its baseline's executor whatever the key says.
-    - [ ] =GET /api/v1/manager/status= reports the executor and the tenant a Manager runs for.
+    - [X] The multi-tenant bail removed from =manager_fresh_spawn.rs= (=install=, the =DeploymentMode::MultiTenant= refusal): a multi-tenant server, PostgreSQL-backed included, installs the Manager.
+    - [X] The =runtime: local= special case dropped (the request's =runtime=, =workspace_path= and =working_copy_mode= fields): the Manager's session is an ordinary task placed by the standard executor selection. (=runtime: {type: local}= stays in the request, as in every task's: the field is required and says nothing about placement; =workspace_path= and =working_copy_mode= are sent only for a proxy-fed baseline's launch, =manager_task_request=.)
+    - [ ] Install, journal, conversations and status scoped by tenant: every Manager store and route reads and writes the caller's tenant only. Done: per-tenant install (=ManagerTenantSlots=), per-tenant journal and feed-state location, conversations and the reply fork, sessions, status (tests below). A tenant's journal seeds its own Manager only (=a_tenants_manager_is_seeded_from_its_own_journal=, passed 2026-11-26). Not yet: the AREQ ledger, the evaluation scheduler and the inbox serve the default tenant only (Follow-ups 3, FM25's code), so this stays unticked.
+    - [X] The =[manager] executor= key in configuration, the layers and =specs/Configuration.md=; absent, the standard selection; a pinned Manager (launch configuration) keeps its baseline's executor whatever the key says. Done: the key (FM22 (a), (b)), its use by an unpinned Manager, and the pinned request naming its executor. A pinned launch is local by design (Follow-ups 1, an open item, not a defect): =pinnedExecutor= names the hub's own daemon's executor, never an enrolled one, and the refusal on an enrolled executor stays.
+    - [X] =GET /api/v1/manager/status= reports the executor and the tenant a Manager runs for.
 
 *** Verification
     - test_name: manager_installs_on_a_postgresql_backed_multi_tenant_hub
       file: crates/ah-rest-server/tests/manager_multi_tenant.rs
-      description: A hub in multi-tenant mode on the PostgreSQL backend installs the Manager for a tenant, reports it in =GET /api/v1/manager/status=, and starts no refusal with =manager_session_unavailable=.
-      status: pending
+      description: A hub in multi-tenant mode on the PostgreSQL backend installs the Manager for a tenant, reports it in =GET /api/v1/manager/status= (with the tenant it runs for), and starts no refusal with =manager_session_unavailable=.
+      status: passed 2026-11-25
       allowed_mocks: ScriptedManagerLlm for the Manager's LLM; the PostgreSQL test database of the established harness
       negative_control: a multi-tenant server with no Manager agent configured still reports why nothing is installed.
     - test_name: a_conversation_turn_spawns_a_session_on_the_selected_executor
       file: crates/ah-rest-server/tests/manager_placement.rs
-      description: A turn posted to a conversation spawns a Manager session on the executor the standard selection picks when =manager.executor= is unset, and on the named executor when it is set; the request carries no =runtime: local=.
-      status: pending
-      allowed_mocks: LLM API Proxy scenario mock for the LLM only; a two-executor in-process fleet
-      falsifying_mutation: restoring the =runtime: local= request makes the session land on the server's own host and the test fail.
+      description: A turn posted to a conversation spawns a Manager session on the executor the standard selection picks when =manager.executor= is unset, and on the named executor when it is set (on a self-hosted fleet hub and on a hosted one; the status reports the executor); the request names no workspace of its own.
+      status: passed 2026-11-25
+      allowed_mocks: none for an LLM (no agent runs: the placement is decided before any agent speaks); the executors are a database fleet nothing claims work from
+      falsifying_mutation: making an unpinned Manager ignore =manager.executor= makes the named-executor scenarios fail (checked 2026-11-25).
     - test_name: a_tenant_cannot_see_another_tenants_manager
       file: crates/ah-rest-server/tests/manager_multi_tenant.rs
-      description: Two tenants each have a Manager; tenant A's status, journal, conversations and sessions never appear to tenant B, and B's request for A's conversation is 404.
-      status: pending
+      description: Two tenants each have a Manager; tenant A's status, conversations and sessions never appear to tenant B, and B's request for A's conversation is 404.
+      status: passed 2026-11-25
       negative_control: the same requests by the owning tenant succeed.
+      falsifying_mutation: giving every tenant one shared Manager slot makes the test fail (checked 2026-11-25).
+    - test_name: a_tenants_manager_is_seeded_from_its_own_journal
+      file: crates/ah-rest-server/tests/manager_multi_tenant.rs
+      description: A tenant's Manager session is seeded from the journal under that tenant's own feed state and never another tenant's or the default organization's.
+      status: passed 2026-11-26
+      negative_control: the default tenant's journal still seeds the default tenant's Manager.
+      falsifying_mutation: making every later tenant's seed root resolve to the first tenant's journal makes the test fail (tenant B's seed lacks its own journal entry and holds the other tenant's) (checked 2026-11-26).
     - test_name: a_pinned_manager_keeps_its_executor
       file: crates/ah-rest-server/tests/manager_placement.rs
-      description: A Manager whose launch configuration pins its executor (=pins_executor()=) runs every fork on its baseline's executor even when =manager.executor= names another and the selection would choose a third; an unpinned Manager follows the key.
-      status: pending
+      description: A Manager whose launch configuration pins its executor (=pins_executor()=) has a request that names that executor and is placed there by the hub even when =manager.executor= names another and the selection would choose a third; an unpinned Manager follows the key. Fork launches by the hub's own launcher are FM21's tests.
+      status: passed 2026-11-26
       allowed_mocks: LLM API Proxy scenario mock for the LLM only; a three-executor in-process fleet
+      note: it builds the production request (=manager_task_request=) and submits it, minus the =managerFeed= setting, to the hub, so it covers the request's executor label and the hub's placement for a pinned launch on the hub's own executor; fork launches by the local launcher (which renders =managerFeed=) are FM21's tests. A pinned launch is local by design (Follow-ups 1).
+
+    - test_name: a_manager_on_a_hosted_hub_can_reply
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: On the hosted PostgreSQL hub a tenant's operator starts a conversation, the tenant's Manager session (launched by the server, so its contract's caller kind is =manager=) posts a reply with its session capability token, and the operator reads it as a Manager turn whose fork is the token's session, not the body's.
+      status: passed 2026-11-26
+      allowed_mocks: the executors are a database fleet nothing claims work from (no agent runs)
+      falsifying_mutation: taking the tenant from the default context instead of the session's makes it fail (checked 2026-11-26).
+    - test_name: a_manager_session_of_tenant_a_cannot_read_tenant_b
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: A Manager session of tenant A starts a conversation and posts a Manager turn in A's conversation, and gets 404 on every conversation route for tenant B's conversation and does not list it; B's conversation gains no Manager turn.
+      status: passed 2026-11-26
+      negative_control: A's own conversation is listed, readable and written by the same token.
+      falsifying_mutation: taking the tenant from the default context makes it fail (checked 2026-11-26).
+    - test_name: a_worker_carrying_the_manager_label_is_refused
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: A worker whose task carries =ah.manager.role= but whose contract caller kind is not =manager= gets 403 on every Manager route (conversations, turns, settle, reopen, =/areqs=, =/areqs/{key}=, =/active-branches=, =/initiatives=), on the hosted hub and on a single-user hub.
+      status: passed 2026-11-26
+      negative_control: the Manager session's own token reads its conversation on both hubs.
+      falsifying_mutation: recognizing a Manager by its label instead of its contract makes it fail (checked 2026-11-26).
+    - test_name: the_ledger_routes_are_refused_to_a_session_on_a_multi_tenant_hub
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: On the hosted hub a Manager session token gets 403 naming FM25 on the four ledger routes; on a single-user hub the same token is not refused.
+      status: passed 2026-11-26
+      falsifying_mutation: admitting the ledger routes on a multi-tenant hub makes it fail (checked 2026-11-26).
+    - test_name: a_single_user_manager_session_still_replies
+      file: crates/ah-rest-server/tests/manager_fork_reply.rs
+      description: A single-user hub's Manager session still posts a reply as the Manager, with its fork taken from the token.
+      status: passed 2026-11-26
+
+*** Follow-ups
+    Found by FM22 (c) (2026-11-25).
+    1. Open item, not a defect (mgr-seed-launch, FM21, answer of 2026-11-25). Intended for now: a seeded Manager is started by =ah manager tui= on the machine whose daemon hosts it; S's Claude Code transcript lives in that machine's working directory, so every fork of S runs there, through that daemon's own launcher, the one that renders =managerFeed= (=executor::manager_feed_cli_args=). =pinnedExecutor= names that daemon's own executor, never an enrolled one. =validate_manager_feed='s refusal on an enrolled executor STAYS: a remote executor would launch the agent without the feed stage. Remote delivery through the gateway's =ExecuteAgent= is NOT planned in FM21; it is needed only if a Manager is hosted on one server (e.g. the PostgreSQL hub, BRM1) while its seeded baseline lives on another machine, and then it is FM22's (placement and gateway: =hosted_placement.rs=, the =ExecuteAgent= request, the remote launcher), with FM21's two conditions: the env carried stays exactly =launchConfig.env= (named variables only; operator-env never travels) and the remote launcher renders the feed stage or refuses.
+    2. Done (2026-11-26; decision approved 2026-11-26 by operator, relayed by fm-mgr: option 1 of =issues/2026-11-26-a-manager-fork-cannot-reply-on-a-hosted-hub-and-the-manager-marker-is-spoofable.org=). A Manager session is the one whose execution contract's caller kind is =manager= (=data_auth::manager_session=), checked in the route layer on every Manager route; a hosted hub admits its token for the session's own tenant and team (no user, no organization role), and the =ah.manager.role= label is no longer trusted. A worker carrying the label is refused =403= on every route, single-user included. The four ledger routes (=/areqs=, =/areqs/{key}=, =/active-branches=, =/initiatives=) stay refused to a session token on a multi-tenant hub until FM25 (the ledger is not tenant-scoped). Evidence: the tests =a_manager_on_a_hosted_hub_can_reply=, =a_manager_session_of_tenant_a_cannot_read_tenant_b=, =a_worker_carrying_the_manager_label_is_refused=, =the_ledger_routes_are_refused_to_a_session_on_a_multi_tenant_hub= and =a_single_user_manager_session_still_replies= in =crates/ah-rest-server/tests/manager_fork_reply.rs= (Verification below).
+    3. The AREQ ledger is global, and the evaluation scheduler and the inbox run only for the default tenant: another tenant's Manager answers conversations but does not evaluate its own inbox. This belongs to FM25.
 
 ** FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)
    :PROPERTIES:

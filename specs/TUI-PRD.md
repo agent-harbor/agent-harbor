@@ -13,7 +13,7 @@ The TUI is built with **Ratatui**, a Rust library for building terminal user int
 
 See docs/research/TUI for helpful information for developing with Ratatui.
 
-The TUI follows the WebUI's product rules where both show the same data; in particular it shows no dollar costs for sessions ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), operator's decision of 2026-10-13): time-based signals only. The one exception is the session viewer status row's cost and spending-rate widgets and the cost popup they open ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) SVSB-AREQ6 and SVSB-AREQ10), which the WebUI shows too ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), the exception approved by the operator on 2026-11-12).
+The TUI follows the WebUI's product rules where both show the same data; in particular it shows money as the WebUI does ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1), operator's decision of 2026-10-13, amended 2026-11-25): where a cost matters, in subscription-equivalent dollars, with API-rate equivalents only in detail popups and labelled as such. The session viewer status row's cost and spending-rate widgets and the cost popup they open ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) SVSB-AREQ6 and SVSB-AREQ10) are where the TUI shows it; the WebUI shows them too. Other TUI surfaces, such as the inbox, keep time-based signals.
 
 Backends:
 
@@ -1179,6 +1179,10 @@ The Task Information modal displays read-only execution metadata for active and 
 - Icon + label format for each field
 - Proper spacing between field groups (blank lines)
 - Fixed "Esc close" hint at bottom (left-aligned, with "Esc" in primary bold)
+
+#### Session contraction record
+
+A session started from a named starting point shows its **contraction record**, read from its admitted execution contract (`GET /api/v1/sessions/{id}/execution-contract`, `contract.contraction`; [Named Starting Points](Named-Starting-Points.md) § "A contracted session (NSP4)"): the starting point, its cache mode and artifact, each removed repository with why it was removed (admission's per-repository `removalReasons`, else the record's `reason`), the remaining repositories, and the removed or rebuilt artifacts; a session over the full selection reads "full selection: nothing removed". The text is the contract type's canonical `ContractContraction::display_lines`, which the CLI prints too. `ah_tui::view_model::session_contraction` holds the state and the read (a session without an admitted contract, `404`, shows that it has none), and `ah_tui::view::session_contraction_view::render_session_contraction` draws the **Contraction** panel. No live viewer hosts the panel yet; the Task Information modal is its intended host.
 
 ### Real-Time Behavior
 

@@ -594,3 +594,40 @@ async fn two_viewers_of_different_sessions_each_draw_their_own_content() {
 
     supervisor.shutdown().await;
 }
+
+/// A widget's `intent` action (protocol 1.5, `specs/Intents.md` INT-AREQ7):
+/// the click sends the intent to the layer with the widget's plugin as the
+/// origin, and the refusal for a missing grant (no hosted plugin is linked to
+/// an installed Extension until M9d, so none holds one) shows
+/// `<plugin-id>: not allowed to open a session popup` in the relay notice's
+/// place, and nothing opens.
+#[tokio::test]
+async fn a_widgets_intent_without_a_grant_shows_the_notice_and_opens_nothing() {
+    std::env::set_var("AH_EXPERIMENTAL_PLUGINS", "1");
+    let addr = spawn_routes().await;
+    let supervisor = PluginHostSupervisor::spawn_if_enabled(host_config()).expect("spawned");
+    let width = 120;
+    let mut viewer = session(TEMPLATE, width);
+    viewer.set_status_widgets(StatusWidgetHost::with_feed(StatusWidgetFeed::connect(
+        addr, None,
+    )));
+    viewer.set_viewed_session(Some("01JDX7Q3ABCDEF".to_string()));
+    until(&mut viewer, width, "the viewer's own content", |rows| {
+        rows.last().unwrap().contains("CI 01JDX7Q3ABCDEF post-record")
+    })
+    .await;
+
+    post_event(addr, "intent-action").await;
+    until(&mut viewer, width, "the widget's intent action", |rows| {
+        rows.last().unwrap().contains("cost 01JDX7Q3ABCDEF")
+    })
+    .await;
+    let widget_x = (1 + HALTS.width() + DOT.width()) as u16;
+    viewer.handle_mouse_click(widget_x, HEIGHT - 1, &mut NoSwitch).unwrap();
+    let rows = until(&mut viewer, width, "the refusal's notice", |rows| {
+        rows.last().unwrap().contains("ci-status: not allowed to open a session popup")
+    })
+    .await;
+    assert!(viewer.status_popup().is_none(), "nothing opened: {rows:?}");
+    supervisor.shutdown().await;
+}

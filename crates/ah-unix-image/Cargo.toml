@@ -1,0 +1,20 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-unix-image"
+description = "Which executable images the AgentHarborFS interpose shim can load into, shared by `ah branch exec` and the shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Deliberately dependency-free: this crate is linked into
+# `agentharborfs-interpose-shim`, a preload library that runs inside every
+# bound process (in its `execve` hook), so the dependency surface stays at
+# zero, as for `ah-win-image`.
+[dependencies]
+
+[dev-dependencies]
+tempfile = { workspace = true }

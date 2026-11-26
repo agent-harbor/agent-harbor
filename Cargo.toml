@@ -360,6 +360,9 @@ members = [
   # SDS14: capture-cost benchmark of the three screen-activity pipelines
   # (`just bench-screen-capture`, specs/Screen-Activity-Archive.md).
   "crates/ah-screen-capture-bench",
+  # The one prompt that reads a secret: no echo on a terminal, echo restored
+  # on every exit path including Ctrl-C (CRED-AREQ11, specs/Credential-Automation.md).
+  "crates/ah-secret-prompt",
   "crates/ah-semantic-index",
   "crates/ah-server",
   "crates/ah-session-supervision",
@@ -401,6 +404,9 @@ members = [
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
+  # ELF/Mach-O image inspection shared by `ah branch exec` and the
+  # AgentHarborFS interpose shim (which images a bound process may start)
+  "crates/ah-unix-image",
   "crates/ah-user-presence",
   # Local single-user vault (M1 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault",
@@ -717,6 +723,7 @@ ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
 ah-screen-activity = { path = "./crates/ah-screen-activity" }
 ah-screen-archive = { path = "./crates/ah-screen-archive" }
+ah-secret-prompt = { path = "./crates/ah-secret-prompt" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }
 ah-session-supervision = { path = "./crates/ah-session-supervision" }
@@ -739,6 +746,7 @@ ah-transparency-log = { path = "./crates/ah-transparency-log" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
+ah-unix-image = { path = "./crates/ah-unix-image" }
 ah-user-presence = { path = "./crates/ah-user-presence" }
 ah-vault = { path = "./crates/ah-vault" }
 ah-vault-crypto = { path = "./crates/ah-vault-crypto" }

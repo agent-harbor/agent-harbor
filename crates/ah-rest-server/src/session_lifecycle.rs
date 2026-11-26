@@ -11,9 +11,11 @@
 //! publication, a refresh that finds a newer status in the durable row, and
 //! deletion. The journal
 //!
-//! - numbers each change (`seq`, from 1) within an **epoch** minted when the
-//!   journal is created, so a cursor from before a restart is recognized as
-//!   foreign instead of being misread as a position in the new numbering;
+//! - numbers each change (`seq`, from 1) within an **epoch**, minted for a
+//!   new journal and kept by a restored one, so a cursor of another journal
+//!   (another replica, or a restart without the persisted journal) is
+//!   recognized as foreign instead of being misread as a position in this
+//!   numbering;
 //! - keeps the last [`DEFAULT_REPLAY_WINDOW`] changes, from which a client
 //!   reconnecting with a cursor gets exactly the changes it missed (diff
 //!   recovery); an older cursor gets a `resync` and lists the sessions;
@@ -25,8 +27,11 @@
 //! the store knows it, so the endpoint can scope the feed the way the session
 //! list is scoped without reading the store per change.
 //!
-//! The journal is process-local and in memory: a server restart starts a new
-//! epoch, and the first reconnect after it resyncs from the session list.
+//! The journal is held in memory and written beside the server's database as
+//! it changes ([`crate::session_lifecycle_persist`], HHP-M3 L9). A starting
+//! server continues it, epoch included, so a client's cursor survives a
+//! restart; without a readable file, the server starts a new epoch, and the
+//! first reconnect after it resyncs from the session list.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -97,7 +102,13 @@ struct JournalInner {
     /// a recorder's terminal publication, a refresh from the durable row, a
     /// deletion), is recorded here, so an observer sees each of them.
     observers: Mutex<Vec<LifecycleObserver>>,
-    epoch: String,
+    /// The topics of the store's active sessions, fed with every write the
+    /// journal is told of, before its de-duplication by status
+    /// ([`SessionLifecycleJournal::feed_roster`], HHP-M3).
+    roster: std::sync::OnceLock<Arc<crate::active_session::ActiveSessions>>,
+    /// Minted on first use, or restored from the persisted journal before it
+    /// ([`SessionLifecycleJournal::restore`], HHP-M3 L9).
+    epoch: std::sync::OnceLock<String>,
     capacity: usize,
     state: Mutex<JournalState>,
     live: broadcast::Sender<Arc<LifecycleRecord>>,
@@ -110,7 +121,33 @@ struct JournalState {
     window: VecDeque<Arc<LifecycleRecord>>,
     /// The status last published for each session, for de-duplication.
     published: HashMap<String, SessionStatus>,
+    /// The organization and team of each session whose last published
+    /// status is active: what the persisted journal keeps of it, so that a
+    /// change made while the server was down is published after a restart
+    /// ([`crate::session_lifecycle_persist`]).
+    active_scopes: HashMap<String, (Option<String>, TeamScope)>,
+    /// After a restore: the sequence numbers after the last persisted one
+    /// that the previous process may have assigned and lost
+    /// (`(persisted, restored)`; this process numbers from `restored`). A
+    /// cursor among them cannot be replayed.
+    lost: Option<(u64, u64)>,
 }
+
+/// What the persisted journal holds ([`SessionLifecycleJournal::snapshot`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JournalSnapshot {
+    pub epoch: String,
+    pub head: u64,
+    pub window: Vec<LifecycleRecord>,
+    /// The sessions whose last published status is active, with that
+    /// status, organization and team.
+    pub active: Vec<(String, SessionStatus, Option<String>, TeamScope)>,
+}
+
+/// How far the sequence numbers jump at a restore, past any the previous
+/// process assigned and did not persist (it persists within about a second;
+/// no server records a million changes in one).
+pub const RESTORE_GAP: u64 = 1 << 20;
 
 impl Default for SessionLifecycleJournal {
     fn default() -> Self {
@@ -121,7 +158,7 @@ impl Default for SessionLifecycleJournal {
 impl std::fmt::Debug for SessionLifecycleJournal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionLifecycleJournal")
-            .field("epoch", &self.inner.epoch)
+            .field("epoch", &self.inner.epoch.get())
             .field("head", &self.head())
             .finish_non_exhaustive()
     }
@@ -136,12 +173,11 @@ impl SessionLifecycleJournal {
     /// A journal keeping the last `capacity` changes (at least one).
     pub fn with_replay_window(capacity: usize) -> Self {
         let (live, _) = broadcast::channel(LIVE_CHANNEL_CAPACITY);
-        // An opaque, alphanumeric token unique to this journal instance.
-        let epoch = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
         Self {
             inner: Arc::new(JournalInner {
                 observers: Mutex::new(Vec::new()),
-                epoch,
+                roster: std::sync::OnceLock::new(),
+                epoch: std::sync::OnceLock::new(),
                 capacity: capacity.max(1),
                 state: Mutex::new(JournalState::default()),
                 live,
@@ -161,9 +197,79 @@ impl SessionLifecycleJournal {
             .push(observer);
     }
 
-    /// This journal's epoch.
+    /// Feed `topics` (the roster of active sessions, [`crate::roster`]) with
+    /// every session the store writes or removes, from now on. The journal
+    /// is where every write path of a store reports, so the roster misses
+    /// none. Writes that change no status are fed too. A journal feeds one
+    /// roster; a second call is ignored.
+    pub fn feed_roster(&self, topics: Arc<crate::active_session::ActiveSessions>) {
+        let _ = self.inner.roster.set(topics);
+    }
+
+    /// This journal's epoch: an opaque, alphanumeric token unique to this
+    /// journal, minted on first use unless a restore gave it the persisted
+    /// one.
     pub fn epoch(&self) -> &str {
-        &self.inner.epoch
+        self.inner
+            .epoch
+            .get_or_init(|| uuid::Uuid::new_v4().simple().to_string()[..16].to_string())
+    }
+
+    /// What to persist of the journal now (HHP-M3 L9,
+    /// [`crate::session_lifecycle_persist`]).
+    pub fn snapshot(&self) -> JournalSnapshot {
+        let epoch = self.epoch().to_string();
+        let state = self.lock();
+        JournalSnapshot {
+            epoch,
+            head: state.head,
+            window: state.window.iter().map(|record| LifecycleRecord::clone(record)).collect(),
+            active: state
+                .active_scopes
+                .iter()
+                .filter_map(|(session_id, (org_id, team))| {
+                    let status = state.published.get(session_id)?;
+                    Some((
+                        session_id.clone(),
+                        status.clone(),
+                        org_id.clone(),
+                        team.clone(),
+                    ))
+                })
+                .collect(),
+        }
+    }
+
+    /// Continue the persisted journal `snapshot` (a server restart): its
+    /// epoch, its replay window and what it last published of the active
+    /// sessions; numbering resumes [`RESTORE_GAP`] past its head, so that a
+    /// cursor naming a change the previous process made after it last
+    /// persisted is resynced rather than mistaken for a position in this one.
+    /// Only a journal that has recorded nothing and whose epoch nobody has
+    /// read can be restored; returns whether this one was.
+    pub fn restore(&self, snapshot: JournalSnapshot) -> bool {
+        let mut state = self.lock();
+        if state.head != 0 || self.inner.epoch.set(snapshot.epoch).is_err() {
+            return false;
+        }
+        let restored = snapshot.head.saturating_add(RESTORE_GAP);
+        state.head = restored;
+        state.lost = Some((snapshot.head, restored));
+        let capacity = self.inner.capacity;
+        let skip = snapshot.window.len().saturating_sub(capacity);
+        state.window = snapshot.window.into_iter().skip(skip).map(Arc::new).collect();
+        for (session_id, status, org_id, team) in snapshot.active {
+            state.published.insert(session_id.clone(), status);
+            state.active_scopes.insert(session_id, (org_id, team));
+        }
+        true
+    }
+
+    /// The sessions the restored journal last published as active, with
+    /// that status, organization and team: what a restart compares with the
+    /// rows (HHP-M3 L9).
+    pub fn published_active(&self) -> Vec<(String, SessionStatus, Option<String>, TeamScope)> {
+        self.snapshot().active
     }
 
     /// The sequence number of the last change recorded.
@@ -174,7 +280,7 @@ impl SessionLifecycleJournal {
     /// The cursor naming position `seq` of this journal.
     pub fn cursor(&self, seq: u64) -> String {
         SessionLifecycleCursor {
-            epoch: self.inner.epoch.clone(),
+            epoch: self.epoch().to_string(),
             seq,
         }
         .to_string()
@@ -208,7 +314,11 @@ impl SessionLifecycleJournal {
         team: TeamScope,
     ) {
         let mut state = self.lock();
+        if let Some(topics) = self.inner.roster.get() {
+            crate::roster::session_removed(topics, session_id);
+        }
         let published = state.published.remove(session_id);
+        state.active_scopes.remove(session_id);
         let at = Utc::now();
         let event = match last {
             Some(session) => SessionLifecycleEvent::of_session(
@@ -232,6 +342,10 @@ impl SessionLifecycleJournal {
                     updated_at: None,
                     ended_at: None,
                     executor: None,
+                    // The store passes the session's last state whenever it
+                    // still has the row, so this fallback (a session it no
+                    // longer holds) has no origin to report.
+                    origin_front_end: Default::default(),
                     at,
                 }
             }
@@ -248,6 +362,12 @@ impl SessionLifecycleJournal {
         created: bool,
     ) {
         let mut state = self.lock();
+        // Under the journal's lock, so the roster sees a session's writes in
+        // the order the journal records them; before the de-duplication by
+        // status, so a write that changes no status still reaches it.
+        if let Some(topics) = self.inner.roster.get() {
+            crate::roster::session_written(topics, session, &team);
+        }
         let published = state.published.get(&session.id).cloned();
         if published.as_ref() == Some(&session.status) {
             return;
@@ -265,11 +385,25 @@ impl SessionLifecycleJournal {
         // reports an unchanged one would otherwise publish a spurious change.
         if !created && previous.as_ref() == Some(&session.status) {
             state.published.insert(session.id.clone(), session.status.clone());
+            Self::note_scope(&mut state, session, &team);
             return;
         }
         state.published.insert(session.id.clone(), session.status.clone());
+        Self::note_scope(&mut state, session, &team);
         let event = SessionLifecycleEvent::of_session(kind, session, previous, Utc::now());
         self.append(&mut state, session.org_id.clone(), team, event);
+    }
+
+    /// Keep (or drop, once it ended) the scope of a session whose status was
+    /// just published.
+    fn note_scope(state: &mut JournalState, session: &Session, team: &TeamScope) {
+        if session.status.is_terminal() {
+            state.active_scopes.remove(&session.id);
+        } else {
+            state
+                .active_scopes
+                .insert(session.id.clone(), (session.org_id.clone(), team.clone()));
+        }
     }
 
     fn append(
@@ -315,8 +449,16 @@ impl SessionLifecycleJournal {
             Some(value) => match value.parse::<SessionLifecycleCursor>() {
                 Err(_) => SubscriptionStart::Resync(SessionLifecycleResyncReason::InvalidCursor),
                 // A cursor ahead of this journal cannot be one of its own.
-                Ok(cursor) if cursor.epoch != self.inner.epoch || cursor.seq > head => {
+                Ok(cursor) if cursor.epoch != self.epoch() || cursor.seq > head => {
                     SubscriptionStart::Resync(SessionLifecycleResyncReason::UnknownEpoch)
+                }
+                // A change the previous process made and never persisted.
+                Ok(cursor)
+                    if state.lost.is_some_and(|(persisted, restored)| {
+                        cursor.seq > persisted && cursor.seq < restored
+                    }) =>
+                {
+                    SubscriptionStart::Resync(SessionLifecycleResyncReason::CursorExpired)
                 }
                 Ok(cursor) => match Self::after(&state, cursor.seq) {
                     Some(records) => SubscriptionStart::Replay(records),

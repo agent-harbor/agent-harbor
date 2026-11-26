@@ -25,6 +25,12 @@
 //   widget;
 // - `address-everyone-seen`: `CI again <viewer>` to every viewer it was ever
 //   told of, closed ones included.
+//
+// The intents layer (protocol 1.5, specs/Intents.md § A status row widget's
+// `intent` action):
+//
+// - `intent-action`: each open viewer's widget reads `cost <session>` and its
+//   click sends the intent `agent-harbor://session/<session>/popup/cost`.
 
 export async function activate(ctx) {
   let passed = 3;
@@ -109,6 +115,15 @@ export async function activate(ctx) {
     } else if (event.name === 'address-everyone-seen') {
       for (const viewer of everSeen) {
         ctx.upsertSlot('ci', { viewer, visible: true, forms: [{ text: `CI again ${viewer}` }] });
+      }
+    } else if (event.name === 'intent-action') {
+      for (const [viewer, { session }] of viewers) {
+        ctx.upsertSlot('ci', {
+          viewer,
+          visible: true,
+          forms: [{ text: `cost ${session}` }],
+          action: { kind: 'intent', url: `agent-harbor://session/${session}/popup/cost` },
+        });
       }
     } else if (event.name === 'hide') {
       ctx.upsertSlot('ci', { visible: false, forms: [{ text: 'CI' }] });

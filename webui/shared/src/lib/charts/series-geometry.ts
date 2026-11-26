@@ -215,13 +215,17 @@ export function nearestIndex(points: readonly SeriesPoint[], t: number): number 
 
 /**
  * Up to `count` round tick values from 0 to `max` (1, 2 or 5 times a power of
- * ten apart), the axis labels of a plot.
+ * ten apart, or the smallest of the caller's `steps` that keeps to `count`),
+ * the axis labels of a plot.
  */
-export function niceTicks(max: number, count = 3): number[] {
+export function niceTicks(max: number, count = 3, steps?: readonly number[]): number[] {
   if (!(max > 0)) return [0];
   const raw = max / Math.max(1, count);
   const power = 10 ** Math.floor(Math.log10(raw));
-  const unit = [1, 2, 5, 10].map(m => m * power).find(step => step >= raw) ?? raw;
+  // The caller's steps (a duration's 15 m, 30 m, 1 h, 2 h) when given, else 1, 2, 5 × 10^n.
+  const unit =
+    (steps ?? [1, 2, 5, 10].map(m => m * power)).find(step => step >= raw) ??
+    (steps ? steps[steps.length - 1]! * Math.ceil(raw / steps[steps.length - 1]!) : raw);
   const ticks: number[] = [];
   for (let v = 0; v <= max + unit * 1e-9; v += unit) ticks.push(Number(v.toPrecision(12)));
   return ticks;

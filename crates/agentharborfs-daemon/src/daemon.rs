@@ -370,6 +370,25 @@ pub fn open_scoped_endpoint(
                 dir.display()
             )
         })?;
+    // The directory may be under a shared `/tmp` (see
+    // `scoped_endpoint_dir_for`): one another user made is never used.
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(&dir).map_err(|e| {
+            format!(
+                "cannot examine the endpoint directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if !meta.is_dir() || meta.uid() != me {
+            return Err(format!(
+                "the endpoint directory {} is not a directory of this user's",
+                dir.display()
+            ));
+        }
+    }
     // One endpoint per branch, in a directory of this daemon's own: a file
     // left there is a stale endpoint of a branch of this daemon.
     let path = dir.join(format!("{branch_id}.s"));
@@ -440,13 +459,38 @@ pub fn open_scoped_endpoint(
 /// beside the socket, named after it so two daemons sharing a directory keep
 /// apart, and short, because a Unix socket path is limited to `SUN_LEN`
 /// (108 bytes on Linux, 104 on macOS) and each endpoint adds its branch id.
+///
+/// When an endpoint beside the socket would not fit (a socket that itself
+/// barely fits, as under a deep temporary directory on macOS), the directory
+/// is `/tmp/.afsep-<euid>-<tag>` instead: short, per user, and still a
+/// function of the socket alone, so whatever must name a daemon's endpoints
+/// (the hidden paths of a session) derives the same directory.
+/// [`open_scoped_endpoint`] refuses that directory unless this user owns it.
 pub fn scoped_endpoint_dir_for(socket: &Path) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     socket.hash(&mut hasher);
     let tag = format!("{:08x}", hasher.finish() as u32);
-    socket.parent().unwrap_or_else(|| Path::new(".")).join(format!(".afsep-{tag}"))
+    let beside = socket.parent().unwrap_or_else(|| Path::new(".")).join(format!(".afsep-{tag}"));
+    if beside.as_os_str().len() + 1 + SCOPED_ENDPOINT_NAME_LEN <= SUN_PATH_MAX {
+        return beside;
+    }
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions.
+    let user = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let user = 0u32;
+    PathBuf::from("/tmp").join(format!(".afsep-{user}-{tag}"))
 }
+
+/// The longest Unix socket path, without the terminating NUL (`unix(7)`,
+/// <https://man7.org/linux/man-pages/man7/unix.7.html>: `sun_path` is 108
+/// bytes on Linux; it is 104 on macOS).
+pub(crate) const SUN_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+
+/// The length of a scoped endpoint's file name: a 16-hex-digit branch id and
+/// `.s`.
+pub(crate) const SCOPED_ENDPOINT_NAME_LEN: usize = 18;
 
 /// Scoped endpoints on Windows come with the long-lived per-user interpose
 /// daemon (WA3d).
@@ -3845,6 +3889,7 @@ impl AgentHarborFsDaemon {
                 | Request::SnapshotExport(_)
                 | Request::SnapshotExportRelease(_)
                 | Request::SnapshotInfo(_)
+                | Request::SnapshotDelete(_)
                 | Request::BranchCreate(_)
                 | Request::BranchList(_)
                 | Request::BranchBind(_)
@@ -3994,6 +4039,13 @@ impl AgentHarborFsDaemon {
                 Ok(_) => {}
                 Err(err) => return invalid(err),
             },
+            // A bound caller deletes only a snapshot in its scope; an id the
+            // daemon does not hold gets the same answer as another session's.
+            Request::SnapshotDelete((_, req)) => match snapshot_in_scope(&req.snapshot) {
+                Ok(true) => {}
+                Ok(false) => return refuse(BoundRefusal::OutsideScope),
+                Err(err) => return invalid(err),
+            },
             Request::SnapshotInfo((_, req)) => match snapshot_in_scope(&req.id) {
                 Ok(true) => {}
                 Ok(false) => return refuse(BoundRefusal::OutsideScope),
@@ -4104,6 +4156,29 @@ impl AgentHarborFsDaemon {
     ///
     /// Errors carry the wire `code`: `EPERM` for the default branch, `ENOENT`
     /// for an unknown branch, `EBUSY` for one in use.
+    /// `snapshot.delete`: delete `snapshot_id` and reclaim what only it
+    /// held, returning the bytes reclaimed. `EBUSY` (16) while a live branch
+    /// was made from it (an orphan snapshot included: it goes when its last
+    /// dependent does, or by this request after that). A snapshot the daemon
+    /// does not hold is already deleted (`Ok(0)`).
+    pub fn handle_snapshot_delete(
+        &mut self,
+        snapshot_id: SnapshotId,
+    ) -> Result<u64, (String, u32)> {
+        let core = self.core.lock().unwrap();
+        match core.snapshot_delete_reclaiming(snapshot_id) {
+            Ok(reclaimed) => Ok(reclaimed),
+            Err(agentharborfs_core::FsError::Busy) => Err((
+                format!("snapshot {snapshot_id} is in use: a live branch was made from it"),
+                16,
+            )),
+            Err(err) => Err((
+                format!("snapshot_delete failed: {err:?}"),
+                fs_error_to_errno(&err),
+            )),
+        }
+    }
+
     pub fn handle_branch_delete(
         &mut self,
         branch_id: BranchId,
@@ -7435,6 +7510,25 @@ pub fn handle_client_connection_with_options(
                                 };
                                 send_response(&mut stream, &response);
                             }
+                            Request::SnapshotDelete((_version, delete_req)) => {
+                                // The gate allowed a bound caller only a
+                                // snapshot in its scope.
+                                let response = match parse_snapshot_id_bytes(&delete_req.snapshot) {
+                                    Err(err) => Response::error(err, Some(22)),
+                                    Ok(snapshot_id) => match daemon
+                                        .lock()
+                                        .unwrap()
+                                        .handle_snapshot_delete(snapshot_id)
+                                    {
+                                        Ok(reclaimed) => Response::snapshot_delete(
+                                            delete_req.snapshot.clone(),
+                                            reclaimed,
+                                        ),
+                                        Err((err, code)) => Response::error(err, Some(code)),
+                                    },
+                                };
+                                send_response(&mut stream, &response);
+                            }
                             Request::BranchEndpoint((_version, endpoint_req)) => {
                                 let response = match parse_branch_id_bytes(&endpoint_req.branch) {
                                     Err(err) => Response::error(err, Some(22)),
@@ -8770,5 +8864,46 @@ mod test_hook_tests {
         assert_eq!(pattern.as_deref(), Some("PANIC_TRIGGER"));
         assert_eq!(stat_panic_pattern(|_| Some(String::new())), None);
         assert_eq!(stat_panic_pattern(|_| None), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod scoped_endpoint_dir_tests {
+    use super::{SCOPED_ENDPOINT_NAME_LEN, SUN_PATH_MAX, scoped_endpoint_dir_for};
+    use std::path::Path;
+
+    /// Every scoped endpoint (`<dir>/<16-hex branch id>.s`) must fit a Unix
+    /// socket path (`unix(7)`: 108 bytes with the terminator on Linux, 104 on
+    /// macOS). Beside a socket with a short path the directory stays beside
+    /// it; beside a long one (a daemon socket that itself barely fits, as in
+    /// a deep temporary directory on macOS) it moves to a short per-user
+    /// directory under `/tmp`, and is still a function of the socket alone.
+    /// Red before (macOS, m3, 2026-11-26): `branch.endpoint` failed with
+    /// "path must be shorter than SUN_LEN" for a daemon socket under
+    /// `/Users/Shared/.aht-*/run-*/agentharborfs-a2-endpoint-*/`.
+    #[test]
+    fn a_scoped_endpoint_path_always_fits_a_unix_socket_path() {
+        let short = Path::new("/run/user/1000/afs/agentharborfs.sock");
+        assert_eq!(
+            scoped_endpoint_dir_for(short).parent(),
+            short.parent(),
+            "a short socket keeps its endpoints beside it"
+        );
+        let long_dir = format!("/Users/Shared/{}", "d".repeat(SUN_PATH_MAX - 30));
+        let long = Path::new(&long_dir).join("agentharborfs.sock");
+        let dir = scoped_endpoint_dir_for(&long);
+        assert!(
+            dir.as_os_str().len() + 1 + SCOPED_ENDPOINT_NAME_LEN <= SUN_PATH_MAX,
+            "{} does not fit",
+            dir.display()
+        );
+        assert!(dir.starts_with("/tmp"), "{}", dir.display());
+        assert_eq!(dir, scoped_endpoint_dir_for(&long), "deterministic");
+        let other = Path::new(&long_dir).join("other.sock");
+        assert_ne!(
+            dir,
+            scoped_endpoint_dir_for(&other),
+            "two daemons keep apart"
+        );
     }
 }

@@ -1022,6 +1022,26 @@ fn api_key_variables(agent: AgentSoftware) -> &'static [&'static str] {
     }
 }
 
+/// Clears a session's `hydrating` mark when dropped while armed: the caller
+/// that set it went away before handing its history to the worker, whose
+/// install would otherwise clear it ([`CacheWarmthTracker::session_warmth`]).
+struct HydratingMark<'a> {
+    inner: &'a Inner,
+    session_id: &'a str,
+    armed: bool,
+}
+
+impl Drop for HydratingMark<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(tracked) = sessions.get_mut(self.session_id) {
+                tracked.hydrating = false;
+            }
+        }
+    }
+}
+
 impl CacheWarmthTracker {
     pub fn builder() -> CacheWarmthTrackerBuilder {
         CacheWarmthTrackerBuilder::default()
@@ -1072,7 +1092,12 @@ impl CacheWarmthTracker {
 
     /// The session's estimate now, for a list or detail response. A session
     /// the tracker has not hydrated is installed from `history` first.
-    /// `None` when nothing was observed to estimate from.
+    /// `None` when nothing was observed to estimate from, and while another
+    /// caller's hydration of the session is under way: one history is read
+    /// per session at a time. Before, every caller that found the session not
+    /// hydrated read the whole history itself; for a recording of 913 MB on
+    /// bare-001 (AH-MEM-CAP, 2026-11-25) the decodes ran side by side, about
+    /// 2 GB each, every one kept by the allocator of the thread that ran it.
     pub async fn session_warmth<F, Fut>(
         &self,
         session: &Session,
@@ -1089,9 +1114,21 @@ impl CacheWarmthTracker {
             if tracked.hydrated {
                 return self.inner.current(tracked);
             }
+            if tracked.hydrating {
+                return None;
+            }
+            tracked.hydrating = true;
             tracked.live_events
         };
+        // A caller dropped before its history reaches the worker (a client
+        // that went away) leaves the session to the next caller.
+        let mut mark = HydratingMark {
+            inner: &self.inner,
+            session_id: &session.id,
+            armed: true,
+        };
         let history = history().await;
+        mark.armed = false;
         let (reply, answer) = oneshot::channel();
         self.send(Command::Install {
             session_id: session.id.clone(),

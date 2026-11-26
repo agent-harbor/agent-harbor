@@ -201,6 +201,12 @@ pub enum SessionCommands {
     /// node here — a count that is right about the ledger can be lower than the
     /// number of agents running. See `specs/CLI/session.md`.
     Children(SessionChildrenArgs),
+    /// The execution contract a session launched under, from the REST
+    /// server; for a session started from a named starting point, its
+    /// contraction record: each removed repository and why, and what it
+    /// keeps (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"). `--json` prints the whole contract record.
+    Contract(SessionContractArgs),
     /// Walk the SESSION DAG downward from one session, children of children
     /// included.
     ///
@@ -361,6 +367,35 @@ pub struct SessionShowArgs {
     /// With `--around`: turns shown on each side of a match (default 2).
     #[arg(long, value_name = "N", requires = "around")]
     pub context: Option<usize>,
+}
+
+/// Args for `ah session contract` (NSP5).
+#[derive(Args, Clone)]
+pub struct SessionContractArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session.
+    pub session_id: String,
+}
+
+/// The lines `ah session contract` prints for `record`: the contract's
+/// identity, then its contraction record as every surface shows it
+/// (`ContractContraction::display_lines`), or that the session did not
+/// start from a named starting point.
+pub fn session_contract_lines(
+    record: &ah_rest_api_contract::ExecutionContractRecord,
+) -> Vec<String> {
+    let mut lines = vec![format!("contract {} ({})", record.id, record.digest)];
+    match &record.contract.contraction {
+        Some(contraction) => {
+            lines.push("contraction:".to_string());
+            lines.extend(contraction.display_lines().into_iter().map(|line| format!("  {line}")));
+        }
+        None => {
+            lines.push("contraction: none (not started from a named starting point)".to_string())
+        }
+    }
+    lines
 }
 
 /// Args for `ah session children` and `ah session tree` (milestone M2).
@@ -1883,6 +1918,19 @@ pub async fn handle_session_command(
         // `Children --recursive` with the flag implied, one implementation.
         SessionCommands::Children(args) => handle_session_children(config, json, args, false).await,
         SessionCommands::Tree(args) => handle_session_children(config, json, args, true).await,
+        SessionCommands::Contract(args) => {
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let record =
+                target.rest_client().get_session_execution_contract(&args.session_id).await?;
+            if json {
+                write_stdout_line(serde_json::to_string_pretty(&record)?)?;
+            } else {
+                for line in session_contract_lines(&record) {
+                    write_stdout_line(line)?;
+                }
+            }
+            Ok(())
+        }
         SessionCommands::Summarize(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -2171,6 +2219,7 @@ fn session_id_slots(
         SessionCommands::Children(a) | SessionCommands::Tree(a) => {
             slots.push(same(&a.rest, &mut a.session_id));
         }
+        SessionCommands::Contract(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Summarize(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Recording(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Plan(a) | SessionCommands::Loop(a) => {
@@ -6206,7 +6255,7 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
 /// the rows shown. `--json` carries the full id.
 fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm) -> String {
     format!(
-        "{}\t{}{}{}{}{}{}",
+        "{}\t{}{}{}{}{}{}{}",
         listed_session_id(&session.id, listed),
         session.status,
         // Beside the status, never in place of it (`specs/Live-Upgrades.md`
@@ -6228,8 +6277,25 @@ fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm)
         format_upgrade_column(session)
             .map(|phrase| format!("\t{phrase}"))
             .unwrap_or_default(),
+        format_unregistered(session)
+            .map(|phrase| format!("\t{phrase}"))
+            .unwrap_or_default(),
         format_session_identity_columns(session, form),
     )
+}
+
+/// `unregistered (<servers>)` for a running session whose host's daemon has
+/// not had its registration accepted by those servers yet
+/// (`SessionActivity::unregistered_with`, `specs/Auto-Daemonization.md`
+/// AD-AREQ2): the session runs, but those servers answer `404` for it, so it
+/// has no WebUI page and no notice reaches it through them. `None` otherwise.
+fn format_unregistered(session: &Session) -> Option<String> {
+    let servers = &session.activity.unregistered_with;
+    (!servers.is_empty()).then(|| {
+        let names: Vec<String> =
+            servers.iter().map(|server| crate::session_report::inert_text(server)).collect();
+        format!("unregistered ({})", names.join(", "))
+    })
 }
 
 /// The `UPGRADE` column of `ah session list` (`specs/Live-Upgrades.md`
@@ -6474,6 +6540,12 @@ fn format_session_detail(session: &Session) -> String {
         ));
     }
     out.push_str(&format!("Status:    {}\n", session.status));
+    if let Some(phrase) = format_unregistered(session) {
+        out.push_str(&format!(
+            "Upstream:  {phrase}: the daemon keeps registering it; until then those servers \
+             do not know the session\n"
+        ));
+    }
     // The daemon restarted and the session's recorder has not reconnected yet
     // (`specs/Live-Upgrades.md` § Display, OD-5).
     if session.activity.reconnecting {
@@ -7392,6 +7464,7 @@ pub(crate) mod tests {
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         }
     }
@@ -7950,6 +8023,32 @@ pub(crate) mod tests {
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
         assert_eq!(ids, ["pending"]);
+    }
+
+    /// A running session that a server has not accepted yet reads
+    /// `unregistered (<servers>)` after the status columns, and `ah session
+    /// show` says so on its own line; a registered one says nothing.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_session_a_server_does_not_know_yet_is_listed_and_shown_as_unregistered() {
+        let mut pending = sample_session();
+        pending.status = SessionStatus::Running;
+        pending.activity.unregistered_with =
+            vec!["macbook-2012".to_string(), "staging".to_string()];
+        let row = format_session_list_row(&pending, &[], HandleForm::Short);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(columns[1], "running", "{row}");
+        assert_eq!(columns[2], "unregistered (macbook-2012, staging)", "{row}");
+        let shown = format_session_detail(&pending);
+        assert!(
+            shown.contains("Upstream:  unregistered (macbook-2012, staging)"),
+            "{shown}"
+        );
+
+        let mut known = pending.clone();
+        known.activity.unregistered_with.clear();
+        assert!(!format_session_list_row(&known, &[], HandleForm::Short).contains("unregistered"));
+        assert!(!format_session_detail(&known).contains("Upstream:"));
     }
 
     /// A running session whose runner is on an older build reads `runner
@@ -9206,6 +9305,7 @@ mod approve_budget_tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }
@@ -9650,6 +9750,7 @@ mod attach_version_sources_tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }
