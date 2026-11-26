@@ -6281,8 +6281,7 @@ impl DefaultServerDependencies {
         // changes, and compares the active sessions' rows with the roster for
         // the writers that change a row without the store.
         if start_executor {
-            let persist =
-                tokio::spawn(crate::session_lifecycle_persist::run(state.clone()));
+            let persist = tokio::spawn(crate::session_lifecycle_persist::run(state.clone()));
             background_abort_handles.push(persist.abort_handle());
             let checks = tokio::spawn(crate::roster::run_row_checks(state.clone()));
             background_abort_handles.push(checks.abort_handle());

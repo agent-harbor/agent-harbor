@@ -1264,9 +1264,14 @@ async fn ranked_inbox(
         let progress = state.inbox.upkeep.progress(state.db.pool()).await;
         // Boxed: these futures are large, and a debug build polls them on
         // stacks near their limit (the evaluation scheduler's, a test's).
-        let (waiting, cold, drifted) =
-            Box::pin(waiting_sessions_from_rows(state, filters, org_id, team, allow_unscoped))
-                .await?;
+        let (waiting, cold, drifted) = Box::pin(waiting_sessions_from_rows(
+            state,
+            filters,
+            org_id,
+            team,
+            allow_unscoped,
+        ))
+        .await?;
         let mut ranked = rank_waiting_sessions(state, waiting).await;
         ranked.completeness = progress;
         // The sessions whose cache-warmth estimate is not hydrated are
@@ -1369,9 +1374,15 @@ async fn waiting_sessions_from_rows(
     }
     // The waiting sessions the roster did not answer for: read from the
     // store by id.
-    let held = sessions.iter().map(|session| session.id.as_str()).collect::<std::collections::HashSet<_>>();
-    let mut store_ids =
-        waits.keys().filter(|id| !held.contains(id.as_str())).cloned().collect::<Vec<_>>();
+    let held = sessions
+        .iter()
+        .map(|session| session.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let mut store_ids = waits
+        .keys()
+        .filter(|id| !held.contains(id.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
     store_ids.sort_unstable();
     if !store_ids.is_empty() {
         sessions.extend(

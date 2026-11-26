@@ -5224,7 +5224,9 @@ pub async fn list_sessions(
     {
         Ok(sessions) => sessions,
         Err(error) => {
-            warn!("listing the active sessions from the roster failed; listing from the store: {error:#}");
+            warn!(
+                "listing the active sessions from the roster failed; listing from the store: {error:#}"
+            );
             None
         }
     };
