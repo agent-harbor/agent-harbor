@@ -38,7 +38,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_domain_types::manager_feed_launch::{
-    ManagerFeedLaunch, ManagerFeedLaunchKind, SETTING_MANAGER_FEED,
+    MANAGER_FORK_ROLE_ENV, ManagerFeedLaunch, ManagerFeedLaunchKind, ManagerLaunchConfig,
+    SETTING_MANAGER_FEED,
 };
 use ah_manager_agent::spawn::ManagerSpawn;
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
@@ -151,6 +152,43 @@ fn wall_clock_ms() -> u64 {
         })
 }
 
+/// A baseline the server did not start: one `ah manager tui` seeded in the
+/// operator's directory and registered with this server
+/// (`POST /api/v1/manager/baseline`; `specs/Manager-Agent.md` § "The seed
+/// script"). Its forks run with its launch configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedBaseline {
+    /// S.
+    pub conversation: String,
+    /// S's feed-stage state directory, which its forks name too.
+    pub state_dir: PathBuf,
+    /// The directory, environment and system prompt file S runs with.
+    pub launch_config: ManagerLaunchConfig,
+}
+
+/// The server's adopted baseline, shared by the registration route and the
+/// default organization's proxy-fed host. Empty until one is registered.
+#[derive(Debug, Clone, Default)]
+pub struct AdoptedBaselineSlot(Arc<std::sync::Mutex<Option<AdoptedBaseline>>>);
+
+impl AdoptedBaselineSlot {
+    /// Adopt `baseline`, returning the one it replaces.
+    pub fn adopt(&self, baseline: AdoptedBaseline) -> Option<AdoptedBaseline> {
+        self.lock().replace(baseline)
+    }
+
+    /// The adopted baseline, if any.
+    pub fn get(&self) -> Option<AdoptedBaseline> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<AdoptedBaseline>> {
+        // A panic while holding it cannot leave a half-written value: the
+        // only writes are whole replacements.
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// The baseline conversation and what it holds.
 struct Baseline {
     /// Its id, S.
@@ -187,6 +225,9 @@ pub struct ProxyFedBaselineHost {
     /// The current baseline; held while it is brought up to date and
     /// forked, so feeds run one at a time.
     baseline: tokio::sync::Mutex<Option<Baseline>>,
+    /// A baseline launched from the command line, forked instead of the
+    /// host's own while one is adopted.
+    adopted: Option<AdoptedBaselineSlot>,
 }
 
 impl ProxyFedBaselineHost {
@@ -213,7 +254,38 @@ impl ProxyFedBaselineHost {
             account,
             feed_timeout: FEED_TURN_TIMEOUT,
             baseline: tokio::sync::Mutex::new(None),
+            adopted: None,
         })
+    }
+
+    /// This host, forking the baseline in `slot` at events while one is
+    /// adopted.
+    pub fn with_adopted(mut self, slot: AdoptedBaselineSlot) -> Self {
+        self.adopted = Some(slot);
+        self
+    }
+
+    /// The agent-entry settings of an event's fork of `adopted`: a fork of
+    /// its own conversation, in its launch configuration, told its part.
+    fn adopted_fork_settings(
+        &self,
+        adopted: &AdoptedBaseline,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut launch_config = adopted.launch_config.clone();
+        launch_config.env.insert(MANAGER_FORK_ROLE_ENV.to_string(), "event".to_string());
+        let launch = ManagerFeedLaunch {
+            conversation: adopted.conversation.clone(),
+            launch: ManagerFeedLaunchKind::Fork,
+            state_dir: adopted.state_dir.clone(),
+            fork_conversation: Some(uuid::Uuid::new_v4().hyphenated().to_string()),
+            launch_config: Some(launch_config),
+        };
+        let mut settings = serde_json::Map::new();
+        settings.insert(SETTING_MANAGER_FEED.to_string(), launch.to_setting());
+        if let Some(account) = &self.account {
+            settings.insert("account".to_string(), account.clone().into());
+        }
+        settings
     }
 
     /// This host with `timeout` as the limit on a start or feed turn.
@@ -374,6 +446,21 @@ impl ProxyFedBaselineHost {
 #[async_trait]
 impl ManagerSessionHost for ProxyFedBaselineHost {
     async fn spawn(&self, spawn: &ManagerSpawn) -> anyhow::Result<String> {
+        // A baseline seeded by `ah manager tui` already holds the Manager's
+        // context: the event forks it directly. ☐ No journal items are fed to
+        // it; the event part still carries the standing state and the
+        // uncommitted entries, and a relaunch re-seeds.
+        if let Some(adopted) = self.adopted.as_ref().and_then(AdoptedBaselineSlot::get) {
+            return self
+                .launcher
+                .launch(
+                    spawn.event_part.clone(),
+                    EVALUATION_ROLE,
+                    self.adopted_fork_settings(&adopted),
+                    None,
+                )
+                .await;
+        }
         let wanted: Vec<&str> =
             std::iter::once(spawn.seed.start()).chain(spawn.seed.journal_items()).collect();
         let mut current = self.baseline.lock().await;

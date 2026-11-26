@@ -80,6 +80,7 @@ pub mod linear_oauth;
 pub mod login;
 pub mod login_mailboxes;
 pub mod manager_agent;
+pub mod manager_baseline;
 pub mod manager_channels;
 pub mod manager_conversations;
 pub mod manager_thinking;

@@ -520,3 +520,56 @@ fn the_ledger_is_read_as_the_feed_stage_writes_it() {
         wall_clock_ms() + 60_000
     ));
 }
+
+/// An adopted baseline is forked at an event directly: no start and no
+/// feed, a fork of its own conversation under a new id, in its launch
+/// configuration with the role `event`, naming the account.
+#[tokio::test]
+async fn an_adopted_baseline_is_forked_without_feeds() {
+    let f = fixture();
+    let slot = AdoptedBaselineSlot::default();
+    let host = f.host.with_adopted(slot.clone());
+    let adopted = AdoptedBaseline {
+        conversation: "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".to_string(),
+        state_dir: PathBuf::from("/state/manager-seed/s/feed"),
+        launch_config: ManagerLaunchConfig {
+            workdir: Some(PathBuf::from("/home/op/dotfiles")),
+            env: std::collections::BTreeMap::from([("PATH".to_string(), "/tools/bin".to_string())]),
+            append_system_prompt_file: Some(PathBuf::from(
+                "/state/manager-seed/s/system-prompt.md",
+            )),
+            pinned_executor: None,
+        },
+    };
+    assert_eq!(slot.adopt(adopted.clone()), None);
+
+    let session = host.spawn(&spawn_of("role", 2, "event A")).await.expect("spawned");
+    let launches = f.launcher.launches();
+    assert_eq!(launches.len(), 1, "no start and no feed: {launches:?}");
+    let fork = &launches[0];
+    assert_eq!(session, fork.session);
+    assert_eq!(fork.prompt, "event A");
+    assert_eq!(fork.role, EVALUATION_ROLE);
+    assert_eq!(fork.parent, None);
+    assert_eq!(fork.feed()["launch"], "fork");
+    assert_eq!(fork.feed()["conversation"], adopted.conversation.as_str());
+    assert_eq!(fork.feed()["stateDir"], "/state/manager-seed/s/feed");
+    assert_ne!(
+        fork.feed()["forkConversation"],
+        adopted.conversation.as_str()
+    );
+    let config = &fork.feed()["launchConfig"];
+    assert_eq!(config["workdir"], "/home/op/dotfiles");
+    assert_eq!(config["env"]["PATH"], "/tools/bin");
+    assert_eq!(config["env"][MANAGER_FORK_ROLE_ENV], "event");
+    assert_eq!(
+        config["appendSystemPromptFile"],
+        "/state/manager-seed/s/system-prompt.md"
+    );
+    assert_eq!(fork.settings["account"], "manager-account");
+    assert_eq!(
+        slot.adopt(adopted.clone()),
+        Some(adopted),
+        "a re-registration replaces it"
+    );
+}
