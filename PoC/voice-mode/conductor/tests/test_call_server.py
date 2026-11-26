@@ -37,10 +37,11 @@ def brief(kind):
 
 
 class Harness:
-    def __init__(self, talker_server, stt_texts=(), script=None, **server_kw):
+    def __init__(self, talker_server, stt_texts=(), script=None, detector=None, **server_kw):
         self.talker_server = talker_server
         self.stt_texts = list(stt_texts)
         self.script = script or {}
+        self.detector = detector  # a factory; default ScriptedDetector(script)
         self.factory_calls = 0
         self.talkers_asked = []
         self.call_server = CallServer(self.parts, brief, log=lambda *_: None, **server_kw)
@@ -52,7 +53,8 @@ class Harness:
         await talker.connect()
         args = parse_args(["--note-grace", "0.3"])
         return Parts(args=args, talker=talker, stt=FakeSTT(self.stt_texts), brain=None,
-                     detector=ScriptedDetector(self.script), timeline=Timeline(out=io.StringIO()))
+                     detector=self.detector() if self.detector else ScriptedDetector(self.script),
+                     timeline=Timeline(out=io.StringIO()))
 
     async def __aenter__(self):
         self.server = TestServer(self.call_server.app())

@@ -272,6 +272,7 @@ dependencies = [
  "anti-halting-recorded-harness",
  "anyhow",
  "async-trait",
+ "ci-skip-tracker",
  "regex",
  "serde",
  "serde_json",
