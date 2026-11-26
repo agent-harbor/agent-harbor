@@ -899,6 +899,14 @@ impl ActiveSession {
         }
     }
 
+    /// Serve this topic's followers from history only, for good: its
+    /// session's events cannot all be numbered like the topic's (a recorded
+    /// session's uploads, which the store does not number). Existing
+    /// followers are told they lagged and resubscribe into the legacy stream.
+    pub fn serve_from_history(&self, reason: HistoryOnlyReason) {
+        lock(&self.fanout).turn_history_only(&self.id, &self.tx, reason);
+    }
+
     /// How the topic is numbered (`None`: not yet fixed).
     pub fn numbering(&self) -> Option<Numbering> {
         lock(&self.fanout).numbering
@@ -1157,4 +1165,4 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 #[path = "active_session_tests.rs"]
-mod tests;
+pub(crate) mod tests;

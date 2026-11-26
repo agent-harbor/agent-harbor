@@ -1417,6 +1417,9 @@ struct TimelineData {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LoadedSessionEvents {
     pub(crate) events: Vec<SessionEvent>,
+    /// How many of `events` the session store holds (SQL and cache); the
+    /// rest are its recording's own (uploads the store does not number).
+    pub(crate) store_event_count: usize,
     pub(crate) ahr_event_count: usize,
     pub(crate) ahr_events_path: Option<PathBuf>,
 }
@@ -3821,6 +3824,7 @@ async fn load_session_events_from(
     let ahr_event_count = ahr_events.len();
     count_history_load_events(sql_events.len() + ahr_event_count);
     LoadedSessionEvents {
+        store_event_count: sql_events.len(),
         events: merge_session_event_sources(sql_events, ahr_events),
         ahr_event_count,
         ahr_events_path: loaded_ahr.path,
@@ -3898,6 +3902,17 @@ pub(crate) async fn load_session_history(
 struct LoadedAhrEvents {
     events: Vec<SessionEvent>,
     path: Option<PathBuf>,
+}
+
+/// The path of `session_id`'s events recording (the running recorder's out
+/// file, else the recordings directory's), for HHP-M4's producer history
+/// reader ([`super::topic_event_stream`]).
+pub(crate) async fn session_ahr_events_path(state: &AppState, session_id: &str) -> Option<PathBuf> {
+    select_ahr_events_path(
+        recorder_processes().await.out_file(session_id),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    )
 }
 
 async fn load_ahr_session_events(
@@ -13916,7 +13931,7 @@ pub async fn stream_session_events(
         Err(error) => return Err(error),
     }
 
-    let after = session_event_resume_cursor(&query, &headers);
+    let cursor = session_event_resume_cursor(&query, &headers)?;
     // Session-Sharing M4: a shared/grantee view (`?view=shared`) has its content
     // scrubbed by the redaction filter; the owner view (no param) is untouched.
     // Session-Sharing M6 forces this scope server-side for a capability-token
@@ -13943,13 +13958,15 @@ pub async fn stream_session_events(
                 .map(|owner| owner.user_id.clone()),
         };
     let usage = match pinned {
-        Some(pinned) if matches!(policy, RedactionPolicy::None) => Some(ProxyUsageFrames {
-            announced: binding.as_ref().is_some_and(|owner| owner.user_id == pinned),
-            frames: proxy_usage_sse_frames(&state, &tenant_ctx, &session_id, pinned, false),
-        }),
+        Some(pinned) if matches!(policy, RedactionPolicy::None) && cursor.keeps_usage() => {
+            Some(ProxyUsageFrames {
+                announced: binding.as_ref().is_some_and(|owner| owner.user_id == pinned),
+                frames: proxy_usage_sse_frames(&state, &tenant_ctx, &session_id, pinned, false),
+            })
+        }
         _ => None,
     };
-    build_session_event_sse(&state, &session_id, after, policy, usage).await
+    build_session_event_sse(&state, &session_id, cursor, policy, usage).await
 }
 
 /// The remote proxy's usage records a session's owner stream merges
@@ -14011,20 +14028,23 @@ fn proxy_usage_only_sse(
     .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
 }
 
-/// Resolve the durable SSE cursor using the public contract's `from` query,
-/// the legacy `after` query, then the standard reconnect header. An explicit
-/// query cursor wins over a browser-provided header, including when malformed,
-/// so callers never resume from an unexpected position.
-fn session_event_resume_cursor(query: &HashMap<String, String>, headers: &HeaderMap) -> usize {
-    if let Some(value) = query.get("from").or_else(|| query.get("after")) {
-        return value.trim().parse::<usize>().unwrap_or(0);
-    }
-
-    headers
-        .get("last-event-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(0)
+/// Resolve the SSE cursor from the public contract's `from` query, the
+/// legacy `after` query, then the standard reconnect header (an explicit
+/// query cursor wins over a browser-provided header, including when
+/// malformed, so callers never resume from an unexpected position), and the
+/// `kinds` filter (HHP-M4, [`super::topic_event_stream`]). An unknown kind is
+/// a 400 naming the valid ones.
+pub(crate) fn session_event_resume_cursor(
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+) -> ServerResult<super::topic_event_stream::StreamCursor> {
+    super::topic_event_stream::parse_stream_cursor(
+        query.get("from").map(String::as_str),
+        query.get("after").map(String::as_str),
+        headers.get("last-event-id").and_then(|value| value.to_str().ok()),
+        query.get("kinds").map(String::as_str),
+    )
+    .map_err(ServerError::BadRequest)
 }
 
 /// Build the session-events SSE stream (history replay from the durable cursor
@@ -14039,10 +14059,38 @@ fn session_event_resume_cursor(query: &HashMap<String, String>, headers: &Header
 pub(crate) async fn build_session_event_sse(
     state: &AppState,
     session_id: &str,
-    after: usize,
+    cursor: super::topic_event_stream::StreamCursor,
     redact: RedactionPolicy,
     usage: Option<ProxyUsageFrames>,
 ) -> ServerResult<Sse<SessionSseStream>> {
+    // HHP-M4: a session with a topic is served from it (ids on every frame,
+    // the ring for recent history, one history read for the rest); the
+    // legacy stream below serves the rest.
+    if let Some(timeline) = Box::pin(super::topic_event_stream::topic_event_stream(
+        state,
+        session_id,
+        cursor.clone(),
+        redact,
+    ))
+    .await
+    {
+        let usage: SessionSseStream = match usage {
+            Some(usage) => usage.frames,
+            None => Box::pin(stream::pending()),
+        };
+        let warmth_stream = cache_warmth_sse_stream(state, session_id);
+        let timeline = timeline.map(Some).chain(stream::once(async { None }));
+        let merged: SessionSseStream = Box::pin(
+            stream::select(timeline, stream::select(warmth_stream, usage).map(Some))
+                .take_while(|item| futures::future::ready(item.is_some()))
+                .filter_map(|item| async move { item }),
+        );
+        return Ok(Sse::new(merged)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")));
+    }
+    let after = cursor.after.map_or(0, |id| usize::try_from(id.seq).unwrap_or(usize::MAX));
+    let keep = cursor.clone();
+    let keep_live = cursor.clone();
     // The remote proxy's usage records (LRC-AREQ1) merged into a stream that
     // follows the session live; the merged stream still ends when the
     // timeline does.
@@ -14065,6 +14113,7 @@ pub(crate) async fn build_session_event_sse(
         events: history,
         ahr_event_count,
         ahr_events_path,
+        ..
     } = load_session_events_with_ahr(state, session_id).await;
 
     let session_id = session_id.to_string();
@@ -14074,7 +14123,8 @@ pub(crate) async fn build_session_event_sse(
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
         move |(idx, event)| {
             let cursor = idx + 1;
-            (cursor > after).then_some(session_event_to_sse_with_id(cursor, event, redact))
+            (cursor > after && keep.keeps(&event))
+                .then_some(session_event_to_sse_with_id(cursor, event, redact))
         },
     ));
 
@@ -14096,9 +14146,11 @@ pub(crate) async fn build_session_event_sse(
                             event
                         );
                         None
-                    } else {
+                    } else if keep_live.keeps(&event) {
                         tracing::debug!("SSE: broadcasting live event: {:?}", event);
                         Some(session_event_to_sse(event, redact))
+                    } else {
+                        None
                     }
                 }
                 Err(_) => None,
@@ -14120,11 +14172,12 @@ pub(crate) async fn build_session_event_sse(
                 session_id = %session_id,
                 "SSE: no live broadcaster, tailing recording-backed AHR events"
             );
-            let tail_stream = legacy_ahr_tail_stream(
+            let tail_stream = legacy_ahr_tail_stream_kept(
                 ahr_events_path,
                 session_id.clone(),
                 ahr_event_count,
                 redact,
+                cursor.clone(),
             );
             let timeline =
                 history_stream.chain(tail_stream).map(Some).chain(stream::once(async { None }));
@@ -15889,18 +15942,38 @@ const LEGACY_AHR_TAIL_POLL: Duration = Duration::from_millis(500);
 /// The SSE frames of the events appended to a session's `events.ahr` from
 /// the AHR event index `next_cursor` on, for a session the hub has no live
 /// broadcaster for. The stream ends after a terminal status event.
+#[cfg(test)]
 fn legacy_ahr_tail_stream(
     events_path: PathBuf,
     session_id: String,
     next_cursor: usize,
     redact: RedactionPolicy,
 ) -> SessionSseStream {
-    legacy_ahr_tail_stream_from(
+    legacy_ahr_tail_stream_kept(
+        events_path,
+        session_id,
+        next_cursor,
+        redact,
+        super::topic_event_stream::StreamCursor::default(),
+    )
+}
+
+/// [`legacy_ahr_tail_stream`] keeping only the events `keep` passes
+/// (`?kinds=`); the skipped ones still advance the cursor.
+fn legacy_ahr_tail_stream_kept(
+    events_path: PathBuf,
+    session_id: String,
+    next_cursor: usize,
+    redact: RedactionPolicy,
+    keep: super::topic_event_stream::StreamCursor,
+) -> SessionSseStream {
+    legacy_ahr_tail_stream_filtered(
         ahr_events::SessionEventsTail::new(events_path),
         session_id,
         next_cursor,
         redact,
         LEGACY_AHR_TAIL_POLL,
+        keep,
     )
 }
 
@@ -15910,6 +15983,7 @@ fn legacy_ahr_tail_stream(
 /// ([`ahr_events::SessionEventsTail`]), on the blocking pool so that a large
 /// recording never holds an async worker, and emits every new event it found
 /// (agent-harbor#667).
+#[cfg(test)]
 fn legacy_ahr_tail_stream_from(
     tail: ahr_events::SessionEventsTail,
     session_id: String,
@@ -15917,9 +15991,28 @@ fn legacy_ahr_tail_stream_from(
     redact: RedactionPolicy,
     poll: Duration,
 ) -> SessionSseStream {
-    let batches = stream::unfold(
-        Some((tail, session_id, next_cursor)),
-        move |state| async move {
+    legacy_ahr_tail_stream_filtered(
+        tail,
+        session_id,
+        next_cursor,
+        redact,
+        poll,
+        super::topic_event_stream::StreamCursor::default(),
+    )
+}
+
+/// [`legacy_ahr_tail_stream_from`] keeping only the events `keep` passes.
+fn legacy_ahr_tail_stream_filtered(
+    tail: ahr_events::SessionEventsTail,
+    session_id: String,
+    next_cursor: usize,
+    redact: RedactionPolicy,
+    poll: Duration,
+    keep: super::topic_event_stream::StreamCursor,
+) -> SessionSseStream {
+    let batches = stream::unfold(Some((tail, session_id, next_cursor)), move |state| {
+        let keep = keep.clone();
+        async move {
             let (mut tail, session_id, mut next_cursor) = state?;
             loop {
                 tokio::time::sleep(poll).await;
@@ -15952,12 +16045,20 @@ fn legacy_ahr_tail_stream_from(
                             }
                             next_cursor = index + 1;
                             terminal_seen = session_event_is_terminal(&event);
-                            frames.push(session_event_to_sse_with_id(next_cursor, event, redact));
+                            if keep.keeps(&event) {
+                                frames.push(session_event_to_sse_with_id(
+                                    next_cursor,
+                                    event,
+                                    redact,
+                                ));
+                            }
                             if terminal_seen {
                                 break;
                             }
                         }
-                        if !frames.is_empty() {
+                        // A terminal event ends the stream even when the filter
+                        // kept none of the batch's events.
+                        if !frames.is_empty() || terminal_seen {
                             let next = (!terminal_seen).then_some((tail, session_id, next_cursor));
                             return Some((stream::iter(frames), next));
                         }
@@ -15971,8 +16072,8 @@ fn legacy_ahr_tail_stream_from(
                     }
                 }
             }
-        },
-    );
+        }
+    });
     Box::pin(batches.flatten())
 }
 
