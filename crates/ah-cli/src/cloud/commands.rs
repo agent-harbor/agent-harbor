@@ -32,8 +32,7 @@ use ah_claude_cloud::token::account_label;
 use ah_claude_cloud::{CloudClient, CloudEnv, CloudError, derive_state};
 use ah_domain_types::cloud_session::{
     CloudSessionFilter, CloudSessionLand, CloudSessionRecord, CloudSessionState, MAX_BRANCHES,
-    MAX_FACT_CHARS,
-    MAX_STATE_DETAIL_CHARS, MAX_TEXT_CHARS, MAX_URL_CHARS,
+    MAX_FACT_CHARS, MAX_STATE_DETAIL_CHARS, MAX_TEXT_CHARS, MAX_URL_CHARS,
 };
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -86,7 +85,7 @@ pub enum CloudCommands {
     /// and the session's branch (or reads the bundle), merges or applies it
     /// on a work branch, and pushes with the repository's pre-push gates,
     /// never with force and never skipping a hook. Each step is recorded in
-    /// the session registry. A refusal exits 8 and names its code.
+    /// the session registry. A refusal exits 10 and names its code.
     Land(LandArgs),
 }
 
@@ -243,7 +242,7 @@ impl CloudCommandFailed {
     /// The process exit status of this failure (spec § Commands, the exit
     /// code table): 2 usage (with `invalid_session_id` and
     /// `invalid_base_url`), 3 `login_missing` / `login_expired`, 4
-    /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, 8
+    /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, 10
     /// `land_refused`, and 5 for every other API, transport, git or registry
     /// error.
     pub fn exit_status(&self) -> i32 {
@@ -253,7 +252,7 @@ impl CloudCommandFailed {
             "not_found" => 4,
             "device_bound_session" => 6,
             "session_archived" => 7,
-            "land_refused" => 8,
+            "land_refused" => 10,
             _ => 5,
         }
     }
@@ -1025,49 +1024,6 @@ async fn send(ctx: &Ctx, args: &SendArgs) -> CmdResult<()> {
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exit_statuses_follow_the_spec_table() {
-        let status = |code: &str| CloudCommandFailed::new(code, "x", false).exit_status();
-        assert_eq!(status("usage"), 2);
-        assert_eq!(status("invalid_session_id"), 2);
-        assert_eq!(status("invalid_base_url"), 2);
-        assert_eq!(status("login_missing"), 3);
-        assert_eq!(status("login_expired"), 3);
-        assert_eq!(status("not_found"), 4);
-        assert_eq!(status("api"), 5);
-        assert_eq!(status("transport"), 5);
-        assert_eq!(status("registry"), 5);
-        assert_eq!(status("device_bound_session"), 6);
-        assert_eq!(status("session_archived"), 7);
-    }
-
-    #[test]
-    fn tool_results_are_capped_unless_raw() {
-        let long = "x".repeat(TOOL_RESULT_MAX_CHARS + 10);
-        let capped = cap(&long, false);
-        assert!(capped.starts_with(&"x".repeat(TOOL_RESULT_MAX_CHARS)));
-        assert!(capped.contains("10 more characters"));
-        assert_eq!(cap(&long, true), long);
-    }
-
-    #[test]
-    fn fitted_text_is_one_line_bounded_and_secret_free() {
-        assert_eq!(fit_text("a\nb", 10), "a b");
-        assert_eq!(fit_text("abcdef", 3), "abc");
-        assert_eq!(
-            fit_text(
-                "token sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789",
-                500
-            ),
-            ""
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // land
 
@@ -1180,10 +1136,10 @@ async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
     let sharing = recorder.sharing.clone().unwrap_or(Sharing::LocalOnly);
 
     if ctx.json {
-        let mut answer = serde_json::to_value(&report)
-            .map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
-        answer["registry"] = serde_json::to_value(&sharing)
-            .map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
+        let mut answer =
+            serde_json::to_value(&report).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
+        answer["registry"] =
+            serde_json::to_value(&sharing).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
         ctx.print_json(&answer)?;
     } else {
         ctx.print_line(format!(
@@ -1219,4 +1175,48 @@ async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
         answered: true,
         ..failure
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_statuses_follow_the_spec_table() {
+        let status = |code: &str| CloudCommandFailed::new(code, "x", false).exit_status();
+        assert_eq!(status("usage"), 2);
+        assert_eq!(status("invalid_session_id"), 2);
+        assert_eq!(status("invalid_base_url"), 2);
+        assert_eq!(status("login_missing"), 3);
+        assert_eq!(status("login_expired"), 3);
+        assert_eq!(status("not_found"), 4);
+        assert_eq!(status("api"), 5);
+        assert_eq!(status("transport"), 5);
+        assert_eq!(status("registry"), 5);
+        assert_eq!(status("device_bound_session"), 6);
+        assert_eq!(status("session_archived"), 7);
+        assert_eq!(status("land_refused"), 10);
+    }
+
+    #[test]
+    fn tool_results_are_capped_unless_raw() {
+        let long = "x".repeat(TOOL_RESULT_MAX_CHARS + 10);
+        let capped = cap(&long, false);
+        assert!(capped.starts_with(&"x".repeat(TOOL_RESULT_MAX_CHARS)));
+        assert!(capped.contains("10 more characters"));
+        assert_eq!(cap(&long, true), long);
+    }
+
+    #[test]
+    fn fitted_text_is_one_line_bounded_and_secret_free() {
+        assert_eq!(fit_text("a\nb", 10), "a b");
+        assert_eq!(fit_text("abcdef", 3), "abc");
+        assert_eq!(
+            fit_text(
+                "token sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789",
+                500
+            ),
+            ""
+        );
+    }
 }

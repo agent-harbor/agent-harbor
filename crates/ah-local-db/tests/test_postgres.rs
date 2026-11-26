@@ -2257,7 +2257,7 @@ async fn cloud_sessions_roundtrip_on_real_postgres() {
     assert_eq!(merged.account, "work", "a launch fact is set once");
     assert_eq!(merged.branches, ["claude/x"]);
 
-    // The `lands` column (migration 20261125000200_cloud_session_lands)
+    // The `lands` column (migration 20261126000200_cloud_session_lands)
     // round-trips and is joined per key by the newer entry.
     let landing = |at: i64, step: CloudLandStep| CloudSessionLand {
         target_repo: "github.com/org/repo".to_string(),

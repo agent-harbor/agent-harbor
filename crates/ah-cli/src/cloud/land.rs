@@ -38,9 +38,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use ah_claude_cloud::bundle::{
-    BundleName, MAX_BUNDLE_BYTES, is_relative_repo_path, parse_bundle,
-};
+use ah_claude_cloud::bundle::{BundleName, MAX_BUNDLE_BYTES, is_relative_repo_path, parse_bundle};
 use ah_claude_cloud::repo_url::{
     is_fetchable_url, redact_url, redact_urls_in, repo_identity, repo_name,
 };
@@ -320,9 +318,9 @@ fn check_branch_name(name: &str) -> Result<(), ()> {
         || name.contains("@{")
         || name.contains("//")
         || name == "@"
-        || name.chars().any(|c| {
-            c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
-        })
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
         || name.split('/').any(|part| part.starts_with('.'));
     if bad { Err(()) } else { Ok(()) }
 }
@@ -352,7 +350,11 @@ pub async fn land(
             )
             .await?;
         }
-        Ok(Ended::Refused { step, refusal, detail }) => {
+        Ok(Ended::Refused {
+            step,
+            refusal,
+            detail,
+        }) => {
             let detail = with_restore(format!("{}: {detail}", refusal.code()), &restore);
             run.refusal = Some(refusal);
             run.finish(recorder, step, CloudLandStatus::Refused, detail, None).await?;
@@ -476,8 +478,11 @@ impl<'a> Run<'a> {
         } else {
             self.target.branch.clone()
         };
-        let source_name =
-            if self.source.name.is_empty() { "?" } else { self.source.name.as_str() };
+        let source_name = if self.source.name.is_empty() {
+            "?"
+        } else {
+            self.source.name.as_str()
+        };
         CloudSessionLand {
             target_repo: fit(&target_repo, 2048),
             target_branch: fit(&target_branch, MAX_FACT_CHARS),
@@ -539,8 +544,8 @@ impl<'a> Run<'a> {
             (None, Some(_)) => LandStatus::Refused,
             (None, None) => LandStatus::Failed,
         };
-        let work_branch = (self.keep_work_branch && self.landed_commit.is_none())
-            .then(|| self.work_branch());
+        let work_branch =
+            (self.keep_work_branch && self.landed_commit.is_none()).then(|| self.work_branch());
         LandReport {
             session_id: self.request.session_id.clone(),
             target: self.target,
@@ -614,7 +619,12 @@ impl<'a> Run<'a> {
             .git
             .checked(
                 step,
-                &["status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=none"],
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=no",
+                    "--ignore-submodules=none",
+                ],
             )
             .await?;
         if let Some(first) = status.stdout_text().lines().next() {
@@ -634,7 +644,11 @@ impl<'a> Run<'a> {
         ] {
             let path = self.git.checked(step, &["rev-parse", "--git-path", marker]).await?;
             let path = PathBuf::from(path.stdout_line());
-            let path = if path.is_absolute() { path } else { self.git.dir.join(path) };
+            let path = if path.is_absolute() {
+                path
+            } else {
+                self.git.dir.join(path)
+            };
             if path.exists() {
                 return Err(refused(
                     step,
@@ -726,7 +740,9 @@ impl<'a> Run<'a> {
                     return Err(refused(
                         step,
                         Refusal::CheckoutDirty,
-                        format!("the checkout is on the land work branch {name}; switch away first"),
+                        format!(
+                            "the checkout is on the land work branch {name}; switch away first"
+                        ),
                     ));
                 }
                 Origin::Branch(name)
@@ -750,7 +766,10 @@ impl<'a> Run<'a> {
         let refname = format!("refs/heads/{branch}");
         let out = self
             .git
-            .checked(step, &["ls-remote", "--heads", &self.request.remote, &refname])
+            .checked(
+                step,
+                &["ls-remote", "--heads", &self.request.remote, &refname],
+            )
             .await?;
         Ok(out.stdout_text().lines().any(|line| line.ends_with(&format!("\t{refname}"))))
     }
@@ -768,7 +787,7 @@ impl<'a> Run<'a> {
                 format!("{} has no branch {branch}", self.target.url),
             ));
         }
-        let target_tip = self.fetch_tip(step, &branch).await?;
+        let target_tip = self.fetch_tip(step, &branch, "target").await?;
         let fetched = match self.request.source.clone() {
             LandSource::Branch(named) => {
                 let source_branch = self.session_branch(named)?;
@@ -780,7 +799,7 @@ impl<'a> Run<'a> {
                         format!("{} has no branch {source_branch}", self.target.url),
                     ));
                 }
-                let source_tip = self.fetch_tip(step, &source_branch).await?;
+                let source_tip = self.fetch_tip(step, &source_branch, "source").await?;
                 self.note(
                     step,
                     CloudLandStatus::Ok,
@@ -838,27 +857,65 @@ impl<'a> Run<'a> {
             )),
             [one] => {
                 check_branch_name(one).map_err(|()| {
-                    refused(step, Refusal::NoBranch, "the session's branch name is not usable".to_owned())
+                    refused(
+                        step,
+                        Refusal::NoBranch,
+                        "the session's branch name is not usable".to_owned(),
+                    )
                 })?;
                 Ok(one.clone())
             }
             many => Err(refused(
                 step,
                 Refusal::AmbiguousBranch,
-                format!("the session pushed {} branches; name one with --branch", many.len()),
+                format!(
+                    "the session pushed {} branches; name one with --branch",
+                    many.len()
+                ),
             )),
         }
     }
 
-    /// Fetches `refs/heads/<branch>` from the remote and answers its commit.
-    /// The fetch writes only `FETCH_HEAD` (and git's opportunistic
-    /// remote-tracking update); no local branch moves.
-    async fn fetch_tip(&self, step: CloudLandStep, branch: &str) -> StepResult<String> {
-        let refname = format!("refs/heads/{branch}");
+    /// This run's private refs, `refs/ah-cloud/<session>/` (spec, the
+    /// `fetch` step).
+    fn private_ref(&self, label: &str) -> String {
+        format!("refs/ah-cloud/{}/{label}", self.request.session_id)
+    }
+
+    /// Fetches `refs/heads/<branch>` from the remote into the private ref
+    /// `label` and answers its commit. No local branch moves (besides git's
+    /// opportunistic remote-tracking update), and nothing is read from
+    /// `FETCH_HEAD`, which another fetch in the same checkout can overwrite.
+    /// The private ref is deleted first, so the fetch needs no forcing `+`
+    /// refspec when the branch moved since an earlier run.
+    async fn fetch_tip(
+        &self,
+        step: CloudLandStep,
+        branch: &str,
+        label: &str,
+    ) -> StepResult<String> {
+        let local = self.private_ref(label);
+        self.git.checked(step, &["update-ref", "-d", &local]).await?;
+        let refspec = format!("refs/heads/{branch}:{local}");
         self.git
-            .checked(step, &["fetch", "--no-tags", "--quiet", &self.request.remote, &refname])
+            .checked(
+                step,
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "--quiet",
+                    &self.request.remote,
+                    &refspec,
+                ],
+            )
             .await?;
-        let tip = self.git.checked(step, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).await?;
+        let tip = self
+            .git
+            .checked(
+                step,
+                &["rev-parse", "--verify", &format!("{local}^{{commit}}")],
+            )
+            .await?;
         Ok(tip.stdout_line())
     }
 
@@ -873,7 +930,10 @@ impl<'a> Run<'a> {
                 return Err(refused(
                     step,
                     Refusal::NoSessionRepository,
-                    format!("the session's repository {} is not a fetchable URL", redact_url(repo)),
+                    format!(
+                        "the session's repository {} is not a fetchable URL",
+                        redact_url(repo)
+                    ),
                 ));
             }
             None => {
@@ -901,8 +961,19 @@ impl<'a> Run<'a> {
                 format!("{} has no branch {branch}", redact_url(&repo)),
             ));
         }
-        bare.checked(step, &["fetch", "--no-tags", "--quiet", "--depth", "1", &repo, &refname])
-            .await?;
+        bare.checked(
+            step,
+            &[
+                "fetch",
+                "--no-tags",
+                "--quiet",
+                "--depth",
+                "1",
+                &repo,
+                &refname,
+            ],
+        )
+        .await?;
         let spec = format!("FETCH_HEAD:{path}");
         let blob = bare.run(&["cat-file", "blob", &spec]).await;
         match blob {
@@ -955,7 +1026,11 @@ impl<'a> Run<'a> {
                 return Err(refused(
                     step,
                     Refusal::NothingToLand,
-                    format!("{} already contains {}", self.target.branch, short(source_tip)),
+                    format!(
+                        "{} already contains {}",
+                        self.target.branch,
+                        short(source_tip)
+                    ),
                 ));
             }
         }
@@ -971,9 +1046,29 @@ impl<'a> Run<'a> {
                 ));
             }
         }
-        self.git
-            .checked(step, &["switch", "--quiet", "--no-guess", "-C", &work, &target_tip])
-            .await?;
+        let switched = self
+            .git
+            .run(&["switch", "--quiet", "--no-guess", "-C", &work, &target_tip])
+            .await
+            .map_err(|e| failed(step, &e))?;
+        if !switched.ok() {
+            return Err(if overwrites_untracked(&switched) {
+                refused(
+                    step,
+                    Refusal::CheckoutDirty,
+                    format!(
+                        "untracked files of the checkout are in {}'s way: {}",
+                        self.target.branch,
+                        switched.error_tail()
+                    ),
+                )
+            } else {
+                Ended::Failed {
+                    step,
+                    detail: format!("git switch: {}", switched.error_tail()),
+                }
+            });
+        }
         self.on_work_branch = true;
         self.keep_work_branch = true;
 
@@ -1001,8 +1096,16 @@ impl<'a> Run<'a> {
                         let _ = self.git.run(&["merge", "--abort"]).await;
                         let (refusal, what) = if conflicted {
                             (Refusal::MergeConflict, "does not merge cleanly onto")
+                        } else if overwrites_untracked(&merged) {
+                            (
+                                Refusal::CheckoutDirty,
+                                "would overwrite untracked files merging onto",
+                            )
                         } else {
-                            (Refusal::HookFailed, "was refused by a commit hook merging onto")
+                            (
+                                Refusal::HookFailed,
+                                "was refused by a commit hook merging onto",
+                            )
                         };
                         return Err(refused(
                             step,
@@ -1038,10 +1141,18 @@ impl<'a> Run<'a> {
                         || text.contains("Patch failed at")
                         || text.contains("does not apply");
                     let _ = self.git.run(&["am", "--abort"]).await;
-                    let (refusal, what) = if conflicted {
+                    let (refusal, what) = if overwrites_untracked(&applied) {
+                        (
+                            Refusal::CheckoutDirty,
+                            "would overwrite untracked files applying onto",
+                        )
+                    } else if conflicted {
                         (Refusal::PatchDoesNotApply, "does not apply onto")
                     } else {
-                        (Refusal::HookFailed, "was refused by a commit hook applying onto")
+                        (
+                            Refusal::HookFailed,
+                            "was refused by a commit hook applying onto",
+                        )
                     };
                     return Err(refused(
                         step,
@@ -1062,10 +1173,17 @@ impl<'a> Run<'a> {
             return Err(refused(
                 step,
                 Refusal::NothingToLand,
-                format!("{} already contains {}", self.target.branch, self.source.name),
+                format!(
+                    "{} already contains {}",
+                    self.target.branch, self.source.name
+                ),
             ));
         }
-        self.note(step, CloudLandStatus::Ok, format!("{detail}: {}", short(&head)));
+        self.note(
+            step,
+            CloudLandStatus::Ok,
+            format!("{detail}: {}", short(&head)),
+        );
         Ok(head)
     }
 
@@ -1095,7 +1213,10 @@ impl<'a> Run<'a> {
         let limit = format!("-n{PATCH_ID_HISTORY}");
         let history = self
             .git
-            .checked(step, &["log", "-p", "--no-merges", "--no-color", &limit, target_tip])
+            .checked(
+                step,
+                &["log", "-p", "--no-merges", "--no-color", &limit, target_tip],
+            )
             .await?;
         let history = self
             .git
@@ -1150,14 +1271,18 @@ impl<'a> Run<'a> {
             .map(|path| format!(" (gate and push output: {})", path.display()))
             .unwrap_or_default();
         let outcome = classify_push(
-            out.ok(),
+            out.code,
             &out.stdout_text(),
             &out.stderr_text(),
             &format!("refs/heads/{}", self.target.branch),
         );
         match outcome {
             PushOutcome::Pushed => {
-                self.note(CloudLandStep::Gates, CloudLandStatus::Ok, "the pre-push gates passed".to_owned());
+                self.note(
+                    CloudLandStep::Gates,
+                    CloudLandStatus::Ok,
+                    "the pre-push gates passed".to_owned(),
+                );
                 self.note(
                     CloudLandStep::Push,
                     CloudLandStatus::Ok,
@@ -1168,10 +1293,17 @@ impl<'a> Run<'a> {
             PushOutcome::HookFailed => Err(refused(
                 CloudLandStep::Gates,
                 Refusal::HookFailed,
-                format!("the pre-push gates refused the push{reference}: {}", out.error_tail()),
+                format!(
+                    "the pre-push gates refused the push{reference}: {}",
+                    out.error_tail()
+                ),
             )),
             PushOutcome::NonFastForward(summary) => {
-                self.note(CloudLandStep::Gates, CloudLandStatus::Ok, "the pre-push gates passed".to_owned());
+                self.note(
+                    CloudLandStep::Gates,
+                    CloudLandStatus::Ok,
+                    "the pre-push gates passed".to_owned(),
+                );
                 Err(refused(
                     CloudLandStep::Push,
                     Refusal::NonFastForward,
@@ -1182,7 +1314,11 @@ impl<'a> Run<'a> {
                 ))
             }
             PushOutcome::Rejected(summary) => {
-                self.note(CloudLandStep::Gates, CloudLandStatus::Ok, "the pre-push gates passed".to_owned());
+                self.note(
+                    CloudLandStep::Gates,
+                    CloudLandStatus::Ok,
+                    "the pre-push gates passed".to_owned(),
+                );
                 // A branch that moved after git read the remote's refs (while
                 // the gates ran) is refused by the remote's ref lock, which
                 // git reports as `[remote rejected] (cannot lock ref …)`.
@@ -1294,6 +1430,8 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// After a landing: deletes the work branch and the private refs. After
+    /// a refusal both are kept for inspection; the next run replaces them.
     async fn delete_work_branch(&mut self) {
         if self.on_work_branch {
             return;
@@ -1301,6 +1439,9 @@ impl<'a> Run<'a> {
         let work = self.work_branch();
         if self.git.run(&["branch", "--quiet", "-D", &work]).await.is_ok_and(|o| o.ok()) {
             self.keep_work_branch = false;
+        }
+        for label in ["target", "source"] {
+            let _ = self.git.run(&["update-ref", "-d", &self.private_ref(label)]).await;
         }
     }
 }
@@ -1343,13 +1484,12 @@ fn failed(step: CloudLandStep, error: &std::io::Error) -> Ended {
 
 fn read_bundle_file(path: &Path) -> StepResult<Vec<u8>> {
     let step = CloudLandStep::Fetch;
-    let file = std::fs::File::open(path).map_err(|e| {
-        refused(step, Refusal::NoBundle, format!("{}: {e}", path.display()))
-    })?;
+    let file = std::fs::File::open(path)
+        .map_err(|e| refused(step, Refusal::NoBundle, format!("{}: {e}", path.display())))?;
     let mut bytes = Vec::new();
-    file.take(MAX_BUNDLE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| {
-        refused(step, Refusal::NoBundle, format!("{}: {e}", path.display()))
-    })?;
+    file.take(MAX_BUNDLE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| refused(step, Refusal::NoBundle, format!("{}: {e}", path.display())))?;
     Ok(bytes)
 }
 
@@ -1360,8 +1500,9 @@ fn read_bundle_file(path: &Path) -> StepResult<Vec<u8>> {
 pub enum PushOutcome {
     /// The ref was updated (` ` fast-forward, `*` new ref, `=` up to date).
     Pushed,
-    /// No ref was reported and git printed no `fatal:` line: the `pre-push`
-    /// hook refused (git runs it after connecting, before it sends).
+    /// No ref was reported, git exited 1 and said it failed to push: the
+    /// `pre-push` hook refused (git runs it after connecting, before it
+    /// sends).
     HookFailed,
     /// `!` with `[rejected]`: the landing branch moved.
     NonFastForward(String),
@@ -1375,7 +1516,15 @@ pub enum PushOutcome {
 
 /// Classifies a push of `dst` (`refs/heads/<branch>`) from its exit status,
 /// porcelain stdout and stderr.
-pub fn classify_push(success: bool, stdout: &str, stderr: &str, dst: &str) -> PushOutcome {
+///
+/// A refusing `pre-push` hook and a transport failure both report no ref.
+/// They are told apart by git's exit status, not by the text: git exits 1
+/// with `error: failed to push some refs to …` when the hook refuses, and
+/// 128 (`die()`) when it cannot reach the remote. The hook's own output is
+/// the gate's to choose, and reprobuild's gate can print a `fatal:` line of
+/// its own (measured with git 2.54 on 2026-11-25).
+pub fn classify_push(code: Option<i32>, stdout: &str, stderr: &str, dst: &str) -> PushOutcome {
+    let success = code == Some(0);
     let line = stdout.lines().find(|line| {
         line.split('\t').nth(1).is_some_and(|refs| refs.ends_with(&format!(":{dst}")))
     });
@@ -1391,11 +1540,24 @@ pub fn classify_push(success: bool, stdout: &str, stderr: &str, dst: &str) -> Pu
                 _ => PushOutcome::Failed,
             }
         }
-        None if !success && !stderr.lines().any(|l| l.trim_start().starts_with("fatal:")) => {
+        None if code == Some(1)
+            && stderr.lines().any(|l| l.starts_with("error: failed to push some refs")) =>
+        {
             PushOutcome::HookFailed
         }
         None => PushOutcome::Failed,
     }
+}
+
+/// Whether git refused because the operation would overwrite untracked
+/// files of the work tree (`checkout`'s dirty check leaves untracked files
+/// alone, so they surface here). Git's message is fixed text:
+/// "The following untracked working tree files would be overwritten by …"
+/// (merge, switch) or "… already exists in working directory" (`git am`).
+fn overwrites_untracked(out: &GitOut) -> bool {
+    let text = out.stderr_text();
+    text.contains("untracked working tree files would be overwritten")
+        || text.contains("already exists in working directory")
 }
 
 /// The last path component of `path`.
@@ -1453,7 +1615,11 @@ impl GitOut {
 
     /// The last lines of stderr (else stdout), on one line.
     fn error_tail(&self) -> String {
-        let text = if self.stderr.is_empty() { self.stdout_text() } else { self.stderr_text() };
+        let text = if self.stderr.is_empty() {
+            self.stdout_text()
+        } else {
+            self.stderr_text()
+        };
         let lines: Vec<&str> = text
             .lines()
             .map(str::trim)
@@ -1461,7 +1627,10 @@ impl GitOut {
             .collect();
         let tail = &lines[lines.len().saturating_sub(DETAIL_TAIL_LINES)..];
         if tail.is_empty() {
-            format!("exit status {}", self.code.map_or_else(|| "signal".to_owned(), |c| c.to_string()))
+            format!(
+                "exit status {}",
+                self.code.map_or_else(|| "signal".to_owned(), |c| c.to_string())
+            )
         } else {
             tail.join(" / ")
         }
@@ -1520,11 +1689,21 @@ fn run_git_blocking(
         .arg("-C")
         .arg(dir)
         .args(args)
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Never wait on a credential prompt nobody can answer.
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Git's messages are translated, and the outcomes of push, merge,
+        // am and switch are read from them; `C.UTF-8` keeps them in
+        // English without taking UTF-8 away from the hooks (glibc falls
+        // back to `C` where the locale is missing, still English).
+        .env("LC_ALL", "C.UTF-8")
+        .env_remove("LANGUAGE")
         // The checkout's own repository, not one an outer environment names.
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -1581,33 +1760,55 @@ mod tests {
     fn push_outcomes_from_porcelain_output() {
         let dst = "refs/heads/agents";
         let ok = "To /tmp/r.git\n \tabc:refs/heads/agents\t1111..2222\nDone\n";
-        assert_eq!(classify_push(true, ok, "", dst), PushOutcome::Pushed);
+        assert_eq!(classify_push(Some(0), ok, "", dst), PushOutcome::Pushed);
         let new = "To /tmp/r.git\n*\tabc:refs/heads/agents\t[new branch]\nDone\n";
-        assert_eq!(classify_push(true, new, "", dst), PushOutcome::Pushed);
+        assert_eq!(classify_push(Some(0), new, "", dst), PushOutcome::Pushed);
         let behind = "To /tmp/r.git\n!\tabc:refs/heads/agents\t[rejected] (fetch first)\nDone\n";
         assert_eq!(
-            classify_push(false, behind, "error: failed to push some refs", dst),
+            classify_push(Some(1), behind, "error: failed to push some refs", dst),
             PushOutcome::NonFastForward("[rejected] (fetch first)".to_owned())
         );
-        let declined =
-            "To /tmp/r.git\n!\tabc:refs/heads/agents\t[remote rejected] (pre-receive hook declined)\nDone\n";
+        let declined = "To /tmp/r.git\n!\tabc:refs/heads/agents\t[remote rejected] (pre-receive hook declined)\nDone\n";
         assert!(matches!(
-            classify_push(false, declined, "", dst),
+            classify_push(Some(1), declined, "", dst),
             PushOutcome::Rejected(_)
         ));
         let forced = "To /tmp/r.git\n+\tabc:refs/heads/agents\t1111...2222 (forced update)\n";
-        assert_eq!(classify_push(true, forced, "", dst), PushOutcome::Forced);
+        assert_eq!(classify_push(Some(0), forced, "", dst), PushOutcome::Forced);
         assert_eq!(
-            classify_push(false, "", "gate says no\nerror: failed to push some refs to 'x'\n", dst),
+            classify_push(
+                Some(1),
+                "",
+                "gate says no\nerror: failed to push some refs to 'x'\n",
+                dst
+            ),
             PushOutcome::HookFailed,
-            "the pre-push hook refused: no ref reported, no fatal line"
+            "the pre-push hook refused: no ref reported, exit 1"
         );
         assert_eq!(
-            classify_push(false, "", "fatal: could not read from remote repository.\n", dst),
+            classify_push(
+                Some(1),
+                "",
+                "fatal: the gate's own words\nerror: failed to push some refs to 'x'\n",
+                dst
+            ),
+            PushOutcome::HookFailed,
+            "a gate that prints a fatal: line is still the gate refusing"
+        );
+        assert_eq!(
+            classify_push(
+                Some(128),
+                "",
+                "fatal: could not read from remote repository.\n",
+                dst
+            ),
             PushOutcome::Failed
         );
         let other_ref = "To /tmp/r.git\n \tabc:refs/heads/other\t1111..2222\nDone\n";
-        assert_eq!(classify_push(true, other_ref, "", dst), PushOutcome::Failed);
+        assert_eq!(
+            classify_push(Some(0), other_ref, "", dst),
+            PushOutcome::Failed
+        );
     }
 
     #[test]
@@ -1615,7 +1816,9 @@ mod tests {
         for ok in ["agents", "claude/fix-x-AbC123", "a.b/c_d-e"] {
             assert_eq!(check_branch_name(ok), Ok(()), "{ok}");
         }
-        for bad in ["", "a..b", "a b", "a:b", "-x/../y", "x.lock", "x/", "/x", "a/.b", "x@{1}", "@"] {
+        for bad in [
+            "", "a..b", "a b", "a:b", "-x/../y", "x.lock", "x/", "/x", "a/.b", "x@{1}", "@",
+        ] {
             assert_eq!(check_branch_name(bad), Err(()), "{bad}");
         }
     }
@@ -1640,10 +1843,14 @@ mod tests {
             validate_request(&request).is_err()
         };
         assert!(bad(&|r| r.remote = "--upload-pack=x".to_owned()));
-        assert!(bad(&|r| r.to = Some("+agents".to_owned()) ));
+        assert!(bad(&|r| r.to = Some("+agents".to_owned())));
         assert!(bad(&|r| r.to = Some("a b".to_owned())));
-        assert!(bad(&|r| r.source = LandSource::Branch(Some("--force".to_owned()))));
-        assert!(bad(&|r| r.source = LandSource::BundleInSession("../x.r.patch".to_owned())));
+        assert!(bad(
+            &|r| r.source = LandSource::Branch(Some("--force".to_owned()))
+        ));
+        assert!(bad(
+            &|r| r.source = LandSource::BundleInSession("../x.r.patch".to_owned())
+        ));
     }
 
     #[test]

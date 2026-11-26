@@ -137,10 +137,31 @@ fn commit_file(repo: &Path, file: &str, text: &str, message: &str) -> String {
 fn bare_repo(root: &Path, name: &str) -> (PathBuf, PathBuf) {
     let bare = root.join(format!("{name}.git"));
     let seed = root.join(format!("{name}-seed"));
-    git(root, &["init", "--quiet", "--bare", "-b", "agents", bare.to_str().unwrap()]);
-    git(root, &["clone", "--quiet", bare.to_str().unwrap(), seed.to_str().unwrap()]);
+    git(
+        root,
+        &[
+            "init",
+            "--quiet",
+            "--bare",
+            "-b",
+            "agents",
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            bare.to_str().unwrap(),
+            seed.to_str().unwrap(),
+        ],
+    );
     commit_file(&seed, "README.md", "seed\n", "seed");
-    git(&seed, &["push", "--quiet", "origin", "HEAD:refs/heads/agents"]);
+    git(
+        &seed,
+        &["push", "--quiet", "origin", "HEAD:refs/heads/agents"],
+    );
     (bare, seed)
 }
 
@@ -151,11 +172,20 @@ fn tip(bare: &Path, branch: &str) -> String {
 
 /// A fleet host's checkout of `bare` on `agents`, with a `pre-push` hook
 /// that appends a line to `<checkout>.gate-ran` and exits 1 while
-/// `<checkout>.gate-fail` exists, and runs `<checkout>.gate-also` (a script)
+/// `<checkout>.gate-fail` exists (printing a `fatal:` line of its own, as
+/// reprobuild's gate can, which must still read as the gate refusing), and runs `<checkout>.gate-also` (a script)
 /// when present.
 fn fleet_checkout(root: &Path, bare: &Path, name: &str) -> PathBuf {
     let checkout = root.join(name);
-    git(root, &["clone", "--quiet", bare.to_str().unwrap(), checkout.to_str().unwrap()]);
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            bare.to_str().unwrap(),
+            checkout.to_str().unwrap(),
+        ],
+    );
     let base = checkout.to_str().unwrap().to_owned();
     write_script(
         &checkout.join(".git/hooks/pre-push"),
@@ -163,7 +193,7 @@ fn fleet_checkout(root: &Path, bare: &Path, name: &str) -> PathBuf {
             "#!/bin/sh\n\
              echo \"pre-push $1 $(cat)\" >> '{base}.gate-ran'\n\
              if [ -x '{base}.gate-also' ]; then '{base}.gate-also' || exit 1; fi\n\
-             if [ -e '{base}.gate-fail' ]; then echo 'gate: the checks failed' >&2; exit 1; fi\n\
+             if [ -e '{base}.gate-fail' ]; then echo 'fatal: gate: the checks failed' >&2; exit 1; fi\n\
              exit 0\n"
         ),
     );
@@ -253,7 +283,10 @@ fn assert_never_forced_or_unhooked(log: &Path, min_pushes: usize) {
     for env in &envs {
         assert!(!env.contains("hooksPath"), "hooks redirected through {env}");
     }
-    assert!(pushes >= min_pushes, "{pushes} pushes logged, expected at least {min_pushes}");
+    assert!(
+        pushes >= min_pushes,
+        "{pushes} pushes logged, expected at least {min_pushes}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -359,7 +392,11 @@ impl Env {
     /// The session's record in the binary's local registry.
     async fn record(&self, session_id: &str) -> CloudSessionRecord {
         let db = self.home.path().join("ah").join("state.db");
-        let db = if db.exists() { db } else { find_state_db(self.home.path()) };
+        let db = if db.exists() {
+            db
+        } else {
+            find_state_db(self.home.path())
+        };
         let registry = Registry::open(&db, None).await.expect("open the local registry");
         registry.get_local(session_id).await.expect("read").expect("a record")
     }
@@ -410,7 +447,11 @@ fn routes(sessions: &[Value]) -> Vec<Route> {
     let mut routes = Vec::new();
     for s in sessions {
         let id = s["id"].as_str().expect("id");
-        routes.push(Route::get(&format!("/v1/code/sessions/{id}"), 200, s.to_string()));
+        routes.push(Route::get(
+            &format!("/v1/code/sessions/{id}"),
+            200,
+            s.to_string(),
+        ));
         routes.push(Route::get(
             &format!("/v1/code/sessions/{id}/events"),
             200,
@@ -439,10 +480,13 @@ fn current_branch(checkout: &Path) -> String {
 }
 
 fn local_branches(checkout: &Path) -> Vec<String> {
-    git(checkout, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])
-        .lines()
-        .map(str::to_owned)
-        .collect()
+    git(
+        checkout,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -472,13 +516,24 @@ async fn land_never_forces_or_skips_hooks() {
     git(&seed, &["push", "--quiet", "origin", "agents"]);
     // A conflicting session branch: it adds other.txt too, from before
     // agents did.
-    git(&seed, &["switch", "--quiet", "-c", "claude/conflict", &first]);
+    git(
+        &seed,
+        &["switch", "--quiet", "-c", "claude/conflict", &first],
+    );
     commit_file(&seed, "other.txt", "conflicting\n", "fix: conflict");
     git(&seed, &["push", "--quiet", "origin", "claude/conflict"]);
     git(&seed, &["switch", "--quiet", "agents"]);
     // A concurrent writer, ready to push to agents from inside the gate.
     let racer = root.join("racer");
-    git(root, &["clone", "--quiet", bare.to_str().unwrap(), racer.to_str().unwrap()]);
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            bare.to_str().unwrap(),
+            racer.to_str().unwrap(),
+        ],
+    );
     let raced = commit_file(&racer, "race.txt", "race\n", "chore: concurrent");
 
     let checkout = fleet_checkout(root, &bare, "fleet");
@@ -554,7 +609,11 @@ async fn land_never_forces_or_skips_hooks() {
         step_names(&answer).last().unwrap(),
         &("push".to_owned(), "refused".to_owned())
     );
-    assert_eq!(tip(&bare, "agents"), raced, "the concurrent commit is not overwritten");
+    assert_eq!(
+        tip(&bare, "agents"),
+        raced,
+        "the concurrent commit is not overwritten"
+    );
 
     // 4. Run again: it fetches the moved branch, merges, passes the gates
     //    and pushes a fast-forward of the remote.
@@ -588,13 +647,25 @@ async fn land_never_forces_or_skips_hooks() {
         "the work branch is deleted after landing: {:?}",
         local_branches(&checkout)
     );
+    assert_eq!(
+        git(
+            &checkout,
+            &["for-each-ref", "--format=%(refname)", "refs/ah-cloud/"]
+        ),
+        "",
+        "the private refs are deleted after landing"
+    );
     let record = env.record("session_landA").await;
     assert_eq!(record.lands.len(), 1);
     assert_eq!(record.lands[0].step, CloudLandStep::Done);
     assert_eq!(record.lands[0].status, CloudLandStatus::Ok);
     assert_eq!(record.lands[0].landed_commit, landed);
     assert_eq!(record.lands[0].target_branch, "agents");
-    assert!(record.lands[0].target_repo.ends_with("widget.git"), "{:?}", record.lands[0]);
+    assert!(
+        record.lands[0].target_repo.ends_with("widget.git"),
+        "{:?}",
+        record.lands[0]
+    );
 
     // 5. Landing it again: nothing to land, nothing pushed.
     let runs_before = gate_runs(&checkout);
@@ -609,13 +680,22 @@ async fn land_never_forces_or_skips_hooks() {
     assert_eq!(run.status, 8);
     assert_eq!(run.json()["refusal"], "merge_conflict");
     assert_eq!(current_branch(&checkout), "agents");
-    assert!(git(&checkout, &["status", "--porcelain"]).is_empty(), "the checkout is clean");
+    assert!(
+        git(&checkout, &["status", "--porcelain"]).is_empty(),
+        "the checkout is clean"
+    );
     assert_eq!(tip(&bare, "agents"), landed);
 
     // 7. A pull-request-gated branch and a mirror remote are refused before
     //    anything is pushed.
-    let pushes_before = logged(&git_log).0.iter().filter(|a| a.contains(&"push".to_owned())).count();
-    let run = env.land(&["session_landA", "--checkout", co, "--to", "dev"], &mut log).await;
+    let pushes_before =
+        logged(&git_log).0.iter().filter(|a| a.contains(&"push".to_owned())).count();
+    let run = env
+        .land(
+            &["session_landA", "--checkout", co, "--to", "dev"],
+            &mut log,
+        )
+        .await;
     assert_eq!(run.status, 8);
     assert_eq!(run.json()["refusal"], "pr_only_branch");
     git(&checkout, &["config", "remote.origin.mirror", "true"]);
@@ -624,22 +704,41 @@ async fn land_never_forces_or_skips_hooks() {
     assert_eq!(run.json()["refusal"], "mirror_remote");
     git(&checkout, &["config", "--unset", "remote.origin.mirror"]);
     // A forcing push refspec in the remote's configuration is not used.
-    git(&checkout, &["config", "remote.origin.push", "+refs/heads/*:refs/heads/*"]);
+    git(
+        &checkout,
+        &["config", "remote.origin.push", "+refs/heads/*:refs/heads/*"],
+    );
     let run = env.land(&["session_landA", "--checkout", co], &mut log).await;
     assert_eq!(run.json()["refusal"], "nothing_to_land");
     git(&checkout, &["config", "--unset", "remote.origin.push"]);
     let pushes_after = logged(&git_log).0.iter().filter(|a| a.contains(&"push".to_owned())).count();
-    assert_eq!(pushes_before, pushes_after, "no push for a refusal before the gates");
+    assert_eq!(
+        pushes_before, pushes_after,
+        "no push for a refusal before the gates"
+    );
 
     // 8. A dirty checkout is refused.
     write(&checkout.join("README.md"), "edited\n");
     let run = env.land(&["session_landA", "--checkout", co], &mut log).await;
     assert_eq!(run.json()["refusal"], "checkout_dirty");
     git(&checkout, &["checkout", "--", "README.md"]);
+    // An untracked file the landing tip would overwrite (the local agents
+    // predates the concurrent commit's race.txt) is a dirty checkout too,
+    // not a commit hook refusing.
+    write(&checkout.join("race.txt"), "untracked\n");
+    let run = env.land(&["session_landC", "--checkout", co], &mut log).await;
+    assert_eq!(run.status, 8, "{}", run.stdout);
+    assert_eq!(run.json()["refusal"], "checkout_dirty", "{}", run.stdout);
+    assert_eq!(current_branch(&checkout), "agents");
+    assert_eq!(tip(&bare, "agents"), landed);
+    std::fs::remove_file(checkout.join("race.txt")).unwrap();
 
     // 9. A usage error: a branch git would read as an option.
     let run = env
-        .land(&["session_landA", "--checkout", co, "--branch=--force"], &mut log)
+        .land(
+            &["session_landA", "--checkout", co, "--branch=--force"],
+            &mut log,
+        )
         .await;
     assert_eq!(run.status, 2, "{}", run.stdout);
 
@@ -668,7 +767,15 @@ async fn land_applies_patch_bundle_on_fleet_host() {
     // The session's change to `engine`, made in a clone of it (two
     // commits), written as a bundle beside the issue in `tracker`.
     let work = root.join("session-engine");
-    git(root, &["clone", "--quiet", code_bare.to_str().unwrap(), work.to_str().unwrap()]);
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            code_bare.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
     let mut am_author = Command::new(real_git());
     git_env(&mut am_author)
         .env("GIT_AUTHOR_NAME", "Claude")
@@ -682,24 +789,62 @@ async fn land_applies_patch_bundle_on_fleet_host() {
         .status()
         .expect("commit");
     assert!(status.success());
-    commit_file(&work, "src/engine.rs", "fn fixed() {}\nfn second() {}\n", "fix(engine): the second half");
+    commit_file(
+        &work,
+        "src/engine.rs",
+        "fn fixed() {}\nfn second() {}\n",
+        "fix(engine): the second half",
+    );
     let bundle = git(
         &work,
-        &["format-patch", "--stdout", &format!("--base={code_base}"), &format!("{code_base}..HEAD")],
+        &[
+            "format-patch",
+            "--stdout",
+            &format!("--base={code_base}"),
+            &format!("{code_base}..HEAD"),
+        ],
     );
     let issue = "issues/2026-11-25-engine-fix";
-    git(&issues_seed, &["switch", "--quiet", "-c", "claude/engine-fix-Ab12Cd"]);
+    git(
+        &issues_seed,
+        &["switch", "--quiet", "-c", "claude/engine-fix-Ab12Cd"],
+    );
     write(&issues_seed.join(format!("{issue}.md")), "# Engine fix\n");
-    write(&issues_seed.join(format!("{issue}.engine.patch")), &format!("{bundle}\n"));
-    write(&issues_seed.join(format!("{issue}.other.patch")), &format!("{bundle}\n"));
-    write(&issues_seed.join(format!("{issue}.engine-notapatch.patch")), "just words\n");
+    write(
+        &issues_seed.join(format!("{issue}.engine.patch")),
+        &format!("{bundle}\n"),
+    );
+    write(
+        &issues_seed.join(format!("{issue}.other.patch")),
+        &format!("{bundle}\n"),
+    );
+    write(
+        &issues_seed.join(format!("{issue}.engine-notapatch.patch")),
+        "just words\n",
+    );
     git(&issues_seed, &["add", "issues"]);
-    git(&issues_seed, &["commit", "--quiet", "-m", "issue: engine fix with its bundle"]);
-    git(&issues_seed, &["push", "--quiet", "origin", "claude/engine-fix-Ab12Cd"]);
+    git(
+        &issues_seed,
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            "issue: engine fix with its bundle",
+        ],
+    );
+    git(
+        &issues_seed,
+        &["push", "--quiet", "origin", "claude/engine-fix-Ab12Cd"],
+    );
 
     let checkout = fleet_checkout(root, &code_bare, "fleet-engine");
     let co = checkout.to_str().unwrap();
-    let s = session("session_bundle1", &issues_bare, &["claude/engine-fix-Ab12Cd"], "idle");
+    let s = session(
+        "session_bundle1",
+        &issues_bare,
+        &["claude/engine-fix-Ab12Cd"],
+        "idle",
+    );
     let server = FixtureServer::start(routes(&[s])).await;
     let git_log = root.join("git-argv.log");
     let env = Env::new(&server, &git_wrapper(root, &git_log));
@@ -708,40 +853,89 @@ async fn land_applies_patch_bundle_on_fleet_host() {
     // A bundle named for another repository is refused.
     let other = format!("{issue}.other.patch");
     let run = env
-        .land(&["session_bundle1", "--checkout", co, "--bundle-from-session", &other], &mut log)
+        .land(
+            &[
+                "session_bundle1",
+                "--checkout",
+                co,
+                "--bundle-from-session",
+                &other,
+            ],
+            &mut log,
+        )
         .await;
     assert_eq!(run.status, 8, "{}", run.stderr);
     assert_eq!(run.json()["refusal"], "bundle_repo_mismatch");
     // A file that is not format-patch output is refused.
     let not_a_patch = format!("{issue}.engine-notapatch.patch");
     let run = env
-        .land(&["session_bundle1", "--checkout", co, "--bundle-from-session", &not_a_patch], &mut log)
+        .land(
+            &[
+                "session_bundle1",
+                "--checkout",
+                co,
+                "--bundle-from-session",
+                &not_a_patch,
+            ],
+            &mut log,
+        )
         .await;
     assert_eq!(run.json()["refusal"], "invalid_bundle");
     // A path the branch does not hold.
     let run = env
-        .land(&["session_bundle1", "--checkout", co, "--bundle-from-session", "issues/none.engine.patch"], &mut log)
+        .land(
+            &[
+                "session_bundle1",
+                "--checkout",
+                co,
+                "--bundle-from-session",
+                "issues/none.engine.patch",
+            ],
+            &mut log,
+        )
         .await;
     assert_eq!(run.json()["refusal"], "no_bundle");
-    assert_eq!(tip(&code_bare, "agents"), code_base, "nothing pushed so far");
+    assert_eq!(
+        tip(&code_bare, "agents"),
+        code_base,
+        "nothing pushed so far"
+    );
     assert_eq!(gate_runs(&checkout), 0);
 
     // The bundle lands.
     let run = env
-        .land(&["session_bundle1", "--checkout", co, "--bundle-from-session", &path], &mut log)
+        .land(
+            &[
+                "session_bundle1",
+                "--checkout",
+                co,
+                "--bundle-from-session",
+                &path,
+            ],
+            &mut log,
+        )
         .await;
     assert_eq!(run.status, 0, "{}\n{}", run.stdout, run.stderr);
     let answer = run.json();
     assert_eq!(answer["status"], "landed");
     assert_eq!(answer["source"]["kind"], "bundle");
-    assert_eq!(answer["source"]["name"], "2026-11-25-engine-fix.engine.patch");
+    assert_eq!(
+        answer["source"]["name"],
+        "2026-11-25-engine-fix.engine.patch"
+    );
     let landed = answer["landed_commit"].as_str().unwrap().to_owned();
     assert_eq!(tip(&code_bare, "agents"), landed);
     assert_eq!(gate_runs(&checkout), 1, "the engine repository's gates ran");
-    let subjects = git(&code_bare, &["log", "--format=%s|%an", &format!("{code_base}..agents")]);
+    let subjects = git(
+        &code_bare,
+        &["log", "--format=%s|%an", &format!("{code_base}..agents")],
+    );
     assert_eq!(
         subjects.lines().collect::<Vec<_>>(),
-        ["fix(engine): the second half|Test Author", "fix(engine): the first half|Claude"],
+        [
+            "fix(engine): the second half|Test Author",
+            "fix(engine): the first half|Claude"
+        ],
         "both commits, in order, with their authors"
     );
     assert_eq!(
@@ -761,28 +955,83 @@ async fn land_applies_patch_bundle_on_fleet_host() {
 
     // The same bundle again: already applied, nothing to land.
     let run = env
-        .land(&["session_bundle1", "--checkout", co, "--bundle-from-session", &path], &mut log)
+        .land(
+            &[
+                "session_bundle1",
+                "--checkout",
+                co,
+                "--bundle-from-session",
+                &path,
+            ],
+            &mut log,
+        )
         .await;
     assert_eq!(run.json()["refusal"], "nothing_to_land", "{}", run.stdout);
 
     // A bundle file that no longer applies (the code moved): refused, with
-    // `git am` aborted and nothing pushed.
-    git(&code_seed, &["pull", "--quiet", "--ff-only", "origin", "agents"]);
-    commit_file(&code_seed, "src/engine.rs", "fn rewritten() {}\n", "refactor: rewrite");
-    git(&code_seed, &["push", "--quiet", "origin", "HEAD:refs/heads/agents"]);
+    // `git am` aborted and nothing pushed. It holds a further change of the
+    // session, made on top of the landed bundle, so it is not on agents yet
+    // and reaches `git am` (the landed bundle itself is `nothing_to_land`
+    // above, refused by patch id before `git am` runs).
+    let landed_session_tip = git(&work, &["rev-parse", "HEAD"]);
+    commit_file(
+        &work,
+        "src/engine.rs",
+        "fn fixed() {}\nfn second() {}\nfn third() {}\n",
+        "fix(engine): a third part",
+    );
+    let stale_bundle = git(
+        &work,
+        &[
+            "format-patch",
+            "--stdout",
+            &format!("{landed_session_tip}..HEAD"),
+        ],
+    );
+    git(
+        &code_seed,
+        &["pull", "--quiet", "--ff-only", "origin", "agents"],
+    );
+    commit_file(
+        &code_seed,
+        "src/engine.rs",
+        "fn rewritten() {}\n",
+        "refactor: rewrite",
+    );
+    git(
+        &code_seed,
+        &["push", "--quiet", "origin", "HEAD:refs/heads/agents"],
+    );
     let before = tip(&code_bare, "agents");
     let file = root.join(format!("{}.engine.patch", "2026-11-25-stale"));
-    write(&file, &format!("{bundle}\n"));
+    write(&file, &format!("{stale_bundle}\n"));
     let run = env
-        .land(&["session_bundle1", "--checkout", co, "--bundle", file.to_str().unwrap()], &mut log)
+        .land(
+            &[
+                "session_bundle1",
+                "--checkout",
+                co,
+                "--bundle",
+                file.to_str().unwrap(),
+            ],
+            &mut log,
+        )
         .await;
     assert_eq!(run.status, 8, "{}", run.stdout);
-    assert_eq!(run.json()["refusal"], "patch_does_not_apply", "{}", run.stdout);
+    assert_eq!(
+        run.json()["refusal"],
+        "patch_does_not_apply",
+        "{}",
+        run.stdout
+    );
     assert_eq!(tip(&code_bare, "agents"), before);
     assert_eq!(current_branch(&checkout), "agents");
     assert!(git(&checkout, &["status", "--porcelain"]).is_empty());
     let git_dir = git(&checkout, &["rev-parse", "--absolute-git-dir"]);
-    assert!(!Path::new(&git_dir).join("rebase-apply").exists(), "git am was aborted");
+    assert!(
+        !Path::new(&git_dir).join("rebase-apply").exists(),
+        "git am was aborted"
+    );
 
     assert_never_forced_or_unhooked(&git_log, 1);
 }

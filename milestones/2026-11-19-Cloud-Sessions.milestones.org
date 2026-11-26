@@ -24,7 +24,7 @@
    | CLD-M2 API client + registry | nixos-ci-bare-002:cld-registry@cloud-mgr | ~/ah/fixes/cld-registry | none |
    | CLD-M3 preflight + launcher + depletion | after M1 and M2 | | M1, M2 |
    | CLD-M4 events + waiting states | after M2 | | M2 |
-   | CLD-M5 land + multi-repo | nixos-ci-bare-001:cld-land@cloud-mgr | ~/ah/fixes/cld-land | M2 |
+   | CLD-M5 land + multi-repo | nixos-ci-bare-002:cld-land@cloud-mgr | ~/ah/fixes/cld-land | M2 |
 
 * Milestones
 
@@ -169,22 +169,22 @@
 
 *** Deliverables
     - [ ] =ah cloud land= for a branch and for a patch bundle (CLD-AREQ9); multi-repo launch or the patch fallback (CLD-AREQ8).
-      - [ ] The patch-bundle format (the manual run's =<issue>.<repo>.patch= =format-patch= mbox, made exact) and =ah_claude_cloud::bundle=.
-      - [ ] The several-repositories launch plan =ah_claude_cloud::multi_repo::plan_launch= (the launcher of CLD-M3 calls it; =PrimaryOnly= until the multi-attach live check).
-      - [ ] =ah cloud land <id> --checkout <dir>= for the session's branch, =--bundle <file>= and =--bundle-from-session <path>=, with the refusals of the spec's step table.
-      - [ ] Each step recorded in the registry (=lands= on the record, migration =20261125000200_cloud_session_lands=, both backends, shared through the existing hub route).
+      - [X] The patch-bundle format (the manual run's =<issue>.<repo>.patch= =format-patch= mbox, made exact) and =ah_claude_cloud::bundle=.
+      - [X] The several-repositories launch plan =ah_claude_cloud::multi_repo::plan_launch= (the launcher of CLD-M3 calls it; =PrimaryOnly= until the multi-attach live check).
+      - [X] =ah cloud land <id> --checkout <dir>= for the session's branch, =--bundle <file>= and =--bundle-from-session <path>=, with the refusals of the spec's step table.
+      - [X] Each step recorded in the registry (=lands= on the record, migration =20261126000200_cloud_session_lands=, both backends, shared through the existing hub route).
     - [ ] Live: measure whether =POST /v1/code/sessions= or =claude --cloud= attaches several repositories, on a cleared account (with CLD-M2's live checks); then set =AttachSupport= for that route.
 
 *** Verification
     - test_name: land_never_forces_or_skips_hooks
-      description: the real ah binary against local bare repositories, with a git wrapper logging every command; the pre-push gates run on every push; a failing gate refuses at gates with nothing pushed and the checkout restored; a landing branch that moves while the gates run is refused as non_fast_forward and the concurrent commit survives; the rerun lands a merge commit that fast-forwards the remote; nothing_to_land, merge_conflict, pr_only_branch, mirror_remote, a forcing push refspec in the remote's configuration, checkout_dirty and session_not_stopped are refused; no logged git command carries a force or hook-skipping option (CLD-AREQ9)
-      status: pending
+      description: the real ah binary against local bare repositories, with a git wrapper logging every command; the pre-push gates run on every push; a failing gate refuses at gates with nothing pushed and the checkout restored; a landing branch that moves while the gates run is refused as non_fast_forward and the concurrent commit survives; the rerun lands a merge commit that fast-forwards the remote; nothing_to_land, merge_conflict, pr_only_branch, mirror_remote, a forcing push refspec in the remote's configuration, checkout_dirty (including an untracked file in the landing tip's way) and session_not_stopped are refused; a gate that prints a fatal: line of its own still refuses as hook_failed; a landing leaves no refs/ah-cloud/ refs; no logged git command carries a force or hook-skipping option (CLD-AREQ9)
+      status: passing
     - test_name: land_applies_patch_bundle_on_fleet_host
       description: a session that could push only its issue repository left a two-commit format-patch bundle beside its issue; land --bundle-from-session reads it from the session's branch, applies it with its authorship on a fleet checkout of the other repository, runs that repository's gates and pushes; a bundle named for another repository, a file that is not format-patch output, a missing path, an already-applied bundle and a bundle that no longer applies are refused with nothing pushed (CLD-AREQ8, CLD-AREQ9)
       status: pending
     - test_name: cloud_session_lands_are_joined_per_target_and_source
       description: the record's lands entries are joined per (target, branch, source) by the newer updated_at_ms, as a semilattice; lands are validated (sorted, at most 20, one line, no secrets); the SQLite and PostgreSQL stores round-trip them (cloud_sessions_merge_mark_shared_and_refuse_conflicts, cloud_sessions_roundtrip_on_real_postgres)
-      status: pending
+      status: passing
     - test_name: patch_bundle_format_and_launch_plan
       description: ah-claude-cloud bundle, repo_url and multi_repo unit tests: format-patch mbox parsing with and without base-commit, bundle names with variants, URL identity across spellings, user information removed, only repository URLs fetchable, the PrimaryOnly plan and its refusals
-      status: pending
+      status: passing

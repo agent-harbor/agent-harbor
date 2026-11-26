@@ -3,7 +3,7 @@
 
 //! The cloud-session registry's table (`specs/3rd-Party-Agents/Claude-Code-Web.md`
 //! § "Registry (CLD-AREQ1)"). Migrations `20261125000100_cloud_sessions` and
-//! `20261125000200_cloud_session_lands` (the `lands` column, § "What `land`
+//! `20261126000200_cloud_session_lands` (the `lands` column, § "What `land`
 //! records").
 //!
 //! One row per `(org_id, session_id)`. The same store serves both copies of
@@ -471,14 +471,21 @@ mod tests {
                 updated_at_ms: at,
                 ..CloudSessionLand::default()
             };
-            let landed =
-                CloudSessionRecord { lands: vec![landing(20, CloudLandStep::Done)], ..merged.clone() };
+            let landed = CloudSessionRecord {
+                lands: vec![landing(20, CloudLandStep::Done)],
+                ..merged.clone()
+            };
             store.merge(org, &landed, 9).await.unwrap();
-            let older =
-                CloudSessionRecord { lands: vec![landing(10, CloudLandStep::Fetch)], ..merged.clone() };
+            let older = CloudSessionRecord {
+                lands: vec![landing(10, CloudLandStep::Fetch)],
+                ..merged.clone()
+            };
             let merged = store.merge(org, &older, 9).await.unwrap();
             assert_eq!(merged.lands, [landing(20, CloudLandStep::Done)]);
-            assert_eq!(store.get(org, "session_a").await.unwrap().unwrap().record, merged);
+            assert_eq!(
+                store.get(org, "session_a").await.unwrap().unwrap().record,
+                merged
+            );
 
             // An invalid record is refused before any write.
             let mut invalid = record("session_c", 1);
