@@ -34,6 +34,8 @@ Page protocol. Text messages are JSON; binary messages are audio.
     server -> page
       {"type": "hello", "kinds": [...], "pages": n}     n: the pages connected, this one included
       {"type": "pages", "count": n}               when a page connects or goes (window 2: two tabs rang)
+      {"type": "warming", "state": "preparing"|"ready"|"failed", "talker", "secs"?, "error"?}
+                                                  the staged call's parts being prepared (the cold-start guard)
       {"type": "ring", "call_id", "kind", "talker", "title", "situation", "why_now"?, "questions", "brief"}
       {"type": "ring_ended", "call_id", "outcome": "declined"|"later"|"text_me"|"answered_elsewhere"}
       {"type": "state"|"transcript"|"finding"|"timing"|"decision"|"ended", ...}   (call_mode.CallConductor events)
@@ -137,9 +139,15 @@ BriefProvider = Callable[[str], Brief]
 class CallServer:
     def __init__(self, parts_factory: PartsFactory, brief_provider: BriefProvider, *,
                  max_duration: float = 600.0, ring_timeout: float = RING_TIMEOUT_S, records=None, static_dir=None,
-                 log=print, warm: bool = True, host_sampler=None):
+                 log=print, warm: bool = True, host_sampler=None, keep_warm=None, keep_warm_every: float = 240.0):
         self.parts_factory = parts_factory
         self.warm = warm
+        # While any page is open, `keep_warm()` (an async callable) runs at once and then
+        # every keep_warm_every seconds, so the model is not cold when a call is answered
+        # (window 3b: gpu-server-001 took 26 s to warm a cold model). None: never.
+        self.keep_warm = keep_warm
+        self.keep_warm_every = keep_warm_every
+        self._keeping_warm: asyncio.Task | None = None
         # host_load.HostSampler factory taking the sink (a sample -> None), or None: no host samples.
         self.host_sampler = host_sampler
         self.warm_log: list[dict] = []  # each ring's warming, newest last
@@ -246,6 +254,14 @@ class CallServer:
         # The unanswered ring ends on its own task: staging is over once it rings.
         ring.tasks.append(asyncio.create_task(self._unanswered_after(ring)))
 
+    async def _keep_warm_loop(self):
+        while self.pages:
+            try:
+                await self.keep_warm()
+            except Exception as e:  # noqa: BLE001 - a failed keep-warm is logged; the next one may work
+                self.log(f"keep-warm failed: {e}")
+            await asyncio.sleep(self.keep_warm_every)
+
     async def _prepare(self, ring) -> Parts:
         """The call's parts, made and warmed while it rings: the talker
         connected with the brief prefilled (and, for a cascaded talker, its
@@ -254,6 +270,7 @@ class CallServer:
         warm = {"talker": ring.talker, "ok": False}
         ring.warm = warm
         self.warm_log.append(warm)
+        await self._broadcast({"type": "warming", "state": "preparing", "talker": ring.talker})
         try:
             parts = await self.parts_factory(ring.kind, ring.brief, ring.talker)
             warm["connect_secs"] = round(time.monotonic() - t0, 3)
@@ -272,6 +289,11 @@ class CallServer:
             raise
         finally:
             warm["secs"] = round(time.monotonic() - t0, 3)
+            state = {"type": "warming", "state": "ready" if warm["ok"] else "failed", "talker": ring.talker,
+                     "secs": warm["secs"]}
+            if warm.get("error"):
+                state["error"] = warm["error"]
+            asyncio.get_running_loop().create_task(self._broadcast(state))
 
     @staticmethod
     async def _release_prepared(ring):
@@ -314,6 +336,8 @@ class CallServer:
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 20)
         await ws.prepare(request)
         self.pages.add(ws)
+        if self.keep_warm is not None and (self._keeping_warm is None or self._keeping_warm.done()):
+            self._keeping_warm = asyncio.create_task(self._keep_warm_loop())
         await ws.send_json({"type": "hello", "kinds": list(KINDS), "pages": len(self.pages)})
         await self._broadcast({"type": "pages", "count": len(self.pages)}, except_page=ws)
         try:
@@ -666,6 +690,8 @@ def main(argv=None):
                                              "llm=http://gpu-server-001.home.arpa:8080/slots",
                     help="name=URL status endpoints sampled over HTTP during a call (comma-separated; '' none)")
     ap.add_argument("--sample-every", type=float, default=15.0, metavar="SECS")
+    ap.add_argument("--keep-warm-every", type=float, default=240.0, metavar="SECS",
+                    help="while a page is open, keep the cascade's model warm this often (0: never)")
     ap.add_argument("--no-warm", action="store_true",
                     help="prepare the talker at Answer, not while the call rings (for the before/after)")
     ap.add_argument("--brief-dir", help="stage calls from a brief written by ../call-demo/brief_from_session.py "
@@ -680,9 +706,26 @@ def main(argv=None):
     logger.remove()  # pipecat's analyzers log at DEBUG through loguru
     logger.add(__import__("sys").stderr, level="WARNING")
     briefs = dir_brief_provider(opts.brief_dir) if opts.brief_dir else demo_brief_provider(opts.call_demo_dir)
+
+    async def keep_warm():
+        """One token from the cascade's chat model, with the system prompt every call starts with."""
+        import aiohttp
+
+        from call_mode import call_talker_instructions
+        from cascade import NO_THINKING
+
+        body = {"model": opts.llm_model, "stream": False, "max_tokens": 1, "cache_prompt": True,
+                "chat_template_kwargs": NO_THINKING,
+                "messages": [{"role": "system", "content": call_talker_instructions(opts.name)}]}
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as http:
+            async with http.post(f"{opts.llm.rstrip('/')}/chat/completions", json=body) as resp:
+                resp.raise_for_status()
+                await resp.read()
     server = CallServer(real_parts_factory(opts), briefs,
                         max_duration=opts.max_duration, records=None if opts.records == "none" else opts.records,
                         static_dir=opts.static, warm=not opts.no_warm,
+                        keep_warm=keep_warm if opts.llm and opts.keep_warm_every > 0 else None,
+                        keep_warm_every=opts.keep_warm_every,
                         host_sampler=lambda sink: HostSampler(
                             [h for h in opts.sample_hosts.split(",") if h], every=opts.sample_every, sink=sink,
                             http=dict(p.split("=", 1) for p in opts.sample_http.split(",") if "=" in p)))

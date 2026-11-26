@@ -16,6 +16,7 @@ import type {
   CallDemoPhase,
   CallDemoRing,
   CallDemoTalker,
+  CallDemoWarming,
 } from '~/lib/voice/call-demo-client';
 import type { CallPanelEntry, CallPanelTiming } from '~/components/call/CallPanel';
 
@@ -35,6 +36,7 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
   const [endedReason, setEndedReason] = createSignal<string | undefined>(undefined);
   // The pages connected to the call server, this one included: every one rings.
   const [pagesOpen, setPagesOpen] = createSignal(1);
+  const [warming, setWarming] = createSignal<CallDemoWarming | null>(null);
   const [errors, setErrors] = createSignal<string[]>([]);
   const [talkerInCall, setTalkerInCall] = createSignal<CallDemoTalker>('minicpm');
   const [kind, setKind] = createSignal<CallDemoKind>('urgent');
@@ -49,6 +51,11 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
       case 'pages':
         setPagesOpen(event.count);
         break;
+      case 'warming': {
+        const { type: _type, ...state } = event;
+        setWarming(state);
+        break;
+      }
       case 'phase':
         setPhase(event.phase);
         break;
@@ -125,6 +132,7 @@ export function createCallDemoPageVM(makeClient: CallDemoClientFactory) {
     endedReason,
     errors,
     pagesOpen,
+    warming,
     talkerInCall,
     kind,
     setKind,

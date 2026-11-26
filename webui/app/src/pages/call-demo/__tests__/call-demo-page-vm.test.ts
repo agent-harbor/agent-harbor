@@ -113,6 +113,15 @@ describe('createCallDemoPageVM', () => {
     expect(vm.pagesOpen()).toBe(1);
   });
 
+  it('shows the call being prepared, so an early answer is not a surprise', () => {
+    const { vm, emit } = setup();
+    expect(vm.warming()).toBeNull();
+    emit({ type: 'warming', state: 'preparing', talker: 'cascade' });
+    expect(vm.warming()).toEqual({ state: 'preparing', talker: 'cascade' });
+    emit({ type: 'warming', state: 'ready', talker: 'cascade', secs: 26.4 });
+    expect(vm.warming()).toEqual({ state: 'ready', talker: 'cascade', secs: 26.4 });
+  });
+
   it('a new ring starts a clean call view', () => {
     const { vm, emit } = setup();
     emit({ type: 'transcript', role: 'user', turn: 1, text: 'old' });
