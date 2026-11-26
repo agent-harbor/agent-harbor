@@ -140,15 +140,15 @@ impl BundleArgs {
             &repo_root,
         )?;
 
+        // Read and check every selected bundle before writing any.
+        let mut prepared = Vec::with_capacity(selected.len());
         for (bundle_name, bundle_config) in &selected {
-            let output = pack_bundle(
-                bundle_name,
-                bundle_config,
-                &repo_root,
-                self.format,
-                self.max_tokens,
-            )?;
-            self.write_output(bundle_name, bundle_config, &output, &repo_root)?;
+            let bundle =
+                PreparedBundle::prepare(bundle_name, bundle_config, &repo_root, self.format)?;
+            prepared.push((bundle_name, *bundle_config, bundle));
+        }
+        for (bundle_name, bundle_config, bundle) in &prepared {
+            self.write_output(bundle_name, bundle_config, bundle, &repo_root)?;
         }
 
         Ok(())
@@ -184,16 +184,35 @@ impl BundleArgs {
         Ok(())
     }
 
+    /// Write one prepared bundle: to stdout whole, or to its file, split
+    /// into numbered parts when it exceeds the effective budget
+    /// (`specs/CLI/ai-workflow.md` § "Splitting above `max-tokens`").
     #[allow(clippy::disallowed_methods)]
     fn write_output(
         &self,
         name: &str,
         cfg: &BundleConfig,
-        content: &str,
+        bundle: &PreparedBundle,
         repo_root: &Path,
     ) -> Result<()> {
+        // CLI flag overrides config.
+        let budget = self.max_tokens.or(cfg.max_tokens);
+
         if self.stdout {
+            // One stream cannot carry parts: `--stdout` is the whole pack, as
+            // `ah ask --attach-bundle` attaches it, and only warns.
+            let content = bundle.render_whole();
             print!("{content}");
+            if let Some(budget) = budget {
+                let estimated = estimate_tokens(&content);
+                if estimated > budget {
+                    eprintln!(
+                        "Warning: bundle {name:?} is ~{estimated} tokens (budget: {budget}; \
+                         estimated as bytes/4); --stdout is never split, write it to a file \
+                         to split it."
+                    );
+                }
+            }
             return Ok(());
         }
 
@@ -216,31 +235,63 @@ impl BundleArgs {
             dir.join(format!("{name}.{ext}"))
         };
 
-        std::fs::write(&out_path, content)
-            .with_context(|| format!("failed to write bundle to {}", out_path.display()))?;
+        let Some(budget) = budget else {
+            write_file(&out_path, &bundle.render_whole())?;
+            eprintln!("Bundle written to {}", out_path.display());
+            return Ok(());
+        };
 
-        eprintln!("Bundle written to {}", out_path.display());
-
-        // Self-check: warn if over token budget (CLI flag overrides config).
-        let effective_max = self.max_tokens.or(cfg.max_tokens);
-        if let Some(budget) = effective_max {
-            let estimated_tokens = estimate_tokens(content);
-            if estimated_tokens > budget {
-                warn!(
-                    bundle = name,
-                    estimated = estimated_tokens,
-                    budget = budget,
-                    "Bundle exceeds max-tokens budget; consider splitting"
-                );
+        let split = bundle.split(budget);
+        let count = split.parts.len();
+        if count == 1 {
+            let part = &split.parts[0];
+            write_file(&out_path, &part.content)?;
+            eprintln!("Bundle written to {}", out_path.display());
+        } else {
+            let total: u64 = split.parts.iter().map(BundlePart::estimated_tokens).sum();
+            eprintln!(
+                "Bundle {name:?} exceeds its budget of {budget} tokens (estimated as bytes/4); \
+                 split at file boundaries into {count} parts (~{total} tokens in all, the \
+                 primer repeated in each):"
+            );
+            for (index, part) in split.parts.iter().enumerate() {
+                let path = part_path(&out_path, index + 1, count);
+                write_file(&path, &part.content)?;
                 eprintln!(
-                    "Warning: bundle {name:?} is ~{estimated_tokens} tokens (budget: {budget}); \
-                     consider splitting or raising max-tokens."
+                    "  part {} of {count}: {} file(s), ~{} tokens -> {}",
+                    index + 1,
+                    part.files.len(),
+                    part.estimated_tokens(),
+                    path.display()
                 );
             }
         }
 
+        if split.primer_over_budget {
+            warn!(
+                bundle = name,
+                budget, "header and primer alone exceed max-tokens"
+            );
+            eprintln!(
+                "Warning: bundle {name:?}: the header and primer alone exceed the budget of \
+                 {budget} tokens, so no part could be within it; the bundle is written whole."
+            );
+        }
+        for file in &split.oversized {
+            eprintln!(
+                "Warning: bundle {name:?}: {file} alone (with the header and primer) exceeds the \
+                 budget of {budget} tokens; it is packed whole in its own part, never cut."
+            );
+        }
+
         Ok(())
     }
+}
+
+/// Write one output file.
+fn write_file(path: &Path, content: &str) -> Result<()> {
+    std::fs::write(path, content)
+        .with_context(|| format!("failed to write bundle to {}", path.display()))
 }
 
 /// The repository a bundle's `include` and `primer` patterns are relative to:
@@ -488,6 +539,149 @@ impl PreparedBundle {
         }
         format!("{header}{}", sections.join("\n\n"))
     }
+}
+
+/// One part of a bundle fitted to a budget.
+#[derive(Debug, Clone)]
+pub struct BundlePart {
+    /// The part as written: header, primer, then its include files.
+    pub content: String,
+    /// The include files packed in this part, as their headings show them.
+    pub files: Vec<String>,
+}
+
+impl BundlePart {
+    /// The part's estimated size in tokens (bytes / 4).
+    pub fn estimated_tokens(&self) -> u64 {
+        estimate_tokens(&self.content)
+    }
+}
+
+/// A bundle fitted to a token budget (`PreparedBundle::split`).
+#[derive(Debug, Clone)]
+pub struct SplitBundle {
+    /// The parts, in order; one part when the bundle fits or cannot be split.
+    pub parts: Vec<BundlePart>,
+    /// Include files whose part (header, primer and that file alone) is over
+    /// the budget: each is packed whole, alone in its part.
+    pub oversized: Vec<String>,
+    /// The header and primer alone are over the budget, so no part could be
+    /// within it and the bundle is a single, whole part.
+    pub primer_over_budget: bool,
+}
+
+impl PreparedBundle {
+    /// Fit the bundle to `budget` tokens, splitting between include files
+    /// only (`specs/CLI/ai-workflow.md` § "Splitting above `max-tokens`").
+    ///
+    /// Include files keep their order and each part takes the next files
+    /// while it stays within the budget, which gives the fewest parts an
+    /// in-order split allows. Every part repeats the header and the primer.
+    /// Part sizes are computed from the same pieces the parts are rendered
+    /// from, with the header at its widest (every part number written with as
+    /// many digits as the include count has), so a part sized within the
+    /// budget is within it as written.
+    pub fn split(&self, budget: u64) -> SplitBundle {
+        let whole = self.render_whole();
+        let over = |len: usize| (len / 4) as u64 > budget;
+        let single = |primer_over_budget: bool, oversized: Vec<String>| SplitBundle {
+            parts: vec![BundlePart {
+                content: whole.clone(),
+                files: self.include.iter().map(|f| f.display.clone()).collect(),
+            }],
+            oversized,
+            primer_over_budget,
+        };
+        if !over(whole.len()) {
+            return single(false, Vec::new());
+        }
+
+        let widest = "9".repeat(self.include.len().max(1).to_string().len());
+        let header_len = self.provenance.render_with(&widest, &widest, &|_| widest.clone()).len();
+        let primer = self.primer_section();
+        // The primer section and the blank line that separates it from the body.
+        let primer_len = primer.as_ref().map(|p| p.len() + 2).unwrap_or(0);
+        if self.include.is_empty() || over(header_len + primer_len) {
+            return single(true, Vec::new());
+        }
+        let fixed = header_len
+            + primer_len
+            + section_open(&self.label, self.format).len()
+            + section_close(self.format).len();
+
+        // Greedy in-order fill.
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut current: Vec<usize> = Vec::new();
+        let mut size = fixed;
+        for (index, file) in self.include.iter().enumerate() {
+            let block = file_block(file, self.format).len();
+            if !current.is_empty() && over(size + block) {
+                groups.push(std::mem::take(&mut current));
+                size = fixed;
+            }
+            current.push(index);
+            size += block;
+        }
+        groups.push(current);
+
+        let count = groups.len();
+        let mut part_of = vec![0usize; self.include.len()];
+        for (part, group) in groups.iter().enumerate() {
+            for &index in group {
+                part_of[index] = part + 1;
+            }
+        }
+        let primer_count = self.primer.len();
+        let mut parts = Vec::with_capacity(count);
+        let mut oversized = Vec::new();
+        for (part, group) in groups.iter().enumerate() {
+            let header = self.provenance.render(part + 1, count, &|packed_index| {
+                part_of[packed_index - primer_count].to_string()
+            });
+            let body = render_section(
+                &self.label,
+                self.format,
+                group.iter().map(|&index| &self.include[index]),
+            );
+            let content = match &primer {
+                Some(primer) => format!("{header}{primer}\n\n{body}"),
+                None => format!("{header}{body}"),
+            };
+            if over(content.len()) {
+                // Only a part holding a single file can be over: a second
+                // file is added only while the part stays within the budget.
+                oversized.extend(group.iter().map(|&index| self.include[index].display.clone()));
+            }
+            parts.push(BundlePart {
+                content,
+                files: group.iter().map(|&index| self.include[index].display.clone()).collect(),
+            });
+        }
+        SplitBundle {
+            parts,
+            oversized,
+            primer_over_budget: false,
+        }
+    }
+}
+
+/// The path of part `part` of `parts` of a bundle whose unsplit output path
+/// is `path`: `.part-<i>-of-<n>` goes before the extension, or at the end of a
+/// name without one.
+pub fn part_path(path: &Path, part: usize, parts: usize) -> PathBuf {
+    let suffix = format!("part-{part}-of-{parts}");
+    let name = match (path.file_stem(), path.extension()) {
+        (Some(stem), Some(ext)) => format!(
+            "{}.{suffix}.{}",
+            stem.to_string_lossy(),
+            ext.to_string_lossy()
+        ),
+        _ => format!(
+            "{}.{suffix}",
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        ),
+    };
+    path.with_file_name(name)
 }
 
 /// How the pack names `path`: relative to the bundle repository.
@@ -1390,5 +1584,230 @@ max-tokens = 50000
             lines.contains(&"file 1 - - docs/a.md".to_string()),
             "{lines:#?}"
         );
+    }
+
+    // ── splitting above max-tokens (specs/CLI/ai-workflow.md § "Splitting
+    // above `max-tokens`") ───────────────────────────────────────────────
+
+    /// A directory holding `primer.md` of `primer_bytes` and `docs/fNN.md`
+    /// files of the given sizes, each filled with a marker naming the file.
+    fn sized_repo(primer_bytes: usize, file_bytes: &[usize]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        let fill = |tag: &str, bytes: usize| {
+            let mut text = format!("BEGIN-{tag}\n");
+            while text.len() + format!("END-{tag}\n").len() < bytes {
+                text.push_str("lorem ipsum dolor sit amet\n");
+            }
+            text.push_str(&format!("END-{tag}\n"));
+            text
+        };
+        std::fs::write(dir.path().join("primer.md"), fill("PRIMER", primer_bytes)).unwrap();
+        for (i, bytes) in file_bytes.iter().enumerate() {
+            let tag = format!("f{i:02}");
+            std::fs::write(
+                dir.path().join(format!("docs/{tag}.md")),
+                fill(&tag, *bytes),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    fn prepared(dir: &Path) -> PreparedBundle {
+        PreparedBundle::prepare("sized", &demo_config(), dir, None).unwrap()
+    }
+
+    /// Every part is within the budget, holds whole files only, and the
+    /// parts together hold every include file once, in order; each repeats
+    /// the primer and its header says which part it is and lists every file
+    /// with the part it is in.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn split_keeps_every_part_within_the_budget_at_file_boundaries() {
+        let dir = sized_repo(400, &[1200; 10]);
+        let bundle = prepared(dir.path());
+        let whole = bundle.render_whole();
+        let budget = 1200; // ~4800 bytes a part: three or so files.
+        assert!(
+            estimate_tokens(&whole) > budget,
+            "precondition: the bundle is over budget"
+        );
+
+        let split = bundle.split(budget);
+        let n = split.parts.len();
+        assert!(n > 1 && split.oversized.is_empty() && !split.primer_over_budget);
+        let mut seen = Vec::new();
+        for (i, part) in split.parts.iter().enumerate() {
+            assert!(
+                part.estimated_tokens() <= budget,
+                "part {} is ~{} tokens, over {budget}",
+                i + 1,
+                part.estimated_tokens()
+            );
+            let lines = header_lines(&part.content);
+            assert!(lines.contains(&format!("part {} {n}", i + 1)), "{lines:#?}");
+            assert!(part.content.contains("BEGIN-PRIMER") && part.content.contains("END-PRIMER"));
+            for file in &part.files {
+                let tag = file.trim_start_matches("docs/").trim_end_matches(".md");
+                assert!(
+                    part.content.contains(&format!("BEGIN-{tag}\n"))
+                        && part.content.contains(&format!("END-{tag}\n")),
+                    "{file} is whole in part {}",
+                    i + 1
+                );
+                assert!(
+                    lines.contains(&format!("file {} - - {file}", i + 1)),
+                    "{lines:#?}"
+                );
+            }
+            // The header of every part is the manifest of the whole split.
+            assert_eq!(lines.iter().filter(|l| l.starts_with("file ")).count(), 11);
+            seen.extend(part.files.iter().cloned());
+        }
+        let all: Vec<String> = (0..10).map(|i| format!("docs/f{i:02}.md")).collect();
+        assert_eq!(seen, all, "every include file once, in order");
+
+        // Fewest parts an in-order split allows: no part could also have
+        // taken the next part's first file.
+        for pair in split.parts.windows(2) {
+            let next_first = &pair[1].files[0];
+            let tag = next_first.trim_start_matches("docs/").trim_end_matches(".md");
+            let block = std::fs::read_to_string(dir.path().join(next_first)).unwrap().len()
+                + format!("## `{next_first}`\n\n\n").len();
+            assert!(
+                // 64 bytes of slack: parts are sized with the widest header.
+                ((pair[0].content.len() + block + 64) / 4) as u64 > budget,
+                "part could have taken {tag}"
+            );
+        }
+    }
+
+    /// A file too large for any part is packed whole, alone, and reported;
+    /// the files around it are still split within the budget.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn split_packs_an_oversized_file_whole_and_alone_and_reports_it() {
+        let dir = sized_repo(200, &[800, 800, 9000, 800]);
+        let split = prepared(dir.path()).split(1000);
+        assert_eq!(split.oversized, vec!["docs/f02.md".to_string()]);
+        let holder = split
+            .parts
+            .iter()
+            .find(|p| p.files.contains(&"docs/f02.md".to_string()))
+            .unwrap();
+        assert_eq!(
+            holder.files,
+            vec!["docs/f02.md".to_string()],
+            "alone in its part"
+        );
+        assert!(holder.content.contains("BEGIN-f02\n") && holder.content.contains("END-f02\n"));
+        for part in split.parts.iter().filter(|p| !std::ptr::eq(*p, holder)) {
+            assert!(part.estimated_tokens() <= 1000);
+        }
+    }
+
+    /// When the header and primer alone exceed the budget no part could fit:
+    /// the bundle stays whole and says so.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn split_keeps_the_bundle_whole_when_the_primer_alone_exceeds_the_budget() {
+        let dir = sized_repo(8000, &[400, 400, 400]);
+        let bundle = prepared(dir.path());
+        let split = bundle.split(1000);
+        assert!(split.primer_over_budget);
+        assert_eq!(split.parts.len(), 1);
+        assert_eq!(split.parts[0].content, bundle.render_whole());
+    }
+
+    /// A bundle within its budget is one part, the same bytes as unsplit.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn split_of_a_bundle_within_budget_is_the_whole_pack() {
+        let dir = sized_repo(100, &[100, 100]);
+        let bundle = prepared(dir.path());
+        let split = bundle.split(100_000);
+        assert_eq!(split.parts.len(), 1);
+        assert_eq!(split.parts[0].content, bundle.render_whole());
+        assert!(split.oversized.is_empty() && !split.primer_over_budget);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn part_paths_number_the_parts_before_the_extension() {
+        let cases = [
+            ("out/probe.md", "out/probe.part-2-of-3.md"),
+            ("probe.xml", "probe.part-2-of-3.xml"),
+            ("dir/noext", "dir/noext.part-2-of-3"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                part_path(Path::new(path), 2, 3),
+                PathBuf::from(expected),
+                "{path}"
+            );
+        }
+    }
+
+    /// `ah bundle <name> --max-tokens N --out-dir D` writes the numbered parts
+    /// and no unsplit file; `--out FILE` numbers FILE; within budget the
+    /// single file keeps its name.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn bundle_over_budget_writes_numbered_parts_and_within_budget_one_file() {
+        let repo = sized_repo(400, &[1200; 6]);
+        let config = config_with_bundles(serde_json::json!({
+            "sized": { "primer": ["primer.md"], "include": ["docs/*.md"] }
+        }));
+        let root = Some(repo.path().to_str().unwrap());
+        let scratch = tempfile::tempdir().unwrap();
+        let listing = |dir: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let split_dir = scratch.path().join("split");
+        BundleArgs {
+            out: None,
+            out_dir: Some(split_dir.clone()),
+            max_tokens: Some(1200),
+            ..bundle_args("sized", Path::new("unused"))
+        }
+        .run(&config, root)
+        .await
+        .unwrap();
+        let names = listing(&split_dir);
+        let n = names.len();
+        assert!(n > 1, "{names:?}");
+        let expected: Vec<String> = (1..=n).map(|i| format!("sized.part-{i}-of-{n}.md")).collect();
+        assert_eq!(names, expected);
+
+        let out = scratch.path().join("named/review.md");
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        BundleArgs {
+            max_tokens: Some(1200),
+            ..bundle_args("sized", &out)
+        }
+        .run(&config, root)
+        .await
+        .unwrap();
+        assert!(out.with_file_name(format!("review.part-1-of-{n}.md")).is_file());
+        assert!(!out.exists(), "a split bundle writes no unsplit file");
+
+        let whole_dir = scratch.path().join("whole");
+        BundleArgs {
+            out: None,
+            out_dir: Some(whole_dir.clone()),
+            max_tokens: Some(1_000_000),
+            ..bundle_args("sized", Path::new("unused"))
+        }
+        .run(&config, root)
+        .await
+        .unwrap();
+        assert_eq!(listing(&whole_dir), vec!["sized.md".to_string()]);
     }
 }

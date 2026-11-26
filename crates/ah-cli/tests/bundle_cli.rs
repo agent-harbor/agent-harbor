@@ -200,3 +200,73 @@ fn bundle_header_names_the_commit_and_shows_an_uncommitted_edit() {
     );
     assert_ne!(clean, edited);
 }
+
+// ── over max-tokens, ah bundle writes numbered parts and exits 0 ────────
+// The measured defect: a bundle far over `--max-tokens` was written whole.
+// Now each part is within the budget, files are never cut, every part
+// repeats the primer, the summary on stderr names each part, and the exit
+// status is 0. `--stdout` is still the whole pack.
+#[test]
+fn bundle_over_max_tokens_is_split_into_numbered_parts() {
+    let body = "x".repeat(3000);
+    let files: Vec<(String, String)> = (0..8)
+        .map(|i| {
+            (
+                format!("specs/Feature-{i}.md"),
+                format!("FEATURE-{i}\n{body}\n"),
+            )
+        })
+        .collect();
+    let mut all: Vec<(&str, &str)> = vec![("specs/Glossary.md", "GLOSSARY\n")];
+    all.extend(files.iter().map(|(p, c)| (p.as_str(), c.as_str())));
+    let fixture = Fixture::new(PROBE_CONFIG, &all);
+    let out_dir = fixture.home.join("bundles");
+
+    let (_, stderr) = fixture.ah_ok(&[
+        "bundle",
+        "probe",
+        "--max-tokens",
+        "2000",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    let mut names: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let n = names.len();
+    assert!(n >= 4, "8 files of ~750 tokens in parts of 2000: {names:?}");
+    assert!(stderr.contains(&format!("into {n} parts")), "{stderr}");
+
+    let mut packed = Vec::new();
+    for i in 1..=n {
+        let path = out_dir.join(format!("probe.part-{i}-of-{n}.md"));
+        let part = read(&path);
+        assert!(part.len() / 4 <= 2000, "{} is over budget", path.display());
+        assert!(part.contains("GLOSSARY"), "every part repeats the primer");
+        assert!(stderr.contains(&path.display().to_string()), "{stderr}");
+        let lines = header(&part);
+        assert!(lines.contains(&format!("part {i} {n}")), "{lines:#?}");
+        for j in 0..8 {
+            if part.contains(&format!("FEATURE-{j}\n{body}\n")) {
+                packed.push(j);
+                assert!(
+                    lines.iter().any(|l| l.starts_with(&format!("file {i} "))
+                        && l.ends_with(&format!(" specs/Feature-{j}.md"))),
+                    "{lines:#?}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        packed,
+        (0..8).collect::<Vec<_>>(),
+        "each file once, whole, in order"
+    );
+
+    let (stdout, stderr) = fixture.ah_ok(&["bundle", "probe", "--max-tokens", "2000", "--stdout"]);
+    assert!(header(&stdout).contains(&"part 1 1".to_string()));
+    assert!((0..8).all(|j| stdout.contains(&format!("FEATURE-{j}\n"))));
+    assert!(stderr.contains("never split"), "{stderr}");
+}
