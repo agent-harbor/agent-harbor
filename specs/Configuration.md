@@ -1565,6 +1565,31 @@ backfill-unversioned-refresh-days = 30   # Days before a conversation listed wit
   Default: 30
   ([Chat-History-Sync-State.md §5.6.1](Chat-History-Sync-State.md#561-conversations-without-an-update-time)).
 
+- `ask.upload-limits.<service>` (**Proposed**, 2026-11-26, not approved; see
+  [ai-workflow.md § "Planned Changes: Real File Attachments and Truthful
+  Timeouts for `ah ask`"](CLI/ai-workflow.md#planned-changes-real-file-attachments-and-truthful-timeouts-for-ah-ask)):
+  the limits `ah ask --upload` refuses to exceed for `chatgpt` and `gemini`.
+  They are configuration, so a changed vendor limit is a config edit, not a
+  release. A table here replaces the built-in default for that service key by
+  key.
+
+  ```toml
+  [ask.upload-limits.gemini]
+  max-files = 10            # files per message
+  max-file-bytes = 100000000
+  # max-total-bytes = ...   # unset: no total limit beyond the per-file one
+  accept-zip = true
+  max-zip-entries = 10      # files inside one zip
+  ```
+
+  | Key               | `chatgpt` default | `gemini` default | Source (read 2026-11-26)                                                                                                        |
+  | ----------------- | ----------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+  | `max-files`       | 10                | 10               | Gemini: "Up to 10 files ... in the same prompt". ChatGPT states no per-message count (80 uploads per 3 h): 10 is an assumption. |
+  | `max-file-bytes`  | 512000000         | 100000000        | ChatGPT 512 MB per file; Gemini 100 MB per non-video file.                                                                      |
+  | `max-total-bytes` | unset             | unset            | Neither vendor states one.                                                                                                      |
+  | `accept-zip`      | false             | true             | ZIP is not in ChatGPT's supported-type list; Gemini accepts ZIP.                                                                |
+  | `max-zip-entries` | 10                | 10               | Gemini: a ZIP "may contain up to 10 files".                                                                                     |
+
 ### `[history]` Section
 
 Where the encrypted chat and session history keeps its master key

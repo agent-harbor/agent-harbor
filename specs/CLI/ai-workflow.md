@@ -933,3 +933,99 @@ templates; preserve their defaults and behavior. Other commands advertise
 support only after their operation adapters and completion gates are ready.
 See [Graph Workflows](../Graph-Workflows.md#commands-and-compatibility) for the
 command matrix, reusable workflow commands, artifacts, and read-only dry runs.
+
+## Planned Changes: Real File Attachments and Truthful Timeouts for `ah ask`
+
+> **Status: Proposed** (2026-11-26, spec-review campaign). Not approved: an
+> agent cannot approve a specification. It takes effect when a named human
+> approves it, and this note then names that person. It is prototyped on the
+> `feat/ask-real-attachments` branch. Nothing in this section has been checked
+> against the live ChatGPT or Gemini sites.
+
+**Why.** A review campaign has to compare three ways of giving a reviewer a
+bundle: one packed text file, several separate files, and a zip that the
+reviewer unpacks. `ah ask` can send only one of them. `-f` / `--attach-file`
+(not listed in the OPTIONS above) and `--attach-bundle` read each file as UTF-8
+and join the texts into the question, separated by `\n\n---\n\n`. The browser
+adapters then paste that text (ChatGPT) or upload it as a single `review.md`
+(Gemini). A zip, a binary file, a directory, or "N separate files" cannot be
+sent. Nothing checks a service's file count or size limits. Separately, an
+adapter whose wait for the answer runs out reports `completed` with whatever
+text had rendered
+(`issues/2026-11-26-the-chatgpt-and-gemini-adapters-report-a-timed-out-submit-as-a-completed-answer.org`).
+
+**What changes.**
+
+☐ **`--upload <FILE>` (repeatable)** attaches each FILE to the message as a
+real file attachment, unchanged, under its own file name. It is the only option
+that sends bytes rather than text. The three delivery shapes are:
+
+| Shape                    | Command                                                         |
+| ------------------------ | --------------------------------------------------------------- |
+| One packed text file     | `ah ask --upload bundle.md "<question>"` (or `-f`, unchanged)   |
+| N separate files         | `ah ask --upload a.md --upload b.md --upload c.md "<question>"` |
+| A zip the reviewer opens | `ah ask --upload bundle.zip "<question>"`                       |
+
+The question is still typed as the message. `-f`, `--prompt-file` and
+`--attach-bundle` still build that text, so they can be combined with
+`--upload`.
+
+☐ **Refusals, all before any service is contacted.** `ah ask` exits non-zero
+with a message naming the path, the service and the limit when:
+
+- a `--upload` path does not exist, is not a regular file (a directory, a
+  device, a socket), or is empty;
+- the selection includes a provider that cannot take uploads. The prototype
+  supports `chatgpt` and `gemini` only, so `claude`, `grok`, every local agent,
+  and `--deep-research` are refused;
+- the number of files, a file's size, or the total size exceeds that service's
+  limit in `[ask.upload-limits.<service>]` ([Configuration.md](../Configuration.md#ask-section));
+- a file is a zip archive (recognised by its content, not its extension) and
+  the service's `accept-zip` is false, or the archive holds more files than its
+  `max-zip-entries`;
+- the typed question with `--upload` is longer than 12,000 characters, the
+  length above which the adapters would turn it into an attachment of their own
+  (move the long text into a file and upload it).
+
+☐ **No silent fallback.** A `-f` file that is not valid UTF-8 is refused with
+an error that points to `--upload`. It is never concatenated or re-encoded. The
+browser adapter sets every file on the composer, then waits until each file
+name shows as an attachment. If one does not show within the confirmation
+deadline, the run fails with an error naming the missing files, and the
+message is not sent.
+
+☐ **What was attached is recorded.** The automation host returns
+`{name, bytes, sha256}` for each file it attached, computed from the bytes it
+sent. `ah ask` checks that list against the files it asked for (and fails on any
+difference), prints one line per file to stderr
+(`Attached [gemini]: a.md (1234 bytes, sha256 9f86d0…)`), and adds
+`"attachments": [{"name", "bytes", "sha256"}]` to each successful result in
+`--json`. A reviewer's answer can then be tied to exactly what it was given.
+
+☐ **A timeout is reported as a timeout.** This replaces the unqualified
+`--timeout <SECONDS>  Per-service timeout (default: 120)` above. When the wait
+for the answer ends before the answer has settled, either at `--timeout` or at
+an adapter's no-response window, the adapter reports `failed` with
+`errorCode: "Timeout"`. It does not report `completed`, and `ah ask` exits
+non-zero. A partial or empty answer is never printed as the answer. `--deep-think`
+still does not raise the 120 s default. A deep-think review should pass
+`--timeout` explicitly.
+
+**Sentences this replaces.**
+
+- `-f` / `--attach-file`: the help text "Attach one or more files as context
+  prepended before the question" (`AskArgs::files`, `crates/ah-cli/src/ask.rs`)
+  now reads "Prepend the text of one or more UTF-8 files to the question (use
+  `--upload` to attach a file)".
+- `--timeout`: as in the timeout item above.
+- "Answer format: the answer (stdout, `-o`, and `content` in `--json`) is the
+  service's reply": add "a reply that finished; a reply that did not finish
+  before the timeout is an error, never an answer".
+
+**Not settled by this amendment.** The following need a live run, and they are
+the manager's to do: whether each service's composer accepts the files the way
+the fixtures model it; whether ChatGPT Pro Extended opens a zip at all
+(`accept-zip` defaults to false for ChatGPT for that reason); whether Gemini Deep
+Think reads every zip member; and the real per-message file count for ChatGPT.
+The flag name, the ChatGPT defaults and the providers refused are recorded as
+operator questions.
