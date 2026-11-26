@@ -1133,13 +1133,26 @@ a server: the server (`AH_REMOTE_SERVER`, or `AH_REST_BASE_URL`, or `AH_API_BASE
 `AH_API_KEY`, `AH_JWT` or `AH_BEARER` (the precedence of `rest_cli.rs`), together with the
 session capability variables every session gets. They are put there by the route every session's
 capabilities take (`push_session_capability_env`, and the launch-configuration environment seam
-of a seeded Manager): there is no Manager-only route and no Manager-only token, so what the CLI
-does from inside a Manager is what it does from any session with the same credentials. The
+of a seeded Manager): there is no Manager-only route, and the token is an ordinary owner token that differs
+only by one server-set claim that adds the target's consent check (below), so what the CLI
+does from inside a Manager is what it does from any session with the same credentials, bounded by that check. The
 credential is its **owner's**, scoped to the Manager's tenant (FM-AREQ51), and never wider: the
 Manager can start what its owner could start and nothing else. Superseded by this: the SDK pair
 as the Manager's only environment (§ Channel Management) and the session listener's refusal
 of `POST /api/v1/tasks` as the Manager's situation
 (`issues/2026-11-24-a-manager-session-cannot-start-a-worker-and-no-spec-says-how.org`).
+
+**The token and the session's consent** (B38, 2026-11-26; approved 2026-11-26 by operator, relayed by
+fm-mgr). The credential is an owner JWT of the installer, minted by the server, with one added
+claim naming the Manager session; the claim is in the signed token, so only the server sets it. The
+server enforces the target session's consent for every caller whose token carries it, on the
+ordinary routes that act on a session (prompt, typed input, a question's answer, a permission
+decision including the sudo and domain gates; [REST-Service/API.md](REST-Service/API.md) "A Manager's credential and the session's
+consent"): the target's `manager` block (`--auto-answer`, FM-AREQ8) must cover the act, and a
+session with none takes no Manager act, not even `continue`. So the consent boundary no longer
+holds only on the Manager's own side. The token is owner-wide in its tenant until scoped JWTs land
+(`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
+configured sandbox profile (B39) is what keeps other processes from reading it.
 
 **Instructions.** The Manager's prompts name the commands above, as FM-AREQ49 requires of every
 power (a command without its instructions does not meet it), and the label convention below.
