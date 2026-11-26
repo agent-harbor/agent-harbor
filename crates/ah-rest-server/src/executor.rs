@@ -8938,30 +8938,20 @@ impl TaskExecutor {
                 "Using a visible workspace cache for AntiGravity provisioning"
             );
         }
-        cmd.arg("branch")
-            .arg("create")
-            .arg("--json")
-            .arg("--branch-id")
-            .arg(&branch_id)
-            .arg("--working-copy")
-            .arg(cli_mode)
-            .arg("--cwd")
-            .arg(&source);
-
-        if let Some(provider) = fs_snapshots.as_deref() {
-            cmd.arg("--fs-snapshots").arg(provider);
-        }
-        if let Some(starting_point) = selected_filesystem_selector.as_deref() {
-            cmd.arg("--from-snapshot").arg(starting_point);
-        }
         // A sub-session that named the branch its checkout starts on
         // (`crate::sub_session_workspace`); validated when it was spawned.
-        if let Some(branch) =
+        let task_branch =
             crate::sub_session_workspace::requested_branch_from_labels(&session.task.labels)
-                .map_err(anyhow::Error::msg)?
-        {
-            cmd.arg("--task-id").arg(branch);
-        }
+                .map_err(anyhow::Error::msg)?;
+        let create = executor_branch_create(
+            &branch_id,
+            cli_mode,
+            &source,
+            fs_snapshots.as_deref(),
+            selected_filesystem_selector.as_deref(),
+            task_branch.map(str::to_string),
+        );
+        cmd.args(create.args());
 
         debug!("Executing workspace prepare: {:?}", cmd);
         // `ah branch create` clones the source into the isolated workspace.
@@ -8985,20 +8975,11 @@ impl TaskExecutor {
         let stdout = String::from_utf8(output.stdout)
             .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in workspace prepare output: {}", e))?;
 
-        let workspace_output: ah_domain_types::WorkspacePrepareOutput =
-            serde_json::from_str(&stdout)
-                .map_err(|e| anyhow::anyhow!("Failed to parse workspace prepare JSON: {}", e))?;
-
-        // The obligation names `branch_id`; a workspace allocated under any
-        // other id would be one no obligation names.
-        if let Some(allocated) = workspace_output.branch_id.as_deref() {
-            if allocated != branch_id {
-                return Err(anyhow::anyhow!(
-                    "workspace prepare allocated branch '{allocated}' but the session's \
-                     obligation names '{branch_id}'"
-                ));
-            }
-        }
+        // The obligation names `branch_id`; the parser refuses a workspace
+        // allocated under any other id, which no obligation names.
+        let workspace_output: ah_domain_types::WorkspacePrepareOutput = create
+            .parse_output(stdout.as_bytes())
+            .map_err(|e| anyhow::anyhow!("workspace prepare for session {}: {e}", session.id))?;
 
         info!(
             "Provisioned workspace at: {} (mode: {}, provider: {})",
@@ -13341,3 +13322,74 @@ mod managed_launch;
 
 #[cfg(test)]
 mod tests;
+
+/// The executor's `ah branch create` (WA3b G1-3,
+/// [`ah_core::branch_ops::BranchCreate`]): the branch id its obligation
+/// names, the working copy, the source, the provider and starting point the
+/// session selected, and a sub-session's task branch. Cleanup goes with the
+/// session's obligation (`AH_BRANCH_EPHEMERAL_OWNER`, which the caller also
+/// sets before applying the operator's overrides).
+pub(crate) fn executor_branch_create(
+    branch_id: &str,
+    working_copy: &str,
+    source: &std::path::Path,
+    fs_snapshots: Option<&str>,
+    from_snapshot: Option<&str>,
+    task_branch: Option<String>,
+) -> ah_core::branch_ops::BranchCreate {
+    ah_core::branch_ops::BranchCreate {
+        branch_id: Some(branch_id.to_string()),
+        working_copy: Some(working_copy.to_string()),
+        fs_snapshots: fs_snapshots.map(str::to_string),
+        cwd: Some(source.to_path_buf()),
+        from_snapshot: from_snapshot.map(str::to_string),
+        task_id: task_branch,
+        base_branch: None,
+        ephemeral_owner: true,
+    }
+}
+
+#[cfg(test)]
+mod wa3b_branch_create_tests {
+    use super::executor_branch_create;
+
+    /// WA3b G1-3: the executor's `ah branch create` is the shared
+    /// builder's, with the obligation's branch id; the parser refuses an
+    /// answer for another branch.
+    #[test]
+    fn the_executor_composes_branch_create_through_the_builder() {
+        let create = executor_branch_create(
+            "b-9",
+            "isolated",
+            std::path::Path::new("/src"),
+            Some("btrfs"),
+            Some("sp"),
+            Some("feature".into()),
+        );
+        let args: Vec<String> =
+            create.args().into_iter().map(|a| a.into_string().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "branch",
+                "create",
+                "--json",
+                "--branch-id",
+                "b-9",
+                "--working-copy",
+                "isolated",
+                "--fs-snapshots",
+                "btrfs",
+                "--cwd",
+                "/src",
+                "--from-snapshot",
+                "sp",
+                "--task-id",
+                "feature",
+            ]
+        );
+        assert!(create.ephemeral_owner);
+        let other = br#"{"exec_path":"/w","working_copy":"isolated","provider":"btrfs","cleanup_token":null,"branch_id":"b-8"}"#;
+        assert!(create.parse_output(other).is_err());
+    }
+}
