@@ -975,6 +975,8 @@ impl RecordingSummaryMaintainer {
     /// Write `batch` in one transaction, under `row_writes`, and tell each
     /// row's fold its outcome.
     async fn write_rows(&self, batch: Vec<QueuedRow>, row_writes: tokio::sync::MutexGuard<'_, ()>) {
+        let held = std::time::Instant::now();
+        let mut committed: Option<(usize, std::time::Duration)> = None;
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut rows = Vec::with_capacity(batch.len());
         for queued in batch {
@@ -1006,7 +1008,10 @@ impl RecordingSummaryMaintainer {
             }
         }
         if !rows.is_empty() {
-            match self.commit_rows(&rows).await {
+            let transaction = std::time::Instant::now();
+            let result = self.commit_rows(&rows).await;
+            committed = Some((rows.len(), transaction.elapsed()));
+            match result {
                 Ok(written) => {
                     if written.iter().any(|row| {
                         matches!(
@@ -1059,6 +1064,9 @@ impl RecordingSummaryMaintainer {
             }
         }
         drop(row_writes);
+        if let Some((rows, transaction)) = committed {
+            ah_hub_metrics::record_fold_commit(rows, transaction, held.elapsed());
+        }
         for (done, outcome) in outcomes {
             // A fold that is gone (its runtime shut down) needs no answer.
             let _ = done.send(outcome);

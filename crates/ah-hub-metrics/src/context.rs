@@ -136,6 +136,44 @@ pub fn record_append_step(step: &'static str, elapsed: Duration) {
     hub().append_step_duration_seconds.with(&[step]).observe_duration(elapsed);
 }
 
+/// Record one recording-summary fold-writer batch: `rows` rows written in a
+/// transaction that took `transaction` from begin to commit, under the row
+/// lock held for `held` (HHP-M5).
+pub fn record_fold_commit(rows: usize, transaction: Duration, held: Duration) {
+    let metrics = hub();
+    metrics.fold_commit_rows.with(&[]).observe(rows as f64);
+    metrics.fold_commit_duration_seconds.with(&[]).observe_duration(transaction);
+    metrics.fold_commit_hold_seconds.with(&[]).observe_duration(held);
+}
+
+/// Set the high-water-mark group committer's totals since start: `commits`
+/// carrying `bumps`, and the seconds spent acquiring, in statements (the
+/// write lock) and committing (HHP-M5). Called by a scrape-time collector.
+pub fn set_group_commit_totals(
+    commits: u64,
+    bumps: u64,
+    acquire: Duration,
+    statements: Duration,
+    commit: Duration,
+) {
+    let metrics = hub();
+    metrics.group_commits.with(&[]).set(commits as f64);
+    metrics.group_commit_bumps.with(&[]).set(bumps as f64);
+    for (phase, seconds) in [
+        ("acquire", acquire),
+        ("statements", statements),
+        ("commit", commit),
+    ] {
+        metrics.group_commit_seconds.with(&[phase]).set(seconds.as_secs_f64());
+    }
+}
+
+/// Run `collect` before every render of the hub's metrics, under `key` (a
+/// second registration with the same key replaces the first).
+pub fn register_collector(key: &str, collect: impl Fn() + Send + Sync + 'static) {
+    hub().collectors.register(key, collect);
+}
+
 /// Record one WAL checkpoint on `pool` in `mode` (`passive`, `full`,
 /// `restart`, `truncate`) as `ah_hub_db_checkpoint_duration_seconds{pool,mode}`;
 /// one over [`SLOW_JOB`] is also logged.
@@ -372,7 +410,25 @@ mod tests {
             Duration::from_millis(40),
         );
         record_append_step("test_step", Duration::from_millis(2));
+        record_fold_commit(3, Duration::from_millis(4), Duration::from_millis(5));
+        register_collector("test_group_commit", || {
+            set_group_commit_totals(
+                7,
+                21,
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(3),
+            );
+        });
         let rendered = hub().render();
+        for expected in [
+            "ah_hub_fold_commit_rows_count 1",
+            "ah_hub_group_commits 7",
+            "ah_hub_group_commit_bumps 21",
+            "ah_hub_group_commit_seconds{phase=\"commit\"} 0.003",
+        ] {
+            assert!(rendered.contains(expected), "{expected} in {rendered}");
+        }
         assert!(
             rendered.contains("ah_hub_append_step_duration_seconds_count{step=\"test_step\"} 1"),
             "{rendered}"

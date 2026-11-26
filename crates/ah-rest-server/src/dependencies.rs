@@ -5002,6 +5002,25 @@ impl DefaultServerDependencies {
         // X3); `wal_autocheckpoint` only bounds it should this fall behind.
         // Nothing on PostgreSQL or in-memory SQLite.
         let _wal_checkpointer = db.spawn_wal_checkpointer(HUB_WAL_CHECKPOINT_INTERVAL);
+        // HHP-M5: the appends' group commits, totals since start, read at
+        // each scrape: how many appends a commit carries, and where its time
+        // goes (the write lock against the fsync). Weak: the collector never
+        // keeps a closed database alive.
+        {
+            let db = Arc::downgrade(&db);
+            ah_hub_metrics::register_collector("group_commit", move || {
+                if let Some(db) = db.upgrade() {
+                    let totals = db.hwm_commit_breakdown();
+                    ah_hub_metrics::set_group_commit_totals(
+                        totals.commits,
+                        totals.bumps,
+                        totals.acquire,
+                        totals.statements,
+                        totals.commit,
+                    );
+                }
+            });
+        }
         if real_hosted {
             let names = config
                 .hosted_pg_names
