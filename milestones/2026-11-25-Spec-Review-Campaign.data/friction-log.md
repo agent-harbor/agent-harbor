@@ -437,3 +437,12 @@ Entry format:
 - Category: tool-gap (`ladder_check.py` reads one table version), spec-gap (the protocol's numbers are hard-coded in prose)
 - Project-agnostic? yes: size figures in a protocol should be generated, not typed
 - Follow-up: refs for the 40 repos, then v2 final, then ladder and pilot recompute; protocol numbers become generated text
+
+## 2026-11-26 Packing from resolved mainline: 18 of 74 first-wave clusters exceed the 150K limit, and the table's size and the packer's size differ by basis
+
+- Where: `experiment/bundles-v2.md` (74 clusters packed from master table v2 at their pinned commits, 8.75M tokens by bytes/4, 101 packed files all carrying the provenance header)
+- What happened: against the earlier mainline run the same clusters grew from 5.94M to 8.75M tokens because 424 listed paths that were missing then are present now; clusters over 150K went from 10 to 18. The packer measures the packed file (primer included, ledgers excluded) while the table's `est_tokens` has another basis, so a cluster can be under the limit in one and over in the other (`rb-store-and-local-caching` is 149K review tokens in the table and 173,853 packed, with a 24K primer). `bod-schema` and `bod-privacy-reliability-integration` exceed 150K only because of a 130K primer file and the table proposes no split for them
+- Expected: one size definition for planning and packing, and a limit that applies to what the reviewer receives
+- Category: tool-gap (two token bases), spec-gap (no primer budget, already logged)
+- Project-agnostic? yes: the size a reviewer receives is the only size that matters, so the planner should compute it the same way the packer does
+- Follow-up: master table to carry the packed size; primer cap (M6 job in flight); splits for the 18 over-limit clusters

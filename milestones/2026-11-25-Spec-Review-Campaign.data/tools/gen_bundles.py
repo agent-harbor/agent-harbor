@@ -61,6 +61,23 @@ file then starts with a provenance comment block (``provenance_header``:
 cluster, repository, ref, commit, commit date, blob SHA prefixes, generator
 version), which ``ah bundle`` itself does not record; MANIFEST.md of the files
 and zip shapes carries the same block.
+
+Table v2 (``--table master-table-v2.json``, schema ``spec-review-master-table/2``).
+The v2 table was re-resolved at the mainline ref of every repository: the paths
+in ``files`` / ``primer`` are already those that exist at the ref, and each
+cluster carries ``resolved_at`` (``repo``, ``ref``, ``commit``, ``date``),
+``status``, ``blocked_reason``, ``unresolved_checkouts`` and ``needs_attention``.
+With a v2 table, snapshot mode (a) reads each repository at the COMMIT recorded
+in ``resolved_at`` (so a later fetch cannot change a bundle) and records in the
+report whether the ref has moved since (``ref_moved_to``), (b) asserts the
+listing: a listed path that is absent at the commit is still reported as
+``missing-at-ref`` (header, MANIFEST.md, ``report.json``) and the cluster is
+flagged ``listing_inconsistent``, never dropped silently, and (c) packs only
+clusters ``packable_v2`` accepts: status ``ready`` and no unresolved repository.
+``needs_attention`` alone does not skip a cluster (its reasons are about paths
+absent at the ref, which the table has already removed from the listing); the
+skipped clusters are printed with their reason. ``--tier`` takes a comma list
+(``A,B``).
 """
 
 from __future__ import annotations
@@ -86,7 +103,7 @@ HOME = Path(os.environ.get("CAMPAIGN_HOME", str(Path.home())))
 # warns above it. The figure is a placeholder pending the M3 experiment.
 DEFAULT_MAX_TOKENS = 200_000
 BYTES_PER_TOKEN = 4  # same estimator as the master table (bytes / 4)
-GENERATOR_VERSION = "gen_bundles.py 1.1 (snapshot mode)"
+GENERATOR_VERSION = "gen_bundles.py 1.2 (snapshot mode, table v2)"
 SHAPES = ("packed", "files", "zip")
 
 
@@ -250,7 +267,44 @@ def select_clusters(table: dict, names: list[str] | None = None,
         return [by_name[n] for n in names]
     return [c for c in table["clusters"]
             if (include_skipped or c.get("status") != "skip")
-            and (tier is None or c.get("tier") == tier)]
+            and (tier is None or c.get("tier") in tier.split(","))]
+
+
+def is_v2(table: dict) -> bool:
+    """True for a ``spec-review-master-table/2`` table."""
+    return str(table.get("schema", "")).endswith("/2")
+
+
+def packable_v2(cluster: dict, refs: dict[str, str] | None = None) -> str | None:
+    """Why a v2 cluster must NOT be packed, or ``None`` when it may be.
+
+    Skipped: status other than ``ready`` (``blocked`` / ``skip``, with the
+    table's reason), a repository the table could not resolve
+    (``unresolved_checkouts``, or a checkout with no ``resolved_at`` entry), and,
+    when ``refs`` is given, a checkout with no ref. ``needs_attention`` alone is
+    NOT a reason: its reasons are paths missing at the ref, already removed from
+    the listing.
+    """
+    if cluster.get("status") != "ready":
+        why = cluster.get("blocked_reason") or cluster.get("skip_reason") or "no reason recorded"
+        return f"status {cluster.get('status')}: {why}"
+    if cluster.get("unresolved_checkouts"):
+        return "unresolved repository: " + ", ".join(cluster["unresolved_checkouts"])
+    have = {r["repo"] for r in cluster.get("resolved_at") or []}
+    used = set(cluster.get("files", {})) | set(cluster.get("primer", {}))
+    if used - have:
+        return "no resolved_at entry for: " + ", ".join(sorted(used - have))
+    if refs is not None:
+        gone = [co for co in sorted(used) if not any(
+            k in refs for k in (co, co.rstrip("/"), os.path.basename(co.rstrip("/"))))]
+        if gone:
+            return "no ref for: " + ", ".join(gone)
+    return None
+
+
+def pins_v2(cluster: dict) -> dict[str, str]:
+    """``checkout -> commit`` from a v2 cluster's ``resolved_at``."""
+    return {r["repo"]: r["commit"] for r in cluster.get("resolved_at") or []}
 
 
 def plan(table: dict, names: list[str] | None = None, tier: str | None = None,
@@ -614,6 +668,7 @@ class Snapshot:
     date: str
     files: dict[str, str] = dataclasses.field(default_factory=dict)  # path -> blob sha
     missing: dict[str, str] = dataclasses.field(default_factory=dict)  # path -> reason
+    ref_moved_to: str | None = None  # tip of the ref when a pinned commit was read instead
 
 
 def load_refs(path: Path) -> dict[str, str]:
@@ -653,17 +708,30 @@ def _tree_index(root: Path, commit: str) -> dict[str, tuple[str, str, str]]:
     return index
 
 
-def read_snapshot(b: Bundle, ref: str, dest: Path) -> Snapshot:
+def read_snapshot(b: Bundle, ref: str, dest: Path, pin: str | None = None) -> Snapshot:
     """Materialise ``b``'s listed files from ``ref`` into ``dest`` (read-only
     on the checkout). Regular files (modes 100644 / 100755) are written; a
-    symlink, submodule or absent path is recorded as ``missing-at-ref``."""
+    symlink, submodule or absent path is recorded as ``missing-at-ref``.
+
+    ``pin`` (a commit SHA, from a v2 table's ``resolved_at``) is read instead of
+    the ref's current tip; ``Snapshot.ref_moved_to`` then holds the tip when the
+    ref no longer points at ``pin`` (informational, nothing is fetched)."""
     root = b.checkout_path
-    r = subprocess.run(["git", "-C", str(root), "log", "-1", "--format=%H%n%cI", ref, "--"],
-                       capture_output=True, text=True)
-    if r.returncode != 0 or r.stdout.count("\n") < 2:
-        raise BundleError(f"{b.name}: cannot resolve ref {ref!r} in {root}: {r.stderr.strip()}")
-    commit, date = r.stdout.split("\n")[:2]
-    snap = Snapshot(b.name, b.checkout, ref, commit, date)
+
+    def resolve(rev: str) -> tuple[str, str]:
+        r = subprocess.run(["git", "-C", str(root), "log", "-1", "--format=%H%n%cI", rev, "--"],
+                           capture_output=True, text=True)
+        if r.returncode != 0 or r.stdout.count("\n") < 2:
+            raise BundleError(f"{b.name}: cannot resolve {rev!r} in {root}: {r.stderr.strip()}")
+        commit, date = r.stdout.split("\n")[:2]
+        return commit, date
+
+    tip, tip_date = resolve(ref)
+    commit, date = (tip, tip_date) if pin is None else resolve(pin)
+    if pin is not None and commit != pin:
+        raise BundleError(f"{b.name}: pinned commit {pin} resolved to {commit}")
+    snap = Snapshot(b.name, b.checkout, ref, commit, date,
+                    ref_moved_to=tip if tip != commit else None)
     index = _tree_index(root, commit)
     for p in b.paths:
         ent = index.get(p)
@@ -713,7 +781,7 @@ def provenance_header(cluster_name: str, snaps: list[Snapshot]) -> str:
 def pack_cluster_snapshot(cluster: dict, out_dir: Path, refs: dict[str, str],
                           home: Path = HOME, max_tokens: int = DEFAULT_MAX_TOKENS,
                           ah: str = "ah", shapes: tuple[str, ...] = SHAPES,
-                          tmp_parent: Path | None = None) -> dict:
+                          tmp_parent: Path | None = None, v2: bool = False) -> dict:
     """Snapshot counterpart of ``pack_cluster``: reads each checkout's listed
     files at its ref into a temporary tree, packs from there (``ah bundle``
     resolves patterns against the current directory), prepends the provenance
@@ -724,10 +792,15 @@ def pack_cluster_snapshot(cluster: dict, out_dir: Path, refs: dict[str, str],
     if bad:
         raise BundleError(f"unknown shape(s): {bad}")
     planned = plan_cluster(cluster, home, max_tokens)
+    pins = pins_v2(cluster) if v2 else {}
+    if v2:
+        why = packable_v2(cluster, refs)
+        if why:
+            raise BundleError(f"{cluster['name']}: not packable: {why}")
     base = out_dir / cluster["name"]
     base.mkdir(parents=True, exist_ok=True)
     report: dict = {"cluster": cluster["name"], "persona": cluster.get("persona"),
-                    "mode": "snapshot", "generator": GENERATOR_VERSION, "snapshots": {},
+                    "mode": "snapshot-v2" if v2 else "snapshot", "generator": GENERATOR_VERSION, "snapshots": {},
                     "warnings": {b.name: b.warnings for b in planned if b.warnings},
                     "packed": {}, "files": {}, "zip": {}}
     with tempfile.TemporaryDirectory(prefix="genb-snap-", dir=tmp_parent) as tmp:
@@ -735,7 +808,7 @@ def pack_cluster_snapshot(cluster: dict, out_dir: Path, refs: dict[str, str],
         for i, b in enumerate(planned):
             tree = Path(tmp) / str(i)
             tree.mkdir()
-            snap = read_snapshot(b, ref_for(b, refs), tree)
+            snap = read_snapshot(b, ref_for(b, refs), tree, pins.get(b.checkout))
             snaps[b.name] = snap
             bundles.append(dataclasses.replace(
                 b, checkout_path=tree, primer=[p for p in b.primer if p in snap.files],
@@ -743,7 +816,10 @@ def pack_cluster_snapshot(cluster: dict, out_dir: Path, refs: dict[str, str],
             report["snapshots"][b.name] = {
                 "checkout": b.checkout, "ref": snap.ref, "commit": snap.commit,
                 "commit_date": snap.date, "files": len(snap.files),
+                "ref_moved_to": snap.ref_moved_to,
                 "missing_at_ref": snap.missing, "blobs": {p: s[:12] for p, s in snap.files.items()}}
+        report["listing_inconsistent"] = bool(v2 and any(
+            s["missing_at_ref"] for s in report["snapshots"].values()))
         config = base / "bundles.toml"
         config.write_text(render_toml(bundles), encoding="utf-8")
         report["config"] = str(config)
@@ -798,7 +874,7 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("toml", "pack", "check"):
         p = sub.add_parser(name)
         p.add_argument("--cluster", action="append", help="cluster name (repeatable)")
-        p.add_argument("--tier", help="all ready clusters of this tier (A, B, C, S)")
+        p.add_argument("--tier", help="all ready clusters of these tiers (A, B, C, S; comma list)")
         if name == "toml":
             p.add_argument("--out", type=Path, help="write here instead of stdout")
         if name == "pack":
@@ -816,18 +892,26 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "pack":
             rc = 0
             refs = load_refs(args.snapshot_rev) if args.snapshot_rev else None
+            v2 = is_v2(table)
+            if v2 and refs is None:
+                raise BundleError("a v2 table is packed from refs: pass --snapshot-rev")
             for c in select_clusters(table, args.cluster, args.tier):
+                why = packable_v2(c, refs) if v2 else None
+                if why:
+                    print(f"{c['name']}: SKIPPED ({why})")
+                    continue
                 if refs is None:
                     rep = pack_cluster(c, args.out_dir, args.home, args.max_tokens, args.ah)
                 else:
                     rep = pack_cluster_snapshot(
                         c, args.out_dir, refs, args.home, args.max_tokens, args.ah,
-                        tuple(s for s in args.shapes.split(",") if s), args.tmp_dir)
+                        tuple(s for s in args.shapes.split(",") if s), args.tmp_dir, v2)
                 ok = (all(v["verify"]["ok"] for v in rep["packed"].values())
                       and (not rep["zip"] or rep["zip"]["verify"]["ok"]))
                 gone = sum(len(v["missing_at_ref"]) for v in rep.get("snapshots", {}).values())
                 print(f"{c['name']}: {'ok' if ok else 'MISMATCH'}"
-                      + (f" ({gone} missing-at-ref)" if gone else ""))
+                      + (f" ({gone} missing-at-ref)" if gone else "")
+                      + (" LISTING-INCONSISTENT" if rep.get("listing_inconsistent") else ""))
                 rc |= 0 if ok else 1
             return rc
         bundles = plan(table, args.cluster, args.tier, args.home, args.max_tokens)

@@ -507,6 +507,140 @@ class SnapshotMode(unittest.TestCase):
                       (self.tmp / "cli/c1/packed/c1.md").read_text(encoding="utf-8"))
 
 
+class TableV2(unittest.TestCase):
+    """Table v2 (schema spec-review-master-table/2) against a throw-away repo.
+
+    The fixture repository has two commits; ``origin/dev`` points at the second
+    while ``resolved_at`` pins the first, which is what a v2 table does after
+    the mainline moved on. No mocks: real git, real ``ah`` for the packing ones.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="genb-v2-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        make_repo(self.repo, {"a.md": "# A pinned\n", "g.md": "# G\n"})
+        self.first = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+                                    capture_output=True, text=True, check=True).stdout.strip()
+        (self.repo / "a.md").write_text("# A moved\n", encoding="utf-8")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "second")
+        git(self.repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
+        self.refs = {"~/repo": "origin/dev"}
+        self.cl = self.v2cluster()
+
+    def v2cluster(self, **kw) -> dict:
+        c = cluster(files={"~/repo": [["a.md", 1]]}, primer={"~/repo": [["g.md", 1]]},
+                    status="ready", blocked_reason=None, skip_reason=None,
+                    unresolved_checkouts=[], needs_attention=False,
+                    resolved_at=[{"repo": "~/repo", "ref": "origin/dev", "commit": self.first,
+                                  "date": "2026-01-01T00:00:00+00:00"}])
+        c.update(kw)
+        return c
+
+    def test_is_v2(self) -> None:
+        self.assertTrue(g.is_v2({"schema": "spec-review-master-table/2"}))
+        self.assertFalse(g.is_v2({"schema": "spec-review-master-table/1"}))
+        self.assertFalse(g.is_v2({}))
+
+    def test_packable_v2_reasons(self) -> None:
+        self.assertIsNone(g.packable_v2(self.cl, self.refs))
+        self.assertIsNone(g.packable_v2(self.v2cluster(needs_attention=True,
+                                                       attention_reasons=["1 of 2 have no match"])))
+        self.assertIn("blocked: waits", g.packable_v2(self.v2cluster(status="blocked", blocked_reason="waits")))
+        self.assertIn("skip", g.packable_v2(self.v2cluster(status="skip", skip_reason="why")))
+        self.assertIn("unresolved repository: ~/x",
+                      g.packable_v2(self.v2cluster(unresolved_checkouts=["~/x"])))
+        self.assertIn("no resolved_at entry", g.packable_v2(self.v2cluster(resolved_at=[])))
+        self.assertIn("no ref for: ~/repo", g.packable_v2(self.cl, {"~/other": "origin/dev"}))
+        self.assertIsNone(g.packable_v2(self.cl, {"repo": "origin/dev"}))  # basename match
+
+    def test_pins_v2(self) -> None:
+        self.assertEqual(g.pins_v2(self.cl), {"~/repo": self.first})
+        self.assertEqual(g.pins_v2({}), {})
+
+    def test_read_snapshot_pin_beats_moved_ref(self) -> None:
+        (b,) = g.plan_cluster(self.cl, self.tmp)
+        dest = self.tmp / "t1"
+        dest.mkdir()
+        snap = g.read_snapshot(b, "origin/dev", dest, pin=self.first)
+        self.assertEqual(snap.commit, self.first)
+        self.assertEqual((dest / "a.md").read_text(encoding="utf-8"), "# A pinned\n")
+        self.assertNotEqual(snap.ref_moved_to, None)
+        self.assertNotEqual(snap.ref_moved_to, self.first)
+        dest2 = self.tmp / "t2"
+        dest2.mkdir()
+        tip = g.read_snapshot(b, "origin/dev", dest2)  # no pin: the tip
+        self.assertEqual(tip.commit, snap.ref_moved_to)
+        self.assertIsNone(tip.ref_moved_to)
+        with self.assertRaises(g.BundleError):
+            g.read_snapshot(b, "origin/dev", self.tmp / "t3", pin="0" * 40)
+
+    def test_unpackable_cluster_is_refused_by_the_library(self) -> None:
+        with self.assertRaises(g.BundleError):
+            g.pack_cluster_snapshot(self.v2cluster(status="blocked", blocked_reason="x"),
+                                    self.tmp / "o", self.refs, self.tmp, v2=True)
+
+    def test_pack_v2_pinned_and_consistent(self) -> None:
+        if not AH:
+            self.skipTest("ah not installed")
+        rep = g.pack_cluster_snapshot(self.cl, self.tmp / "out", self.refs, self.tmp, ah=AH,
+                                      shapes=("packed",), tmp_parent=self.tmp, v2=True)
+        self.assertEqual(rep["mode"], "snapshot-v2")
+        self.assertFalse(rep["listing_inconsistent"])
+        snap = rep["snapshots"]["c1"]
+        self.assertEqual(snap["commit"], self.first)
+        self.assertIsNotNone(snap["ref_moved_to"])
+        (packed,) = rep["packed"].values()
+        self.assertTrue(packed["verify"]["ok"], packed["verify"])
+        text = (self.tmp / "out/c1/packed/c1.md").read_text(encoding="utf-8")
+        self.assertIn(f"commit: {self.first}", text)
+        self.assertIn("# A pinned", text)
+        self.assertNotIn("# A moved", text)
+
+    def test_listing_inconsistency_is_reported_not_dropped(self) -> None:
+        if not AH:
+            self.skipTest("ah not installed")
+        cl = self.v2cluster(files={"~/repo": [["a.md", 1], ["ghost.md", 1]]})
+        rep = g.pack_cluster_snapshot(cl, self.tmp / "out", self.refs, self.tmp, ah=AH,
+                                      shapes=("packed",), tmp_parent=self.tmp, v2=True)
+        self.assertTrue(rep["listing_inconsistent"])
+        self.assertEqual(list(rep["snapshots"]["c1"]["missing_at_ref"]), ["ghost.md"])
+        text = (self.tmp / "out/c1/packed/c1.md").read_text(encoding="utf-8")
+        self.assertIn(f"{g.MISSING_AT_REF}  ghost.md", text)
+
+    def test_cli_v2_skips_with_reason_and_takes_tier_list(self) -> None:
+        if not AH:
+            self.skipTest("ah not installed")
+        import contextlib
+        import io
+        blocked = self.v2cluster(name="c2", tier="B", status="blocked", blocked_reason="waits")
+        unres = self.v2cluster(name="c3", tier="B", unresolved_checkouts=["~/x"])
+        other = self.v2cluster(name="c4", tier="C")
+        table = self.tmp / "t.json"
+        table.write_text(json.dumps({"schema": "spec-review-master-table/2",
+                                     "clusters": [self.cl, blocked, unres, other]}), encoding="utf-8")
+        refs = self.tmp / "refs.json"
+        refs.write_text(json.dumps(self.refs), encoding="utf-8")
+        argv = ["--table", str(table), "--home", str(self.tmp), "pack", "--tier", "A,B",
+                "--out-dir", str(self.tmp / "cli"), "--shapes", "packed", "--ah", AH,
+                "--tmp-dir", str(self.tmp)]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(g.main(argv + ["--snapshot-rev", str(refs)]), 0)
+        lines = out.getvalue().splitlines()
+        self.assertIn("c1: ok", lines)
+        self.assertTrue(any(l.startswith("c2: SKIPPED") and "waits" in l for l in lines), lines)
+        self.assertTrue(any(l.startswith("c3: SKIPPED") and "unresolved" in l for l in lines), lines)
+        self.assertFalse(any(l.startswith("c4") for l in lines))  # tier C not selected
+        self.assertFalse((self.tmp / "cli/c2").exists())
+        # a v2 table without --snapshot-rev is refused (never a working tree)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(g.main(argv), 2)
+        self.assertIn("--snapshot-rev", err.getvalue())
+
+
 class CommittedTable(unittest.TestCase):
     def test_tier_a_patterns_resolve_in_real_checkouts(self) -> None:
         table = json.loads(g.TABLE.read_text(encoding="utf-8"))
