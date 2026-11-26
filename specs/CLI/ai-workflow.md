@@ -983,7 +983,9 @@ with a message naming the path, the service and the limit when:
 - a file is a zip archive (recognised by its content, not its extension) and
   the service's `accept-zip` is false, or the archive holds more files than its
   `max-zip-entries`;
-- the typed question with `--upload` is longer than 12,000 characters, the
+- the typed question with `--upload` is longer than 12,000 characters (Unicode
+  code points of the question as sent, after surrounding whitespace is
+  trimmed; `ah ask` and the adapters count the same way), the
   length above which the adapters would turn it into an attachment of their own
   (move the long text into a file and upload it).
 

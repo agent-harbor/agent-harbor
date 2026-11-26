@@ -177,6 +177,23 @@ export function codePointLength(text: string): number {
   return count;
 }
 
+/**
+ * Refuse a question too long to be typed next to attachments. The length is
+ * in Unicode code points, the unit `ah ask` uses for the same limit
+ * (`check_upload_question` in `crates/ah-cli/src/ask_upload.rs`), so a question
+ * `ah ask` accepted is never refused here after the browser has started.
+ */
+export function checkAttachedQuestionLength(prompt: string, maxChars: number): void {
+  const chars = codePointLength(prompt);
+  if (chars > maxChars) {
+    throw new ChatError(
+      'ServiceError',
+      `with attachments the question is typed as the message and may be at most ` +
+        `${maxChars} characters; it is ${chars}`,
+    );
+  }
+}
+
 /** The code-point length and UTF-8 SHA-256 of `text`. */
 export function textDigest(text: string): TextDigest {
   return {

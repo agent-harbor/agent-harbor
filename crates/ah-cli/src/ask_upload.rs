@@ -738,6 +738,16 @@ mod tests {
     }
 
     #[test]
+    fn the_question_limit_counts_code_points_of_the_trimmed_text() {
+        // 12,000 emoji: 24,000 UTF-16 units, 12,000 code points, plus the
+        // whitespace that is trimmed off before the question is sent.
+        let emoji = "\u{1F600}".repeat(MAX_UPLOAD_QUESTION_CHARS);
+        check_upload_question(&format!("  {emoji}\n")).unwrap();
+        let over = check_upload_question(&format!("{emoji}x")).unwrap_err().to_string();
+        assert!(over.contains("it is 12001"), "{over}");
+    }
+
+    #[test]
     fn a_question_longer_than_the_paste_threshold_is_refused() {
         check_upload_question(&"q".repeat(MAX_UPLOAD_QUESTION_CHARS)).unwrap();
         let error = check_upload_question(&"q".repeat(MAX_UPLOAD_QUESTION_CHARS + 1)).unwrap_err();

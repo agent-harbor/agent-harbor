@@ -31,6 +31,7 @@ import { join } from 'node:path';
 import { launchTestBrowser } from './test-browser-utils.js';
 import { ChatGptAdapter } from '../chatgpt/index.js';
 import { GeminiAdapter } from '../gemini/index.js';
+import { checkAttachedQuestionLength } from '../attachments.js';
 import type {
   AttachedFileInfo,
   AttachmentSpec,
@@ -345,6 +346,16 @@ test.describe('submitPrompt attaches real files', () => {
     );
     expect(outcome.thrown?.message).toContain('at most 12000 characters');
     expect(await received(page)).toEqual([]);
+  });
+
+  test('the question limit next to attachments counts code points, as ah ask does', () => {
+    // 6,001 emoji are 12,002 UTF-16 units but 6,001 code points: within the
+    // 12,000 limit, as \`ah ask\` counts it.
+    expect(() => checkAttachedQuestionLength('\u{1F600}'.repeat(6001), 12000)).not.toThrow();
+    expect(() => checkAttachedQuestionLength('\u{1F600}'.repeat(12000), 12000)).not.toThrow();
+    expect(() => checkAttachedQuestionLength('\u{1F600}'.repeat(12001), 12000)).toThrow(
+      'it is 12001',
+    );
   });
 
   test('Gemini: three separate files are dropped unchanged, then the question is sent', async () => {

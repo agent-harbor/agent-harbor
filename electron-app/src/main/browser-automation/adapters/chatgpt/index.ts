@@ -38,6 +38,7 @@ import {
 import {
   DEFAULT_ATTACH_CONFIRM_TIMEOUT_MS,
   attachmentsNotShown,
+  checkAttachedQuestionLength,
   countAttachmentNames,
   filePayloads,
   loadAttachments,
@@ -760,13 +761,7 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
     // What is about to be sent, reported just before the send (`-v` logs).
     let delivery: DeliveryRecord = { attachments: [], message: textDigest(prompt) };
     if (options?.attachments && options.attachments.length > 0) {
-      if (prompt.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
-        throw new ChatError(
-          'ServiceError',
-          `with attachments the question is typed as the message and may be at most ` +
-            `${ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD} characters; it is ${prompt.length}`,
-        );
-      }
+      checkAttachedQuestionLength(prompt, ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD);
       const files = await loadAttachments(options.attachments);
       await this.attachFiles(
         frame,
