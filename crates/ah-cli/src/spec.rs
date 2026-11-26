@@ -2119,6 +2119,7 @@ impl SpecRefineArgs {
 
         let modality = self.resolve_review_modality();
         let query_config = QueryConfig {
+            uploads: Vec::new(),
             timeout_secs: self.review_timeout_secs(&research_config),
             stream: research_config.stream_enabled(),
             deep_research: modality.deep_research(),
@@ -2957,6 +2958,7 @@ impl SpecRefineArgs {
 
         let modality = self.resolve_review_modality();
         let query_config = QueryConfig {
+            uploads: Vec::new(),
             timeout_secs: self.review_timeout_secs(&research_config),
             stream: research_config.stream_enabled(),
             deep_research: modality.deep_research(),
@@ -9317,6 +9319,7 @@ write-off transition.\n";
 
     fn test_query_config() -> QueryConfig {
         QueryConfig {
+            uploads: Vec::new(),
             timeout_secs: 1,
             stream: false,
             deep_research: true,

@@ -1,0 +1,574 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Real file attachments for `ah ask --upload` (Proposed:
+//! `specs/CLI/ai-workflow.md` § "Planned Changes: Real File Attachments and
+//! Truthful Timeouts for `ah ask`").
+//!
+//! Everything here runs before any service is contacted, so a request that a
+//! service would refuse, clip or silently drop is refused locally with a
+//! message naming the file, the service and the limit:
+//!
+//! - [`inspect_uploads`] checks that each path is a non-empty regular file,
+//!   hashes it, and recognises a zip archive by its content (not its
+//!   extension), counting the files inside it.
+//! - [`check_upload_limits`] holds the set to one service's
+//!   [`UploadLimits`] (config values with documented defaults, never
+//!   constants here).
+//! - [`check_upload_question`] keeps the typed question short enough that an
+//!   adapter never turns it into an attachment of its own.
+//! - [`verify_attached`] compares what the automation host reports it attached
+//!   with what was asked for, so the run's output records exactly what the
+//!   reviewer was given.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use ah_config_types::ask::UploadLimits;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Longest question that may be typed alongside `--upload`, in characters.
+///
+/// Both browser adapters turn a longer message into an attachment of their own
+/// (`LARGE_PROMPT_PASTE_THRESHOLD` in
+/// `electron-app/src/main/browser-automation/adapters/{chatgpt,gemini}/index.ts`),
+/// which would change the set of files the caller asked for.
+pub(crate) const MAX_UPLOAD_QUESTION_CHARS: usize = 12_000;
+
+/// The services whose browser adapters can attach files.
+pub(crate) const UPLOAD_SERVICES: &[&str] = &["chatgpt", "gemini"];
+
+/// One file `ah ask --upload` will attach, as inspected before submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UploadFile {
+    /// Absolute path the automation host reads the bytes from.
+    pub(crate) path: PathBuf,
+    /// The file name the service shows (the path's last component).
+    pub(crate) name: String,
+    /// Size in bytes.
+    pub(crate) bytes: u64,
+    /// Lowercase hex SHA-256 of the content.
+    pub(crate) sha256: String,
+    /// Files inside the archive, when the content is a zip archive.
+    pub(crate) zip_entries: Option<usize>,
+}
+
+/// One file the automation host reports it attached, computed from the bytes
+/// it sent (the `attachments` of the `submitResearchBrief` response).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AttachedFile {
+    pub(crate) name: String,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: String,
+}
+
+impl From<&UploadFile> for AttachedFile {
+    fn from(file: &UploadFile) -> Self {
+        AttachedFile {
+            name: file.name.clone(),
+            bytes: file.bytes,
+            sha256: file.sha256.clone(),
+        }
+    }
+}
+
+/// Inspect every `--upload` path: an existing, non-empty regular file
+/// (symbolic links are followed), with a unique file name.
+///
+/// # Errors
+///
+/// A message naming the path when it is missing, not a regular file (a
+/// directory, a device, a socket), empty or unreadable, when two paths share a
+/// file name (the service would show two indistinguishable attachments), or
+/// when a zip archive's directory cannot be read.
+pub(crate) fn inspect_uploads(paths: &[PathBuf]) -> Result<Vec<UploadFile>> {
+    let mut files: Vec<UploadFile> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let file = inspect_upload(path)?;
+        if let Some(other) = files.iter().find(|f| f.name == file.name) {
+            bail!(
+                "--upload {} and --upload {} have the same file name {:?}; the service would show \
+                 two attachments it cannot tell apart. Rename one.",
+                other.path.display(),
+                file.path.display(),
+                file.name
+            );
+        }
+        files.push(file);
+    }
+    Ok(files)
+}
+
+fn inspect_upload(path: &Path) -> Result<UploadFile> {
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("--upload {}: cannot read the file", path.display()))?;
+    if metadata.is_dir() {
+        bail!(
+            "--upload {} is a directory; attach its files one by one, or pack them into a zip",
+            path.display()
+        );
+    }
+    if !metadata.is_file() {
+        bail!("--upload {} is not a regular file", path.display());
+    }
+    if metadata.len() == 0 {
+        bail!("--upload {} is empty", path.display());
+    }
+    let absolute = std::fs::canonicalize(path)
+        .with_context(|| format!("--upload {}: cannot resolve the path", path.display()))?;
+    let name = absolute
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .with_context(|| format!("--upload {}: the file name is not UTF-8", path.display()))?;
+
+    let mut file = File::open(&absolute)
+        .with_context(|| format!("--upload {}: cannot open the file", path.display()))?;
+    let (bytes, sha256, starts_like_zip) = hash_file(&mut file)
+        .with_context(|| format!("--upload {}: cannot read the file", path.display()))?;
+    let zip_entries = if starts_like_zip {
+        Some(zip_file_entry_count(&mut file).with_context(|| {
+            format!(
+                "--upload {} looks like a zip archive, but its directory cannot be read",
+                path.display()
+            )
+        })?)
+    } else {
+        None
+    };
+    Ok(UploadFile {
+        path: absolute,
+        name,
+        bytes,
+        sha256,
+        zip_entries,
+    })
+}
+
+/// Stream `file` through SHA-256. Returns its size, the hex digest, and
+/// whether it begins with a zip local-file or empty-archive signature.
+fn hash_file(file: &mut File) -> std::io::Result<(u64, String, bool)> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    let mut total: u64 = 0;
+    let mut head: Vec<u8> = Vec::with_capacity(4);
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        if head.len() < 4 {
+            let need = (4 - head.len()).min(read);
+            head.extend_from_slice(&buffer[..need]);
+        }
+        hasher.update(&buffer[..read]);
+        total += read as u64;
+    }
+    // https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT
+    // § 4.3.7 (local file header) and § 4.3.16 (end of central directory).
+    let starts_like_zip = head == b"PK\x03\x04" || head == b"PK\x05\x06";
+    Ok((total, hex::encode(hasher.finalize()), starts_like_zip))
+}
+
+/// The number of files (entries whose name does not end in `/`) a zip
+/// archive's central directory lists.
+///
+/// Reads the end-of-central-directory record (APPNOTE.TXT § 4.3.16) from the
+/// last 64 KiB + 22 bytes, then walks the central directory headers
+/// (§ 4.3.12). A Zip64 archive (§ 4.3.14) is refused rather than guessed at.
+fn zip_file_entry_count<R: Read + Seek>(reader: &mut R) -> Result<usize> {
+    const EOCD_SIGNATURE: &[u8; 4] = b"PK\x05\x06";
+    const CENTRAL_SIGNATURE: &[u8; 4] = b"PK\x01\x02";
+    const EOCD_MIN: u64 = 22;
+    const MAX_COMMENT: u64 = 0xFFFF;
+
+    let len = reader.seek(SeekFrom::End(0))?;
+    if len < EOCD_MIN {
+        bail!("too short to hold an end-of-central-directory record");
+    }
+    let tail_len = len.min(EOCD_MIN + MAX_COMMENT);
+    reader.seek(SeekFrom::Start(len - tail_len))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    reader.read_exact(&mut tail)?;
+    let eocd_at = (0..=tail.len() - EOCD_MIN as usize)
+        .rev()
+        .find(|&i| &tail[i..i + 4] == EOCD_SIGNATURE)
+        .context("no end-of-central-directory record")?;
+    let eocd = &tail[eocd_at..];
+    let le16 = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let le32 = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let total_entries = le16(eocd, 10);
+    let directory_size = le32(eocd, 12);
+    let directory_offset = le32(eocd, 16);
+    if total_entries == 0xFFFF || directory_size == 0xFFFF_FFFF || directory_offset == 0xFFFF_FFFF {
+        bail!("a Zip64 archive, whose entries this check does not count");
+    }
+    if u64::from(directory_offset) + u64::from(directory_size) > len {
+        bail!("the central directory lies outside the file");
+    }
+    reader.seek(SeekFrom::Start(u64::from(directory_offset)))?;
+    let mut directory = vec![0u8; directory_size as usize];
+    reader.read_exact(&mut directory)?;
+
+    let mut files = 0usize;
+    let mut at = 0usize;
+    for _ in 0..total_entries {
+        if at + 46 > directory.len() || &directory[at..at + 4] != CENTRAL_SIGNATURE {
+            bail!("a central directory header is malformed");
+        }
+        let name_len = le16(&directory, at + 28) as usize;
+        let extra_len = le16(&directory, at + 30) as usize;
+        let comment_len = le16(&directory, at + 32) as usize;
+        let name_end = at + 46 + name_len;
+        if name_end > directory.len() {
+            bail!("a central directory file name runs past the directory");
+        }
+        if !directory[at + 46..name_end].ends_with(b"/") {
+            files += 1;
+        }
+        at = name_end + extra_len + comment_len;
+    }
+    Ok(files)
+}
+
+/// Hold `files` to `service`'s limits.
+///
+/// # Errors
+///
+/// A message naming the service, the limit, its config key and the file when a
+/// count or size limit would be exceeded, or when a zip archive is refused.
+pub(crate) fn check_upload_limits(
+    service: &str,
+    files: &[UploadFile],
+    limits: &UploadLimits,
+) -> Result<()> {
+    let key = |name: &str| format!("[ask.upload-limits.{service}] {name}");
+    if let Some(max) = limits.max_files {
+        if files.len() > max {
+            bail!(
+                "{service} takes at most {max} attached files per message ({}); {} were given",
+                key("max-files"),
+                files.len()
+            );
+        }
+    }
+    let mut total: u64 = 0;
+    for file in files {
+        if let Some(max) = limits.max_file_bytes {
+            if file.bytes > max {
+                bail!(
+                    "--upload {} is {} bytes; {service} takes at most {max} bytes per file ({})",
+                    file.path.display(),
+                    file.bytes,
+                    key("max-file-bytes")
+                );
+            }
+        }
+        if let Some(entries) = file.zip_entries {
+            if limits.accept_zip != Some(true) {
+                bail!(
+                    "--upload {} is a zip archive, and {service} is not configured to take one \
+                     ({} is false). Attach the files separately, or set it to true to try.",
+                    file.path.display(),
+                    key("accept-zip")
+                );
+            }
+            if let Some(max) = limits.max_zip_entries {
+                if entries > max {
+                    bail!(
+                        "--upload {} holds {entries} files; {service} takes a zip of at most {max} \
+                         files ({})",
+                        file.path.display(),
+                        key("max-zip-entries")
+                    );
+                }
+            }
+        }
+        total = total.saturating_add(file.bytes);
+    }
+    if let Some(max) = limits.max_total_bytes {
+        if total > max {
+            bail!(
+                "the attached files total {total} bytes; {service} takes at most {max} bytes per \
+                 message ({})",
+                key("max-total-bytes")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a question too long to be typed as the message next to uploads.
+///
+/// # Errors
+///
+/// When `question` is longer than [`MAX_UPLOAD_QUESTION_CHARS`] characters.
+pub(crate) fn check_upload_question(question: &str) -> Result<()> {
+    let chars = question.trim().chars().count();
+    if chars > MAX_UPLOAD_QUESTION_CHARS {
+        bail!(
+            "with --upload the question is typed as the message and may be at most \
+             {MAX_UPLOAD_QUESTION_CHARS} characters; it is {chars}. Put the long text in a file \
+             and --upload it."
+        );
+    }
+    Ok(())
+}
+
+/// Check that the host attached exactly the files that were asked for, in
+/// order, with the same sizes and digests.
+///
+/// # Errors
+///
+/// A message listing both sides when they differ in any way.
+pub(crate) fn verify_attached(
+    service: &str,
+    sent: &[UploadFile],
+    attached: &[AttachedFile],
+) -> Result<()> {
+    let expected: Vec<AttachedFile> = sent.iter().map(AttachedFile::from).collect();
+    if expected != attached {
+        bail!(
+            "{service}: the automation host reported attaching {attached:?}, but {expected:?} was \
+             asked for; the answer cannot be tied to what the reviewer was given"
+        );
+    }
+    Ok(())
+}
+
+/// One stderr line per attached file, so a text-mode run records what the
+/// reviewer was given.
+pub(crate) fn attached_lines(service: &str, files: &[UploadFile]) -> Vec<String> {
+    files
+        .iter()
+        .map(|f| {
+            format!(
+                "Attached [{service}]: {} ({} bytes, sha256 {})",
+                f.name, f.bytes, f.sha256
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A stored (uncompressed) zip archive of `entries`, written to the
+    /// layout of APPNOTE.TXT §§ 4.3.7, 4.3.12 and 4.3.16. CRCs are left zero:
+    /// the count reads only the directory.
+    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = out.len() as u32;
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // version, flags, method, time, date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // made by, needed, flags, method, time, date
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // extra, comment, disk, int attr, ext attr
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let directory_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&directory_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn gemini() -> UploadLimits {
+        UploadLimits::builtin_for("gemini").unwrap()
+    }
+
+    fn chatgpt() -> UploadLimits {
+        UploadLimits::builtin_for("chatgpt").unwrap()
+    }
+
+    #[test]
+    fn a_regular_file_is_inspected_with_its_name_size_and_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "spec.md", b"hello");
+        let files = inspect_uploads(&[path]).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "spec.md");
+        assert_eq!(files[0].bytes, 5);
+        // sha256("hello")
+        assert_eq!(
+            files[0].sha256,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(files[0].zip_entries, None);
+        assert!(files[0].path.is_absolute());
+    }
+
+    #[test]
+    fn a_directory_a_missing_path_and_an_empty_file_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = inspect_uploads(&[dir.path().to_path_buf()]).unwrap_err().to_string();
+        assert!(directory.contains("is a directory"), "{directory}");
+        let missing = inspect_uploads(&[dir.path().join("absent.md")]).unwrap_err().to_string();
+        assert!(missing.contains("cannot read the file"), "{missing}");
+        let empty = write(dir.path(), "empty.md", b"");
+        let empty = inspect_uploads(&[empty]).unwrap_err().to_string();
+        assert!(empty.contains("is empty"), "{empty}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_to_a_file_attaches_the_target_under_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = write(dir.path(), "real.md", b"text");
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let files = inspect_uploads(&[link]).unwrap();
+        assert_eq!(files[0].name, "real.md");
+        assert_eq!(files[0].bytes, 4);
+    }
+
+    #[test]
+    fn two_files_with_one_name_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        std::fs::create_dir(dir.path().join("b")).unwrap();
+        let first = write(&dir.path().join("a"), "x.md", b"1");
+        let second = write(&dir.path().join("b"), "x.md", b"2");
+        let error = inspect_uploads(&[first, second]).unwrap_err().to_string();
+        assert!(error.contains("same file name"), "{error}");
+    }
+
+    #[test]
+    fn a_zip_is_recognised_by_content_and_its_files_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = zip_bytes(&[("a.md", b"A"), ("docs/", b""), ("docs/b.md", b"BB")]);
+        // The extension says nothing: the content decides.
+        let path = write(dir.path(), "bundle.bin", &bytes);
+        let files = inspect_uploads(&[path]).unwrap();
+        assert_eq!(files[0].zip_entries, Some(2));
+        let plain = write(dir.path(), "notes.zip", b"not an archive");
+        assert_eq!(inspect_uploads(&[plain]).unwrap()[0].zip_entries, None);
+    }
+
+    #[test]
+    fn a_truncated_zip_is_refused_rather_than_counted() {
+        let mut bytes = zip_bytes(&[("a.md", b"A")]);
+        bytes.truncate(bytes.len() - 10);
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "broken.zip", &bytes);
+        let error = format!("{:#}", inspect_uploads(&[path]).unwrap_err());
+        assert!(error.contains("directory cannot be read"), "{error}");
+        assert!(zip_file_entry_count(&mut Cursor::new(b"PK\x03\x04".to_vec())).is_err());
+    }
+
+    fn upload(name: &str, bytes: u64, zip_entries: Option<usize>) -> UploadFile {
+        UploadFile {
+            path: PathBuf::from(format!("/tmp/{name}")),
+            name: name.to_string(),
+            bytes,
+            sha256: "00".to_string(),
+            zip_entries,
+        }
+    }
+
+    #[test]
+    fn files_within_the_limits_pass() {
+        let files: Vec<_> = (0..10).map(|i| upload(&format!("{i}.md"), 1000, None)).collect();
+        check_upload_limits("gemini", &files, &gemini()).unwrap();
+        check_upload_limits("gemini", &[upload("b.zip", 10, Some(10))], &gemini()).unwrap();
+    }
+
+    #[test]
+    fn one_file_over_the_count_is_refused_with_its_config_key() {
+        let files: Vec<_> = (0..11).map(|i| upload(&format!("{i}.md"), 1, None)).collect();
+        let error = check_upload_limits("gemini", &files, &gemini()).unwrap_err().to_string();
+        assert!(error.contains("at most 10 attached files"), "{error}");
+        assert!(
+            error.contains("[ask.upload-limits.gemini] max-files"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn one_byte_over_the_file_size_is_refused() {
+        let error =
+            check_upload_limits("gemini", &[upload("big.md", 100_000_001, None)], &gemini())
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("max-file-bytes"), "{error}");
+        check_upload_limits("gemini", &[upload("big.md", 100_000_000, None)], &gemini()).unwrap();
+    }
+
+    #[test]
+    fn the_total_is_held_to_max_total_bytes_when_configured() {
+        let limits = UploadLimits {
+            max_total_bytes: Some(10),
+            ..gemini()
+        };
+        let files = [upload("a.md", 6, None), upload("b.md", 5, None)];
+        let error = check_upload_limits("gemini", &files, &limits).unwrap_err().to_string();
+        assert!(error.contains("total 11 bytes"), "{error}");
+    }
+
+    #[test]
+    fn a_zip_is_refused_where_accept_zip_is_false_and_over_its_entry_count() {
+        let error = check_upload_limits("chatgpt", &[upload("b.zip", 10, Some(1))], &chatgpt())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("[ask.upload-limits.chatgpt] accept-zip"),
+            "{error}"
+        );
+        let error = check_upload_limits("gemini", &[upload("b.zip", 10, Some(11))], &gemini())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("max-zip-entries"), "{error}");
+    }
+
+    #[test]
+    fn a_question_longer_than_the_paste_threshold_is_refused() {
+        check_upload_question(&"q".repeat(MAX_UPLOAD_QUESTION_CHARS)).unwrap();
+        let error = check_upload_question(&"q".repeat(MAX_UPLOAD_QUESTION_CHARS + 1)).unwrap_err();
+        assert!(error.to_string().contains("--upload it"), "{error}");
+    }
+
+    #[test]
+    fn an_attachment_report_that_differs_from_the_request_is_refused() {
+        let sent = [upload("a.md", 3, None), upload("b.md", 4, None)];
+        let same: Vec<AttachedFile> = sent.iter().map(AttachedFile::from).collect();
+        verify_attached("gemini", &sent, &same).unwrap();
+        // A dropped file, a changed size and a reordering are each refused.
+        assert!(verify_attached("gemini", &sent, &same[..1]).is_err());
+        let mut resized = same.clone();
+        resized[1].bytes = 5;
+        assert!(verify_attached("gemini", &sent, &resized).is_err());
+        let reversed: Vec<_> = same.iter().rev().cloned().collect();
+        assert!(verify_attached("gemini", &sent, &reversed).is_err());
+    }
+}

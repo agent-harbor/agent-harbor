@@ -11,7 +11,7 @@
 use crate::cloud_coding::{ChatService, ProviderResult};
 use crate::config::Config;
 use crate::parallel_query::{self, QueryConfig, render_filename_template};
-use crate::provider_discovery::{self, SelectionMode};
+use crate::provider_discovery::{self, Provider, SelectionMode};
 use ah_config_types::ask::{AskConfig, ThinkingLevel};
 use ah_config_types::research::ResearchConfig;
 use anyhow::{Context, Result};
@@ -90,7 +90,8 @@ pub struct AskArgs {
     #[arg(long, value_name = "FILE")]
     pub prompt_file: Option<std::path::PathBuf>,
 
-    /// Attach one or more files as context prepended before the question.
+    /// Prepend the text of one or more UTF-8 files to the question (use
+    /// `--upload` to attach a file).
     #[arg(
         short = 'f',
         long = "file",
@@ -98,6 +99,12 @@ pub struct AskArgs {
         value_name = "FILE"
     )]
     pub files: Vec<std::path::PathBuf>,
+
+    /// Attach FILE to the message as a real file attachment, unchanged
+    /// (repeatable). Only chatgpt and gemini take uploads; the count, size and
+    /// zip limits come from `[ask.upload-limits.<service>]`.
+    #[arg(long = "upload", value_name = "FILE")]
+    pub uploads: Vec<std::path::PathBuf>,
 
     /// Use a specific chat service, skipping auto-selection.
     #[arg(long, value_name = "SERVICE")]
@@ -321,6 +328,21 @@ impl AskArgs {
             bundle_sections.join("\n\n---\n\n")
         };
 
+        // Inspect `--upload` files before any service is contacted: a bad path,
+        // a refused shape or an over-long question fails here, loudly.
+        let uploads = if self.uploads.is_empty() {
+            Vec::new()
+        } else {
+            if self.deep_research {
+                anyhow::bail!(
+                    "--upload cannot be combined with --deep-research: the deep-research path \
+                     attaches no files"
+                );
+            }
+            crate::ask_upload::check_upload_question(&question)?;
+            crate::ask_upload::inspect_uploads(&self.uploads)?
+        };
+
         // Resolve thinking level (deep-research defaults to deep-think). This
         // selects the browser adapter's reasoning mode (e.g. deep-think →
         // ChatGPT "Pro Extended") on every query.
@@ -414,6 +436,26 @@ impl AskArgs {
             "Selected providers"
         );
 
+        if !uploads.is_empty() {
+            let (services, agents): (Vec<String>, Vec<String>) = (
+                providers
+                    .iter()
+                    .filter_map(|p| match p {
+                        Provider::ChatService { service, .. } => Some(service.to_provider_string()),
+                        Provider::Agent { .. } => None,
+                    })
+                    .collect(),
+                providers
+                    .iter()
+                    .filter_map(|p| match p {
+                        Provider::Agent { name } => Some(name.clone()),
+                        Provider::ChatService { .. } => None,
+                    })
+                    .collect(),
+            );
+            check_uploads_for_providers(&services, &agents, &uploads, &ask_config)?;
+        }
+
         // Resolve conversation continuation. Default (neither flag) starts a
         // fresh chat, preserving backward compatibility. `--session <ID>`
         // targets a specific thread; `--continue-session` continues the most
@@ -448,6 +490,7 @@ impl AskArgs {
 
         // Query providers
         let query_config = QueryConfig {
+            uploads: uploads.clone(),
             timeout_secs: timeout,
             stream,
             deep_research,
@@ -473,11 +516,22 @@ impl AskArgs {
             }
         }
 
+        // Record what each answering service was given. A successful result
+        // with uploads has passed `verify_attached`, so the inspected list is
+        // exactly what the host reported attaching.
+        if !uploads.is_empty() {
+            for result in results.iter().filter(|r| r.error.is_none()) {
+                for line in crate::ask_upload::attached_lines(&result.provider, &uploads) {
+                    eprintln!("{line}");
+                }
+            }
+        }
+
         // Handle output
         if self.should_write_files() {
             self.write_output_files(&results, &research_config)?;
         } else if self.json {
-            self.output_json(&question, &results)?;
+            self.output_json(&question, &results, &uploads)?;
         } else if let Some(ref output_path) = self.output {
             // Single --output file
             if let Some(result) = results.first() {
@@ -546,8 +600,7 @@ impl AskArgs {
         let mut sections: Vec<String> = Vec::new();
 
         for path in &self.files {
-            let content = std::fs::read_to_string(path)
-                .with_context(|| format!("Failed to read attached file: {}", path.display()))?;
+            let content = read_text_attachment(path)?;
             if content.trim().is_empty() {
                 anyhow::bail!("Attached file is empty: {}", path.display());
             }
@@ -721,23 +774,94 @@ impl AskArgs {
 
     /// Output results in JSON format.
     #[allow(clippy::disallowed_methods)]
-    fn output_json(&self, question: &str, results: &[ProviderResult]) -> Result<()> {
-        let json = serde_json::json!({
-            "question": question,
-            "results": results.iter().map(|r| {
-                serde_json::json!({
-                    "provider": r.provider,
-                    "content": r.content,
-                    "model": r.model,
-                    "duration_ms": r.duration_ms,
-                    "error": r.error,
-                    "conversation_id": r.conversation_id,
-                })
-            }).collect::<Vec<_>>()
-        });
-        println!("{}", serde_json::to_string_pretty(&json)?);
+    fn output_json(
+        &self,
+        question: &str,
+        results: &[ProviderResult],
+        uploads: &[crate::ask_upload::UploadFile],
+    ) -> Result<()> {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&results_json(question, results, uploads))?
+        );
         Ok(())
     }
+}
+
+/// The `--json` document: one entry per provider. With `--upload`, each
+/// successful entry records the files it was given as `attachments`
+/// (`name`, `bytes`, `sha256`); a failed one records none, because nothing it
+/// returned can be tied to them.
+fn results_json(
+    question: &str,
+    results: &[ProviderResult],
+    uploads: &[crate::ask_upload::UploadFile],
+) -> serde_json::Value {
+    serde_json::json!({
+        "question": question,
+        "results": results.iter().map(|r| {
+            let attachments: Vec<crate::ask_upload::AttachedFile> = if r.error.is_none() {
+                uploads.iter().map(crate::ask_upload::AttachedFile::from).collect()
+            } else {
+                Vec::new()
+            };
+            serde_json::json!({
+                "provider": r.provider,
+                "content": r.content,
+                "model": r.model,
+                "duration_ms": r.duration_ms,
+                "error": r.error,
+                "conversation_id": r.conversation_id,
+                "attachments": attachments,
+            })
+        }).collect::<Vec<_>>()
+    })
+}
+
+/// Read a `-f` file as text. A file that is not UTF-8 is refused, never
+/// re-encoded or concatenated as bytes: `--upload` is how a binary file or an
+/// archive is sent.
+fn read_text_attachment(path: &std::path::Path) -> Result<String> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("Failed to read attached file: {}", path.display()))?;
+    String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "-f {} is not UTF-8 text; -f pastes text into the question. Use --upload {} to \
+             attach it as a file.",
+            path.display(),
+            path.display()
+        )
+    })
+}
+
+/// Refuse `--upload` for any selected provider that cannot take it, and hold
+/// the files to each chat service's limits.
+///
+/// `services` are the selected browser chat services by provider name,
+/// `agents` the selected local agent CLIs.
+fn check_uploads_for_providers(
+    services: &[String],
+    agents: &[String],
+    uploads: &[crate::ask_upload::UploadFile],
+    ask_config: &AskConfig,
+) -> Result<()> {
+    if let Some(agent) = agents.first() {
+        anyhow::bail!(
+            "--upload attaches files through a browser chat service; the local agent {agent} \
+             cannot take it (services that can: {})",
+            crate::ask_upload::UPLOAD_SERVICES.join(", ")
+        );
+    }
+    for service in services {
+        let Some(limits) = ask_config.upload_limits_for(service) else {
+            anyhow::bail!(
+                "--upload is not supported for {service} (services that take uploads: {})",
+                crate::ask_upload::UPLOAD_SERVICES.join(", ")
+            );
+        };
+        crate::ask_upload::check_upload_limits(service, uploads, &limits)?;
+    }
+    Ok(())
 }
 
 /// Capitalize the first letter of a string.
@@ -843,6 +967,93 @@ mod tests {
         let mut full = vec!["ah-ask"];
         full.extend_from_slice(argv);
         AskHarness::try_parse_from(full).expect("the ask flags must parse").ask
+    }
+
+    #[test]
+    fn upload_is_repeatable_and_separate_from_the_text_file_flag() {
+        let args = parse(&["--upload", "a.md", "--upload", "b.zip", "-f", "c.md", "Q"]);
+        assert_eq!(
+            args.uploads,
+            vec![
+                std::path::PathBuf::from("a.md"),
+                std::path::PathBuf::from("b.zip")
+            ]
+        );
+        assert_eq!(args.files, vec![std::path::PathBuf::from("c.md")]);
+    }
+
+    #[test]
+    fn a_non_utf8_text_file_is_refused_and_pointed_at_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("bundle.zip");
+        std::fs::write(&binary, [b'P', b'K', 3, 4, 0xff, 0xfe, 0x00]).unwrap();
+        let error = read_text_attachment(&binary).unwrap_err().to_string();
+        assert!(error.contains("is not UTF-8 text"), "{error}");
+        assert!(error.contains("--upload"), "{error}");
+        let text = dir.path().join("notes.md");
+        std::fs::write(&text, "plain text").unwrap();
+        assert_eq!(read_text_attachment(&text).unwrap(), "plain text");
+    }
+
+    fn uploaded(name: &str, zip_entries: Option<usize>) -> crate::ask_upload::UploadFile {
+        crate::ask_upload::UploadFile {
+            path: std::path::PathBuf::from(format!("/tmp/{name}")),
+            name: name.to_string(),
+            bytes: 10,
+            sha256: "ab".to_string(),
+            zip_entries,
+        }
+    }
+
+    #[test]
+    fn uploads_go_only_to_services_that_take_them_within_their_limits() {
+        let config = AskConfig::default();
+        let files = [uploaded("a.md", None), uploaded("b.md", None)];
+        let services = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        check_uploads_for_providers(&services(&["chatgpt", "gemini"]), &[], &files, &config)
+            .unwrap();
+
+        let agent = check_uploads_for_providers(&[], &services(&["codex"]), &files, &config)
+            .unwrap_err()
+            .to_string();
+        assert!(agent.contains("local agent codex"), "{agent}");
+        let claude = check_uploads_for_providers(&services(&["claude"]), &[], &files, &config)
+            .unwrap_err()
+            .to_string();
+        assert!(claude.contains("not supported for claude"), "{claude}");
+        // One service of a fan-out that cannot take a zip refuses the whole run.
+        let zip = [uploaded("bundle.zip", Some(3))];
+        let refused =
+            check_uploads_for_providers(&services(&["gemini", "chatgpt"]), &[], &zip, &config)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            refused.contains("[ask.upload-limits.chatgpt] accept-zip"),
+            "{refused}"
+        );
+        check_uploads_for_providers(&services(&["gemini"]), &[], &zip, &config).unwrap();
+    }
+
+    #[test]
+    fn the_json_output_records_attachments_on_successful_results_only() {
+        let ok = ProviderResult {
+            provider: "gemini".to_string(),
+            content: "answer".to_string(),
+            ..Default::default()
+        };
+        let failed = ProviderResult {
+            provider: "chatgpt".to_string(),
+            error: Some("timed out".to_string()),
+            ..Default::default()
+        };
+        let json = results_json("Q", &[ok, failed], &[uploaded("a.md", None)]);
+        assert_eq!(
+            json["results"][0]["attachments"],
+            serde_json::json!([{"name": "a.md", "bytes": 10, "sha256": "ab"}])
+        );
+        assert_eq!(json["results"][1]["attachments"], serde_json::json!([]));
+        let none = results_json("Q", &[ProviderResult::default()], &[]);
+        assert_eq!(none["results"][0]["attachments"], serde_json::json!([]));
     }
 
     #[test]

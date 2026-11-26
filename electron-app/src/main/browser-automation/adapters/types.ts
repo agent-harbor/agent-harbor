@@ -334,6 +334,32 @@ export interface SubmitOptions {
   mode?: string;
   /** Hint that this is a deep research query — use longer stability threshold */
   deepResearch?: boolean;
+  /**
+   * Files to attach to the message as real attachments, unchanged
+   * (`ah ask --upload`). The adapter attaches every one, waits until each name
+   * shows as an attachment, and only then types and sends the prompt; if one
+   * does not show, the submit fails and nothing is sent. Adapters without an
+   * upload path refuse a non-empty list.
+   */
+  attachments?: AttachmentSpec[];
+  /** How long to wait for every attachment to show (default 120000 ms). */
+  attachConfirmTimeoutMs?: number;
+}
+
+/** One file to attach (`SubmitOptions.attachments`). */
+export interface AttachmentSpec {
+  /** Absolute path of the file to read. */
+  path: string;
+  /** The file name the service shows. */
+  name: string;
+}
+
+/** One file an adapter attached, computed from the bytes it sent. */
+export interface AttachedFileInfo {
+  name: string;
+  bytes: number;
+  /** Lowercase hex SHA-256 of the bytes sent. */
+  sha256: string;
 }
 
 /**
@@ -483,6 +509,11 @@ export interface StreamCompletedEvent {
    * ignore the accumulated deltas.
    */
   content?: string;
+  /**
+   * The files attached to the message (`SubmitOptions.attachments`), in the
+   * order given, as the adapter sent them. Absent when none were requested.
+   */
+  attachments?: AttachedFileInfo[];
 }
 
 /**

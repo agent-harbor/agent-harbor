@@ -58,7 +58,18 @@ import {
   type LoginStatus,
   type VerifyLoginOptions,
   type DeepResearchOptions,
+  type AttachedFileInfo,
 } from '../types.js';
+import { createHash } from 'node:crypto';
+import {
+  DEFAULT_ATTACH_CONFIRM_TIMEOUT_MS,
+  attachmentsNotShown,
+  countAttachmentNames,
+  filePayloads,
+  loadAttachments,
+  waitForAttachmentNames,
+  type LoadedAttachment,
+} from '../attachments.js';
 import {
   geminiSelectors,
   geminiAuthSelectors,
@@ -717,170 +728,217 @@ export class GeminiAdapter
   };
 
   /**
-   * Upload a large buffer to Gemini as a real file attachment. Gemini does not
-   * reliably convert a synthetic paste into an attachment, so we write the text
-   * to a temp `.md` file and drive the composer's "Upload & tools" → "Upload
-   * files" picker (intercepting the file chooser, or setting the hidden
-   * `<input type=file>` directly), then wait for the attachment chip to settle.
+   * Upload a large text buffer to Gemini as a `review.md` attachment. Gemini
+   * does not reliably convert a synthetic paste into an attachment (the buffer
+   * is silently dropped), so the text is uploaded as a file through
+   * {@link uploadFiles}. The confirmation is lenient, as it has been since this
+   * path was first used against the live site: any attachment chip counts.
    *
    * @param frame - The Playwright Frame containing the Gemini UI
    * @param text - The content to attach
    */
   private async uploadTextAsFile(frame: Frame, text: string): Promise<void> {
-    const fs = await import('node:fs');
-    const os = await import('node:os');
-    const path = await import('node:path');
-    const tmpPath = path.join(
-      os.tmpdir(),
-      `ah-gemini-upload-${Date.now()}-${Math.floor(process.hrtime()[1] % 1e6)}.md`,
-    );
-    fs.writeFileSync(tmpPath, text, 'utf8');
+    const data = Buffer.from(text, 'utf8');
+    const file: LoadedAttachment = {
+      name: 'review.md',
+      mimeType: 'text/markdown',
+      data,
+      info: {
+        name: 'review.md',
+        bytes: data.length,
+        sha256: createHash('sha256').update(data).digest('hex'),
+      },
+    };
+    await this.uploadFiles(frame, [file], { strictNames: false, timeoutMs: 60000 });
+  }
 
+  /**
+   * Attach files to the composer as real attachments.
+   *
+   * Primary: a synthetic drag-drop of real `File`s onto Gemini's dropzone. The
+   * current composer wraps the input in an `xap-uploader-dropzone` whose drop
+   * handler reads `dataTransfer.files`, so the Files are built in-page and
+   * dragenter/dragover/drop are fired at the dropzone element itself (the
+   * pre-2026-07 code targeted the composer form, which the new dropzone
+   * ignores). This needs no OS file-chooser dialog.
+   *
+   * Secondary, if the drop did not take: open "Upload & tools" and set the
+   * files on a real `<input type=file>` the menu reveals, or on an intercepted
+   * file chooser.
+   *
+   * With `strictNames`, every file must show under its own name (more often
+   * than before the upload), and a file that does not show fails the submit
+   * with the missing names; this is what `ah ask --upload` uses. Without it,
+   * any attachment chip confirms the upload (the `review.md` path).
+   *
+   * @param frame - The Playwright Frame containing the Gemini UI
+   * @param files - The files to attach, as read by `loadAttachments`
+   * @param options - Confirmation mode and deadline
+   */
+  private async uploadFiles(
+    frame: Frame,
+    files: LoadedAttachment[],
+    options: { strictNames: boolean; timeoutMs: number },
+  ): Promise<void> {
     const page = frame.page();
-    const uploadFileName = 'review.md';
-    try {
-      let attached = false;
+    const names = files.map(f => f.name);
+    const baseline = await countAttachmentNames(frame, names);
 
-      // Primary: synthetic drag-drop of a real File onto Gemini's dropzone. The
-      // current composer wraps the input in an `xap-uploader-dropzone` whose drop
-      // handler reads `dataTransfer.files`, so we build a File in-page and fire
-      // dragenter/dragover/drop at the dropzone element itself (the pre-2026-07
-      // code targeted the composer form, which the new dropzone ignores). This
-      // needs no OS file-chooser dialog.
-      await frame
-        .evaluate(
-          ({ payload, name }) => {
-            const dz =
-              document.querySelector('xap-uploader-dropzone') ??
-              document.querySelector('[class*="uploader-dropzone" i]') ??
-              document.querySelector('div.ql-editor[contenteditable="true"]')?.closest('form') ??
-              document.querySelector('div.ql-editor[contenteditable="true"]');
-            if (!dz) return false;
-            const dt = new DataTransfer();
-            const file = new File([payload], name, { type: 'text/markdown' });
-            dt.items.add(file);
-            for (const type of ['dragenter', 'dragover', 'drop']) {
-              dz.dispatchEvent(
-                new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }),
-              );
-            }
-            return true;
-          },
-          { payload: text, name: uploadFileName },
-        )
+    const confirmed = async (): Promise<boolean> => {
+      if (options.strictNames) {
+        const counts = await countAttachmentNames(frame, names);
+        return names.every((_, i) => counts[i] > baseline[i]);
+      }
+      return frame
+        .evaluate(fname => {
+          const sel =
+            '[data-test-id*="file" i], [class*="file-preview" i], [class*="attachment" i], ' +
+            'xap-filed-preview, uploader-file-preview, [class*="uploader-file" i], ' +
+            'button[aria-label*="Remove" i]';
+          if (document.querySelector(sel)) return true;
+          // Filename-based fallback: the attachment chip shows the file name.
+          return Array.from(document.querySelectorAll('*')).some(
+            e =>
+              e.children.length === 0 &&
+              (e.textContent || '').replace(/\s+/g, ' ').trim() === fname,
+          );
+        }, names[0])
         .catch(() => false);
+    };
 
-      // Secondary (if the drop did not take): open "Upload & tools" and drive a
-      // real <input type=file> if the menu reveals one, or intercept a filechooser.
-      const chipVisible = async () =>
-        frame
-          .evaluate(fname => {
-            const sel =
-              '[data-test-id*="file" i], [class*="file-preview" i], [class*="attachment" i], ' +
-              'xap-filed-preview, uploader-file-preview, [class*="uploader-file" i], ' +
-              'button[aria-label*="Remove" i]';
-            if (document.querySelector(sel)) return true;
-            // Filename-based fallback: the attachment chip shows the file name.
-            return Array.from(document.querySelectorAll('*')).some(
+    await frame
+      .evaluate(
+        payloads => {
+          const dz =
+            document.querySelector('xap-uploader-dropzone') ??
+            document.querySelector('[class*="uploader-dropzone" i]') ??
+            document.querySelector('div.ql-editor[contenteditable="true"]')?.closest('form') ??
+            document.querySelector('div.ql-editor[contenteditable="true"]');
+          if (!dz) return false;
+          const dt = new DataTransfer();
+          for (const payload of payloads) {
+            const binary = atob(payload.base64);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+            dt.items.add(new File([bytes], payload.name, { type: payload.type }));
+          }
+          for (const type of ['dragenter', 'dragover', 'drop']) {
+            dz.dispatchEvent(
+              new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }),
+            );
+          }
+          return true;
+        },
+        files.map(f => ({ name: f.name, type: f.mimeType, base64: f.data.toString('base64') })),
+      )
+      .catch(() => false);
+
+    let attached = false;
+    // Give the drop a moment to render its chips before falling back: setting
+    // the same files again through the menu would attach them twice.
+    const dropDeadline = Date.now() + 5000;
+    let dropTook = await confirmed();
+    while (!dropTook && Date.now() < dropDeadline) {
+      await page.waitForTimeout(250);
+      dropTook = await confirmed();
+    }
+    if (!dropTook) {
+      const tools = await frame.$(
+        'button[aria-label="Upload & tools"], button[aria-label*="Upload" i], ' +
+          'button[aria-label*="add" i]',
+      );
+      if (tools) {
+        const viaChooser = await Promise.all([
+          page
+            .waitForEvent('filechooser', { timeout: 4000 })
+            .then(async c => {
+              await c.setFiles(filePayloads(files));
+              return true;
+            })
+            .catch(() => false),
+          (async () => {
+            await tools.click().catch(() => undefined);
+            await page.waitForTimeout(500);
+            // Click an "Upload files" / "Files" menu item if present, which
+            // usually reveals or triggers the hidden <input type=file>.
+            await frame
+              .evaluate(() => {
+                const items = Array.from(
+                  document.querySelectorAll('[role="menuitem"], gem-menu-item, button'),
+                ) as HTMLElement[];
+                const it = items.find(e =>
+                  /upload files|^files$|upload from|computer/i.test(
+                    (e.textContent || '').replace(/\s+/g, ' ').trim(),
+                  ),
+                );
+                it?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+              })
+              .catch(() => undefined);
+            await page.waitForTimeout(400);
+            const fileInput = await frame.$('input[type="file"]');
+            if (fileInput) {
+              await fileInput.setInputFiles(filePayloads(files)).catch(() => undefined);
+            }
+          })(),
+        ]);
+        // A chooser that took the files proves the lenient upload only; the
+        // strict mode still waits for every name below.
+        if (viaChooser[0] === true && !options.strictNames) attached = true;
+        await page.keyboard.press('Escape').catch(() => undefined);
+      }
+    }
+
+    // Wait for the attachment chips / file names to appear (upload processing).
+    const attachDeadline = Date.now() + options.timeoutMs;
+    while (Date.now() < attachDeadline) {
+      if (attached || (await confirmed())) {
+        attached = true;
+        break;
+      }
+      await page.waitForTimeout(500);
+    }
+    if (!attached) {
+      if (options.strictNames) {
+        const missing = await waitForAttachmentNames(frame, names, baseline, 0);
+        throw attachmentsNotShown(
+          'Gemini',
+          missing.length > 0 ? missing : names,
+          options.timeoutMs,
+        );
+      }
+      const postDrop = await frame
+        .evaluate(fname => {
+          const fileish = Array.from(
+            document.querySelectorAll(
+              '[class*="file" i], [class*="attach" i], [class*="upload" i], [class*="preview" i]',
+            ),
+          )
+            .slice(0, 25)
+            .map(e => ({
+              tag: e.tagName.toLowerCase(),
+              cls: (e.getAttribute('class') || '').slice(0, 50),
+              text: (e.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40),
+            }));
+          return {
+            hasFileInput: !!document.querySelector('input[type="file"]'),
+            filenameVisible: Array.from(document.querySelectorAll('*')).some(
               e =>
                 e.children.length === 0 &&
                 (e.textContent || '').replace(/\s+/g, ' ').trim() === fname,
-            );
-          }, uploadFileName)
-          .catch(() => false);
-
-      if (!(await chipVisible())) {
-        const tools = await frame.$(
-          'button[aria-label="Upload & tools"], button[aria-label*="Upload" i], ' +
-            'button[aria-label*="add" i]',
-        );
-        if (tools) {
-          const viaChooser = await Promise.all([
-            page
-              .waitForEvent('filechooser', { timeout: 4000 })
-              .then(async c => {
-                await c.setFiles(tmpPath);
-                return true;
-              })
-              .catch(() => false),
-            (async () => {
-              await tools.click().catch(() => undefined);
-              await page.waitForTimeout(500);
-              // Click an "Upload files" / "Files" menu item if present, which
-              // usually reveals or triggers the hidden <input type=file>.
-              await frame
-                .evaluate(() => {
-                  const items = Array.from(
-                    document.querySelectorAll('[role="menuitem"], gem-menu-item, button'),
-                  ) as HTMLElement[];
-                  const it = items.find(e =>
-                    /upload files|^files$|upload from|computer/i.test(
-                      (e.textContent || '').replace(/\s+/g, ' ').trim(),
-                    ),
-                  );
-                  it?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-                })
-                .catch(() => undefined);
-              await page.waitForTimeout(400);
-              const fileInput = await frame.$('input[type="file"]');
-              if (fileInput) await fileInput.setInputFiles(tmpPath).catch(() => undefined);
-            })(),
-          ]);
-          if (viaChooser[0] === true) attached = true;
-          await page.keyboard.press('Escape').catch(() => undefined);
-        }
-      }
-
-      // Wait for the attachment chip / filename to appear (upload processing).
-      const attachDeadline = Date.now() + 60000;
-      while (Date.now() < attachDeadline) {
-        if (attached || (await chipVisible())) {
-          attached = true;
-          break;
-        }
-        await page.waitForTimeout(500);
-      }
-      if (!attached) {
-        const postDrop = await frame
-          .evaluate(fname => {
-            const fileish = Array.from(
-              document.querySelectorAll(
-                '[class*="file" i], [class*="attach" i], [class*="upload" i], [class*="preview" i]',
-              ),
-            )
-              .slice(0, 25)
-              .map(e => ({
-                tag: e.tagName.toLowerCase(),
-                cls: (e.getAttribute('class') || '').slice(0, 50),
-                text: (e.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40),
-              }));
-            return {
-              hasFileInput: !!document.querySelector('input[type="file"]'),
-              filenameVisible: Array.from(document.querySelectorAll('*')).some(
-                e =>
-                  e.children.length === 0 &&
-                  (e.textContent || '').replace(/\s+/g, ' ').trim() === fname,
-              ),
-              fileish,
-            };
-          }, uploadFileName)
-          .catch(e => ({ error: String(e) }));
-        throw new ChatError(
-          'ElementNotFound',
-          `Gemini upload attachment chip not found after drop onto the dropzone. ` +
-            `Post-drop DOM: ${JSON.stringify(postDrop)}`,
-          { selector: 'attachment chip / filename' },
-        );
-      }
-      // Let the upload/processing finish before we send.
-      await page.waitForTimeout(3000);
-    } finally {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        /* ignore */
-      }
+            ),
+            fileish,
+          };
+        }, names[0])
+        .catch(e => ({ error: String(e) }));
+      throw new ChatError(
+        'ElementNotFound',
+        `Gemini upload attachment chip not found after drop onto the dropzone. ` +
+          `Post-drop DOM: ${JSON.stringify(postDrop)}`,
+        { selector: 'attachment chip / filename' },
+      );
     }
+    // Let the upload/processing finish before we send.
+    await page.waitForTimeout(3000);
   }
 
   /**
@@ -921,7 +979,25 @@ export class GeminiAdapter
     // an attachment (the buffer is silently dropped), so we write the bulk to a
     // temp file and drive the "Upload files" picker. A short instruction is then
     // typed as the actual message referencing the attached document.
-    if (prompt.length > GeminiAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
+    // Real attachments (`ah ask --upload`) go on first, and must all show
+    // under their own names before the question is typed as the message.
+    let attached: AttachedFileInfo[] | undefined;
+    if (options?.attachments && options.attachments.length > 0) {
+      if (prompt.length > GeminiAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
+        throw new ChatError(
+          'ServiceError',
+          `with attachments the question is typed as the message and may be at most ` +
+            `${GeminiAdapter.LARGE_PROMPT_PASTE_THRESHOLD} characters; it is ${prompt.length}`,
+        );
+      }
+      const files = await loadAttachments(options.attachments);
+      await this.uploadFiles(frame, files, {
+        strictNames: true,
+        timeoutMs: options.attachConfirmTimeoutMs ?? DEFAULT_ATTACH_CONFIRM_TIMEOUT_MS,
+      });
+      attached = files.map(f => f.info);
+      await this.typeIntoInput(frame, prompt);
+    } else if (prompt.length > GeminiAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
       const sep = prompt.indexOf('\n\n');
       const lead = sep > 0 ? prompt.slice(0, sep).trim() : '';
       const body = sep > 0 ? prompt.slice(sep + 2) : prompt;
@@ -969,6 +1045,10 @@ export class GeminiAdapter
     const patient = options?.deepResearch === true || /deep/i.test(options?.mode ?? '');
     const stabilityThresholdMs = patient ? 30000 : 2000;
     const maxWaitForResponseMs = patient ? timeout : Math.min(timeout, 30000);
+    // Whether the poll ended because the answer settled. Every other way out
+    // of the loop (the deadline, or the no-response window) is a timeout,
+    // which is reported as one and never as a completed answer.
+    let answerSettled = false;
 
     while (Date.now() - startTime < timeout) {
       const content = await this.extractLastResponseContent(frame);
@@ -1005,6 +1085,7 @@ export class GeminiAdapter
           lastContent = content;
           lastChangeTime = Date.now();
         } else if (responseAppeared && Date.now() - lastChangeTime > stabilityThresholdMs) {
+          answerSettled = true;
           break;
         }
       } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
@@ -1015,6 +1096,7 @@ export class GeminiAdapter
       if (responseAppeared) {
         const streaming = await this.isStreaming(frame);
         if (!streaming && Date.now() - lastChangeTime > stabilityThresholdMs) {
+          answerSettled = true;
           break;
         }
       }
@@ -1025,6 +1107,25 @@ export class GeminiAdapter
     // Calculate duration
     const durationMs = Date.now() - startTime;
 
+    if (!answerSettled) {
+      // `StreamCompletedEvent` means the answer finished (`../types.ts`), and
+      // the adapter design ends a wait that runs out with `ChatError('Timeout')`
+      // (`../docs/ChatServiceAdapter.status.md` section 7). Whatever text had
+      // rendered is not returned: a partial answer must not read as complete.
+      const what = responseAppeared
+        ? 'the answer was still changing or streaming'
+        : 'no answer appeared';
+      yield {
+        event: 'failed',
+        error:
+          `Gemini timed out after ${Math.round(durationMs / 1000)} s ` +
+          `(limit ${Math.round(timeout / 1000)} s): ${what}; no partial answer is returned`,
+        errorCode: 'Timeout',
+        recoverable: true,
+      } as ChatStreamEvent;
+      return;
+    }
+
     // Step 5: Yield 'completed' with the last full snapshot as the authoritative
     // response. Polling yields `text_delta` events for live display, but a slow
     // response (especially Deep Think) re-renders such that a later snapshot is
@@ -1032,7 +1133,12 @@ export class GeminiAdapter
     // chips get inserted — so accumulating the deltas duplicates the whole answer.
     // The consumer prefers `content` over the accumulated deltas (matches the
     // ChatGPT adapter). Without this, `--no-stream` reviews came out 2-3× repeated.
-    yield { event: 'completed', durationMs, content: lastContent } as ChatStreamEvent;
+    yield {
+      event: 'completed',
+      durationMs,
+      content: lastContent,
+      ...(attached ? { attachments: attached } : {}),
+    } as ChatStreamEvent;
   }
 
   /**

@@ -871,6 +871,22 @@ pub(crate) struct SubmitResearchBriefOptions {
     /// reads nor writes cross-conversation memory and the chat is not saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) incognito: Option<bool>,
+    /// Files to attach as real attachments (`ah ask --upload`). Serialized as
+    /// `attachments`; omitted when there are none. The host reads each path,
+    /// attaches it under `name`, and reports what it attached in the
+    /// response's `attachments`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) attachments: Option<Vec<AttachmentParam>>,
+}
+
+/// One file of `options.attachments`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AttachmentParam {
+    /// Absolute path the host reads the bytes from.
+    pub(crate) path: String,
+    /// The file name the service shows.
+    pub(crate) name: String,
 }
 
 /// Engine directive sent to the Electron automation server. `electron` (the
@@ -934,6 +950,8 @@ fn build_submit_research_brief_params(
             engine: None,
             // `ah agent ask-expert` always uses a normal (memory-backed) chat.
             incognito: None,
+            // `ah agent ask-expert` attaches no files.
+            attachments: None,
         }),
     }
 }
@@ -977,6 +995,12 @@ pub(crate) struct SubmitResearchBriefResponse {
     /// submit). `ah ask` surfaces this so a follow-up can pass `--session <id>`.
     #[serde(default)]
     pub(crate) conversation_id: Option<String>,
+    /// The files the host attached, computed from the bytes it sent. Empty
+    /// when the request carried no `attachments` (and from hosts that predate
+    /// uploads, which then fail [`crate::ask_upload::verify_attached`] for a
+    /// request that did).
+    #[serde(default)]
+    pub(crate) attachments: Vec<crate::ask_upload::AttachedFile>,
 }
 
 /// Streaming event from Electron RPC server.
@@ -3510,6 +3534,7 @@ pub(crate) fn query_chat_service(
     browser_engine: &crate::browser_engine::BrowserEngine,
     incognito: bool,
     non_interactive: bool,
+    uploads: &[crate::ask_upload::UploadFile],
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<ProviderResult> {
     let start = std::time::Instant::now();
@@ -3524,6 +3549,7 @@ pub(crate) fn query_chat_service(
         continuation,
         browser_engine,
         incognito,
+        uploads,
         display_session,
     );
 
@@ -3553,6 +3579,7 @@ pub(crate) fn query_chat_service(
                 continuation,
                 browser_engine,
                 false,
+                uploads,
                 display_session,
             );
         }
@@ -3645,6 +3672,7 @@ pub(crate) fn query_chat_service(
                     continuation,
                     browser_engine,
                     incognito,
+                    uploads,
                     display_session,
                 ) {
                     Ok(response) => Ok(ProviderResult {
@@ -3715,6 +3743,7 @@ fn query_chat_service_once(
     continuation: &ChatContinuation,
     browser_engine: &crate::browser_engine::BrowserEngine,
     incognito: bool,
+    uploads: &[crate::ask_upload::UploadFile],
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<SubmitResearchBriefResponse> {
     // Resolve the engine directive up-front so a misconfigured `--browser`
@@ -3753,6 +3782,7 @@ fn query_chat_service_once(
             },
             engine,
             incognito: if incognito { Some(true) } else { None },
+            attachments: attachment_params(uploads),
         }),
     };
 
@@ -3763,7 +3793,29 @@ fn query_chat_service_once(
         debug!(error = %e, "Error during Electron shutdown (non-fatal)");
     }
 
-    result
+    let response = result?;
+    // What the host attached must be exactly what was asked for, so the
+    // answer can be tied to the files the reviewer was given.
+    crate::ask_upload::verify_attached(
+        &service.to_provider_string(),
+        uploads,
+        &response.attachments,
+    )?;
+    Ok(response)
+}
+
+/// The `options.attachments` of a `submitResearchBrief` request: omitted when
+/// there are no uploads, so hosts that predate uploads see the same request.
+fn attachment_params(uploads: &[crate::ask_upload::UploadFile]) -> Option<Vec<AttachmentParam>> {
+    (!uploads.is_empty()).then(|| {
+        uploads
+            .iter()
+            .map(|u| AttachmentParam {
+                path: u.path.to_string_lossy().to_string(),
+                name: u.name.clone(),
+            })
+            .collect()
+    })
 }
 
 /// Whether `error` says the profile is not signed in to the provider.
@@ -6533,6 +6585,7 @@ mod ask_expert_tests {
                 continue_session: None,
                 engine: None,
                 incognito: None,
+                attachments: None,
             }),
         };
 
@@ -6571,6 +6624,7 @@ mod ask_expert_tests {
                 continue_session: None,
                 engine: None,
                 incognito: None,
+                attachments: None,
             }),
         };
 
@@ -6603,6 +6657,7 @@ mod ask_expert_tests {
                 continue_session: None,
                 engine: None,
                 incognito: None,
+                attachments: None,
             }),
         };
 
@@ -6637,6 +6692,7 @@ mod ask_expert_tests {
                 continue_session: None,
                 engine: None,
                 incognito: None,
+                attachments: None,
             }),
         };
 

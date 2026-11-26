@@ -273,6 +273,7 @@ impl AskService for CliAskService {
         );
 
         let query_config = QueryConfig {
+            uploads: Vec::new(),
             timeout_secs: request.timeout_seconds.unwrap_or_else(|| {
                 if matches!(request.modality, AskModality::DeepResearch) {
                     DEEP_RESEARCH_TIMEOUT_SECS

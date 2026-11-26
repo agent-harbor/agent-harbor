@@ -125,6 +125,87 @@ pub struct AskConfig {
     /// Defaults to 30 (`specs/Chat-History-Sync-State.md` §5.6.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill_unversioned_refresh_days: Option<u64>,
+
+    /// Per-service limits that `ah ask --upload` refuses to exceed, keyed by
+    /// service name (`[ask.upload-limits.gemini]`). A key set here replaces the
+    /// built-in default for that service ([`UploadLimits::builtin_for`]); an
+    /// unset key keeps it (`specs/Configuration.md` § `[ask]` Section,
+    /// `ask.upload-limits.<service>`; Proposed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_limits: Option<std::collections::BTreeMap<String, UploadLimits>>,
+}
+
+/// What one service accepts as real file attachments on one message
+/// (`[ask.upload-limits.<service>]`).
+///
+/// Every key is optional so a config table can override one limit and keep
+/// the others; [`AskConfig::upload_limits_for`] fills the rest from
+/// [`UploadLimits::builtin_for`]. `None` after resolution means "no limit".
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub struct UploadLimits {
+    /// Files per message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_files: Option<usize>,
+    /// Bytes per file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_bytes: Option<u64>,
+    /// Bytes of all files of one message together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_bytes: Option<u64>,
+    /// Whether a zip archive may be attached at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_zip: Option<bool>,
+    /// Files (not directories) inside one zip archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_zip_entries: Option<usize>,
+}
+
+impl UploadLimits {
+    /// The built-in limits for a service, from the vendors' published limits
+    /// as read on 2026-11-26 (the source of each value is in
+    /// `specs/Configuration.md` § `ask.upload-limits.<service>`).
+    ///
+    /// - Gemini: "Up to 10 files ... in the same prompt", 100 MB per non-video
+    ///   file, a ZIP "may contain up to 10 files"
+    ///   (<https://support.google.com/gemini/answer/14903178>).
+    /// - ChatGPT: 512 MB per file
+    ///   (<https://help.openai.com/en/articles/8555545-file-uploads-faq>). No
+    ///   per-message count is published, so 10 is an assumption, and ZIP is not
+    ///   in the supported-type list, so zips are refused unless configured.
+    ///
+    /// A service with no uploads support has no built-in limits (`None`): the
+    /// caller refuses `--upload` for it.
+    pub fn builtin_for(service: &str) -> Option<UploadLimits> {
+        match service {
+            "gemini" => Some(UploadLimits {
+                max_files: Some(10),
+                max_file_bytes: Some(100_000_000),
+                max_total_bytes: None,
+                accept_zip: Some(true),
+                max_zip_entries: Some(10),
+            }),
+            "chatgpt" => Some(UploadLimits {
+                max_files: Some(10),
+                max_file_bytes: Some(512_000_000),
+                max_total_bytes: None,
+                accept_zip: Some(false),
+                max_zip_entries: Some(10),
+            }),
+            _ => None,
+        }
+    }
+
+    /// `self` with every unset key taken from `defaults`.
+    fn or(self, defaults: UploadLimits) -> UploadLimits {
+        UploadLimits {
+            max_files: self.max_files.or(defaults.max_files),
+            max_file_bytes: self.max_file_bytes.or(defaults.max_file_bytes),
+            max_total_bytes: self.max_total_bytes.or(defaults.max_total_bytes),
+            accept_zip: self.accept_zip.or(defaults.accept_zip),
+            max_zip_entries: self.max_zip_entries.or(defaults.max_zip_entries),
+        }
+    }
 }
 
 impl AskConfig {
@@ -233,6 +314,17 @@ impl AskConfig {
             .unwrap_or(Self::DEFAULT_BACKFILL_UNVERSIONED_REFRESH_DAYS)
     }
 
+    /// The upload limits for `service`: the configured table over the
+    /// built-in defaults, key by key. `None` when the service has no built-in
+    /// upload support, whatever the config says: a config table cannot add
+    /// uploads to an adapter that has no upload path.
+    pub fn upload_limits_for(&self, service: &str) -> Option<UploadLimits> {
+        let builtin = UploadLimits::builtin_for(service)?;
+        let configured =
+            self.upload_limits.as_ref().and_then(|limits| limits.get(service)).cloned();
+        Some(configured.unwrap_or_default().or(builtin))
+    }
+
     /// Get the service preference list or the default order.
     pub fn service_preference_or_default(&self) -> Vec<ResearchService> {
         self.service_preference
@@ -251,6 +343,44 @@ impl AskConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_limits_default_to_the_published_vendor_limits() {
+        let config = AskConfig::default();
+        let gemini = config.upload_limits_for("gemini").expect("gemini takes uploads");
+        assert_eq!(gemini.max_files, Some(10));
+        assert_eq!(gemini.max_file_bytes, Some(100_000_000));
+        assert_eq!(gemini.max_total_bytes, None);
+        assert_eq!(gemini.accept_zip, Some(true));
+        assert_eq!(gemini.max_zip_entries, Some(10));
+        let chatgpt = config.upload_limits_for("chatgpt").expect("chatgpt takes uploads");
+        assert_eq!(chatgpt.max_file_bytes, Some(512_000_000));
+        assert_eq!(chatgpt.accept_zip, Some(false));
+        assert_eq!(config.upload_limits_for("claude"), None);
+    }
+
+    #[test]
+    fn a_configured_upload_limit_replaces_only_its_own_key() {
+        let config: AskConfig = toml::from_str(
+            r#"
+            [upload-limits.chatgpt]
+            accept-zip = true
+            max-total-bytes = 1000
+
+            [upload-limits.claude]
+            max-files = 3
+            "#,
+        )
+        .expect("parses");
+        let chatgpt = config.upload_limits_for("chatgpt").expect("chatgpt takes uploads");
+        assert_eq!(chatgpt.accept_zip, Some(true));
+        assert_eq!(chatgpt.max_total_bytes, Some(1000));
+        // Unset keys keep the built-in values.
+        assert_eq!(chatgpt.max_files, Some(10));
+        assert_eq!(chatgpt.max_file_bytes, Some(512_000_000));
+        // A table for a service with no upload path does not enable uploads.
+        assert_eq!(config.upload_limits_for("claude"), None);
+    }
 
     #[test]
     fn test_ask_config_defaults() {
@@ -287,6 +417,7 @@ mod tests {
             backfill_request_spacing_ms: Some(500),
             backfill_full_listing_interval_days: Some(3),
             backfill_unversioned_refresh_days: Some(10),
+            upload_limits: None,
         };
         assert_eq!(config.timeout_or_default(), 60);
         assert_eq!(config.thinking_level_or_default(), ThinkingLevel::Think);
@@ -330,6 +461,7 @@ mod tests {
             backfill_request_spacing_ms: None,
             backfill_full_listing_interval_days: None,
             backfill_unversioned_refresh_days: None,
+            upload_limits: None,
         };
 
         let json = serde_json::to_value(&config).unwrap();

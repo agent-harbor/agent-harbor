@@ -25,6 +25,7 @@ pub mod agent_manager_cmd;
 pub mod areq_ledger_settings;
 pub mod ask;
 pub mod ask_engine;
+pub(crate) mod ask_upload;
 pub mod attach_chrome;
 pub mod attach_screen;
 pub mod auto_answer;

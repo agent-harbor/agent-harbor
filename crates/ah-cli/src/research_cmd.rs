@@ -703,6 +703,7 @@ impl DiscoverArgs {
             question: self.question,
             prompt_file: self.prompt_file,
             files: Vec::new(),
+            uploads: Vec::new(),
             service: self.service,
             all: self.all,
             with_agents: self.with_agents,

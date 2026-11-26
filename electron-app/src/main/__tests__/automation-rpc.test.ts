@@ -631,10 +631,19 @@ class MockAdapter {
 
   async selectModel() {}
 
-  async *submitPrompt() {
+  async *submitPrompt(frame, prompt, options) {
     yield { event: 'started', model: 'mock-model' };
     yield { event: 'text_delta', content: 'mock content' };
-    yield { event: 'completed', durationMs: 7 };
+    // With \`echoAttachments\` set, report attaching what was asked for, as a
+    // real adapter does once each file shows; otherwise report nothing.
+    const echo = globalThis.__automationRpcTestState.echoAttachments && options?.attachments;
+    yield {
+      event: 'completed',
+      durationMs: 7,
+      ...(echo
+        ? { attachments: options.attachments.map(a => ({ name: a.name, bytes: 1, sha256: 'ab' })) }
+        : {}),
+    };
   }
 
   async *startDeepResearch(frame, prompt, options) {
@@ -7777,6 +7786,122 @@ test.describe('forwarding-setup window', () => {
         if (savedWayland !== undefined) process.env.WAYLAND_DISPLAY = savedWayland;
         await rm(dir, { recursive: true, force: true });
       }
+    });
+  });
+});
+
+// ============================================================================
+// options.attachments (`ah ask --upload`)
+// ============================================================================
+//
+// Proposed in specs/CLI/ai-workflow.md § "Planned Changes: Real File
+// Attachments and Truthful Timeouts for `ah ask`". The RPC server refuses
+// attachments where no adapter can attach them, validates their shape, and
+// refuses an answer whose attachments the adapter did not report attaching.
+// The adapters are the bundled mocks of `withAutomationRpcModule` (the real
+// attach paths are covered by `submit-attachments.test.ts`); the property
+// here is the server's validation and its response.
+
+test.describe('submitResearchBrief with attachments', () => {
+  async function submitWithAttachments(
+    provider: string,
+    attachments: unknown,
+    id: number,
+    options: { echo?: boolean; deepResearch?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    return withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      (state as { echoAttachments?: boolean }).echoAttachments = options.echo === true;
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath(`attachments-${provider}-${id}`);
+      (
+        server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+      ).attachPlaywrightToBrowserInstance = async () => ({
+        waitForLoadState: async () => undefined,
+        waitForNavigation: async () => undefined,
+        url: () => 'https://gemini.google.com/app/abc',
+        $: async () => null,
+        mainFrame: () => ({ url: () => 'https://gemini.google.com/app/abc' }),
+        addInitScript: async () => undefined,
+        reload: async () => undefined,
+        evaluate: async () => undefined,
+      });
+      try {
+        const messages = await invokeRpc(
+          server,
+          'submitResearchBrief',
+          {
+            provider,
+            profilePath,
+            researchBrief: 'Review the attached files.',
+            options: {
+              timeout: 300,
+              stream: false,
+              attachments,
+              ...(options.deepResearch ? { deepResearch: true } : {}),
+            },
+          },
+          id,
+        );
+        return rpcResponse(messages, id);
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  }
+
+  const files = [
+    { path: '/tmp/review/a.md', name: 'a.md' },
+    { path: '/tmp/review/b.zip', name: 'b.zip' },
+  ];
+
+  test('a provider without an attach path, and deep research, are refused', async () => {
+    const claude = await submitWithAttachments('claude', files, 2501);
+    expect(claude.error).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: expect.stringContaining("not supported for provider 'claude'"),
+    });
+    const research = await submitWithAttachments('gemini', files, 2502, { deepResearch: true });
+    expect(research.error).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: 'options.attachments cannot be combined with options.deepResearch',
+    });
+  });
+
+  test('a relative path or a name with a directory is refused', async () => {
+    const relative = await submitWithAttachments('gemini', [{ path: 'a.md', name: 'a.md' }], 2503);
+    expect(relative.error).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: 'options.attachments[0].path must be an absolute path',
+    });
+    const named = await submitWithAttachments(
+      'chatgpt',
+      [{ path: '/tmp/a.md', name: 'dir/a.md' }],
+      2504,
+    );
+    expect(named.error).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: 'options.attachments[0].name must be a bare file name',
+    });
+  });
+
+  test('an answer whose attachments the adapter did not report is refused', async () => {
+    const response = await submitWithAttachments('gemini', files, 2505);
+    expect(response.result).toBeUndefined();
+    expect(response.error).toMatchObject({
+      code: JsonRpcErrorCode.StreamingError,
+      message: expect.stringContaining('did not report attaching "a.md", "b.zip"'),
+    });
+  });
+
+  test('the response reports the attachments the adapter attached', async () => {
+    const response = await submitWithAttachments('gemini', files, 2506, { echo: true });
+    expect(response.error).toBeUndefined();
+    expect(response.result).toMatchObject({
+      content: 'mock content',
+      attachments: [
+        { name: 'a.md', bytes: 1, sha256: 'ab' },
+        { name: 'b.zip', bytes: 1, sha256: 'ab' },
+      ],
     });
   });
 });

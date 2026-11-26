@@ -21,6 +21,11 @@ use tracing::{debug, warn};
 #[derive(Debug, Clone)]
 pub(crate) struct QueryConfig {
     pub timeout_secs: u64,
+    /// Files to attach to the message as real attachments (`ah ask
+    /// --upload`), already inspected and held to the service's limits. Only
+    /// the browser chat services that take uploads receive them; the caller
+    /// refuses every other provider before querying.
+    pub uploads: Vec<crate::ask_upload::UploadFile>,
     pub stream: bool,
     pub deep_research: bool,
     /// Reasoning/intelligence mode the browser adapter should select before
@@ -192,6 +197,7 @@ async fn query_single(
                     &config.browser_engine,
                     config.incognito,
                     config.non_interactive,
+                    &config.uploads,
                     &display_session,
                 )
                 .unwrap_or_else(|e| ProviderResult {

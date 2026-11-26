@@ -111,6 +111,7 @@ import {
   isSupportedAutomationBrowserRuntime,
   type LoginStatus,
 } from './browser-automation/adapters';
+import type { AttachedFileInfo, AttachmentSpec } from './browser-automation/adapters/types.js';
 import {
   AccountIdUnavailableError,
   BackfillListingError,
@@ -917,8 +918,18 @@ export interface SubmitResearchBriefRequest {
      * normal memory-backed chat.
      */
     incognito?: boolean;
+    /**
+     * Files to attach to the message as real attachments (`ah ask --upload`).
+     * Only `chatgpt` and `gemini` take them, and not with `deepResearch`. The
+     * adapter attaches every one and confirms it shows before sending, or the
+     * submit fails; the response's `attachments` reports what was attached.
+     */
+    attachments?: AttachmentSpec[];
   };
 }
+
+/** Providers whose adapters can attach files (`options.attachments`). */
+const ATTACHMENT_PROVIDERS: ReadonlySet<string> = new Set(['chatgpt', 'gemini']);
 
 /**
  * Engine directive for {@link SubmitResearchBriefRequest}. Only the real
@@ -975,6 +986,12 @@ export interface SubmitResearchBriefResponse {
    * later call to continue the same thread across CLI invocations.
    */
   conversationId?: string;
+  /**
+   * The files attached to the message, in the order requested, computed from
+   * the bytes the adapter sent. Present exactly when the request carried
+   * `options.attachments`.
+   */
+  attachments?: AttachedFileInfo[];
 }
 
 /**
@@ -4954,7 +4971,10 @@ export class AutomationRpcServer {
         : adapter.submitPrompt(frame, request.researchBrief, {
             timeout: timeoutMs,
             mode: request.options?.thinkingLevel,
+            attachments: request.options?.attachments,
           });
+      const requestedAttachments = request.options?.attachments ?? [];
+      let attached: AttachedFileInfo[] | undefined;
 
       for await (const event of eventGenerator) {
         // Stream event to client if streaming is enabled
@@ -4981,6 +5001,7 @@ export class AutomationRpcServer {
             if (event.content && event.content.length > 0) {
               content = event.content;
             }
+            attached = event.attachments;
             break;
           case 'failed':
             throw new RpcError(
@@ -4994,6 +5015,22 @@ export class AutomationRpcServer {
       // Calculate duration if not provided
       if (durationMs === undefined) {
         durationMs = Date.now() - startTime;
+      }
+
+      // An answer to a message whose attachments the adapter did not confirm
+      // cannot be tied to what the reviewer was given: refuse it.
+      if (
+        requestedAttachments.length > 0 &&
+        (attached === undefined ||
+          attached.length !== requestedAttachments.length ||
+          attached.some((file, i) => file.name !== requestedAttachments[i].name))
+      ) {
+        throw new RpcError(
+          JsonRpcErrorCode.StreamingError,
+          `the ${request.provider} adapter did not report attaching ` +
+            requestedAttachments.map(a => JSON.stringify(a.name)).join(', '),
+          { reported: attached ?? null },
+        );
       }
 
       // Session completed successfully
@@ -5031,6 +5068,7 @@ export class AutomationRpcServer {
         model,
         durationMs,
         conversationId,
+        ...(requestedAttachments.length > 0 ? { attachments: attached } : {}),
       };
     } catch (error) {
       // Handle errors during research brief submission
@@ -5370,6 +5408,8 @@ export class AutomationRpcServer {
       if (options.incognito !== undefined && typeof options.incognito !== 'boolean') {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.incognito must be a boolean');
       }
+
+      validateAttachments(options.attachments, obj.provider, options.deepResearch === true);
 
       validateEngineDirective(options.engine);
     }
@@ -7406,6 +7446,58 @@ function providerStartUrlFor(provider: ProviderType, incognito: boolean): string
     `[AutomationRpcServer] --incognito requested for provider '${provider}', which has no temporary-chat mode; falling back to the normal chat URL (memory/history are NOT isolated).`,
   );
   return providerUrlFor(provider);
+}
+
+/**
+ * Validate `options.attachments` of a submitResearchBrief request: an array of
+ * `{ path, name }` with an absolute path and a bare file name, for a provider
+ * whose adapter can attach files, outside deep research.
+ */
+function validateAttachments(value: unknown, provider: string, deepResearch: boolean): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value)) {
+    throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.attachments must be an array');
+  }
+  if (value.length === 0) return;
+  if (!ATTACHMENT_PROVIDERS.has(provider)) {
+    throw new RpcError(
+      JsonRpcErrorCode.InvalidParams,
+      `options.attachments is not supported for provider '${provider}' ` +
+        `(supported: ${[...ATTACHMENT_PROVIDERS].join(', ')})`,
+    );
+  }
+  if (deepResearch) {
+    throw new RpcError(
+      JsonRpcErrorCode.InvalidParams,
+      'options.attachments cannot be combined with options.deepResearch',
+    );
+  }
+  value.forEach((entry: unknown, i: number) => {
+    const item = entry as Record<string, unknown> | null;
+    if (typeof item !== 'object' || item === null) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `options.attachments[${i}] must be an object`,
+      );
+    }
+    if (typeof item.path !== 'string' || !isAbsolute(item.path)) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `options.attachments[${i}].path must be an absolute path`,
+      );
+    }
+    if (
+      typeof item.name !== 'string' ||
+      item.name === '' ||
+      item.name.includes('/') ||
+      item.name.includes('\\')
+    ) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `options.attachments[${i}].name must be a bare file name`,
+      );
+    }
+  });
 }
 
 function validateProviderUrlOverride(provider: ProviderType, override: string): string | null {

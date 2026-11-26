@@ -32,7 +32,17 @@ import {
   type DeepResearchOptions,
   type ExportFormat,
   type ExportedChat,
+  type AttachedFileInfo,
 } from '../types.js';
+import {
+  DEFAULT_ATTACH_CONFIRM_TIMEOUT_MS,
+  attachmentsNotShown,
+  countAttachmentNames,
+  filePayloads,
+  loadAttachments,
+  waitForAttachmentNames,
+  type LoadedAttachment,
+} from '../attachments.js';
 import {
   chatGptSelectors,
   chatGptAuthSelectors,
@@ -592,13 +602,74 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       await page.waitForTimeout(500);
     }
 
-    // The attachment uploads/processes asynchronously; while it does, ChatGPT
-    // keeps the composer disabled (contenteditable false / aria-disabled) and
-    // shows an upload spinner. If we start typing the follow-up instruction
-    // during this window, `typeIntoInput` fires keystrokes into a non-editable
-    // element and times out. Wait for the composer to become actionable AND the
-    // upload spinner to clear before returning, with a generous deadline (large
-    // buffers on a loaded host can take a while to process).
+    await this.waitForComposerIdle(frame);
+  }
+
+  /**
+   * Attach files to the composer as real attachments through its file input,
+   * then wait until each file name shows as an attachment and the upload has
+   * finished. Throws, before anything is typed or sent, when the composer has
+   * no file input or an attachment does not show in time.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @param files - The files to attach, as read by `loadAttachments`
+   * @param timeoutMs - How long to wait for every attachment to show
+   */
+  private async attachFiles(
+    frame: Frame,
+    files: LoadedAttachment[],
+    timeoutMs: number,
+  ): Promise<void> {
+    await this.waitForComposerReady(frame);
+    const names = files.map(f => f.name);
+    const baseline = await countAttachmentNames(frame, names);
+    // The composer keeps a hidden `<input type="file">` (the "Add photos &
+    // files" control). Prefer one that takes several files; a single-file
+    // input gets one file per change event.
+    const inputs = await frame.$$('input[type="file"]');
+    if (inputs.length === 0) {
+      throw new ChatError(
+        'ElementNotFound',
+        'ChatGPT composer has no file input; cannot attach ' +
+          names.map(n => JSON.stringify(n)).join(', '),
+        { selector: 'input[type="file"]' },
+      );
+    }
+    let input = inputs[0];
+    for (const candidate of inputs) {
+      if (await candidate.evaluate(el => (el as HTMLInputElement).multiple)) {
+        input = candidate;
+        break;
+      }
+    }
+    const multiple = await input.evaluate(el => (el as HTMLInputElement).multiple);
+    if (multiple) {
+      await input.setInputFiles(filePayloads(files));
+    } else {
+      for (const payload of filePayloads(files)) {
+        await input.setInputFiles(payload);
+      }
+    }
+    const missing = await waitForAttachmentNames(frame, names, baseline, timeoutMs);
+    if (missing.length > 0) {
+      throw attachmentsNotShown('ChatGPT', missing, timeoutMs);
+    }
+    await this.waitForComposerIdle(frame);
+  }
+
+  /**
+   * Wait, bounded, for the composer to be editable with no upload spinner.
+   *
+   * An attachment uploads/processes asynchronously; while it does, ChatGPT
+   * keeps the composer disabled (contenteditable false / aria-disabled) and
+   * shows an upload spinner. If we start typing the follow-up instruction
+   * during this window, `typeIntoInput` fires keystrokes into a non-editable
+   * element and times out. Wait for the composer to become actionable AND the
+   * upload spinner to clear before returning, with a generous deadline (large
+   * buffers on a loaded host can take a while to process).
+   */
+  private async waitForComposerIdle(frame: Frame): Promise<void> {
+    const page = frame.page();
     const readyDeadline = Date.now() + 90000;
     const spinnerSelector =
       '[class*="spinner"], [class*="uploading"], [aria-busy="true"], svg[class*="animate-spin"], [data-testid*="uploading"]';
@@ -680,7 +751,26 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
     // ChatGPT converts a large pasted buffer into a file attachment. A short
     // instruction is then typed as the actual message referencing it.
     let sentText = prompt;
-    if (prompt.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
+    // Real attachments (`ah ask --upload`) go on first, and must all show
+    // before the question is typed; the question is then the whole message.
+    let attached: AttachedFileInfo[] | undefined;
+    if (options?.attachments && options.attachments.length > 0) {
+      if (prompt.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
+        throw new ChatError(
+          'ServiceError',
+          `with attachments the question is typed as the message and may be at most ` +
+            `${ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD} characters; it is ${prompt.length}`,
+        );
+      }
+      const files = await loadAttachments(options.attachments);
+      await this.attachFiles(
+        frame,
+        files,
+        options.attachConfirmTimeoutMs ?? DEFAULT_ATTACH_CONFIRM_TIMEOUT_MS,
+      );
+      attached = files.map(f => f.info);
+      await this.enterComposerText(frame, prompt);
+    } else if (prompt.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
       // `ah ask -f <file> "<question>"` (and `--attach-bundle`) joins sections
       // with "\n\n---\n\n", placing the question at the end. Also support
       // "<instruction>\n\n<huge content>" where a short instruction is at the start.
@@ -760,6 +850,10 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
     // For deep research and extended reasoning (e.g. Pro Extended), wait the
     // full timeout since reasoning can take many minutes before text renders.
     const maxWaitForResponseMs = isExtendedReasoning ? timeout : Math.min(timeout, 30000);
+    // Whether the poll ended because the answer settled. Every other way out
+    // of the loop (the deadline, or the no-response window) is a timeout,
+    // which is reported as one and never as a completed answer.
+    let answerSettled = false;
 
     while (Date.now() - startTime < timeout) {
       const content = await this.extractLastResponseContent(frame, {
@@ -792,6 +886,7 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
           lastContent = content;
           lastChangeTime = Date.now();
         } else if (responseAppeared && settled) {
+          answerSettled = true;
           break;
         }
       } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
@@ -820,6 +915,7 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       }
 
       if (responseAppeared && settled) {
+        answerSettled = true;
         break;
       }
 
@@ -827,6 +923,11 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       // since research runs for 10-30 minutes.
       const pollMs = options?.deepResearch ? 5000 : ChatGptAdapter.STREAMING_POLL_INTERVAL_MS;
       await new Promise(resolve => setTimeout(resolve, pollMs));
+    }
+
+    if (!answerSettled) {
+      yield ChatGptAdapter.timeoutFailure(timeout, responseAppeared, Date.now() - startTime);
+      return;
     }
 
     // Emit the final answer as the authoritative response. Polling yields
@@ -851,7 +952,38 @@ export class ChatGptAdapter extends ChatServiceAdapter implements WebVoiceSessio
       } as ChatStreamEvent;
     }
     const durationMs = Date.now() - startTime;
-    yield { event: 'completed', durationMs, content: finalContent } as ChatStreamEvent;
+    yield {
+      event: 'completed',
+      durationMs,
+      content: finalContent,
+      ...(attached ? { attachments: attached } : {}),
+    } as ChatStreamEvent;
+  }
+
+  /**
+   * The `failed` event of a submit whose wait ended before the answer settled.
+   *
+   * `StreamCompletedEvent` means the answer finished (`../types.ts`), and the
+   * adapter design ends a wait that runs out with `ChatError('Timeout')`
+   * (`../docs/ChatServiceAdapter.status.md` section 7). Whatever text had
+   * rendered is not returned: a partial answer must not read as a complete one.
+   */
+  static timeoutFailure(
+    timeoutMs: number,
+    responseAppeared: boolean,
+    elapsedMs: number,
+  ): ChatStreamEvent {
+    const what = responseAppeared
+      ? 'the answer was still changing or generating'
+      : 'no answer appeared';
+    return {
+      event: 'failed',
+      error:
+        `ChatGPT timed out after ${Math.round(elapsedMs / 1000)} s ` +
+        `(limit ${Math.round(timeoutMs / 1000)} s): ${what}; no partial answer is returned`,
+      errorCode: 'Timeout',
+      recoverable: true,
+    } as ChatStreamEvent;
   }
 
   /**

@@ -255,6 +255,15 @@ export interface InteractiveChatPageOptions {
   streamMs?: number;
   /** Ignore clicks on the send button for this long (an attachment uploading). */
   sendDisabledMs?: number;
+  /**
+   * Give the composer a hidden `<input type="file">` (the "Add photos & files"
+   * control), taking several files or one per change event. Each file it
+   * receives shows as an attachment chip with its name, and is recorded on
+   * `window.__files` as `{ name, size, sha256 }` of the bytes received.
+   */
+  fileInput?: 'multiple' | 'single';
+  /** Files the page accepts but never shows a chip for (a refused type). */
+  hiddenFileNames?: string[];
 }
 
 /**
@@ -278,14 +287,40 @@ export function interactiveChatPage(options: InteractiveChatPageOptions): string
   const SEND_ENABLED_AT = Date.now() + ${options.sendDisabledMs ?? 0};
   window.__sendClicks = 0;
   window.__attached = 0;
+  window.__files = [];
+  const FILE_INPUT = ${JSON.stringify(options.fileInput ?? null)};
+  const HIDDEN_FILES = ${JSON.stringify(options.hiddenFileNames ?? [])};
+  const hex = buffer =>
+    Array.from(new Uint8Array(buffer)).map(b => b.toString(16).padStart(2, '0')).join('');
   const install = () => {
     const slot = document.getElementById('composer');
     slot.innerHTML =
+      (FILE_INPUT
+        ? '<input type="file" id="upload-files" style="display:none"' +
+          (FILE_INPUT === 'multiple' ? ' multiple' : '') +
+          '>'
+        : '') +
       '<div id="attachments"></div>' +
       '<div contenteditable="true" role="textbox" aria-label="Ask ChatGPT" class="ProseMirror" style="min-height:24px;border:1px solid #ccc"></div>' +
       '<button data-testid="send-button" aria-label="Send">Send</button>' +
       '<button data-testid="stop-button" aria-label="Stop" style="display:none">Stop</button>';
     const box = slot.querySelector('[role="textbox"]');
+    const files = slot.querySelector('input[type="file"]');
+    if (files) {
+      files.addEventListener('change', async () => {
+        for (const file of Array.from(files.files)) {
+          const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+          window.__files.push({ name: file.name, size: file.size, sha256: hex(digest) });
+          if (HIDDEN_FILES.includes(file.name)) continue;
+          const chip = document.createElement('div');
+          chip.setAttribute('data-testid', 'composer-attachment');
+          const label = document.createElement('span');
+          label.textContent = file.name;
+          chip.appendChild(label);
+          document.getElementById('attachments').appendChild(chip);
+        }
+      });
+    }
     box.addEventListener('keydown', () => {
       const until = Date.now() + SLOW_KEYDOWN_MS;
       while (Date.now() < until) { /* a page busy processing an attachment */ }
@@ -304,7 +339,11 @@ export function interactiveChatPage(options: InteractiveChatPageOptions): string
       if (Date.now() < SEND_ENABLED_AT) return;
       const prompt = (box.innerText || box.textContent || '').trim();
       if (!prompt) return;
-      window.__sent = { prompt, attached: window.__attached };
+      window.__sent = {
+        prompt,
+        attached: window.__attached,
+        files: window.__files.map(f => f.name),
+      };
       box.textContent = '';
       document.getElementById('attachments').innerHTML = '';
       const stop = slot.querySelector('[data-testid="stop-button"]');
