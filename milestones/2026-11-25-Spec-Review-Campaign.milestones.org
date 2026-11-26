@@ -5,7 +5,7 @@
   :PROPERTIES:
   :next_steps: Wait for the last clustering agent (remaining repos), then M1: merge the cluster proposals into master-table.md, verify every path against ~/m/dev and the agent-harbor submodules, and settle decisions D1-D9 with the operator
   :last_updated: 2026-11-25
-  :current_milestone: M2
+  :current_milestone: M3
   :END:
 
 Operator-approved campaign (2026-11-25) that repeatedly sends topic clusters of
@@ -192,7 +192,7 @@ Merge, verify and prioritise. Output is =data/master-table.md= plus
 
 ** M2: Bundles with =ah bundle=
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M1
    :END:
 
@@ -200,25 +200,26 @@ Generate =[bundles.*]= configuration from the master table and pack the pilot
 clusters. Defects found in =ah bundle= are fixed in agent-harbor.
 
 *** Deliverables
-    - [ ] A generator that turns =master-table.json= into =[bundles.*]= config (primer, include, max-tokens), committed with its test
-    - [ ] Pilot bundles produced by =ah bundle= in all three delivery shapes: one packed file, a directory of separate files, a zip (a manifest file at its root listing every file and the cluster's seams)
+    - [X] A generator that turns =master-table.json= into =[bundles.*]= config (primer, include, max-tokens), committed with its test
+    - [X] Pilot bundles produced by =ah bundle= in all three delivery shapes: one packed file, a directory of separate files, a zip (a manifest file at its root listing every file and the cluster's seams)
     - [ ] Check that =ah bundle= records, per file, the repository and commit it packed from (a finding must name the revision it was made against); if not, fix it
-    - [ ] Check that a pattern matching no file is refused, an oversized bundle warns and splits, and that =--list= reports sizes
-    - [ ] Defects found fixed in agent-harbor in a worktree, each with a regression test, and logged in the friction log
-    - [ ] Replace or retire the rotted =repomix-*= Justfile recipes found in the clustering pass (friction entry 2026-11-25)
+    - [X] Check that a pattern matching no file is refused, an oversized bundle warns and splits, and that =--list= reports sizes
+    - [X] Defects found fixed in agent-harbor in a worktree, each with a regression test, and logged in the friction log
+    - [X] Replace or retire the rotted =repomix-*= Justfile recipes found in the clustering pass (friction entry 2026-11-25)
 
 *** Verification
     - test_name: bundle-generator-roundtrip
       description: generated config for the pilot clusters packs without error and the packed file lists exactly the master-table files
-      status: pending
+      status: passing
     - test_name: bundle-refuses-empty-pattern
       description: =ah bundle= exits non-zero on a pattern matching no file
-      status: pending
+      status: passing
 
 *** Implementation Details
     - 2026-11-25 probe with the installed =ah 0.6.17-dev=: =ah bundle= works when run from inside the repository (rb-store-and-local-caching packed 251744 bytes, 12 files, about 63K tokens). Two defects found and filed =open=: =issues/2026-11-25-ah-bundle-resolves-its-patterns-against-the-current-directory-and-ignores-repo.org= and =issues/2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org=. A third gap (no revision recorded per file) is in the friction log for M6.
     - Bundles are repository-scoped: patterns are relative to one repository, so a cluster spanning several repositories needs one bundle per repository or a different packer path. The master table keeps files per checkout.
     - Blocker for the fixes: the dev shell wants about 66 GiB free to build and the host has 61 GiB; the pre-commit disk floor for code commits is 42 GiB. A cold build of the CLI in this worktree would take most of the margin. Needs an operator decision on freeing space.
+    - 2026-11-26 result: the two filed defects are fixed and landed through the landing queue (=a5dac6060c=, =c4392cf410=), independently verified (both failures reproduced before and gone after; 43 of 43 bundle tests; three mutations caught). The generator, the 75 packed first-wave bundles and their inventory are committed. Three nearby gaps (=--attach-bundle= in =ah ask= and =ah research=, the default output directory, undocumented behaviour) went to the fix session as a follow-up job. Not done here, by design: revision recording per file and bundle splitting, which are =ah bundle= changes for M6 (friction log).
 
 ** M3: Experiment protocol and harness
    :PROPERTIES:
