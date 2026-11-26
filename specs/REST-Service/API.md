@@ -3756,6 +3756,16 @@ recorded before the field). See
 [Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
 (FES-AREQ9, FES-AREQ10).
 
+_Amendment (FES-M2, proposed 2026-11-26, awaiting the operator's approval):_
+the request that creates a session names its origin: `originFrontEnd`
+(optional string, the same values) on `POST /api/v1/tasks`, `POST
+/api/v1/sessions` and `PUT /api/v1/sessions/{id}/direct`. A malformed value is
+refused. Absent, the session records the origin of its `parentSessionId`, else
+`unknown`; a direct session keeps the one its first registration named.
+`originFrontEnd` is always present on a `lifecycle` frame and on a session
+object, `session_removed` included; a client reading a server that predates it
+treats a missing field as `unknown`.
+
 #### Session Recording Upstream (M10)
 
 Lets a recording-producing process stream Agent Harbor Recording

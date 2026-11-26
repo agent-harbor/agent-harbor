@@ -610,6 +610,12 @@ impl ManagerRunArgs {
     ) -> anyhow::Result<(std::process::Command, Option<tempfile::TempDir>)> {
         let mut cmd = ah_invocation()?;
         cmd.arg("agent").arg("start");
+        // The Manager's session, and every worker its agent starts with an
+        // `ah` launcher, record `manager` (FES-AREQ10).
+        cmd.env(
+            ah_domain_types::ORIGIN_FRONT_END_ENV,
+            ah_domain_types::OriginFrontEnd::Manager.as_str(),
+        );
         cmd.arg("--agent").arg(&self.agent);
         if let Some(ref model) = self.model {
             cmd.arg("--model").arg(model);

@@ -342,6 +342,10 @@ impl SessionLifecycleJournal {
                     updated_at: None,
                     ended_at: None,
                     executor: None,
+                    // The store passes the session's last state whenever it
+                    // still has the row, so this fallback (a session it no
+                    // longer holds) has no origin to report.
+                    origin_front_end: Default::default(),
                     at,
                 }
             }

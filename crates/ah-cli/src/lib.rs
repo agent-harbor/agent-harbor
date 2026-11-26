@@ -119,6 +119,7 @@ pub(crate) mod mount_info;
 pub mod notification_drain;
 pub mod onboard;
 pub mod open;
+pub mod origin_front_end;
 pub(crate) mod parallel_query;
 pub mod plan;
 pub mod policy;

@@ -2712,6 +2712,10 @@ pub fn registration_of(
         agent_upgrade_pending: session.activity.agent_upgrade_pending,
         // Read from the store, not the API view, by `describe`.
         manager: None,
+        // Where the launch was started here (FES-AREQ10), which the server
+        // records from the first registration. A session this machine did
+        // not record one for sends none, and reads `unknown` there too.
+        origin_front_end: Some(session.origin_front_end.clone()).filter(|origin| origin.is_known()),
     }
     .sanitized()
 }

@@ -203,15 +203,15 @@
 
 ** FES-M2: Direct sessions on the lifecycle feed
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: FES-M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =register_direct_session= publishes =session_created= on first registration, and =update_registered= publishes =status_changed= / =completed= when the status changes, by writing to the =SessionLifecycleJournal= of =state.session_store.session_lifecycle()= directly, never through the store's lifecycle write: nothing is added to the origin's recording and no sequence number is taken.
-    - [ ] Removal of a direct session as FES-M0 defines it, publishing =removed=.
-    - [ ] Every session on the wire carries the front-end it was started from (=origin_front_end=: cli, ah-lite, webui, tui, or an extension-contributed front-end id), direct sessions included.
+    - [X] =register_direct_session= publishes =session_created= on first registration, and =update_registered= publishes =status_changed= / =completed= when the status changes, by writing to the =SessionLifecycleJournal= of =state.session_store.session_lifecycle()= directly, never through the store's lifecycle write: nothing is added to the origin's recording and no sequence number is taken.
+    - [X] Removal of a direct session as FES-M0 defines it, publishing =removed=.
+    - [X] Every session on the wire carries the front-end it was started from (=origin_front_end=: cli, ah-lite, webui, tui, or an extension-contributed front-end id), direct sessions included.
     - [ ] A front-end subscribed to the hub's feed sees an =ai --ah-lite= session appear within one registration round trip.
     - [ ] A fleet scenario with a direct session starting mid-scenario.
 
@@ -219,13 +219,32 @@
     - test_name: test_direct_session_registration_emits_lifecycle_created_without_recording_event
       file: crates/ah-rest-server/tests/direct_session_lifecycle.rs
       description: PUT /sessions/{id}/direct emits session_created on the lifecycle feed; re-registration with a new status emits status_changed; the origin's recording gains no event and its next upload sequence is unchanged.
-      status: pending
+      status: passing 2026-11-26 (home-pc, just test-rust-package-focused ah-rest-server)
       falsifying_mutation: Routing the write through SessionStore::insert_session makes the recording assertion fail.
       negative_control: Re-registration with an unchanged status emits nothing.
     - test_name: test_direct_session_removal_emits_lifecycle_removed
       file: crates/ah-rest-server/tests/direct_session_lifecycle.rs
       description: Removing a direct session emits removed with the session id.
-      status: pending
+      status: passing 2026-11-26
+    - test_name: a_direct_session_deleted_after_a_restart_is_announced_with_its_origin
+      file: crates/ah-rest-server/tests/direct_session_lifecycle.rs
+      description: A completed direct session the restarted server never published is announced as removed, with its last status and origin, when it is deleted.
+      status: passing 2026-11-26
+    - test_name: every_session_carries_the_front_end_it_was_started_from
+      file: crates/ah-rest-server/tests/direct_session_lifecycle.rs
+      description: A created session records its request's originFrontEnd on its first frame and its GET /api/v1/sessions row; a child that names none records its parent's; a direct session from a daemon predating the field reads unknown.
+      status: passing 2026-11-26
+      vacuity_guard: Asserts originFrontEnd is present as a string on every frame and every listed row, not only on the session under test.
+
+*** Implementation Details
+    - 2026-11-26, plan (driver =fes-m2@ctf-proto=). The operator started FES-M2 ahead of FES-M1 ("yes, do all three", 2026-11-26), so FES-M2 does not wait for its =depends_on=. Its last deliverable, the fleet scenario with a direct session, lands with FES-M1.
+      What exists on =origin/agents= 46c8fec28e: =publish_lifecycle= in =handlers/direct_sessions.rs= already writes a direct session's first registration (=session_created=) and status changes to the journal without touching its recording (=tests/session_lifecycle_feed.rs=), and =DatabaseSessionStore::delete_session= already emits =session_removed=. That removal falls back to the last published status, and announces nothing for a direct session this process never published, for example a completed one after a restart. Nothing carries the originating front-end.
+      Steps, tests first:
+      1. =crates/ah-rest-server/tests/direct_session_lifecycle.rs=, with the two named tests. The recording assertion compares the origin's upload sequence before and after.
+      2. =originFrontEnd=: a validated string type in =ah-domain-types= (=cli=, =ah-lite=, =webui=, =tui=, =manager=, an extension id, =unknown=). It goes on =Session= and on =SessionLifecycleEvent=, both always serialized, and on the =sessions= row (SQLite and Postgres migrations, =NOT NULL DEFAULT 'unknown'=). A creation request (=POST /api/v1/tasks=, =POST /api/v1/sessions=, =PUT /sessions/{id}/direct=) names it, and only the first registration's value is kept. A child or continuation without one inherits its parent's, as =priority= does.
+      3. Removal reads the row before deleting it, so =session_removed= always carries the session's last state and origin.
+      4. The clients say who they are. =ah= launchers record =AH_ORIGIN_FRONT_END=, else =cli=. The server puts each session's own origin into its agent's environment (=manager= for a Manager-host session), so a session started from inside another inherits its origin, which is the same rule requests follow. This replaces the =--origin-front-end= flag this entry first planned, which would have meant threading a flag through the launch chain. The WebUI's client sends =webui=, the TUI sends =tui=, and =ai --ah-lite= (dotfiles) sets =AH_ORIGIN_FRONT_END=ah-lite=.
+      5. 2026-11-26, after Note 368 (manager): =ai --ah-lite='s value must not reach sessions its agent starts. =ah='s =main= takes =AH_ORIGIN_FRONT_END= out of the environment unless it says =manager= (=origin_front_end::take_at_process_start=, beside =launch_secrets::take_at_process_start=). The executor now sets only =manager=. The =ah-background= launcher names =ah-background=, the extension-id form (a provisional manager decision, proposed in the spec).
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server/src/handlers/direct_sessions.rs= =register_direct_session=, =update_registered= (read the comment there first).

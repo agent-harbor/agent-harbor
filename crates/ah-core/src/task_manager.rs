@@ -166,6 +166,11 @@ pub struct TaskLaunchParams {
     /// Human-readable title for the task, used for tmux window names.
     /// Derived from the dashboard card title (e.g. first line of description).
     title: Option<String>,
+    /// The front-end that launches the task (`cli`, `tui`, ...), which its
+    /// sessions record as their origin (`specs/Session-Lifecycle.md`
+    /// FES-AREQ10). `None`: the request names none, and the server decides.
+    #[serde(default)]
+    origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
     /// Workspace isolation mode for arena launches.
     ///
     /// When set, the arena workspace setup in `local_task_manager` uses this mode
@@ -218,6 +223,8 @@ pub struct TaskLaunchParamsBuilder {
     headless: Option<bool>,
     /// Human-readable title for tmux window naming
     title: Option<String>,
+    /// The front-end that launches the task (see TaskLaunchParams).
+    origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
     /// Workspace isolation mode for arena launches (see TaskLaunchParams).
     arena_workspace_mode: Option<ah_fs_snapshots_traits::WorkingCopyMode>,
 }
@@ -402,6 +409,11 @@ impl TaskLaunchParams {
         self.title.as_deref()
     }
 
+    /// The front-end that launches the task, when it named itself.
+    pub fn origin_front_end(&self) -> Option<&ah_domain_types::OriginFrontEnd> {
+        self.origin_front_end.as_ref()
+    }
+
     /// Get the arena workspace isolation mode.
     ///
     /// Returns `None` for non-arena launches or when the caller should fall
@@ -474,6 +486,7 @@ impl TaskLaunchParamsBuilder {
             with_extensions: None,
             headless: None,
             title: None,
+            origin_front_end: None,
             arena_workspace_mode: None,
         }
     }
@@ -718,6 +731,12 @@ impl TaskLaunchParamsBuilder {
         self
     }
 
+    /// Name the front-end that launches the task (FES-AREQ10).
+    pub fn origin_front_end(mut self, origin: ah_domain_types::OriginFrontEnd) -> Self {
+        self.origin_front_end = Some(origin);
+        self
+    }
+
     /// Set the arena workspace isolation mode.
     ///
     /// When set, arena launches in `local_task_manager` use this mode for
@@ -861,6 +880,7 @@ impl TaskLaunchParamsBuilder {
             with_extensions: self.with_extensions,
             headless: self.headless.unwrap_or(false),
             title: self.title,
+            origin_front_end: self.origin_front_end,
             arena_workspace_mode: self.arena_workspace_mode,
         })
     }

@@ -1070,21 +1070,75 @@ pub(crate) async fn creation_priority<S: SessionStore + ?Sized>(
     if let Some(priority) = request.priority {
         return Ok(priority);
     }
-    let Some(parent_id) = request.parent_session_id.as_deref() else {
-        return Ok(ah_domain_types::SessionPriority::default());
+    Ok(
+        creation_parent(store, request.parent_session_id.as_deref(), "priority")
+            .await?
+            .map(|parent| parent.session.priority)
+            .unwrap_or_default(),
+    )
+}
+
+/// The front-end a session created from `request` records as its origin
+/// (`specs/Session-Lifecycle.md` § Every Session on the Lifecycle Feed,
+/// FES-AREQ10).
+///
+/// The request's own value wins: each client names itself (`cli`, `webui`,
+/// `tui`, `manager`, ...). Without one, a session started by another session
+/// (`parentSessionId`) records its parent's origin, as it inherits its
+/// priority ([`creation_priority`]); any other reads `unknown`, never a
+/// guess.
+pub(crate) async fn creation_origin_front_end<S: SessionStore + ?Sized>(
+    store: &S,
+    request: &CreateTaskRequest,
+) -> anyhow::Result<ah_domain_types::OriginFrontEnd> {
+    origin_front_end_of(
+        store,
+        request.origin_front_end.as_ref(),
+        request.parent_session_id.as_deref(),
+    )
+    .await
+}
+
+/// [`creation_origin_front_end`] for any creation request: `requested`, the
+/// value the request names, else the origin of the session `parent_id`
+/// names, else `unknown`.
+pub(crate) async fn origin_front_end_of<S: SessionStore + ?Sized>(
+    store: &S,
+    requested: Option<&ah_domain_types::OriginFrontEnd>,
+    parent_id: Option<&str>,
+) -> anyhow::Result<ah_domain_types::OriginFrontEnd> {
+    if let Some(origin) = requested {
+        return Ok(origin.clone());
+    }
+    Ok(creation_parent(store, parent_id, "origin front-end")
+        .await?
+        .map(|parent| parent.session.origin_front_end)
+        .unwrap_or_default())
+}
+
+/// The parent session a creation request names (`parentSessionId`), for what
+/// a child inherits at creation (`what`, for the log). A parent that cannot be found
+/// is not an error here: the request's other uses of `parentSessionId`
+/// decide that, and a session must not fail to start over what it inherits.
+/// A store that cannot be read is an error.
+async fn creation_parent<S: SessionStore + ?Sized>(
+    store: &S,
+    parent_id: Option<&str>,
+    what: &str,
+) -> anyhow::Result<Option<InternalSession>> {
+    let Some(parent_id) = parent_id else {
+        return Ok(None);
     };
     let parent = store.get_session(parent_id).await.map_err(|error| {
-        anyhow::anyhow!("failed to read parent session {parent_id} for its priority: {error:#}")
+        anyhow::anyhow!("failed to read parent session {parent_id} for its {what}: {error:#}")
     })?;
-    Ok(
-        parent.map(|parent| parent.session.priority).unwrap_or_else(|| {
-            warn!(
-                parent_session_id = %parent_id,
-                "parent session not found while resolving a child's priority; using normal"
-            );
-            ah_domain_types::SessionPriority::default()
-        }),
-    )
+    if parent.is_none() {
+        warn!(
+            parent_session_id = %parent_id,
+            "parent session not found while resolving a child's {what}; using the default"
+        );
+    }
+    Ok(parent)
 }
 
 pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
@@ -1915,6 +1969,7 @@ impl SessionStore for InMemorySessionStore {
         let now = Utc::now();
         let now_ms = now.timestamp_millis() as u64;
         let priority = creation_priority(self, request).await?;
+        let origin_front_end = creation_origin_front_end(self, request).await?;
 
         for agent_config in &request.agents {
             // Create multiple sessions based on agent count
@@ -2005,6 +2060,7 @@ impl SessionStore for InMemorySessionStore {
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority,
+                    origin_front_end: origin_front_end.clone(),
                     allowed_tools: request.allowed_tools.clone(),
                 };
 
@@ -3484,6 +3540,7 @@ impl DatabaseSessionStore {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: session.session.priority,
+            origin_front_end: session.session.origin_front_end.clone(),
             governing_data_sources: Vec::new(),
         })
     }
@@ -3673,6 +3730,7 @@ impl DatabaseSessionStore {
                     logs: format!("/api/v1/sessions/{}/logs", session_id),
                 },
                 priority: record.priority,
+                origin_front_end: record.origin_front_end.clone(),
                 allowed_tools: persisted.allowed_tools.clone(),
             },
             logs: vec![],            // TODO: Implement log storage
@@ -4927,6 +4985,7 @@ impl DatabaseSessionStore {
         let mut session_ids = Vec::new();
         let owning_team = team.cloned();
         let priority = creation_priority(self, request).await?;
+        let origin_front_end = creation_origin_front_end(self, request).await?;
 
         for agent_config in &request.agents {
             for instance in 0..agent_config.count {
@@ -5033,6 +5092,7 @@ impl DatabaseSessionStore {
                             logs: format!("/api/v1/sessions/{}/logs", session_id),
                         },
                         priority,
+                        origin_front_end: origin_front_end.clone(),
                         allowed_tools: request.allowed_tools.clone(),
                     },
                     logs: vec![],
@@ -5160,6 +5220,7 @@ impl DatabaseSessionStore {
                         effective_allowed_accounts: None,
                         history_exposed_repositories: Vec::new(),
                         priority,
+                        origin_front_end: origin_front_end.clone(),
                         governing_data_sources: Vec::new(),
                     };
                     let task_launch_params = TaskLaunchParamsRecord {
@@ -5963,10 +6024,27 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        // The last state of a session this store has not cached (a direct
+        // session, whose registrations write only its row; any session after
+        // a restart), read before it is deleted, so `session_removed`
+        // carries it, its origin included (FES-AREQ9, FES-AREQ10). Without
+        // it the journal announces only a session it published itself. A
+        // failed read only leaves the removal to the fallback.
+        let persisted_last = if self.sessions.read().await.contains_key(session_id) {
+            None
+        } else {
+            self.get_session(session_id).await.unwrap_or_else(|error| {
+                debug!(
+                    session_id = %session_id,
+                    "reading a deleted session's last state failed: {error:#}"
+                );
+                None
+            })
+        };
         let removed_session = {
             let mut sessions = self.sessions.write().await;
             self.deleted_sessions.write().await.insert(session_id.to_string());
-            sessions.remove(session_id)
+            sessions.remove(session_id).or(persisted_last)
         };
         self.session_task_ids.write().await.remove(session_id);
         let removed_team = self.session_team_ids.write().await.remove(session_id);
@@ -7637,6 +7715,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }
@@ -9303,6 +9382,7 @@ mod tests {
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
                 priority: Default::default(),
+                origin_front_end: Default::default(),
                 allowed_tools: None,
             },
             logs: Vec::new(),
