@@ -264,6 +264,7 @@ impl AgentStartArgs {
             session_state_dir: None,
             agent: AgentSoftware::Claude,
             account: None,
+            account_hint: None,
             accounts_strategy: None,
             output_format: ah_domain_types::OutputFormat::Text,
             executor: None,

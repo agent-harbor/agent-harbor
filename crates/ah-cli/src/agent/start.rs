@@ -3631,6 +3631,22 @@ pub struct AgentStartArgs {
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
 
+    /// A preferred credential account: the launch takes it only if, when it
+    /// binds, the account is below its concurrency cap and not refused by
+    /// the admission gate, and otherwise selects as without it
+    /// (`specs/Credentials-Management.md` § Five-hour admission, "Every
+    /// binding path"). Unlike `--account` it overrides nothing. Internal
+    /// surface of the sub-session launch envelope: `ah review codebase` hands
+    /// each reviewer the account it planned for it this way, so a reviewer
+    /// that starts after others re-checks it at its own bind.
+    #[arg(
+        long = "account-hint",
+        value_name = "NAME",
+        conflicts_with = "account",
+        hide = true
+    )]
+    pub account_hint: Option<String>,
+
     /// Strategy for selecting an account when multiple are available
     /// and `--account` is not given. Overrides `accounts.toml` for this
     /// invocation. One of: `default` | `round-robin` | `highest-limit`
@@ -16061,7 +16077,9 @@ impl AgentStartArgs {
             // Allow interactive prompts in interactive (non-batch) mode, never
             // for a host-home launch (see above).
             allow_interactive: !self.non_interactive && !host_home_implicit,
-            task_account_hint: None, // Task metadata would be passed here if available
+            // `--account-hint`: a preference re-checked against the bound and
+            // the admission gate here, at the bind (Priority 2).
+            task_account_hint: self.account_hint.clone(),
             repo_policy: repo_llm_policy.cloned(),
             live_session_counts: self.launch_affinity.live_session_counts.clone(),
             limit_snapshots: self.launch_affinity.limit_snapshots.clone(),
