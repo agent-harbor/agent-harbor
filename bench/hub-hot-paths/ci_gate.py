@@ -22,8 +22,13 @@ regression of more than the threshold (25 %).
   baseline records them: a gated path regresses when its incomplete count
   per run rises by more than max(1, 10 %) over the baseline's (the counts
   jitter between runs, as the p99 does).
-- An improvement (fewer incomplete requests, or a p99 below the baseline by
-  the same threshold and floor) never fails and is reported as `improved`.
+- Requests that hit the load generator's client timeout (the report's
+  `timed_out`, not counted in `errors`) are treated the same way: recorded
+  in the baseline, a regression only when they rise per run by more than
+  max(1, 10 %).
+- An improvement (fewer incomplete or timed-out requests, or a p99 below
+  the baseline by the same threshold and floor) never fails and is reported
+  as `improved`.
 
 The baseline is `<baseline-dir>/<host>.json`, one per CI host since hosts
 differ. With no baseline the run is stored as one and the gate passes;
@@ -57,14 +62,15 @@ DEFAULT_THRESHOLD = 1.25
 DEFAULT_FLOOR_MS = 2.0
 DEFAULT_MIN_SAMPLES = 50
 DEFAULT_MAX_ERROR_RATE = 0.01
-# A rise in incomplete requests per run counts when it exceeds both of these.
+# A rise in incomplete or timed-out requests per run counts when it exceeds
+# both of these.
 INCOMPLETE_TOLERANCE = 1.0
 INCOMPLETE_TOLERANCE_RATIO = 0.10
 
 
 def incomplete_rose(current: float, baseline: float) -> bool:
-    """More incomplete requests per run than the baseline, beyond jitter:
-    a rise of more than max(1, 10 %)."""
+    """More incomplete (or timed-out) requests per run than the baseline,
+    beyond jitter: a rise of more than max(1, 10 %)."""
     return current - baseline > max(INCOMPLETE_TOLERANCE, baseline * INCOMPLETE_TOLERANCE_RATIO)
 
 
@@ -76,10 +82,15 @@ class PathSummary:
     errors: int
     incomplete: int = 0
     runs: int = 1
+    timed_out: int = 0
 
     @property
     def incomplete_per_run(self) -> float:
         return self.incomplete / self.runs if self.runs else 0.0
+
+    @property
+    def timed_out_per_run(self) -> float:
+        return self.timed_out / self.runs if self.runs else 0.0
 
     @property
     def error_rate(self) -> float:
@@ -103,6 +114,7 @@ def summarize(reports: list[dict]) -> dict[str, PathSummary]:
             errors=sum(int(row.get("errors", 0)) for row in present),
             incomplete=sum(int(row.get("incomplete", 0)) for row in present),
             runs=len(reports),
+            timed_out=sum(int(row.get("timed_out", 0)) for row in present),
         )
     return out
 
@@ -113,9 +125,12 @@ class Verdict:
     baseline_ms: float | None
     current_ms: float
     ratio: float | None
-    status: str  # "ok", "improved", "REGRESSED", "ERRORS", "INCOMPLETE", "new", "thin"
+    # "ok", "improved", "REGRESSED", "ERRORS", "INCOMPLETE", "TIMED_OUT", "new", "thin"
+    status: str
     incomplete: float = 0.0  # per run
     baseline_incomplete: float | None = None  # per run
+    timed_out: float = 0.0  # per run
+    baseline_timed_out: float | None = None  # per run
 
 
 def compare(
@@ -132,30 +147,40 @@ def compare(
         base_ms = float(base["p99_ms"]) if base else None
         # Baselines stored before incomplete counts were recorded had none.
         base_incomplete = float(base.get("incomplete_per_run", 0.0)) if base else None
+        base_timed_out = float(base.get("timed_out_per_run", 0.0)) if base else None
         ratio = path.p99_ms / base_ms if base_ms else None
         incomplete = path.incomplete_per_run
+        timed_out = path.timed_out_per_run
         # A thin path is not gated at all, not even on its errors.
         if path.samples < min_samples:
             status = "thin"
         elif path.error_rate > max_error_rate:
             status = "ERRORS"
-        elif base_ms is None or base_incomplete is None:
+        elif base_ms is None or base_incomplete is None or base_timed_out is None:
             status = "new"
         elif incomplete_rose(incomplete, base_incomplete):
             status = "INCOMPLETE"
+        elif incomplete_rose(timed_out, base_timed_out):
+            status = "TIMED_OUT"
         elif path.p99_ms > base_ms * threshold and path.p99_ms - base_ms > floor_ms:
             status = "REGRESSED"
-        elif incomplete < base_incomplete or (
-            path.p99_ms * threshold < base_ms and base_ms - path.p99_ms > floor_ms
+        elif (
+            incomplete < base_incomplete
+            or timed_out < base_timed_out
+            or (path.p99_ms * threshold < base_ms and base_ms - path.p99_ms > floor_ms)
         ):
             status = "improved"
         else:
             status = "ok"
-        verdicts.append(Verdict(name, base_ms, path.p99_ms, ratio, status, incomplete, base_incomplete))
+        verdicts.append(
+            Verdict(
+                name, base_ms, path.p99_ms, ratio, status, incomplete, base_incomplete, timed_out, base_timed_out
+            )
+        )
     return verdicts
 
 
-FAILING = ("REGRESSED", "ERRORS", "INCOMPLETE")
+FAILING = ("REGRESSED", "ERRORS", "INCOMPLETE", "TIMED_OUT")
 
 
 def failed(verdicts: list[Verdict]) -> bool:
@@ -163,35 +188,50 @@ def failed(verdicts: list[Verdict]) -> bool:
 
 
 def table(verdicts: list[Verdict]) -> str:
-    lines = [f"{'path':<28} {'baseline p99':>13} {'p99':>10} {'ratio':>7} {'incomplete/run':>16}  status"]
+    lines = [
+        f"{'path':<28} {'baseline p99':>13} {'p99':>10} {'ratio':>7} {'incomplete/run':>16} {'timed out/run':>16}"
+        "  status"
+    ]
     for v in verdicts:
         base = f"{v.baseline_ms:.2f} ms" if v.baseline_ms is not None else "-"
         ratio = f"{v.ratio:.2f}" if v.ratio is not None else "-"
         lines.append(
-            f"{v.name:<28} {base:>13} {v.current_ms:>7.2f} ms {ratio:>7} {incomplete_cell(v):>16}  {v.status}"
+            f"{v.name:<28} {base:>13} {v.current_ms:>7.2f} ms {ratio:>7} {incomplete_cell(v):>16}"
+            f" {timed_out_cell(v):>16}  {v.status}"
         )
     return "\n".join(lines)
 
 
-def incomplete_cell(v: Verdict) -> str:
-    """The incomplete requests per run, with the baseline's when it had any."""
-    cell = f"{v.incomplete:g}"
-    if v.baseline_incomplete:
-        cell += f" (was {v.baseline_incomplete:g})"
+def count_cell(current: float, baseline: float | None) -> str:
+    """A per-run count, with the baseline's when it had any."""
+    cell = f"{current:g}"
+    if baseline:
+        cell += f" (was {baseline:g})"
     return cell
+
+
+def incomplete_cell(v: Verdict) -> str:
+    return count_cell(v.incomplete, v.baseline_incomplete)
+
+
+def timed_out_cell(v: Verdict) -> str:
+    return count_cell(v.timed_out, v.baseline_timed_out)
 
 
 def markdown(verdicts: list[Verdict], heading: str) -> str:
     lines = [
         f"### {heading}",
         "",
-        "| path | baseline p99 | p99 | ratio | incomplete/run | status |",
-        "|---|---:|---:|---:|---:|---|",
+        "| path | baseline p99 | p99 | ratio | incomplete/run | timed out/run | status |",
+        "|---|---:|---:|---:|---:|---:|---|",
     ]
     for v in verdicts:
         base = f"{v.baseline_ms:.2f} ms" if v.baseline_ms is not None else "-"
         ratio = f"{v.ratio:.2f}" if v.ratio is not None else "-"
-        lines.append(f"| {v.name} | {base} | {v.current_ms:.2f} ms | {ratio} | {incomplete_cell(v)} | {v.status} |")
+        lines.append(
+            f"| {v.name} | {base} | {v.current_ms:.2f} ms | {ratio} | {incomplete_cell(v)} | {timed_out_cell(v)}"
+            f" | {v.status} |"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -201,7 +241,12 @@ def baseline_document(current: dict[str, PathSummary], reports: list[dict], comm
         "runs": len(reports),
         "workload": reports[0].get("workload") if reports else None,
         "paths": {
-            name: {"p99_ms": path.p99_ms, "samples": path.samples, "incomplete_per_run": path.incomplete_per_run}
+            name: {
+                "p99_ms": path.p99_ms,
+                "samples": path.samples,
+                "incomplete_per_run": path.incomplete_per_run,
+                "timed_out_per_run": path.timed_out_per_run,
+            }
             for name, path in current.items()
             if path.samples > 0
         },
@@ -270,20 +315,26 @@ def gate(args, verdicts, baseline, baseline_path, current, reports) -> str:
         tmp.replace(baseline_path)
         print(f"stored as the baseline of {args.host}: {baseline_path}")
         return "stored"
+    # Shown whether or not another path regressed.
+    for v in verdicts:
+        for what, now, before in (
+            ("incomplete", v.incomplete, v.baseline_incomplete),
+            ("timed-out", v.timed_out, v.baseline_timed_out),
+        ):
+            if v.status == "improved" and now == 0 and before:
+                print(
+                    f"{v.name}: no {what} requests now (the baseline had {before:g} per run); "
+                    "once the fix is confirmed, re-baseline with workflow_dispatch update_baseline"
+                )
     if failed(verdicts):
         bad = ", ".join(f"{v.name} ({v.status})" for v in verdicts if v.status in FAILING)
         return (
             f"hub hot paths regressed: p99 over {args.threshold:.2f}x the baseline "
             f"(and {args.floor_ms} ms), errors above {args.max_error_rate:.1%}, "
-            f"or more requests left incomplete than the baseline: {bad}"
+            f"or more requests left incomplete or timed out than the baseline: {bad}"
         )
-    for v in verdicts:
-        if v.status == "improved" and v.incomplete == 0 and v.baseline_incomplete:
-            print(
-                f"{v.name}: no incomplete requests now (the baseline had {v.baseline_incomplete:g} per run); "
-                "once the fix is confirmed, re-baseline with workflow_dispatch update_baseline"
-            )
     return "ok"
+
 
 if __name__ == "__main__":
     sys.exit(main())
