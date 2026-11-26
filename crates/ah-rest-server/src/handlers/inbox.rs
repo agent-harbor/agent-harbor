@@ -181,10 +181,10 @@ pub async fn release_inbox_item_claim(
     // Only an item in the caller's inbox is released, as only such an item
     // is claimed: a caller outside its scope cannot free another
     // organization's item for a second Manager.
-    if item_is_waiting(&state, &tenant_ctx, &team_ctx, &item_id).await? {
-        if state.config.inbox_claims.release(&item_id, query.claimant.trim()) {
-            state.inbox.change_signal().notify_waiters();
-        }
+    if item_is_waiting(&state, &tenant_ctx, &team_ctx, &item_id).await?
+        && state.config.inbox_claims.release(&item_id, query.claimant.trim())
+    {
+        state.inbox.change_signal().notify_waiters();
     }
     Ok(StatusCode::NO_CONTENT)
 }
